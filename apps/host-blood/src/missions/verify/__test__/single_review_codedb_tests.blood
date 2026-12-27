@@ -441,7 +441,7 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        review_turn_tools(input, scope)
+        review_turn_tools(input, scope, true)
     }
     assert verdict is .Passed
     assert sr_closes(cell) == 1u64
@@ -467,6 +467,41 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
     assert body.contains("return 1")
 }
 
+test "single verify codedb: tool turn advertises scan-only grant without CodeDB" {
+    let cell = sr_turn([.Call, .Text(SR_PASS.clone()), .Done])
+    defer std.sync.Shared.release_mutex(move cell)
+    let input = sr_pin_input(.Some(SR_CANDIDATE.clone()), .Some(SR_TARGET_COMMIT.clone()))
+    let scope = sr_scope(SR_BUILD.clone())
+    let verdict = provide {
+        std.sys.Clock.Fixed,
+        SrAdapter(cell),
+        host_blood.agents.Granted,
+        SrRuntime,
+        host_blood.toolkits.codemode.NoCancellation,
+    } {
+        review_turn_tools(input, scope, false)
+    }
+    assert verdict is .Passed
+    assert sr_closes(cell) == 1u64
+    let requests = sr_requests(cell)
+    assert requests.len() == 1u64
+    assert requests[0u64].tool_binding == .Some(SR_BUILD.clone())
+    assert requests[0u64].text.contains("Read-only Workspace tools")
+    assert !requests[0u64].text.contains("CodeDB tools")
+    let replies = sr_replies(cell)
+    assert replies.len() == 1u64
+    let body = replies[0u64]
+    assert body.contains("read")
+    assert body.contains("ls")
+    assert body.contains("find")
+    assert body.contains("grep")
+    assert !body.contains("codedb.context")
+    assert !body.contains("codedb.symbol")
+    assert !body.contains("workspace.write_text")
+    assert !body.contains("manage_script")
+    assert !body.contains("bash")
+}
+
 test "single verify codedb: tool turn preserves reply limits and closes on every terminal path" {
     let huge = "x"
     for _ in 1..(33u64 * 1024u64) {
@@ -482,7 +517,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()))
+        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true)
         assert sr_blocked(verdict) == "reply_too_large"
     }
     assert sr_closes(oversized) == 1u64
@@ -495,7 +530,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()))
+        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true)
         assert sr_blocked(verdict) == "harness_failed"
     }
     assert sr_closes(broken) == 1u64

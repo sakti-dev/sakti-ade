@@ -1,5 +1,29 @@
 namespace host_blood
 
+@derive(std.Json)
+priv struct WorkerMutationProject {
+    project: Option<str> = .None,
+}
+
+/// Resolve canonical mutation selectors before Restricted Worker approval
+/// admission. The downstream tool still decodes the complete strict request.
+priv fn worker_mutation_project_error(
+    run: host_blood.workers.PermissionRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Option<str> needs { host_blood.toolkits.workspace.ProjectNames } {
+    match call.name {
+        "edit" | "write" | "hashline_edit" | "apply_patch" => (),
+        _ => return .None,
+    }
+    if run.mission_id != scope.mission_id || run.attempt_id != scope.attempt_id { return .Some("stale_attempt") }
+    let args = std.json.decode<WorkerMutationProject>(call.args_json) ?? return .Some("invalid_request")
+    host_blood.toolkits.workspace.validate_workspace_project(run.project_id.clone(), args.project) catch {
+        error => return .Some(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    .None
+}
+
 priv fn worker_toolkit_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.toolkits.codemode.RunScope {
     host_blood.toolkits.codemode.RunScope {
         mission_id: claim.build.mission_id.clone(),
@@ -146,6 +170,7 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
     host_blood.toolkits.workspace.Access,
     host_blood.toolkits.workspace.GitEvidence,
     host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.ProjectNames,
     host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.codemode.CodeDbAccess,
     host_blood.toolkits.codemode.CodeDbBackend,
@@ -181,10 +206,10 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
                 let .Some(project_id) = binding.project_ids.get_cloned(0) else { return worker_scan_error("forbidden") }
                 snapshots.with { mut store =>
                     match call.name {
-                        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit(scope, project_id, call.args_json, mut store),
-                        "write" => host_blood.toolkits.workspace.workspace_canonical_write(scope, project_id, call.args_json, mut store),
-                        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch(scope, project_id, call.args_json, mut store),
-                        _ => host_blood.toolkits.workspace.workspace_hashline_edit(scope, project_id, call.args_json, mut store),
+                        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project_id, call.args_json, mut store),
+                        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project_id, call.args_json, mut store),
+                        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project_id, call.args_json, mut store),
+                        _ => host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, project_id, call.args_json, mut store),
                     }
                 }
             },

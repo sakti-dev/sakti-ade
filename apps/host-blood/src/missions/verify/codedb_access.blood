@@ -1,5 +1,12 @@
 namespace host_blood.missions.verify
 
+/// Whether the Host configured a non-empty pinned CodeDB scanner. The candidate
+/// scan tools remain available when this is false.
+pub fn verify_code_db_available() -> bool needs { std.sys.Env } {
+    let .Some(scanner) = host_blood.toolkits.codemode.scanner_from_env() else { return false }
+    !scanner.is_empty()
+}
+
 /// Verify reads the combined candidate from the delivery pin, even when the
 /// repository's current branch contains newer or uncommitted work.
 pub layer VerifyCodeDbAccess(scope: host_blood.toolkits.codemode.RunScope, pins: Vec<host_blood.missions.delivery.ProjectPin>): host_blood.toolkits.codemode.CodeDbAccess needs {
@@ -156,8 +163,9 @@ priv fn verify_scan_view(
 }
 
 /// Bind Code Mode execution for one Verify reviewer turn to its Host-issued
-/// scope and delivery pins. Every script gets a fresh dispatcher over the same
-/// pinned candidate; the provider cannot widen either the scope or Project set.
+/// scope and delivery pins, including the pinned candidate scan when CodeDB is
+/// absent. Every script gets a fresh dispatcher over the same pinned candidate;
+/// the provider cannot widen either the scope or Project set.
 pub layer VerifyCodeModeRuntime(
     helper: str,
     scope: host_blood.toolkits.codemode.RunScope,

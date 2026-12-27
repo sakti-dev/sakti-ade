@@ -1,0 +1,49 @@
+namespace host_blood.toolkits.workspace
+
+priv fn gd_matcher_ok(pattern: str, literal: bool, ignore_case: bool) -> bool {
+    let ok = try {
+        scan_grep_matcher(pattern.clone(), literal, ignore_case)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+test "grep dialect: rejects Rust lookaround and numeric backreferences" {
+    let refused: Vec<str> = [
+        "(?=x)", "(?!x)", "(?<=x)", "(?<!x)",
+        "(?x)(?! x)",
+        "(a)\\1", "\\0", "[\\0]", "[\\1]",
+        "(?x)# comment\n(?=x)",
+    ]
+    for pattern in refused.view_of() {
+        assert grep_rust_dialect_refused(pattern.clone())
+        assert !gd_matcher_ok(pattern.clone(), false, false)
+        // Literal mode preserves the same bytes as text instead of regex syntax.
+        assert gd_matcher_ok(pattern.clone(), true, false)
+    }
+}
+
+test "grep dialect: preserves escapes classes verbose comments flags and stacked quantifiers" {
+    let accepted: Vec<str> = [
+        "\\(\\?=x\\)",
+        "\\\\1",
+        "[()?!]+",
+        "[a\\[b]",
+        "(?x)# (?=x) \\1\nfoo",
+        "(?x:# (?=x) \\1\nfoo)",
+        "(?<name>foo)",
+        "(?P<name>foo)",
+        "(?i:foo)",
+        "(?R)a",
+        "a++",
+        "a**",
+        "a+*",
+        "a{1,2}+",
+    ]
+    for pattern in accepted.view_of() {
+        assert !grep_rust_dialect_refused(pattern.clone())
+        assert gd_matcher_ok(pattern.clone(), false, false)
+    }
+}

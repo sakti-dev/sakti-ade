@@ -14,6 +14,8 @@ namespace host_blood.toolkits.workspace
 @std.Json(deny_unknown_fields)
 pub struct CanonicalPatchArgs {
     pub input: str,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -1305,14 +1307,31 @@ priv fn cp_apply_patch(
 
 /// Tool adapter for the canonical `apply_patch` request. Takes the bound
 /// Project and scope chosen by the Host; the request cannot widen either.
+/// Legacy callers get [[ProjectNames.Omitted]]; Host dispatch that admits
+/// named selectors calls [[workspace_canonical_patch_with_project_names]].
 pub fn workspace_canonical_patch(
     scope: host_blood.toolkits.codemode.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, std.sys.Fs } {
+    provide { ProjectNames.Omitted } {
+        workspace_canonical_patch_with_project_names(scope, project_id, args_json, mut snapshots)
+    }
+}
+
+/// Canonical `apply_patch` adapter with Host Project registration wired for selectors.
+pub fn workspace_canonical_patch_with_project_names(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, ProjectNames, std.sys.Fs } {
     let args = std.json.decode<CanonicalPatchArgs>(args_json)
         ?? return cp_tool_error("invalid_request", "Provide a patch input.")
+    validate_workspace_project(project_id.clone(), args.project.clone()) catch {
+        error => return cp_tool_error(Error.code(error), Error.message(error)),
+    }
     let result = cp_apply_patch(scope, project_id, args.input, mut snapshots) catch {
         error => return cp_tool_error(Error.code(error), Error.message(error)),
     }

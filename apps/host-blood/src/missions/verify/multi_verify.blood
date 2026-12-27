@@ -74,11 +74,12 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
     }
 }
 
-/// Delivery-facing multi-Project Verify with the reviewer's read-only CodeDB
-/// tools bound to the exact combined candidate selected by delivery. The
-/// caller supplies the Host dataspace and Code Mode helper; when no scanner is
-/// configured the transport keeps the tool-free [[host_blood.missions.delivery.Verifier.Host]]
-/// layer instead, so Verify behavior is preserved.
+/// Delivery-facing multi-Project Verify with the reviewer's pinned candidate
+/// scan and, when configured, read-only CodeDB tools bound to the exact combined
+/// candidate selected by delivery. The caller supplies the Host dataspace and
+/// Code Mode helper; without a CodeDB scanner the same layer still binds the
+/// scan tools, and an absent or empty helper keeps the tool-free
+/// [[host_blood.missions.delivery.Verifier.Host]] behavior.
 pub layer host_blood.missions.delivery.Verifier.ToolsHost(
     data_root: str,
     helper: str,
@@ -138,18 +139,23 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
         // Refuse a moved pin before starting a reviewer turn.
         let before = mv_inspect(input.graph.build_id, input.projects)
         if before is .Err(code) { return .Blocked { code } }
-        let scope = host_blood.toolkits.codemode.RunScope {
-            mission_id: input.graph.mission_id.clone(),
-            attempt_id: input.graph.build_id.clone(),
-        }
-        let verdict = provide {
-            VerifyCodeDbAccess(scope.clone(), input.projects.clone()),
-            host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
-            VerifyCodeModeRuntime(helper.clone(), scope.clone(), input.projects.clone()),
-            host_blood.toolkits.codemode.NoCancellation,
-            host_blood.agents.Granted,
-        } {
-            mv_review_turn_tools(input, live.diffs, live.roots, scope)
+        let verdict = if helper.is_empty() {
+            mv_review_turn(input, live.diffs, live.roots)
+        } else {
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: input.graph.mission_id.clone(),
+                attempt_id: input.graph.build_id.clone(),
+            }
+            let code_db_available = verify_code_db_available()
+            provide {
+                VerifyCodeDbAccess(scope.clone(), input.projects.clone()),
+                host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
+                VerifyCodeModeRuntime(helper.clone(), scope.clone(), input.projects.clone()),
+                host_blood.toolkits.codemode.NoCancellation,
+                host_blood.agents.Granted,
+            } {
+                mv_review_turn_tools(input, live.diffs, live.roots, scope, code_db_available)
+            }
         }
         // Refuse a pin that changed while the checks or reviewer were running.
         let after = mv_inspect(input.graph.build_id, input.projects)
@@ -463,7 +469,7 @@ priv struct MvReviewRequest {
 }
 
 priv const MV_REVIEW_INSTRUCTIONS: str = """
-You are the read-only multi-Project Verify reviewer. Judge every Project's target-relative diff against the approved specification and complete graph. When merged_commit is present, that commit is prior proof already on the Project target. Do not edit files and do not call tools. Do not repeat secrets, credentials, environment values, or absolute host paths.
+You are the read-only multi-Project Verify reviewer. Judge every Project's target-relative diff against the approved specification and complete graph. When merged_commit is present, that commit is prior proof already on the Project target. Do not edit files. Do not repeat secrets, credentials, environment values, or absolute host paths.
 
 Reply with exactly one JSON object, no prose and no Markdown fence:
 {"verdict":"passed","summary":"why every Project candidate satisfies the specification"}
@@ -483,7 +489,7 @@ priv fn mv_review_turn(
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
-        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}",
+        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${MV_REVIEW_TOOL_FREE_NOTE}",
         history: [],
         tool_binding: .None,
     }
@@ -514,10 +520,21 @@ priv fn mv_review_turn(
 
 priv const MV_REVIEW_GRANT_TIMEOUT_MS: u64 = 30_000u64
 
-priv const MV_REVIEW_TOOLS_NOTE: str = """
+priv const MV_REVIEW_TOOL_FREE_NOTE: str = "\n\nNo tools are bound for this turn. Do not call tools."
+
+priv const MV_REVIEW_CODE_DB_TOOLS_NOTE: str = """
 
 Read-only CodeDB tools and Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate for the supplied Project ID. Writes and shell commands are unavailable.
 """
+
+priv const MV_REVIEW_SCAN_TOOLS_NOTE: str = """
+
+Read-only Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate for the supplied Project ID. Writes and shell commands are unavailable.
+"""
+
+priv fn mv_review_tools_note(code_db_available: bool) -> str {
+    if code_db_available { MV_REVIEW_CODE_DB_TOOLS_NOTE } else { MV_REVIEW_SCAN_TOOLS_NOTE }
+}
 
 /// Drive the reviewer with the Host-issued Verify turn grant. The provider
 /// receives only script text and correlation IDs; scope, Project set, catalog
@@ -527,6 +544,7 @@ priv fn mv_review_turn_tools(
     diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
     roots: Vec<str>,
     scope: host_blood.toolkits.codemode.RunScope,
+    code_db_available: bool,
 ) -> host_blood.missions.verify.Verdict needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
@@ -546,11 +564,11 @@ priv fn mv_review_turn_tools(
         allow_skills: false,
     }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Verify)
-    let grant = host_blood.toolkits.codemode.role_grant(binding, MV_REVIEW_GRANT_TIMEOUT_MS)
+    let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, MV_REVIEW_GRANT_TIMEOUT_MS, code_db_available)
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
-        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${MV_REVIEW_TOOLS_NOTE}",
+        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${mv_review_tools_note(code_db_available)}",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     }

@@ -5,6 +5,8 @@ namespace host_blood.toolkits.workspace
 pub struct CanonicalWriteArgs {
     pub path: str,
     pub content: str,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -28,7 +30,8 @@ pub fn canonical_write(
     project_id: str,
     args: CanonicalWriteArgs,
     mut snapshots: HashlineSnapshotStore,
-) -> CanonicalWriteReply needs { Access, std.sys.Fs } fails { Error } {
+) -> CanonicalWriteReply needs { Access, ProjectNames, std.sys.Fs } fails { Error } {
+    validate_workspace_project(project_id.clone(), args.project.clone())?
     let outcome: CanonicalWriteOutcome = write_canonical(
         scope, project_id, args.path, args.content,
     )?
@@ -42,12 +45,27 @@ pub fn canonical_write(
 }
 
 /// Tool adapter for the canonical `write` request shape.
+///
+/// Legacy callers get [[ProjectNames.Omitted]]; Host dispatch that admits
+/// named Project selectors calls [[workspace_canonical_write_with_project_names]].
 pub fn workspace_canonical_write(
     scope: host_blood.toolkits.codemode.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, std.sys.Fs } {
+    provide { ProjectNames.Omitted } {
+        workspace_canonical_write_with_project_names(scope, project_id, args_json, mut snapshots)
+    }
+}
+
+/// Canonical `write` adapter with Host Project registration wired for selectors.
+pub fn workspace_canonical_write_with_project_names(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, ProjectNames, std.sys.Fs } {
     let .Some(args) = canonical_write_args(args_json) else {
         return canonical_write_refused(
             "invalid_request",

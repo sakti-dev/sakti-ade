@@ -9,6 +9,9 @@ test "workspace reads are allowed in every mode" {
         assert worker_tool_policy(mode, "workspace.read_text") == .Allowed
         assert worker_tool_policy(mode, "workspace.search_text") == .Allowed
         assert worker_tool_policy(mode, "read") == .Allowed
+        assert worker_tool_policy(mode, "ls") == .Allowed
+        assert worker_tool_policy(mode, "find") == .Allowed
+        assert worker_tool_policy(mode, "grep") == .Allowed
     }
 }
 

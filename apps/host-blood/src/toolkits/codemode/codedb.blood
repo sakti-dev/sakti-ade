@@ -254,6 +254,7 @@ priv fn cd_schema(required: [str], optional: [str]) -> str {
     for key in optional {
         props.push(",\"${key}\":${cd_field_schema(key.clone())}")
     }
+    props.push("}")
     let req = "["
     let first = true
     for key in required {

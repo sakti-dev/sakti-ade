@@ -211,6 +211,10 @@ for line in sys.stdin:
                         "const regex = await tool_call({name:'grep', arguments:{path:'README.md',pattern:'(?i:API) baseline'}});"
                         "if (regex.matches.length !== 1 || !regex.matches[0].text.includes('api baseline')) "
                         "throw Error('missing inline-flag match');"
+                        "let lookaround = false;"
+                        "try { await grep({pattern:'(?!zzz)api',path:'README.md'}); }"
+                        "catch (_) { lookaround = true; }"
+                        "if (!lookaround) throw Error('unsupported lookaround accepted');"
                         "let foreignScan = false;"
                         "try { await ls(" + json.dumps({"project": projects[1]}) + "); }"
                         "catch (_) { foreignScan = true; }"
@@ -251,7 +255,8 @@ for line in sys.stdin:
                     hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
                     created = hashline_call(65, "return await write({path:'CANONICAL.md',content:'one\\ntwo\\n'});")
                     assert created == {"path": "CANONICAL.md", "bytes_written": 8, "created": True}, created
-                    changed = hashline_call(66, "return await edit({path:'CANONICAL.md',oldText:'two',newText:'TWO'});")
+                    selected_edit = {"project": project, "path": "CANONICAL.md", "oldText": "two", "newText": "TWO"}
+                    changed = hashline_call(66, "return await edit(" + json.dumps(selected_edit) + ");")
                     assert changed["first_changed_line"] == 2 and changed["edits_applied"] == 1, changed
                     assert "-two" in changed["diff"] and "+TWO" in changed["diff"], changed
                     updated = hashline_call(67, "return await write({path:'CANONICAL.md',content:'current\\n'});")
@@ -262,10 +267,10 @@ for line in sys.stdin:
                     hashline_call(68, write_code)
                     prior = hashline_call(69, "return await read({path:'RECOVERY.md'});")
                     later = "inserted\n" + initial
-                    write_code = "return await write(" + json.dumps({"path": recovery_path, "content": later}) + ");"
+                    write_code = "return await write(" + json.dumps({"project": project, "path": recovery_path, "content": later}) + ");"
                     hashline_call(70, write_code)
                     shifted = f"[RECOVERY.md#{prior['tag']}]\nPUT 3.=3:\n+recovered target"
-                    recovered = hashline_call(71, "return await hashline_edit({input:" + json.dumps(shifted) + "});")
+                    recovered = hashline_call(71, "return await hashline_edit(" + json.dumps({"project": project, "input": shifted}) + ");")
                     assert recovered["first_changed_line"] == 4 and recovered["warnings"], recovered
                     identical = f"[RECOVERY.md#{recovered['tag']}]\nPUT 4.=4:\n+recovered target"
                     for call_id in (72, 73, 74):
@@ -280,7 +285,7 @@ for line in sys.stdin:
                         "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+before\n"
                         "*** Add File: PATCH-DELETE.md\n+retired\n*** End Patch"
                     )
-                    added = hashline_call(75, "return await apply_patch(" + json.dumps({"input": seed_patch}) + ");")
+                    added = hashline_call(75, "return await apply_patch(" + json.dumps({"project": "api", "input": seed_patch}) + ");")
                     assert added["added"] == ["PATCH-SOURCE.md", "PATCH-DELETE.md"], added
                     assert added["modified"] == added["deleted"] == [] and not added["truncated"], added
                     assert "--- /dev/null\n+++ PATCH-SOURCE.md\n" in added["diff"], added
@@ -301,6 +306,8 @@ for line in sys.stdin:
                     assert resulting_file["content"] == "kept", resulting_file
                     moved = hashline_call(79, "return await read({path:'PATCH-MOVED.md',format:'raw'});")
                     assert moved["content"] == "after", moved
+                    foreign = {"project": projects[1], "path": "FOREIGN.md", "content": "refused"}
+                    hashline_call(80, "return await write(" + json.dumps(foreign) + ");", refused=True)
                     send({"method": transport["call"], "id": 47, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": (
@@ -335,10 +342,10 @@ for line in sys.stdin:
                     assert output["filtered"]["output"].strip() == "5", output
                     assert output["original"]["output_id"] == output["filtered"]["output_id"] == first["output_id"]
                     assert output["refused"], output
-                    for call_id, selected, symbol, should_fail in (
+                    for call_id, selected, symbol, should_fail in (() if (root / "toolkit-no-codedb").exists() else (
                         (45, project, "toolkit_api_marker", False),
                         (46, projects[1], "toolkit_desktop_marker", True),
-                    ):
+                    )):
                         args = json.dumps({"project": selected, "name": symbol})
                         send({"method": transport["call"], "id": call_id, "params": {
                             "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -398,13 +405,13 @@ for line in sys.stdin:
             if (root / "toolkit-skill.json").exists():
                 assert "approved workflow revision one" in prompt, prompt
                 assert "updated workflow revision" not in prompt, prompt
-                # This marker is only set by the pinned CodeDB Verify path.
                 if transport:
                     projects = json.loads((root / "projects.json").read_text())
-                    for call_id, project, symbol in (
+                    have_codedb = not (root / "toolkit-no-codedb").exists()
+                    for call_id, project, symbol in (() if not have_codedb else (
                         (61, projects[0], "toolkit_api_marker"),
                         (62, projects[1], "toolkit_desktop_marker"),
-                    ):
+                    )):
                         args = json.dumps({"project": project, "name": symbol})
                         send({"method": transport["call"], "id": call_id, "params": {
                             "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -434,6 +441,9 @@ for line in sys.stdin:
                         "if (!ambiguous) throw Error('ambiguous project admitted');"
                         "const writes = await tool_search({query:'write'});"
                         "if (writes.tools.length) throw Error('write exposed during Verify');"
+                        "const codedb = await tool_search({query:'codedb.symbol'});"
+                        "if ((codedb.tools.length > 0) !== " + json.dumps(have_codedb) + ")"
+                        "throw Error('CodeDB grant does not match scanner availability');"
                         "return true;"
                     )
                     send({"method": transport["call"], "id": 63, "params": {
@@ -444,7 +454,8 @@ for line in sys.stdin:
                     assert reply["id"] == 63 and not reply["result"]["isError"], reply
                     assert json.loads(reply["result"]["content"][0]["text"]) is True, reply
                     (root / "toolkit-verify-scan-ok").touch()
-                    (root / "toolkit-verify-codedb-ok").touch()
+                    if have_codedb:
+                        (root / "toolkit-verify-codedb-ok").touch()
             log("verify")
             with (root / "review-prompt").open("a") as handle:
                 handle.write(prompt + "\n")
@@ -487,6 +498,8 @@ for line in sys.stdin:
     }
 
     if toolkits:
+        if not os.environ.get("SAKTI_CODEDB_BIN"):
+            (workspace / "toolkit-no-codedb").touch()
         bin_dir = workspace / "fixture-bin"
         bin_dir.mkdir()
         manager = bin_dir / "npm"
@@ -796,7 +809,8 @@ return {{verified: true}};
         assert expect(call(payload("POST", f"{prefix}/build", {"request_id": "d9999999-9999-4999-8999-999999999999", "revision": 2})), 409) == {"code": "stale_state"}
 
         verified = wait_for(call, f"{prefix}/verify", {"in_review", "verify_blocked", "changes_requested"})
-        assert verified["phase"] == "in_review", verified
+        provider_log = workspace / "provider-errors.log"
+        assert verified["phase"] == "in_review", (verified, provider_log.read_text() if provider_log.exists() else "")
         review_view = verified["review"]
         assert [pin["project"]["project_id"] for pin in review_view["projects"]] == canonical_ids
         slices = expect(call(payload("GET", f"{prefix}/work-slices")), 200)
@@ -876,7 +890,7 @@ return {{verified: true}};
 
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
-            assert (workspace / "toolkit-verify-codedb-ok").exists()
+            assert (workspace / "toolkit-verify-codedb-ok").exists() == bool(os.environ.get("SAKTI_CODEDB_BIN"))
             assert (workspace / "toolkit-verify-scan-ok").exists()
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
@@ -890,6 +904,8 @@ return {{verified: true}};
             assert (api / "PATCH-FIRST.md").read_text() == "kept\n"
             assert not (api / "PATCH-SOURCE.md").exists()
             assert not (api / "PATCH-DELETE.md").exists()
+            assert not (api / "FOREIGN.md").exists()
+            assert not (desktop / "FOREIGN.md").exists()
             assert (workspace / "toolkit-script-ok").exists()
             pid = int((workspace / "toolkit-script-ok").read_text())
             try:
@@ -1844,6 +1860,7 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         assert len(entries) == 11, entries
         assert (api / "CANONICAL.md").read_text() == "approved write\n"
         assert (api / "CANONICAL-PATCH.md").read_text() == "approved canonical patch\n"
+        assert not (api / "FOREIGN.md").exists()
         assert (api / "BASH-APPROVED.md").read_text() == "approved shell\n"
         assert not (api / "BASH-DENIED.md").exists()
         print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")

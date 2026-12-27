@@ -99,6 +99,25 @@ test "grants: role matrix keeps exact ordinary tool names and drops unsupported 
     assert rg_unique_globals(verify.tools.view_of())
 }
 
+test "grants: Verify keeps the candidate scan when CodeDB is absent" {
+    let scan_only = role_grant_with_code_db(
+        rg_binding(.Verify, ["project-a"], .None, true, true),
+        3000u64,
+        false,
+    )
+    assert scan_only.tools.len() == 4u64
+    for name in verify_scan_tool_names() {
+        assert scan_only.tools.contains(name.clone())
+    }
+    assert !scan_only.tools.contains("codedb.context")
+    assert !scan_only.tools.contains("codedb.symbol")
+    assert !scan_only.tools.contains("bash")
+    assert !scan_only.tools.contains("workspace.write_text")
+    assert !scan_only.tools.contains("read_skill")
+    assert !scan_only.tools.contains("manage_script")
+    assert rg_unique_globals(scan_only.tools.view_of())
+}
+
 test "grants: optional skills and script control follow flags and role eligibility" {
     for role in [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker] {
         let generation: Option<u64> = if role == .Worker { .Some(0u64) } else { .None }

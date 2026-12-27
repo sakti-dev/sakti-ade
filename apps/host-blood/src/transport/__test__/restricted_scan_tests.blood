@@ -1,0 +1,241 @@
+namespace host_blood
+
+// Restricted Worker scan dispatch over a real [[Scan.Host]] layer and a
+// disposable worktree. The fake PermissionGate proves scan reads never ask for
+// consent, while the fake Access binds the Host-issued Project and attempt.
+
+priv const RS_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const RS_OTHER: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const RS_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const RS_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn rs_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: RS_MISSION,
+        attempt_id: RS_ATTEMPT,
+    }
+}
+
+priv fn rs_run() -> host_blood.workers.PermissionRun {
+    host_blood.workers.PermissionRun {
+        mission_id: RS_MISSION,
+        build_id: "build-scan",
+        slice_id: "slice-scan",
+        attempt_id: RS_ATTEMPT,
+        generation: 0u64,
+        project_id: RS_PROJECT,
+        mode: .AskForApproval,
+    }
+}
+
+priv layer RsGate: host_blood.workers.PermissionGate {
+    fn live(_run: host_blood.workers.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
+        true
+    }
+
+    fn open_permission(
+        _run: host_blood.workers.PermissionRun,
+        permission_id: str,
+        _action: host_blood.workers.PermissionAction,
+    ) -> host_blood.workers.PermissionView fails { host_blood.missions.delivery.Error } {
+        host_blood.workers.PermissionView {
+            permission_id: permission_id.clone(),
+            attempt_id: "",
+            generation: 0u64,
+            project_id: "",
+            tool: "",
+            path: "",
+            status: .Pending,
+        }
+    }
+
+    fn consume_permission(
+        _run: host_blood.workers.PermissionRun,
+        _permission_id: str,
+        _action: host_blood.workers.PermissionAction,
+    ) -> host_blood.workers.PermissionStatus fails { host_blood.missions.delivery.Error } {
+        .Allowed
+    }
+}
+
+priv layer RsAccess(root: str): host_blood.toolkits.workspace.Access {
+    fn mount(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if scope.mission_id != RS_MISSION || scope.attempt_id != RS_ATTEMPT {
+            fail .StaleAttempt
+        }
+        if project_id != RS_PROJECT {
+            fail .UnknownProject
+        }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: root.clone(),
+            can_write: true,
+        }
+    }
+}
+
+priv fn rs_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir.clone(), name.clone())
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+priv fn rs_invoke(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    run: host_blood.workers.PermissionRun,
+    root: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
+    provide {
+        RsAccess(root),
+        host_blood.toolkits.workspace.ProjectNames.Omitted,
+        host_blood.toolkits.workspace.Files.Host,
+        host_blood.toolkits.workspace.Scan.Host,
+        RsGate,
+        RestrictedWorkspaceTools(run),
+    } {
+        host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+    }
+}
+
+priv fn rs_read(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolkits.workspace.ScanRead {
+    std.json.decode<host_blood.toolkits.workspace.ScanRead>(reply.result_json)
+        ?? host_blood.toolkits.workspace.ScanRead { path: "" }
+}
+
+priv fn rs_ls(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolkits.workspace.ScanLs {
+    std.json.decode<host_blood.toolkits.workspace.ScanLs>(reply.result_json)
+        ?? host_blood.toolkits.workspace.ScanLs { entries: [], truncated: true }
+}
+
+priv fn rs_find(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolkits.workspace.ScanFind {
+    std.json.decode<host_blood.toolkits.workspace.ScanFind>(reply.result_json)
+        ?? host_blood.toolkits.workspace.ScanFind { files: [], truncated: true }
+}
+
+priv fn rs_grep(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolkits.workspace.ScanGrep {
+    std.json.decode<host_blood.toolkits.workspace.ScanGrep>(reply.result_json)
+        ?? host_blood.toolkits.workspace.ScanGrep { matches: [], total_shown: 0u64, truncated: true }
+}
+
+test "restricted scan: bound Project serves anchored read, ls, find and grep" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-rs-scan")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let src = std.path.join(root.clone(), "src")
+        std.sys.Fs.make_dir_all(src.clone())?
+        rs_write(src, "a.txt", "alpha\nbeta\nneedle\n")?
+        let scope = rs_scope()
+        let run = rs_run()
+
+        let anchored_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64, name: "read", args_json: "{\"path\":\"src/a.txt\"}",
+        }, run.clone(), root.clone())
+        assert anchored_reply.ok
+        let anchored = rs_read(anchored_reply)
+        assert anchored.content.is_some()
+        assert anchored.tag.is_some()
+        assert anchored.anchored_content.is_some()
+
+        let raw_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64, name: "read", args_json: "{\"path\":\"src/a.txt\",\"format\":\"raw\"}",
+        }, run.clone(), root.clone())
+        assert raw_reply.ok
+        let raw = rs_read(raw_reply)
+        assert raw.tag.is_none()
+        assert raw.anchored_content.is_none()
+        assert raw.content is .Some("alpha\nbeta\nneedle")
+
+        let ls_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 3u64, name: "ls", args_json: "{\"path\":\".\"}",
+        }, run.clone(), root.clone())
+        assert ls_reply.ok
+        let ls = rs_ls(ls_reply)
+        assert ls.entries.len() == 1u64
+        assert ls.entries[0u64].name == "src"
+        assert ls.entries[0u64].kind == "dir"
+
+        let find_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 4u64, name: "find",
+            args_json: "{\"project\":\"${RS_PROJECT}\",\"path\":\".\",\"pattern\":\"**/*.txt\"}",
+        }, run.clone(), root.clone())
+        assert find_reply.ok
+        let find = rs_find(find_reply)
+        assert find.files == ["src/a.txt"]
+
+        let grep_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 5u64, name: "grep",
+            args_json: "{\"path\":\".\",\"pattern\":\"needle\"}",
+        }, run.clone(), root.clone())
+        assert grep_reply.ok
+        let grep = rs_grep(grep_reply)
+        assert grep.total_shown == 1u64
+        assert grep.matches[0u64].path == "src/a.txt"
+        assert grep.matches[0u64].line == 3u64
+        assert grep.matches[0u64].text == "needle"
+    }
+}
+
+test "restricted scan: foreign and malformed requests are refused before Scan" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-rs-refuse")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let src = std.path.join(root.clone(), "src")
+        std.sys.Fs.make_dir_all(src.clone())?
+        rs_write(src, "a.txt", "alpha\nneedle\n")?
+        let scope = rs_scope()
+        let run = rs_run()
+
+        let foreign = [
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 10u64, name: "read",
+                args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\"src/a.txt\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 11u64, name: "ls",
+                args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\".\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 12u64, name: "find",
+                args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 13u64, name: "grep",
+                args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\".\",\"pattern\":\"needle\"}",
+            },
+        ]
+        for call in foreign {
+            let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
+            assert !reply.ok
+            assert reply.result_json == "{\"code\":\"forbidden\"}"
+        }
+
+        let malformed = [
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 20u64, name: "read",
+                args_json: "{\"path\":\"src/a.txt\",\"permission_id\":\"forged\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 21u64, name: "ls",
+                args_json: "{\"path\":\".\",\"limit\":1,\"extra\":true}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 22u64, name: "find",
+                args_json: "{\"path\":\".\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 23u64, name: "grep",
+                args_json: "{\"path\":\".\",\"pattern\":1}",
+            },
+        ]
+        for call in malformed {
+            let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
+            assert !reply.ok
+            assert reply.result_json == "{\"code\":\"invalid_path\"}"
+        }
+    }
+}

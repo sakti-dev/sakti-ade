@@ -716,3 +716,118 @@ test "structured edit and patch require strict canonical actions before consent"
         assert writes(sink) == 1u64
     }
 }
+
+test "scan reads are allowed without consent and malformed or foreign requests stay downstream-free in both restricted modes" {
+    let modes = [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits]
+    for mode in modes {
+        let run = run_with(mode)
+        let scope = scope_for(run)
+        let gate = gate_cell()
+        let sink = sink_cell()
+        let access = access_cell()
+        defer std.sync.Shared.release_mutex(move gate)
+        defer std.sync.Shared.release_mutex(move sink)
+        defer std.sync.Shared.release_mutex(move access)
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+            let allowed = [
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 10u64, name: "read",
+                    args_json: "{\"project\":\"project\",\"path\":\"src/a.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 11u64, name: "read",
+                    args_json: "{\"path\":\"src/a.txt\",\"format\":\"anchored\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 12u64, name: "ls",
+                    args_json: "{\"path\":\".\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 13u64, name: "find",
+                    args_json: "{\"project\":\"project\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 14u64, name: "grep",
+                    args_json: "{\"path\":\".\",\"pattern\":\"needle\",\"glob\":\"*.txt\",\"literal\":false,\"ignore_case\":true,\"context\":2,\"limit\":10}",
+                },
+            ]
+            for call in allowed {
+                let reply = invoke_guarded(run, HostPermission.New { permission_id: "perm-unused" }, scope, call)
+                assert reply.ok
+            }
+            assert reads(sink) == 5u64
+            assert writes(sink) == 0u64
+            assert opened(gate) == 0u64
+            assert consumed(gate) == 0u64
+            assert checks(access) >= 5u64
+
+            let refused = [
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 20u64, name: "read",
+                    args_json: "{\"project\":\"other\",\"path\":\"src/a.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 21u64, name: "ls",
+                    args_json: "{\"project\":\"other\",\"path\":\".\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 22u64, name: "find",
+                    args_json: "{\"project\":\"other\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 23u64, name: "grep",
+                    args_json: "{\"project\":\"other\",\"path\":\".\",\"pattern\":\"needle\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 24u64, name: "ls",
+                    args_json: "{\"path\":\".\",\"limit\":1,\"permission_id\":\"forged\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 25u64, name: "find",
+                    args_json: "{\"path\":\".\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 26u64, name: "grep",
+                    args_json: "{\"path\":\"../a.txt\",\"pattern\":\"needle\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 27u64, name: "ls",
+                    args_json: "{\"path\":\"a/../b\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 28u64, name: "read",
+                    args_json: "{\"path\":\"src/a.txt\",\"offset\":0}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 29u64, name: "read",
+                    args_json: "{\"path\":\"src/a.txt\",\"format\":\"html\"}",
+                },
+            ]
+            let before = calls(sink)
+            for call in refused {
+                let reply = invoke_guarded(run, HostPermission.New { permission_id: "perm-unused" }, scope, call)
+                assert !reply.ok
+                assert reply.result_json == "{\"code\":\"invalid_request\"}"
+            }
+            assert calls(sink) == before
+            assert opened(gate) == 0u64
+            assert consumed(gate) == 0u64
+
+            let wrong_scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: run.mission_id.clone(),
+                attempt_id: "attempt-old",
+            }
+            let stale = invoke_guarded(
+                run,
+                HostPermission.New { permission_id: "perm-unused" },
+                wrong_scope,
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 30u64, name: "ls",
+                    args_json: "{\"path\":\".\"}",
+                },
+            )
+            assert stale.result_json == "{\"code\":\"stale_attempt\"}"
+            assert calls(sink) == before
+        }
+    }
+}

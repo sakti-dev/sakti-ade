@@ -124,11 +124,13 @@ entries record their results at the time of the wave.
     Extend Worker anchored `read` and `hashline_edit` to the other Rust
     write-capable roles. Compare parser normalization, exact diff output,
     and edge cases in anchor relocation and snapshot provenance.
-    Check canonical `edit` and `write` Project selector parity and diff
-    tie-breaking. Finish [canonical apply_patch](briefs/canonical-patch/apply-patch.md)
+    Extend canonical mutation selectors beyond single-grant Workers and
+    check diff tie-breaking. Finish [canonical apply_patch](briefs/canonical-patch/apply-patch.md)
     parity for repeated-line diff tie-breaks and large inputs that exceed
     the Blood diff matrix budget. Verify the remaining Rust role bindings.
-    Finish Rust regex syntax rejection, engine limits, and truncation parity.
+    Worker scan covers Full Access and Restricted modes. Compare Rust's
+    scan selectors, allowed paths, and argument defaults. Finish regex
+    engine limits, Unicode tables, repeat behavior, and truncation parity.
     Compare pinned Git exposure with Rust's read-only Bash view and Verify's
     read-only scan grant. Port `web_fetch` and its bounded response and overflow behavior.
     For Bash, verify descriptor-pinned Worktree admission, link

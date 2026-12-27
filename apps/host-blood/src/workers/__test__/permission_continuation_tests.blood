@@ -149,6 +149,18 @@ priv fn cp_set_generation(path: str, generation: u64) needs { std.sys.Fs } fails
     )?
 }
 
+priv fn cp_set_mode(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_permission_modes SET mode=? WHERE mission_id=?",
+        [
+            bsqlite.OwnedVal.text(mode),
+            bsqlite.OwnedVal.text(CP_MISSION),
+        ],
+    )?
+}
+
 priv fn cp_run(generation: u64) -> PermissionRun {
     PermissionRun {
         mission_id: CP_MISSION,
@@ -483,6 +495,62 @@ test "continuation: structured edit stale consent and changed arguments cannot m
             let exact = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
             assert exact.ok
             assert cp_file(target.clone()) == "Old\n"
+        }
+    }
+}
+
+test "continuation: scan reads need no permission row in both restricted modes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-scan-continuation")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let modes = [
+            host_blood.missions.delivery.PermissionMode.AskForApproval,
+            host_blood.missions.delivery.PermissionMode.AcceptEdits,
+        ]
+        let labels = ["ask_for_approval", "accept_edits"]
+        for i in 0..modes.len() {
+            let db_path = std.path.join(tmp.path(), "host-${i}.sqlite3")
+            cp_seed(db_path.clone())?
+            cp_set_mode(db_path.clone(), labels[i])?
+            let run = host_blood.workers.PermissionRun {
+                mission_id: CP_MISSION,
+                build_id: CP_BUILD,
+                slice_id: CP_SLICE,
+                attempt_id: CP_ATTEMPT,
+                generation: 0u64,
+                project_id: CP_PROJECT,
+                mode: modes[i],
+            }
+            let scope = cp_scope()
+            let effects = cp_effects()
+            defer std.sync.Shared.release_mutex(move effects)
+            provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run) } {
+                let calls = [
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 10u64, name: "read",
+                        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\"src/a.txt\"}",
+                    },
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 11u64, name: "ls",
+                        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\".\"}",
+                    },
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 12u64, name: "find",
+                        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+                    },
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 13u64, name: "grep",
+                        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\".\",\"pattern\":\"needle\"}",
+                    },
+                ]
+                for call in calls {
+                    let reply = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+                    assert reply.ok
+                    assert cp_writes(effects) == 0u64
+                }
+                assert cp_calls(effects) == 4u64
+                assert host_blood.workers.list_permissions(db_path, CP_MISSION, CP_ATTEMPT)?.len() == 0
+            }
         }
     }
 }

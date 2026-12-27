@@ -52,7 +52,7 @@ priv const TEXT_LIMIT: u64 = 4096u64
 /// request JSON follows, so no field of the supplied input is ever presented as
 /// prose written by the Host.
 priv const REVIEW_INSTRUCTIONS: str = """
-You are the read-only Verify reviewer. Judge the supplied patch against the approved specification. When present, merge_candidate is the exact commit to deliver and target_commit is the base of the patch. Do not edit files and do not call tools. Do not repeat secrets, credentials, or environment values.
+You are the read-only Verify reviewer. Judge the supplied patch against the approved specification. When present, merge_candidate is the exact commit to deliver and target_commit is the base of the patch. Do not edit files. Do not repeat secrets, credentials, or environment values.
 
 Reply with exactly one JSON object, no prose and no Markdown fence:
 {"verdict":"passed","summary":"why the patch satisfies the specification"}
@@ -99,22 +99,24 @@ priv struct ReviewRequest {
 }
 
 /// The managed read-only reviewer without Code Mode tools. This is the
-/// fallback whenever the pinned CodeDB scanner is not configured.
+/// fallback whenever the Code Mode helper is not configured.
 pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock } {
     fn review(input: Input) -> Verdict {
         review_turn(input)
     }
 }
 
-/// The managed read-only reviewer with the Verify role's read-only CodeDB
-/// tools bound to the exact combined candidate selected by delivery.
+/// The managed read-only reviewer with the Verify role's pinned candidate scan
+/// and, when configured, read-only CodeDB tools bound to the exact combined
+/// candidate selected by delivery.
 ///
 /// The caller supplies the Host data root and the Code Mode helper binary;
 /// none of them comes from the provider. The target branch and combined
 /// candidate are the Host-issued fields `prepare_review` pinned on the input.
 /// The grant is read-only and names only the Build's single Project and
-/// delivery candidate. When the pinned scanner is absent this layer falls back
-/// to the tool-free [[Reviewer.Acp]] behavior.
+/// delivery candidate. Without a CodeDB scanner the same runtime still binds
+/// the candidate scan tools; an absent or empty helper keeps the tool-free
+/// [[Reviewer.Acp]] behavior.
 pub layer Reviewer.Tools(data_root: str, helper: str): Reviewer needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
@@ -123,8 +125,7 @@ pub layer Reviewer.Tools(data_root: str, helper: str): Reviewer needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
 } {
     fn review(input: Input) -> Verdict {
-        let scanner = host_blood.toolkits.codemode.scanner_from_env() ?? return review_turn(input)
-        if scanner.is_empty() { return review_turn(input) }
+        if helper.is_empty() { return review_turn(input) }
         let .Some(target_branch) = input.target_branch else {
             return .Blocked { code: "candidate_unavailable" }
         }
@@ -136,6 +137,7 @@ pub layer Reviewer.Tools(data_root: str, helper: str): Reviewer needs {
             mission_id: input.build.mission_id.clone(),
             attempt_id: input.build.build_id.clone(),
         }
+        let code_db_available = verify_code_db_available()
         provide {
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
@@ -143,7 +145,7 @@ pub layer Reviewer.Tools(data_root: str, helper: str): Reviewer needs {
             host_blood.toolkits.codemode.NoCancellation,
             host_blood.agents.Granted,
         } {
-            review_turn_tools(input, scope)
+            review_turn_tools(input, scope, code_db_available)
         }
     }
 }
@@ -174,10 +176,21 @@ pub fn single_review_pin(input: Input, target_branch: str) -> Option<host_blood.
 /// The Verify turn grants read-only tools over the combined candidate.
 priv const REVIEW_TOOL_TIMEOUT_MS: u64 = 30_000u64
 
-priv const REVIEW_TOOLS_NOTE: str = """
+priv const REVIEW_TOOL_FREE_NOTE: str = "\n\nNo tools are bound for this turn. Do not call tools."
+
+priv const REVIEW_CODE_DB_TOOLS_NOTE: str = """
 
 Read-only CodeDB tools and Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes and shell commands are unavailable.
 """
+
+priv const REVIEW_SCAN_TOOLS_NOTE: str = """
+
+Read-only Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes and shell commands are unavailable.
+"""
+
+priv fn review_tools_note(code_db_available: bool) -> str {
+    if code_db_available { REVIEW_CODE_DB_TOOLS_NOTE } else { REVIEW_SCAN_TOOLS_NOTE }
+}
 
 /// Start one tool-free ACP turn, accumulate its bounded text, then judge it.
 ///
@@ -188,7 +201,7 @@ priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, 
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
         effective_selection: host_blood.agents.managed_default(),
-        text: review_prompt(input),
+        text: "${review_prompt(input)}${REVIEW_TOOL_FREE_NOTE}",
         history: [],
         tool_binding: .None,
     }
@@ -225,6 +238,7 @@ priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, 
 priv fn review_turn_tools(
     input: Input,
     scope: host_blood.toolkits.codemode.RunScope,
+    code_db_available: bool,
 ) -> Verdict needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
@@ -241,11 +255,11 @@ priv fn review_turn_tools(
         allow_skills: false,
     }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Verify)
-    let grant = host_blood.toolkits.codemode.role_grant(binding, REVIEW_TOOL_TIMEOUT_MS)
+    let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, REVIEW_TOOL_TIMEOUT_MS, code_db_available)
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
         effective_selection: host_blood.agents.managed_default(),
-        text: "${review_prompt(input)}${REVIEW_TOOLS_NOTE}",
+        text: "${review_prompt(input)}${review_tools_note(code_db_available)}",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     }

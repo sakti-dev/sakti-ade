@@ -1357,3 +1357,24 @@ in-place starter. The parent owns the integrated E2E.
   Remaining regex parity
   cases include syntax the Rust parser rejects, engine size limits, Unicode
   table differences, and exact serialized-byte truncation.
+
+- The [Workspace grant wave](briefs/workspace-grants/README.md) is verified.
+  The checked starter covers shared Worker scan dispatch, single-Project
+  selector matching, regex group-prefix validation, and a Verify scan
+  catalog independent of CodeDB. Parent fixtures now exercise both scanner
+  configurations, Restricted Worker reads, and canonical Project selectors.
+  All four changes are wired into their Host entry points. Restricted
+  admission checks a canonical mutation's selector before an approval
+  can open, and preserves the previous request encoding when the
+  selector is omitted. `blood check`, 88 focused tests, the CodeDB
+  discovery JSON regression test, and the shared library build passed.
+  `plan_to_delivery.py --toolkits` passed with CodeDB configured after
+  fixing malformed JSON in its discovery schema. It also passed with
+  `SAKTI_CODEDB_BIN` unset, with Verify scan active and CodeDB absent
+  from the grant. `--restricted-single`
+  passed with scan calls from fake ACP, scoped Project selectors,
+  existing approval counts and crash, resume, and Merge coverage.
+  Intermediate runs reported `required_skill_unavailable` before the
+  reviewer opened and `integration_unavailable` on a slice before Verify.
+  Both scenarios passed on fresh disposable databases without an
+  integration or skill change.

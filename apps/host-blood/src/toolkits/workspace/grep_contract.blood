@@ -4,3 +4,195 @@ namespace host_blood.toolkits.workspace
 pub fn grep_context_limit(requested: u64) -> u64 {
     std.num.min(requested, SCAN_MAX_CONTEXT)
 }
+
+/// Rust's regex crate rejects lookaround group prefixes.
+priv fn grep_lookaround_prefix(pattern: str, offset: u64) -> bool {
+    let suffix = pattern[offset..pattern.len()]
+    suffix.starts_with("(?=") || suffix.starts_with("(?!")
+        || suffix.starts_with("(?<=") || suffix.starts_with("(?<!")
+}
+
+/// Byte index just after the `>` closing a capture group name, or the pattern end.
+priv fn grep_after_capture_name(pattern: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < pattern.len && pattern.byte(i) != '>' {
+        i += 1u64
+    }
+    if i < pattern.len { i + 1u64 } else { pattern.len }
+}
+
+priv fn grep_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Reject syntax Rust's regex parser refuses but the pinned Blood engine reads
+/// differently: lookaround groups and numeric backreferences. Escapes, nested
+/// character classes, inline flags and `(?x)` comments decide where those
+/// sequences are syntax instead of literal text.
+priv fn grep_rust_dialect_refused(pattern: str) -> bool {
+    let n: u64 = pattern.len
+    let i: u64 = 0
+    let extended: bool = false
+    let x_stack: Vec<bool> = Vec.new()
+    // Per open bracketed class: 0 before optional `^`, 1 after `^` before any
+    // item, 2 once an item was read (so `[]...]` and `[^]...]` keep the first
+    // `]` literal as Rust does).
+    let cls_state: Vec<u8> = Vec.new()
+    while i < n {
+        let b: u8 = pattern.byte(i)
+        let depth: u64 = cls_state.len()
+        if depth > 0u64 {
+            let state: u8 = cls_state[depth - 1u64]
+            if b == '\\' {
+                if i + 1u64 < n {
+                    let esc: u8 = pattern.byte(i + 1u64)
+                    if esc >= '0' && esc <= '9' { return true }
+                    cls_state[depth - 1u64] = 2u8
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+                continue
+            }
+            if extended && grep_is_space_byte(b) {
+                i += 1u64
+                continue
+            }
+            if extended && b == '#' {
+                i += 1u64
+                while i < n && pattern.byte(i) != '\n' { i += 1u64 }
+                if i < n { i += 1u64 }
+                continue
+            }
+            if b == '[' {
+                cls_state[depth - 1u64] = 2u8
+                cls_state.push(0u8)
+                i += 1u64
+                continue
+            }
+            if state == 0u8 && b == '^' {
+                cls_state[depth - 1u64] = 1u8
+                i += 1u64
+                continue
+            }
+            if state <= 1u8 && b == ']' {
+                cls_state[depth - 1u64] = 2u8
+                i += 1u64
+                continue
+            }
+            if b == ']' {
+                let _ = try cls_state.pop()
+                i += 1u64
+                continue
+            }
+            cls_state[depth - 1u64] = 2u8
+            i += 1u64
+            continue
+        }
+        if extended && b == '#' {
+            i += 1u64
+            while i < n && pattern.byte(i) != '\n' { i += 1u64 }
+            if i < n { i += 1u64 }
+            continue
+        }
+        if b == '\\' {
+            if i + 1u64 < n {
+                let esc: u8 = pattern.byte(i + 1u64)
+                if esc >= '0' && esc <= '9' { return true }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if b == '[' {
+            cls_state.push(0u8)
+            i += 1u64
+            continue
+        }
+        if b == '(' {
+            if grep_lookaround_prefix(pattern, i) { return true }
+            let j: u64 = i + 1u64
+            if j < n && pattern.byte(j) == '?' {
+                let k: u64 = j + 1u64
+                if k < n {
+                    let c: u8 = pattern.byte(k)
+                    if c == ':' {
+                        x_stack.push(extended)
+                        i = k + 1u64
+                        continue
+                    }
+                    if c == 'P' && k + 1u64 < n && pattern.byte(k + 1u64) == '<' {
+                        x_stack.push(extended)
+                        i = grep_after_capture_name(pattern, k + 2u64)
+                        continue
+                    }
+                    if c == '<' {
+                        x_stack.push(extended)
+                        i = grep_after_capture_name(pattern, k + 1u64)
+                        continue
+                    }
+                    if c == '-' || c == 'i' || c == 'm' || c == 's' || c == 'U'
+                        || c == 'u' || c == 'R' || c == 'x' {
+                        let p: u64 = k
+                        let next_ext: bool = extended
+                        let negated: bool = false
+                        let valid: bool = true
+                        let saw: bool = false
+                        while p < n {
+                            let fc: u8 = pattern.byte(p)
+                            if fc == ':' || fc == ')' { break }
+                            if fc == '-' {
+                                if negated { valid = false; break }
+                                negated = true
+                                saw = true
+                            } else if fc == 'x' {
+                                next_ext = !negated
+                                saw = true
+                            } else if fc == 'i' || fc == 'm' || fc == 's'
+                                || fc == 'U' || fc == 'u' || fc == 'R' {
+                                saw = true
+                            } else {
+                                valid = false
+                                break
+                            }
+                            p += 1u64
+                        }
+                        if valid && saw && p < n {
+                            let close: u8 = pattern.byte(p)
+                            if close == ')' {
+                                extended = next_ext
+                                i = p + 1u64
+                                continue
+                            }
+                            if close == ':' {
+                                x_stack.push(extended)
+                                extended = next_ext
+                                i = p + 1u64
+                                continue
+                            }
+                        }
+                        x_stack.push(extended)
+                        i = k
+                        continue
+                    }
+                    x_stack.push(extended)
+                    i = k
+                    continue
+                }
+            }
+            x_stack.push(extended)
+            i += 1u64
+            continue
+        }
+        if b == ')' {
+            if (try x_stack.pop()) is .Ok(prev) {
+                extended = prev
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    false
+}

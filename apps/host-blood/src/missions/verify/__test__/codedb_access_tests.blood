@@ -369,7 +369,7 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
         VcRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        mv_review_turn_tools(input, diffs, roots, scope)
+        mv_review_turn_tools(input, diffs, roots, scope, true)
     }
     assert verdict is .Passed
     let requests = std.sync.Shared.with_mutex(cell) { state => state.requests.clone() }
@@ -390,4 +390,160 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
     assert !body.contains("bash")
     // The provider cannot widen the grant with its own script arguments.
     assert body.contains("return 1")
+}
+
+test "verify codedb: scanner availability follows non-empty Host configuration" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+        assert !verify_code_db_available()
+        std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "")
+        assert !verify_code_db_available()
+        std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "/pinned/codedb")
+        assert verify_code_db_available()
+        std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+    }
+}
+
+test "verify codedb: multi reviewer advertises scan-only grant without CodeDB" {
+    let cell = vc_turn()
+    defer std.sync.Shared.release_mutex(move cell)
+    let project = host_blood.missions.delivery.ProjectBase {
+        project_id: VC_PROJECT_A.clone(),
+        target_branch: "refs/heads/main",
+        base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+    }
+    let pin = vc_pin(
+        VC_PROJECT_A.clone(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        "cccccccccccccccccccccccccccccccccccccccc".clone(),
+        "dddddddddddddddddddddddddddddddddddddddd".clone(),
+    )
+    let input = host_blood.missions.delivery.VerifyInput {
+        graph: host_blood.missions.delivery.Graph {
+            mission_id: VC_MISSION.clone(),
+            build_id: VC_BUILD.clone(),
+            revision: 1u64,
+            projects: [project],
+            slices: [],
+        },
+        specification: "{\"markdown\":\"Check the candidate.\"}",
+        projects: [pin],
+        selection: .None,
+        workflow_context: "",
+    }
+    let diffs: Vec<host_blood.missions.work_slices.ResultDiff> = [
+        host_blood.missions.work_slices.ResultDiff {
+            paths: ["sample.rs".clone()],
+            patch: "--- a/sample.rs\n+++ b/sample.rs\n".clone(),
+        },
+    ]
+    let roots: Vec<str> = ["/private/verify/root".clone()]
+    let scope = vc_scope(VC_BUILD.clone())
+    let verdict = provide {
+        std.sys.Clock.Fixed,
+        VcAdapter(cell),
+        host_blood.agents.Granted,
+        VcRuntime,
+        host_blood.toolkits.codemode.NoCancellation,
+    } {
+        mv_review_turn_tools(input, diffs, roots, scope, false)
+    }
+    assert verdict is .Passed
+    let requests = std.sync.Shared.with_mutex(cell) { state => state.requests.clone() }
+    let replies = std.sync.Shared.with_mutex(cell) { state => state.replies.clone() }
+    assert requests.len() == 1u64
+    assert requests[0u64].tool_binding == .Some(VC_BUILD.clone())
+    assert requests[0u64].text.contains("Read-only Workspace tools")
+    assert !requests[0u64].text.contains("CodeDB tools")
+    assert replies.len() == 1u64
+    let body = replies[0u64]
+    assert body.contains(VC_MISSION)
+    assert body.contains(VC_BUILD)
+    assert body.contains("read")
+    assert body.contains("ls")
+    assert body.contains("find")
+    assert body.contains("grep")
+    assert !body.contains("codedb.context")
+    assert !body.contains("codedb.symbol")
+    assert !body.contains("workspace.write_text")
+    assert !body.contains("manage_script")
+    assert !body.contains("bash")
+}
+
+test "verify codedb: scan serves the pinned candidate without CodeDB and refuses foreign Projects" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+        assert !verify_code_db_available()
+        let tmp = std.test.TempDir.with_prefix("sakti-verify-scan")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        vc_init(repo.clone())?
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_base_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "base"])?
+        let base = vc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        vc_git(repo.clone(), ["checkout", "--quiet", "-b", "mission", base.clone()])?
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_pinned_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "mission"])?
+        let mission = vc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        vc_git(repo.clone(), ["checkout", "--quiet", "main"])?
+        let root = std.path.resolve(repo.clone())?
+        let candidate = host_blood.missions.integration.combine(root.clone(), base.clone(), mission.clone()) catch {
+            host_blood.missions.integration.CombineError.Conflict => "conflict",
+            host_blood.missions.integration.CombineError.Unavailable => "unavailable",
+        }
+        let state = std.path.join(tmp.path(), "state")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700u32)?
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [
+            vc_pin(VC_PROJECT_A.clone(), base.clone(), mission.clone(), candidate.clone(), base.clone()),
+        ]
+        let scope = vc_scope(VC_ATTEMPT.clone())
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.VcStore(VC_PROJECT_A.clone(), root.clone()),
+            VerifyCodeDbAccess(scope.clone(), pins.clone()),
+            VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
+            host_blood.toolkits.codemode.CodeDbBackend.Pinned(state),
+        } {
+            let read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64,
+                name: "read",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"path\":\"sample.rs\"}",
+            })
+            assert read.ok
+            assert read.result_json.contains("verify_pinned_marker")
+            let ls = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64,
+                name: "ls",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\"}",
+            })
+            assert ls.ok
+            assert ls.result_json.contains("sample.rs")
+            let find = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 3u64,
+                name: "find",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"pattern\":\"sample.rs\"}",
+            })
+            assert find.ok
+            assert find.result_json.contains("sample.rs")
+            let grep = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 4u64,
+                name: "grep",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"pattern\":\"verify_pinned_marker\"}",
+            })
+            assert grep.ok
+            assert grep.result_json.contains("verify_pinned_marker")
+            let foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                call_id: 5u64,
+                name: "read",
+                args_json: "{\"project\":\"${VC_PROJECT_B}\",\"path\":\"sample.rs\"}",
+            })
+            assert !foreign.ok
+            assert foreign.result_json.contains("forbidden")
+        }
+    }
 }

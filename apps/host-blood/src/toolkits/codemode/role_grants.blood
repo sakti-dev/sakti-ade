@@ -48,6 +48,26 @@ priv fn role_has_skills(role: ToolkitRole) -> bool {
     }
 }
 
+/// The candidate scan is usable even when the optional CodeDB backend is absent.
+pub fn verify_scan_tool_names() -> Vec<str> {
+    ["read", "ls", "find", "grep"]
+}
+
+/// Read-only Verify tools for one capability set: candidate scan always, plus
+/// the indexed CodeDB model tools only when the scanner is configured.
+pub fn verify_tool_names(code_db_available: bool) -> Vec<str> {
+    let tools: Vec<str> = []
+    if code_db_available {
+        for name in model_tool_names() {
+            tools.push(name.clone())
+        }
+    }
+    for name in verify_scan_tool_names() {
+        tools.push(name.clone())
+    }
+    tools
+}
+
 /// The ordinary tools a role may reach from the shared matrix. Optional
 /// capabilities such as skills and script control are added by [[role_grant]].
 pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
@@ -69,10 +89,7 @@ pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
             tools.push("workspace.write_text")
         }
         .Verify => {
-            for name in model_tool_names() {
-                tools.push(name.clone())
-            }
-            for name in ["read", "ls", "find", "grep"] {
+            for name in verify_tool_names(true) {
                 tools.push(name.clone())
             }
         }
@@ -84,6 +101,17 @@ pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
 /// Host-constructed binding; the role matrix and optional capabilities decide
 /// the catalog, and a malformed binding produces no tools at all.
 pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
+    role_grant_with_code_db(binding, timeout_ms, true)
+}
+
+/// As [[role_grant]], with optional CodeDB availability for the Verify catalog.
+/// Other roles keep their ordinary matrix either way, and a healthy Verifier
+/// still receives both CodeDB and candidate scan tools.
+pub fn role_grant_with_code_db(
+    binding: ToolkitBinding,
+    timeout_ms: u64,
+    code_db_available: bool,
+) -> TurnGrant {
     let scope = RunScope {
         mission_id: binding.scope.mission_id.clone(),
         attempt_id: binding.scope.attempt_id.clone(),
@@ -105,7 +133,11 @@ pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
     if role == .Worker && generation is .None {
         return TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
     }
-    let tools = role_tool_names(role)
+    let tools: Vec<str> = if role == .Verify {
+        verify_tool_names(code_db_available)
+    } else {
+        role_tool_names(role)
+    }
     if allow_skills && role_has_skills(role) {
         tools.push("read_skill")
     }

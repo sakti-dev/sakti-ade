@@ -260,6 +260,9 @@ test "codedb: discovery exposes the closed model tools and wire registry" {
     assert ns.summary == "Project-local semantic index."
     assert ns.guide == .Some(CODEDB_NAMESPACE_GUIDE.clone())
     assert !ns.is_mcp
+    let catalog = Catalog { tools: model_tool_names() }
+    let wire = discovery_json(catalog, docs.view_of(), [ns.clone()])?
+    let _ = std.json.decode<std.json.Value>(wire)?
 
     assert model_tool_names().len() == 6u64
     assert operation_names().len() == 10u64

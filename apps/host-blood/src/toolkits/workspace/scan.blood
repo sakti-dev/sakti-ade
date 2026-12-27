@@ -1085,6 +1085,9 @@ priv fn scan_find_close(pattern: str, from: u64) -> Option<u64> {
 /// Compile the same grep expression for live worktrees and pinned Git trees.
 priv fn scan_grep_matcher(pattern: str, literal: bool, ignore_case: bool) -> regex.Matcher fails { Error } {
     let raw_pattern = if literal { scan_regex_escape(pattern) } else { pattern }
+    if grep_rust_dialect_refused(raw_pattern) {
+        fail .InvalidPath
+    }
     let effective: str = if ignore_case { "(?i:${raw_pattern})" } else { raw_pattern }
     regex.Matcher.compile(effective, regex.CompileOptions { budget: .Runtime }) catch {
         _ => fail .InvalidPath,

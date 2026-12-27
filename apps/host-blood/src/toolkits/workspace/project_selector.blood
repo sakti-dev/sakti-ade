@@ -1,0 +1,80 @@
+namespace host_blood.toolkits.workspace
+
+/// Validate a selector for a tool bound by the Host to one Project.
+/// The name, when available, comes from that Project's registration.
+pub fn workspace_project_matches(project_id: str, name: Option<str>, selector: Option<str>) -> bool {
+    match selector {
+        .None => true,
+        .Some(value) => value == project_id || name == .Some(value.clone()),
+    }
+}
+
+/// Refuse a selector that does not name the Host-bound Project.
+///
+/// The Host admits the candidate list for Full Access and Restricted tools
+/// before any effect or approval record. Only the bound Project is compared,
+/// so a selector can narrow the request but never widen the grant.
+pub fn workspace_project_check(
+    project_id: str,
+    name: Option<str>,
+    selector: Option<str>,
+) -> () fails { Error } {
+    if !workspace_project_matches(project_id, name, selector) {
+        fail .UnknownProject
+    }
+}
+
+/// Resolve the registered name of the one Project a tool grant is bound to.
+///
+/// Implementations return `.None` when the bound Project has no registration
+/// row. The default [[ProjectNames.Omitted]] layer keeps legacy callers that
+/// never pass a named selector free of a Store dependency; Host dispatch
+/// wires [[ProjectNames.Host]] when named selectors are accepted.
+pub service ProjectNames {
+    fn registered_name(project_id: str) -> Option<str> fails { Error }
+}
+
+/// Default layer for callers that have not wired Host project registration.
+pub layer ProjectNames.Omitted: ProjectNames {
+    fn registered_name(_project_id: str) -> Option<str> fails { Error } {
+        .None
+    }
+}
+
+/// Read the registered name from the Host's Project Store only after a
+/// selector actually needs it.
+pub layer ProjectNames.Host: ProjectNames needs { host_blood.projects.Store } {
+    fn registered_name(project_id: str) -> Option<str> fails { Error } {
+        let snapshot = host_blood.projects.Store.list() catch {
+            _ => fail .Unavailable,
+        }
+        for project in snapshot.projects.view_of() {
+            if project.project_id == project_id {
+                return .Some(project.name.clone())
+            }
+        }
+        .None
+    }
+}
+
+/// Validate an optional request selector against the bound Project.
+///
+/// A missing selector or the exact bound Project ID is accepted without
+/// touching Host state. Any other spelling resolves the bound Project's
+/// registered name once and must equal it exactly.
+pub fn validate_workspace_project(
+    project_id: str,
+    selector: Option<str>,
+) -> () needs { ProjectNames } fails { Error } {
+    let name: Option<str> = match selector.clone() {
+        .None => .None,
+        .Some(value) => {
+            if value == project_id {
+                .None
+            } else {
+                ProjectNames.registered_name(project_id.clone())?
+            }
+        },
+    }
+    workspace_project_check(project_id, name, selector)?
+}

@@ -78,6 +78,17 @@ pub struct ValidatedCall {
     pub write: bool,
 }
 
+/// Validate the bounded read/scan request before any downstream tool call.
+priv fn scan_request_valid(
+    project_id: str,
+    project: Option<str>,
+    path: str,
+) -> bool {
+    if project.is_some() && project != .Some(project_id.clone()) { return false }
+    if path == "." || path.is_empty() { return true }
+    host_blood.toolkits.workspace.relative_path(path).is_some()
+}
+
 /// Classify, prove, decide, recheck the Worker workspace scope, then invoke.
 ///
 /// `run` is Host-issued authority. Scope and provider arguments are checked
@@ -228,6 +239,30 @@ pub fn validate_guarded_call(
             }
             let path = host_blood.toolkits.workspace.relative_path(input.path.clone()) ?? return .Err("invalid_request")
             .Ok(validated_workspace_call(call, path, std.json.encode(input), false))
+        },
+        "ls" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json)
+                ?? return .Err("invalid_request")
+            if !scan_request_valid(run.project_id.clone(), input.project, input.path.clone()) {
+                return .Err("invalid_request")
+            }
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
+        },
+        "find" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json)
+                ?? return .Err("invalid_request")
+            if !scan_request_valid(run.project_id.clone(), input.project, input.path.clone()) {
+                return .Err("invalid_request")
+            }
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
+        },
+        "grep" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json)
+                ?? return .Err("invalid_request")
+            if !scan_request_valid(run.project_id.clone(), input.project, input.path.clone()) {
+                return .Err("invalid_request")
+            }
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
         },
         "hashline_edit" => {
             let input = std.json.decode<host_blood.toolkits.workspace.HashlineToolInput>(call.args_json)

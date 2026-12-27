@@ -105,7 +105,10 @@ empty. Check the reviewed proposal through the Onboarding route.
   strictly increasing sequences and the expected terminal event.
 - **ACP or helper** — check the provider reply ID, session, turn grant,
   and helper path. Distinguish provider exit, script refusal, and Host
-  timeout. When a script runs multiple Bash calls, inspect the shared
+  timeout. Include fake-provider stderr or its exception log when a
+  terminal phase records only `harness_failed`. Inspect this before
+  changing the production dispatcher or rebuilding the library.
+  When a script runs multiple Bash calls, inspect the shared
   script deadline and the enclosing turn before changing the outer E2E
   wait. A timeout test should assert the child was reaped.
 - **Replay or approval** — compare the persisted turn or revision with

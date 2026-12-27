@@ -4,6 +4,8 @@ namespace host_blood.toolkits.workspace
 @std.Json(deny_unknown_fields)
 pub struct HashlineToolInput {
     pub input: str,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -35,19 +37,48 @@ pub fn workspace_hashline_edit(
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
-    provide { HashlineWriteAdmission.Immediate } {
-        workspace_hashline_edit_with_admission(scope, project_id, args_json, mut snapshots)
+    provide { HashlineWriteAdmission.Immediate, ProjectNames.Omitted } {
+        workspace_hashline_edit_with_admission_and_project_names(scope, project_id, args_json, mut snapshots)
     }
 }
 
+/// Full-access hashline edit with Host Project registration wired for selectors.
+pub fn workspace_hashline_edit_with_project_names(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, ProjectNames, std.sys.Fs } {
+    provide { HashlineWriteAdmission.Immediate } {
+        workspace_hashline_edit_with_admission_and_project_names(scope, project_id, args_json, mut snapshots)
+    }
+}
+
+/// Restricted-entrypoint compatibility: callers that do not wire named
+/// selectors keep the legacy Omitted resolution.
 pub fn workspace_hashline_edit_with_admission(
     scope: host_blood.toolkits.codemode.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, HashlineWriteAdmission, std.sys.Fs } {
+    provide { ProjectNames.Omitted } {
+        workspace_hashline_edit_with_admission_and_project_names(scope, project_id, args_json, mut snapshots)
+    }
+}
+
+/// Restricted admission seam with Host Project registration wired for selectors.
+pub fn workspace_hashline_edit_with_admission_and_project_names(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, HashlineWriteAdmission, ProjectNames, std.sys.Fs } {
     let args = std.json.decode<HashlineToolInput>(args_json)
         ?? return hashline_tool_refused("invalid_request", "Provide a single hashline edit input.")
+    validate_workspace_project(project_id.clone(), args.project.clone()) catch {
+        error => return hashline_tool_refused(Error.code(error), Error.message(error)),
+    }
     let result = apply_workspace_hashline(scope, project_id, args.input, mut snapshots) catch {
         error => return hashline_tool_refused(Error.code(error), Error.message(error)),
     }

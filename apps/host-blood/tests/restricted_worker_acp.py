@@ -20,6 +20,7 @@ def prompt(params):
     transport = params["_meta"]["saktiTools"]
     text = json.dumps(params)
     project = re.search(r"Project ID: ([a-f0-9-]+)", text)[1]
+    check_scan(transport, project)
     desktop = "(desktop-slice)" in text
     if desktop:
         assert write(transport, project, "DENIED.md") == "denied"
@@ -39,9 +40,15 @@ def prompt(params):
         edit_text = f"[RESULT.md#{page['tag']}]\nPUT 1.=1:\n+approved hashline edit"
         assert mutate(transport, "hashline_edit", {"input": edit_text}) == "written"
         assert mutate(transport, "edit", {
-            "path": path, "oldText": "approved hashline edit", "newText": "approved canonical edit",
+            "project": project, "path": path, "oldText": "approved hashline edit", "newText": "approved canonical edit",
         }) == "written"
-        assert mutate(transport, "write", {"path": "CANONICAL.md", "content": "approved write\n"}) == "written"
+        foreign = {"project": "foreign", "path": "FOREIGN.md", "content": "denied"}
+        denied = call_code(
+            transport, "try { await write(" + json.dumps(foreign) + "); return 'written'; }"
+            "catch (error) { return String(error); }",
+        )
+        assert "invalid_request" in denied or "forbidden" in denied or "unknown_project" in denied, denied
+        assert mutate(transport, "write", {"project": project, "path": "CANONICAL.md", "content": "approved write\n"}) == "written"
         canonical_patch = "*** Begin Patch\n*** Add File: CANONICAL-PATCH.md\n+approved canonical patch\n*** End Patch"
         assert mutate(transport, "apply_patch", {"input": canonical_patch}) == "written"
         patch = (
@@ -53,6 +60,26 @@ def prompt(params):
         assert mutate(transport, "workspace_apply_patch", {"project": project, "patch": patch}) == "written"
         assert mutate(transport, "bash", {"command": "printf denied > BASH-DENIED.md"}) == "denied"
         assert mutate(transport, "bash", {"command": "printf 'approved shell\\n' > BASH-APPROVED.md"}) == "written"
+
+
+def check_scan(transport, project):
+    code = (
+        "const project = " + json.dumps(project) + ";"
+        "const files = await find({project,pattern:'README.md'});"
+        "if (!files.files.includes('README.md')) throw Error('missing README');"
+        "const directory = await ls({});"
+        "if (!directory.entries.some(e => e.name === 'README.md')) throw Error('missing directory entry');"
+        "const result = await grep({path:'README.md',pattern:'.+'});"
+        "if (!result.matches.length) throw Error('missing grep match');"
+        "for (const name of ['ls','find','grep']) {"
+        "  let refused = false;"
+        "  const args = name === 'ls' ? {project:'foreign'} : {project:'foreign', pattern:'README.md'};"
+        "  try { await tool_call({name,arguments:args}); } catch (_) { refused = true; }"
+        "  if (!refused) throw Error('foreign Project admitted');"
+        "}"
+        "return true;"
+    )
+    assert json.loads(call_code(transport, code)) is True
 
 
 def write(transport, project, path):

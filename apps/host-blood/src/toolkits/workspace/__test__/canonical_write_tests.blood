@@ -20,6 +20,12 @@ priv layer Access.CwFixed(root: str, can_write: bool): Access {
     }
 }
 
+priv layer ProjectNames.CwFixed: ProjectNames {
+    fn registered_name(project_id: str) -> Option<str> fails { Error } {
+        if project_id == CW_PROJECT { .Some("Bound Project".clone()) } else { .None }
+    }
+}
+
 priv fn cw_write(
     root: str,
     can_write: bool,
@@ -27,7 +33,7 @@ priv fn cw_write(
     content: str,
 ) -> Result<CanonicalWriteReply, Error> needs { std.sys.Fs } {
     let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
-    provide { Access.CwFixed(root, can_write) } {
+    provide { Access.CwFixed(root, can_write), ProjectNames.CwFixed } {
         try canonical_write(
             cw_scope(), CW_PROJECT,
             CanonicalWriteArgs { path: path.clone(), content: content.clone() },
@@ -42,7 +48,7 @@ priv fn cw_reply_json(
     content: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
     let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
-    provide { Access.CwFixed(root, true) } {
+    provide { Access.CwFixed(root, true), ProjectNames.CwFixed } {
         workspace_canonical_write(
             cw_scope(), CW_PROJECT,
             std.json.encode(CanonicalWriteArgs { path: path.clone(), content: content.clone() }),
@@ -167,7 +173,7 @@ test "canonical write: success records normalized text as the current hashline s
     let root: str = dir.path()
     let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
     let result: Result<CanonicalWriteReply, Error> = provide {
-        Access.CwFixed(root.clone(), true),
+        Access.CwFixed(root.clone(), true), ProjectNames.CwFixed,
     } {
         try canonical_write(
             cw_scope(), CW_PROJECT,
@@ -190,7 +196,7 @@ test "canonical write: success records normalized text as the current hashline s
 
     // A refused write does not record a snapshot.
     let refused: Result<CanonicalWriteReply, Error> = provide {
-        Access.CwFixed(root.clone(), false),
+        Access.CwFixed(root.clone(), false), ProjectNames.CwFixed,
     } {
         try canonical_write(
             cw_scope(), CW_PROJECT,
