@@ -1,0 +1,189 @@
+namespace host_blood.missions.verify
+
+// Pinned Verify evidence at its public boundary over real disposable Git
+// repositories. No fixture stands in for Git: the tests create an exact target
+// and candidate, move and dirty the live checkout afterwards, and compare the
+// encoded commit and target-relative diff the dispatcher receives.
+
+priv fn pe_test_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index].clone()) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn pe_test_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index].clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        return text[0..text.len() - 1u64].clone()
+    }
+    text
+}
+
+priv fn pe_test_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn pe_test_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir.clone())?
+    pe_test_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+}
+
+priv fn pe_test_commit_all(dir: str, message: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    pe_test_git(dir, ["add", "-A"])?
+    pe_test_git(dir, ["commit", "--quiet", "-m", message.clone()])?
+}
+
+test "verify pinned evidence: commit and target-relative diff ignore checkout drift and filter denied paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-verify-pinned-evidence")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        pe_test_init(repo.clone())?
+        pe_test_write(repo.clone(), "README.md", "base\n")?
+        pe_test_write(repo.clone(), "keep.txt", "keep\n")?
+        pe_test_commit_all(repo.clone(), "target commit")?
+        let target = pe_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        // Candidate parent differs from target, so target-relative evidence must
+        // span every change since the target, not just the candidate's parent.
+        pe_test_write(repo.clone(), "middle.txt", "middle\n")?
+        pe_test_commit_all(repo.clone(), "candidate parent")?
+        pe_test_write(repo.clone(), "README.md", "base\nmore\n")?
+        pe_test_write(repo.clone(), "app.rs", "pub fn marker() {}\n")?
+        pe_test_write(repo.clone(), "secret.txt", "token value\n")?
+        pe_test_commit_all(repo.clone(), "candidate commit")?
+        let candidate = pe_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        // An unrelated later commit and dirty/untracked checkout files must not
+        // change what the exact pinned target and candidate read.
+        pe_test_write(repo.clone(), "app.rs", "pub fn later() {}\n")?
+        pe_test_write(repo.clone(), "later.txt", "later\n")?
+        pe_test_commit_all(repo.clone(), "later commit")?
+        pe_test_write(repo.clone(), "README.md", "dirty checkout\n")?
+        pe_test_write(repo.clone(), "untracked.txt", "untracked\n")?
+
+        let pins = [PinnedReviewEvidence {
+            project_id: "e5555555-5555-4555-8555-555555555555",
+            project_name: "api",
+            root: repo.clone(),
+            target_commit: target.clone(),
+            candidate_commit: candidate.clone(),
+        }]
+        let commit = inspect_pinned_review_commit(pins.clone(), .None)?
+        assert commit.bytes == commit.json.len()
+        let decoded = std.json.decode<PinnedReviewCommitEvidence>(commit.json.clone())?
+        assert decoded.project_id == "e5555555-5555-4555-8555-555555555555"
+        assert decoded.oid == candidate
+        assert decoded.subject == "candidate commit"
+        assert decoded.changed_files.len() == 3u64
+        assert decoded.changed_files.contains("README.md")
+        assert decoded.changed_files.contains("app.rs")
+        assert decoded.changed_files.contains("middle.txt")
+        assert !decoded.changed_files.contains("secret.txt")
+        assert !decoded.changed_files.contains("later.txt")
+        assert !commit.json.contains("later commit")
+
+        let diff = inspect_pinned_review_diff(pins.clone(), .None, .None)?
+        let decoded_diff = std.json.decode<PinnedReviewDiffEvidence>(diff.json.clone())?
+        assert decoded_diff.base_commit == target
+        assert decoded_diff.head_commit == candidate
+        assert decoded_diff.paths.len() == 3u64
+        assert decoded_diff.paths.contains("README.md")
+        assert decoded_diff.paths.contains("app.rs")
+        assert decoded_diff.paths.contains("middle.txt")
+        assert !decoded_diff.paths.contains("secret.txt")
+        assert decoded_diff.diff.contains("marker")
+        assert !decoded_diff.diff.contains("later")
+        assert !decoded_diff.diff.contains("dirty checkout")
+        assert !decoded_diff.diff.contains("token value")
+        assert !decoded_diff.truncated
+        assert diff.bytes == decoded_diff.diff.len()
+
+        let single = inspect_pinned_review_diff(pins.clone(), .None, .Some("./app.rs".clone()))?
+        let single_decoded = std.json.decode<PinnedReviewDiffEvidence>(single.json.clone())?
+        assert single_decoded.paths.len() == 1u64
+        assert single_decoded.paths[0u64] == "app.rs"
+        assert single_decoded.diff.contains("marker")
+
+        let denied = try inspect_pinned_review_diff(pins.clone(), .None, .Some("secret.txt".clone()))
+        assert denied is .Err(.PathDenied)
+        let denied_dot = try inspect_pinned_review_diff(pins.clone(), .None, .Some("./secret.txt".clone()))
+        assert denied_dot is .Err(.PathDenied)
+
+        let empty = inspect_pinned_review_diff(pins.clone(), .None, .Some("keep.txt".clone()))?
+        let empty_decoded = std.json.decode<PinnedReviewDiffEvidence>(empty.json.clone())?
+        assert empty_decoded.paths.len() == 1u64
+        assert empty_decoded.diff == ""
+        assert !empty_decoded.truncated
+        assert empty.bytes == 0u64
+
+        let named = inspect_pinned_review_commit(pins.clone(), .Some("api".clone()))?
+        assert named.json == commit.json
+    }
+}
+
+test "verify pinned evidence: omitted and foreign selectors fail and an empty pin diff stays empty" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-verify-pinned-select")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        pe_test_init(repo.clone())?
+        pe_test_write(repo.clone(), "README.md", "base\n")?
+        pe_test_commit_all(repo.clone(), "only commit")?
+        let oid = pe_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+
+        let pins = [
+            PinnedReviewEvidence {
+                project_id: "e5555555-5555-4555-8555-555555555555",
+                project_name: "api",
+                root: repo.clone(),
+                target_commit: oid.clone(),
+                candidate_commit: oid.clone(),
+            },
+            PinnedReviewEvidence {
+                project_id: "f6666666-6666-4666-8666-666666666666",
+                project_name: "desktop",
+                root: repo.clone(),
+                target_commit: oid.clone(),
+                candidate_commit: oid.clone(),
+            },
+        ]
+        let missing_commit = try inspect_pinned_review_commit(pins.clone(), .None)
+        assert missing_commit is .Err(.ProjectRequired)
+        let missing_diff = try inspect_pinned_review_diff(pins.clone(), .None, .None)
+        assert missing_diff is .Err(.ProjectRequired)
+        let foreign_commit = try inspect_pinned_review_commit(pins.clone(), .Some("foreign".clone()))
+        assert foreign_commit is .Err(.UnknownProject)
+        let foreign_diff = try inspect_pinned_review_diff(pins.clone(), .Some("foreign".clone()), .None)
+        assert foreign_diff is .Err(.UnknownProject)
+
+        let diff = inspect_pinned_review_diff(pins.clone(), .Some("f6666666-6666-4666-8666-666666666666".clone()), .None)?
+        let decoded = std.json.decode<PinnedReviewDiffEvidence>(diff.json.clone())?
+        assert decoded.project_id == "f6666666-6666-4666-8666-666666666666"
+        assert decoded.base_commit == oid
+        assert decoded.head_commit == oid
+        assert decoded.paths.is_empty()
+        assert decoded.diff == ""
+        assert !decoded.truncated
+        assert diff.bytes == 0u64
+
+        let one = [pins[0u64].clone()]
+        let commit = inspect_pinned_review_commit(one, .None)?
+        let decoded_commit = std.json.decode<PinnedReviewCommitEvidence>(commit.json.clone())?
+        assert decoded_commit.oid == oid
+        assert decoded_commit.changed_files.is_empty()
+        assert commit.bytes == commit.json.len()
+    }
+}

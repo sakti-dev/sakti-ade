@@ -130,6 +130,8 @@ priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocument
         for tool in workspace.view_of() { declared.push(tool.clone()) }
         let leader = leader_documents_for(role)
         for tool in leader.view_of() { declared.push(tool.clone()) }
+        let verify = verify_documents()
+        for tool in verify.view_of() { declared.push(tool.clone()) }
         let matches = search(catalog, declared.view_of(), query) ?? return invalid
         let names: Vec<str> = []
         for tool in matches.view_of() { names.push(tool.name.clone()) }

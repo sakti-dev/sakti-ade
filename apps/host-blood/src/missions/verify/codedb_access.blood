@@ -184,13 +184,23 @@ pub layer VerifyCodeModeRuntime(
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
         } {
-            if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") is .Some(path) {
-                let id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
-                return host_blood.toolkits.codemode.execute_durable(
-                    helper, path, host_blood.toolkits.codemode.artifacts_data_root(), .Verify, id, script,
-                )?
-            }
-            host_blood.toolkits.codemode.execute_process(helper.clone(), script)?
+            run_verify_script(helper.clone(), script)?
         }
     }
+}
+
+priv fn run_verify_script(
+    helper: str,
+    script: host_blood.toolkits.codemode.Script,
+) -> host_blood.toolkits.codemode.Outcome needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} fails { host_blood.toolkits.codemode.RuntimeError } {
+    if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") is .Some(path) {
+        let id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        return host_blood.toolkits.codemode.execute_durable(
+            helper, path, host_blood.toolkits.codemode.artifacts_data_root(), .Verify, id, script,
+        )?
+    }
+    host_blood.toolkits.codemode.execute_process(helper, script)?
 }

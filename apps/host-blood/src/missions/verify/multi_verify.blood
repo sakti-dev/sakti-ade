@@ -147,10 +147,12 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
                 attempt_id: input.graph.build_id.clone(),
             }
             let code_db_available = verify_code_db_available()
+            let budget = std.sync.Shared.new_mutex(0u64)
+            defer std.sync.Shared.release_mutex(move budget)
             provide {
                 VerifyCodeDbAccess(scope.clone(), input.projects.clone()),
                 host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
-                VerifyCodeModeRuntime(helper.clone(), scope.clone(), input.projects.clone()),
+                VerifyLiveEvidenceRuntime(helper.clone(), scope.clone(), input.projects.clone(), live.roots.clone(), budget),
                 host_blood.toolkits.codemode.NoCancellation,
                 host_blood.agents.Granted,
             } {
@@ -565,6 +567,8 @@ priv fn mv_review_turn_tools(
     }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Verify)
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, MV_REVIEW_GRANT_TIMEOUT_MS, code_db_available)
+    grant.tools.push("verify.commit")
+    grant.tools.push("verify.diff")
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),

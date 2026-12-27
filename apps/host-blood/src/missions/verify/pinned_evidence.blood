@@ -1,0 +1,455 @@
+namespace host_blood.missions.verify
+
+/// A server-resolved Project mount and its immutable review commits.
+pub struct PinnedReviewEvidence {
+    pub project_id: str,
+    pub project_name: str,
+    pub root: str,
+    pub target_commit: str,
+    pub candidate_commit: str,
+}
+
+pub enum PinnedReviewEvidenceError {
+    ProjectRequired,
+    UnknownProject,
+    PathDenied,
+    Unavailable,
+    UnsafeEvidence,
+}
+
+/// One Verify commit inspection, encoded exactly once for the shared evidence
+/// budget. `bytes` is the amount the Rust dispatcher charges: the encoded JSON
+/// length for `verify.commit` and the bounded diff length for `verify.diff`.
+pub struct PinnedEvidenceOutput {
+    pub json: str,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct PinnedReviewCommitEvidence {
+    pub author: str,
+    pub body: str,
+    pub changed_files: Vec<str>,
+    pub date: str,
+    pub oid: str,
+    pub project_id: str,
+    pub short_oid: str,
+    pub subject: str,
+}
+
+@derive(std.Json)
+pub struct PinnedReviewDiffEvidence {
+    pub base_commit: str,
+    pub diff: str,
+    pub head_commit: str,
+    pub paths: Vec<str>,
+    pub project_id: str,
+    pub truncated: bool,
+}
+
+priv const PE_GIT_TIMEOUT_NS: u64 = 12000000000u64
+priv const PE_COMMIT_RAW_LIMIT: u64 = 65536u64
+priv const PE_CHANGED_RAW_LIMIT: u64 = 65536u64
+priv const PE_DIFF_RAW_LIMIT: u64 = 131072u64
+priv const PE_MAX_DIFF_BYTES: u64 = 65536u64
+priv const PE_CHANGED_FILES_LIMIT: u64 = 500u64
+priv const PE_CHANGED_PATHS_LIMIT: u64 = 200u64
+
+pub fn select_pinned_review_evidence(
+    pins: [PinnedReviewEvidence], project: Option<str>,
+) -> PinnedReviewEvidence fails { PinnedReviewEvidenceError } {
+    if project is .None {
+        if pins.len() == 1u64 { return pins[0u64].clone() }
+        fail .ProjectRequired
+    }
+    let key = project ?? fail .ProjectRequired
+    for pin in pins {
+        if pin.project_id == key { return pin.clone() }
+    }
+    for pin in pins {
+        if pin.project_name == key { return pin.clone() }
+    }
+    fail .UnknownProject
+}
+
+/// Inspect the exact reviewed candidate commit and its target-relative changed
+/// files. Every call resolves the selector and reads the supplied OIDs again;
+/// the live checkout may have moved or become dirty without affecting this.
+pub fn inspect_pinned_review_commit(
+    pins: [PinnedReviewEvidence], project: Option<str>,
+) -> PinnedEvidenceOutput needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} fails { PinnedReviewEvidenceError } {
+    let pin = select_pinned_review_evidence(pins, project)?
+    let args: Vec<str> = [
+        "show", "--no-patch", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b",
+        pin.candidate_commit.clone(),
+    ]
+    let raw = pe_git_pinned(pin.root.clone(), args, PE_COMMIT_RAW_LIMIT) ?? fail .Unavailable
+    let parts = pe_commit_fields(raw)
+    let oid = pe_commit_field(parts, 0u64)
+    let short_oid = pe_commit_field(parts, 1u64)
+    let author = pe_commit_field(parts, 2u64)
+    let date = pe_commit_field(parts, 3u64)
+    let subject = pe_commit_field(parts, 4u64)
+    let body = pe_commit_field(parts, 5u64)
+    let base_range = "${pin.target_commit}..${pin.candidate_commit}"
+    let changed_args: Vec<str> = [
+        "diff-tree", "--no-commit-id", "--name-only", "-r", base_range.clone(),
+    ]
+    let changed_raw: str = match pe_git_pinned(pin.root.clone(), changed_args, PE_CHANGED_RAW_LIMIT) {
+        .Some(value) => value,
+        .None => {
+            let fallback_args: Vec<str> = [
+                "diff-tree", "--no-commit-id", "--name-only", "-r", "--root",
+                pin.candidate_commit.clone(),
+            ]
+            match pe_git_pinned(pin.root.clone(), fallback_args, PE_CHANGED_RAW_LIMIT) {
+                .Some(value) => value,
+                .None => "",
+            }
+        },
+    }
+    let changed_files: Vec<str> = []
+    for line in changed_raw.lines() {
+        let path = pe_trim(line)
+        if path.is_empty() || !pe_evidence_path(path.clone()) { continue }
+        if changed_files.len() >= PE_CHANGED_FILES_LIMIT { break }
+        changed_files.push(path.clone())
+    }
+    let evidence = PinnedReviewCommitEvidence {
+        author: author,
+        body: body,
+        changed_files: changed_files,
+        date: date,
+        oid: oid,
+        project_id: pin.project_id.clone(),
+        short_oid: short_oid,
+        subject: subject,
+    }
+    let json = std.json.encode(evidence.clone())
+    if !pe_safe_text(json.clone()) { fail .UnsafeEvidence }
+    let bytes = json.len()
+    PinnedEvidenceOutput { json: json, bytes: bytes }
+}
+
+/// Inspect the target-relative diff for the exact reviewed candidate. A named
+/// path is policy checked before Git runs; the default path list comes from the
+/// two-commit name-only diff and is filtered to allowed source paths.
+pub fn inspect_pinned_review_diff(
+    pins: [PinnedReviewEvidence], project: Option<str>, path: Option<str>,
+) -> PinnedEvidenceOutput needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} fails { PinnedReviewEvidenceError } {
+    let pin = select_pinned_review_evidence(pins, project)?
+    let requested_path: Option<str> = match path {
+        .Some(raw) => {
+            let trimmed = pe_trim_start_dot_slash(raw.clone())
+            if !pe_evidence_path(trimmed.clone())
+                || trimmed.starts_with("-")
+                || trimmed.contains("..")
+            {
+                fail .PathDenied
+            }
+            .Some(trimmed)
+        },
+        .None => .None,
+    }
+    let changed_args: Vec<str> = [
+        "diff", "--name-only", pin.target_commit.clone(), pin.candidate_commit.clone(), "--",
+    ]
+    let changed_raw = pe_git_pinned(pin.root.clone(), changed_args, PE_CHANGED_RAW_LIMIT) ?? ""
+    let allowed_paths: Vec<str> = match requested_path {
+        .Some(value) => [value],
+        .None => {
+            let collected: Vec<str> = []
+            for line in changed_raw.lines() {
+                let value = pe_trim(line)
+                if value.is_empty() || !pe_evidence_path(value.clone()) { continue }
+                if collected.len() >= PE_CHANGED_PATHS_LIMIT { break }
+                collected.push(value.clone())
+            }
+            collected
+        },
+    }
+    let diff: str = if allowed_paths.is_empty() {
+        ""
+    } else {
+        let args: Vec<str> = [
+            "diff", "--no-ext-diff", pin.target_commit.clone(),
+            pin.candidate_commit.clone(), "--",
+        ]
+        for value in allowed_paths.view_of() { args.push(value.clone()) }
+        pe_git_pinned(pin.root.clone(), args, PE_DIFF_RAW_LIMIT) ?? fail .Unavailable
+    }
+    let truncated = diff.len() > PE_MAX_DIFF_BYTES
+    let bounded = if truncated {
+        let end = diff.floor_char_boundary(PE_MAX_DIFF_BYTES)
+        diff[0..end].clone()
+    } else {
+        diff.clone()
+    }
+    if !pe_safe_text(bounded.clone()) { fail .UnsafeEvidence }
+    let bytes = bounded.len()
+    let evidence = PinnedReviewDiffEvidence {
+        base_commit: pin.target_commit.clone(),
+        diff: bounded,
+        head_commit: pin.candidate_commit.clone(),
+        paths: allowed_paths,
+        project_id: pin.project_id.clone(),
+        truncated: truncated,
+    }
+    let json = std.json.encode(evidence.clone())
+    PinnedEvidenceOutput { json: json, bytes: bytes }
+}
+
+// --- Bounded Git execution ----------------------------------------------------
+
+priv fn pe_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, "git")
+        let resolved = std.path.resolve(candidate) ?? continue
+        let stat = std.sys.Fs.lstat(resolved.clone()) ?? continue
+        if stat.kind is .File { return .Some(resolved) }
+    }
+    .None
+}
+
+priv fn pe_guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotePath=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "diff.renames=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "log.showSignature=false")
+}
+
+priv fn pe_env() -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=/dev/null")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+priv fn pe_git_pinned(root: str, args: Vec<str>, limit: u64) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let .Some(program) = pe_git_program() else { return .None }
+    let cmd = std.sys.command(program)
+    pe_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for value in args.view_of() { std.sys.arg(mut cmd, value.clone()) }
+    cmd.env = .Some(pe_env())
+    std.sys.timeout(mut cmd, PE_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { return .None }
+    match try std.text.from_utf8_slice(out.stdout.view_of()) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+// --- Commit fields and line trimming -----------------------------------------
+
+priv fn pe_commit_fields(raw: str) -> Vec<str> {
+    let parts = raw.split("\u{1f}")
+    if parts.len() <= 6u64 { return parts }
+    let fields: Vec<str> = []
+    for index in 0..5u64 { fields.push(parts[index].clone()) }
+    let tail: Vec<str> = []
+    for index in 5u64..parts.len() { tail.push(parts[index].clone()) }
+    fields.push(std.text.join(tail, "\u{1f}"))
+    fields
+}
+
+priv fn pe_commit_field(parts: Vec<str>, index: u64) -> str {
+    if index >= parts.len() { return "" }
+    pe_trim(parts[index].clone())
+}
+
+priv fn pe_trim_start_dot_slash(text: str) -> str {
+    let out = text.clone()
+    loop {
+        if out.len() < 2u64 || out.byte(0u64) != 46u8 || out.byte(1u64) != 47u8 { break }
+        out = out[2u64..out.len()].clone()
+    }
+    out
+}
+
+priv fn pe_trim(text: str) -> str {
+    let scalars: Vec<u32> = []
+    for c in text.chars() {
+        let scalar: u32 = c
+        scalars.push(scalar)
+    }
+    let start = 0u64
+    while start < scalars.len() && pe_is_whitespace(scalars[start]) { start += 1u64 }
+    let end = scalars.len()
+    while end > start && pe_is_whitespace(scalars[end - 1u64]) { end -= 1u64 }
+    let out = ""
+    for index in start..end { std.text.push_scalar(mut out, scalars[index]) }
+    out
+}
+
+// --- Path policy and evidence safety -----------------------------------------
+
+priv fn pe_is_control(scalar: u32) -> bool {
+    scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32)
+}
+
+/// Unicode White_Space, matching Rust `char::is_whitespace`.
+priv fn pe_is_whitespace(scalar: u32) -> bool {
+    if scalar <= 32u32 {
+        scalar == 32u32 || (scalar >= 9u32 && scalar <= 13u32)
+    } else if scalar < 133u32 || scalar > 12288u32 {
+        false
+    } else {
+        scalar == 133u32
+            || scalar == 160u32
+            || scalar == 5760u32
+            || (scalar >= 8192u32 && scalar <= 8202u32)
+            || (scalar >= 8232u32 && scalar <= 8233u32)
+            || scalar == 8239u32
+            || scalar == 8287u32
+            || scalar == 12288u32
+    }
+}
+
+priv fn pe_ascii_lower(text: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(text).view_of() {
+        let lowered = if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+        std.text.push_scalar(mut out, lowered.to_u32())
+    }
+    out
+}
+
+priv fn pe_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = ""
+    let in_word = false
+    for c in text.chars() {
+        let scalar: u32 = c
+        if pe_is_whitespace(scalar) {
+            if in_word {
+                out.push(current.clone())
+                current.clear()
+                in_word = false
+            }
+        } else {
+            std.text.push_scalar(mut current, scalar)
+            in_word = true
+        }
+    }
+    if in_word { out.push(current.clone()) }
+    out
+}
+
+/// Rust `evidence::safe_text`: no NUL, credential markers, or userinfo URL tokens.
+priv fn pe_safe_text(text: str) -> bool {
+    let lower = pe_ascii_lower(text)
+    if lower.contains("\0") { return false }
+    let banned: Vec<str> = [
+        "-----begin ",
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "api_key:",
+        "password=",
+        "token=",
+        "sk-proj-",
+        "ghp_",
+        "file://",
+        "private_key=",
+    ]
+    for marker in banned.view_of() {
+        if lower.contains(marker.clone()) { return false }
+    }
+    for token in pe_words(lower.clone()) {
+        if token.contains("://") && token.contains("@") { return false }
+    }
+    true
+}
+
+priv fn pe_ext_of(part: str) -> str {
+    let last = -1i64
+    let index = 0u64
+    for byte in std.bytes.of_str(part.clone()).view_of() {
+        if byte == 46u8 { last = index.to_i64() }
+        index += 1u64
+    }
+    if last < 0i64 { return "" }
+    let start = last.to_u64() + 1u64
+    if start >= part.len() { return "" }
+    part[start..part.len()].clone()
+}
+
+/// Rust `evidence::allowed_path` over the lowercase path spelling.
+priv fn pe_evidence_path(path: str) -> bool {
+    if path.len() > 512u64 || path.contains("\\") || path.contains(":") { return false }
+    for scalar in path.chars() {
+        if pe_is_control(scalar) { return false }
+    }
+    if !pe_safe_text(path.clone()) { return false }
+    let lower = pe_ascii_lower(path)
+    for part in lower.split("/") {
+        if part.is_empty() || pe_trim(part.clone()) != part
+            || part.starts_with(".") || part.starts_with("~")
+            || part.starts_with("id_") || part.starts_with("auth.")
+        {
+            return false
+        }
+        let ext = pe_ext_of(part.clone())
+        let config = (ext == "ini" || ext == "cfg" || ext == "conf" || ext == "json"
+            || ext == "jsonc" || ext == "toml" || ext == "yaml" || ext == "yml"
+            || ext == "properties")
+            && (part.starts_with("config.") || part.starts_with("settings.")
+                || part.starts_with("appsettings.") || part.contains(".local."))
+        if config { return false }
+        let markers: Vec<str> = [
+            "secret", "credential", "password", "token", "api_key", "api-key", "apikey",
+            "private_key",
+        ]
+        for marker in markers.view_of() {
+            if part.contains(marker.clone()) { return false }
+        }
+        if part == "config" || part == "passwd" || part == "kubeconfig" { return false }
+        let banned_ext: Vec<str> = [
+            "env", "tfstate", "pem", "der", "key", "p8", "p12", "pfx", "kdbx", "jks",
+            "crt", "cer", "sqlite", "sqlite3", "db",
+        ]
+        for bad in banned_ext.view_of() {
+            if ext == bad { return false }
+        }
+    }
+    true
+}

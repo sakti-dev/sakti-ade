@@ -8,6 +8,15 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Multi-Project Verify now discovers and calls `verify.commit` and
+  `verify.diff` against the reviewed target and candidate. A shared
+  48 KiB budget covers these two Git tools for the reviewer turn. The
+  package check, two pinned evidence tests, library build and fake ACP
+  `plan_to_delivery.py --toolkits` passed. The Iroh scenario checks the
+  live schemas, matching candidate OIDs, the expected patch, and foreign
+  Project refusal. Single-Project wiring, budget exhaustion coverage,
+  receipt enforcement and Verify skills are still open.
+
 - Captain and Build Leader discovery now return their Rust `subagent.run`
   summaries and schemas. The durable script scope selects the declaration,
   and the active grant still filters visibility. The isolated package

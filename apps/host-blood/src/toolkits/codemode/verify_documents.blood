@@ -1,0 +1,20 @@
+namespace host_blood.toolkits.codemode
+
+pub fn verify_documents() -> Vec<ToolDeclaration> {
+    [
+        ToolDeclaration {
+            name: "verify.commit", r#namespace: .Some("verify"),
+            summary: "Inspect the pinned review commit metadata and allowed changed file list.",
+            input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[],\"properties\":{\"project\":{\"type\":\"string\"}}}",
+            output_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"project_id\",\"oid\",\"short_oid\",\"author\",\"date\",\"subject\",\"body\",\"changed_files\"],\"properties\":{\"project_id\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"short_oid\":{\"type\":\"string\"},\"author\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"changed_files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+            inline_eligible: false,
+        },
+        ToolDeclaration {
+            name: "verify.diff", r#namespace: .Some("verify"),
+            summary: "Inspect the bounded policy-filtered diff between the pinned target and mission commits.",
+            input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[],\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}",
+            output_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"project_id\",\"base_commit\",\"head_commit\",\"paths\",\"diff\",\"truncated\"],\"properties\":{\"project_id\":{\"type\":\"string\"},\"base_commit\":{\"type\":\"string\"},\"head_commit\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"diff\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}}}",
+            inline_eligible: false,
+        },
+    ]
+}

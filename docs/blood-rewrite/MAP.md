@@ -245,6 +245,19 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     `subagent.run` summaries and schemas before launching a child.
     Verify remaining namespace and declaration metadata under the actual
     role grants.
+  - [ ] Verify Code Mode domain tools. Multi-Project Verify exposes
+    `verify.commit` and `verify.diff` with pinned target/candidate
+    evidence, path and content filtering, and a shared 48 KiB budget for
+    those calls. The Toolkit Iroh case checks their declarations and
+    evidence and refuses a foreign Project. Single-Project dispatch,
+    budget integration with other evidence calls, and budget exhaustion
+    coverage remain open.
+    Require a single valid `verify.submit_verdict` after a successful
+    evidence call and publish it under the current review fence.
+    Match the Rust Verify grant and enabled-skill responses for
+    `skill.read` and `skill.list`. Blood currently exposes optional
+    CodeDB in Verify and accepts a text verdict. Verify the grant and
+    receipt changes with fake ACP over Iroh.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust
   Work Slice and Worker attempt written before handoff, including
   generation fencing and idempotent Git replay.
