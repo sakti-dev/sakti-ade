@@ -13,6 +13,14 @@ pub fn live_leader_tool_names() -> Vec<str> {
      "worker.list", "worker.status", "worker.read"]
 }
 
+/// Read-only tools for a Leader turn on a completed Mission. The same
+/// callable read and observation surfaces stay available, without any
+/// Build mutation or takeover authority.
+pub fn completed_leader_tool_names() -> Vec<str> {
+    ["workspace.read_text", "workspace.search_text", "read_skill",
+     "worker.list", "worker.status", "worker.read"]
+}
+
 /// The Host-resolved live Leader identity for one current Specify turn.
 /// Tool arguments never choose the Mission or Build.
 pub struct LiveLeaderGrant {
@@ -28,6 +36,7 @@ pub enum LeaderTurnAuthority {
     Specify,
     Recovery,
     Live { grant: LiveLeaderGrant },
+    Completed { grant: LiveLeaderGrant },
     Inactive,
 }
 
@@ -195,13 +204,35 @@ priv fn ll_classify(
     let .Some(revision) = ll_u64(stamp, 0, 5) else { return .Err(.StoreUnavailable) }
     let .Some(spec_revision) = ll_u64(stamp, 0, 6) else { return .Err(.StoreUnavailable) }
     let .Some(approved_revision) = ll_u64(stamp, 0, 7) else { return .Err(.StoreUnavailable) }
+    let current_revision = revision == spec_revision && revision == approved_revision
+    let completed = if phase == "done" {
+        true
+    } else if ll_table_exists(mut db, "blood_multi_merge_operations") {
+        let landed = db.query_params(
+            "SELECT 1 FROM blood_multi_merge_operations
+             WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(build_id.clone()),
+             bsqlite.OwnedVal.Int(revision.to_i64())],
+        ) ?? return .Err(.StoreUnavailable)
+        !landed.is_empty()
+    } else {
+        false
+    }
+    if current_revision && completed {
+        return .Ok(.Completed {
+            grant: LiveLeaderGrant {
+                mission_id: mission_id.clone(),
+                build_id: build_id,
+                turn_id: turn_id.clone(),
+            },
+        })
+    }
     let active = phase == "build"
         && build_state == "ready"
         && resume_required == 0u64
         && review_id.is_empty()
         && blocker.is_empty()
-        && revision == spec_revision
-        && revision == approved_revision
+        && current_revision
         && !ll_merge_fenced(mut db, build_id.clone())
     if !active { return .Ok(.Inactive) }
     .Ok(.Live {
@@ -233,7 +264,22 @@ pub fn current_leader_grant(
     match ll_classify(db_path, mission_id, turn_id) {
         .Ok(.Live { grant }) => .Ok(grant),
         .Ok(.Recovery) => .Err(.RecoveryReadOnly),
-        .Ok(.Specify) | .Ok(.Inactive) => .Err(.AuthorityDenied),
+        .Ok(.Specify) | .Ok(.Completed { .. }) | .Ok(.Inactive) => .Err(.AuthorityDenied),
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Resolve the read-only grant for one running Leader turn on a completed
+/// Mission. A live Build, recovery advisory turn, or inactive stamp is denied.
+pub fn completed_leader_grant(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LiveLeaderGrant, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+    match ll_classify(db_path, mission_id, turn_id) {
+        .Ok(.Completed { grant }) => .Ok(grant),
+        .Ok(.Recovery) => .Err(.RecoveryReadOnly),
+        .Ok(.Specify) | .Ok(.Live { .. }) | .Ok(.Inactive) => .Err(.AuthorityDenied),
         .Err(error) => .Err(error),
     }
 }

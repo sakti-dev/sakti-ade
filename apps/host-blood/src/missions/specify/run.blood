@@ -35,6 +35,67 @@ priv layer TurnAccess(config: MountConfig): host_blood.toolkits.workspace.Access
     }
 }
 
+/// A completed Mission keeps the saved Project worktrees readable but never
+/// writable, even through the shared Workspace Files layer.
+priv layer ReadOnlyTurnAccess(path: str, config: MountConfig): host_blood.toolkits.workspace.Access needs { std.sys.Fs, std.sys.Clock } {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if completed_leader_grant(path, scope.mission_id, scope.attempt_id).is_err() {
+            fail .StaleAttempt
+        }
+        for grant in config.mounts.view_of() {
+            if grant.project_id == project_id {
+                return host_blood.toolkits.workspace.Mount { project_id: project_id.clone(), worktree_root: grant.path.clone(), can_write: false }
+            }
+        }
+        fail .UnknownProject
+    }
+}
+
+priv fn completed_leader_tree(scope: host_blood.toolkits.codemode.RunScope, project: str) -> host_blood.toolkits.workspace.ViewRoot needs {
+    host_blood.toolkits.workspace.MissionWorkspace,
+} fails { host_blood.toolkits.workspace.Error } {
+    let member = host_blood.toolkits.workspace.MissionWorkspace.project(scope.mission_id, project) catch {
+        host_blood.toolkits.workspace.ViewError.UnknownProject => fail .UnknownProject,
+        _ => fail .Unavailable,
+    }
+    let tree = member.tree ?? fail .Unavailable
+    if tree.commit.is_none() { fail .Unavailable }
+    tree
+}
+
+priv layer CompletedLeaderFiles: host_blood.toolkits.workspace.Files needs {
+    host_blood.toolkits.workspace.MissionWorkspace, host_blood.toolkits.workspace.WorkspaceRead,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn read_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str) -> str fails { host_blood.toolkits.workspace.Error } {
+        let tree = completed_leader_tree(scope, project_id)?
+        let file = host_blood.toolkits.workspace.WorkspaceRead.preview(tree, path) catch {
+            host_blood.toolkits.workspace.ViewError.InvalidRequest => fail .InvalidPath,
+            host_blood.toolkits.workspace.ViewError.FileUnreadable => fail .NotFound,
+            _ => fail .Unavailable,
+        }
+        file.source
+    }
+    fn search_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { host_blood.toolkits.workspace.Error } {
+        if query.is_empty() || query.contains("\0") { fail .Forbidden }
+        if query.len() > host_blood.toolkits.workspace.MAX_QUERY_BYTES { fail .LimitExceeded }
+        let tree = completed_leader_tree(scope, project_id)?
+        let found = host_blood.toolkits.workspace.pinned_scan_grep(tree, "", query, .None, true, false, .None, .None)?
+        if found.truncated { fail .LimitExceeded }
+        let paths: Vec<str> = []
+        for hit in found.matches {
+            if !paths.contains(hit.path.clone()) { paths.push(hit.path.clone()) }
+        }
+        paths
+    }
+    fn write_text(_scope: host_blood.toolkits.codemode.RunScope, _project_id: str, _path: str, _previous: Option<str>, _text: str) fails { host_blood.toolkits.workspace.Error } {
+        fail .Forbidden
+    }
+    fn delete_text(_scope: host_blood.toolkits.codemode.RunScope, _project_id: str, _path: str, _previous: str) fails { host_blood.toolkits.workspace.Error } {
+        fail .Forbidden
+    }
+}
+
 @derive(std.Json)
 priv struct FileArgs {
     pub project: str,
@@ -148,6 +209,70 @@ priv layer LeaderTakeoverTools: host_blood.toolkits.codemode.ToolDispatcher need
             },
             "workspace.edit_text" | "workspace.apply_patch" => host_blood.toolkits.workspace.structured_tool(scope, call),
             _ => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call),
+        }
+    }
+}
+
+/// Completed Mission read-only dispatcher. Every call rechecks the durable
+/// completed grant, and only the explicitly read-only tools can reach a
+/// handler. Writes, Build coordination and takeover are refused here.
+priv layer CompletedLeaderTools(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    projects: Vec<str>,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    std.sys.Clock, std.sys.Fs,
+    host_blood.toolkits.workspace.Files,
+    host_blood.skills.Registry,
+    host_blood.skills.SkillInstall,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if scope.mission_id != mission_id || scope.attempt_id != turn_id {
+            return refused("stale_leader_turn")
+        }
+        let grant = match completed_leader_grant(
+            db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return refused(LiveLeaderError.code(error)),
+        }
+        if grant.mission_id != mission_id || grant.turn_id != turn_id {
+            return refused("stale_leader_turn")
+        }
+        match call.name {
+            "workspace.read_text" => {
+                let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
+                let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
+            },
+            "workspace.search_text" => {
+                let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
+                let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                ok("{\"paths\":${std.json.encode(value)}}")
+            },
+            "read_skill" => host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Specify, projects.clone(),
+            ),
+            "worker.list" | "worker.status" | "worker.read" => {
+                let value = host_blood.toolkits.worker_observation.observe(
+                    db_path.clone(), .Specify, scope.attempt_id.clone(),
+                    .Some(mission_id.clone()), [], call.name.clone(), call.args_json.clone(),
+                ) catch {
+                    _ => return refused("leader_state_unavailable"),
+                }
+                ok(value)
+            },
+            "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "hashline_edit" | "apply_patch" => refused("write_denied"),
+            "orchestration.status" | "worker.message" | "work_slice.manage" | "subagent.run" | "bash" => refused("leader_authority_denied"),
+            _ => refused("unknown_tool"),
         }
     }
 }
@@ -451,6 +576,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
             }
         },
         .Live { grant } => run_leader_job(config, job, turn, .Some(grant), .None),
+        .Completed { .. } => run_completed_leader_job(config, job, turn),
         .Recovery => run_leader_job(config, job, turn, .None, context),
         .Inactive => run_leader_job(config, job, turn, .None, .None),
     }
@@ -496,5 +622,40 @@ priv fn run_leader_job(
     } {
         let required: str = ""
         run_agent(job, turn, std.Uuid.text(id), context, required, tools)
+    }
+}
+
+/// A completed Mission keeps the Leader read-only. The grant has no Build
+/// mutations, takeover tools or subagents, and every Workspace read mount is
+/// explicitly non-writable.
+priv fn run_completed_leader_job(
+    config: RunConfig,
+    job: QueuedJob,
+    turn: TurnRecord,
+) -> Terminal needs {
+    Store, Specify, host_blood.projects.CheckoutResolver,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+} {
+    let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
+    let projects = saved_members(config.db, job.mission_id) ?? return .Failed { code: "store_unavailable" }
+    let tools: Vec<str> = completed_leader_tool_names()
+    if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
+        tools.push("web_fetch")
+    }
+    provide {
+        host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
+        host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(config.db.clone()),
+        host_blood.toolkits.workspace.WorkspaceRead.Git,
+        host_blood.toolkits.workspace.MissionWorkspace.Sqlite(config.db.clone(), config.data_dir.clone()),
+        CompletedLeaderFiles,
+        host_blood.skills.Registry.Sqlite(config.db.clone()),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(config.db.clone()),
+        CompletedLeaderTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(), projects),
+        SpecifyCancellation, host_blood.RoleWebFetchRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
+    } {
+        let required: str = ""
+        run_agent(job, turn, std.Uuid.text(id), .None, required, tools)
     }
 }

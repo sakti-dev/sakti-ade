@@ -56,6 +56,15 @@ cases. Older entries below preserve the results of each wave.
   a staging file before Iroh serves requests. It also verified that a
   committed receipt remains readable after restart and that unrelated
   files and symlink targets are preserved.
+- Completed Mission Leader admission recognizes both lifecycle Done and a
+  landed Blood multi-Project merge receipt for the current Build revision.
+  The read-only grant uses the saved Build tree instead of provisioning a
+  Specify draft. The package check, 12 focused Leader and Assessment tests,
+  and rebuilt `plan_to_delivery.py --toolkits` passed. The headless fake
+  ACP turn after merge and restart read delivered `RESULT.md`, listed
+  Workers, rejected write, takeover and subagent tools, and left HEAD
+  unchanged. Canonical scan and remaining Rust Lead Done declarations
+  stay open.
 
 ## Landed in `11809f28`
 

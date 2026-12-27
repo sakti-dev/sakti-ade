@@ -119,7 +119,7 @@ for line in sys.stdin:
                  if f"({name})" in prompt),
                 None,
             )
-            if (root / "toolkit-skill.json").exists():
+            if (root / "toolkit-skill.json").exists() and "Inspect the completed Mission" not in prompt:
                 if deliverable == "desktop-slice":
                     assert "approved workflow revision one" not in prompt, prompt
                 else:
@@ -1075,6 +1075,32 @@ return {{verified: true}};
             assert all(status != "running" for _, status in script_runs), script_runs
             assert state and json.loads(state[0]) == {"version": 1, "labels": ["draft"]}, state
             assert interrupted and interrupted[0] == "interrupted" and interrupted[1] >= 1, interrupted
+            provider.with_suffix(".js").write_text(f"""
+const project = {json.dumps(ids[0])};
+const page = await workspace_read_text({{project, path: "RESULT.md"}});
+if (page.text !== "api-slice\\n") throw Error("delivered file missing");
+const workers = await tool_call({{name:"worker.list",arguments:{{}}}});
+if (!Array.isArray(workers.workers) || workers.workers.length === 0) throw Error("missing workers");
+for (const name of ["workspace.write_text", "work_slice.manage", "subagent.run"]) {{
+    let refused = false;
+    try {{ await tool_call({{name,arguments:{{project,path:"DONE-EDIT.md",text:"denied"}}}}); }}
+    catch (_) {{ refused = true; }}
+    if (!refused) throw Error("unexpected completed Leader grant: " + name);
+}}
+return {{verified:true}};
+""")
+            completed_turn = expect(call(payload("POST", f"{prefix}/turns", {
+                "request_id": str(uuid.uuid4()), "text": "Inspect the completed Mission",
+            })), 202)
+            deadline = time.monotonic() + 40
+            while True:
+                turns = expect(call(payload("GET", f"{prefix}/conversation")), 200)["turns"]
+                row = next(turn for turn in turns if turn["turn_id"] == completed_turn["turn_id"])
+                if row["status"] == "completed":
+                    break
+                assert row["status"] in {"queued", "running"} and time.monotonic() < deadline, row
+                time.sleep(0.05)
+            assert git(home, "rev-parse", "HEAD", cwd=api) == landing_by_project[ids[0]]
             print("Toolkits Iroh passed: scoped script control, cleanup, and pinned skill receipt after restart")
         if workspace_check is not None:
             workspace_check(call, prefix, ids, (api, desktop))

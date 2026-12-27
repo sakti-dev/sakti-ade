@@ -307,3 +307,102 @@ test "live leader takeover completion seals once and hands its result to integra
         }
     }
 }
+
+test "completed Mission grants read-only Leader tools and refuses writes and takeover" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("leader-done-readonly")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        llt_seed(path)?
+        llt_exec(path.clone(), "CREATE TABLE lifecycle_merged_projects(build_id TEXT NOT NULL)")?
+        llt_exec(path.clone(), "INSERT INTO lifecycle_merged_projects(build_id) VALUES('${LL_BUILD}')")?
+        llt_exec(path.clone(), "UPDATE lifecycle_state SET phase='done' WHERE build_id='${LL_BUILD}'")?
+        let root = std.path.resolve(dir.path().clone()) ?? dir.path().clone()
+        std.sys.write_text(std.path.join(root.clone(), "README"), "pristine\n")?
+        let scope = host_blood.toolkits.codemode.RunScope {
+            mission_id: LL_MISSION, attempt_id: LL_TURN,
+        }
+        match turn_authority(path.clone(), LL_MISSION, LL_TURN) {
+            .Ok(.Completed { grant }) => {
+                assert grant.mission_id == LL_MISSION
+                assert grant.build_id == LL_BUILD
+                assert grant.turn_id == LL_TURN
+            },
+            _ => assert false,
+        }
+        match completed_leader_grant(path.clone(), LL_MISSION, LL_TURN) {
+            .Ok(grant) => {
+                assert grant.mission_id == LL_MISSION
+                assert grant.build_id == LL_BUILD
+            },
+            .Err(_) => assert false,
+        }
+        match current_leader_grant(path.clone(), LL_MISSION, LL_TURN) {
+            .Err(.AuthorityDenied) => (),
+            _ => assert false,
+        }
+        let names = completed_leader_tool_names()
+        assert names.contains("workspace.read_text".clone())
+        assert names.contains("workspace.search_text".clone())
+        assert names.contains("read_skill".clone())
+        assert names.contains("worker.list".clone())
+        assert !names.contains("workspace.write_text".clone())
+        assert !names.contains("work_slice.manage".clone())
+        assert !names.contains("worker.message".clone())
+        let mount = MountConfig {
+            mounts: [MountGrant { path: root.clone(), project_id: LL_PROJECT.clone() }],
+        }
+        provide {
+            Store.Sqlite(path.clone()),
+            ReadOnlyTurnAccess(path.clone(), mount),
+            host_blood.toolkits.workspace.Files.Host,
+            host_blood.skills.Registry.Sqlite(path.clone()),
+            host_blood.skills.SkillFs.Host,
+            host_blood.skills.PackageSource.Fixture("".clone()),
+            host_blood.skills.SkillInstall.Sqlite(path.clone()),
+            CompletedLeaderTools(
+                path.clone(), LL_MISSION, LL_TURN, [LL_PROJECT.clone()],
+            ),
+        } {
+            let read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64, name: "workspace.read_text".clone(),
+                args_json: "{\"project\":\"${LL_PROJECT}\",\"path\":\"README\"}",
+            })
+            assert read.ok
+            assert read.result_json.contains("pristine")
+            let read_only_write = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64, name: "workspace.write_text".clone(),
+                args_json: "{\"project\":\"${LL_PROJECT}\",\"path\":\"README\",\"text\":\"changed\\n\"}",
+            })
+            assert !read_only_write.ok
+            assert read_only_write.result_json.contains("write_denied")
+            let takeover = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 3u64, name: "work_slice.manage".clone(),
+                args_json: "{\"slice_id\":\"a\",\"action\":\"take_over\",\"reason\":\"reopen\"}",
+            })
+            assert !takeover.ok
+            assert takeover.result_json.contains("leader_authority_denied")
+            let status = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 4u64, name: "orchestration.status".clone(), args_json: "{}",
+            })
+            assert !status.ok
+            assert status.result_json.contains("leader_authority_denied")
+            let foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                host_blood.toolkits.codemode.RunScope {
+                    mission_id: LL_MISSION,
+                    attempt_id: "44444444-4444-4444-8444-444444444444",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 5u64, name: "worker.list".clone(), args_json: "{}",
+                },
+            )
+            assert !foreign.ok
+            assert foreign.result_json.contains("stale_leader_turn")
+        }
+        llt_exec(path.clone(), "UPDATE specify_turns SET state='cancelled' WHERE turn_id='${LL_TURN}'")?
+        match completed_leader_grant(path, LL_MISSION, LL_TURN) {
+            .Err(.StaleTurn) => (),
+            _ => assert false,
+        }
+    }
+}
