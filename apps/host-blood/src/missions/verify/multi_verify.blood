@@ -488,7 +488,7 @@ priv fn mv_review_turn(
 ) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock } {
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
-        effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
+        effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
         text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${MV_REVIEW_TOOL_FREE_NOTE}",
         history: [],
         tool_binding: .None,
@@ -567,7 +567,7 @@ priv fn mv_review_turn_tools(
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, MV_REVIEW_GRANT_TIMEOUT_MS, code_db_available)
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
-        effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
+        effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
         text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${mv_review_tools_note(code_db_available)}",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),

@@ -50,7 +50,7 @@ pub service LeaderRecoveryAuthority {
 /// exact workflow/mount authority and native Pi/Codex launcher are not ported,
 /// so those boundaries stay explicitly false.
 pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
-    host_blood.agents.Selections, host_blood.agents.PiIdentityResolver,
+    host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
 } {
     fn selection_available(
         _path: str, selection_json: str,
@@ -79,7 +79,7 @@ pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
         match try {
-            host_blood.agents.validate_pi_pre_offer(witness_json, selection_json, "leader")?
+            host_blood.harnesses.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "leader")?
         } {
             .Ok(_) => true,
             .Err(_) => false,
@@ -87,7 +87,7 @@ pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
     }
 
     fn continuation_available() -> bool {
-        host_blood.agents.pi_native_launcher_available()
+        host_blood.harnesses.providers.pi.pi_native_launcher_available()
     }
 }
 

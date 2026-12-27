@@ -1,4 +1,4 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.pi
 
 // Focused Pi executable identity checks. Fixtures are disposable synthetic
 // executables and probe JSON; no provider process or real configuration is used.
@@ -82,8 +82,8 @@ test "pi local witness resolver binds a synthetic executable and profile" {
         let runtime = pi_resolve_executable_stamp(tmp.path())?
         let profile = pi_resolve_profile_identity(.None, salt)?
         let witness = std.json.encode(PiPreOfferWitness { runtime, salt: salt.clone(), profile })
-        let selection = std.json.encode(Selection {
-            configuration: Configuration { agent_id: "pi", model: .None, options: Map.new() },
+        let selection = std.json.encode(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration { agent_id: "pi", model: .None, options: Map.new() },
             profile_id: .None,
         })
         provide { PiIdentity.Local(tmp.path()) } {

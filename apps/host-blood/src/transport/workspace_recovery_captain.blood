@@ -52,7 +52,7 @@ pub service CaptainRecoveryAuthority {
 /// authority and the native Pi launcher remain unavailable, so live
 /// continuation stays explicitly blocked.
 pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
-    host_blood.agents.Selections, host_blood.agents.PiIdentityResolver,
+    host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
 } {
     fn selection_available(
         _path: str, selection_json: str,
@@ -78,7 +78,7 @@ pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
         match try {
-            host_blood.agents.validate_pi_pre_offer(witness_json, selection_json, "captain")?
+            host_blood.harnesses.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "captain")?
         } {
             .Ok(_) => true,
             .Err(_) => false,
@@ -86,7 +86,7 @@ pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
     }
 
     fn continuation_available() -> bool {
-        host_blood.agents.pi_native_launcher_available()
+        host_blood.harnesses.providers.pi.pi_native_launcher_available()
     }
 }
 

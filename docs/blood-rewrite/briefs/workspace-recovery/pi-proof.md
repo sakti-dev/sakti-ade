@@ -1,12 +1,12 @@
 # Pi pre-offer witness validation
 
 Follow [the Blood worker guide](../README.md) and `AGENTS.md`. Own
-`apps/host-blood/src/agents/pi_witness.blood` and adjacent tests.
+`apps/host-blood/src/harnesses/providers/pi/witness.blood` and adjacent tests.
 The parent owns subagent provider execution, journal and public E2E.
 
 | Artifact | What to use |
 | --- | --- |
-| `apps/host-blood/src/agents/pi_witness.blood` | Keep the generated-and-adapted `pi_witness_runtime`, witness shape, and equality guard. |
+| `apps/host-blood/src/harnesses/providers/pi/witness.blood` | Keep the generated-and-adapted `pi_witness_runtime`, witness shape, and equality guard. |
 | `.scratch/blood-rewrite/workspace-recovery/typed-witness/port.blood` | Raw `ba.py translate --rustc` body. It emitted one function, zero TODOs and zero diagnostics. The in-place version flattens redundant blocks. |
 | `apps/host/src/harnesses/providers/pi/session.rs` | Use `PiPreOffer::validate_role`, `witness_runtime`, `configured`, and `profile_id`. |
 | `apps/host-blood/src/toolkits/subagents/witness_recovery.blood` | Existing generic proof service. Another worker owns its journal. |

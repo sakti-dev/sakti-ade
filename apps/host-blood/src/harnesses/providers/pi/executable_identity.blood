@@ -1,4 +1,4 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.pi
 
 /// Same bound as the Rust Host's `disk::read` probe read.
 priv const PE_PROBE_LIMIT: u64 = 128 * 1024
@@ -17,7 +17,7 @@ priv struct PiProbeObservation {
     pub executable: str,
     pub fingerprint: (u64, u64, i64, i64),
     pub agent_id: str,
-    pub availability: Availability,
+    pub availability: host_blood.agents.Availability,
 }
 
 priv fn pe_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
@@ -160,9 +160,9 @@ priv fn pe_parse_observation(text: str) -> Option<PiProbeObservation> {
     let .Some(_) = pe_str_field(descriptor, "name") else { return .None }
     let .Some(availability_text) = pe_str_field(descriptor, "availability") else { return .None }
     let availability = match availability_text {
-        "available" => Availability.Available,
-        "unavailable" => Availability.Unavailable,
-        "unsupported" => Availability.Unsupported,
+        "available" => host_blood.agents.Availability.Available,
+        "unavailable" => host_blood.agents.Availability.Unavailable,
+        "unsupported" => host_blood.agents.Availability.Unsupported,
         _ => return .None,
     }
     if !pe_validate_models(descriptor) || !pe_validate_options(descriptor) {

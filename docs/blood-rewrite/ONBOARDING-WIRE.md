@@ -338,9 +338,9 @@ Stale commands are rejected from saved state before Git runs.
 
 ## Vibe startup requirements
 
-The [Blood Vibe adapter](../../apps/host-blood/src/agents/vibe.blood) is the
+The [Blood Vibe adapter](../../apps/host-blood/src/harnesses/providers/vibe/acp.blood) is the
 runtime this flow starts. Its focused tests
-([`vibe_tests.blood`](../../apps/host-blood/src/agents/__test__/vibe_tests.blood))
+([`vibe_tests.blood`](../../apps/host-blood/src/harnesses/providers/vibe/__test__/vibe_tests.blood))
 drive a fake ACP process; the startup facts below are what Onboarding must
 provide, not something the adapter derives.
 
@@ -388,7 +388,7 @@ inert local prompt with no repository access.
 
 1. Set `SAKTI_VIBE_SMOKE=1` plus `VIBE_HOME` pointing at a disposable
    private profile. Keep that directory outside any Project worktree.
-2. Run `nix develop -c blood test src/agents/__test__/vibe_smoke_tests.blood`
+2. Run `nix develop -c blood test src/harnesses/providers/vibe/__test__/vibe_smoke_tests.blood`
    in `apps/host-blood` — the file is skipped unless `SAKTI_VIBE_SMOKE=1`.
 3. Record only: availability, whether a fresh session opened, that text
    deltas arrived in order, and that the turn completed. Never copy

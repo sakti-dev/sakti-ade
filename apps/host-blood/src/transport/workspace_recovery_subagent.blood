@@ -49,7 +49,7 @@ pub service SubagentRecoveryAuthority {
 }
 
 pub layer SubagentRecoveryAuthority.Local: SubagentRecoveryAuthority needs {
-    host_blood.agents.PiIdentityResolver,
+    host_blood.harnesses.providers.pi.PiIdentityResolver,
 } {
     fn plan_registry_revision(_path: str, _logical_id: str) -> Option<str> {
         .None
@@ -73,7 +73,7 @@ pub layer SubagentRecoveryAuthority.Local: SubagentRecoveryAuthority needs {
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
         match try {
-            host_blood.agents.validate_pi_pre_offer(
+            host_blood.harnesses.providers.pi.validate_pi_pre_offer(
                 witness_json, selection_json, "subagent",
             )?
         } {
@@ -491,7 +491,7 @@ priv fn sgr_validate_proof(
     {
         return false
     }
-    let saved = std.json.decode<host_blood.agents.PiPreOfferWitness>(raw_witness.clone())
+    let saved = std.json.decode<host_blood.harnesses.providers.pi.PiPreOfferWitness>(raw_witness.clone())
         ?? return false
     if saved.runtime.is_empty() || saved.salt.is_empty() || saved.profile.is_empty() {
         return false

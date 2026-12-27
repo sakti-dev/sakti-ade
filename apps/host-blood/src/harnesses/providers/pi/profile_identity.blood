@@ -1,4 +1,4 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.pi
 
 priv const PI_PROFILE_LIMIT: u64 = 1024 * 1024
 priv const PI_PROFILE_KEY_LIMIT: u64 = 4096

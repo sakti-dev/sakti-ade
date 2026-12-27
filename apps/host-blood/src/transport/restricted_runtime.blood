@@ -135,7 +135,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
         host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
-        host_blood.agents.Vibe(launch.program, launch.arguments, launch.session_cwd),
+        host_blood.harnesses.providers.vibe.Vibe(launch.program, launch.arguments, launch.session_cwd),
         host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host, host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.workers.PermissionGate.Sqlite(db_path.clone()),

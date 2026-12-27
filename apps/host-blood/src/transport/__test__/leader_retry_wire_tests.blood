@@ -128,7 +128,7 @@ priv fn lrw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
             bsqlite.OwnedVal.text("proposal-${LRW_MISSION}"),
             bsqlite.OwnedVal.text("77777777-7777-4777-8777-777777777777"),
             bsqlite.OwnedVal.text(std.json.encode(brief)),
-            bsqlite.OwnedVal.text(std.json.encode(host_blood.agents.managed_default())),
+            bsqlite.OwnedVal.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
         ],
     )?
     let project = std.json.encode(host_blood.missions.approval.ProposalProject {

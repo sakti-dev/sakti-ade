@@ -1,4 +1,4 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.pi
 
 // Focused Pi pre-offer witness checks. A deterministic fake resolver supplies
 // local identity; no provider process, real profile, or credential is read.
@@ -51,8 +51,8 @@ priv fn pw_witness(
 }
 
 priv fn pw_selection(agent_id: str, model: Option<str>) -> str {
-    std.json.encode(Selection {
-        configuration: Configuration {
+    std.json.encode(host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
             agent_id: agent_id.clone(),
             model: model.clone(),
             options: Map.new(),

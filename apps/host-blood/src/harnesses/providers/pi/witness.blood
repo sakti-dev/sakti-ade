@@ -1,4 +1,4 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.pi
 
 /// The saved Pi identity has a role-scoped executable stamp and a salted
 /// profile fingerprint. Neither field carries raw launch credentials.
@@ -130,7 +130,7 @@ pub fn validate_pi_pre_offer(
     if saved.runtime.is_empty() || saved.salt.is_empty() || saved.profile.is_empty() {
         fail .InvalidProof
     }
-    let selection = std.json.decode<Selection>(selection_json) ?? fail .InvalidProof
+    let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .InvalidProof
     if selection.configuration.agent_id != "pi" {
         fail .PolicyUnsupported
     }

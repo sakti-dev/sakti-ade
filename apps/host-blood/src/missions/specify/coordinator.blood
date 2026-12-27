@@ -15,7 +15,7 @@ pub layer Specify.Live: Specify needs { Store, std.sys.Random, std.sys.Clock } {
         let saved = Store.review(mission_id) catch { error => fail public_error(error) }
         let revision = match saved { .Some(value) => value.revision, .None => 0u64 }
         let id = std.Uuid.v4() ?? fail Error.StoreUnavailable
-        let selection = request.selection ?? host_blood.agents.managed_default()
+        let selection = request.selection ?? host_blood.harnesses.providers.vibe.managed_default()
         let accepted = Store.start(mission_id, request.request_id, std.Uuid.text(id), request.text,
             std.json.encode(selection), revision, host_blood.projects.onboarding.now_ms()) catch {
             error => fail public_error(error),

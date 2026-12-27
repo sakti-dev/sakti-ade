@@ -5,7 +5,7 @@
 | `apps/host-blood/src/workers/run.blood` | Keep WorkerTools as the concrete workspace adapter downstream of the new guard. |
 | `apps/host-blood/src/workers/permission_contract.blood` | Scope and action identity. |
 | `apps/host-blood/src/toolkits/codemode/process.blood` | Helper imposes a short wall-clock deadline. |
-| `apps/host-blood/src/agents/vibe.blood` | Current adapter cannot prove workspace confinement. |
+| `apps/host-blood/src/harnesses/providers/vibe/acp.blood` | Current adapter cannot prove workspace confinement. |
 | `apps/host/src/workers/execution/{dispatch,capabilities}.rs` | Runtime capability matching and blocked fallback. |
 
 Own `apps/host-blood/src/workers/permission_dispatch.blood` and colocated

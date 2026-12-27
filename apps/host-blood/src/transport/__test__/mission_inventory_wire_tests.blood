@@ -388,7 +388,7 @@ priv fn mi_seed_delivery(
             bsqlite.OwnedVal.text("proposal-${mission_id}"),
             bsqlite.OwnedVal.text("conversation-${mission_id}"),
             bsqlite.OwnedVal.text(brief_json),
-            bsqlite.OwnedVal.text(std.json.encode(host_blood.agents.managed_default())),
+            bsqlite.OwnedVal.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
         ],
     )?
     let project_json = if brief_kind == 0 {

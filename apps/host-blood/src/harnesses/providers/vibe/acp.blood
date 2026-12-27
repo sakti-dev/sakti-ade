@@ -1,11 +1,11 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.vibe
 
 /// Managed Mistral Vibe over Agent Client Protocol (ACP), first slice.
 ///
 /// One adapter instance owns at most one provider process: Plan accepts a single
 /// running turn, so a second `start` before `close` is a typed failure instead
 /// of a second child. The effective selection, prompt and eligible history are
-/// frozen before the process exists, and provider output becomes `RunUpdate`
+/// frozen before the process exists, and provider output becomes `host_blood.agents.RunUpdate`
 /// values. Nothing here is durable: a run handle is process-local and opaque,
 /// and `close` or layer release always terminates and reaps the child.
 ///
@@ -14,8 +14,8 @@ namespace host_blood.agents
 /// profile (`VIBE_HOME`) preparation, model-catalog seeding, tool and Code Mode
 /// grants, and provider stderr diagnostics stay with the Rust harness for now.
 /// Server requests are answered without a capability: `session/request_permission`
-/// is declined and anything else gets `-32601`. `AdapterError.TimedOut` is left to
-/// Plan's turn budget; a bounded read here reports `RunUpdate.Pending`.
+/// is declined and anything else gets `-32601`. `host_blood.agents.AdapterError.TimedOut` is left to
+/// Plan's turn budget; a bounded read here reports `host_blood.agents.RunUpdate.Pending`.
 pub const VIBE_AGENT_ID: str = "vibe"
 
 /// Bounds mirrored from the Rust Host so a malformed request never reaches a process.
@@ -84,7 +84,7 @@ priv enum Fill {
 }
 
 priv enum Step {
-    Update(RunUpdate),
+    Update(host_blood.agents.RunUpdate),
     AuthRequired,
     Failed,
 }
@@ -138,8 +138,8 @@ priv enum Reply {
 /// The configured default selection for this slice: the managed Vibe runtime
 /// with the provider's own model, options and managed profile. Integration
 /// passes this to Plan when a submission names no agent.
-pub fn managed_default() -> Selection {
-    Selection { configuration: Configuration { agent_id: VIBE_AGENT_ID } }
+pub fn managed_default() -> host_blood.agents.Selection {
+    host_blood.agents.Selection { configuration: host_blood.agents.Configuration { agent_id: VIBE_AGENT_ID } }
 }
 
 /// The managed Vibe adapter over one ACP stdio child.
@@ -148,15 +148,15 @@ pub fn managed_default() -> Selection {
 /// `acp` for the managed runtime, or a deterministic fake in tests); `cwd` is
 /// the `session/new` working directory. Run state lives in this layer, so one
 /// `provide` block must span `start`, every `next`, and `close`.
-pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter, AcpReply needs { std.sys.Process } {
+pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): host_blood.agents.Adapter, host_blood.agents.AcpReply needs { std.sys.Process } {
     let state: std.sync.Mutex<VibeState> = std.sync.Mutex.new(VibeState { run: empty_meta() })
     defer release_state(move state)
 
-    fn resolve(selection: Selection) -> Selection fails { AdapterError } {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
         resolve_selection(selection)?
     }
 
-    fn start(request: RunRequest) -> str fails { AdapterError } {
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
         let outcome = state.with { mut st =>
             begin(mut st, request, program, args, cwd)
         }
@@ -168,7 +168,7 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter, AcpReply ne
         }
     }
 
-    fn next(run_id: str, wait_ms: u64) -> RunUpdate fails { AdapterError } {
+    fn next(run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
         let step = state.with { mut st =>
             next_run(mut st, run_id, wait_ms)
         }
@@ -179,14 +179,14 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter, AcpReply ne
         }
     }
 
-    fn reply(run_id: str, frame: str) fails { AdapterError } {
+    fn reply(run_id: str, frame: str) fails { host_blood.agents.AdapterError } {
         let sent = state.with { mut st =>
             st.run.id == run_id && send(mut st, frame)
         }
         if !sent { fail .Failed }
     }
 
-    fn close(run_id: str) fails { AdapterError } {
+    fn close(run_id: str) fails { host_blood.agents.AdapterError } {
         state.with { mut st =>
             close_run_by_id(mut st, run_id)
         }
@@ -200,7 +200,7 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter, AcpReply ne
 /// provider settles them at `session/set_model`), and only the reasoning option
 /// names the managed runtime exposes are forwarded. Everything else is
 /// unavailable rather than silently ignored.
-priv fn resolve_selection(selection: Selection) -> Selection fails { AdapterError } {
+priv fn resolve_selection(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
     if selection.configuration.agent_id != VIBE_AGENT_ID { fail .Unavailable }
     if selection.profile_id is .Some(id) {
         if !host_blood.missions.specify.valid_uuid(id) { fail .Unavailable }
@@ -214,8 +214,8 @@ priv fn resolve_selection(selection: Selection) -> Selection fails { AdapterErro
         let .Some(value) = selection.configuration.options.get_view(key) else { fail .Unavailable }
         if !valid_token(value, MAX_OPTION_BYTES) { fail .Unavailable }
     }
-    Selection {
-        configuration: Configuration {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
             agent_id: VIBE_AGENT_ID,
             model: selection.configuration.model.clone(),
             options: selection.configuration.options.clone(),
@@ -248,7 +248,7 @@ priv fn allowed_option_key(key: str) -> bool {
     false
 }
 
-priv fn validate_request(request: RunRequest) -> () fails { AdapterError } {
+priv fn validate_request(request: host_blood.agents.RunRequest) -> () fails { host_blood.agents.AdapterError } {
     if request.request_id.is_empty() { fail .Unavailable }
     if request.text.is_empty() { fail .Unavailable }
     if request.text.len() > MAX_REQUEST_TEXT_BYTES { fail .Unavailable }
@@ -260,7 +260,7 @@ priv fn validate_request(request: RunRequest) -> () fails { AdapterError } {
 }
 
 /// Build the ACP prompt blocks: completed history first, then the new text.
-priv fn prompt_blocks(request: RunRequest) -> str {
+priv fn prompt_blocks(request: host_blood.agents.RunRequest) -> str {
     let out = "["
     for exchange in request.history {
         out.push("{\"type\":\"text\",\"text\":${std.json.encode(exchange.user_text)}},")
@@ -270,7 +270,7 @@ priv fn prompt_blocks(request: RunRequest) -> str {
     out
 }
 
-priv fn begin(mut st: VibeState, request: RunRequest, program: str, args: std.Vec<str>, cwd: str) -> Start needs { std.sys.Process } {
+priv fn begin(mut st: VibeState, request: host_blood.agents.RunRequest, program: str, args: std.Vec<str>, cwd: str) -> Start needs { std.sys.Process } {
     if st.run.id != "" { return .Failed }
     if try { validate_request(request)? }.is_err() { return .Failed }
     if try { resolve_selection(request.effective_selection)? }.is_err() { return .Unavailable }
@@ -297,7 +297,7 @@ priv fn begin(mut st: VibeState, request: RunRequest, program: str, args: std.Ve
 
 /// Spawn the provider and drive setup: initialize, auth status, session, the
 /// frozen model and options, then the prompt. Every failure reaps the child.
-priv fn open(mut st: VibeState, request: RunRequest, program: str, args: std.Vec<str>, cwd: str) -> Setup needs { std.sys.Process } {
+priv fn open(mut st: VibeState, request: host_blood.agents.RunRequest, program: str, args: std.Vec<str>, cwd: str) -> Setup needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for a in args {
         std.sys.arg(mut cmd, a)
@@ -431,9 +431,9 @@ priv fn open(mut st: VibeState, request: RunRequest, program: str, args: std.Vec
     let meta = match request.tool_binding {
         .None => "",
         .Some(binding) => {
-            let value = meta_json(TurnTransport {
+            let value = host_blood.agents.meta_json(host_blood.agents.TurnTransport {
                 session_id: st.run.session_id.clone(), binding: binding.clone(),
-                version: TRANSPORT_VERSION, list_method: LIST_METHOD, call_method: CALL_METHOD,
+                version: host_blood.agents.TRANSPORT_VERSION, list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
             })
             ",\"_meta\":$value"
         },
@@ -693,7 +693,7 @@ priv fn parse_line(line: str) -> Option<Frame> {
     let .Some(version) = peek_str(cursor, "jsonrpc") else { return .None }
     if version != "2.0" { return .None }
     let method = peek_str(cursor, "method") ?? ""
-    if method == LIST_METHOD || method == CALL_METHOD { return .Some(.ToolRequest(line.clone())) }
+    if method == host_blood.agents.LIST_METHOD || method == host_blood.agents.CALL_METHOD { return .Some(.ToolRequest(line.clone())) }
     if method == "_sakti/codemode" {
         let params = peek_field(cursor, "params") ?? return .None
         let session_id = peek_str(params, "sessionId") ?? return .None

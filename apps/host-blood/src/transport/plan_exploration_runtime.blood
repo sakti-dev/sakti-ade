@@ -173,7 +173,7 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         let .Some(runtime) = helper else { return plan_run(request, context) }
         let binding = std.Uuid.v4() ?? return plan_pin_failure(request, .HarnessFailed, .None)
         provide {
-            host_blood.agents.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
             host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()),
             PlanCaptainTools(path, request, runtime, turn.effective_selection, pins, program, cwd),
             PlanToolCancellation,

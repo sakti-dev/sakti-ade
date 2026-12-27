@@ -174,11 +174,11 @@ priv layer ObrAdapter: host_blood.agents.Adapter {
 
 priv layer ObrPiIdentity(
     runtime: str, profile: str,
-): host_blood.agents.PiIdentityResolver {
+): host_blood.harnesses.providers.pi.PiIdentityResolver {
     fn resolve(
         _role: str, _model: Option<str>, _salt: str,
-    ) -> host_blood.agents.PiCurrentIdentity fails { host_blood.agents.PiWitnessError } {
-        host_blood.agents.PiCurrentIdentity {
+    ) -> host_blood.harnesses.providers.pi.PiCurrentIdentity fails { host_blood.harnesses.providers.pi.PiWitnessError } {
+        host_blood.harnesses.providers.pi.PiCurrentIdentity {
             runtime: runtime.clone(),
             profile: profile.clone(),
         }

@@ -166,7 +166,7 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process }
             request_id: CANW_PLAN_TURN,
             text: "Plan the fixture",
             project_ids: [CANW_PROJECT],
-            agent_selection: .Some(host_blood.agents.managed_default()),
+            agent_selection: .Some(host_blood.harnesses.providers.vibe.managed_default()),
         }
         let scope: Vec<host_blood.plan.ProjectScope> = [
             host_blood.plan.ProjectScope { project_id: CANW_PROJECT, name: "Fixture Repo", commit: .None },
@@ -174,7 +174,7 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process }
         let _ = host_blood.plan.Store.accept(
             submission,
             scope,
-            host_blood.agents.managed_default(),
+            host_blood.harnesses.providers.vibe.managed_default(),
             100,
         )?
         host_blood.plan.Store.finish(CANW_PLAN_TURN, .Completed, 200)?
@@ -270,7 +270,7 @@ test "canonical approval wire keeps legacy approve separate and enforces strict 
         let route_path = "/v1/mission-proposals/${proposal_id}/approval"
         let request = host_blood.missions.approval.CanonicalApprovalRequest {
             revision: 1,
-            leader_selection: host_blood.agents.managed_default(),
+            leader_selection: host_blood.harnesses.providers.vibe.managed_default(),
             permission_mode: .Some(.AcceptEdits),
         }
         let envelope = std.json.encode(CanwEnvelope {

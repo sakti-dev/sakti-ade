@@ -1,4 +1,4 @@
-namespace host_blood.agents
+namespace host_blood.harnesses.providers.pi
 
 // Focused Pi profile identity checks over disposable fixture providers and
 // synthetic credentials. No provider process or real profile is touched.

@@ -25,7 +25,7 @@ transport routing with the integration owner.
    confirmation to apply reviewed Git changes. Each has its own event or
    action.
 
-References: [Blood Vibe adapter](../../../../apps/host-blood/src/agents/vibe.blood) ·
+References: [Blood Vibe adapter](../../../../apps/host-blood/src/harnesses/providers/vibe/acp.blood) ·
 [Rust Vibe harness](../../../../apps/host/src/harnesses/providers/vibe/) ·
 [Project-to-Plan wire examples](../../PROJECT-PLAN-WIRE.md) ·
 [Rust Onboarding contract](../../../architecture/protocol.md#project-onboarding)

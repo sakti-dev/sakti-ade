@@ -49,7 +49,7 @@ priv fn multi_route(route: IrohRoute, text: str) -> Option<str> needs {
                     host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
                     host_blood.agents.Selections.Live,
                 } {
-                    let fallback: Option<host_blood.agents.Selection> = .Some(host_blood.agents.managed_default())
+                    let fallback: Option<host_blood.agents.Selection> = .Some(host_blood.harnesses.providers.vibe.managed_default())
                     let worker = host_blood.agents.Selections.resolve(.Worker, .None, fallback) catch {
                         error => return .Some(agent_admission_error(error)),
                     }
@@ -173,13 +173,13 @@ priv fn multi_tick(path: str, recover: bool) -> i32 needs {
             let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER")
             if data is .Some(root) && helper is .Some(prog) {
                 provide {
-                    host_blood.agents.Vibe(program, ["acp"], cwd),
+                    host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
                     host_blood.missions.delivery.Verifier.ToolsHost(root, prog),
                 } {
                     return multi_review(path, job)
                 }
             }
-            provide { host_blood.agents.Vibe(program, ["acp"], cwd), host_blood.missions.delivery.Verifier.Host } {
+            provide { host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd), host_blood.missions.delivery.Verifier.Host } {
                 return multi_review(path, job)
             }
         }
@@ -249,7 +249,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
-            host_blood.agents.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
             host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
             WorkerToolkitAuthority(path, claim.clone()), WorkerScriptWorkspace,
             WorkerGitAccess, host_blood.toolkits.workspace.GitEvidence.Host,

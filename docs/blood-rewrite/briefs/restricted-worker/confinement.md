@@ -3,7 +3,7 @@
 | Artifact | What to use |
 | --- | --- |
 | `apps/host-blood/src/workers/restricted_contract.blood` | RestrictedProvider and RestrictedLaunch shapes. |
-| `apps/host-blood/src/agents/vibe.blood` | ACP adapter already accepts a launch program, args and session cwd. |
+| `apps/host-blood/src/harnesses/providers/vibe/acp.blood` | ACP adapter already accepts a launch program, args and session cwd. |
 | `apps/host/src/missions/verify/check.rs` | Existing bwrap process boundary and failure behavior. |
 
 Own `apps/host-blood/src/workers/restricted_launch.blood` and colocated

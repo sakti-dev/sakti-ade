@@ -1,0 +1,32 @@
+namespace host_blood.harnesses.providers.pi
+
+pub const PI_RPC_FRAME_BYTES: u64 = 1024 * 1024
+pub const PI_RPC_MAX_FRAMES: u64 = 16384
+pub const PI_RPC_MAX_BYTES: u64 = 16 * PI_RPC_FRAME_BYTES
+
+/// Counts bytes from one Pi subprocess, including newline delimiters.
+pub struct PiRpcBudget {
+    pub frames: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum PiRpcWireError {
+    ReplyTooLarge,
+}
+
+/// Accounts for a complete incoming frame. The streaming reader must also
+/// enforce the frame limit while accumulating a line without a delimiter.
+pub fn account_pi_rpc_frame(budget: PiRpcBudget, payload_bytes: u64) -> PiRpcBudget fails { PiRpcWireError } {
+    if payload_bytes > PI_RPC_FRAME_BYTES || budget.frames >= PI_RPC_MAX_FRAMES {
+        fail .ReplyTooLarge
+    }
+    let frame_bytes = payload_bytes + 1u64
+    if budget.bytes > PI_RPC_MAX_BYTES - frame_bytes {
+        fail .ReplyTooLarge
+    }
+    PiRpcBudget {
+        frames: budget.frames + 1u64,
+        bytes: budget.bytes + frame_bytes,
+    }
+}

@@ -70,7 +70,7 @@ pub layer LeaderSubagentTools(
         }
         let stamp = resolved.grant.parent_stamp.clone()
         let reply = provide {
-            host_blood.agents.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
             LeaderParentAuthority(path.clone(), turn.clone(), stamp.clone(), false),
             LeaderChildCancellation(path.clone(), resolved.grant.parent.clone(), stamp),
             PlanChildTools(selected),
@@ -848,7 +848,7 @@ pub fn leader_background_tick(path: str) -> i32 needs {
     let .Some(candidate) = next else { return 0 }
     provide {
         host_blood.projects.GitCheckoutResolver,
-        host_blood.agents.Vibe(program, ["acp"], cwd),
+        host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
         LeaderParentAuthority(
             path.clone(), candidate.parent.turn_id.clone(), candidate.parent_stamp.clone(), true,
         ),

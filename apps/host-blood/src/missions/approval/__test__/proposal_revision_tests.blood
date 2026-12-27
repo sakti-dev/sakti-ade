@@ -183,7 +183,7 @@ priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process } f
             request_id: PR_PLAN_TURN,
             text: "Plan the fixture",
             project_ids: [PR_PROJECT],
-            agent_selection: .Some(host_blood.agents.managed_default()),
+            agent_selection: .Some(host_blood.harnesses.providers.vibe.managed_default()),
         }
         let scope: Vec<host_blood.plan.ProjectScope> = [
             host_blood.plan.ProjectScope { project_id: PR_PROJECT, name: "Fixture Repo", commit: .None },
@@ -191,7 +191,7 @@ priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process } f
         let _ = host_blood.plan.Store.accept(
             submission,
             scope,
-            host_blood.agents.managed_default(),
+            host_blood.harnesses.providers.vibe.managed_default(),
             100,
         )?
         host_blood.plan.Store.finish(PR_PLAN_TURN, .Completed, 200)?

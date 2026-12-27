@@ -2,6 +2,13 @@
 
 See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
 
+## Current priority
+
+- Pi runtime identity and witness validation, plus the Vibe ACP adapter,
+  live under `src/harnesses/providers/` with their focused tests. The
+  common agent catalog, selection and adapter contracts live under
+  `src/agents/`.
+
 ## Landed in `11809f28`
 
 - Pinned Blood 0.0.23 in the [Nix flake](../../flake.nix). Organized Blood source under `src/`, module tests under the module's `__test__/`, and cross-module tests under `tests/`.

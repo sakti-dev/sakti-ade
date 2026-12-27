@@ -8,7 +8,7 @@ and the [workspace recovery protocol](request-journal.md).
 | `apps/host-blood/src/transport/workspace_recovery_onboarding.blood` | Keep the Rust-document candidate query and build the scope-specific list and resume around it. |
 | `apps/host/src/projects/onboarding/recovery.rs` | Match `candidate`, `reason`, `list` and `one`, including the original attempt ID and reason precedence. |
 | `apps/host-blood/src/projects/onboarding/{session,sqlite,types}.blood` | Check the Blood turn document and existing launch path before binding authority. |
-| `apps/host-blood/src/agents/pi_witness.blood` | Existing local Pi witness validation. |
+| `apps/host-blood/src/harnesses/providers/pi/witness.blood` | Existing local Pi witness validation. |
 | `apps/host-blood/src/transport/workspace_recovery_wire.blood` | Shared row and result types, canonical request membership, and receipt read and insert. |
 
 Model exact active-project exclusion, pending approval reason, selection and

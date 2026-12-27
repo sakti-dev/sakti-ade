@@ -42,7 +42,7 @@ priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env,
             } {
                 let accepted = host_blood.missions.specify.accept_configured(path, mission, host_blood.missions.specify.TurnRequest {
                     request_id: input.body.request_id.clone(), text: input.body.text.clone(), selection: input.body.selection.clone(),
-                }, .Some(host_blood.agents.managed_default())) catch {
+                }, .Some(host_blood.harnesses.providers.vibe.managed_default())) catch {
                     host_blood.missions.specify.StoreError.InvalidRequest => return iroh_error(400, "invalid_request"),
                     host_blood.missions.specify.StoreError.UnknownMission => return iroh_error(404, "unknown_mission"),
                     host_blood.missions.specify.StoreError.RequestIdConflict => return iroh_error(409, "request_id_conflict"),

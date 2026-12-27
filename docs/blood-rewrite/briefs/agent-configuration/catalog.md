@@ -6,7 +6,7 @@
 | `apps/host-blood/src/agents/catalog.blood` | Keep the in-place translated `valid_agent_id` grammar, which walks Unicode scalars and accepts only the original ASCII character set. Add the live layer here. |
 | `.scratch/blood-rewrite/agent-configuration/typed/{port.blood,translation.json}` | `valid_agent_id` was generated. The in-place version replaces the emitted string-to-byte assignment and temporary names. |
 | `apps/host/src/agents/{discovery,validation,store}.rs`, `crates/protocol/src/agent.rs` | Stable IDs, readiness semantics, supported options and errors. |
-| `apps/host-blood/src/agents/vibe.blood` | Use the actual adapter ID and accepted token/options grammar. No adapter changes in this lane. |
+| `apps/host-blood/src/harnesses/providers/vibe/acp.blood` | Use the actual adapter ID and accepted token/options grammar. No adapter changes in this lane. |
 
 Own `apps/host-blood/src/agents/catalog.blood` and `agents/__test__/catalog_tests.blood`.
 Discovery is credential-free. Report the configured managed Vibe entry,

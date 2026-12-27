@@ -7,7 +7,7 @@ namespace host_blood.missions.verify
 /// has no Code Mode binding to call, and every `.CodeMode` or `.ProviderCall`
 /// update is a blocker rather than a request to answer. The ACP session's
 /// working directory is the Host-configured adapter cwd supplied to the
-/// [[host_blood.agents.Vibe]] layer that the root provides; this layer never
+/// [[host_blood.harnesses.providers.vibe.Vibe]] layer that the root provides; this layer never
 /// names a Mission or Worker worktree, and it never reads the host-private
 /// `Published.checkout`. Only the published commit string reaches the prompt.
 ///
@@ -200,7 +200,7 @@ priv fn review_tools_note(code_db_available: bool) -> str {
 priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, std.sys.Clock } {
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
-        effective_selection: host_blood.agents.managed_default(),
+        effective_selection: host_blood.harnesses.providers.vibe.managed_default(),
         text: "${review_prompt(input)}${REVIEW_TOOL_FREE_NOTE}",
         history: [],
         tool_binding: .None,
@@ -258,7 +258,7 @@ priv fn review_turn_tools(
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, REVIEW_TOOL_TIMEOUT_MS, code_db_available)
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
-        effective_selection: host_blood.agents.managed_default(),
+        effective_selection: host_blood.harnesses.providers.vibe.managed_default(),
         text: "${review_prompt(input)}${review_tools_note(code_db_available)}",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),

@@ -3,8 +3,8 @@
 Implement one provider adapter behind
 `host_blood.agents.Adapter`. Start with the existing managed Vibe ACP
 behavior for this slice. Own
-`apps/host-blood/src/agents/vibe.blood` and
-`apps/host-blood/src/agents/__test__/vibe_tests.blood`. Report any native
+`apps/host-blood/src/harnesses/providers/vibe/acp.blood` and
+`apps/host-blood/src/harnesses/providers/vibe/__test__/vibe_tests.blood`. Report any native
 process integration required to the integration owner.
 
 ## Reference

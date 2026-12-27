@@ -485,12 +485,12 @@ priv fn onboarding_request(route: IrohRoute, text: str) -> str needs { std.sys.E
     if !project_route && parts[2] != "missions" { return iroh_error(404, "unknown_request") }
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-    let configured: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
+    let configured: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.harnesses.providers.vibe.managed_default()) }
     provide {
         host_blood.projects.onboarding.Store.Sqlite(path), host_blood.projects.onboarding.MissionStore.Sqlite(path),
         host_blood.projects.SqliteStore(path),
         host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
-        host_blood.agents.Vibe(program, ["acp"], cwd)
+        host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd)
     } {
         if route.method == "GET" {
             if project_route { return project_session_reply(id) }
@@ -729,7 +729,7 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
         let .Some((mission, attempt)) = next else { return 0 }
         let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
         let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-        provide { host_blood.agents.Vibe(program, ["acp"], cwd) } {
+        provide { host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd) } {
             let started = host_blood.projects.onboarding.begin(mission, attempt) ?? return -1
             let .Running(run) = started else { return 1 }
             let start = std.sys.Clock.now()

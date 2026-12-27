@@ -272,7 +272,7 @@ pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallb
         fail StoreError.InvalidRequest
     }
     let raw = std.json.encode(RequestedSpecifySelection { selection: request.selection.clone() })
-    let legacy = std.json.encode(request.selection ?? host_blood.agents.managed_default())
+    let legacy = std.json.encode(request.selection ?? host_blood.harnesses.providers.vibe.managed_default())
     let db = host_blood.missions.integration.open_delivery(path, false) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     let previous = db.transaction(|mut tx: bsqlite.Database| -> Option<TurnRecord> {

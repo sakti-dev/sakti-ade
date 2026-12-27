@@ -15,8 +15,8 @@ pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std
     ) ?? fail Error.StoreUnavailable
     if rows.is_empty() {
         return BuildSelections {
-            worker: host_blood.agents.managed_default(),
-            verify: host_blood.agents.managed_default(),
+            worker: host_blood.harnesses.providers.vibe.managed_default(),
+            verify: host_blood.harnesses.providers.vibe.managed_default(),
         }
     }
     let worker = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 0)?) ?? fail Error.StoreUnavailable
