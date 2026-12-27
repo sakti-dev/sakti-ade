@@ -98,10 +98,10 @@ Use the [Toolkit parity audit](TOOLKIT-PARITY.md) and its [acceptance evidence](
     its prompt or run tools before reserving a successor. Verify the
     production owner wakes the committed successor once and reconciles it
     after a restart between the receipt commit and the wake.
-  - **Coverage notes:** Bind the Assessment owner to the same recovery dispatcher. Port
-    the assignment and attempt journal before exposing assessment
-    candidates so parent approval, evidence, and selected runtime can
-    be rechecked together.
+  - **Coverage notes:** The recovery dispatcher uses the Worker and Merge
+    Assessment owners to recheck the assignment, evidence, and pinned Pi
+    witness. Focused tests cover the blocked receipt and exact replay.
+    Native Pi successor launch and its Iroh acceptance remain open.
     Startup reconciliation is verified over Iroh for inherited `reserved`
     and `running` attempts, preserving terminal rows and durable evidence.
 - **Coverage notes:** Production provider adapters, installation/probe, managed

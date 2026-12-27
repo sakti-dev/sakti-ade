@@ -1,0 +1,503 @@
+namespace host_blood
+
+// Focused public Assessment recovery bindings: discovery encoding, owner and
+// witness gating, exact replay, and the native launch boundary. Fake owners
+// and verifiers keep these tests deterministic; production pi checks have a
+// dedicated case below.
+
+priv const WRAV_SESSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WRAV_PARENT: str = "22222222-2222-4222-8222-222222222222"
+priv const WRAV_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const WRAV_OTHER_ATTEMPT: str = "44444444-4444-4444-8444-444444444444"
+priv const WRAV_REQUEST_A: str = "55555555-5555-4555-8555-555555555555"
+priv const WRAV_REQUEST_B: str = "66666666-6666-4666-8666-666666666666"
+priv const WRAV_REQUEST_C: str = "77777777-7777-4777-8777-777777777777"
+priv const WRAV_SELECTION: str =
+    "{\"configuration\":{\"agent_id\":\"pi\",\"model\":\"fixture-model\",\"options\":{}},\"profile_id\":null}"
+priv const WRAV_WITNESS: str =
+    "{\"runtime\":\"pi:assessment:v1:stamp\",\"salt\":\"salt\",\"profile\":\"profile\"}"
+priv const WRAV_PARENT_REASON: str =
+    "The assessment's original parent, approval, evidence or selected runtime is no longer current."
+priv const WRAV_PROFILE_REASON: str =
+    "The original Pi process, private directory, profile or pinned model cannot be verified."
+priv const WRAV_BOUNDARY_REASON: str =
+    "The native Pi Assessment continuation boundary is unavailable in this Host."
+priv const WRAV_STALE_REASON: str =
+    "This is not the current interrupted assessment attempt."
+
+priv const WRAV_SCHEMA: str = """
+CREATE TABLE assessment_sessions (
+    id TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('worker','merge')), mission TEXT NOT NULL,
+    seal TEXT NOT NULL, selection TEXT NOT NULL CHECK(json_valid(selection)), cwd_identity TEXT NOT NULL,
+    active TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE assessment_attempts (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES assessment_sessions(id),
+    previous TEXT UNIQUE REFERENCES assessment_attempts(id),
+    state TEXT NOT NULL CHECK(state IN ('reserved','running','interrupted','unknown','closed','cancelled','completed')),
+    witness TEXT CHECK(witness IS NULL OR json_valid(witness)), partial TEXT NOT NULL DEFAULT '',
+    submission TEXT CHECK(submission IS NULL OR json_valid(submission)),
+    checkpoint TEXT, position TEXT, continuity TEXT
+) STRICT;
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY, targets TEXT NOT NULL
+) STRICT;
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL REFERENCES workspace_recovery_requests(request_id),
+    mission_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')), reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+) STRICT;
+CREATE TABLE codemode_runs (
+    script_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL
+) STRICT;
+CREATE TABLE conversation_tool_calls (
+    scope TEXT NOT NULL, turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL
+) STRICT;
+CREATE TABLE valid_assessment_parents(parent TEXT PRIMARY KEY);
+INSERT INTO valid_assessment_parents VALUES ('${WRAV_PARENT}');
+"""
+
+priv layer WravOwner: host_blood.toolkits.codemode.AssessmentSubmissionOwner needs {
+    std.sys.Fs,
+} {
+    fn current(
+        mut tx: bsqlite.Database,
+        binding: host_blood.toolkits.codemode.AssessmentBinding,
+    ) -> bool fails { host_blood.toolkits.codemode.AssessmentSubmissionError } {
+        let rows = tx.query_params(
+            "SELECT 1 FROM valid_assessment_parents WHERE parent=?1",
+            [bsqlite.OwnedVal.text(binding.parent_id)],
+        ) catch { _ => fail .Unavailable }
+        !rows.is_empty()
+    }
+}
+
+priv layer WravAcceptLauncher: host_blood.toolkits.codemode.AssessmentRecoveryVerifier {
+    fn verify(
+        candidate: host_blood.toolkits.codemode.AssessmentRecoveryCandidate,
+    ) -> Option<host_blood.toolkits.codemode.AssessmentWitnessProof> {
+        let .Some(witness) = candidate.witness_json.clone() else { return .None }
+        .Some(host_blood.toolkits.codemode.AssessmentWitnessProof {
+            witness_json: witness,
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+
+    fn continuation_available() -> bool {
+        true
+    }
+}
+
+priv layer WravAcceptBoundary: host_blood.toolkits.codemode.AssessmentRecoveryVerifier {
+    fn verify(
+        candidate: host_blood.toolkits.codemode.AssessmentRecoveryCandidate,
+    ) -> Option<host_blood.toolkits.codemode.AssessmentWitnessProof> {
+        let .Some(witness) = candidate.witness_json.clone() else { return .None }
+        .Some(host_blood.toolkits.codemode.AssessmentWitnessProof {
+            witness_json: witness,
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+
+    fn continuation_available() -> bool {
+        false
+    }
+}
+
+priv layer WravRejectVerifier: host_blood.toolkits.codemode.AssessmentRecoveryVerifier {
+    fn verify(
+        _candidate: host_blood.toolkits.codemode.AssessmentRecoveryCandidate,
+    ) -> Option<host_blood.toolkits.codemode.AssessmentWitnessProof> {
+        .None
+    }
+
+    fn continuation_available() -> bool {
+        true
+    }
+}
+
+priv layer WravPiIdentity: host_blood.harnesses.providers.pi.PiIdentityResolver {
+    fn resolve(
+        _role: str, _model: Option<str>, _salt: str,
+    ) -> host_blood.harnesses.providers.pi.PiCurrentIdentity fails {
+        host_blood.harnesses.providers.pi.PiWitnessError,
+    } {
+        host_blood.harnesses.providers.pi.PiCurrentIdentity {
+            runtime: "stamp".clone(),
+            profile: "profile".clone(),
+        }
+    }
+}
+
+priv fn wrav_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wrav_exec_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn wrav_int(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(sql, params)?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn wrav_text(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(sql, params)?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn wrav_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    wrav_exec(path.clone(), WRAV_SCHEMA)?
+    wrav_exec_params(
+        path.clone(),
+        "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
+         VALUES(?1,?2,'worker','mission-1','seal',?3,'1:1',?4)",
+        [
+            bsqlite.OwnedVal.text(WRAV_SESSION.clone()),
+            bsqlite.OwnedVal.text(WRAV_PARENT.clone()),
+            bsqlite.OwnedVal.text(WRAV_SELECTION.clone()),
+            bsqlite.OwnedVal.text(WRAV_ATTEMPT.clone()),
+        ],
+    )?
+    wrav_exec_params(
+        path,
+        "INSERT INTO assessment_attempts(id,session,previous,state,witness)
+         VALUES(?1,?2,NULL,'interrupted',?3)",
+        [
+            bsqlite.OwnedVal.text(WRAV_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(WRAV_SESSION.clone()),
+            bsqlite.OwnedVal.text(WRAV_WITNESS.clone()),
+        ],
+    )?
+}
+
+priv fn wrav_target(attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: "assessment".clone(),
+        mission_id: WRAV_SESSION.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn wrav_submission(request_id: str, attempt: str) -> WorkspaceRecoverySubmission {
+    WorkspaceRecoverySubmission {
+        request_id: request_id.clone(),
+        items: [wrav_target(attempt)],
+    }
+}
+
+priv fn wrav_candidate(
+    selection_json: str, cwd_identity: str, witness_json: Option<str>,
+) -> host_blood.toolkits.codemode.AssessmentRecoveryCandidate {
+    host_blood.toolkits.codemode.AssessmentRecoveryCandidate {
+        session_id: WRAV_SESSION.clone(),
+        parent_id: WRAV_PARENT.clone(),
+        mission_id: "mission-1".clone(),
+        kind: "worker".clone(),
+        seal: "seal".clone(),
+        selection_json: selection_json.clone(),
+        cwd_identity: cwd_identity.clone(),
+        attempt_id: WRAV_ATTEMPT.clone(),
+        state: "interrupted".clone(),
+        successor: false,
+        witness_json: witness_json.clone(),
+    }
+}
+
+test "assessment recovery public discovery and resume stay blocked at the native boundary" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        OnboardingRecoveryAuthority.FailClosed, CaptainRecoveryAuthority.FailClosed,
+        LeaderRecoveryAuthority.FailClosed, SubagentRecoveryAuthority.FailClosed,
+        WravOwner, WravAcceptBoundary,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-public-boundary")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        wrav_seed(path.clone())?
+        provide { WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
+            let rows = WorkspaceRecoveryRoles.list("assessment".clone()) catch {
+                _ => assert false
+            }
+            assert rows.len() == 1u64
+            let .Some(row) = decode_workspace_recovery_row(
+                rows[0u64], "assessment".clone(),
+            ) else {
+                assert false
+                return
+            }
+            assert row.mission_id == WRAV_SESSION
+            assert row.attempt_id == WRAV_ATTEMPT
+            assert row.title == "Worker recovery assessment"
+            assert row.state == "blocked"
+            assert row.reason == .Some(WRAV_BOUNDARY_REASON.clone())
+
+            let receipt = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_A.clone(), WRAV_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert receipt.results.len() == 1u64
+            let blocked = receipt.results[0u64]
+            assert blocked.scope == "assessment"
+            assert blocked.mission_id == WRAV_SESSION
+            assert blocked.attempt_id == WRAV_ATTEMPT
+            assert blocked.outcome == "blocked"
+            assert blocked.reason == .Some(WRAV_BOUNDARY_REASON.clone())
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 1i64
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM workspace_recovery_results", [],
+            )? == 1i64
+            assert wrav_text(
+                path.clone(),
+                "SELECT outcome FROM workspace_recovery_results WHERE request_id='${WRAV_REQUEST_A}'",
+                [],
+            )? == .Some("blocked".clone())
+            assert wrav_text(
+                path.clone(),
+                "SELECT active FROM assessment_sessions WHERE id='${WRAV_SESSION}'",
+                [],
+            )? == .Some(WRAV_ATTEMPT.clone())
+
+            // Exact request replay returns the same durable blocked receipt.
+            let replay = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_A.clone(), WRAV_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert std.json.encode(replay) == std.json.encode(receipt)
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 1i64
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM workspace_recovery_results", [],
+            )? == 1i64
+
+            // A target that is no longer the active attempt records stale.
+            let stale = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_C.clone(), WRAV_OTHER_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert stale.results.len() == 1u64
+            assert stale.results[0u64].attempt_id == WRAV_OTHER_ATTEMPT
+            assert stale.results[0u64].outcome == "stale"
+            assert stale.results[0u64].reason == .Some(WRAV_STALE_REASON.clone())
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 1i64
+        }
+    }
+}
+
+test "assessment recovery public resume commits one successor and replays exactly" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        OnboardingRecoveryAuthority.FailClosed, CaptainRecoveryAuthority.FailClosed,
+        LeaderRecoveryAuthority.FailClosed, SubagentRecoveryAuthority.FailClosed,
+        WravOwner, WravAcceptLauncher,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-public-resume")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        wrav_seed(path.clone())?
+        provide { WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
+            let first = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_A.clone(), WRAV_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert first.results.len() == 1u64
+            let receipt = first.results[0u64]
+            assert receipt.scope == "assessment"
+            assert receipt.mission_id == WRAV_SESSION
+            assert receipt.attempt_id == WRAV_ATTEMPT
+            assert receipt.outcome == "resumed"
+            assert receipt.reason is .None
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 2i64
+            let active = wrav_text(
+                path.clone(),
+                "SELECT active FROM assessment_sessions WHERE id='${WRAV_SESSION}'",
+                [],
+            )? ?? ""
+            assert active != WRAV_ATTEMPT
+            assert wrav_text(
+                path.clone(),
+                "SELECT previous FROM assessment_attempts WHERE id=?1",
+                [bsqlite.OwnedVal.text(active.clone())],
+            )? == .Some(WRAV_ATTEMPT.clone())
+            assert wrav_text(
+                path.clone(),
+                "SELECT state FROM assessment_attempts WHERE id=?1",
+                [bsqlite.OwnedVal.text(active.clone())],
+            )? == .Some("reserved".clone())
+            assert wrav_text(
+                path.clone(),
+                "SELECT outcome FROM workspace_recovery_results WHERE request_id='${WRAV_REQUEST_A}'",
+                [],
+            )? == .Some("resumed".clone())
+
+            let replay = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_A.clone(), WRAV_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert std.json.encode(replay) == std.json.encode(first)
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 2i64
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM workspace_recovery_results", [],
+            )? == 1i64
+        }
+    }
+}
+
+test "assessment recovery public scope requires current owner and verified witness" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        OnboardingRecoveryAuthority.FailClosed, CaptainRecoveryAuthority.FailClosed,
+        LeaderRecoveryAuthority.FailClosed, SubagentRecoveryAuthority.FailClosed,
+        WravOwner, WravRejectVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-public-proof")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        wrav_seed(path.clone())?
+        provide { WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
+            let rows = WorkspaceRecoveryRoles.list("assessment".clone()) catch {
+                _ => assert false
+            }
+            let .Some(row) = decode_workspace_recovery_row(rows[0u64], "assessment".clone()) else {
+                assert false
+                return
+            }
+            assert row.state == "blocked"
+            assert row.reason == .Some(WRAV_PROFILE_REASON.clone())
+
+            let rejected = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_A.clone(), WRAV_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert rejected.results[0u64].outcome == "blocked"
+            assert rejected.results[0u64].reason == .Some(WRAV_PROFILE_REASON.clone())
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 1i64
+
+            // Revoked owner authority outranks witness proof.
+            wrav_exec(path.clone(), "DELETE FROM valid_assessment_parents")?
+            let stale_owner = resume_workspace_recovery(
+                path.clone(), wrav_submission(WRAV_REQUEST_B.clone(), WRAV_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert stale_owner.results[0u64].outcome == "blocked"
+            assert stale_owner.results[0u64].reason == .Some(WRAV_PARENT_REASON.clone())
+            assert wrav_int(
+                path.clone(), "SELECT count(*) FROM assessment_attempts", [],
+            )? == 1i64
+        }
+    }
+}
+
+test "assessment production verifier checks the Pi witness and private directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("assessment-public-verifier")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root_raw = std.path.join(temp.path(), "data")
+        std.sys.Fs.create_dir_mode(root_raw.clone(), 0o700u32)?
+        let root = std.path.resolve(root_raw) ?? root_raw.clone()
+        let base = std.path.join(root.clone(), "leader-cwd")
+        std.sys.Fs.create_dir_mode(base.clone(), 0o700u32)?
+        let cwd = std.path.join(base, WRAV_SESSION.clone())
+        std.sys.Fs.create_dir_mode(cwd.clone(), 0o700u32)?
+        let stat = std.sys.Fs.lstat(cwd.clone())?
+        let cwd_identity = "${stat.dev}:${stat.inode}"
+        let selection = std.json.encode(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration {
+                agent_id: "pi".clone(),
+                model: .Some("fixture-model".clone()),
+                options: Map.new(),
+            },
+            profile_id: .None,
+        })
+        let witness = std.json.encode(host_blood.harnesses.providers.pi.PiPreOfferWitness {
+            runtime: host_blood.harnesses.providers.pi.pi_witness_runtime(
+                "assessment".clone(), "stamp".clone(),
+            ),
+            salt: "salt".clone(),
+            profile: "profile".clone(),
+        })
+        let candidate = wrav_candidate(
+            selection.clone(), cwd_identity.clone(), .Some(witness.clone()),
+        )
+        provide {
+            WravPiIdentity,
+            host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root.clone()),
+        } {
+            let .Some(proof) = host_blood.toolkits.codemode.AssessmentRecoveryVerifier.verify(
+                candidate.clone(),
+            ) else {
+                assert false
+                return
+            }
+            assert proof.witness_json == witness
+            assert proof.selection_json == selection
+            assert !host_blood.toolkits.codemode.AssessmentRecoveryVerifier.continuation_available()
+
+            // Wrong role, missing model, or changed private directory fail closed.
+            let wrong_role = std.json.encode(host_blood.harnesses.providers.pi.PiPreOfferWitness {
+                runtime: host_blood.harnesses.providers.pi.pi_witness_runtime(
+                    "captain".clone(), "stamp".clone(),
+                ),
+                salt: "salt".clone(),
+                profile: "profile".clone(),
+            })
+            let bad_role = wrav_candidate(
+                selection.clone(), cwd_identity.clone(), .Some(wrong_role),
+            )
+            assert host_blood.toolkits.codemode.AssessmentRecoveryVerifier.verify(
+                bad_role,
+            ) is .None
+
+            let bad_cwd = wrav_candidate(
+                selection.clone(), "0:0".clone(), .Some(witness.clone()),
+            )
+            assert host_blood.toolkits.codemode.AssessmentRecoveryVerifier.verify(
+                bad_cwd,
+            ) is .None
+
+            let no_model = std.json.encode(host_blood.agents.Selection {
+                configuration: host_blood.agents.Configuration {
+                    agent_id: "pi".clone(),
+                    model: .None,
+                    options: Map.new(),
+                },
+                profile_id: .None,
+            })
+            let bad_selection = wrav_candidate(
+                no_model, cwd_identity.clone(), .Some(witness.clone()),
+            )
+            assert host_blood.toolkits.codemode.AssessmentRecoveryVerifier.verify(
+                bad_selection,
+            ) is .None
+        }
+    }
+}

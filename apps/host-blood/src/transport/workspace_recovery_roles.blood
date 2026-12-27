@@ -1,12 +1,111 @@
 namespace host_blood
 
-/// Compose the callback implementations over one Host database. Assessment
-/// has no installed owner yet, so it has no discovery rows and rejects a
-/// direct claim just as Rust does before assessment owner registration.
+/// Compose the existing Worker and Merge assessment owner authority by
+/// binding kind instead of repeating their assignment, seal and runtime
+/// checks in recovery.
+pub layer AssessmentRecoveryOwner: host_blood.toolkits.codemode.AssessmentSubmissionOwner needs {
+    std.sys.Fs,
+} {
+    fn current(
+        mut tx: bsqlite.Database,
+        binding: host_blood.toolkits.codemode.AssessmentBinding,
+    ) -> bool fails { host_blood.toolkits.codemode.AssessmentSubmissionError } {
+        match binding.kind {
+            .Worker => provide { host_blood.workers.WorkerAssessmentSubmissionOwner } {
+                host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
+                    mut tx, binding.clone(),
+                )?
+            },
+            .Merge => provide { host_blood.missions.MergeAssessmentSubmissionOwner } {
+                host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
+                    mut tx, binding.clone(),
+                )?
+            },
+        }
+    }
+}
+
+priv fn wr_assessment_uuid(value: str) -> bool {
+    if !host_blood.missions.specify.valid_uuid(value) { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte >= 65 && byte <= 70 { return false }
+    }
+    true
+}
+
+/// Public discovery rows for the Assessment recovery scope, encoded with the
+/// shared six-field shape.
+pub fn list_assessment_workspace_recovery(
+    path: str,
+) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock,
+    host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+    host_blood.toolkits.codemode.AssessmentRecoveryVerifier,
+} fails { WorkspaceRecoveryError } {
+    let rows = host_blood.toolkits.codemode.list_assessment_workspace_recovery(
+        path,
+    ) catch {
+        _ => fail .Store,
+    }
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        out.push(std.json.encode(WorkspaceRecoveryRow {
+            scope: row.scope,
+            mission_id: row.mission_id,
+            attempt_id: row.attempt_id,
+            title: row.title,
+            state: row.state,
+            reason: row.reason,
+        }))
+    }
+    out
+}
+
+/// Bind one public Assessment recovery target to the existing transactional
+/// reserve-and-replay contract. Native launch stays an explicit boundary in
+/// the verifier seam, never inferred from a saved witness.
+pub fn resume_assessment_workspace_recovery(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+    host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+    host_blood.toolkits.codemode.AssessmentRecoveryVerifier,
+} fails { WorkspaceRecoveryError } {
+    if target.scope != "assessment"
+        || !wr_assessment_uuid(request_id.clone())
+        || !wr_assessment_uuid(target.mission_id.clone())
+        || !wr_assessment_uuid(target.attempt_id.clone())
+    {
+        fail .Invalid
+    }
+    let result = host_blood.toolkits.codemode.resume_assessment_recovery(
+        path,
+        host_blood.toolkits.codemode.AssessmentRecoveryRequest {
+            request_id: request_id.clone(),
+            mission_id: target.mission_id.clone(),
+            attempt_id: target.attempt_id.clone(),
+        },
+    ) catch {
+        _ => fail .Store,
+    }
+    WorkspaceRecoveryResult {
+        scope: "assessment".clone(),
+        mission_id: result.receipt.mission_id,
+        attempt_id: result.receipt.attempt_id,
+        outcome: result.receipt.outcome,
+        reason: result.receipt.reason,
+    }
+}
+
+/// Compose the callback implementations over one Host database.
 pub layer WorkspaceRecoveryRoles.Sqlite(path: str): WorkspaceRecoveryRoles needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random,
     OnboardingRecoveryAuthority, CaptainRecoveryAuthority, LeaderRecoveryAuthority,
     SubagentRecoveryAuthority,
+    host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+    host_blood.toolkits.codemode.AssessmentRecoveryVerifier,
 } {
     fn list(scope: str) -> Vec<str> fails { WorkspaceRecoveryError } {
         match scope {
@@ -16,7 +115,7 @@ pub layer WorkspaceRecoveryRoles.Sqlite(path: str): WorkspaceRecoveryRoles needs
             "worker" => list_worker_workspace_recovery(path.clone())?,
             "verify" => list_verify_workspace_recovery(path.clone())?,
             "subagent" => list_subagent_workspace_recovery(path.clone())?,
-            "assessment" => [],
+            "assessment" => list_assessment_workspace_recovery(path.clone())?,
             _ => fail .Invalid,
         }
     }
@@ -31,7 +130,7 @@ pub layer WorkspaceRecoveryRoles.Sqlite(path: str): WorkspaceRecoveryRoles needs
             "worker" => resume_worker_workspace_recovery(db_path, request_id, target)?,
             "verify" => resume_verify_workspace_recovery(db_path, request_id, target)?,
             "subagent" => resume_subagent_workspace_recovery(db_path, request_id, target)?,
-            "assessment" => fail .Store,
+            "assessment" => resume_assessment_workspace_recovery(db_path, request_id, target)?,
             _ => fail .Invalid,
         }
     }
@@ -56,11 +155,13 @@ priv fn live_workspace_recovery_route(
         host_blood.agents.Preferences.Sqlite(path),
         host_blood.agents.Selections.Live,
         host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
-        host_blood.harnesses.providers.pi.PiIdentity.Local(root),
+        host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
         OnboardingRecoveryAuthority.Local,
         CaptainRecoveryAuthority.Local,
         LeaderRecoveryAuthority.Local,
         SubagentRecoveryAuthority.Local,
+        AssessmentRecoveryOwner,
+        host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),
         WorkspaceRecoveryRoles.Sqlite(path),
     } {
         workspace_recovery_route_at(path, route, text)

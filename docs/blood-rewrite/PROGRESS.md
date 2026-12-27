@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Assessment workspace recovery now checks the current Worker or Merge
+  owner, pinned Pi witness, and private session directory through the
+  public recovery dispatcher. The package check and 13 focused tests
+  passed, including blocked receipts and replay. The rebuilt library
+  passed the mixed-role Rust HTTP/Blood Iroh recovery regression.
+  Native Pi Assessment continuation remains open and returns a blocked
+  receipt without reserving a successor.
+
 - Toolkit Iroh verifies the 48 KiB Verify evidence budget across separate
   scripts in one review turn. Pinned diffs consume the shared budget, a
   further large diff is refused, and a smaller diff still succeeds. The

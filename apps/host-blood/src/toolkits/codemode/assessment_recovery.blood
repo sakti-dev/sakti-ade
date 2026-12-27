@@ -58,9 +58,12 @@ pub struct AssessmentWitnessProof {
 
 /// Native witness seam. The production Host layer validates the saved Pi
 /// pre-offer witness, private directory and pinned model/selection; focused
-/// tests use a fake verifier. Returning `.None` blocks replacement.
+/// tests use a fake verifier. Returning `.None` blocks replacement. The
+/// launcher seam reports whether the normal Host scheduler can continue a
+/// verified assessment; when false the attempt stays blocked with `AR_BOUNDARY`.
 pub service AssessmentRecoveryVerifier {
     fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof>
+    fn continuation_available() -> bool
 }
 
 /// Public row for workspace recovery discovery in the assessment scope.
@@ -108,6 +111,11 @@ priv const AR_STALE: str =
     "This is not the current interrupted assessment attempt."
 priv const AR_SUCCESSOR_USED: str =
     "The one explicitly authorized replacement has already run."
+/// The Blood Host has no native Pi launcher/scheduler continuation for a
+/// verified Assessment successor yet. A valid proof still never authorizes
+/// launch on its own; the missing boundary stays explicit and blocked.
+priv const AR_BOUNDARY: str =
+    "The native Pi Assessment continuation boundary is unavailable in this Host."
 
 priv const AR_LOAD_SQL: str = """
 SELECT s.id,s.parent,s.kind,s.mission,s.seal,s.selection,s.cwd_identity,
@@ -203,6 +211,76 @@ priv fn ar_int(
 priv fn ar_uuid(value: str) -> bool {
     let parsed = std.Uuid.parse(value) ?? return false
     std.Uuid.version(parsed) == 4u8 && std.Uuid.text(parsed) == value
+}
+
+/// Production witness check: require the exact saved Pi pre-offer witness,
+/// pinned assessment selection/model, and the owner-private empty directory.
+/// It never starts a provider; current local identity is resolved separately.
+priv fn ar_candidate_cwd_ok(
+    root: str, candidate: AssessmentRecoveryCandidate,
+) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !ar_uuid(candidate.session_id.clone()) { return false }
+    let base_name = match candidate.kind {
+        "worker" => "leader-cwd",
+        "merge" => "proposal-cwd",
+        _ => return false,
+    }
+    let base = std.path.join(root, base_name)
+    let resolved_base = std.path.resolve(base.clone()) ?? return false
+    if resolved_base != base { return false }
+    let cwd = std.path.join(base, candidate.session_id.clone())
+    let stat = std.sys.Fs.lstat(cwd.clone()) ?? return false
+    if stat.kind != .Dir || (stat.mode & 0o077u16) != 0u16 { return false }
+    let info = std.os.lstat(cwd.clone()) catch { std.os.Errno { .. } => return false }
+    let .Some(owner) = std.os.current_euid() else { return false }
+    if std.sys.stat_uid(info) != owner { return false }
+    let resolved = std.path.resolve(cwd.clone()) ?? return false
+    if resolved != cwd { return false }
+    let entries = std.sys.Fs.list(cwd.clone()) ?? return false
+    if !entries.is_empty() { return false }
+    "${stat.dev}:${stat.inode}" == candidate.cwd_identity
+}
+
+/// Production witness verification over the Host's local Pi identity. A
+/// saved witness is accepted only for the exact pinned Pi model/selection and
+/// an owner-private empty session directory. Native continuation remains
+/// blocked until the Host owns that scheduler boundary.
+pub layer AssessmentRecoveryVerifier.Local(
+    root: str,
+): AssessmentRecoveryVerifier needs {
+    std.sys.Fs, std.os.Libc, host_blood.harnesses.providers.pi.PiIdentityResolver,
+} {
+    fn verify(
+        candidate: AssessmentRecoveryCandidate,
+    ) -> Option<AssessmentWitnessProof> {
+        if candidate.state != "interrupted" { return .None }
+        let .Some(witness) = candidate.witness_json.clone() else { return .None }
+        if witness.is_empty() { return .None }
+        let selection = match try std.json.decode<host_blood.agents.Selection>(
+            candidate.selection_json.clone(),
+        ) {
+            .Ok(value) => value,
+            .Err(_) => return .None,
+        }
+        if selection.configuration.agent_id != "pi" { return .None }
+        let .Some(model) = selection.configuration.model.clone() else { return .None }
+        if model.is_empty() { return .None }
+        if !ar_candidate_cwd_ok(root.clone(), candidate.clone()) { return .None }
+        match try host_blood.harnesses.providers.pi.validate_pi_pre_offer(
+            witness.clone(), candidate.selection_json.clone(), "assessment",
+        ) {
+            .Ok(_) => (),
+            .Err(_) => return .None,
+        }
+        .Some(AssessmentWitnessProof {
+            witness_json: witness,
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+
+    fn continuation_available() -> bool {
+        host_blood.harnesses.providers.pi.pi_native_launcher_available()
+    }
 }
 
 priv fn ar_candidate(
@@ -506,7 +584,11 @@ pub fn list_assessment_workspace_recovery(
         let final_reason: Option<str> = match reason {
             .Some(text) => .Some(text),
             .None => match ar_proof(candidate.clone()) {
-                .Some(_) => .None,
+                .Some(_) => if AssessmentRecoveryVerifier.continuation_available() {
+                    .None
+                } else {
+                    .Some(AR_BOUNDARY.clone())
+                },
                 .None => .Some(AR_PROFILE.clone()),
             },
         }
@@ -636,6 +718,12 @@ pub fn resume_assessment_recovery(
                     {
                         let receipt = ar_store_receipt(
                             mut tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
+                        )?
+                        return AssessmentRecoveryResult { receipt: receipt, launch: .None }
+                    }
+                    if !AssessmentRecoveryVerifier.continuation_available() {
+                        let receipt = ar_store_receipt(
+                            mut tx, request.clone(), "blocked", .Some(AR_BOUNDARY.clone()),
                         )?
                         return AssessmentRecoveryResult { receipt: receipt, launch: .None }
                     }

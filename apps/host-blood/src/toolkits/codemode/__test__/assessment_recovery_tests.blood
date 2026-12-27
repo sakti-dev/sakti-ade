@@ -79,11 +79,33 @@ priv layer ArAcceptVerifier: AssessmentRecoveryVerifier {
             selection_json: candidate.selection_json.clone(),
         })
     }
+
+    fn continuation_available() -> bool {
+        true
+    }
+}
+
+priv layer ArNoLaunchVerifier: AssessmentRecoveryVerifier {
+    fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
+        let .Some(witness) = candidate.witness_json.clone() else { return .None }
+        .Some(AssessmentWitnessProof {
+            witness_json: witness,
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+
+    fn continuation_available() -> bool {
+        false
+    }
 }
 
 priv layer ArRejectVerifier: AssessmentRecoveryVerifier {
     fn verify(_candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
         .None
+    }
+
+    fn continuation_available() -> bool {
+        true
     }
 }
 
@@ -94,6 +116,10 @@ priv layer ArMismatchVerifier: AssessmentRecoveryVerifier {
             witness_json: ART_WITNESS_CHANGED.clone(),
             selection_json: candidate.selection_json.clone(),
         })
+    }
+
+    fn continuation_available() -> bool {
+        true
     }
 }
 
@@ -112,6 +138,10 @@ priv layer ArMutatingVerifier(path: str, sql: str): AssessmentRecoveryVerifier n
             witness_json: witness,
             selection_json: candidate.selection_json.clone(),
         })
+    }
+
+    fn continuation_available() -> bool {
+        true
     }
 }
 
@@ -835,5 +865,52 @@ test "assessment recovery validates request membership and shape" {
         } catch { AssessmentRecoveryError.InvalidRequest => true, _ => false }
         assert malformed
         assert ar_t_count_results(path.clone())? == 0i64
+    }
+}
+
+test "assessment recovery keeps verified attempts blocked at the launch boundary" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArNoLaunchVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-boundary")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+
+        let rows = list_assessment_workspace_recovery(path.clone()) catch { _ => assert false }
+        assert rows.len() == 1u64
+        assert rows[0u64].state == "blocked"
+        assert rows[0u64].reason == .Some(
+            "The native Pi Assessment continuation boundary is unavailable in this Host.".clone(),
+        )
+
+        let blocked = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert blocked.receipt.outcome == "blocked"
+        assert blocked.receipt.attempt_id == ART_ATTEMPT
+        assert blocked.receipt.reason == .Some(
+            "The native Pi Assessment continuation boundary is unavailable in this Host.".clone(),
+        )
+        assert blocked.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+        assert ar_t_count_results(path.clone())? == 1i64
+        assert ar_t_text(
+            path.clone(),
+            "SELECT active FROM assessment_sessions WHERE id='${ART_SESSION}'",
+            [],
+        )? == .Some(ART_ATTEMPT.clone())
+
+        // Exact durable replay keeps the blocked receipt without reserving.
+        let replay = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert replay.receipt.outcome == "blocked"
+        assert replay.receipt.reason == blocked.receipt.reason
+        assert replay.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+        assert ar_t_count_results(path.clone())? == 1i64
     }
 }
