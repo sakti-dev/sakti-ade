@@ -1,0 +1,634 @@
+namespace host_blood.missions.specify
+
+/// A takeover selector names an individual slice, never a registered Project.
+pub fn takeover_slice_selector(project: str) -> Option<str> {
+    if !project.starts_with("slice:") { return .None }
+    let slice = project[6..].clone()
+    if !valid_deliverable_id(slice.clone()) { return .None }
+    .Some(slice)
+}
+
+/// Additive durable directory-identity pins for active takeover mounts.
+///
+/// A pin is recorded once per takeover admission (or first resolved access)
+/// and must match every later resolution. Replacing the worktree directory,
+/// Git admin directory or registered checkout at the same path changes one of
+/// these identities and is refused.
+pub const TAKEOVER_ACCESS_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_takeover_mount_pins (
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    fenced_version INTEGER NOT NULL CHECK(fenced_version >= 0),
+    path TEXT NOT NULL,
+    directory_id TEXT NOT NULL,
+    admin_id TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    common_id TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, slice_id, attempt_id, fenced_version)
+);
+"""
+
+/// Only the current active takeover of the live Leader's Build may resolve the
+/// old Worker worktree. The fence keeps the original active-generation guard
+/// and also requires the canonical Mission, stopped slice/attempt state and
+/// matching control Mission.
+priv const TAKEOVER_ACCESS_SQL: str =
+    "SELECT t.project_id,t.attempt_id,t.fenced_version,s.base_commit
+     FROM blood_work_slice_takeovers t
+     JOIN blood_multi_builds b ON b.build_id=t.build_id
+     JOIN blood_multi_worker_control c ON c.attempt_id=t.attempt_id
+         AND c.build_id=t.build_id AND c.slice_id=t.slice_id
+     JOIN blood_multi_slices s ON s.attempt_id=t.attempt_id
+         AND s.build_id=t.build_id AND s.slice_id=t.slice_id
+     JOIN blood_multi_attempts a ON a.attempt_id=t.attempt_id
+         AND a.build_id=t.build_id AND a.slice_id=t.slice_id
+     WHERE t.build_id=? AND t.slice_id=? AND b.mission_id=?
+       AND t.owner_kind='leader' AND t.state='active'
+       AND c.generation=t.fenced_version AND c.intent IS NULL
+       AND t.fenced_version=t.prior_version+1
+       AND t.project_id=s.project_id AND s.attempt_id=t.attempt_id
+       AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
+       AND a.state!='active' AND c.mission_id=b.mission_id"
+
+@derive(Copy, Eq)
+pub enum TakeoverAccessError {
+    InvalidSelector,
+    StaleTurn,
+    InactiveTakeover,
+    ReplacedWorktree,
+    Unavailable,
+}
+
+pub fn TakeoverAccessError.code(error: TakeoverAccessError) -> str {
+    match error {
+        .InvalidSelector => "invalid_takeover_selector",
+        .StaleTurn => "stale_leader_turn",
+        .InactiveTakeover => "inactive_takeover",
+        .ReplacedWorktree => "replaced_takeover_worktree",
+        .Unavailable => "takeover_access_unavailable",
+    }
+}
+
+/// One resolved, identity-pinned `slice:<id>` mount for a live Leader turn.
+pub struct TakeoverMount {
+    pub project_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub build_id: str,
+    pub mission_id: str,
+    pub fenced_version: u64,
+    pub base_commit: str,
+    pub worktree_root: str,
+    pub directory_id: str,
+    pub admin_id: str,
+    pub root_id: str,
+    pub common_id: str,
+    pub permission_mode: host_blood.missions.delivery.PermissionMode,
+    pub can_write: bool,
+}
+
+/// The Leader Build permission mode, matching Rust: `worker_modes` for the
+/// Build, then the canonical Mission override/initial mode, defaulting to Ask
+/// For Approval. Ask For Approval is preserved and never silently widened.
+pub fn effective_takeover_permission_mode(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+) -> Result<host_blood.missions.delivery.PermissionMode, TakeoverAccessError> needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.Unavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    if ta_table_exists(mut db, "worker_modes") {
+        let rows = match try db.query_params(
+            "SELECT mode FROM worker_modes WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.Unavailable),
+        }
+        if !rows.is_empty() {
+            let .Some(label) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
+            return .Ok(ta_parse_mode(label) ?? .AskForApproval)
+        }
+    }
+    let canonical = host_blood.missions.approval.effective_mode_in_db(mut db, mission_id.clone()) catch {
+        _ => return .Err(.Unavailable),
+    }
+    match canonical {
+        .Some(mode) => .Ok(ta_mode_from_capability(mode)),
+        .None => .Ok(.AskForApproval),
+    }
+}
+
+/// Whether the effective mode grants workspace writes without an approval
+/// callback. Ask For Approval stays read-only here until the parent dispatcher
+/// supplies the exact-action approval admission.
+pub fn takeover_mode_can_write(mode: host_blood.missions.delivery.PermissionMode) -> bool {
+    match mode {
+        .AskForApproval => false,
+        .AcceptEdits => true,
+        .FullAccess => true,
+    }
+}
+
+/// Resolve one live Leader turn's `slice:<id>` mount, also suitable for
+/// pinning immediately after takeover admission. The turn and admitted
+/// Build come from Host state, the takeover must remain active and fenced to
+/// the current control generation, and the old Worker worktree is validated
+/// through the checkpoint checks and pinned directory identities.
+pub fn resolve_takeover_mount(
+    db_path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+) -> Result<TakeoverMount, TakeoverAccessError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(slice_id) = takeover_slice_selector(project_id.clone()) else {
+        return .Err(.InvalidSelector)
+    }
+    let grant = match current_leader_grant(db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone()) {
+        .Ok(value) => value,
+        .Err(.StoreUnavailable) => return .Err(.Unavailable),
+        .Err(_) => return .Err(.StaleTurn),
+    }
+    if grant.mission_id != scope.mission_id {
+        return .Err(.StaleTurn)
+    }
+    let takeover = match ta_read_takeover(
+        db_path.clone(), grant.mission_id.clone(), grant.build_id.clone(), slice_id.clone(),
+    ) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .Err(.InactiveTakeover),
+        .Err(error) => return .Err(error),
+    }
+    let worktree = match host_blood.workers.validate_takeover_worktree(
+        takeover.project_id.clone(), takeover.attempt_id.clone(), takeover.base_commit.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(host_blood.workers.CheckpointError.StaleAttempt) => return .Err(.StaleTurn),
+        .Err(_) => return .Err(.ReplacedWorktree),
+    }
+    // A takeover may complete, cancel, or change generation while Git runs.
+    let current = match ta_read_takeover(
+        db_path.clone(), grant.mission_id.clone(), grant.build_id.clone(), slice_id.clone(),
+    ) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .Err(.InactiveTakeover),
+        .Err(error) => return .Err(error),
+    }
+    if current.project_id != takeover.project_id
+        || current.attempt_id != takeover.attempt_id
+        || current.base_commit != takeover.base_commit
+        || current.fenced_version != takeover.fenced_version
+    {
+        return .Err(.InactiveTakeover)
+    }
+    let pinned = match ta_pin_status(
+        db_path.clone(), grant.build_id.clone(), slice_id.clone(),
+        takeover.clone(), worktree.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if !pinned {
+        ta_pin_worktree(
+            db_path.clone(), grant.mission_id.clone(), grant.build_id.clone(),
+            slice_id.clone(), takeover.clone(), worktree.clone(),
+        ) catch {
+            error => return .Err(error),
+        }
+    }
+    // A cancelled or completed turn, another admitted Build, or a stale turn
+    // during the filesystem/pin work is refused before any mount is returned.
+    let final_grant = match current_leader_grant(db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone()) {
+        .Ok(value) => value,
+        .Err(.StoreUnavailable) => return .Err(.Unavailable),
+        .Err(_) => return .Err(.StaleTurn),
+    }
+    if final_grant.mission_id != grant.mission_id
+        || final_grant.build_id != grant.build_id
+        || final_grant.turn_id != grant.turn_id
+    {
+        return .Err(.StaleTurn)
+    }
+    let mode = match effective_takeover_permission_mode(
+        db_path.clone(), grant.mission_id.clone(), grant.build_id.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    .Ok(TakeoverMount {
+        project_id: project_id.clone(),
+        slice_id: slice_id.clone(),
+        attempt_id: takeover.attempt_id.clone(),
+        build_id: grant.build_id.clone(),
+        mission_id: grant.mission_id.clone(),
+        fenced_version: takeover.fenced_version,
+        base_commit: takeover.base_commit.clone(),
+        worktree_root: worktree.path.clone(),
+        directory_id: worktree.dir_id.clone(),
+        admin_id: worktree.admin_id.clone(),
+        root_id: worktree.root_id.clone(),
+        common_id: worktree.common_id.clone(),
+        permission_mode: mode,
+        can_write: takeover_mode_can_write(mode),
+    })
+}
+
+/// All valid active takeover mounts for one live Leader turn. A mount whose
+/// identity or gate no longer validates is omitted; a stale turn fails.
+pub fn active_takeover_mounts(
+    db_path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> Result<Vec<TakeoverMount>, TakeoverAccessError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let grant = match current_leader_grant(db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone()) {
+        .Ok(value) => value,
+        .Err(.StoreUnavailable) => return .Err(.Unavailable),
+        .Err(_) => return .Err(.StaleTurn),
+    }
+    if grant.mission_id != scope.mission_id {
+        return .Err(.StaleTurn)
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err(.Unavailable),
+    }
+    let rows = match try db.query_params(
+        "SELECT t.slice_id FROM blood_work_slice_takeovers t
+         JOIN blood_multi_builds b ON b.build_id=t.build_id
+         WHERE t.build_id=? AND b.mission_id=? AND t.owner_kind='leader' AND t.state='active'
+         ORDER BY t.slice_id",
+        [
+            bsqlite.OwnedVal.text(grant.build_id.clone()),
+            bsqlite.OwnedVal.text(grant.mission_id.clone()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => {
+            bsqlite.Database.close(move db)
+            return .Err(.Unavailable)
+        },
+    }
+    let slice_ids: Vec<str> = []
+    for index in 0..rows.len() {
+        let .Some(id) = ta_text(rows, index, 0) else {
+            bsqlite.Database.close(move db)
+            return .Err(.Unavailable)
+        }
+        slice_ids.push(id)
+    }
+    bsqlite.Database.close(move db)
+    let mounts: Vec<TakeoverMount> = []
+    for slice_id in slice_ids.view_of() {
+        let project_id = "slice:${slice_id}"
+        match resolve_takeover_mount(db_path.clone(), scope.clone(), project_id) {
+            .Ok(mount) => mounts.push(mount.clone()),
+            .Err(.InactiveTakeover) => (),
+            .Err(.ReplacedWorktree) => (),
+            .Err(.InvalidSelector) => (),
+            .Err(error) => return .Err(error),
+        }
+    }
+    .Ok(mounts)
+}
+
+/// The workspace mount view for one resolved takeover.
+pub fn takeover_workspace_mount(mount: TakeoverMount) -> host_blood.toolkits.workspace.Mount {
+    host_blood.toolkits.workspace.Mount {
+        project_id: mount.project_id.clone(),
+        worktree_root: mount.worktree_root.clone(),
+        can_write: mount.can_write,
+    }
+}
+
+/// Map a takeover refusal onto the shared workspace Access error surface.
+pub fn takeover_access_error(error: TakeoverAccessError) -> host_blood.toolkits.workspace.Error {
+    match error {
+        .InvalidSelector => .UnknownProject,
+        .InactiveTakeover => .UnknownProject,
+        .StaleTurn => .StaleAttempt,
+        .ReplacedWorktree => .StaleAttempt,
+        .Unavailable => .Unavailable,
+    }
+}
+
+/// The live Leader Build workspace Access layer. It derives the Mission,
+/// admitted Build and turn from the Host scope on every call, so an unrelated
+/// active Build, stale/cancelled turn, completed takeover or old generation
+/// cannot mount the slice. The directory identity is pinned at admission (or
+/// the first resolved access) and revalidated before each mount is returned.
+pub layer TakeoverAccess(db_path: str): host_blood.toolkits.workspace.Access needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn mount(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        let mount = resolve_takeover_mount(db_path.clone(), scope, project_id) catch {
+            error => fail takeover_access_error(error),
+        }
+        takeover_workspace_mount(mount)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal SQLite and pin helpers
+// ---------------------------------------------------------------------------------------------
+
+priv struct TaTakeover {
+    pub project_id: str,
+    pub attempt_id: str,
+    pub fenced_version: u64,
+    pub base_commit: str,
+}
+
+priv fn ta_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return false,
+    }
+    if rows.is_empty() { return false }
+    match ta_u64(rows, 0, 0) {
+        .Some(count) => count > 0u64,
+        .None => false,
+    }
+}
+
+priv fn ta_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn ta_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ta_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn ta_parse_mode(label: str) -> Option<host_blood.missions.delivery.PermissionMode> {
+    match label {
+        "ask_for_approval" => .Some(.AskForApproval),
+        "accept_edits" => .Some(.AcceptEdits),
+        "full_access" => .Some(.FullAccess),
+        _ => .None,
+    }
+}
+
+priv fn ta_mode_from_capability(
+    mode: host_blood.workers.CapabilityMode,
+) -> host_blood.missions.delivery.PermissionMode {
+    match mode {
+        .AskForApproval => .AskForApproval,
+        .AcceptEdits => .AcceptEdits,
+        .FullAccess => .FullAccess,
+    }
+}
+
+priv fn ta_takeover_row(rows: bsqlite.RowSet, ordinal: u64) -> Option<TaTakeover> {
+    let .Some(project_id) = ta_text(rows, ordinal, 0) else { return .None }
+    let .Some(attempt_id) = ta_text(rows, ordinal, 1) else { return .None }
+    let .Some(fenced_version) = ta_u64(rows, ordinal, 2) else { return .None }
+    let .Some(base_commit) = ta_text(rows, ordinal, 3) else { return .None }
+    .Some(TaTakeover {
+        project_id: project_id,
+        attempt_id: attempt_id,
+        fenced_version: fenced_version,
+        base_commit: base_commit,
+    })
+}
+
+priv fn ta_read_takeover(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    slice_id: str,
+) -> Result<Option<TaTakeover>, TakeoverAccessError> needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.Unavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = match try db.query_params(
+        TAKEOVER_ACCESS_SQL,
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(slice_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.Unavailable),
+    }
+    if rows.is_empty() { return .Ok(.None) }
+    let .Some(row) = ta_takeover_row(rows, 0) else { return .Err(.Unavailable) }
+    .Ok(.Some(row))
+}
+
+/// Whether a matching pin already exists. A missing pin table or row answers
+/// false; an existing pin with any different identity is a replaced worktree.
+priv fn ta_pin_status(
+    db_path: str,
+    build_id: str,
+    slice_id: str,
+    takeover: TaTakeover,
+    worktree: host_blood.workers.TakeoverWorktree,
+) -> Result<bool, TakeoverAccessError> needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.Unavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    if !ta_table_exists(mut db, "blood_takeover_mount_pins") {
+        return .Ok(false)
+    }
+    let rows = match try db.query_params(
+        "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
+         FROM blood_takeover_mount_pins
+         WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(slice_id.clone()),
+            bsqlite.OwnedVal.text(takeover.attempt_id.clone()),
+            bsqlite.OwnedVal.Int(takeover.fenced_version.to_i64()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.Unavailable),
+    }
+    if rows.is_empty() { return .Ok(false) }
+    let .Some(project_id) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
+    let .Some(path) = ta_text(rows, 0, 1) else { return .Err(.Unavailable) }
+    let .Some(directory_id) = ta_text(rows, 0, 2) else { return .Err(.Unavailable) }
+    let .Some(admin_id) = ta_text(rows, 0, 3) else { return .Err(.Unavailable) }
+    let .Some(root_id) = ta_text(rows, 0, 4) else { return .Err(.Unavailable) }
+    let .Some(common_id) = ta_text(rows, 0, 5) else { return .Err(.Unavailable) }
+    let .Some(base_commit) = ta_text(rows, 0, 6) else { return .Err(.Unavailable) }
+    if project_id != takeover.project_id
+        || path != worktree.path
+        || directory_id != worktree.dir_id
+        || admin_id != worktree.admin_id
+        || root_id != worktree.root_id
+        || common_id != worktree.common_id
+        || base_commit != takeover.base_commit
+    {
+        return .Err(.ReplacedWorktree)
+    }
+    .Ok(true)
+}
+
+/// Record the directory identity pin for one active takeover. Inside the
+/// IMMEDIATE transaction the active-fenced takeover row is re-read, so a
+/// completion, cancellation, old generation or unrelated Build cannot leave a
+/// reusable pin. A pre-existing pin is compared rather than overwritten.
+priv fn ta_pin_worktree(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    slice_id: str,
+    takeover: TaTakeover,
+    worktree: host_blood.workers.TakeoverWorktree,
+) -> () needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { TakeoverAccessError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => fail .Unavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let now = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let _ = tx.exec(TAKEOVER_ACCESS_SCHEMA)?
+        let rows = tx.query_params(
+            TAKEOVER_ACCESS_SQL,
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(slice_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+        if rows.is_empty() { fail TakeoverAccessError.InactiveTakeover }
+        let .Some(live) = ta_takeover_row(rows, 0) else { fail TakeoverAccessError.Unavailable }
+        if live.project_id != takeover.project_id
+            || live.attempt_id != takeover.attempt_id
+            || live.base_commit != takeover.base_commit
+            || live.fenced_version != takeover.fenced_version
+        {
+            fail TakeoverAccessError.InactiveTakeover
+        }
+        let pinned = tx.query_params(
+            "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
+             FROM blood_takeover_mount_pins
+             WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(slice_id.clone()),
+                bsqlite.OwnedVal.text(takeover.attempt_id.clone()),
+                bsqlite.OwnedVal.Int(takeover.fenced_version.to_i64()),
+            ],
+        )?
+        if !pinned.is_empty() {
+            let .Some(project_id) = ta_text(pinned, 0, 0) else { fail TakeoverAccessError.Unavailable }
+            let .Some(path) = ta_text(pinned, 0, 1) else { fail TakeoverAccessError.Unavailable }
+            let .Some(directory_id) = ta_text(pinned, 0, 2) else { fail TakeoverAccessError.Unavailable }
+            let .Some(admin_id) = ta_text(pinned, 0, 3) else { fail TakeoverAccessError.Unavailable }
+            let .Some(root_id) = ta_text(pinned, 0, 4) else { fail TakeoverAccessError.Unavailable }
+            let .Some(common_id) = ta_text(pinned, 0, 5) else { fail TakeoverAccessError.Unavailable }
+            let .Some(base_commit) = ta_text(pinned, 0, 6) else { fail TakeoverAccessError.Unavailable }
+            if project_id != takeover.project_id
+                || path != worktree.path
+                || directory_id != worktree.dir_id
+                || admin_id != worktree.admin_id
+                || root_id != worktree.root_id
+                || common_id != worktree.common_id
+                || base_commit != takeover.base_commit
+            {
+                fail TakeoverAccessError.ReplacedWorktree
+            }
+            return ()
+        }
+        // A canonical Rust Worker attempt row, when present, is an earlier
+        // admission-time identity and must match before the pin is created.
+        let lc_path: Option<str> = .None
+        let lc_dir: Option<str> = .None
+        match try tx.query_params(
+            "SELECT path,directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(takeover.attempt_id.clone())],
+        ) {
+            .Ok(rows) => {
+                if !rows.is_empty() {
+                    lc_path = ta_optional_text(rows, 0, 0)
+                    lc_dir = ta_optional_text(rows, 0, 1)
+                }
+            },
+            .Err(_) => (),
+        }
+        match lc_path {
+            .Some(path) => if path != worktree.path { fail TakeoverAccessError.ReplacedWorktree },
+            .None => (),
+        }
+        match lc_dir {
+            .Some(directory_id) => if directory_id != worktree.dir_id { fail TakeoverAccessError.ReplacedWorktree },
+            .None => (),
+        }
+        let inserted = tx.exec_params(
+            "INSERT INTO blood_takeover_mount_pins(
+                build_id,slice_id,attempt_id,project_id,fenced_version,path,
+                directory_id,admin_id,root_id,common_id,base_commit,created_ms)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(slice_id.clone()),
+                bsqlite.OwnedVal.text(takeover.attempt_id.clone()),
+                bsqlite.OwnedVal.text(takeover.project_id.clone()),
+                bsqlite.OwnedVal.Int(takeover.fenced_version.to_i64()),
+                bsqlite.OwnedVal.text(worktree.path.clone()),
+                bsqlite.OwnedVal.text(worktree.dir_id.clone()),
+                bsqlite.OwnedVal.text(worktree.admin_id.clone()),
+                bsqlite.OwnedVal.text(worktree.root_id.clone()),
+                bsqlite.OwnedVal.text(worktree.common_id.clone()),
+                bsqlite.OwnedVal.text(takeover.base_commit.clone()),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        if inserted != 1i64 { fail TakeoverAccessError.Unavailable }
+        ()
+    }) catch {
+        TakeoverAccessError.InactiveTakeover => fail .InactiveTakeover,
+        TakeoverAccessError.ReplacedWorktree => fail .ReplacedWorktree,
+        _ => fail .Unavailable,
+    }
+}

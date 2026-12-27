@@ -170,11 +170,11 @@ entries record their results at the time of the wave.
     subsequent tool write. Leader dispatch and generation-fenced takeover
     are wired. A headless Leader turn verifies populated observations,
     takeover of a paused attempt, frozen Git diff, exact replay and
-    Integration. Port the live `slice:<id>` Worktree grant, including
-    directory identity and permission mode, so a Leader can edit the
-    takeover target before sealing it. Build Leader background Explore
-    now runs through the live scheduler with the pinned Project grant.
-    Verify the Specify-phase grant, restart behavior and provider-witness
+    Integration. The live `slice:<id>` grant pins Worktree identity
+    and verifies that a Leader can edit in Full Access before sealing.
+    Ask for Approval writes remain open. Build Leader background Explore
+    and Specify foreground Explore run through the public Host with pinned
+    Project grants. Verify Specify background restart and provider-witness
     resume.
   - [ ] Existing Blood workspace, scripts and skill-reader tools.
     Compare advertised and callable tools for each role, including

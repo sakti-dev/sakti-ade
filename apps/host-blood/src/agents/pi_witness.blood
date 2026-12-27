@@ -91,6 +91,19 @@ pub fn pi_native_launcher_available() -> bool {
     false
 }
 
+/// Validate the local identity without starting Pi. A matching fingerprint
+/// still requires an independent proof that the old run stopped pre-offer.
+pub layer PiIdentity.Local(root: str): PiIdentityResolver needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} {
+    fn resolve(role: str, model: Option<str>, salt: str) -> PiCurrentIdentity fails { PiWitnessError } {
+        if !pi_witness_role_supported(role) { fail .PolicyUnsupported }
+        let runtime = pi_resolve_executable_stamp(root)?
+        let profile = pi_resolve_profile_identity(model, salt)?
+        PiCurrentIdentity { runtime, profile }
+    }
+}
+
 /// Fail-closed production placeholder until the native Pi launcher/config
 /// resolver is available. Every saved witness is refused.
 pub layer PiIdentity.FailClosed: PiIdentityResolver {

@@ -1169,8 +1169,9 @@ for line in sys.stdin:
         verifying = "Verify reviewer" in prompt
         if "Plan both Projects" in prompt:
             transport = None
-        if "Inspect the pinned Leader Project" in prompt:
-            wait_gate("leader-child-go")
+        if "Inspect the pinned Leader Project" in prompt or "Inspect the pinned Specify Project" in prompt:
+            if "Inspect the pinned Leader Project" in prompt:
+                wait_gate("leader-child-go")
             projects = json.loads((root / "projects.json").read_text())
             code = (
                 "const page = await read({path:'README.md',project:" + json.dumps(projects[0]) + "});"
@@ -1459,6 +1460,16 @@ if (proposal.revision !== 1) throw Error("unexpected revision");
 return {{verified: true}};
 """
         )
+        if leader_takeover:
+            specify_script = provider.with_suffix(".js")
+            specify_script.write_text(f"""
+const child = await tool_call({{
+  name: "subagent.run",
+  arguments: {{preset: "explore", task: "Inspect the pinned Specify Project",
+              projects: [{json.dumps(ids[0])}]}},
+}});
+if (child.summary !== "Leader child read the pinned Project") throw Error(JSON.stringify(child));
+""" + specify_script.read_text())
         specify_turn = {"request_id": specify_request, "text": "Write the specification"}
         with delivery_activity(
             probe, startup,
@@ -1703,6 +1714,8 @@ return {{verified: true}};
             assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
             assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
             if leader_takeover:
+                mode = {"permission_mode": "full_access"}
+                assert expect(call(payload("PUT", f"{prefix}/permission-mode", mode)), 200) == mode
                 (workspace / "leader-takeover.js").write_text("""
 const manage = (args) => tool_call({name: "work_slice.manage", arguments: args});
 const before = await tool_call({name: "orchestration.status", arguments: {}});
@@ -1713,11 +1726,21 @@ const child = await tool_call({
               projects: [PROJECT_ID]},
 });
 if (child.status !== "running") throw Error(JSON.stringify(child));
+async function takeoverUnavailable(project) {
+  try { await workspace_read_text({project, path: "PARTIAL.md"}); }
+  catch (_) { return true; }
+  return false;
+}
+if (!(await takeoverUnavailable("slice:api-slice"))) throw Error("mounted before takeover");
 const started = await manage({slice_id: "api-slice", action: "take_over", reason: "Continue the paused work"});
 if (!started.taken_over) throw Error(JSON.stringify(started));
+const partial = await workspace_read_text({project: started.project, path: "PARTIAL.md"});
+if (partial.text !== "partial\\n") throw Error("wrong takeover Worktree contents");
+await workspace_write_text({project: started.project, path: "LEADER.md", text: "completed by Leader\\n"});
 const completion = {slice_id: "api-slice", action: "complete_takeover", summary: "Preserved the partial edit"};
 const completed = await manage(completion);
 if (!completed.completed) throw Error(JSON.stringify(completed));
+if (!(await takeoverUnavailable(started.project))) throw Error("still mounted after completion");
 const replay = await manage(completion);
 return {before, workers, child, started, completed, replay};
 """.replace("PROJECT_ID", json.dumps(ids[0])))
@@ -1746,6 +1769,7 @@ return {before, workers, child, started, completed, replay};
                            f"{result['started']['fenced_version']}")
                 assert git(home, "rev-parse", "--verify", witness, cwd=api) == result["completed"]["result_commit"]
                 assert git(home, "show", f"{witness}:PARTIAL.md", cwd=api) == "partial"
+                assert git(home, "show", f"{witness}:LEADER.md", cwd=api) == "completed by Leader"
                 slices = wait_slices(lambda items: items["api-slice"]["slice"]["state"] == "integrated")
                 assert slices["api-slice"]["slice"]["attempt_id"] == api_attempt, slices
                 assert prompt_counts()["worker:api-slice"] == 1, prompt_counts()

@@ -41,7 +41,7 @@ pub struct LeaderBackgroundGrant {
 pub layer LeaderSubagentTools(
     path: str, mission: str, turn: str, program: str, cwd: str, helper: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
-    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
@@ -94,6 +94,7 @@ pub layer LeaderSubagentTools(
 priv layer LeaderChildCancellation(
     path: str, parent: host_blood.toolkits.subagents.Parent, stamp: str,
 ): host_blood.toolkits.codemode.Cancellation needs {
+    host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
@@ -113,6 +114,14 @@ priv struct LeaderMemberProject {
     pub name: str = "",
     pub base_branch: str = "",
     pub base_commit: str = "",
+    pub root_path: str = "",
+}
+
+@derive(std.Json)
+priv struct LeaderSavedMount {
+    pub project_id: str = "",
+    pub commit: Option<str> = .None,
+    pub root_identity: Option<Vec<i64>> = .None,
 }
 
 priv struct LeaderParentRow {
@@ -179,7 +188,7 @@ priv fn leader_parent_row(
 
 /// The saved Mission Project pins are the only Project authority. A pin whose
 /// registered checkout or commit can no longer be read is not a mount.
-priv fn leader_projects(
+priv fn leader_projects_build(
     path: str, mission_id: str, build_id: str,
 ) -> LeaderProjects needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
@@ -249,6 +258,156 @@ priv fn leader_projects(
     LeaderProjects { pins: pins, others: others }
 }
 
+priv fn leader_saved_mount_commit(
+    mounts: Vec<LeaderSavedMount>, project_id: str,
+) -> Option<str> {
+    for mount in mounts.view_of() {
+        if mount.project_id == project_id {
+            return mount.commit.clone()
+        }
+    }
+    .None
+}
+
+priv fn leader_saved_mount_identity(
+    mounts: Vec<LeaderSavedMount>, project_id: str,
+) -> Option<Vec<i64>> {
+    for mount in mounts.view_of() {
+        if mount.project_id == project_id {
+            return mount.root_identity.clone()
+        }
+    }
+    .None
+}
+
+/// Specify pins come from the Mission member's saved selected commit and the
+/// registered checkout identity. A fresh admission verifies the live checkout
+/// through `capture_specify_subagent_pin`; an older member without a saved
+/// commit therefore captures HEAD once, while a restored child reopens the
+/// commit saved at admission and never chases a later HEAD.
+priv fn leader_projects_specify(
+    path: str, mission_id: str, build_id: str,
+    candidate: Option<host_blood.toolkits.subagents.BackgroundCandidate>,
+) -> LeaderProjects needs {
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT m.project_id,m.project_json,p.name,p.root_path,p.common_dir
+         FROM mission_members m LEFT JOIN projects p ON p.project_id=m.project_id
+         WHERE m.mission_id=? ORDER BY m.ordinal",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    ) ?? fail .JournalUnavailable
+    if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
+    let multiple = rows.len() > 1u64
+    let restoring = candidate is .Some(_)
+    let saved_mounts: Vec<LeaderSavedMount> = match candidate {
+        .Some(value) => std.json.decode<Vec<LeaderSavedMount>>(value.mounts_json.clone()) ?? [],
+        .None => [],
+    }
+    let data_dir = leader_data_dir(path.clone())
+    let pins: Vec<host_blood.plan.EvidencePin> = []
+    let seen = Set.new<str>()
+    for index in 0..rows.len() {
+        let project_id = leader_text(rows, index, 0u64) ?? fail .ParentRevalidationFailed
+        let raw = leader_text(rows, index, 1u64) ?? fail .ParentRevalidationFailed
+        let project_name = leader_text(rows, index, 2u64) ?? fail .ParentRevalidationFailed
+        let _root = leader_text(rows, index, 3u64) ?? fail .ParentRevalidationFailed
+        let _common = leader_text(rows, index, 4u64) ?? fail .ParentRevalidationFailed
+        if !host_blood.missions.specify.valid_uuid(project_id.clone())
+            || !seen.insert(project_id.clone()) {
+            fail .ParentRevalidationFailed
+        }
+        let saved = std.json.decode<LeaderMemberProject>(raw) ?? fail .ParentRevalidationFailed
+        if !saved.project_id.is_empty() && saved.project_id != project_id {
+            fail .ParentRevalidationFailed
+        }
+        let saved_commit: Option<str> = .None
+        if !saved.base_commit.is_empty() {
+            if !host_blood.missions.specify.valid_reference_commit(saved.base_commit.clone()) {
+                fail .ParentRevalidationFailed
+            }
+            saved_commit = .Some(saved.base_commit.clone())
+        } else if !build_id.is_empty() {
+            let build_pin = db.query_params(
+                "SELECT json_extract(p.value,'$.base_commit')
+                 FROM blood_multi_builds b,json_each(b.graph_json,'$.projects') p
+                 WHERE b.build_id=? AND b.mission_id=? AND json_extract(p.value,'$.project_id')=?",
+                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id.clone()),
+                 bsqlite.OwnedVal.text(project_id.clone())],
+            ) ?? fail .JournalUnavailable
+            if !build_pin.is_empty() {
+                let commit = leader_text(build_pin, 0u64, 0u64) ?? fail .ParentRevalidationFailed
+                if !host_blood.missions.specify.valid_reference_commit(commit.clone()) {
+                    fail .ParentRevalidationFailed
+                }
+                saved_commit = .Some(commit)
+            }
+        }
+        let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
+        let pin = if restoring {
+            let commit = match saved_commit.clone() {
+                .Some(value) => value,
+                .None => match leader_saved_mount_commit(saved_mounts.clone(), project_id.clone()) {
+                    .Some(value) if host_blood.missions.specify.valid_reference_commit(value.clone()) => value,
+                    _ => fail .ParentRevalidationFailed,
+                },
+            }
+            let reopened = reopen_specify_subagent_pin(
+                path.clone(), data_dir.clone(), mission_id.clone(), project_id.clone(),
+                name.clone(), commit, multiple,
+            )?
+            match leader_saved_mount_identity(saved_mounts.clone(), project_id.clone()) {
+                .Some(saved_identity) => {
+                    let stat = std.sys.Fs.lstat(reopened.root.clone()) ?? fail .ParentRevalidationFailed
+                    if saved_identity.len() != 2u64
+                        || saved_identity[0u64] != stat.dev.to_i64()
+                        || saved_identity[1u64] != stat.inode.to_i64() {
+                        fail .ParentRevalidationFailed
+                    }
+                },
+                .None => (),
+            }
+            reopened
+        } else {
+            // Verify the live registered checkout identity even when the
+            // selected commit comes from the saved Mission row.
+            let captured = capture_specify_subagent_pin(
+                path.clone(), project_id.clone(), name.clone(),
+            )?
+            let selected = match saved_commit {
+                .Some(commit) => reopen_specify_subagent_pin(
+                    path.clone(), data_dir.clone(), mission_id.clone(), project_id.clone(),
+                    name.clone(), commit, multiple,
+                )?,
+                .None => prefer_specify_subagent_pin(
+                    captured, data_dir.clone(), mission_id.clone(), project_id.clone(), multiple,
+                ),
+            }
+            selected
+        }
+        if pin.root.is_empty() || pin.common_dir.is_empty() || !host_blood.plan.valid_commit_id(pin.commit.clone()) {
+            fail .ParentRevalidationFailed
+        }
+        if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
+            fail .ParentRevalidationFailed
+        }
+        pins.push(pin)
+    }
+    let others: Vec<str> = []
+    let roots = db.query_params(
+        "SELECT root_path FROM projects ORDER BY project_id",
+        [],
+    ) ?? fail .JournalUnavailable
+    for index in 0..roots.len() {
+        let root = leader_text(roots, index, 0u64) ?? fail .JournalUnavailable
+        others.push(root)
+    }
+    LeaderProjects { pins: pins, others: others }
+}
+
 priv fn leader_role(build_id: str, phase: str) -> Option<host_blood.toolkits.subagents.ParentRole> {
     if build_id.trim().is_empty() {
         return .Some(.LeaderSpecify)
@@ -267,6 +426,7 @@ priv fn leader_grant_from_row(
     candidate: Option<host_blood.toolkits.subagents.BackgroundCandidate>,
     allow_completed: bool,
 ) -> LeaderBackgroundGrant needs {
+    host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if row.cancel_requested != 0i64 {
@@ -318,7 +478,12 @@ priv fn leader_grant_from_row(
     }
     let selection = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone())
         ?? fail .ParentRevalidationFailed
-    let resolved = leader_projects(path.clone(), row.mission_id.clone(), row.build_id.clone())?
+    let resolved = match role {
+        .LeaderBuild => leader_projects_build(path.clone(), row.mission_id.clone(), row.build_id.clone())?,
+        _ => leader_projects_specify(
+            path.clone(), row.mission_id.clone(), row.build_id.clone(), candidate.clone(),
+        )?,
+    }
     let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
     for pin in resolved.pins.view_of() {
         projects.push(host_blood.toolkits.subagents.ParentProject {
@@ -362,6 +527,7 @@ priv fn leader_grant_from_row(
 pub fn leader_parent_grant(
     path: str, mission_id: str, turn_id: str,
 ) -> LeaderBackgroundGrant needs {
+    host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if mission_id.trim().is_empty() || turn_id.trim().is_empty() {
@@ -381,6 +547,7 @@ pub fn leader_parent_grant(
 pub fn leader_background_grant(
     path: str, candidate: host_blood.toolkits.subagents.BackgroundCandidate,
 ) -> LeaderBackgroundGrant needs {
+    host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(candidate.parent.scope is .Specify) {
@@ -401,7 +568,7 @@ pub layer LeaderParentAuthority(
     parent_stamp: str,
     allow_completed: bool,
 ): host_blood.toolkits.subagents.SubagentHost needs {
-    host_blood.agents.Adapter,
+    host_blood.agents.Adapter, host_blood.projects.CheckoutResolver,
     std.sys.Process,
     std.sys.Fs,
     std.sys.Env,
@@ -461,7 +628,7 @@ pub layer LeaderBackgroundCancellation(
     child: str,
     attempt: str,
 ): host_blood.toolkits.codemode.Cancellation needs {
-    host_blood.agents.Adapter,
+    host_blood.agents.Adapter, host_blood.projects.CheckoutResolver,
     std.sys.Process,
     std.sys.Fs,
     std.sys.Env,
@@ -519,6 +686,7 @@ priv fn leader_parent_matches(
     parent_stamp: str,
     allow_completed: bool,
 ) -> bool needs {
+    host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     let found = leader_parent_row(path.clone(), turn_id.clone()) catch { _ => return false }
@@ -602,7 +770,7 @@ priv fn leader_background_live(
     child: str,
     attempt: str,
 ) -> bool needs {
-    host_blood.agents.Adapter,
+    host_blood.agents.Adapter, host_blood.projects.CheckoutResolver,
     std.sys.Process,
     std.sys.Fs,
     std.sys.Env,

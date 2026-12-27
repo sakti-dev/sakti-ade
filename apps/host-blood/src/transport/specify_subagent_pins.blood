@@ -1,0 +1,267 @@
+namespace host_blood
+
+/// Capture the registered checkout and immutable commit for a Specify
+/// member. The caller must first resolve the member from the Mission scope.
+pub fn capture_specify_subagent_pin(
+    path: str, project_id: str, name: str,
+) -> host_blood.plan.EvidencePin needs {
+    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    provide { host_blood.plan.ExplorationPins.Git(path) } {
+        host_blood.plan.ExplorationPins.pin(host_blood.plan.ProjectScope {
+            project_id: project_id.clone(), name: name.clone(), commit: .None,
+        }) ?? fail .ParentRevalidationFailed
+    }
+}
+
+/// Reopen an already selected commit and its registered checkout identity.
+/// This never reads the current checkout HEAD, so restoring background work
+/// cannot advance a frozen pin when the branch moves later.
+pub fn reopen_specify_subagent_pin(
+    path: str,
+    data_dir: Option<str>,
+    mission_id: str,
+    project_id: str,
+    name: str,
+    commit: str,
+    multiple: bool,
+) -> host_blood.plan.EvidencePin needs {
+    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    if !host_blood.plan.valid_commit_id(commit.clone()) {
+        fail .ParentRevalidationFailed
+    }
+    let pin = host_blood.plan.reopen_exploration_pin(path, host_blood.plan.ProjectScope {
+        project_id: project_id.clone(), name: name.clone(), commit: .Some(commit.clone()),
+    }) ?? fail .ParentRevalidationFailed
+    prefer_specify_subagent_pin(pin, data_dir, mission_id, project_id, multiple)
+}
+
+/// Prefer a controlled Mission worktree or Specify draft for the same
+/// registered checkout and selected commit when it is identity-verified. A
+/// missing or moved draft is ignored in favor of the registered checkout.
+pub fn prefer_specify_subagent_pin(
+    pin: host_blood.plan.EvidencePin,
+    data_dir: Option<str>,
+    mission_id: str,
+    project_id: str,
+    multiple: bool,
+) -> host_blood.plan.EvidencePin needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env,
+} {
+    let .Some(raw_data) = data_dir else { return pin.clone() }
+    if raw_data.trim().is_empty() {
+        return pin.clone()
+    }
+    if !host_blood.missions.specify.valid_uuid(mission_id.clone())
+        || !host_blood.missions.specify.valid_uuid(project_id.clone()) {
+        return pin.clone()
+    }
+    let data = std.path.resolve(raw_data) ?? return pin.clone()
+    let rust_tree = std.path.join(
+        std.path.join(std.path.join(data.clone(), "missions"), mission_id.clone()),
+        "worktrees/${project_id}",
+    )
+    if sp_reservation_valid(
+        data.clone(), mission_id.clone(), project_id.clone(), pin.root.clone(),
+        pin.common_dir.clone(), pin.commit.clone(), rust_tree.clone(),
+    ) {
+        let candidate = sp_with_root(pin.clone(), rust_tree)
+        if host_blood.plan.evidence_pin_is_available(candidate.clone()) {
+            return candidate
+        }
+    }
+    let draft = if multiple {
+        std.path.join(
+            std.path.join(std.path.join(data, "missions"), mission_id.clone()),
+            "specify-worktrees/${project_id}",
+        )
+    } else {
+        std.path.join(std.path.join(data, "specify-worktrees"), mission_id)
+    }
+    if sp_draft_valid(draft.clone(), pin.common_dir.clone(), pin.commit.clone()) {
+        return sp_with_root(pin.clone(), draft)
+    }
+    pin.clone()
+}
+
+priv fn sp_with_root(
+    pin: host_blood.plan.EvidencePin, root: str,
+) -> host_blood.plan.EvidencePin {
+    host_blood.plan.EvidencePin {
+        project_id: pin.project_id.clone(), name: pin.name.clone(), root: root.clone(),
+        common_dir: pin.common_dir.clone(), commit: pin.commit.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct SpecifyPinReservationLocation {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+@derive(std.Json)
+priv struct SpecifyPinReservation {
+    pub mission: str,
+    pub project: str,
+    pub branch: str,
+    pub base: str,
+    pub directory: str,
+    pub location: SpecifyPinReservationLocation,
+}
+
+priv fn sp_reservation_valid(
+    data: str,
+    mission_id: str,
+    project_id: str,
+    root: str,
+    common: str,
+    commit: str,
+    tree: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let resolved_tree = std.path.resolve(tree.clone()) ?? return false
+    if resolved_tree != tree {
+        return false
+    }
+    let tree_stat = std.sys.Fs.lstat(tree.clone()) ?? return false
+    if tree_stat.kind != .Dir {
+        return false
+    }
+    let receipt_path = std.path.join(
+        std.path.join(std.path.join(std.path.join(data, "missions"), mission_id.clone()), "specify-reservations"),
+        project_id.clone(),
+    )
+    let receipt_stat = std.sys.Fs.lstat(receipt_path.clone()) ?? return false
+    if receipt_stat.kind != .File || receipt_stat.nlink != 1
+        || receipt_stat.len > 16384 || (receipt_stat.mode & 0o077) != 0 {
+        return false
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(receipt_path, 16385) catch { std.sys.IoError { .. } => return false }
+    if raw.len() == 0 || raw.len() > 16384 {
+        return false
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? return false
+    let reservation = std.json.decode<SpecifyPinReservation>(text) ?? return false
+    let expected_branch = "sakti/m/${mission_id}/${project_id}"
+    if reservation.mission != mission_id || reservation.project != project_id
+        || reservation.branch != expected_branch || reservation.base != commit
+        || reservation.location.root != root || reservation.location.common != common {
+        return false
+    }
+    let root_stat = std.sys.Fs.lstat(root.clone()) ?? return false
+    let common_stat = std.sys.Fs.lstat(common.clone()) ?? return false
+    if reservation.location.root_id != "${root_stat.dev}:${root_stat.inode}"
+        || reservation.location.common_id != "${common_stat.dev}:${common_stat.inode}"
+        || reservation.directory != "${tree_stat.dev}:${tree_stat.inode}" {
+        return false
+    }
+    let pin = host_blood.plan.EvidencePin {
+        project_id: project_id.clone(), name: "", root: tree.clone(), common_dir: common.clone(), commit: commit.clone(),
+    }
+    if !host_blood.plan.evidence_pin_is_available(pin) {
+        return false
+    }
+    sp_head_commit(tree, commit)
+}
+
+priv fn sp_draft_valid(
+    tree: str, common: str, commit: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let resolved = std.path.resolve(tree.clone()) ?? return false
+    if resolved != tree {
+        return false
+    }
+    let stat = std.sys.Fs.lstat(tree.clone()) ?? return false
+    if stat.kind != .Dir {
+        return false
+    }
+    let pin = host_blood.plan.EvidencePin {
+        project_id: "", name: "", root: tree.clone(), common_dir: common.clone(), commit: commit.clone(),
+    }
+    if !host_blood.plan.evidence_pin_is_available(pin) {
+        return false
+    }
+    sp_head_commit(tree, commit)
+}
+
+priv const SP_GIT_TIMEOUT_NS: u64 = 8000000000
+priv const SP_GIT_OUTPUT_LIMIT: u64 = 16384
+
+priv fn sp_git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+}
+
+priv fn sp_git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+priv fn sp_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let target = std.path.resolve(candidate) ?? continue
+            let stat = std.sys.Fs.lstat(target) ?? continue
+            if stat.kind is .File {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn sp_head_commit(where: str, expected: str) -> bool needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs,
+} {
+    let .Some(git) = sp_git_program() else { return false }
+    let cmd = std.sys.command(git)
+    sp_git_guard(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "--end-of-options")
+    std.sys.arg(mut cmd, "HEAD^{commit}")
+    cmd.env = .Some(sp_git_environment())
+    std.sys.timeout(mut cmd, SP_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, SP_GIT_OUTPUT_LIMIT) ?? return false
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return false
+    }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded {
+        return false
+    }
+    let text = std.text.from_utf8(out.stdout) ?? return false
+    if !text.ends_with("\n") {
+        return false
+    }
+    text[0..text.len() - 1].clone() == expected
+}

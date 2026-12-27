@@ -1297,6 +1297,20 @@ in-place starter. The parent owns the integrated E2E.
   resolver seam and deterministic tests. The production native Pi
   resolver, role callbacks, live workspace recovery route and successor
   wake remain open.
+  The [Leader and Pi follow-up](briefs/leader-pi-runtime/pi-profile.md)
+  prepares executable and model-profile identity resolution, the fenced
+  takeover mount, and Specify-phase child pins. The typed model parser
+  translated one function with zero blocked bodies. In-place starters
+  passed the package check before dispatch. The headless fixture now
+  exercises a Specify child and checks the committed Leader edit.
+  Package check and all 37 focused tests passed. Both Rust reference
+  binaries were rebuilt via Forge with two jobs after their temporary
+  paths disappeared. The headless Leader takeover scenario passed over
+  Iroh, including Specify Explore, a Full Access edit, mount refusal
+  before admission and after completion, checkpoint replay and
+  background Explore. The local Pi identity resolver was verified with
+  synthetic executable, probe and credential fixtures. Native Pi launch,
+  provider-witness resume, and Leader Ask for Approval writes remain open.
 - Bash startup recovery now drops a writing receipt when its spool
   identity has changed. It preserves the replacement file. Lock or I/O
   failures remain recovery errors and preserve the receipt. `blood check`,

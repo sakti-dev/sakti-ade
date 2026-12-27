@@ -643,6 +643,68 @@ priv fn ck_validate_worktree(
     })
 }
 
+/// The validated old Worker worktree a Leader takeover may mount.
+///
+/// The path is the attempt's draft under the current draft root; the
+/// directory IDs are the lstat identities of the worktree root and Git admin
+/// directory, and the root/common IDs identify the registered checkout.
+pub struct TakeoverWorktree {
+    pub path: str,
+    pub admin: str,
+    pub dir_id: str,
+    pub admin_id: str,
+    pub root_path: str,
+    pub common_dir: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+/// Validate the stopped attempt's Worker worktree for a Leader takeover using
+/// the same registered checkout, linked-worktree metadata, detached-base,
+/// filter and identity checks as the Worker checkpoint.
+pub fn validate_takeover_worktree(
+    project_id: str,
+    attempt_id: str,
+    base: str,
+) -> Result<TakeoverWorktree, CheckpointError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    if attempt_id.is_empty() || attempt_id.len() > 128u64 || attempt_id == "." || attempt_id == ".." {
+        return .Err(.Failed)
+    }
+    for ch in attempt_id.chars() {
+        if ch == '/' || ch == '\\' || ch == '\0' || ch <= 31u32 {
+            return .Err(.Failed)
+        }
+    }
+    if !ck_full_oid(base.clone()) {
+        return .Err(.Failed)
+    }
+    let .Some(git) = ck_git_tool() else { return .Err(.Failed) }
+    let checkout = match ck_resolve_checkout(project_id.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let worktree = match ck_validate_worktree(git, attempt_id, base, checkout.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    .Ok(TakeoverWorktree {
+        path: worktree.path,
+        admin: worktree.admin,
+        dir_id: worktree.dir_id,
+        admin_id: worktree.admin_id,
+        root_path: checkout.root_path,
+        common_dir: checkout.common_dir,
+        root_id: checkout.root_id,
+        common_id: checkout.common_id,
+    })
+}
+
 /// Whether `base` is a full object ID naming the exact commit in `where`.
 priv fn ck_commit_base(git: ck_GitTool, where: str, base: str) -> bool needs {
     std.sys.Process, std.sys.Clock,
