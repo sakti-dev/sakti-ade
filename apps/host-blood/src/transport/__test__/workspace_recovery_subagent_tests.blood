@@ -1,0 +1,961 @@
+namespace host_blood
+
+// Focused Subagent workspace recovery checks: parent-stamp filtering, blocker
+// precedence, recorded effects before live ownership, exact replay and wake of
+// the committed successor through the original parent channel.
+
+priv const SGRT_CHILD_A: str = "00000000-0000-4000-8000-000000000101"
+priv const SGRT_CHILD_B: str = "00000000-0000-4000-8000-000000000102"
+priv const SGRT_CHILD_C: str = "00000000-0000-4000-8000-000000000103"
+priv const SGRT_CHILD_D: str = "00000000-0000-4000-8000-000000000104"
+priv const SGRT_OLD_A: str = "00000000-0000-4000-8000-000000000201"
+priv const SGRT_OLD_B: str = "00000000-0000-4000-8000-000000000202"
+priv const SGRT_OLD_C: str = "00000000-0000-4000-8000-000000000203"
+priv const SGRT_OLD_D: str = "00000000-0000-4000-8000-000000000204"
+priv const SGRT_REQ_1: str = "00000000-0000-4000-8000-000000000301"
+priv const SGRT_REQ_2: str = "00000000-0000-4000-8000-000000000302"
+priv const SGRT_REQ_3: str = "00000000-0000-4000-8000-000000000303"
+priv const SGRT_REQ_4: str = "00000000-0000-4000-8000-000000000304"
+priv const SGRT_REQ_5: str = "00000000-0000-4000-8000-000000000305"
+priv const SGRT_REQ_6: str = "00000000-0000-4000-8000-000000000306"
+priv const SGRT_REQ_7: str = "00000000-0000-4000-8000-000000000307"
+priv const SGRT_REQ_8: str = "00000000-0000-4000-8000-000000000308"
+priv const SGRT_REQ_9: str = "00000000-0000-4000-8000-000000000309"
+priv const SGRT_REQ_10: str = "00000000-0000-4000-8000-000000000310"
+priv const SGRT_MISSION: str = "00000000-0000-4000-8000-000000000401"
+priv const SGRT_TURN: str = "00000000-0000-4000-8000-000000000402"
+priv const SGRT_CONV: str = "00000000-0000-4000-8000-000000000403"
+priv const SGRT_PLAN_TURN: str = "00000000-0000-4000-8000-000000000404"
+priv const SGRT_SELECTION: str =
+    "{\"configuration\":{\"agent_id\":\"pi\",\"model\":\"fixture/m\",\"options\":{}},\"profile_id\":null}"
+priv const SGRT_WITNESS: str =
+    "{\"runtime\":\"pi:subagent:v1:stamp-a\",\"salt\":\"salt-a\",\"profile\":\"profile-a\"}"
+priv const SGRT_LIVE_TOKEN: str = "live-parent-channel"
+
+priv const SGRT_EFFECT: str =
+    "The child may have received its prompt or called a tool. It cannot be replayed."
+priv const SGRT_LIVE: str =
+    "The original parent call no longer owns a live delivery channel."
+priv const SGRT_CHANGED: str =
+    "The original assignment, checkout, or parent grant changed."
+priv const SGRT_DISABLED: str = "The selected provider is disabled."
+priv const SGRT_PROOF: str =
+    "The pinned evidence or original Pi runtime, account, or model cannot be verified."
+priv const SGRT_STALE: str = "The child or its parent is no longer current."
+
+priv const SGRT_SCHEMA: str = """
+CREATE TABLE specify_turns (
+    seq INTEGER PRIMARY KEY,
+    turn_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    request_id TEXT UNIQUE NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    selection TEXT NOT NULL,
+    revision_at_submit INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    dispatch_evidence TEXT
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    conversation_id TEXT NOT NULL
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY,
+    spec_revision INTEGER,
+    approved_revision INTEGER,
+    build_id TEXT
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY,
+    phase TEXT,
+    version INTEGER,
+    review_id TEXT,
+    resume_required INTEGER NOT NULL DEFAULT 0,
+    blocker TEXT
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY,
+    selection_json TEXT NOT NULL,
+    configured INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE agents_disabled (
+    agent_id TEXT PRIMARY KEY
+);
+CREATE TABLE subagent_runs (
+    id TEXT PRIMARY KEY,
+    parent_scope TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    parent_ordinal INTEGER,
+    preset TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    title TEXT NOT NULL,
+    task TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','interrupted')),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    result_json TEXT
+);
+CREATE TABLE subagent_assignments (
+    child_id TEXT PRIMARY KEY REFERENCES subagent_runs(id),
+    current_attempt TEXT NOT NULL UNIQUE,
+    parent_conversation TEXT NOT NULL,
+    parent_stamp TEXT NOT NULL,
+    assignment_stamp TEXT NOT NULL,
+    policy_stamp TEXT NOT NULL,
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json)),
+    mounts TEXT NOT NULL CHECK(json_valid(mounts)),
+    cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN(0,1))
+);
+CREATE TABLE subagent_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    child_id TEXT NOT NULL REFERENCES subagent_assignments(child_id),
+    prior TEXT UNIQUE REFERENCES subagent_attempts(attempt_id),
+    state TEXT NOT NULL CHECK(state IN ('admitted','executing','pre_offer','ambiguous','cancelled','completed')),
+    reply TEXT NOT NULL DEFAULT '',
+    final_report TEXT,
+    blocker TEXT,
+    witness TEXT CHECK(witness IS NULL OR json_valid(witness)),
+    checkpoint TEXT CHECK(checkpoint IS NULL OR json_valid(checkpoint)),
+    position TEXT CHECK(position IS NULL OR json_valid(position)),
+    continuity TEXT CHECK(continuity IS NULL OR json_valid(continuity))
+);
+CREATE TABLE codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL
+);
+CREATE TABLE conversation_tool_calls (
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY(scope,turn_id,ordinal)
+);
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY,
+    targets TEXT NOT NULL
+);
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL REFERENCES workspace_recovery_requests(request_id),
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')),
+    reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+);
+CREATE UNIQUE INDEX sgr_one_resumed_claim
+    ON workspace_recovery_results(mission_id,attempt_id) WHERE outcome='resumed';
+"""
+
+priv struct SgrAuthState {
+    pub plan_revision: Option<str>,
+    pub live: Option<str>,
+    pub current: bool,
+    pub pins: bool,
+    pub pi: bool,
+    pub live_calls: u64,
+    pub current_calls: u64,
+    pub proof_calls: u64,
+    pub wakes: Vec<str>,
+}
+
+priv fn sgrt_state() -> std.sync.Shared<std.sync.Mutex<SgrAuthState>> {
+    std.sync.Shared.new_mutex(SgrAuthState {
+        plan_revision: .None,
+        live: .Some(SGRT_LIVE_TOKEN.clone()),
+        current: true,
+        pins: true,
+        pi: true,
+        live_calls: 0u64,
+        current_calls: 0u64,
+        proof_calls: 0u64,
+        wakes: [],
+    })
+}
+
+priv fn sgrt_set_live(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>, live: Option<str>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.live = live.clone() }
+}
+
+priv fn sgrt_set_current(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>, current: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.current = current }
+}
+
+priv fn sgrt_set_pins(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>, pins: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.pins = pins }
+}
+
+priv fn sgrt_set_pi(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>, pi: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.pi = pi }
+}
+
+priv fn sgrt_reset_calls(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => {
+        state.live_calls = 0u64
+        state.current_calls = 0u64
+        state.proof_calls = 0u64
+    }}
+}
+
+priv fn sgrt_counts(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>,
+) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex(cell) { state =>
+        (state.live_calls, state.current_calls, state.proof_calls)
+    }
+}
+
+priv fn sgrt_wakes(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.wakes.clone() }
+}
+
+priv layer SgrtAuthority(
+    cell: view std.sync.Shared<std.sync.Mutex<SgrAuthState>>,
+): SubagentRecoveryAuthority {
+    fn plan_registry_revision(_path: str, _logical_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex(cell) { state => state.plan_revision.clone() }
+    }
+
+    fn live_channel(_path: str, _child_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex(cell) { mut state => {
+            state.live_calls += 1u64
+            state.live.clone()
+        }}
+    }
+
+    fn channel_current(
+        _path: str, token: str, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut state => {
+            state.current_calls += 1u64
+            match state.live.clone() {
+                .Some(active) => active == token && state.current,
+                .None => false,
+            }
+        }}
+    }
+
+    fn channel_pins_available(
+        _path: str, token: str, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        std.sync.Shared.with_mutex(cell) { state =>
+            match state.live.clone() {
+                .Some(active) => active == token && state.pins,
+                .None => false,
+            }
+        }
+    }
+
+    fn pi_witness_current(_witness_json: str, _selection_json: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut state => {
+            state.proof_calls += 1u64
+            state.pi
+        }}
+    }
+
+    fn wake(
+        _path: str, token: str, child_id: str, next_attempt_id: str,
+    ) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut state => {
+            let live = match state.live.clone() {
+                .Some(active) => active == token && state.current,
+                .None => false,
+            }
+            if live {
+                state.wakes.push("${child_id}|${next_attempt_id}")
+            }
+            live
+        }}
+    }
+}
+
+priv fn sgrt_exec(path: str, sql: str) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn sgrt_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn sgrt_query_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.query_params(sql, params)?
+}
+
+priv fn sgrt_text(path: str, sql: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn sgrt_int(path: str, sql: str) -> i64 needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return -1i64 }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv const SGRT_SPECIFY_STAMP_SQL: str =
+    "SELECT json_array(t.turn_id,t.mission_id,a.conversation_id,t.selection,
+            t.revision_at_submit,g.spec_revision,g.approved_revision,g.build_id,
+            s.phase,s.version,s.review_id,coalesce(s.resume_required,0),s.blocker,p.mode)
+     FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+     LEFT JOIN mission_delivery_gate g USING(mission_id)
+     LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
+     LEFT JOIN mission_permission_modes p USING(mission_id)
+     WHERE t.turn_id=?1 AND t.selection=?2 AND t.cancel_requested=0
+       AND (t.state='running' OR (?3 AND t.state='completed'))"
+
+priv fn sgrt_specify_stamp(path: str, allow_completed: bool) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let rows = sgrt_query_params(path, SGRT_SPECIFY_STAMP_SQL, [
+        bsqlite.OwnedVal.text(SGRT_TURN.clone()),
+        bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+        bsqlite.OwnedVal.Int(if allow_completed { 1i64 } else { 0i64 }),
+    ])?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return "" }
+    let .Some(raw) = cell.as_str() else { return "" }
+    host_blood.missions.specify.reference_digest(raw.clone())
+}
+
+priv fn sgrt_plan_stamp(path: str, parent: str) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let rows = sgrt_query_params(
+        path,
+        "SELECT json_array('legacy',?1,?2)",
+        [
+            bsqlite.OwnedVal.text(parent),
+            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+        ],
+    )?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return "" }
+    let .Some(raw) = cell.as_str() else { return "" }
+    host_blood.missions.specify.reference_digest(raw.clone())
+}
+
+priv fn sgrt_fixture(dir: std.test.TempDir) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, std.sys.IoError } {
+    let path = dir.join("host.sqlite3")?
+    sgrt_exec(path.clone(), SGRT_SCHEMA.clone())?
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO mission_approvals(sequence,mission_id,conversation_id) VALUES(1,?1,?2)",
+        [
+            bsqlite.OwnedVal.text(SGRT_MISSION.clone()),
+            bsqlite.OwnedVal.text(SGRT_CONV.clone()),
+        ],
+    )?
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO specify_turns(seq,turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
+         VALUES(1,?1,?2,?1,'fixture',?3,1,'running')",
+        [
+            bsqlite.OwnedVal.text(SGRT_TURN.clone()),
+            bsqlite.OwnedVal.text(SGRT_MISSION.clone()),
+            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+        ],
+    )?
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO plan_turns(sequence,request_id,status) VALUES(1,?1,'running')",
+        [bsqlite.OwnedVal.text(SGRT_PLAN_TURN.clone())],
+    )?
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO plan_answer_selections(request_id,selection_json,configured) VALUES(?1,?2,1)",
+        [
+            bsqlite.OwnedVal.text(SGRT_PLAN_TURN.clone()),
+            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+        ],
+    )?
+    path
+}
+
+priv fn sgrt_insert_child(
+    path: str, child: str, old: str, scope: str, parent: str, stamp: str, args: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
+         VALUES(?1,?2,?3,'general',?4,'Explore','Explore','interrupted',10)",
+        [
+            bsqlite.OwnedVal.text(child.clone()),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(parent),
+            bsqlite.OwnedVal.text(args),
+        ],
+    )?
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+         VALUES(?1,?2,'conv-1',?3,'assignment-stamp','policy-stamp',?4,'[]')",
+        [
+            bsqlite.OwnedVal.text(child.clone()),
+            bsqlite.OwnedVal.text(old.clone()),
+            bsqlite.OwnedVal.text(stamp),
+            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+        ],
+    )?
+    sgrt_params(
+        path.clone(),
+        "INSERT INTO subagent_attempts(attempt_id,child_id,state,witness) VALUES(?1,?2,'pre_offer',?3)",
+        [
+            bsqlite.OwnedVal.text(old),
+            bsqlite.OwnedVal.text(child),
+            bsqlite.OwnedVal.text(SGRT_WITNESS.clone()),
+        ],
+    )?
+}
+
+priv fn sgrt_default_child(
+    path: str, child: str, old: str, stamp: str, args: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    sgrt_insert_child(
+        path, child, old, "specify".clone(), SGRT_TURN.clone(), stamp, args,
+    )?
+}
+
+priv fn sgrt_claim(
+    path: str, request_id: str, mission: str, attempt: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let targets = "[{\"scope\":\"subagent\",\"mission_id\":\"${mission}\",\"attempt_id\":\"${attempt}\"}]"
+    sgrt_params(
+        path,
+        "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(targets),
+        ],
+    )?
+}
+
+priv fn sgrt_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: "subagent".clone(),
+        mission_id: mission.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn sgrt_row(encoded: str) -> WorkspaceRecoveryRow {
+    std.json.decode<WorkspaceRecoveryRow>(encoded) ?? assert false
+}
+
+priv layer SgrtPiIdentity: host_blood.agents.PiIdentityResolver {
+    fn resolve(
+        _role: str, _model: Option<str>, _salt: str,
+    ) -> host_blood.agents.PiCurrentIdentity fails { host_blood.agents.PiWitnessError } {
+        host_blood.agents.PiCurrentIdentity {
+            runtime: "stamp-a".clone(),
+            profile: "profile-a".clone(),
+        }
+    }
+}
+
+test "subagent recovery list keeps ambiguous candidates and filters stale parents" {
+    let cell = sgrt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        SgrtAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("subagent-recovery-list")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = sgrt_fixture(dir)?
+        let stamp = sgrt_specify_stamp(path.clone(), false)?
+        sgrt_default_child(
+            path.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(), stamp.clone(),
+            "{\"preset\":\"general\",\"task\":\"a\"}".clone(),
+        )?
+        sgrt_default_child(
+            path.clone(), SGRT_CHILD_B.clone(), SGRT_OLD_B.clone(), stamp.clone(),
+            "{\"preset\":\"general\",\"task\":\"b\"}".clone(),
+        )?
+        sgrt_default_child(
+            path.clone(), SGRT_CHILD_C.clone(), SGRT_OLD_C.clone(), "stale-parent".clone(),
+            "{\"preset\":\"general\",\"task\":\"c\"}".clone(),
+        )?
+        sgrt_default_child(
+            path.clone(), SGRT_CHILD_D.clone(), SGRT_OLD_D.clone(), stamp.clone(),
+            "{\"preset\":\"general\",\"task\":\"d\"}".clone(),
+        )?
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET state='ambiguous' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_B.clone())],
+        )?
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_runs SET status='failed' WHERE id=?1",
+            [bsqlite.OwnedVal.text(SGRT_CHILD_B.clone())],
+        )?
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET state='completed',reply='done' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_D.clone())],
+        )?
+
+        let listed = list_subagent_workspace_recovery(path.clone())?
+        assert listed.len() == 2u64
+        let first = sgrt_row(listed[0u64].clone())
+        assert first.scope == "subagent"
+        assert first.mission_id == SGRT_CHILD_A
+        assert first.attempt_id == SGRT_OLD_A
+        assert first.title == "Subagent"
+        assert first.state == "resumable"
+        assert first.reason is .None
+        let second = sgrt_row(listed[1u64].clone())
+        assert second.mission_id == SGRT_CHILD_B
+        assert second.attempt_id == SGRT_OLD_B
+        assert second.state == "blocked"
+        assert second.reason == .Some(SGRT_EFFECT.clone())
+
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET blocker='Stored effect blocker' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_B.clone())],
+        )?
+        let stored = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(stored[1u64].clone()).reason
+            == .Some("Stored effect blocker".clone())
+
+        // A stale parent stamp removes the row entirely.
+        sgrt_exec(
+            path.clone(),
+            "UPDATE specify_turns SET state='failed' WHERE turn_id='${SGRT_TURN}'",
+        )?
+        assert list_subagent_workspace_recovery(path.clone())?.is_empty()
+    }
+}
+
+test "subagent recovery blocker precedence checks effects before live channel" {
+    let cell = sgrt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        SgrtAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("subagent-recovery-blockers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = sgrt_fixture(dir)?
+        let stamp = sgrt_specify_stamp(path.clone(), false)?
+        sgrt_default_child(
+            path.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(), stamp,
+            "{\"preset\":\"general\",\"task\":\"a\"}".clone(),
+        )?
+
+        let ready = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(ready[0u64].clone()).state == "resumable"
+
+        // Ambiguous state and recorded effects outrank live ownership.
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET state='ambiguous' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+        )?
+        sgrt_set_live(cell, .None)
+        sgrt_reset_calls(cell)
+        let ambiguous = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(ambiguous[0u64].clone()).reason == .Some(SGRT_EFFECT.clone())
+        let (live_calls, _, _) = sgrt_counts(cell)
+        assert live_calls == 0u64
+
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET state='pre_offer' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+        )?
+        sgrt_params(
+            path.clone(),
+            "INSERT INTO codemode_runs(script_id,scope,turn_id) VALUES('run-1','subagent',?1)",
+            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+        )?
+        sgrt_reset_calls(cell)
+        let effect = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(effect[0u64].clone()).reason == .Some(SGRT_EFFECT.clone())
+        let (live_calls_effect, _, _) = sgrt_counts(cell)
+        assert live_calls_effect == 0u64
+        sgrt_exec(path.clone(), "DELETE FROM codemode_runs")?
+
+        // Missing live delivery has its own blocker.
+        let missing = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(missing[0u64].clone()).reason == .Some(SGRT_LIVE.clone())
+
+        // A changed/stopped assignment or parent grant has its own blocker.
+        sgrt_set_live(cell, .Some(SGRT_LIVE_TOKEN.clone()))
+        sgrt_set_current(cell, false)
+        let changed = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(changed[0u64].clone()).reason == .Some(SGRT_CHANGED.clone())
+
+        // Disabled provider precedes witness proof.
+        sgrt_set_current(cell, true)
+        sgrt_exec(path.clone(), "INSERT INTO agents_disabled(agent_id) VALUES('pi')")?
+        sgrt_set_pi(cell, false)
+        let disabled = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(disabled[0u64].clone()).reason == .Some(SGRT_DISABLED.clone())
+        sgrt_exec(path.clone(), "DELETE FROM agents_disabled")?
+
+        // Missing checkout pins or unverifiable Pi identity block proof.
+        sgrt_set_pins(cell, false)
+        let unpinned = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(unpinned[0u64].clone()).reason == .Some(SGRT_PROOF.clone())
+        sgrt_set_pins(cell, true)
+        let proof = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(proof[0u64].clone()).reason == .Some(SGRT_PROOF.clone())
+
+        sgrt_set_pi(cell, true)
+        let resumed = list_subagent_workspace_recovery(path.clone())?
+        assert sgrt_row(resumed[0u64].clone()).state == "resumable"
+    }
+}
+
+test "subagent recovery resume is stale, blocked or exact once with wake" {
+    let cell = sgrt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        SgrtAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("subagent-recovery-resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = sgrt_fixture(dir)?
+        let stamp = sgrt_specify_stamp(path.clone(), false)?
+        sgrt_default_child(
+            path.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(), stamp,
+            "{\"preset\":\"general\",\"task\":\"a\"}".clone(),
+        )?
+        let target = sgrt_target(SGRT_CHILD_A.clone(), SGRT_OLD_A.clone())
+
+        // Stale parent stamp is stale before blocker evaluation.
+        sgrt_exec(
+            path.clone(),
+            "UPDATE specify_turns SET state='failed' WHERE turn_id='${SGRT_TURN}'",
+        )?
+        sgrt_claim(
+            path.clone(), SGRT_REQ_1.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let stale = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_1.clone(), target.clone(),
+        )?
+        assert stale.outcome == "stale"
+        assert stale.attempt_id == SGRT_OLD_A
+        assert stale.reason == .Some(SGRT_STALE.clone())
+        assert sgrt_int(path.clone(), "SELECT count(*) FROM subagent_attempts WHERE child_id='${SGRT_CHILD_A}'")? == 1i64
+        assert sgrt_wakes(cell).is_empty()
+        sgrt_exec(
+            path.clone(),
+            "UPDATE specify_turns SET state='running' WHERE turn_id='${SGRT_TURN}'",
+        )?
+
+        // Ambiguous delivery is blocked with the recorded/default effect reason.
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET state='ambiguous' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+        )?
+        sgrt_claim(
+            path.clone(), SGRT_REQ_2.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        sgrt_reset_calls(cell)
+        let ambiguous = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_2.clone(), target.clone(),
+        )?
+        assert ambiguous.outcome == "blocked"
+        assert ambiguous.attempt_id == SGRT_OLD_A
+        assert ambiguous.reason == .Some(SGRT_EFFECT.clone())
+        let (live_calls, _, _) = sgrt_counts(cell)
+        assert live_calls == 0u64
+
+        // Recorded effects on a pre-offer attempt also block before live checks.
+        sgrt_params(
+            path.clone(),
+            "UPDATE subagent_attempts SET state='pre_offer' WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+        )?
+        sgrt_params(
+            path.clone(),
+            "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal) VALUES('subagent',?1,1)",
+            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+        )?
+        sgrt_claim(
+            path.clone(), SGRT_REQ_3.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        sgrt_reset_calls(cell)
+        let effects = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_3.clone(), target.clone(),
+        )?
+        assert effects.outcome == "blocked"
+        assert effects.reason == .Some(SGRT_EFFECT.clone())
+        let (live_calls_effect, _, _) = sgrt_counts(cell)
+        assert live_calls_effect == 0u64
+        sgrt_exec(path.clone(), "DELETE FROM conversation_tool_calls")?
+
+        // Missing live delivery, authority change, disabled runtime and proof.
+        sgrt_set_live(cell, .None)
+        sgrt_claim(
+            path.clone(), SGRT_REQ_4.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let missing = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_4.clone(), target.clone(),
+        )?
+        assert missing.outcome == "blocked"
+        assert missing.reason == .Some(SGRT_LIVE.clone())
+
+        sgrt_set_live(cell, .Some(SGRT_LIVE_TOKEN.clone()))
+        sgrt_set_current(cell, false)
+        sgrt_claim(
+            path.clone(), SGRT_REQ_5.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let changed = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_5.clone(), target.clone(),
+        )?
+        assert changed.outcome == "blocked"
+        assert changed.reason == .Some(SGRT_CHANGED.clone())
+
+        sgrt_set_current(cell, true)
+        sgrt_exec(path.clone(), "INSERT INTO agents_disabled(agent_id) VALUES('pi')")?
+        sgrt_claim(
+            path.clone(), SGRT_REQ_6.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let disabled = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_6.clone(), target.clone(),
+        )?
+        assert disabled.outcome == "blocked"
+        assert disabled.reason == .Some(SGRT_DISABLED.clone())
+        sgrt_exec(path.clone(), "DELETE FROM agents_disabled")?
+
+        sgrt_set_pi(cell, false)
+        sgrt_claim(
+            path.clone(), SGRT_REQ_7.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let proof = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_7.clone(), target.clone(),
+        )?
+        assert proof.outcome == "blocked"
+        assert proof.reason == .Some(SGRT_PROOF.clone())
+        assert sgrt_wakes(cell).is_empty()
+        assert sgrt_int(path.clone(), "SELECT count(*) FROM subagent_attempts WHERE child_id='${SGRT_CHILD_A}'")? == 1i64
+
+        // Exact authority commits one successor attempt and wakes the parent.
+        sgrt_set_pi(cell, true)
+        sgrt_claim(
+            path.clone(), SGRT_REQ_8.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let resumed = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_8.clone(), target.clone(),
+        )?
+        assert resumed.scope == "subagent"
+        assert resumed.mission_id == SGRT_CHILD_A
+        assert resumed.attempt_id == SGRT_OLD_A
+        assert resumed.outcome == "resumed"
+        assert resumed.reason is .None
+        let next = sgrt_text(
+            path.clone(),
+            "SELECT current_attempt FROM subagent_assignments WHERE child_id='${SGRT_CHILD_A}'",
+        )? ?? ""
+        assert next != SGRT_OLD_A
+        assert next.len() == 36u64
+        assert sgrt_text(
+            path.clone(),
+            "SELECT prior FROM subagent_attempts WHERE attempt_id='${next}'",
+        )? == .Some(SGRT_OLD_A.clone())
+        assert sgrt_text(
+            path.clone(),
+            "SELECT state FROM subagent_attempts WHERE attempt_id='${next}'",
+        )? == .Some("admitted".clone())
+        assert sgrt_text(
+            path.clone(),
+            "SELECT status FROM subagent_runs WHERE id='${SGRT_CHILD_A}'",
+        )? == .Some("running".clone())
+        assert sgrt_int(
+            path.clone(),
+            "SELECT ended_ms IS NULL FROM subagent_runs WHERE id='${SGRT_CHILD_A}'",
+        )? == 1i64
+        assert sgrt_int(
+            path.clone(),
+            "SELECT count(*) FROM subagent_attempts WHERE child_id='${SGRT_CHILD_A}'",
+        )? == 2i64
+        let wakes = sgrt_wakes(cell)
+        assert wakes.len() == 1u64
+        assert wakes[0u64] == "${SGRT_CHILD_A}|${next}"
+
+        // Replay returns the durable receipt without a second launch.
+        sgrt_set_pi(cell, false)
+        sgrt_set_current(cell, false)
+        let replay = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_8.clone(), target.clone(),
+        )?
+        assert std.json.encode(replay) == std.json.encode(resumed)
+        assert sgrt_wakes(cell).len() == 1u64
+        assert sgrt_int(
+            path.clone(),
+            "SELECT count(*) FROM subagent_attempts WHERE child_id='${SGRT_CHILD_A}'",
+        )? == 2i64
+
+        // A second request for the old attempt gets stale and no launch.
+        sgrt_set_current(cell, true)
+        sgrt_claim(
+            path.clone(), SGRT_REQ_9.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+        )?
+        let overlap = resume_subagent_workspace_recovery(
+            path.clone(), SGRT_REQ_9.clone(), target.clone(),
+        )?
+        assert overlap.outcome == "stale"
+        assert overlap.attempt_id == SGRT_OLD_A
+        assert overlap.reason == .Some(SGRT_STALE.clone())
+        assert sgrt_wakes(cell).len() == 1u64
+
+        // A target outside its stored request is refused without a result row.
+        let before = sgrt_int(
+            path.clone(),
+            "SELECT count(*) FROM workspace_recovery_results",
+        )?
+        let refused = try {
+            let _ = resume_subagent_workspace_recovery(
+                path.clone(), SGRT_REQ_10.clone(), target,
+            )?
+            false
+        } catch { _ => true }
+        assert refused
+        assert sgrt_int(
+            path.clone(),
+            "SELECT count(*) FROM workspace_recovery_results",
+        )? == before
+    }
+}
+
+test "subagent recovery validates plan legacy parent stamp and rejects uppercase ids" {
+    let cell = sgrt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        SgrtAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("subagent-recovery-plan")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = sgrt_fixture(dir)?
+        let stamp = sgrt_plan_stamp(path.clone(), SGRT_PLAN_TURN.clone())?
+        sgrt_insert_child(
+            path.clone(),
+            SGRT_CHILD_C.clone(),
+            SGRT_OLD_C.clone(),
+            "plan".clone(),
+            SGRT_PLAN_TURN.clone(),
+            stamp,
+            "{\"preset\":\"general\",\"task\":\"plan\"}".clone(),
+        )?
+        let listed = list_subagent_workspace_recovery(path.clone())?
+        assert listed.len() == 1u64
+        assert sgrt_row(listed[0u64].clone()).mission_id == SGRT_CHILD_C
+
+        sgrt_exec(
+            path.clone(),
+            "UPDATE plan_turns SET status='completed' WHERE request_id='${SGRT_PLAN_TURN}'",
+        )?
+        assert list_subagent_workspace_recovery(path.clone())?.is_empty()
+
+        let uppercase = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        let bad_target = WorkspaceRecoveryTarget {
+            scope: "subagent".clone(),
+            mission_id: SGRT_CHILD_C.clone(),
+            attempt_id: SGRT_OLD_C.clone(),
+        }
+        let invalid = try {
+            let _ = resume_subagent_workspace_recovery(
+                path.clone(), uppercase.clone(), bad_target.clone(),
+            )?
+            false
+        } catch { WorkspaceRecoveryError.Invalid => true, _ => false }
+        assert invalid
+        let wrong_scope = WorkspaceRecoveryTarget {
+            scope: "worker".clone(),
+            mission_id: SGRT_CHILD_C.clone(),
+            attempt_id: SGRT_OLD_C.clone(),
+        }
+        let scope_bad = try {
+            let _ = resume_subagent_workspace_recovery(
+                path.clone(), SGRT_REQ_1.clone(), wrong_scope,
+            )?
+            false
+        } catch { WorkspaceRecoveryError.Invalid => true, _ => false }
+        assert scope_bad
+    }
+}
+
+test "subagent local authority validates role-scoped Pi proof and fails closed" {
+    provide {
+        SgrtPiIdentity, std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        provide { SubagentRecoveryAuthority.Local } {
+            assert SubagentRecoveryAuthority.pi_witness_current(
+                SGRT_WITNESS.clone(), SGRT_SELECTION.clone(),
+            )
+            assert !SubagentRecoveryAuthority.pi_witness_current(
+                "{\"runtime\":\"pi:leader:v1:stamp-a\",\"salt\":\"salt-a\",\"profile\":\"profile-a\"}".clone(),
+                SGRT_SELECTION.clone(),
+            )
+            assert SubagentRecoveryAuthority.plan_registry_revision("unused", SGRT_PLAN_TURN.clone()) is .None
+            assert SubagentRecoveryAuthority.live_channel("unused", SGRT_CHILD_A.clone()) is .None
+            assert !SubagentRecoveryAuthority.channel_current(
+                "unused", SGRT_LIVE_TOKEN.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+            )
+            assert !SubagentRecoveryAuthority.channel_pins_available(
+                "unused", SGRT_LIVE_TOKEN.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+            )
+            assert !SubagentRecoveryAuthority.wake(
+                "unused", SGRT_LIVE_TOKEN.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
+            )
+        }
+    }
+}

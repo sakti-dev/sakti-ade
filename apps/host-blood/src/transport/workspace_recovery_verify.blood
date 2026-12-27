@@ -1,0 +1,125 @@
+namespace host_blood
+
+/// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
+pub fn verify_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    workspace_recovery_candidate_rows(path, "SELECT r.review_id,r.run_id,'Independent Verify review' FROM verify_runs r
+     JOIN lifecycle_state s ON s.review_id=r.review_id
+     LEFT JOIN verify_runs newer ON newer.review_id=r.review_id AND newer.seq>r.seq
+     WHERE s.phase='verify' AND s.blocker IS NULL AND r.kind='review' AND r.state IN ('failed','interrupted')
+       AND r.error_code!='cancelled' AND newer.seq IS NULL
+     ORDER BY r.review_id")?
+}
+
+priv const VERIFY_RECOVERY_STALE: str =
+    "The interrupted attempt is no longer the current independent review."
+priv const VERIFY_RECOVERY_PARKED: str =
+    "The Mission is parked. Use its explicit Resume control before retrying this review."
+priv const VERIFY_RECOVERY_DRIFT: str =
+    "The approved specification, candidate, checks, instructions or reviewer changed."
+priv const VERIFY_RECOVERY_AMBIGUOUS: str =
+    "The reviewer may have received the prompt or used a tool. A replay cannot be proven safe."
+priv const VERIFY_RECOVERY_RUNTIME: str =
+    "The original reviewer runtime, profile or exact model cannot be verified."
+
+priv const VERIFY_RECOVERY_DECISION: str = """
+SELECT CASE
+    WHEN s.resume_required = 1 THEN ?3
+    WHEN i.seal IS NULL THEN ?4
+    WHEN coalesce(json_extract(b.selection_json, '$.configuration.agent_id'), '') != 'pi' THEN ?5
+    WHEN r.error_code NOT IN ('host_interrupted','harness_timeout','harness_unavailable',
+                              'invalid_response','policy_unsupported','provider_failed')
+        OR length(r.partial_text) > 0
+        OR EXISTS(SELECT 1 FROM codemode_runs WHERE scope='verify' AND turn_id=r.run_id)
+        OR EXISTS(SELECT 1 FROM conversation_tool_calls WHERE scope='verify' AND turn_id=r.run_id)
+        OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='verify' AND turn_id=r.run_id)
+        OR NOT EXISTS(SELECT 1 FROM verify_native_attempts n
+                      WHERE n.run_id=r.run_id AND n.review_id=r.review_id
+                        AND n.witness IS NOT NULL AND n.checkpoint IS NULL)
+        THEN ?6
+    ELSE ?5 END
+FROM verify_runs r
+JOIN lifecycle_state s ON s.review_id=r.review_id
+JOIN lifecycle_reviews v ON v.build_id=s.build_id AND v.round=s.round AND v.review_id=r.review_id
+LEFT JOIN verify_inputs i ON i.review_id=r.review_id
+LEFT JOIN verify_reviewer_bindings b ON b.run_id=r.run_id
+WHERE r.review_id=?1 AND r.run_id=?2 AND r.kind='review'
+    AND r.state IN ('failed','interrupted') AND s.phase='verify'
+    AND s.blocker IS NULL AND v.verdict_json IS NULL
+    AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=?1)
+"""
+
+// This decision covers durable negative evidence. The Blood Verify pump
+// cannot yet resume a pinned native Pi session at its saved exchange.
+priv fn verify_recovery_blocker(
+    mut db: bsqlite.Database, target: WorkspaceRecoveryTarget,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(VERIFY_RECOVERY_DECISION, [
+        bsqlite.OwnedVal.text(target.mission_id),
+        bsqlite.OwnedVal.text(target.attempt_id),
+        bsqlite.OwnedVal.text(VERIFY_RECOVERY_PARKED.clone()),
+        bsqlite.OwnedVal.text(VERIFY_RECOVERY_DRIFT.clone()),
+        bsqlite.OwnedVal.text(VERIFY_RECOVERY_RUNTIME.clone()),
+        bsqlite.OwnedVal.text(VERIFY_RECOVERY_AMBIGUOUS.clone()),
+    ]) ?? fail .Store
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let .Some(blocker) = cell.as_str() else { fail .Store }
+    .Some(blocker.clone())
+}
+
+pub fn list_verify_workspace_recovery(path: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let candidates = verify_workspace_recovery_candidates(path.clone())?
+    let db = bsqlite.Database.open(path) ?? fail .Store
+    defer bsqlite.Database.close(move db)
+    let listed: Vec<str> = []
+    for candidate in candidates {
+        let target = WorkspaceRecoveryTarget {
+            scope: "verify".clone(),
+            mission_id: candidate.mission_id.clone(),
+            attempt_id: candidate.attempt_id.clone(),
+        }
+        let .Some(blocker) = verify_recovery_blocker(mut db, target)? else { continue }
+        listed.push(std.json.encode(WorkspaceRecoveryRow {
+            scope: "verify".clone(),
+            mission_id: candidate.mission_id.clone(),
+            attempt_id: candidate.attempt_id.clone(),
+            title: candidate.title.clone(),
+            state: "blocked".clone(),
+            reason: .Some(blocker),
+        }))
+    }
+    listed
+}
+
+pub fn resume_verify_workspace_recovery(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    if target.scope != "verify" { fail .Invalid }
+    let db = bsqlite.Database.open_rw(path) ?? fail .Store
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
+        let existing = workspace_recovery_receipt_in(mut tx, request_id.clone(), target.clone())?
+        if existing is .Some(saved) { return saved }
+        let blocker = verify_recovery_blocker(mut tx, target.clone())?
+        let (outcome, reason) = match blocker {
+            .Some(text) => ("blocked".clone(), text),
+            .None => ("stale".clone(), VERIFY_RECOVERY_STALE.clone()),
+        }
+        let result = WorkspaceRecoveryResult {
+            scope: target.scope.clone(),
+            mission_id: target.mission_id.clone(),
+            attempt_id: target.attempt_id.clone(),
+            outcome: outcome,
+            reason: .Some(reason),
+        }
+        insert_workspace_recovery_result(mut tx, request_id.clone(), target.clone(), result.clone())?
+        result
+    }) catch { _ => fail .Store }
+}

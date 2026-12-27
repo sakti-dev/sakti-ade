@@ -1,0 +1,619 @@
+namespace host_blood
+
+// Focused Onboarding workspace recovery checks: Rust-document candidates,
+// active project exclusion, blocker precedence, Rust wire text, stale targets,
+// durable replay after the original attempt changes, and the missing Blood
+// recovery launch boundary.
+
+priv const OBR_REQ_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const OBR_REQ_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const OBR_REQ_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const OBR_REQ_D: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const OBR_REQ_E: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const OBR_REQ_F: str = "11111111-1111-4111-8111-111111111111"
+priv const OBR_REQ_G: str = "22222222-2222-4222-8222-222222222222"
+priv const OBR_REQ_H: str = "33333333-3333-4333-8333-333333333333"
+priv const OBR_REQ_I: str = "44444444-4444-4444-8444-444444444444"
+priv const OBR_MISSION: str = "55555555-5555-4555-8555-555555555555"
+priv const OBR_PROJECT: str = "66666666-6666-4666-8666-666666666666"
+priv const OBR_ATTEMPT: str = "77777777-7777-4777-8777-777777777777"
+priv const OBR_NEXT: str = "88888888-8888-4888-8888-888888888888"
+priv const OBR_UPPER: str = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+priv const OBR_SELECTION: str =
+    "{\"configuration\":{\"agent_id\":\"pi\",\"model\":\"fixture/model\",\"options\":{}},\"profile_id\":null}"
+priv const OBR_WITNESS: str =
+    "{\"runtime\":\"stamp\",\"salt\":\"salt\",\"profile\":\"profile\"}"
+priv const OBR_UNKNOWN: str =
+    "The previous prompt or a tool may have run. Review the conversation and draft; it is not safe to replay."
+priv const OBR_DRAFT: str =
+    "The checkout, draft, or permission changed. Review onboarding before continuing."
+priv const OBR_APPROVAL: str =
+    "An approval or integration needs attention in onboarding."
+priv const OBR_SELECT: str =
+    "The original runtime or model is unavailable. Check Providers before continuing."
+priv const OBR_STALE: str =
+    "This attempt is no longer the interrupted onboarding turn."
+priv const OBR_RUNTIME: str =
+    "This runtime has no verified onboarding recovery boundary."
+priv const OBR_AUTH: str =
+    "The original sign-in or provider profile changed. Review Providers."
+priv const OBR_CHECKPOINT: str =
+    "This older Pi checkpoint lacks verified conversation coverage or executable identity."
+priv const OBR_BOUNDARY: str =
+    "The native Onboarding continuation boundary is unavailable in this Host."
+
+priv const OBR_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE onboarding_missions (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE project_onboarding (
+    project_id TEXT PRIMARY KEY,
+    document TEXT NOT NULL
+);
+CREATE TABLE codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL
+);
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL
+);
+CREATE TABLE blood_onboarding (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT UNIQUE NOT NULL,
+    session_json TEXT NOT NULL,
+    review_json TEXT,
+    confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY,
+    targets TEXT NOT NULL
+);
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL REFERENCES workspace_recovery_requests(request_id),
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')),
+    reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+);
+"""
+
+priv struct ObrAuth {
+    pub active: bool,
+    pub selection: bool,
+    pub seal: bool,
+    pub pi: str,
+}
+
+priv fn obr_state(
+    selection: bool, seal: bool, pi: str,
+) -> std.sync.Shared<std.sync.Mutex<ObrAuth>> {
+    std.sync.Shared.new_mutex(ObrAuth {
+        active: false,
+        selection: selection,
+        seal: seal,
+        pi: pi.clone(),
+    })
+}
+
+priv fn obr_set(
+    cell: view std.sync.Shared<std.sync.Mutex<ObrAuth>>,
+    active: bool, selection: bool, seal: bool, pi: str,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => {
+        state.active = active
+        state.selection = selection
+        state.seal = seal
+        state.pi = pi.clone()
+    }}
+}
+
+priv layer ObrAuthority(
+    cell: view std.sync.Shared<std.sync.Mutex<ObrAuth>>,
+): OnboardingRecoveryAuthority {
+    fn project_active(_path: str, _project_id: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.active }
+    }
+
+    fn selection_available(
+        _path: str, _selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        std.sync.Shared.with_mutex(cell) { state => state.selection }
+    }
+
+    fn seal_current(_path: str, _mission_id: str, _seal_json: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.seal }
+    }
+
+    fn pi_witness_check(
+        _witness_json: str, _selection_json: str,
+    ) -> OnboardingWitnessCheck {
+        let kind = std.sync.Shared.with_mutex(cell) { state => state.pi.clone() }
+        if kind == "auth" { return .AuthRequired }
+        if kind == "unavailable" { return .Unavailable }
+        .Valid
+    }
+}
+
+priv layer ObrAdapter: host_blood.agents.Adapter {
+    fn resolve(
+        selection: host_blood.agents.Selection,
+    ) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(
+        _request: host_blood.agents.RunRequest,
+    ) -> str fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn next(
+        _run_id: str, _wait_ms: u64,
+    ) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn close(_run_id: str) fails { host_blood.agents.AdapterError } {
+        ()
+    }
+}
+
+priv layer ObrPiIdentity(
+    runtime: str, profile: str,
+): host_blood.agents.PiIdentityResolver {
+    fn resolve(
+        _role: str, _model: Option<str>, _salt: str,
+    ) -> host_blood.agents.PiCurrentIdentity fails { host_blood.agents.PiWitnessError } {
+        host_blood.agents.PiCurrentIdentity {
+            runtime: runtime.clone(),
+            profile: profile.clone(),
+        }
+    }
+}
+
+priv fn obr_seal() -> str {
+    "{\"root\":\"/repo\",\"common\":\"/repo/.git\",\"main_identity\":[1,2],\"common_identity\":[3,4],\"branch\":\"main\",\"base\":\"base\",\"draft\":\"/draft\",\"identity\":[5,6],\"tree\":\"tree\",\"staged\":\"staged\",\"dirty\":\"dirty\",\"mode\":\"accept_edits\",\"selection\":${OBR_SELECTION},\"checkpoint\":null}"
+}
+
+priv fn obr_document(attempt: str) -> str {
+    "{\"permission_mode\":\"accept_edits\",\"branch\":\"main\",\"attempt\":\"${attempt}\",\"state\":\"failed\",\"history\":[{\"turn_id\":\"${attempt}\",\"selection\":${OBR_SELECTION},\"completed\":false,\"continuation_ids\":[],\"user\":\"Setup\",\"assistant\":\"\"}],\"recovery\":{\"seal\":${obr_seal()},\"witness\":${OBR_WITNESS},\"reason\":\"Pi stopped before receiving the prompt or gaining access to tools.\"},\"restart_interrupted\":false,\"stop_requested\":false}"
+}
+
+priv fn obr_exec(path: str, sql: str) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn obr_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn obr_text(path: str, sql: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn obr_int(path: str, sql: str) -> i64 needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return -1i64 }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn obr_set_document(path: str, _attempt: str, document: str) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    obr_params(
+        path,
+        "UPDATE project_onboarding SET document=?1 WHERE project_id=?2",
+        [
+            bsqlite.OwnedVal.text(document),
+            bsqlite.OwnedVal.text(OBR_PROJECT),
+        ],
+    )?
+}
+
+priv fn obr_fixture(dir: std.test.TempDir) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, std.sys.IoError } {
+    let path = dir.join("host.sqlite3")?
+    obr_exec(path.clone(), OBR_SCHEMA)?
+    obr_params(
+        path.clone(),
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?1,'Alpha','/repo','/repo/.git')",
+        [bsqlite.OwnedVal.text(OBR_PROJECT)],
+    )?
+    obr_params(
+        path.clone(),
+        "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(OBR_MISSION),
+            bsqlite.OwnedVal.text(OBR_PROJECT),
+        ],
+    )?
+    obr_params(
+        path.clone(),
+        "INSERT INTO project_onboarding(project_id,document) VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(OBR_PROJECT),
+            bsqlite.OwnedVal.text(obr_document(OBR_ATTEMPT)),
+        ],
+    )?
+    path
+}
+
+priv fn obr_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: "onboarding".clone(),
+        mission_id: mission.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn obr_claim(
+    path: str, request: str, mission: str, attempt: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let items: Vec<WorkspaceRecoveryTarget> = []
+    items.push(obr_target(mission, attempt))
+    obr_params(
+        path,
+        "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(request),
+            bsqlite.OwnedVal.text(std.json.encode(items)),
+        ],
+    )?
+}
+
+priv fn obr_row_reason(encoded: str) -> Option<str> {
+    let .Some(row) = decode_workspace_recovery_row(encoded, "onboarding") else {
+        return .None
+    }
+    row.reason
+}
+
+priv fn obr_row_state(encoded: str) -> str {
+    let .Some(row) = decode_workspace_recovery_row(encoded, "onboarding") else {
+        return "".clone()
+    }
+    row.state
+}
+
+test "onboarding recovery lists Rust documents with exact blockers and filters stops" {
+    let cell = obr_state(true, true, "valid".clone())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        ObrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("onboarding-recovery-list")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = obr_fixture(dir)?
+
+        // A fully verified Rust document still stops at the missing Blood
+        // recovery launch path and never reports a synthetic resumable row.
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert rows.len() == 1u64
+        assert obr_row_state(rows[0u64].clone()) == "blocked"
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_BOUNDARY.clone())
+        let .Some(row) = decode_workspace_recovery_row(rows[0u64].clone(), "onboarding") else {
+            assert false
+            return
+        }
+        assert row.mission_id == OBR_MISSION
+        assert row.attempt_id == OBR_ATTEMPT
+        assert row.title == "Alpha"
+
+        // Active projects are omitted, matching Rust's active-project exclusion.
+        obr_set(cell, true, true, true, "valid".clone())
+        assert list_onboarding_workspace_recovery(path.clone())?.len() == 0u64
+        obr_set(cell, false, true, true, "valid".clone())
+
+        // Stopped sessions and non-canonical attempts are not candidates.
+        obr_exec(path.clone(), "UPDATE project_onboarding SET document=json_set(document,'$.stop_requested',json('true'))")?
+        assert list_onboarding_workspace_recovery(path.clone())?.len() == 0u64
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_UPPER.clone()))?
+        assert list_onboarding_workspace_recovery(path.clone())?.len() == 0u64
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+
+        // Missing proof uses the saved Evidence reason.
+        obr_exec(
+            path.clone(),
+            "UPDATE project_onboarding SET document=json_set(document,'$.recovery.witness',json('null'),'$.recovery.reason','Proof missing.')",
+        )?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some("Proof missing.".clone())
+
+        // Recorded tool effects keep the attempt ambiguous.
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(
+            path.clone(),
+            "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id) VALUES('run-1','onboarding','${OBR_MISSION}','${OBR_ATTEMPT}')",
+        )?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_UNKNOWN.clone())
+        obr_exec(path.clone(), "DELETE FROM codemode_runs")?
+
+        // A pending approval outranks witness and effect checks.
+        obr_exec(
+            path.clone(),
+            "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id) VALUES('approval-1','onboarding','${OBR_MISSION}','${OBR_ATTEMPT}')",
+        )?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_APPROVAL.clone())
+        obr_exec(path.clone(), "DELETE FROM codemode_pending_approvals")?
+
+        // Non-Pi runtime, missing seal, seal mismatch and old checkpoint text.
+        obr_exec(
+            path.clone(),
+            "UPDATE project_onboarding SET document=json_set(document,'$.history[0].selection.configuration.agent_id','mistral-vibe')",
+        )?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_RUNTIME.clone())
+
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(path.clone(), "UPDATE project_onboarding SET document=json_set(document,'$.recovery.seal',json('null'))")?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_DRAFT.clone())
+
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(path.clone(), "UPDATE project_onboarding SET document=json_set(document,'$.permission_mode','full_access')")?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_DRAFT.clone())
+
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(path.clone(), "UPDATE project_onboarding SET document=json_set(document,'$.pi_checkpoint',json('{\"runtime\":null}'))")?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_CHECKPOINT.clone())
+
+        // Witness identity results keep Rust's distinct auth and selection text.
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_set(cell, false, true, true, "auth".clone())
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_AUTH.clone())
+        obr_set(cell, false, true, true, "unavailable".clone())
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_SELECT.clone())
+
+        // Selection and seal authority refuse with their matching blockers.
+        obr_set(cell, false, false, true, "valid".clone())
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_SELECT.clone())
+        obr_set(cell, false, true, false, "valid".clone())
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_DRAFT.clone())
+        obr_set(cell, false, true, true, "valid".clone())
+
+        // Restart and the legacy notice candidates remain blocked as unknown.
+        obr_exec(
+            path.clone(),
+            "UPDATE project_onboarding SET document=json_set(json_remove(document,'$.recovery'),'$.restart_interrupted',json('true'))",
+        )?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_UNKNOWN.clone())
+        obr_exec(
+            path.clone(),
+            "UPDATE project_onboarding SET document=json_set(json_remove(document,'$.recovery'),'$.restart_interrupted',json('false'),'$.notice','Host restarted. Send a message to continue.')",
+        )?
+        let rows = list_onboarding_workspace_recovery(path.clone())?
+        assert obr_row_reason(rows[0u64].clone()) == .Some(OBR_UNKNOWN.clone())
+    }
+}
+
+test "onboarding recovery preserves durable replay after the original attempt changes" {
+    let cell = obr_state(true, true, "valid".clone())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        ObrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("onboarding-recovery-resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = obr_fixture(dir)?
+        let target = obr_target(OBR_MISSION.clone(), OBR_ATTEMPT.clone())
+        obr_claim(path.clone(), OBR_REQ_A.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+
+        let first = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_A.clone(), target.clone(),
+        )?
+        assert first.outcome == "blocked"
+        assert first.reason == .Some(OBR_BOUNDARY.clone())
+        assert first.attempt_id == OBR_ATTEMPT
+        assert obr_text(path.clone(), "SELECT json_extract(document,'$.attempt') FROM project_onboarding WHERE project_id='${OBR_PROJECT}'")? == .Some(OBR_ATTEMPT.clone())
+        assert obr_text(path.clone(), "SELECT json_extract(document,'$.state') FROM project_onboarding WHERE project_id='${OBR_PROJECT}'")? == .Some("failed".clone())
+        assert obr_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${OBR_REQ_A}'")? == 1i64
+
+        // The original attempt moves on; an identical retry returns its old
+        // durable receipt without re-observing or overwriting the session.
+        obr_set_document(path.clone(), OBR_NEXT.clone(), obr_document(OBR_NEXT.clone()))?
+        let replay = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_A.clone(), target.clone(),
+        )?
+        assert std.json.encode(replay) == std.json.encode(first)
+        assert obr_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${OBR_REQ_A}'")? == 1i64
+
+        // A new request for the old attempt is stale and never touches the new
+        // document.
+        obr_claim(path.clone(), OBR_REQ_B.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let stale = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_B.clone(), target.clone(),
+        )?
+        assert stale.outcome == "stale"
+        assert stale.reason == .Some(OBR_STALE.clone())
+        assert obr_text(path.clone(), "SELECT json_extract(document,'$.attempt') FROM project_onboarding WHERE project_id='${OBR_PROJECT}'")? == .Some(OBR_NEXT.clone())
+
+        // Restore the original document and verify stopped sessions and effects.
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(path.clone(), "UPDATE project_onboarding SET document=json_set(document,'$.stop_requested',json('true'))")?
+        obr_claim(path.clone(), OBR_REQ_C.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let stopped = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_C.clone(), target.clone(),
+        )?
+        assert stopped.outcome == "stale"
+        assert stopped.reason == .Some(OBR_STALE.clone())
+
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(
+            path.clone(),
+            "UPDATE project_onboarding SET document=json_set(document,'$.recovery.witness',json('null'),'$.recovery.reason','Proof missing.')",
+        )?
+        obr_claim(path.clone(), OBR_REQ_D.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let missing = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_D.clone(), target.clone(),
+        )?
+        assert missing.outcome == "blocked"
+        assert missing.reason == .Some("Proof missing.".clone())
+
+        obr_set_document(path.clone(), OBR_ATTEMPT.clone(), obr_document(OBR_ATTEMPT.clone()))?
+        obr_exec(
+            path.clone(),
+            "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id) VALUES('approval-2','onboarding','${OBR_MISSION}','${OBR_ATTEMPT}')",
+        )?
+        obr_claim(path.clone(), OBR_REQ_E.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let approval = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_E.clone(), target.clone(),
+        )?
+        assert approval.outcome == "blocked"
+        assert approval.reason == .Some(OBR_APPROVAL.clone())
+        obr_exec(path.clone(), "DELETE FROM codemode_pending_approvals")?
+
+        // Selection, seal and witness authority outcomes are respected during
+        // resume as well, keeping the document untouched.
+        obr_set(cell, false, false, true, "valid".clone())
+        obr_claim(path.clone(), OBR_REQ_F.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let selection = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_F.clone(), target.clone(),
+        )?
+        assert selection.outcome == "blocked"
+        assert selection.reason == .Some(OBR_SELECT.clone())
+
+        obr_set(cell, false, true, false, "valid".clone())
+        obr_claim(path.clone(), OBR_REQ_G.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let seal = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_G.clone(), target.clone(),
+        )?
+        assert seal.outcome == "blocked"
+        assert seal.reason == .Some(OBR_DRAFT.clone())
+
+        obr_set(cell, false, true, true, "auth".clone())
+        obr_claim(path.clone(), OBR_REQ_H.clone(), OBR_MISSION.clone(), OBR_ATTEMPT.clone())?
+        let auth = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_H.clone(), target.clone(),
+        )?
+        assert auth.outcome == "blocked"
+        assert auth.reason == .Some(OBR_AUTH.clone())
+
+        // A foreign attempt never enters the role or writes a resumed receipt.
+        obr_set(cell, false, true, true, "valid".clone())
+        obr_claim(path.clone(), OBR_REQ_I.clone(), OBR_MISSION.clone(), OBR_NEXT.clone())?
+        let foreign = resume_onboarding_workspace_recovery(
+            path.clone(), OBR_REQ_I.clone(), obr_target(OBR_MISSION.clone(), OBR_NEXT.clone()),
+        )?
+        assert foreign.outcome == "stale"
+        assert foreign.reason == .Some(OBR_STALE.clone())
+        assert obr_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE outcome='resumed'")? == 0i64
+        assert obr_text(path.clone(), "SELECT json_extract(document,'$.attempt') FROM project_onboarding WHERE project_id='${OBR_PROJECT}'")? == .Some(OBR_ATTEMPT.clone())
+    }
+}
+
+test "onboarding local authority checks Blood turns, selection and Pi identity" {
+    provide {
+        ObrAdapter, ObrPiIdentity("stamp".clone(), "profile".clone()),
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.Random.Live, std.os.Libc,
+    } {
+        provide { OnboardingRecoveryAuthority.Local } {
+            assert OnboardingRecoveryAuthority.selection_available(
+                "unused", OBR_SELECTION.clone(),
+            )?
+            assert OnboardingRecoveryAuthority.pi_witness_check(
+                OBR_WITNESS.clone(), OBR_SELECTION.clone(),
+            ) is .Valid
+            assert !OnboardingRecoveryAuthority.seal_current(
+                "unused", OBR_MISSION.clone(), obr_seal(),
+            )
+            let dir = std.test.TempDir.with_prefix("onboarding-recovery-local")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let path = obr_fixture(dir)?
+            assert !OnboardingRecoveryAuthority.project_active(
+                path.clone(), OBR_PROJECT.clone(),
+            )
+            obr_params(
+                path.clone(),
+                "INSERT INTO blood_onboarding(mission_id,project_id,session_json) VALUES(?1,?2,?3)",
+                [
+                    bsqlite.OwnedVal.text(OBR_MISSION),
+                    bsqlite.OwnedVal.text(OBR_PROJECT),
+                    bsqlite.OwnedVal.text("{\"turns\":[{\"status\":\"running\"}]}"),
+                ],
+            )?
+            assert OnboardingRecoveryAuthority.project_active(
+                path.clone(), OBR_PROJECT.clone(),
+            )
+            obr_exec(
+                path.clone(),
+                "UPDATE blood_onboarding SET session_json='{\"turns\":[{\"status\":\"interrupted\"}]}'",
+            )?
+            assert !OnboardingRecoveryAuthority.project_active(
+                path.clone(), OBR_PROJECT.clone(),
+            )
+        }
+    }
+    provide {
+        ObrAdapter, ObrPiIdentity("stamp".clone(), "other-profile".clone()),
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.Random.Live, std.os.Libc,
+    } {
+        provide { OnboardingRecoveryAuthority.Local } {
+            assert OnboardingRecoveryAuthority.pi_witness_check(
+                OBR_WITNESS.clone(), OBR_SELECTION.clone(),
+            ) is .AuthRequired
+        }
+    }
+    provide {
+        ObrAdapter, ObrPiIdentity("other-stamp".clone(), "profile".clone()),
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.Random.Live, std.os.Libc,
+    } {
+        provide { OnboardingRecoveryAuthority.Local } {
+            assert OnboardingRecoveryAuthority.pi_witness_check(
+                OBR_WITNESS.clone(), OBR_SELECTION.clone(),
+            ) is .Unavailable
+        }
+    }
+}

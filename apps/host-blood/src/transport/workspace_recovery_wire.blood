@@ -44,6 +44,12 @@ pub struct WorkspaceRecoveryList {
     pub items: Vec<WorkspaceRecoveryRow>,
 }
 
+pub struct WorkspaceRecoveryCandidate {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub title: str,
+}
+
 @derive(std.Json)
 pub struct WorkspaceRecoveryReceipt {
     pub request_id: str,
@@ -307,6 +313,27 @@ priv fn wr_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
     if error is .Constraint { .Conflict } else { .Store }
 }
 
+/// Read the public identity columns from a role's candidate query. Provider
+/// evidence, decision precedence and transactional rechecks belong to the role.
+pub fn workspace_recovery_candidate_rows(path: str, query: str) -> Vec<WorkspaceRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = wr_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(query) ?? fail .Store
+    let out: Vec<WorkspaceRecoveryCandidate> = []
+    for i in 0..rows.len() {
+        let mission_id = wr_text_cell(rows, i, 0)?
+        let attempt_id = wr_text_cell(rows, i, 1)?
+        if recovery_wire_uuid(mission_id.clone()) && recovery_wire_uuid(attempt_id.clone()) {
+            out.push(WorkspaceRecoveryCandidate {
+                mission_id, attempt_id, title: wr_text_cell(rows, i, 2)?,
+            })
+        }
+    }
+    out
+}
+
 priv fn wr_result_valid(result: WorkspaceRecoveryResult) -> bool {
     let state = result.outcome.clone()
     let reason_ok = match result.reason {
@@ -316,7 +343,7 @@ priv fn wr_result_valid(result: WorkspaceRecoveryResult) -> bool {
     (state == "resumed" || state == "blocked" || state == "stale") && reason_ok
 }
 
-priv fn wr_receipt_in(
+pub fn workspace_recovery_receipt_in(
     mut db: bsqlite.Database, request_id: str, target: WorkspaceRecoveryTarget,
 ) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
     let members = db.query_params(WR_MEMBER_SQL, [
@@ -355,7 +382,7 @@ pub fn stored_workspace_recovery_receipt(
 ) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
     let db = wr_open(path, false)?
     defer bsqlite.Database.close(move db)
-    wr_receipt_in(mut db, request_id, target)?
+    workspace_recovery_receipt_in(mut db, request_id, target)?
 }
 
 /// Atomically claim one request ID and compare its canonical target set. An

@@ -1,0 +1,768 @@
+namespace host_blood
+
+/// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
+pub fn leader_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    workspace_recovery_candidate_rows(path, "SELECT t.mission_id,t.turn_id,'Mission Leader' FROM specify_turns t
+     WHERE t.seq=(SELECT max(k.seq) FROM specify_turns k WHERE k.mission_id=t.mission_id)
+       AND t.cancel_requested=0 AND t.state IN ('interrupted','failed')
+     ORDER BY t.mission_id")?
+}
+
+/// Exact blocker and recovery text from `apps/host/src/missions/specify/leader_recovery.rs`.
+priv const LEADER_AMBIGUOUS: str =
+    "The Leader may have received the prompt or used a tool. Review the previous attempt before sending a new message."
+priv const LEADER_STALE: str = "This is no longer the current Leader attempt."
+priv const LEADER_SCOPE: str =
+    "The Mission phase, checkout, permissions, or selected workflow changed."
+priv const LEADER_RUNTIME: str =
+    "The original runtime, model, or provider profile cannot be verified."
+priv const LEADER_GRANT: str =
+    "This turn belongs to a separate approval or orchestration operation; it cannot be replayed."
+priv const LEADER_UNSETTLED: str =
+    "An earlier Leader operation was interrupted or is still unresolved. Its recorded result must be inspected before resuming."
+/// The Blood Host does not yet own the native Pi/Codex continuation boundary.
+priv const LEADER_BOUNDARY: str =
+    "The native Leader continuation boundary is unavailable in this Host."
+
+/// Role authority outside the Leader recovery tables.
+///
+/// Production `.Local` wires the available selection and Pi identity checks and
+/// fails closed where the exact Leader seal, checkout, workflow, native Pi
+/// launcher and live continuation boundary are missing. Focused tests supply a
+/// deterministic fake for every branch.
+pub service LeaderRecoveryAuthority {
+    /// Current catalog/profile/runtime availability for the saved selection.
+    fn selection_available(path: str, selection_json: str) -> bool fails { WorkspaceRecoveryError }
+    /// Whether every saved mount is still exact, clean and identified by the same inode.
+    fn clean_mounts(path: str, seal_json: str) -> bool
+    /// Whether the saved Seal still matches the current Mission stamp, mode,
+    /// mount registry, workflow instructions and checkout identities.
+    fn current_authority(path: str, seal_json: str) -> bool
+    /// Validate the saved Pi pre-offer witness against current local identity.
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool
+    /// True only when the normal scheduler seam can launch the exact runtime.
+    fn continuation_available() -> bool
+}
+
+/// Production checks that exist in the Blood Host. The Leader Seal writer,
+/// exact workflow/mount authority and native Pi/Codex launcher are not ported,
+/// so those boundaries stay explicitly false.
+pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
+    host_blood.agents.Selections, host_blood.agents.PiIdentityResolver,
+} {
+    fn selection_available(
+        _path: str, selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let resolved = try {
+            host_blood.agents.Selections.resolve(.Specify, .Some(selection.clone()), .None)?
+        } catch {
+            host_blood.agents.ConfigError.UnknownAgent => return false,
+            host_blood.agents.ConfigError.AgentUnavailable => return false,
+            host_blood.agents.ConfigError.UnsupportedConfiguration => return false,
+            host_blood.agents.ConfigError.ProfileMismatch => return false,
+            host_blood.agents.ConfigError.StoreUnavailable => fail .Store,
+            _ => fail .Store,
+        }
+        resolved == selection
+    }
+
+    fn clean_mounts(_path: str, _seal_json: str) -> bool {
+        false
+    }
+
+    fn current_authority(_path: str, _seal_json: str) -> bool {
+        false
+    }
+
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
+        match try {
+            host_blood.agents.validate_pi_pre_offer(witness_json, selection_json, "leader")?
+        } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn continuation_available() -> bool {
+        host_blood.agents.pi_native_launcher_available()
+    }
+}
+
+/// Fail-closed authority for callers that have not wired agent or Pi layers.
+pub layer LeaderRecoveryAuthority.FailClosed: LeaderRecoveryAuthority {
+    fn selection_available(
+        _path: str, _selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        false
+    }
+
+    fn clean_mounts(_path: str, _seal_json: str) -> bool {
+        false
+    }
+
+    fn current_authority(_path: str, _seal_json: str) -> bool {
+        false
+    }
+
+    fn pi_witness_current(_witness_json: str, _selection_json: str) -> bool {
+        false
+    }
+
+    fn continuation_available() -> bool {
+        false
+    }
+}
+
+@derive(std.Json, Eq)
+priv struct LeaderStamp {
+    pub phase: str,
+    pub revision: u64,
+    pub build: Option<str> = .None,
+    pub version: u64,
+    pub review: Option<str> = .None,
+    pub active: bool,
+    pub merge_fenced: bool,
+    pub preparation: str,
+    pub delivery_phase: str,
+}
+
+@derive(std.Json, Eq)
+priv struct LeaderMount {
+    pub project: str,
+    pub path: str,
+    pub inode: str,
+    pub head: str,
+    pub branch: str,
+    pub index: Option<str> = .None,
+    pub clean: bool,
+}
+
+@derive(std.Json, Eq)
+priv struct LeaderPosition {
+    pub role: str,
+    pub conversation_id: str,
+    pub authority_revision: str,
+    pub instructions_revision: str,
+    pub context_revision: str,
+    pub covered_exchange: str,
+}
+
+@derive(std.Json, Eq)
+priv struct LeaderSeal {
+    pub mission: str,
+    pub selection: host_blood.agents.Selection,
+    pub stamp: LeaderStamp,
+    pub source: str,
+    pub mounts: Vec<LeaderMount>,
+    pub mode: Option<str> = .None,
+    pub registry: str,
+    pub position: LeaderPosition,
+    pub workflow: str,
+    pub prompt: str,
+    pub history: str,
+    pub checkpoint: Option<str> = .None,
+}
+
+@derive(std.Json, Eq)
+priv struct LeaderPiWitness {
+    pub runtime: str,
+    pub salt: str,
+    pub profile: str,
+}
+
+@derive(Copy, Eq)
+priv enum LeaderMode {
+    Unoffered,
+    Offered,
+}
+
+priv struct LeaderEvidence {
+    pub seal: LeaderSeal,
+    pub seal_json: str,
+    pub mode: LeaderMode,
+    pub witness: Option<LeaderPiWitness>,
+    pub witness_json: Option<str>,
+    pub dispatch: Option<str>,
+}
+
+priv enum LeaderCandidate {
+    Stale,
+    Blocked(str),
+    Ready(LeaderEvidence),
+}
+
+priv fn leader_open(
+    path: str, writable: bool,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(path, writable) catch {
+        _ => fail .Store,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn leader_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> str fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.clone()
+}
+
+priv fn leader_optional_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> Option<str> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.clone())
+}
+
+priv fn leader_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+    if rows.is_empty() { fail .Store }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let value = cell.as_i64() ?? fail .Store
+    value != 0i64
+}
+
+/// Canonical lowercase UUIDv4, matching Rust's `valid_id`.
+priv fn leader_valid_id(value: str) -> bool {
+    if !host_blood.missions.specify.valid_uuid(value) { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte >= 65 && byte <= 70 { return false }
+    }
+    true
+}
+
+/// One Host-authored instruction. The prior human input is history here,
+/// never a fresh action, and no recorded effect is assumed safe to repeat.
+pub fn leader_continuation(objective: str) -> str {
+    let bounded: str = ""
+    let count: u64 = 0u64
+    for scalar in objective.chars() {
+        if count >= 1200u64 { break }
+        std.text.push_scalar(mut bounded, scalar)
+        count += 1u64
+    }
+    "Continue the interrupted Leader objective from the Mission's durable state.\n\nThe earlier request below is the historical objective, not a new action:\n${bounded}\n\nInspect the current state with the tools already granted to this turn. Do not repeat any earlier tool call, edit, Build or approval merely because its reply was interrupted. Reconcile every recorded or uncertain effect first, then continue the work and report what you verified."
+}
+
+priv fn leader_same_evidence(a: LeaderEvidence, b: LeaderEvidence) -> bool {
+    if a.seal != b.seal || a.mode != b.mode || a.dispatch != b.dispatch { return false }
+    match (a.witness, b.witness) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) =>
+            x.runtime == y.runtime && x.profile == y.profile && x.salt == y.salt,
+        _ => false,
+    }
+}
+
+priv fn leader_accepted(
+    mut db: bsqlite.Database, id: str,
+) -> (str, Option<LeaderStamp>) needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT o.payload FROM specify_turns t JOIN specify_operations o USING(mission_id,request_id)
+         WHERE t.turn_id=? AND o.kind='turn' AND o.result_key=t.turn_id",
+        [bsqlite.OwnedVal.text(id)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { fail .Store }
+    let raw = leader_text_cell(rows, 0u64, 0u64)?
+    let value = std.json.decode<std.json.Value>(raw) ?? fail .Store
+    let source = match try value.get("source") {
+        .Ok(std.json.Value.Str { value }) => value.clone(),
+        _ => "legacy".clone(),
+    }
+    let accepted: Option<LeaderStamp> = match try value.get("accepted") {
+        .Err(_) => .None,
+        .Ok(std.json.Value.Null) => fail .Store,
+        .Ok(found) => {
+            let encoded = std.json.encode(found)
+            .Some(std.json.decode<LeaderStamp>(encoded) ?? fail .Store)
+        },
+    }
+    (source, accepted)
+}
+
+priv fn leader_bound_grant(
+    mut db: bsqlite.Database, id: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT EXISTS (SELECT 1 FROM leader_build_recovery WHERE turn_id=?1)
+         OR EXISTS (SELECT 1 FROM leader_adjustment_messages WHERE turn_id=?1)",
+        [bsqlite.OwnedVal.text(id)],
+    ) catch { _ => fail .Store }
+    leader_flag(rows)?
+}
+
+priv fn leader_same_attempt(
+    mut db: bsqlite.Database, mid: str, id: str,
+    seal: LeaderSeal, empty_reply: bool,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let encoded_selection = std.json.encode(seal.selection)
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+         WHERE t.turn_id=?1 AND t.mission_id=?2 AND a.conversation_id=?3 AND t.selection=?4
+         AND t.state IN ('failed','interrupted') AND t.cancel_requested=0 AND (?5=0 OR t.reply='')
+         AND NOT EXISTS (SELECT 1 FROM mission_attempts m WHERE m.mission_id=a.mission_id AND m.state IN ('queued','running')))",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(mid),
+            bsqlite.OwnedVal.text(seal.position.conversation_id),
+            bsqlite.OwnedVal.text(encoded_selection),
+            bsqlite.OwnedVal.Int(if empty_reply { 1i64 } else { 0i64 }),
+        ],
+    ) catch { _ => fail .Store }
+    leader_flag(rows)?
+}
+
+priv fn leader_no_effects(
+    mut db: bsqlite.Database, id: str, conversation: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT NOT EXISTS (SELECT 1 FROM codemode_runs WHERE scope='specify' AND turn_id=?1)
+         AND NOT EXISTS (SELECT 1 FROM codemode_pending_approvals
+             WHERE scope='specify' AND (turn_id=?1 OR (conversation_id=?2 AND status='pending')))
+         AND NOT EXISTS (SELECT 1 FROM specify_revisions WHERE source_turn_id=?1)
+         AND NOT EXISTS (SELECT 1 FROM toolkit_build_requests WHERE turn_id=?1)
+         AND NOT EXISTS (SELECT 1 FROM leader_adjustments WHERE turn_id=?1)",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(conversation),
+        ],
+    ) catch { _ => fail .Store }
+    leader_flag(rows)?
+}
+
+priv fn leader_in_flight(
+    mut db: bsqlite.Database, id: str, conversation: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM codemode_runs
+         WHERE scope='specify' AND turn_id=?1 AND status='running')
+         OR EXISTS(SELECT 1 FROM codemode_pending_approvals
+         WHERE scope='specify' AND status='pending' AND (turn_id=?1 OR conversation_id=?2))",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(conversation),
+        ],
+    ) catch { _ => fail .Store }
+    leader_flag(rows)?
+}
+
+priv fn leader_spine(
+    mut db: bsqlite.Database, path: str, mid: str, id: str, e: LeaderEvidence,
+) -> Option<str> needs {
+    std.sys.Fs, LeaderRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(mid),
+        ],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { fail .Store }
+    let frozen = leader_text_cell(rows, 0u64, 0u64)?
+    if host_blood.missions.specify.reference_digest(frozen) != e.seal.prompt {
+        return .Some(LEADER_AMBIGUOUS.clone())
+    }
+    let (source, accepted) = leader_accepted(mut db, id)?
+    let grant_ok = source == e.seal.source && if source == "human" {
+        true
+    } else if source == "recovery" {
+        e.dispatch is .Some("not_dispatched")
+    } else {
+        false
+    }
+    if !grant_ok || leader_bound_grant(mut db, id)? {
+        return .Some(LEADER_GRANT.clone())
+    }
+    let stamp_ok = match accepted {
+        .Some(stamp) => stamp == e.seal.stamp,
+        .None => false,
+    }
+    if !stamp_ok
+        || !LeaderRecoveryAuthority.current_authority(path, e.seal_json.clone())
+    {
+        return .Some(LEADER_SCOPE.clone())
+    }
+    .None
+}
+
+priv fn leader_safe(
+    mut db: bsqlite.Database, path: str, mid: str, id: str, e: LeaderEvidence,
+) -> Option<str> needs {
+    std.sys.Fs, LeaderRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let agent = e.seal.selection.configuration.agent_id.clone()
+    let empty_reply = agent == "pi"
+    if !leader_same_attempt(mut db, mid, id, e.seal.clone(), empty_reply)?
+        || e.seal.mission != mid
+        || e.seal.position.role != "leader"
+        || !leader_no_effects(mut db, id, e.seal.position.conversation_id.clone())?
+    {
+        return .Some(LEADER_AMBIGUOUS.clone())
+    }
+    let reason = leader_spine(mut db, path, mid, id, e.clone())?
+    if reason is .Some(_) { return reason }
+    if agent == "pi" {
+        let .Some(witness_json) = e.witness_json else {
+            return .Some(LEADER_RUNTIME.clone())
+        }
+        let selection_json = std.json.encode(e.seal.selection.clone())
+        if !LeaderRecoveryAuthority.pi_witness_current(witness_json, selection_json) {
+            return .Some(LEADER_RUNTIME.clone())
+        }
+    }
+    .None
+}
+
+priv fn leader_continuable(
+    mut db: bsqlite.Database, path: str, mid: str, id: str, e: LeaderEvidence,
+) -> Option<str> needs {
+    std.sys.Fs, LeaderRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let agent = e.seal.selection.configuration.agent_id.clone()
+    if e.mode != .Offered
+        || e.witness is .Some(_)
+        || agent != "codex"
+        || !leader_same_attempt(mut db, mid, id, e.seal.clone(), false)?
+        || e.seal.mission != mid
+        || e.seal.position.role != "leader"
+    {
+        return .Some(LEADER_AMBIGUOUS.clone())
+    }
+    if leader_in_flight(mut db, id, e.seal.position.conversation_id.clone())? {
+        return .Some(LEADER_UNSETTLED.clone())
+    }
+    leader_spine(mut db, path, mid, id, e)?
+}
+
+priv fn leader_evidence(
+    mut db: bsqlite.Database, id: str,
+) -> Option<LeaderEvidence> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT n.seal,t.selection,n.witness,t.dispatch_evidence
+         FROM leader_session_turns n JOIN specify_turns t USING(turn_id) WHERE t.turn_id=?",
+        [bsqlite.OwnedVal.text(id)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let seal_json = leader_text_cell(rows, 0u64, 0u64)?
+    let seal = std.json.decode<LeaderSeal>(seal_json.clone()) ?? fail .Store
+    let selection_json = leader_text_cell(rows, 0u64, 1u64)?
+    let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+    let witness_json = leader_optional_text_cell(rows, 0u64, 2u64)?
+    let witness: Option<LeaderPiWitness> = match witness_json.clone() {
+        .Some(raw) => .Some(std.json.decode<LeaderPiWitness>(raw) ?? fail .Store),
+        .None => .None,
+    }
+    let dispatch = leader_optional_text_cell(rows, 0u64, 3u64)?
+    let agent = selection.configuration.agent_id
+    let mode: LeaderMode = if agent == "pi" {
+        if witness is .Some(_) { .Unoffered } else { return .None }
+    } else if agent == "codex" {
+        if dispatch is .Some("not_dispatched") {
+            .Unoffered
+        } else if (dispatch is .Some("dispatched") || dispatch is .None)
+            && witness is .None
+        {
+            .Offered
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    .Some(LeaderEvidence {
+        seal: seal,
+        seal_json: seal_json,
+        mode: mode,
+        witness: witness,
+        witness_json: witness_json,
+        dispatch: dispatch,
+    })
+}
+
+priv fn leader_candidate(
+    mut db: bsqlite.Database, path: str, mid: str, id: str,
+) -> LeaderCandidate needs {
+    std.sys.Fs, LeaderRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT turn_id,state,selection,cancel_requested FROM specify_turns
+         WHERE mission_id=? ORDER BY seq DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(mid)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .Stale }
+    let last = leader_text_cell(rows, 0u64, 0u64)?
+    let state = leader_text_cell(rows, 0u64, 1u64)?
+    let selection_json = leader_text_cell(rows, 0u64, 2u64)?
+    let .Some(cancel_cell) = rows.cell(0u64, 3u64) else { fail .Store }
+    let cancel_value = cancel_cell.as_i64() ?? fail .Store
+    if last != id || cancel_value != 0i64 || (state != "interrupted" && state != "failed") {
+        return .Stale
+    }
+    let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+    let agent = selection.configuration.agent_id
+    if agent != "pi" && agent != "codex" {
+        return .Blocked(LEADER_RUNTIME.clone())
+    }
+    let .Some(e) = leader_evidence(mut db, id)? else {
+        return .Blocked(LEADER_AMBIGUOUS.clone())
+    }
+    let observed = e.clone()
+    let reason = match e.mode {
+        .Unoffered => leader_safe(mut db, path, mid, id, e)?,
+        .Offered => leader_continuable(mut db, path, mid, id, e)?,
+    }
+    match reason {
+        .Some(reason) => .Blocked(reason),
+        .None => .Ready(observed),
+    }
+}
+
+/// Return encoded raw public rows for terminal current Leader attempts, with
+/// Rust's exact blocker precedence. Stale rows are omitted.
+pub fn list_leader_workspace_recovery(path: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock, LeaderRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let candidates = leader_workspace_recovery_candidates(path.clone())?
+    let db = leader_open(path.clone(), false)?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<str> = []
+    for candidate in candidates {
+        let state = leader_candidate(
+            mut db,
+            path.clone(),
+            candidate.mission_id.clone(),
+            candidate.attempt_id.clone(),
+        )?
+        let reason: Option<str> = match state {
+            .Stale => continue,
+            .Blocked(value) => .Some(value),
+            .Ready(e) => {
+                let selection_json = std.json.encode(e.seal.selection.clone())
+                if e.mode == .Unoffered
+                    && !LeaderRecoveryAuthority.clean_mounts(
+                        path.clone(), e.seal_json.clone(),
+                    )
+                {
+                    .Some(LEADER_SCOPE.clone())
+                } else if !LeaderRecoveryAuthority.selection_available(
+                    path.clone(), selection_json,
+                )? {
+                    .Some(LEADER_RUNTIME.clone())
+                } else if !LeaderRecoveryAuthority.continuation_available() {
+                    .Some(LEADER_BOUNDARY.clone())
+                } else {
+                    .None
+                }
+            },
+        }
+        let state_label = if reason is .Some(_) { "blocked" } else { "resumable" }
+        out.push(std.json.encode(WorkspaceRecoveryRow {
+            scope: "leader".clone(),
+            mission_id: candidate.mission_id.clone(),
+            attempt_id: candidate.attempt_id.clone(),
+            title: candidate.title.clone(),
+            state: state_label.clone(),
+            reason: reason,
+        }))
+    }
+    out
+}
+
+priv fn leader_launch_successor(
+    mut tx: bsqlite.Database,
+    request_id: str,
+    target: WorkspaceRecoveryTarget,
+    e: LeaderEvidence,
+) -> () needs { std.sys.Fs, std.sys.Random } fails { WorkspaceRecoveryError } {
+    let next_uuid = std.Uuid.v4() ?? fail .Store
+    let next = std.Uuid.text(next_uuid)
+    let mid = target.mission_id.clone()
+    let id = target.attempt_id.clone()
+    let inserted: i64 = if e.mode == .Unoffered {
+        tx.exec_params(
+            "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
+             SELECT ?,?,mission_id,prompt,selection,revision_at_submit,'queued' FROM specify_turns
+             WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
+            [
+                bsqlite.OwnedVal.text(next.clone()),
+                bsqlite.OwnedVal.text(next.clone()),
+                bsqlite.OwnedVal.text(id.clone()),
+                bsqlite.OwnedVal.text(mid.clone()),
+            ],
+        ) catch { _ => fail .Store }
+    } else {
+        let rows = tx.query_params(
+            "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
+            [
+                bsqlite.OwnedVal.text(id.clone()),
+                bsqlite.OwnedVal.text(mid.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if rows.is_empty() { fail .Store }
+        let objective = leader_text_cell(rows, 0u64, 0u64)?
+        let prompt = leader_continuation(objective)
+        tx.exec_params(
+            "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
+             SELECT ?,?,mission_id,?,selection,revision_at_submit,'queued' FROM specify_turns
+             WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
+            [
+                bsqlite.OwnedVal.text(next.clone()),
+                bsqlite.OwnedVal.text(next.clone()),
+                bsqlite.OwnedVal.text(prompt),
+                bsqlite.OwnedVal.text(id.clone()),
+                bsqlite.OwnedVal.text(mid.clone()),
+            ],
+        ) catch { _ => fail .Store }
+    }
+    if inserted != 1i64 { fail .Store }
+    let agent = e.seal.selection.configuration.agent_id.clone()
+    let source = if agent == "codex" { "recovery".clone() } else { "human".clone() }
+    let request_json = std.json.encode(request_id)
+    let id_json = std.json.encode(id.clone())
+    let payload = if e.mode == .Offered {
+        "{\"continuation\":true,\"prior\":${id_json},\"workspace_request\":${request_json}}"
+    } else {
+        "{\"prior\":${id_json},\"workspace_request\":${request_json}}"
+    }
+    let payload_json = std.json.encode(payload)
+    let source_json = std.json.encode(source)
+    let stamp_json = std.json.encode(e.seal.stamp)
+    let tagged = "{\"accepted\":${stamp_json},\"leader_request\":${payload_json},\"source\":${source_json}}"
+    let _ = tx.exec_params(
+        "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
+         VALUES (?,?,'turn',?,?)",
+        [
+            bsqlite.OwnedVal.text(next.clone()),
+            bsqlite.OwnedVal.text(mid),
+            bsqlite.OwnedVal.text(tagged),
+            bsqlite.OwnedVal.text(next.clone()),
+        ],
+    ) catch { _ => fail .Store }
+    let _ = tx.exec_params(
+        "INSERT INTO leader_recovery_successors(prior,successor) VALUES (?,?)",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(next),
+        ],
+    ) catch { _ => fail .Store }
+    ()
+}
+
+/// Resume one exact Leader target. Candidate and authority are observed before
+/// the writer transaction, then rechecked inside it; a stored or raced receipt
+/// is returned without launching a second successor.
+pub fn resume_leader_workspace_recovery(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, LeaderRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    if target.scope != "leader"
+        || !leader_valid_id(request_id.clone())
+        || !leader_valid_id(target.mission_id.clone())
+        || !leader_valid_id(target.attempt_id.clone())
+    {
+        fail .Invalid
+    }
+    let pre = leader_open(path.clone(), false)?
+    defer bsqlite.Database.close(move pre)
+    let old = workspace_recovery_receipt_in(mut pre, request_id.clone(), target.clone())?
+    if old is .Some(saved) { return saved }
+    let state = leader_candidate(
+        mut pre,
+        path.clone(),
+        target.mission_id.clone(),
+        target.attempt_id.clone(),
+    )?
+    let external_reason = LEADER_SCOPE.clone()
+    let checked: Option<LeaderEvidence> = .None
+    match state {
+        .Ready(e) => {
+            let clean = if e.mode == .Offered {
+                true
+            } else {
+                LeaderRecoveryAuthority.clean_mounts(path.clone(), e.seal_json.clone())
+            }
+            if e.mode == .Offered || clean {
+                external_reason = LEADER_RUNTIME.clone()
+                let selection_json = std.json.encode(e.seal.selection.clone())
+                if LeaderRecoveryAuthority.selection_available(
+                    path.clone(), selection_json,
+                )? {
+                    checked = .Some(e)
+                }
+            }
+        },
+        _ => (),
+    }
+    let db = leader_open(path.clone(), true)?
+    defer bsqlite.Database.close(move db)
+    let result = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
+            let saved = workspace_recovery_receipt_in(
+                mut tx, request_id.clone(), target.clone(),
+            )?
+            if saved is .Some(existing) { return existing }
+            let current = leader_candidate(
+                mut tx,
+                path.clone(),
+                target.mission_id.clone(),
+                target.attempt_id.clone(),
+            )?
+            let outcome: str = "stale".clone()
+            let reason: Option<str> = .Some(LEADER_STALE.clone())
+            match current {
+                .Stale => (),
+                .Blocked(blocker) => {
+                    outcome = "blocked".clone()
+                    reason = .Some(blocker)
+                },
+                .Ready(e) => {
+                    let matched = match checked {
+                        .Some(observed) => leader_same_evidence(observed, e.clone()),
+                        .None => false,
+                    }
+                    if matched {
+                        if LeaderRecoveryAuthority.continuation_available() {
+                            leader_launch_successor(
+                                mut tx, request_id.clone(), target.clone(), e,
+                            )?
+                            outcome = "resumed".clone()
+                            reason = .None
+                        } else {
+                            outcome = "blocked".clone()
+                            reason = .Some(LEADER_BOUNDARY.clone())
+                        }
+                    } else {
+                        outcome = "blocked".clone()
+                        reason = .Some(external_reason.clone())
+                    }
+                },
+            }
+            let receipt = WorkspaceRecoveryResult {
+                scope: target.scope.clone(),
+                mission_id: target.mission_id.clone(),
+                attempt_id: target.attempt_id.clone(),
+                outcome: outcome,
+                reason: reason,
+            }
+            insert_workspace_recovery_result(
+                mut tx, request_id.clone(), target.clone(), receipt.clone(),
+            )?
+            receipt
+        })?
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
+    }
+    result
+}

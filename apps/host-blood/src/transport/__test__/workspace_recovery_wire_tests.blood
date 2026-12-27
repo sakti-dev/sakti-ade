@@ -667,3 +667,53 @@ test "workspace recovery role helper refuses a foreign target inside a writer tr
         assert wrw_text(path, "SELECT outcome FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == .Some("blocked".clone())
     }
 }
+
+test "verify workspace recovery preserves a parked receipt after the review advances" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-verify")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+        wrw_exec(path.clone(), """
+CREATE TABLE lifecycle_state(build_id, review_id, round, phase, blocker, resume_required);
+CREATE TABLE lifecycle_reviews(build_id, review_id, round, verdict_json);
+CREATE TABLE verify_inputs(review_id, seal);
+CREATE TABLE verify_runs(review_id, run_id, kind, state, error_code, partial_text, seq);
+CREATE TABLE verify_reviewer_bindings(run_id, selection_json);
+CREATE TABLE verify_native_attempts(run_id, review_id, witness, checkpoint);
+CREATE TABLE codemode_runs(scope, turn_id);
+CREATE TABLE conversation_tool_calls(scope, turn_id);
+CREATE TABLE codemode_pending_approvals(scope, turn_id);
+""")?
+        wrw_exec(path.clone(), "INSERT INTO lifecycle_state VALUES('build','${WRW_M_A}',1,'verify',NULL,1)")?
+        wrw_exec(path.clone(), "INSERT INTO lifecycle_reviews VALUES('build','${WRW_M_A}',1,NULL)")?
+        wrw_exec(path.clone(), "INSERT INTO verify_runs VALUES('${WRW_M_A}','${WRW_A_A}','review','interrupted','host_interrupted','',1)")?
+
+        let target = wrw_target("verify", WRW_M_A.clone(), WRW_A_A.clone())
+        let candidates = verify_workspace_recovery_candidates(path.clone())?
+        assert candidates.len() == 1u64
+        let rows = list_verify_workspace_recovery(path.clone()) catch { _ => [] }
+        assert rows.len() == 1u64
+        let .Some(row) = decode_workspace_recovery_row(rows[0u64].clone(), "verify") else {
+            assert false
+            return
+        }
+        assert row.state == "blocked"
+        assert row.reason == .Some("The Mission is parked. Use its explicit Resume control before retrying this review.".clone())
+
+        let _ = claim_workspace_recovery_request(path.clone(), wrw_submission(WRW_REQ.clone(), [target.clone()]))?
+        let parked: Option<WorkspaceRecoveryResult> = try {
+            .Some(resume_verify_workspace_recovery(path.clone(), WRW_REQ.clone(), target.clone())?)
+        } catch { _ => .None }
+        assert parked.is_some()
+        let .Some(parked) = parked else { return }
+        assert parked.outcome == "blocked"
+        wrw_exec(path.clone(), "UPDATE lifecycle_state SET phase='done'")?
+        assert list_verify_workspace_recovery(path.clone())?.is_empty()
+        let replay = resume_verify_workspace_recovery(path.clone(), WRW_REQ.clone(), target.clone())?
+        assert replay == parked
+        let _ = claim_workspace_recovery_request(path.clone(), wrw_submission(WRW_REQ_2.clone(), [target.clone()]))?
+        let stale = resume_verify_workspace_recovery(path.clone(), WRW_REQ_2.clone(), target)?
+        assert stale.outcome == "stale"
+        assert wrw_int(path.clone(), "SELECT count(*) FROM verify_runs")? == 1i64
+    }
+}

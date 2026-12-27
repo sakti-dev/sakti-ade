@@ -1,0 +1,789 @@
+namespace host_blood
+
+/// Observe the failed or interrupted children that can reach the reference
+/// Host's blocker logic, including candidates with ambiguous delivery.
+pub fn subagent_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    workspace_recovery_candidate_rows(path, """
+SELECT s.id, x.attempt_id, 'Subagent'
+FROM subagent_assignments a
+JOIN subagent_runs s ON s.id=a.child_id
+JOIN subagent_attempts x ON x.child_id=s.id AND x.attempt_id=a.current_attempt
+WHERE a.cancelled=0 AND s.status IN ('failed','interrupted')
+  AND s.result_json IS NULL AND x.state NOT IN ('completed','cancelled')
+ORDER BY s.id
+""")?
+}
+
+// Exact Subagent blocker text from `apps/host/src/toolkits/subagents/recovery.rs`.
+priv const SGR_EFFECT_REASON: str =
+    "The child may have received its prompt or called a tool. It cannot be replayed."
+priv const SGR_LIVE_REASON: str =
+    "The original parent call no longer owns a live delivery channel."
+priv const SGR_CHANGED_REASON: str =
+    "The original assignment, checkout, or parent grant changed."
+priv const SGR_DISABLED_REASON: str = "The selected provider is disabled."
+priv const SGR_PROOF_REASON: str =
+    "The pinned evidence or original Pi runtime, account, or model cannot be verified."
+priv const SGR_STALE_REASON: str = "The child or its parent is no longer current."
+
+/// Subagent authority outside the recovery tables. Production `.Local` wires
+/// locally available Pi identity validation; live delivery channel ownership,
+/// plan registry revision and native Pi continuation remain explicit seams.
+pub service SubagentRecoveryAuthority {
+    /// Current Captain mount/input registry revision for a Plan parent stamp.
+    fn plan_registry_revision(path: str, logical_id: str) -> Option<str>
+    /// Active live delivery channel token for this child, or `.None` when the
+    /// original parent call no longer owns one.
+    fn live_channel(path: str, child_id: str) -> Option<str>
+    /// True while the channel is not stopped, remains pinned, still matches
+    /// the durable assignment and can receive a successor wake.
+    fn channel_current(path: str, token: str, child_id: str, attempt_id: str) -> bool
+    /// True when every checkout pin needed by proof is still readable.
+    fn channel_pins_available(path: str, token: str, child_id: str, attempt_id: str) -> bool
+    /// Validate the saved Pi pre-offer witness against local subagent identity.
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool
+    /// Deliver the committed successor attempt to the original parent channel.
+    fn wake(path: str, token: str, child_id: str, next_attempt_id: str) -> bool
+}
+
+pub layer SubagentRecoveryAuthority.Local: SubagentRecoveryAuthority needs {
+    host_blood.agents.PiIdentityResolver,
+} {
+    fn plan_registry_revision(_path: str, _logical_id: str) -> Option<str> {
+        .None
+    }
+
+    fn live_channel(_path: str, _child_id: str) -> Option<str> {
+        .None
+    }
+
+    fn channel_current(
+        _path: str, _token: str, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        false
+    }
+
+    fn channel_pins_available(
+        _path: str, _token: str, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        false
+    }
+
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
+        match try {
+            host_blood.agents.validate_pi_pre_offer(
+                witness_json, selection_json, "subagent",
+            )?
+        } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn wake(
+        _path: str, _token: str, _child_id: str, _next_attempt_id: str,
+    ) -> bool {
+        false
+    }
+}
+
+/// Fail-closed authority for callers that have not wired Pi identity or live
+/// delivery channels.
+pub layer SubagentRecoveryAuthority.FailClosed: SubagentRecoveryAuthority {
+    fn plan_registry_revision(_path: str, _logical_id: str) -> Option<str> {
+        .None
+    }
+
+    fn live_channel(_path: str, _child_id: str) -> Option<str> {
+        .None
+    }
+
+    fn channel_current(
+        _path: str, _token: str, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        false
+    }
+
+    fn channel_pins_available(
+        _path: str, _token: str, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        false
+    }
+
+    fn pi_witness_current(_witness_json: str, _selection_json: str) -> bool {
+        false
+    }
+
+    fn wake(
+        _path: str, _token: str, _child_id: str, _next_attempt_id: str,
+    ) -> bool {
+        false
+    }
+}
+
+priv const SGR_OBSERVE: str =
+    "SELECT s.id,s.parent_scope,s.parent_id,a.current_attempt,a.selection_json,a.parent_stamp,
+            x.state,x.witness,x.blocker,
+            coalesce(json_extract(s.arguments,'$.parent_selection_snapshot'),a.selection_json),
+            coalesce(json_extract(s.arguments,'$.background'),0)=1
+     FROM subagent_assignments a
+     JOIN subagent_runs s ON s.id=a.child_id
+     JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
+     WHERE a.cancelled=0 AND s.status IN ('failed','interrupted')
+       AND s.result_json IS NULL AND x.state NOT IN ('completed','cancelled')"
+
+priv const SGR_NO_EFFECTS_SQL: str =
+    "SELECT NOT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='subagent' AND turn_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM conversation_tool_calls WHERE scope='subagent' AND turn_id=?1)
+     AND NOT EXISTS(SELECT 1 FROM subagent_attempts x JOIN subagent_runs s ON s.id=x.child_id
+         WHERE x.attempt_id=?1 AND (length(x.reply)>0 OR length(s.reply)>0 OR s.result_json IS NOT NULL))"
+
+priv const SGR_PARENT_STAMP_SPECIFY: str =
+    "SELECT json_array(t.turn_id,t.mission_id,a.conversation_id,t.selection,
+            t.revision_at_submit,g.spec_revision,g.approved_revision,g.build_id,
+            s.phase,s.version,s.review_id,coalesce(s.resume_required,0),s.blocker,p.mode)
+     FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+     LEFT JOIN mission_delivery_gate g USING(mission_id)
+     LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
+     LEFT JOIN mission_permission_modes p USING(mission_id)
+     WHERE t.turn_id=?1 AND t.selection=?2 AND t.cancel_requested=0
+       AND (t.state='running' OR (?3 AND t.state='completed'))"
+
+priv const SGR_PARENT_STAMP_ONBOARDING: str =
+    "SELECT json_array(m.mission_id,p.project_id,
+            json_extract(p.document,'$.attempt'),json_extract(p.document,'$.branch'),
+            json_extract(p.document,'$.base_commit'),
+            json_extract(p.document,'$.worktree_identity'),
+            json_extract(p.document,'$.permission_mode'),
+            json_extract(p.document,'$.dispatch_binding'),
+            json_extract(p.document,'$.catalog_revision'),
+            json_extract(p.document,'$.history[#-1].selection'))
+     FROM project_onboarding p JOIN onboarding_missions m USING(project_id)
+     WHERE json_extract(p.document,'$.attempt')=?1
+       AND json_extract(p.document,'$.state')='running'
+       AND coalesce(json_extract(p.document,'$.stop_requested'),0)=0
+       AND json_extract(p.document,'$.history[#-1].selection.configuration.agent_id')
+           =json_extract(?2,'$.configuration.agent_id')
+       AND json_extract(p.document,'$.history[#-1].selection.configuration.model')
+           IS json_extract(?2,'$.configuration.model')
+       AND json_extract(p.document,'$.history[#-1].selection.profile_id')
+           IS json_extract(?2,'$.profile_id')
+       AND json_extract(p.document,'$.history[#-1].selection.configuration.options')
+           IS json_extract(?2,'$.configuration.options')"
+
+priv const SGR_PARENT_STAMP_PLAN: str =
+    "SELECT json_array(a.logical_id,a.attempt_id,a.registry_revision,a.inputs_revision,
+            a.project_ids,CASE WHEN ?2 THEN NULL ELSE a.position END)
+     FROM captain_attempts a WHERE a.attempt_id=?1"
+
+priv const SGR_PLAN_CURRENT_SQL: str =
+    "SELECT a.logical_id,a.registry_revision FROM captain_attempts a
+     JOIN plan_turns t ON t.request_id=a.logical_id
+     JOIN plan_answer_selections s USING(request_id)
+     WHERE a.attempt_id=?1 AND s.selection_json=?2
+       AND (t.status='running' OR (?3 AND t.status='completed'))"
+
+priv const SGR_PLAN_OWNS_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM captain_attempts WHERE logical_id=?1)"
+
+priv const SGR_PLAN_LEGACY_CURRENT_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM plan_turns JOIN plan_answer_selections USING(request_id)
+     WHERE request_id=?1 AND status='running' AND selection_json=?2)"
+
+priv const SGR_PLAN_LEGACY_STAMP_SQL: str =
+    "SELECT json_array('legacy',?1,?2)"
+
+priv struct SgrRow {
+    pub id: str,
+    pub scope: str,
+    pub parent: str,
+    pub op: str,
+    pub selection: str,
+    pub stamp: str,
+    pub state: str,
+    pub witness: Option<str>,
+    pub reason: Option<str>,
+    pub parent_selection: str,
+    pub background: bool,
+}
+
+priv struct SgrPre {
+    pub saved: Option<WorkspaceRecoveryResult>,
+    pub old: Option<SgrRow>,
+    pub eligible: bool,
+}
+
+priv struct SgrLaunch {
+    pub token: str,
+    pub next_attempt_id: str,
+}
+
+priv struct SgrOutcome {
+    pub receipt: WorkspaceRecoveryResult,
+    pub launch: Option<SgrLaunch>,
+}
+
+priv fn sgr_db_error(_error: bsqlite.Error) -> WorkspaceRecoveryError {
+    .Store
+}
+
+priv fn sgr_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(path, writable) catch {
+        _ => fail .Store,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn sgr_uuid(value: str) -> bool {
+    if !host_blood.missions.specify.valid_uuid(value) { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte >= 65 && byte <= 70 { return false }
+    }
+    true
+}
+
+priv fn sgr_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> str fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.clone()
+}
+
+priv fn sgr_opt_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> Option<str> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.clone())
+}
+
+priv fn sgr_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+    if rows.is_empty() { fail .Store }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let value = cell.as_i64() ?? fail .Store
+    value != 0i64
+}
+
+priv fn sgr_table_exists(
+    mut db: bsqlite.Database, name: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [bsqlite.OwnedVal.text(name)],
+    ) catch { _ => fail .Store }
+    sgr_flag(rows)?
+}
+
+priv fn sgr_row(rows: bsqlite.RowSet, index: u64) -> SgrRow fails {
+    WorkspaceRecoveryError,
+} {
+    let .Some(background_cell) = rows.cell(index, 10u64) else { fail .Store }
+    let background_value = background_cell.as_i64() ?? fail .Store
+    SgrRow {
+        id: sgr_text_cell(rows, index, 0u64)?,
+        scope: sgr_text_cell(rows, index, 1u64)?,
+        parent: sgr_text_cell(rows, index, 2u64)?,
+        op: sgr_text_cell(rows, index, 3u64)?,
+        selection: sgr_text_cell(rows, index, 4u64)?,
+        stamp: sgr_text_cell(rows, index, 5u64)?,
+        state: sgr_text_cell(rows, index, 6u64)?,
+        witness: sgr_opt_text_cell(rows, index, 7u64)?,
+        reason: sgr_opt_text_cell(rows, index, 8u64)?,
+        parent_selection: sgr_text_cell(rows, index, 9u64)?,
+        background: background_value != 0i64,
+    }
+}
+
+priv fn sgr_observe_all(path: str) -> Vec<SgrRow> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = sgr_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("${SGR_OBSERVE} ORDER BY s.id") catch { _ => fail .Store }
+    let out: Vec<SgrRow> = []
+    for index in 0..rows.len() {
+        out.push(sgr_row(rows, index)?)
+    }
+    out
+}
+
+priv fn sgr_observe_one_db(
+    mut db: bsqlite.Database, child_id: str, attempt_id: str,
+) -> Option<SgrRow> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "${SGR_OBSERVE} AND s.id=?1 AND a.current_attempt=?2",
+        [
+            bsqlite.OwnedVal.text(child_id),
+            bsqlite.OwnedVal.text(attempt_id),
+        ],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    .Some(sgr_row(rows, 0u64)?)
+}
+
+priv fn sgr_no_effects(
+    mut db: bsqlite.Database, attempt_id: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(SGR_NO_EFFECTS_SQL, [
+        bsqlite.OwnedVal.text(attempt_id),
+    ]) catch { _ => fail .Store }
+    sgr_flag(rows)?
+}
+
+priv fn sgr_old_has_effects(
+    path: str, attempt_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    let db = sgr_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    !sgr_no_effects(mut db, attempt_id)?
+}
+
+priv fn sgr_plan_legacy_current(
+    mut db: bsqlite.Database, parent: str, selection: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(SGR_PLAN_LEGACY_CURRENT_SQL, [
+        bsqlite.OwnedVal.text(parent),
+        bsqlite.OwnedVal.text(selection),
+    ]) catch { _ => fail .Store }
+    sgr_flag(rows)?
+}
+
+priv fn sgr_plan_legacy_stamp(
+    mut db: bsqlite.Database, parent: str, selection: str,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(SGR_PLAN_LEGACY_STAMP_SQL, [
+        bsqlite.OwnedVal.text(parent),
+        bsqlite.OwnedVal.text(selection),
+    ]) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let raw = sgr_text_cell(rows, 0u64, 0u64)?
+    .Some(host_blood.missions.specify.reference_digest(raw))
+}
+
+priv fn sgr_parent_stamp_plan(
+    mut db: bsqlite.Database, path: str, parent: str, selection: str, background: bool,
+) -> Option<str> needs {
+    std.sys.Fs, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let installed = sgr_table_exists(mut db, "captain_attempts")?
+    if !installed {
+        if background { return .None }
+        if !sgr_plan_legacy_current(mut db, parent.clone(), selection.clone())? {
+            return .None
+        }
+        return sgr_plan_legacy_stamp(mut db, parent, selection)?
+    }
+    let rows = db.query_params(SGR_PLAN_CURRENT_SQL, [
+        bsqlite.OwnedVal.text(parent.clone()),
+        bsqlite.OwnedVal.text(selection.clone()),
+        bsqlite.OwnedVal.Int(if background { 1i64 } else { 0i64 }),
+    ]) catch { _ => fail .Store }
+    if rows.is_empty() {
+        if background { return .None }
+        let owns = db.query_params(SGR_PLAN_OWNS_SQL, [
+            bsqlite.OwnedVal.text(parent.clone()),
+        ]) catch { _ => fail .Store }
+        if sgr_flag(owns)? { return .None }
+        if !sgr_plan_legacy_current(mut db, parent.clone(), selection.clone())? {
+            return .None
+        }
+        return sgr_plan_legacy_stamp(mut db, parent, selection)?
+    }
+    let logical = sgr_text_cell(rows, 0u64, 0u64)?
+    let revision = sgr_opt_text_cell(rows, 0u64, 1u64)?
+    let .Some(saved_revision) = revision else { return .None }
+    let .Some(current_revision) = SubagentRecoveryAuthority.plan_registry_revision(
+        path, logical,
+    ) else { return .None }
+    if current_revision != saved_revision { return .None }
+    let plan_rows = db.query_params(SGR_PARENT_STAMP_PLAN, [
+        bsqlite.OwnedVal.text(parent),
+        bsqlite.OwnedVal.Int(if background { 1i64 } else { 0i64 }),
+    ]) catch { _ => fail .Store }
+    if plan_rows.is_empty() { return .None }
+    let raw = sgr_text_cell(plan_rows, 0u64, 0u64)?
+    .Some(host_blood.missions.specify.reference_digest(raw))
+}
+
+priv fn sgr_parent_stamp(
+    mut db: bsqlite.Database, path: str, scope: str, parent: str,
+    selection: str, background: bool,
+) -> Option<str> needs {
+    std.sys.Fs, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    match scope {
+        "plan" => sgr_parent_stamp_plan(mut db, path, parent, selection, background)?,
+        "onboarding" => {
+            if background { return .None }
+            let rows = db.query_params(SGR_PARENT_STAMP_ONBOARDING, [
+                bsqlite.OwnedVal.text(parent),
+                bsqlite.OwnedVal.text(selection),
+            ]) catch { _ => fail .Store }
+            if rows.is_empty() { return .None }
+            let raw = sgr_text_cell(rows, 0u64, 0u64)?
+            .Some(host_blood.missions.specify.reference_digest(raw))
+        },
+        "specify" => {
+            let rows = db.query_params(SGR_PARENT_STAMP_SPECIFY, [
+                bsqlite.OwnedVal.text(parent),
+                bsqlite.OwnedVal.text(selection),
+                bsqlite.OwnedVal.Int(if background { 1i64 } else { 0i64 }),
+            ]) catch { _ => fail .Store }
+            if rows.is_empty() { return .None }
+            let raw = sgr_text_cell(rows, 0u64, 0u64)?
+            .Some(host_blood.missions.specify.reference_digest(raw))
+        },
+        _ => .None,
+    }
+}
+
+priv fn sgr_current(
+    mut db: bsqlite.Database, path: str, row: SgrRow,
+) -> bool needs {
+    std.sys.Fs, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    if !sgr_uuid(row.id.clone()) || !sgr_uuid(row.op.clone()) || row.stamp.is_empty() {
+        return false
+    }
+    let current = sgr_parent_stamp(
+        mut db,
+        path,
+        row.scope.clone(),
+        row.parent.clone(),
+        row.parent_selection.clone(),
+        row.background,
+    )?
+    match current {
+        .Some(value) => value == row.stamp,
+        .None => false,
+    }
+}
+
+priv fn sgr_runtime_enabled(
+    mut db: bsqlite.Database, agent: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !sgr_table_exists(mut db, "agents_disabled")? { return true }
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM agents_disabled WHERE agent_id=?1)",
+        [bsqlite.OwnedVal.text(agent)],
+    ) catch { _ => fail .Store }
+    !sgr_flag(rows)?
+}
+
+priv fn sgr_validate_proof(
+    path: str, child_id: str, attempt_id: str, witness: Option<str>,
+    selection_json: str, live: Option<str>,
+) -> bool needs { std.sys.Fs, SubagentRecoveryAuthority } {
+    let .Some(token) = live else { return false }
+    let .Some(raw_witness) = witness else { return false }
+    let selection = std.json.decode<host_blood.agents.Selection>(selection_json.clone())
+        ?? return false
+    if selection.configuration.agent_id != "pi"
+        || selection.configuration.model.is_none()
+    {
+        return false
+    }
+    let saved = std.json.decode<host_blood.agents.PiPreOfferWitness>(raw_witness.clone())
+        ?? return false
+    if saved.runtime.is_empty() || saved.salt.is_empty() || saved.profile.is_empty() {
+        return false
+    }
+    if !SubagentRecoveryAuthority.channel_pins_available(
+        path, token, child_id, attempt_id,
+    ) {
+        return false
+    }
+    SubagentRecoveryAuthority.pi_witness_current(raw_witness, selection_json)
+}
+
+/// Role-specific blocker evaluation in Rust's exact precedence order:
+/// effect evidence first, then live channel ownership and authority, provider
+/// enablement and finally Pi pre-offer proof.
+priv fn sgr_blocker(
+    mut db: bsqlite.Database, path: str, row: SgrRow, live: Option<str>, proof: bool,
+) -> Option<str> needs {
+    std.sys.Fs, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    if row.state != "pre_offer" || !sgr_no_effects(mut db, row.op.clone())? {
+        return .Some(match row.reason {
+            .Some(text) => text.clone(),
+            .None => SGR_EFFECT_REASON.clone(),
+        })
+    }
+    let .Some(token) = live else { return .Some(SGR_LIVE_REASON.clone()) }
+    if !SubagentRecoveryAuthority.channel_current(
+        path.clone(), token, row.id.clone(), row.op.clone(),
+    ) {
+        return .Some(SGR_CHANGED_REASON.clone())
+    }
+    let selection = std.json.decode<host_blood.agents.Selection>(row.selection.clone()) catch {
+        _ => return .Some(SGR_PROOF_REASON.clone()),
+    }
+    let agent = selection.configuration.agent_id
+    if !sgr_runtime_enabled(mut db, agent)? {
+        return .Some(SGR_DISABLED_REASON.clone())
+    }
+    if !proof { return .Some(SGR_PROOF_REASON.clone()) }
+    .None
+}
+
+priv fn sgr_list_one(
+    path: str, row: SgrRow, live: Option<str>, proof: bool,
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let db = sgr_open(path.clone(), false)?
+    defer bsqlite.Database.close(move db)
+    let latest_opt = sgr_observe_one_db(
+        mut db, row.id.clone(), row.op.clone(),
+    )?
+    let latest = match latest_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if !sgr_current(mut db, path.clone(), latest.clone())? {
+        return .None
+    }
+    let reason = sgr_blocker(
+        mut db, path, latest.clone(), live, proof,
+    )?
+    let state = if reason.is_some() { "blocked".clone() } else { "resumable".clone() }
+    .Some(std.json.encode(WorkspaceRecoveryRow {
+        scope: "subagent".clone(),
+        mission_id: latest.id.clone(),
+        attempt_id: latest.op.clone(),
+        title: "Subagent".clone(),
+        state: state,
+        reason: reason,
+    }))
+}
+
+/// Return encoded raw public rows for the current failed or interrupted
+/// Subagent attempts, including ambiguous delivery candidates. Stale parent
+/// attempts are filtered before a row is emitted.
+pub fn list_subagent_workspace_recovery(path: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let rows = sgr_observe_all(path.clone())?
+    let out: Vec<str> = []
+    for row in rows {
+        // Recorded effects outrank live parent ownership and proof.
+        let ready = row.state == "pre_offer" && !sgr_old_has_effects(
+            path.clone(), row.op.clone(),
+        )?
+        let live: Option<str> = if ready {
+            SubagentRecoveryAuthority.live_channel(path.clone(), row.id.clone())
+        } else {
+            .None
+        }
+        let proof = if ready && live.is_some() {
+            sgr_validate_proof(
+                path.clone(),
+                row.id.clone(),
+                row.op.clone(),
+                row.witness.clone(),
+                row.selection.clone(),
+                live.clone(),
+            )
+        } else {
+            false
+        }
+        match sgr_list_one(path.clone(), row, live, proof)? {
+            .Some(encoded) => out.push(encoded),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn sgr_pre(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> SgrPre needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = sgr_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    if !workspace_recovery_request_member(
+        mut db, request_id.clone(), target.clone(),
+    )? {
+        fail .Store
+    }
+    let saved = workspace_recovery_receipt_in(
+        mut db, request_id, target.clone(),
+    )?
+    if saved is .Some(_) {
+        return SgrPre { saved: saved, old: .None, eligible: false }
+    }
+    let old = sgr_observe_one_db(
+        mut db, target.mission_id.clone(), target.attempt_id.clone(),
+    )?
+    let eligible = match old.clone() {
+        .Some(row) => row.state == "pre_offer"
+            && sgr_no_effects(mut db, row.op.clone())?,
+        .None => false,
+    }
+    SgrPre { saved: saved, old: old, eligible: eligible }
+}
+
+/// Resume one exact Subagent target. Discovery, proof inspection and provider
+/// enablement run outside the immediate writer transaction, which rechecks the
+/// request, receipt, parent stamp, effect evidence, live channel authority,
+/// provider enablement and witness proof before compare-and-setting a successor.
+/// Only the writer that commits a successor returns a launch descriptor and
+/// wakes the original parent channel.
+pub fn resume_subagent_workspace_recovery(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, SubagentRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    if target.scope != "subagent"
+        || !sgr_uuid(request_id.clone())
+        || !sgr_uuid(target.mission_id.clone())
+        || !sgr_uuid(target.attempt_id.clone())
+    {
+        fail .Invalid
+    }
+    let pre = sgr_pre(path.clone(), request_id.clone(), target.clone())?
+    match pre.saved.clone() {
+        .Some(saved) => return saved,
+        .None => (),
+    }
+    let old = pre.old.clone()
+    let old_witness: Option<str> = match old.clone() {
+        .Some(row) => row.witness.clone(),
+        .None => .None,
+    }
+    let live: Option<str> = if pre.eligible {
+        SubagentRecoveryAuthority.live_channel(path.clone(), target.mission_id.clone())
+    } else {
+        .None
+    }
+    let proof = if pre.eligible && live.is_some() {
+        let valid_old = match old.clone() {
+            .Some(row) => sgr_validate_proof(
+                path.clone(),
+                row.id.clone(),
+                row.op.clone(),
+                row.witness.clone(),
+                row.selection.clone(),
+                live.clone(),
+            ),
+            .None => false,
+        }
+        valid_old
+    } else {
+        false
+    }
+
+    let db = sgr_open(path.clone(), true)?
+    defer bsqlite.Database.close(move db)
+    let outcome = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> SgrOutcome {
+            let cached = workspace_recovery_receipt_in(
+                mut tx, request_id.clone(), target.clone(),
+            )?
+            if cached is .Some(saved) {
+                return SgrOutcome { receipt: saved, launch: .None }
+            }
+            let latest = sgr_observe_one_db(
+                mut tx, target.mission_id.clone(), target.attempt_id.clone(),
+            )?
+            let outcome_name: str = "stale".clone()
+            let reason: Option<str> = .Some(SGR_STALE_REASON.clone())
+            let launch: Option<SgrLaunch> = .None
+            match latest {
+                .Some(row) => {
+                    if sgr_current(mut tx, path.clone(), row.clone())? {
+                        outcome_name = "blocked".clone()
+                        let matched = proof && old_witness == row.witness
+                        reason = sgr_blocker(
+                            mut tx,
+                            path.clone(),
+                            row.clone(),
+                            live.clone(),
+                            matched,
+                        )?
+                        if reason is .None {
+                            let next_uuid = std.Uuid.v4() ?? fail .Store
+                            let next = std.Uuid.text(next_uuid)
+                            let changed = tx.exec_params(
+                                "UPDATE subagent_assignments SET current_attempt=?1
+                                 WHERE child_id=?2 AND current_attempt=?3 AND cancelled=0",
+                                [
+                                    bsqlite.OwnedVal.text(next.clone()),
+                                    bsqlite.OwnedVal.text(row.id.clone()),
+                                    bsqlite.OwnedVal.text(row.op.clone()),
+                                ],
+                            ) catch { _ => fail .Store }
+                            if changed != 1i64 { fail .Store }
+                            let inserted = tx.exec_params(
+                                "INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
+                                 VALUES(?1,?2,?3,'admitted')",
+                                [
+                                    bsqlite.OwnedVal.text(next.clone()),
+                                    bsqlite.OwnedVal.text(row.id.clone()),
+                                    bsqlite.OwnedVal.text(row.op.clone()),
+                                ],
+                            ) catch { _ => fail .Store }
+                            if inserted != 1i64 { fail .Store }
+                            let updated = tx.exec_params(
+                                "UPDATE subagent_runs SET status='running',ended_ms=NULL
+                                 WHERE id=?1 AND status='interrupted' AND result_json IS NULL",
+                                [bsqlite.OwnedVal.text(row.id.clone())],
+                            ) catch { _ => fail .Store }
+                            if updated != 1i64 { fail .Store }
+                            let .Some(token) = live.clone() else { fail .Store }
+                            launch = .Some(SgrLaunch {
+                                token: token,
+                                next_attempt_id: next,
+                            })
+                            outcome_name = "resumed".clone()
+                            reason = .None
+                        }
+                    }
+                },
+                .None => (),
+            }
+            let receipt = WorkspaceRecoveryResult {
+                scope: target.scope.clone(),
+                mission_id: target.mission_id.clone(),
+                attempt_id: target.attempt_id.clone(),
+                outcome: outcome_name,
+                reason: reason,
+            }
+            insert_workspace_recovery_result(
+                mut tx, request_id.clone(), target.clone(), receipt.clone(),
+            ) catch { _ => fail .Store }
+            SgrOutcome { receipt: receipt, launch: launch }
+        }) catch {
+            WorkspaceRecoveryError.Invalid => fail .Invalid,
+            WorkspaceRecoveryError.Conflict => fail .Conflict,
+            WorkspaceRecoveryError.Store => fail .Store,
+            error => fail sgr_db_error(error),
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
+    }
+    match outcome.launch {
+        .Some(launch) => {
+            let _ = SubagentRecoveryAuthority.wake(
+                path,
+                launch.token,
+                target.mission_id,
+                launch.next_attempt_id,
+            )
+        },
+        .None => (),
+    }
+    outcome.receipt
+}

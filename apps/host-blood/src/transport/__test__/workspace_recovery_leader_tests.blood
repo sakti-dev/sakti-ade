@@ -1,0 +1,682 @@
+namespace host_blood
+
+// Focused Leader workspace recovery checks: candidate precedence, exact wire
+// blockers, replay, concurrency outcomes and missing-authority boundaries.
+
+priv const LDR_REQUEST_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LDR_REQUEST_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const LDR_MISSION: str = "22222222-2222-4222-8222-222222222222"
+priv const LDR_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const LDR_NEXT: str = "44444444-4444-4444-8444-444444444444"
+priv const LDR_PROJECT: str = "55555555-5555-4555-8555-555555555555"
+priv const LDR_CONVERSATION: str = "66666666-6666-4666-8666-666666666666"
+priv const LDR_PROMPT: str = "Draft the shared contract"
+priv const LDR_WITNESS: str =
+    "{\"runtime\":\"pi:leader:v1:stamp-a\",\"salt\":\"salt-a\",\"profile\":\"profile-a\"}"
+
+priv const LDR_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    conversation_id TEXT NOT NULL
+);
+CREATE TABLE specify_turns (
+    seq INTEGER PRIMARY KEY,
+    turn_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    request_id TEXT UNIQUE NOT NULL,
+    prompt TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    revision_at_submit INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    dispatch_evidence TEXT
+);
+CREATE TABLE mission_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE leader_session_turns (
+    turn_id TEXT PRIMARY KEY,
+    seal TEXT NOT NULL,
+    witness TEXT
+);
+CREATE TABLE leader_recovery_successors (
+    prior TEXT PRIMARY KEY,
+    successor TEXT UNIQUE NOT NULL
+);
+CREATE TABLE specify_operations (
+    request_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    result_key TEXT NOT NULL
+);
+CREATE TABLE codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT,
+    turn_id TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT,
+    turn_id TEXT,
+    status TEXT NOT NULL
+);
+CREATE TABLE specify_revisions (source_turn_id TEXT);
+CREATE TABLE toolkit_build_requests (turn_id TEXT);
+CREATE TABLE leader_adjustments (turn_id TEXT);
+CREATE TABLE leader_build_recovery (turn_id TEXT);
+CREATE TABLE leader_adjustment_messages (turn_id TEXT);
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY,
+    targets TEXT NOT NULL
+);
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')),
+    reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+);
+CREATE UNIQUE INDEX ldr_one_claim
+    ON workspace_recovery_results(mission_id,attempt_id) WHERE outcome='resumed';
+"""
+
+priv struct LdrAuth {
+    pub selection: bool,
+    pub clean: bool,
+    pub current: bool,
+    pub pi: bool,
+    pub continuation: bool,
+}
+
+priv fn ldr_auth(
+    selection: bool, clean: bool, current: bool, pi: bool, continuation: bool,
+) -> std.sync.Shared<std.sync.Mutex<LdrAuth>> {
+    std.sync.Shared.new_mutex(LdrAuth {
+        selection: selection,
+        clean: clean,
+        current: current,
+        pi: pi,
+        continuation: continuation,
+    })
+}
+
+priv fn ldr_set(
+    cell: view std.sync.Shared<std.sync.Mutex<LdrAuth>>,
+    selection: bool, clean: bool, current: bool, pi: bool, continuation: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => {
+        state.selection = selection
+        state.clean = clean
+        state.current = current
+        state.pi = pi
+        state.continuation = continuation
+    }}
+}
+
+priv layer LdrAuthority(
+    cell: view std.sync.Shared<std.sync.Mutex<LdrAuth>>,
+): LeaderRecoveryAuthority {
+    fn selection_available(
+        _path: str, _selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        std.sync.Shared.with_mutex(cell) { state => state.selection }
+    }
+
+    fn clean_mounts(_path: str, _seal_json: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.clean }
+    }
+
+    fn current_authority(_path: str, _seal_json: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.current }
+    }
+
+    fn pi_witness_current(
+        _witness_json: str, _selection_json: str,
+    ) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.pi }
+    }
+
+    fn continuation_available() -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.continuation }
+    }
+}
+
+priv fn ldr_stamp() -> str {
+    "{\"phase\":\"specify\",\"revision\":0,\"build\":null,\"version\":0,\"review\":null,\"active\":true,\"merge_fenced\":false,\"preparation\":\"\",\"delivery_phase\":\"specify\"}"
+}
+
+priv fn ldr_selection(agent: str) -> host_blood.agents.Selection {
+    let model: Option<str> = if agent == "pi" { .Some("fixture/a".clone()) } else { .None }
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent.clone(),
+            model: model,
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn ldr_seal(
+    mission: str, selection_json: str, source: str,
+    prompt: str, conversation: str,
+) -> str {
+    let digest = host_blood.missions.specify.reference_digest(prompt)
+    "{\"mission\":\"${mission}\",\"selection\":${selection_json},\"stamp\":${ldr_stamp()},\"source\":\"${source}\",\"mounts\":[],\"mode\":null,\"registry\":\"registry\",\"position\":{\"role\":\"leader\",\"conversation_id\":\"${conversation}\",\"authority_revision\":\"a\",\"instructions_revision\":\"i\",\"context_revision\":\"c\",\"covered_exchange\":\"\"},\"workflow\":\"workflow\",\"prompt\":\"${digest}\",\"history\":\"history\",\"checkpoint\":null}"
+}
+
+priv fn ldr_open_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ldr_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn ldr_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn ldr_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return -1i64 }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
+    std.sys.Fs,
+} fails { bsqlite.Error, std.sys.IoError } {
+    let path = dir.join("host.sqlite3")?
+    ldr_open_exec(path.clone(), LDR_SCHEMA)?
+    let selection = std.json.encode(ldr_selection(agent.clone()))
+    ldr_params(
+        path.clone(),
+        "INSERT INTO mission_approvals(mission_id,conversation_id) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(LDR_MISSION),
+            bsqlite.OwnedVal.text(LDR_CONVERSATION),
+        ],
+    )?
+    ldr_params(
+        path.clone(),
+        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,state)
+         VALUES(?,?,?,?,?,'interrupted')",
+        [
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            bsqlite.OwnedVal.text(LDR_MISSION),
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            bsqlite.OwnedVal.text(LDR_PROMPT),
+            bsqlite.OwnedVal.text(selection.clone()),
+        ],
+    )?
+    let seal = ldr_seal(
+        LDR_MISSION.clone(), selection, "human".clone(),
+        LDR_PROMPT.clone(), LDR_CONVERSATION.clone(),
+    )
+    ldr_params(
+        path.clone(),
+        "INSERT INTO leader_session_turns(turn_id,seal,witness) VALUES(?,?,?)",
+        [
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            bsqlite.OwnedVal.text(seal),
+            bsqlite.OwnedVal.Null,
+        ],
+    )?
+    let payload = "{\"source\":\"human\",\"accepted\":${ldr_stamp()}}"
+    ldr_params(
+        path.clone(),
+        "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
+         VALUES(?,?,'turn',?,?)",
+        [
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            bsqlite.OwnedVal.text(LDR_MISSION),
+            bsqlite.OwnedVal.text(payload),
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+        ],
+    )?
+    path
+}
+
+priv fn ldr_reset_evidence(
+    path: str, agent: str, dispatch: Option<str>, witness: Option<str>,
+    reply: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let selection = std.json.encode(ldr_selection(agent.clone()))
+    let seal = ldr_seal(
+        LDR_MISSION.clone(), selection.clone(), "human".clone(),
+        LDR_PROMPT.clone(), LDR_CONVERSATION.clone(),
+    )
+    ldr_params(
+        path.clone(),
+        "UPDATE specify_turns SET selection=?,dispatch_evidence=?,reply=? WHERE turn_id=?",
+        [
+            bsqlite.OwnedVal.text(selection),
+            match dispatch {
+                .Some(text) => bsqlite.OwnedVal.text(text),
+                .None => bsqlite.OwnedVal.Null,
+            },
+            bsqlite.OwnedVal.text(reply),
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+        ],
+    )?
+    ldr_params(
+        path.clone(),
+        "UPDATE leader_session_turns SET seal=?,witness=? WHERE turn_id=?",
+        [
+            bsqlite.OwnedVal.text(seal),
+            match witness {
+                .Some(text) => bsqlite.OwnedVal.text(text),
+                .None => bsqlite.OwnedVal.Null,
+            },
+            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+        ],
+    )?
+}
+
+priv fn ldr_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: "leader".clone(),
+        mission_id: mission.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn ldr_claim(path: str, request: str, mission: str, attempt: str) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let target = ldr_target(mission, attempt)
+    let items: Vec<WorkspaceRecoveryTarget> = []
+    items.push(target)
+    let targets = std.json.encode(items)
+    ldr_params(
+        path.clone(),
+        "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(request),
+            bsqlite.OwnedVal.text(targets),
+        ],
+    )?
+}
+
+priv fn ldr_row_reason(encoded: str) -> Option<str> {
+    let .Some(row) = decode_workspace_recovery_row(encoded, "leader") else {
+        return .None
+    }
+    row.reason
+}
+
+priv fn ldr_row_state(encoded: str) -> str {
+    let .Some(row) = decode_workspace_recovery_row(encoded, "leader") else {
+        return "".clone()
+    }
+    row.state
+}
+
+test "leader recovery keeps ambiguous evidence and unresolved effects blocked" {
+    let cell = ldr_auth(true, true, true, true, true)
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        LdrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-recovery-ambiguous")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = ldr_fixture(dir, "pi")?
+        // Pi with no positive pre-offer witness is not resumable, even if the
+        // generic turn error looks like an interruption.
+        ldr_params(
+            path.clone(),
+            "UPDATE specify_turns SET dispatch_evidence='not_dispatched' WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(LDR_ATTEMPT)],
+        )?
+        let rows = list_leader_workspace_recovery(path.clone())?
+        assert rows.len() == 1u64
+        assert ldr_row_state(rows[0u64].clone()) == "blocked"
+        assert ldr_row_reason(rows[0u64].clone())
+            == .Some("The Leader may have received the prompt or used a tool. Review the previous attempt before sending a new message.".clone())
+
+        // A recorded effect keeps Pi ambiguous and never launches a successor.
+        ldr_reset_evidence(path.clone(), "pi", .None, .Some(LDR_WITNESS.clone()), "".clone())?
+        ldr_params(
+            path.clone(),
+            "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,status)
+             VALUES('run-1','specify',?,?,'interrupted')",
+            [
+                bsqlite.OwnedVal.text(LDR_CONVERSATION),
+                bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            ],
+        )?
+        ldr_claim(path.clone(), LDR_REQUEST_A.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let ambiguous = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_A.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert ambiguous.outcome == "blocked"
+        assert ambiguous.reason == .Some("The Leader may have received the prompt or used a tool. Review the previous attempt before sending a new message.".clone())
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 0i64
+        assert ldr_int(path.clone(), "SELECT count(*) FROM specify_turns")? == 1i64
+
+        // Codex may be offered, but a still-running script or pending approval
+        // is an unsettled effect and blocks continuation.
+        ldr_open_exec(path.clone(), "DELETE FROM codemode_runs")?
+        ldr_reset_evidence(path.clone(), "codex", .Some("dispatched".clone()), .None, "Partial".clone())?
+        ldr_params(
+            path.clone(),
+            "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,status)
+             VALUES('approval-1','specify',?,?,'pending')",
+            [
+                bsqlite.OwnedVal.text(LDR_CONVERSATION),
+                bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            ],
+        )?
+        ldr_claim(path.clone(), LDR_REQUEST_B.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let unsettled = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_B.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert unsettled.outcome == "blocked"
+        assert unsettled.reason
+            == .Some("An earlier Leader operation was interrupted or is still unresolved. Its recorded result must be inspected before resuming.".clone())
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 0i64
+        assert ldr_text(path.clone(), "SELECT status FROM codemode_pending_approvals WHERE approval_id='approval-1'")?
+            == .Some("pending".clone())
+        assert ldr_text(path.clone(), "SELECT state FROM specify_turns WHERE turn_id='${LDR_ATTEMPT}'")?
+            == .Some("interrupted".clone())
+    }
+}
+
+test "leader recovery preserves stale targets and exact authority blocker text" {
+    let cell = ldr_auth(true, true, true, true, true)
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        LdrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-recovery-blockers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = ldr_fixture(dir, "pi")?
+        ldr_reset_evidence(path.clone(), "pi", .None, .Some(LDR_WITNESS.clone()), "".clone())?
+
+        // Unsupported runtime is blocked before any evidence lookup.
+        ldr_reset_evidence(path.clone(), "vibe", .None, .Some(LDR_WITNESS.clone()), "".clone())?
+        let unsupported = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(unsupported[0u64].clone())
+            == .Some("The original runtime, model, or provider profile cannot be verified.".clone())
+
+        // Restore Pi evidence and walk the remaining exact blocker precedence.
+        ldr_reset_evidence(path.clone(), "pi", .None, .Some(LDR_WITNESS.clone()), "".clone())?
+        ldr_set(cell, false, true, true, true, true)
+        let unavailable = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(unavailable[0u64].clone())
+            == .Some("The original runtime, model, or provider profile cannot be verified.".clone())
+
+        ldr_set(cell, true, false, true, true, true)
+        let dirty = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(dirty[0u64].clone())
+            == .Some("The Mission phase, checkout, permissions, or selected workflow changed.".clone())
+        ldr_claim(path.clone(), LDR_REQUEST_A.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let dirty_resume = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_A.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert dirty_resume.outcome == "blocked"
+        assert dirty_resume.reason
+            == .Some("The Mission phase, checkout, permissions, or selected workflow changed.".clone())
+
+        ldr_set(cell, true, true, false, true, true)
+        let scope = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(scope[0u64].clone())
+            == .Some("The Mission phase, checkout, permissions, or selected workflow changed.".clone())
+
+        ldr_set(cell, true, true, true, false, true)
+        let pi_changed = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(pi_changed[0u64].clone())
+            == .Some("The original runtime, model, or provider profile cannot be verified.".clone())
+
+        // A bound Build/adjustment grant cannot be replayed.
+        ldr_set(cell, true, true, true, true, true)
+        ldr_params(
+            path.clone(),
+            "INSERT INTO leader_build_recovery(turn_id) VALUES(?)",
+            [bsqlite.OwnedVal.text(LDR_ATTEMPT)],
+        )?
+        let granted = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(granted[0u64].clone())
+            == .Some("This turn belongs to a separate approval or orchestration operation; it cannot be replayed.".clone())
+        ldr_open_exec(path.clone(), "DELETE FROM leader_build_recovery")?
+
+        // The native continuation boundary stays blocked and never launches.
+        ldr_set(cell, true, true, true, true, false)
+        let boundary = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_reason(boundary[0u64].clone())
+            == .Some("The native Leader continuation boundary is unavailable in this Host.".clone())
+        ldr_claim(path.clone(), "cccccccc-cccc-4ccc-8ccc-cccccccccccc".clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let blocked = resume_leader_workspace_recovery(
+            path.clone(), "cccccccc-cccc-4ccc-8ccc-cccccccccccc".clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert blocked.outcome == "blocked"
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 0i64
+
+        // A stale target (latest attempt moved) is stale and never launches.
+        ldr_set(cell, true, true, true, true, true)
+        ldr_params(
+            path.clone(),
+            "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,state)
+             VALUES('cccccccc-cccc-4ccc-8ccc-cccccccccccc',?,'cccccccc-cccc-4ccc-8ccc-cccccccccccc','New objective',?,'completed')",
+            [
+                bsqlite.OwnedVal.text(LDR_MISSION),
+                bsqlite.OwnedVal.text(std.json.encode(ldr_selection("pi".clone()))),
+            ],
+        )?
+        ldr_claim(path.clone(), LDR_REQUEST_B.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let moved = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_B.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert moved.outcome == "stale"
+        assert moved.reason == .Some("This is no longer the current Leader attempt.".clone())
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 0i64
+    }
+}
+
+test "leader recovery resumes unoffered Pi once and serves exact replay on overlap" {
+    let cell = ldr_auth(true, true, true, true, true)
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        LdrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-recovery-resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = ldr_fixture(dir, "pi")?
+        ldr_reset_evidence(path.clone(), "pi", .None, .Some(LDR_WITNESS.clone()), "".clone())?
+
+        let listed = list_leader_workspace_recovery(path.clone())?
+        assert listed.len() == 1u64
+        assert ldr_row_state(listed[0u64].clone()) == "resumable"
+        assert ldr_row_reason(listed[0u64].clone()) is .None
+
+        ldr_claim(path.clone(), LDR_REQUEST_A.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let resumed = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_A.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert resumed.outcome == "resumed"
+        assert resumed.reason is .None
+        assert ldr_int(path.clone(), "SELECT count(*) FROM specify_turns WHERE state='queued'")? == 1i64
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 1i64
+        let next = ldr_text(
+            path.clone(),
+            "SELECT successor FROM leader_recovery_successors WHERE prior='${LDR_ATTEMPT}'",
+        )? ?? ""
+        assert ldr_text(path.clone(), "SELECT prompt FROM specify_turns WHERE turn_id='${next}'")?
+            == .Some(LDR_PROMPT.clone())
+        assert ldr_text(path.clone(), "SELECT request_id FROM specify_turns WHERE turn_id='${next}'")?
+            == .Some(next.clone())
+        assert ldr_text(path.clone(), "SELECT state FROM specify_turns WHERE turn_id='${next}'")?
+            == .Some("queued".clone())
+        assert ldr_text(path.clone(), "SELECT json_extract(payload,'$.source') FROM specify_operations WHERE request_id='${next}'")?
+            == .Some("human".clone())
+        let leader_request = ldr_text(path.clone(), "SELECT json_extract(payload,'$.leader_request') FROM specify_operations WHERE request_id='${next}'")? ?? ""
+        assert leader_request.contains(LDR_REQUEST_A.clone())
+        assert !leader_request.contains("continuation")
+        assert ldr_text(path.clone(), "SELECT json_extract(payload,'$.accepted.phase') FROM specify_operations WHERE request_id='${next}'")?
+            == .Some("specify".clone())
+        // The old turn is history and stays untouched.
+        assert ldr_text(path.clone(), "SELECT state FROM specify_turns WHERE turn_id='${LDR_ATTEMPT}'")?
+            == .Some("interrupted".clone())
+
+        // Replaying the same request returns the saved receipt even after the
+        // attempt is no longer current.
+        let replay = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_A.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert replay == resumed
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 1i64
+        assert ldr_int(path.clone(), "SELECT count(*) FROM specify_turns")? == 2i64
+
+        // A different request overlapping the same old attempt observes the
+        // successor as the latest turn and gets stale without a second launch.
+        ldr_claim(path.clone(), LDR_REQUEST_B.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let overlap = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_B.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert overlap.outcome == "stale"
+        assert overlap.reason == .Some("This is no longer the current Leader attempt.".clone())
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 1i64
+        assert ldr_int(path.clone(), "SELECT count(*) FROM specify_turns")? == 2i64
+    }
+}
+
+test "leader recovery continues a possibly offered Codex turn without replaying it" {
+    let cell = ldr_auth(true, true, true, true, true)
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        LdrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-recovery-codex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = ldr_fixture(dir, "codex")?
+        ldr_reset_evidence(path.clone(), "codex", .Some("dispatched".clone()), .None, "Partial plan".clone())?
+        ldr_params(
+            path.clone(),
+            "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,status)
+             VALUES('old-run','specify',?,?,'interrupted')",
+            [
+                bsqlite.OwnedVal.text(LDR_CONVERSATION),
+                bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            ],
+        )?
+
+        let listed = list_leader_workspace_recovery(path.clone())?
+        assert ldr_row_state(listed[0u64].clone()) == "resumable"
+
+        ldr_claim(path.clone(), LDR_REQUEST_A.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
+        let resumed = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_A.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert resumed.outcome == "resumed"
+        let next = ldr_text(
+            path.clone(),
+            "SELECT successor FROM leader_recovery_successors WHERE prior='${LDR_ATTEMPT}'",
+        )? ?? ""
+        let prompt = ldr_text(path.clone(), "SELECT prompt FROM specify_turns WHERE turn_id='${next}'")? ?? ""
+        assert prompt != LDR_PROMPT
+        assert prompt.starts_with("Continue the interrupted Leader objective")
+        assert prompt.contains(LDR_PROMPT.clone())
+        assert ldr_text(path.clone(), "SELECT json_extract(payload,'$.source') FROM specify_operations WHERE request_id='${next}'")?
+            == .Some("recovery".clone())
+        let leader_request = ldr_text(path.clone(), "SELECT json_extract(payload,'$.leader_request') FROM specify_operations WHERE request_id='${next}'")? ?? ""
+        assert leader_request.contains("\"continuation\":true")
+        assert leader_request.contains(LDR_REQUEST_A.clone())
+        // Recorded effects and the old prompt/reply remain intact.
+        assert ldr_text(path.clone(), "SELECT prompt FROM specify_turns WHERE turn_id='${LDR_ATTEMPT}'")?
+            == .Some(LDR_PROMPT.clone())
+        assert ldr_text(path.clone(), "SELECT reply FROM specify_turns WHERE turn_id='${LDR_ATTEMPT}'")?
+            == .Some("Partial plan".clone())
+        assert ldr_int(path.clone(), "SELECT count(*) FROM codemode_runs WHERE turn_id='${LDR_ATTEMPT}' AND status='interrupted'")? == 1i64
+        assert ldr_int(path.clone(), "SELECT count(*) FROM leader_recovery_successors")? == 1i64
+        let replay = resume_leader_workspace_recovery(
+            path.clone(), LDR_REQUEST_A.clone(),
+            ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+        )?
+        assert replay == resumed
+    }
+}
+
+test "leader recovery validates exact target identity and continuation text bounds" {
+    let cell = ldr_auth(true, true, true, true, true)
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        LdrAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-recovery-target")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = ldr_fixture(dir, "pi")?
+        let wrong_scope = WorkspaceRecoveryTarget {
+            scope: "worker".clone(),
+            mission_id: LDR_MISSION.clone(),
+            attempt_id: LDR_ATTEMPT.clone(),
+        }
+        let bad_scope = try {
+            resume_leader_workspace_recovery(path.clone(), LDR_REQUEST_A.clone(), wrong_scope)?
+            false
+        } catch { WorkspaceRecoveryError.Invalid => true, _ => false }
+        assert bad_scope
+        let uppercase = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        let bad_id = try {
+            resume_leader_workspace_recovery(
+                path.clone(), uppercase.clone(),
+                ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+            )?
+            false
+        } catch { WorkspaceRecoveryError.Invalid => true, _ => false }
+        assert bad_id
+        // A target outside the stored request fails the membership check.
+        let missing = try {
+            resume_leader_workspace_recovery(
+                path.clone(), LDR_REQUEST_B.clone(),
+                ldr_target(LDR_MISSION.clone(), LDR_ATTEMPT.clone()),
+            )?
+            false
+        } catch { WorkspaceRecoveryError.Store => true, _ => false }
+        assert missing
+        let extended = ""
+        for _ in 0..1300 { extended = "${extended}x" }
+        let text = leader_continuation(extended.clone())
+        assert text.contains("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        assert text.len() < 1300u64 + 500u64
+    }
+}

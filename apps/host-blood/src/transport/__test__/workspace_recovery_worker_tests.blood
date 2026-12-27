@@ -1,0 +1,558 @@
+namespace host_blood
+
+// Focused Worker workspace recovery checks: blocker precedence, stale targets,
+// exact durable replay, absence of successor rows on ambiguous effects, and
+// the explicit provider-scope boundary.
+
+priv const WRT_TARGET: str = "00000000-0000-4000-8000-000000000011"
+priv const WRT_MISSION: str = "00000000-0000-4000-8000-000000000012"
+priv const WRT_BUILD: str = "00000000-0000-4000-8000-000000000013"
+priv const WRT_PROJECT: str = "00000000-0000-4000-8000-000000000014"
+priv const WRT_ATTEMPT: str = "00000000-0000-4000-8000-000000000015"
+priv const WRT_OP: str = "00000000-0000-4000-8000-000000000016"
+priv const WRT_REQ: str = "00000000-0000-4000-8000-000000000021"
+priv const WRT_REQ_2: str = "00000000-0000-4000-8000-000000000022"
+priv const WRT_REQ_3: str = "00000000-0000-4000-8000-000000000023"
+priv const WRT_BASE: str = "0123456789012345678901234567890123456789"
+priv const WRT_DIR: str = "100:200"
+priv const WRT_PATH: str = "/data/missions/00000000-0000-4000-8000-000000000012/workers/00000000-0000-4000-8000-000000000015"
+priv const WRT_BRANCH: str = "sakti/w/00000000-0000-4000-8000-000000000012/00000000-0000-4000-8000-000000000015"
+priv const WRT_MEMBER_BRANCH: str = "sakti/m/00000000-0000-4000-8000-000000000012/00000000-0000-4000-8000-000000000014"
+priv const WRT_LOCATION: str = "{\"root\":\"/repo\",\"common\":\"/repo/.git\"}"
+priv const WRT_SELECTION: str = "{\"configuration\":{\"agent_id\":\"mistral-vibe\",\"model\":\"large\",\"options\":{}},\"profile_id\":null}"
+priv const WRT_SLICE: str = "{\"id\":\"api\",\"project_id\":\"00000000-0000-4000-8000-000000000014\",\"title\":\"test\",\"objective\":\"test\",\"depends_on\":[]}"
+priv const WRT_SPEC: str = "{\"mission_id\":\"00000000-0000-4000-8000-000000000012\",\"revision\":1,\"origin\":\"user\",\"source_turn_id\":null,\"content\":{\"markdown\":\"implement tests\",\"projects\":[]}}"
+priv const WRT_CONTENT: str = "{\"markdown\":\"implement tests\",\"projects\":[]}"
+
+priv const WRT_UNSAFE: str = "The Worker may have received its prompt or performed work. Its effects cannot be replayed."
+priv const WRT_PROOF: str = "No verified native Worker checkpoint and reaped provider are available for this exact mode."
+priv const WRT_EFFECT: str = "A tool, approval, chat, report, or integration already owns this Worker boundary."
+priv const WRT_SCOPE: str = "The previous Worker scope has not been proven empty."
+priv const WRT_STALE: str = "This is no longer the current Worker generation."
+priv const WRT_NO_SEAL: str = "This historical Worker has no frozen dispatch seal."
+priv const WRT_NOT_REAPED: str = "The prior Worker process has not been proven reaped."
+priv const WRT_AUTH: str = "The Worker selection, permission mode, checkout, or frozen inputs changed."
+priv const WRT_PHASE: str = "The approved Build, dependency, hold, or Work Slice assignment changed."
+
+priv const WRT_SCHEMA: str = """
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY, targets TEXT NOT NULL
+);
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL, reason TEXT,
+    PRIMARY KEY(request_id, mission_id)
+);
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT NOT NULL
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT NOT NULL, revision INTEGER NOT NULL, conversation_id TEXT NOT NULL,
+    brief_json TEXT NOT NULL, selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL, PRIMARY KEY(mission_id, ordinal)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY, spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER, build_id TEXT UNIQUE
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL,
+    specification TEXT NOT NULL, state TEXT NOT NULL, error TEXT
+);
+CREATE TABLE build_members (
+    build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL,
+    base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL,
+    directory_id TEXT, path TEXT, state TEXT NOT NULL, error TEXT,
+    PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL,
+    source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_approvals (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE slice_generations (
+    build_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL,
+    state TEXT NOT NULL, error_code TEXT, graph TEXT
+);
+CREATE TABLE slice_attempts (
+    build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL, branch TEXT NOT NULL,
+    path TEXT NOT NULL, directory_id TEXT, state TEXT NOT NULL, error_code TEXT,
+    PRIMARY KEY(build_id, slice_id)
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL,
+    version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL DEFAULT 0,
+    blocker TEXT
+);
+CREATE TABLE lifecycle_worker_attempts (
+    attempt_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, slice_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL,
+    path TEXT NOT NULL, directory_id TEXT NOT NULL, state TEXT NOT NULL,
+    version INTEGER NOT NULL, permission_mode TEXT NOT NULL, error_code TEXT
+);
+CREATE TABLE lifecycle_current_workers (
+    build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE, PRIMARY KEY(build_id, slice_id)
+);
+CREATE TABLE lifecycle_integrations (
+    build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE, previous_mission_commit TEXT NOT NULL,
+    mission_commit TEXT NOT NULL, PRIMARY KEY(build_id, slice_id)
+);
+CREATE TABLE lifecycle_completed_attempts (
+    attempt_id TEXT PRIMARY KEY, result_commit TEXT NOT NULL
+);
+CREATE TABLE worker_modes (
+    build_id TEXT PRIMARY KEY, mode TEXT NOT NULL
+);
+CREATE TABLE worker_control (
+    attempt_id TEXT PRIMARY KEY, selection_json TEXT NOT NULL, intent TEXT,
+    checkpoint TEXT, permission_id TEXT, safe INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE worker_runs (
+    operation_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    dispatch TEXT NOT NULL, reaped INTEGER NOT NULL DEFAULT 0, process_group INTEGER,
+    error_code TEXT, output TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE worker_user_pauses (attempt_id TEXT PRIMARY KEY);
+CREATE TABLE worker_operation_models (
+    operation_id TEXT PRIMARY KEY, selection TEXT NOT NULL, previous TEXT NOT NULL,
+    session_epoch TEXT
+);
+CREATE TABLE worker_handoffs (
+    attempt_id TEXT PRIMARY KEY, slice_json TEXT NOT NULL,
+    specification_json TEXT NOT NULL, requirements_json TEXT NOT NULL
+);
+CREATE TABLE worker_workspace_targets (
+    build_id TEXT NOT NULL, slice_id TEXT NOT NULL, target TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(build_id, slice_id)
+);
+CREATE TABLE worker_workspace_seals (
+    operation_id TEXT PRIMARY KEY, authority TEXT NOT NULL, round INTEGER NOT NULL,
+    phase_version INTEGER NOT NULL, offered INTEGER NOT NULL DEFAULT 0, skills TEXT
+);
+CREATE TABLE worker_workspace_claims (
+    prior TEXT PRIMARY KEY, successor TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    request_id TEXT NOT NULL, round INTEGER NOT NULL, phase_version INTEGER NOT NULL
+);
+CREATE TABLE worker_action_receipts (operation_id TEXT NOT NULL, action TEXT NOT NULL);
+CREATE TABLE worker_native_dispatches (
+    operation_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, generation INTEGER NOT NULL
+);
+"""
+
+@derive(std.Json)
+priv struct WrtTargetBody {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+}
+
+@derive(std.Json)
+priv struct WrtRow {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub title: str,
+    pub state: str,
+    pub reason: Option<str>,
+}
+
+priv fn wrt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wrt_exec1(
+    path: str, sql: str, value: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, [bsqlite.OwnedVal.text(value)])?
+}
+
+priv fn wrt_exec_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn wrt_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn wrt_authority_hash() -> str {
+    let build = "{\"mission_id\":\"${WRT_MISSION}\",\"build_id\":\"${WRT_BUILD}\",\"spec_revision\":1}"
+    let attempt = "{\"build_id\":\"${WRT_BUILD}\",\"slice_id\":\"api\",\"attempt_id\":\"${WRT_ATTEMPT}\",\"project_id\":\"${WRT_PROJECT}\"}"
+    let selection = "${WRT_SELECTION}"
+    let part1 = "[${build},${attempt},${WRT_SLICE},${WRT_SPEC},${selection},null,\"full_access\"]"
+    let member = "[\"${WRT_PROJECT}\",\"refs/heads/main\",\"${WRT_BASE}\",\"${WRT_MEMBER_BRANCH}\",${std.json.encode(WRT_LOCATION)},\"/repo/tree\",\"${WRT_DIR}\"]"
+    let requirements = "{\"constraints\":[],\"acceptance_criteria\":[]}"
+    let part2 = "[\"${WRT_DIR}\",\"${WRT_BRANCH}\",\"${WRT_BASE}\",\"${WRT_PATH}\",[${member}],${selection},${WRT_SLICE},${WRT_SPEC},${requirements},[],null]"
+    host_blood.missions.specify.reference_digest("[${part1},${part2}]")
+}
+
+priv fn wrt_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = wrt_exec(path.clone(), WRT_SCHEMA.clone())?
+    let _ = wrt_exec1(
+        path.clone(), "INSERT INTO projects VALUES(?1,'test','/repo','/repo/.git')",
+        WRT_PROJECT.clone(),
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO mission_approvals VALUES(1,?1,'proposal',1,'chat','{}',?2)",
+        [
+            bsqlite.OwnedVal.text(WRT_MISSION),
+            bsqlite.OwnedVal.text(WRT_SELECTION),
+        ],
+    )?
+    let member_json = "{\"project_id\":\"${WRT_PROJECT}\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRT_BASE}\"}"
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO mission_members VALUES(?1,0,?2,?3)",
+        [
+            bsqlite.OwnedVal.text(WRT_MISSION),
+            bsqlite.OwnedVal.text(WRT_PROJECT),
+            bsqlite.OwnedVal.text(member_json),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO mission_delivery_gate VALUES(?1,1,1,?2)",
+        [
+            bsqlite.OwnedVal.text(WRT_MISSION),
+            bsqlite.OwnedVal.text(WRT_BUILD),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO build_authorizations VALUES(?1,?2,1,?3,'ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(WRT_MISSION),
+            bsqlite.OwnedVal.text(WRT_SPEC),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO build_members VALUES(?1,?2,'refs/heads/main',?3,?4,?5,?6,'/repo/tree','ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(WRT_PROJECT),
+            bsqlite.OwnedVal.text(WRT_BASE),
+            bsqlite.OwnedVal.text(WRT_MEMBER_BRANCH),
+            bsqlite.OwnedVal.text(WRT_LOCATION),
+            bsqlite.OwnedVal.text(WRT_DIR),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO specify_revisions VALUES(?1,1,'user',NULL,?2)",
+        [
+            bsqlite.OwnedVal.text(WRT_MISSION),
+            bsqlite.OwnedVal.text(WRT_CONTENT),
+        ],
+    )?
+    let _ = wrt_exec1(
+        path.clone(), "INSERT INTO specify_approvals VALUES(?1,1)",
+        WRT_MISSION.clone(),
+    )?
+    let graph = "{\"slices\":[${WRT_SLICE}]}"
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO slice_generations VALUES(?1,'gen-op','ready',NULL,?2)",
+        [
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(graph),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO slice_attempts VALUES(?1,'api',?2,?3,?4,?5,?6,?7,'prepared',NULL)",
+        [
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(WRT_PROJECT),
+            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+            bsqlite.OwnedVal.text(WRT_BASE),
+            bsqlite.OwnedVal.text(WRT_BRANCH),
+            bsqlite.OwnedVal.text(WRT_PATH),
+            bsqlite.OwnedVal.text(WRT_DIR),
+        ],
+    )?
+    let _ = wrt_exec1(
+        path.clone(), "INSERT INTO lifecycle_state VALUES(?1,'build',1,2,NULL,1,NULL)",
+        WRT_BUILD.clone(),
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO lifecycle_worker_attempts VALUES(?1,?2,'api',?3,?4,?5,?6,?7,'interrupted',2,'full_access','host_interrupted')",
+        [
+            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(WRT_PROJECT),
+            bsqlite.OwnedVal.text(WRT_BASE),
+            bsqlite.OwnedVal.text(WRT_BRANCH),
+            bsqlite.OwnedVal.text(WRT_PATH),
+            bsqlite.OwnedVal.text(WRT_DIR),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO lifecycle_current_workers VALUES(?1,'api',?2,?3)",
+        [
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(WRT_PROJECT),
+            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO worker_control VALUES(?1,?2,NULL,NULL,NULL,1)",
+        [
+            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+            bsqlite.OwnedVal.text(WRT_SELECTION),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO worker_runs VALUES(?1,?2,1,'not_dispatched',1,NULL,'host_interrupted','')",
+        [
+            bsqlite.OwnedVal.text(WRT_OP),
+            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO worker_operation_models VALUES(?1,?2,?2,NULL)",
+        [
+            bsqlite.OwnedVal.text(WRT_OP),
+            bsqlite.OwnedVal.text(WRT_SELECTION),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO worker_handoffs VALUES(?1,?2,?3,'{}')",
+        [
+            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+            bsqlite.OwnedVal.text(WRT_SLICE),
+            bsqlite.OwnedVal.text(WRT_SPEC),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO worker_workspace_targets VALUES(?1,'api',?2)",
+        [
+            bsqlite.OwnedVal.text(WRT_BUILD),
+            bsqlite.OwnedVal.text(WRT_TARGET),
+        ],
+    )?
+    let _ = wrt_exec_params(
+        path.clone(),
+        "INSERT INTO worker_workspace_seals VALUES(?1,?2,1,1,0,NULL)",
+        [
+            bsqlite.OwnedVal.text(WRT_OP),
+            bsqlite.OwnedVal.text(wrt_authority_hash()),
+        ],
+    )?
+}
+
+priv fn wrt_request(path: str, request_id: str, target: WrtTargetBody) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let targets = "[${std.json.encode(target)}]"
+    let _ = wrt_exec_params(
+        path, "INSERT INTO workspace_recovery_requests VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(targets),
+        ],
+    )?
+}
+
+priv fn wrt_target(attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: "worker".clone(),
+        mission_id: WRT_TARGET.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn wrt_body(attempt: str) -> WrtTargetBody {
+    WrtTargetBody {
+        scope: "worker".clone(),
+        mission_id: WRT_TARGET.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+test "worker recovery lists durable blockers and filters stale candidates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-list")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrt_fixture(path.clone())?
+        let listed = list_worker_workspace_recovery(path.clone())?
+        assert listed.len() == 1u64
+        let row = std.json.decode<WrtRow>(listed[0].clone()) ?? assert false
+        assert row.scope == "worker"
+        assert row.mission_id == WRT_TARGET
+        assert row.attempt_id == WRT_OP
+        assert row.title == "Worker · api"
+        assert row.state == "blocked"
+        assert row.reason == .Some(WRT_SCOPE.clone())
+
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET version=1")?
+        assert list_worker_workspace_recovery(path.clone())?.is_empty()
+
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET version=2,state='failed',error_code='user_cancelled'")?
+        assert worker_workspace_recovery_candidates(path.clone())?.is_empty()
+    }
+}
+
+test "worker recovery blocker precedence preserves exact Rust wire text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-blockers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrt_fixture(path.clone())?
+        wrt_request(path.clone(), WRT_REQ.clone(), wrt_body(WRT_OP.clone()))?
+        let target = wrt_target(WRT_OP.clone())
+
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET error_code='provider_failed'")?
+        let generic = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert generic.outcome == "blocked" && generic.reason == .Some(WRT_UNSAFE.clone())
+
+        let _ = wrt_exec1(
+            path.clone(),
+            "UPDATE worker_runs SET dispatch='dispatched',process_group=123 WHERE operation_id=?1",
+            WRT_OP.clone(),
+        )?
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET error_code='runtime_timeout'")?
+        let _ = wrt_exec(path.clone(), "UPDATE worker_workspace_seals SET offered=1")?
+        let _ = wrt_exec(path.clone(), "DELETE FROM workspace_recovery_results")?
+        let timeout = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert timeout.outcome == "blocked" && timeout.reason == .Some(WRT_PROOF.clone())
+
+        let _ = wrt_exec(path.clone(), "UPDATE worker_runs SET dispatch='not_dispatched',process_group=NULL")?
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET error_code='host_interrupted'")?
+        let _ = wrt_exec(path.clone(), "UPDATE worker_workspace_seals SET offered=0")?
+        let _ = wrt_exec1(
+            path.clone(),
+            "INSERT INTO worker_action_receipts VALUES(?1,'bash')",
+            WRT_OP.clone(),
+        )?
+        let _ = wrt_exec(path.clone(), "DELETE FROM workspace_recovery_results")?
+        let effect = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert effect.outcome == "blocked" && effect.reason == .Some(WRT_EFFECT.clone())
+
+        let _ = wrt_exec(path.clone(), "DELETE FROM worker_action_receipts")?
+        let _ = wrt_exec(path.clone(), "DELETE FROM worker_workspace_seals")?
+        let _ = wrt_exec(path.clone(), "DELETE FROM workspace_recovery_results")?
+        let seal = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert seal.outcome == "blocked" && seal.reason == .Some(WRT_NO_SEAL.clone())
+
+        let _ = wrt_exec_params(
+            path.clone(),
+            "INSERT INTO worker_workspace_seals VALUES(?1,?2,1,1,0,NULL)",
+            [
+                bsqlite.OwnedVal.text(WRT_OP),
+                bsqlite.OwnedVal.text(wrt_authority_hash()),
+            ],
+        )?
+        let _ = wrt_exec(path.clone(), "UPDATE worker_runs SET reaped=0".clone())?
+        let _ = wrt_exec(path.clone(), "DELETE FROM workspace_recovery_results")?
+        let reaped = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert reaped.outcome == "blocked" && reaped.reason == .Some(WRT_NOT_REAPED.clone())
+
+        let _ = wrt_exec(path.clone(), "UPDATE worker_runs SET reaped=1".clone())?
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_state SET phase='verify'".clone())?
+        let _ = wrt_exec(path.clone(), "DELETE FROM workspace_recovery_results")?
+        let phase = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert phase.outcome == "blocked" && phase.reason == .Some(WRT_PHASE.clone())
+
+        let _ = wrt_exec(path.clone(), "UPDATE lifecycle_state SET phase='build'".clone())?
+        let _ = wrt_exec(path.clone(), "UPDATE worker_workspace_seals SET authority='wrong'".clone())?
+        let _ = wrt_exec(path.clone(), "DELETE FROM workspace_recovery_results")?
+        let auth = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert auth.outcome == "blocked" && auth.reason == .Some(WRT_AUTH.clone())
+    }
+}
+
+test "worker recovery replays exact receipts, rejects stale targets and never launches" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrt_fixture(path.clone())?
+        wrt_request(path.clone(), WRT_REQ.clone(), wrt_body(WRT_OP.clone()))?
+        let target = wrt_target(WRT_OP.clone())
+
+        let first = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert first.outcome == "blocked" && first.reason == .Some(WRT_SCOPE.clone())
+        let replay = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert replay == first
+        assert wrt_count(path.clone(), "workspace_recovery_results")? == 1i64
+        assert wrt_count(path.clone(), "worker_workspace_claims")? == 0i64
+        assert wrt_count(path.clone(), "worker_runs")? == 1i64
+
+        // A pre-committed durable receipt wins without entering the role.
+        let _ = wrt_exec(path.clone(), "UPDATE workspace_recovery_results SET outcome='resumed',reason=NULL")?
+        let durable = resume_worker_workspace_recovery(path.clone(), WRT_REQ.clone(), target.clone())?
+        assert durable.outcome == "resumed" && durable.reason is .None
+
+        // A mismatched attempt under a valid request target is stale.
+        let stale_attempt = "00000000-0000-4000-8000-000000000099"
+        wrt_request(path.clone(), WRT_REQ_3.clone(), wrt_body(stale_attempt.clone()))?
+        let stale = resume_worker_workspace_recovery(
+            path.clone(), WRT_REQ_3.clone(), wrt_target(stale_attempt),
+        )?
+        assert stale.outcome == "stale" && stale.reason == .Some(WRT_STALE.clone())
+
+        // No successor rows are created by any blocked or stale callback.
+        assert wrt_count(path.clone(), "worker_workspace_claims")? == 0i64
+        assert wrt_count(path.clone(), "worker_runs")? == 1i64
+
+        // A target outside the stored request is refused before any result.
+        let refused = try {
+            let _ = resume_worker_workspace_recovery(
+                path.clone(), WRT_REQ_2.clone(), target,
+            )?
+            false
+        } catch { _ => true }
+        assert refused
+        assert wrt_count(path.clone(), "workspace_recovery_results")? == 2i64
+    }
+}
+
+test "worker recovery concurrent request race returns the committed durable receipt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-race")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrt_fixture(path.clone())?
+        wrt_request(path.clone(), WRT_REQ_2.clone(), wrt_body(WRT_OP.clone()))?
+        let target = wrt_target(WRT_OP.clone())
+        let a = resume_worker_workspace_recovery(path.clone(), WRT_REQ_2.clone(), target.clone())?
+        let b = resume_worker_workspace_recovery(path.clone(), WRT_REQ_2.clone(), target.clone())?
+        assert a == b
+        assert wrt_count(path.clone(), "workspace_recovery_results")? == 1i64
+        assert wrt_count(path.clone(), "worker_workspace_claims")? == 0i64
+        assert wrt_count(path.clone(), "worker_runs")? == 1i64
+    }
+}
+

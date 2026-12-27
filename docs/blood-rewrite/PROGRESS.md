@@ -1297,6 +1297,33 @@ in-place starter. The parent owns the integrated E2E.
   resolver seam and deterministic tests. The production native Pi
   resolver, role callbacks, live workspace recovery route and successor
   wake remain open.
+  The first four role briefs cover Captain, Leader, Worker and Verify.
+  The in-place discovery starters use the Rust candidate queries and the
+  shared journal tests passed all eight cases before callback integration.
+  Verify now also evaluates parked and stale reviews and writes its receipt
+  under the same writer transaction as the current-review check. The parked
+  and stale selectors were exercised against the Rust SQL schema. The
+  native Verify continuation and public Iroh integration remain open.
+  The combined package compiled, and all four Captain callback tests
+  passed. The first combined run had 15 passes and seven failures across
+  Leader, Worker, and Verify. Onboarding and Subagent discovery starters
+  were checked against the reference schema before their callback handoff.
+  Onboarding covered six persisted states, including stopped sessions,
+  a restart notice, a null recovery record and the fallback title.
+  The Leader callback then passed five focused tests after its fixture
+  was corrected. Onboarding now checks the saved session, effects and
+  provider proof before committing blocked or stale receipts. Its native
+  launch and seal capture remain open. Both Iroh workspace recovery routes
+  use the SQLite composition for the six callback scopes. Assessment still
+  needs its registered owner. The Subagent worker timed out and the parent
+  corrected the remaining compiler errors. The Worker port replaced
+  correlated Rust subqueries unsupported by bsqlite.
+  The package check and all 30 focused recovery tests passed. The rebuilt
+  Blood library passed the headless HTTP/Iroh comparison on a disposable
+  reference database. It matched Onboarding discovery, the blocked Onboarding
+  and stale Leader receipts, and the changed-target conflict. Restarted Iroh
+  replayed the exact receipt with reordered targets. Production successor
+  launch and wake remain open.
   The [Leader and Pi follow-up](briefs/leader-pi-runtime/pi-profile.md)
   prepares executable and model-profile identity resolution, the fenced
   takeover mount, and Specify-phase child pins. The typed model parser

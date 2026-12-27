@@ -1,0 +1,1471 @@
+namespace host_blood
+
+// Worker workspace recovery. A target address locates one current Worker
+// generation; it never grants launch authority by itself.
+//
+// This Blood port evaluates every durable blocker and the frozen authority
+// hash from the reference Host. Live continuation stays blocked at the
+// missing provider-scope/native-proof boundary: the Blood Host does not yet
+// own the provider launcher, worktree runtime verification, or the normal
+// Lifecycle Worker scheduler that Rust uses to publish and wake a successor.
+// No ambiguous effect is ever retried.
+
+priv const WRC_STALE: str = "This is no longer the current Worker generation."
+priv const WRC_UNSAFE: str =
+    "The Worker may have received its prompt or performed work. Its effects cannot be replayed."
+priv const WRC_PHASE: str =
+    "The approved Build, dependency, hold, or Work Slice assignment changed."
+priv const WRC_AUTH: str =
+    "The Worker selection, permission mode, checkout, or frozen inputs changed."
+priv const WRC_EFFECT: str =
+    "A tool, approval, chat, report, or integration already owns this Worker boundary."
+priv const WRC_PROOF: str =
+    "No verified native Worker checkpoint and reaped provider are available for this exact mode."
+priv const WRC_GAP: str =
+    "An admitted continuation was interrupted before its outcome was confirmed. Review the Worker."
+priv const WRC_NO_SEAL: str = "This historical Worker has no frozen dispatch seal."
+priv const WRC_NOT_REAPED: str = "The prior Worker process has not been proven reaped."
+priv const WRC_SCOPE: str = "The previous Worker scope has not been proven empty."
+
+@derive(std.Json)
+priv struct WrcBuildKey {
+    pub mission_id: str,
+    pub build_id: str,
+    pub spec_revision: u64,
+}
+
+@derive(std.Json)
+priv struct WrcAttemptKey {
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub project_id: str,
+}
+
+@derive(std.Json)
+priv struct WrcSliceDecl {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub objective: str,
+    pub depends_on: Vec<str>,
+    @std.Json(omit_empty) pub worker: Option<host_blood.agents.Configuration> = .None,
+}
+
+@derive(std.Json)
+priv struct WrcGraph {
+    pub slices: Vec<WrcSliceDecl>,
+}
+
+@derive(std.Json)
+priv struct WrcRequirements {
+    pub constraints: Vec<str> = [],
+    pub acceptance_criteria: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct WrcProjectJson {
+    pub project_id: str,
+    pub base_branch: str,
+}
+
+@derive(std.Json)
+priv struct WrcLocation {
+    pub root: str,
+    pub common: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WrcWorkflowSelection {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+priv struct WrcMember {
+    pub id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub location: str,
+    pub path: str,
+    pub directory_id: str,
+}
+
+priv struct WrcSpec {
+    pub mission_id: str,
+    pub revision: u64,
+    pub origin: str,
+    pub source_turn_id: Option<str>,
+    pub content: host_blood.missions.specify.ReferenceContent,
+}
+
+priv struct WrcLedger {
+    pub mission: str,
+    pub build: str,
+    pub revision: u64,
+    pub specification: str,
+    pub spec: WrcSpec,
+    pub members: Vec<WrcMember>,
+}
+
+priv struct WrcCurrent {
+    pub declaration: WrcSliceDecl,
+    pub selection: host_blood.agents.Selection,
+}
+
+priv struct WrcJob {
+    pub operation_id: str,
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+    pub round: u64,
+    pub phase_version: u64,
+    pub directory: str,
+    pub pin: str,
+    pub branch: str,
+    pub cwd: str,
+    pub selection_json: str,
+    pub ledger_key: str,
+}
+
+priv enum WrcCheck {
+    Stale,
+    Blocked { reason: str },
+    Ready { job: WrcJob },
+}
+
+@derive(Copy, Eq)
+priv enum WrcEffect {
+    NoEffect,
+    Effect,
+}
+
+priv fn wrc_db_error(_error: bsqlite.Error) -> WorkspaceRecoveryError {
+    .Store
+}
+
+priv fn wrc_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = try {
+        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    } catch {
+        _ => fail .Store,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn wrc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs {
+    std.sys.Fs,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [bsqlite.OwnedVal.text(name)],
+    ) catch { error => fail wrc_db_error(error) }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    (cell.as_i64() ?? fail .Store) != 0i64
+}
+
+priv fn wrc_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.clone()
+}
+
+priv fn wrc_optional_text(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> Option<str> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.clone())
+}
+
+priv fn wrc_i64(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> i64 fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    cell.as_i64() ?? fail .Store
+}
+
+priv fn wrc_u64(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> u64 fails { WorkspaceRecoveryError } {
+    let value = wrc_i64(rows, row, column)?
+    if value < 0i64 { fail .Store }
+    value.to_u64()
+}
+
+priv fn wrc_optional_i64(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> Option<i64> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    .Some(cell.as_i64() ?? fail .Store)
+}
+
+priv fn wrc_flag(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> bool fails { WorkspaceRecoveryError } {
+    wrc_i64(rows, row, column)? != 0i64
+}
+
+priv fn wrc_exists_one(
+    mut db: bsqlite.Database, sql: str, value: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(sql, [
+        bsqlite.OwnedVal.text(value),
+    ]) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { fail .Store }
+    wrc_flag(rows, 0u64, 0u64)?
+}
+
+priv fn wrc_count_one(
+    mut db: bsqlite.Database, sql: str, value: str,
+) -> i64 needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(sql, [
+        bsqlite.OwnedVal.text(value),
+    ]) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { fail .Store }
+    wrc_i64(rows, 0u64, 0u64)?
+}
+
+priv fn wrc_table_row(
+    mut db: bsqlite.Database, table: str, sql: str, key: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !wrc_table_exists(mut db, table)? { return false }
+    wrc_exists_one(mut db, sql, key)?
+}
+
+priv fn wrc_effects(
+    mut db: bsqlite.Database, id: str, op: str, timeout: bool,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !timeout {
+        if wrc_table_row(
+            mut db, "codemode_runs",
+            "SELECT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='worker' AND turn_id=?1)",
+            op.clone(),
+        )? { return true }
+    }
+    if wrc_table_row(
+        mut db, "codemode_pending_approvals",
+        "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='worker' AND turn_id=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "toolkit_receipts",
+        "SELECT EXISTS(SELECT 1 FROM toolkit_receipts WHERE operation_id=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "toolkit_worker_reports",
+        "SELECT EXISTS(SELECT 1 FROM toolkit_worker_reports WHERE operation_id=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "toolkit_worker_todos",
+        "SELECT EXISTS(SELECT 1 FROM toolkit_worker_todos WHERE operation_id=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "toolkit_leader_turns",
+        "SELECT EXISTS(SELECT 1 FROM toolkit_leader_turns WHERE source_operation=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "worker_action_receipts",
+        "SELECT EXISTS(SELECT 1 FROM worker_action_receipts WHERE operation_id=?1)",
+        op.clone(),
+    )? { return true }
+    if timeout {
+        if wrc_table_row(
+            mut db, "worker_activity_tools",
+            "SELECT EXISTS(SELECT 1 FROM worker_activity_tools WHERE operation_id=?1 AND status!='completed')",
+            op.clone(),
+        )? { return true }
+    } else if wrc_table_row(
+        mut db, "worker_activity_tools",
+        "SELECT EXISTS(SELECT 1 FROM worker_activity_tools WHERE operation_id=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "worker_action_requests",
+        "SELECT EXISTS(SELECT 1 FROM worker_action_requests WHERE operation_id=?1)",
+        op.clone(),
+    )? { return true }
+    if wrc_table_row(
+        mut db, "worker_chat_attempts",
+        "SELECT EXISTS(SELECT 1 FROM worker_chat_attempts WHERE attempt_id=?1)",
+        id,
+    )? { return true }
+    if wrc_table_row(
+        mut db, "worker_permissions",
+        "SELECT EXISTS(SELECT 1 FROM worker_permissions WHERE attempt_id=?1)",
+        id,
+    )? { return true }
+    false
+}
+
+// --- Authority and graph reads ----------------------------------------------
+
+priv fn wrc_git_oid(value: str) -> bool {
+    let n = value.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for i in 0..n {
+        let byte = value.byte(i)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv fn wrc_git_branch(value: str) -> bool {
+    if value.len() > 255u64 || !value.starts_with("refs/heads/") { return false }
+    if value.ends_with(".") || value.contains("..") || value.contains("@{") { return false }
+    for part in value.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") {
+            return false
+        }
+    }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte <= 32u8 || byte == 127u8 { return false }
+        if byte == 126u8 || byte == 94u8 || byte == 58u8 || byte == 63u8
+            || byte == 42u8 || byte == 91u8 || byte == 92u8 { return false }
+    }
+    true
+}
+
+priv fn wrc_canonical_uuid(value: str) -> bool {
+    host_blood.workers.attempt_details.canonical_uuid(value)
+}
+
+priv fn wrc_decode_spec(raw: str) -> WrcSpec fails { WorkspaceRecoveryError } {
+    let decoded = std.json.decode<host_blood.missions.specify.ReferenceRevision>(raw) ?? fail .Store
+    if decoded.origin != "user" && decoded.origin != "leader" { fail .Store }
+    WrcSpec {
+        mission_id: decoded.mission_id,
+        revision: decoded.revision,
+        origin: decoded.origin,
+        source_turn_id: decoded.source_turn_id,
+        content: decoded.content,
+    }
+}
+
+priv fn wrc_spec_json(spec: WrcSpec) -> str {
+    let decoded = host_blood.missions.specify.ReferenceRevision {
+        mission_id: spec.mission_id.clone(),
+        revision: spec.revision,
+        origin: spec.origin.clone(),
+        source_turn_id: spec.source_turn_id.clone(),
+        content: spec.content.clone(),
+    }
+    std.json.encode(decoded)
+}
+
+priv fn wrc_authorized(
+    mut db: bsqlite.Database, mid: str,
+) -> Option<WrcLedger> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let build_rows = db.query_params(
+        "SELECT build_id FROM build_authorizations WHERE mission_id=?1",
+        [bsqlite.OwnedVal.text(mid.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if build_rows.is_empty() { return .None }
+    let build = wrc_text(build_rows, 0u64, 0u64)?
+    let ledger_rows = db.query_params(
+        "SELECT b.mission_id,b.revision,b.specification FROM build_authorizations b
+         JOIN mission_delivery_gate d USING(mission_id,build_id)
+         WHERE b.build_id=?1 AND b.state='ready'
+           AND d.approved_revision=b.revision AND d.spec_revision=b.revision",
+        [bsqlite.OwnedVal.text(build.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if ledger_rows.is_empty() { return .None }
+    let mission = wrc_text(ledger_rows, 0u64, 0u64)?
+    let revision = wrc_u64(ledger_rows, 0u64, 1u64)?
+    let specification = wrc_text(ledger_rows, 0u64, 2u64)?
+    if wrc_exists_one(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM build_members WHERE build_id=?1 AND state!='ready')",
+        build.clone(),
+    )? { return .None }
+    let build_members = wrc_count_one(
+        mut db, "SELECT count(*) FROM build_members WHERE build_id=?1", build.clone(),
+    )?
+    let mission_members = wrc_count_one(
+        mut db, "SELECT count(*) FROM mission_members WHERE mission_id=?1", mission.clone(),
+    )?
+    if build_members != mission_members { return .None }
+    let spec = wrc_decode_spec(specification.clone())?
+    let approved_rows = db.query_params(
+        "SELECT origin,source_turn_id,content FROM specify_revisions JOIN specify_approvals
+         USING(mission_id,revision) WHERE mission_id=?1 AND revision=?2",
+        [
+            bsqlite.OwnedVal.text(mid.clone()),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if approved_rows.is_empty() { return .None }
+    let origin = wrc_text(approved_rows, 0u64, 0u64)?
+    let source = wrc_optional_text(approved_rows, 0u64, 1u64)?
+    let content_raw = wrc_text(approved_rows, 0u64, 2u64)?
+    let content = std.json.decode<host_blood.missions.specify.ReferenceContent>(content_raw) ?? fail .Store
+    if spec.mission_id != mid
+        || spec.revision != revision
+        || spec.origin != origin
+        || spec.source_turn_id != source
+        || std.json.encode(spec.content.clone()) != std.json.encode(content)
+    { return .None }
+
+    let member_rows = db.query_params(
+        "SELECT m.project_id,m.base_branch,m.base_commit,m.branch,m.location,m.path,m.directory_id,
+                a.project_id IS NOT NULL
+         FROM build_members m LEFT JOIN mission_members a ON a.mission_id=?1 AND a.project_id=m.project_id
+         WHERE m.build_id=?2 ORDER BY m.project_id",
+        [
+            bsqlite.OwnedVal.text(mission.clone()),
+            bsqlite.OwnedVal.text(build.clone()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    let members: Vec<WrcMember> = []
+    for index in 0..member_rows.len() {
+        let present = wrc_flag(member_rows, index, 7u64)?
+        if !present { fail .Store }
+        let id = wrc_text(member_rows, index, 0u64)?
+        let base_branch = wrc_text(member_rows, index, 1u64)?
+        let base_commit = wrc_text(member_rows, index, 2u64)?
+        let branch = wrc_text(member_rows, index, 3u64)?
+        let location = wrc_text(member_rows, index, 4u64)?
+        let path = wrc_text(member_rows, index, 5u64)?
+        let directory_id = wrc_text(member_rows, index, 6u64)?
+        members.push(WrcMember {
+            id: id, base_branch: base_branch, base_commit: base_commit,
+            branch: branch, location: location, path: path, directory_id: directory_id,
+        })
+    }
+    if !wrc_canonical_uuid(mission.clone()) || !wrc_canonical_uuid(build.clone()) {
+        fail .Store
+    }
+    if members.len() < 1u64 || members.len() > 8u64 { fail .Store }
+    for member in members.view_of() {
+        if !wrc_canonical_uuid(member.id.clone())
+            || member.branch != "sakti/m/${mission}/${member.id}"
+            || !wrc_git_branch(member.base_branch.clone())
+            || !wrc_git_oid(member.base_commit.clone())
+        { fail .Store }
+        let project_rows = db.query_params(
+            "SELECT m.project_json,p.root_path,p.common_dir FROM mission_members m
+             JOIN projects p USING(project_id) WHERE m.mission_id=?1 AND m.project_id=?2",
+            [
+                bsqlite.OwnedVal.text(mid.clone()),
+                bsqlite.OwnedVal.text(member.id.clone()),
+            ],
+        ) catch { error => fail wrc_db_error(error) }
+        if project_rows.is_empty() { return .None }
+        let project_raw = wrc_text(project_rows, 0u64, 0u64)?
+        let root = wrc_text(project_rows, 0u64, 1u64)?
+        let common = wrc_text(project_rows, 0u64, 2u64)?
+        let project = std.json.decode<WrcProjectJson>(project_raw) ?? fail .Store
+        let loc = std.json.decode<WrcLocation>(member.location.clone()) ?? fail .Store
+        if project.project_id != member.id
+            || project.base_branch != member.base_branch
+            || loc.root != root
+            || loc.common != common
+        { return .None }
+    }
+    .Some(WrcLedger {
+        mission: mission,
+        build: build,
+        revision: revision,
+        specification: specification,
+        spec: spec,
+        members: members,
+    })
+}
+
+priv fn wrc_dependencies(
+    mut db: bsqlite.Database, build: str, decl: WrcSliceDecl,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    for dep in decl.depends_on.view_of() {
+        let rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+             JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
+             JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+             WHERE build_id=?1 AND slice_id=?2 AND state='completed')",
+            [
+                bsqlite.OwnedVal.text(build.clone()),
+                bsqlite.OwnedVal.text(dep.clone()),
+            ],
+        ) catch { error => fail wrc_db_error(error) }
+        if rows.is_empty() || !wrc_flag(rows, 0u64, 0u64)? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wrc_mode(mut db: bsqlite.Database, build: str) -> str needs {
+    std.sys.Fs,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT b.mission_id,w.mode FROM build_authorizations b
+         LEFT JOIN worker_modes w USING(build_id) WHERE b.build_id=?1",
+        [bsqlite.OwnedVal.text(build.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { return "full_access" }
+    let mission = wrc_text(rows, 0u64, 0u64)?
+    match wrc_optional_text(rows, 0u64, 1u64)? {
+        .Some(mode) => mode,
+        .None => {
+            let effective = host_blood.missions.approval.effective_mode_in_db(
+                mut db, mission,
+            ) catch { _ => fail .Store }
+            match effective {
+                .Some(mode) => host_blood.plan.permission_mode_label(mode),
+                .None => "full_access",
+            }
+        },
+    }
+}
+
+priv fn wrc_effective_selection(
+    mut db: bsqlite.Database, attempt: str,
+) -> host_blood.agents.Selection needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(
+        "SELECT coalesce((SELECT m.selection FROM worker_runs r
+          LEFT JOIN worker_operation_models m USING(operation_id)
+          WHERE r.attempt_id=k.attempt_id AND r.dispatch='dispatched'
+          ORDER BY r.generation DESC LIMIT 1),k.selection_json)
+         FROM worker_control k WHERE attempt_id=?1",
+        [bsqlite.OwnedVal.text(attempt)],
+    ) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { fail .Store }
+    let raw = wrc_text(rows, 0u64, 0u64)?
+    std.json.decode<host_blood.agents.Selection>(raw) ?? fail .Store
+}
+
+priv fn wrc_plan_runtime_enabled(
+    mut db: bsqlite.Database, agent: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !wrc_table_exists(mut db, "agents_disabled")? { return true }
+    let rows = db.query(
+        "SELECT agent_id FROM agents_disabled ORDER BY agent_id",
+    ) catch { error => fail wrc_db_error(error) }
+    for index in 0..rows.len() {
+        if wrc_text(rows, index, 0u64)? == agent { return false }
+    }
+    true
+}
+
+priv fn wrc_profile_matches(
+    mut db: bsqlite.Database, selection: host_blood.agents.Selection,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let .Some(profile_id) = selection.profile_id else { return true }
+    if !wrc_table_exists(mut db, "agents_profiles")? { return false }
+    let rows = db.query_params(
+        "SELECT configuration FROM agents_profiles WHERE profile_id=?1",
+        [bsqlite.OwnedVal.text(profile_id)],
+    ) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { return false }
+    let raw = wrc_text(rows, 0u64, 0u64)?
+    let stored = std.json.decode<host_blood.agents.Configuration>(raw) ?? fail .Store
+    stored == selection.configuration
+}
+
+priv fn wrc_resolve_worker(
+    declared: Option<host_blood.agents.Configuration>,
+    approved: host_blood.agents.Selection,
+) -> host_blood.agents.Selection {
+    match declared {
+        .None => approved.clone(),
+        .Some(configuration) => host_blood.agents.Selection {
+            configuration: configuration.clone(),
+            profile_id: .None,
+        },
+    }
+}
+
+priv fn wrc_current_selection(
+    mut db: bsqlite.Database, mid: str, build: str, attempt: str,
+) -> Option<WrcCurrent> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let gate_rows = db.query_params(
+        "SELECT b.build_id,coalesce(g.state,'pending'),g.error_code,g.graph
+         FROM mission_approvals a LEFT JOIN build_authorizations b USING(mission_id)
+         LEFT JOIN slice_generations g USING(build_id) WHERE a.mission_id=?1",
+        [bsqlite.OwnedVal.text(mid.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if gate_rows.is_empty() { return .None }
+    let .Some(graph_build) = wrc_optional_text(gate_rows, 0u64, 0u64)? else {
+        return .None
+    }
+    if graph_build != build { return .None }
+    let graph_raw = wrc_optional_text(gate_rows, 0u64, 3u64)?
+    let slices: Vec<WrcSliceDecl> = []
+    match graph_raw {
+        .Some(raw) => {
+            let graph = std.json.decode<WrcGraph>(raw) ?? fail .Store
+            for item in graph.slices.view_of() { slices.push(item.clone()) }
+        },
+        .None => (),
+    }
+    if wrc_table_exists(mut db, "lifecycle_rework")? {
+        let rework = db.query_params(
+            "SELECT round,graph_json FROM lifecycle_rework WHERE build_id=?1 ORDER BY round",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) catch { error => fail wrc_db_error(error) }
+        for index in 0..rework.len() {
+            let raw = wrc_text(rework, index, 1u64)?
+            let extra = std.json.decode<Vec<WrcSliceDecl>>(raw) ?? fail .Store
+            for item in extra.view_of() { slices.push(item.clone()) }
+        }
+    }
+    let retired: Set<str> = Set.new()
+    if wrc_table_exists(mut db, "toolkit_slice_changes")? {
+        let rows = db.query_params(
+            "SELECT slice_id FROM toolkit_slice_changes WHERE build_id=?1",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) catch { error => fail wrc_db_error(error) }
+        for index in 0..rows.len() {
+            let _ = retired.insert(wrc_text(rows, index, 0u64)?)
+        }
+    }
+    let held: Set<str> = Set.new()
+    if wrc_table_exists(mut db, "leader_adjustments")? {
+        let rows = db.query_params(
+            "SELECT f.slice_id FROM leader_adjustment_fences f
+             JOIN leader_adjustments j USING(turn_id)
+             WHERE j.build_id=?1 AND j.state IN ('holding','stale')",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) catch { error => fail wrc_db_error(error) }
+        for index in 0..rows.len() {
+            let _ = held.insert(wrc_text(rows, index, 0u64)?)
+        }
+    }
+    let chosen: Option<WrcSliceDecl> = .None
+    for item in slices.view_of() {
+        if retired.contains(item.id.clone()) || held.contains(item.id.clone()) { continue }
+        let rows = db.query_params(
+            "SELECT state FROM slice_attempts
+             WHERE build_id=?1 AND slice_id=?2 AND project_id=?3 AND attempt_id=?4",
+            [
+                bsqlite.OwnedVal.text(build.clone()),
+                bsqlite.OwnedVal.text(item.id.clone()),
+                bsqlite.OwnedVal.text(item.project_id.clone()),
+                bsqlite.OwnedVal.text(attempt.clone()),
+            ],
+        ) catch { error => fail wrc_db_error(error) }
+        if rows.is_empty() { continue }
+        let state = wrc_text(rows, 0u64, 0u64)?
+        if state != "prepared" { continue }
+        chosen = .Some(item.clone())
+        break
+    }
+    let .Some(declaration) = chosen else { return .None }
+    let frozen_rows = db.query_params(
+        "SELECT k.selection_json FROM lifecycle_current_workers x
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN worker_control k USING(attempt_id)
+         WHERE x.attempt_id=?1 AND x.build_id=?2 AND x.slice_id=?3 AND x.project_id=?4",
+        [
+            bsqlite.OwnedVal.text(attempt.clone()),
+            bsqlite.OwnedVal.text(build.clone()),
+            bsqlite.OwnedVal.text(declaration.id.clone()),
+            bsqlite.OwnedVal.text(declaration.project_id.clone()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if frozen_rows.is_empty() { return .None }
+    let frozen_raw = wrc_text(frozen_rows, 0u64, 0u64)?
+    let frozen = std.json.decode<host_blood.agents.Selection>(frozen_raw) ?? fail .Store
+    let approved_rows = db.query_params(
+        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
+        [bsqlite.OwnedVal.text(mid)],
+    ) catch { error => fail wrc_db_error(error) }
+    if approved_rows.is_empty() { fail .Store }
+    let approved_raw = wrc_text(approved_rows, 0u64, 0u64)?
+    let approved = std.json.decode<host_blood.agents.Selection>(approved_raw) ?? fail .Store
+    let expected = wrc_resolve_worker(declaration.worker.clone(), approved)
+    if frozen != expected || !wrc_profile_matches(mut db, expected.clone())? {
+        return .None
+    }
+    .Some(WrcCurrent { declaration: declaration, selection: expected })
+}
+
+priv fn wrc_hex_lower(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
+        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
+    }
+    out
+}
+
+priv fn wrc_sha256(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    wrc_hex_lower(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn wrc_json_opt(value: Option<str>) -> str {
+    match value {
+        .Some(text) => std.json.encode(text),
+        .None => "null",
+    }
+}
+
+priv fn wrc_json_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn wrc_config_json(configuration: host_blood.agents.Configuration) -> str {
+    let keys: Vec<str> = []
+    for key in configuration.options.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    let options = ""
+    options.push("{")
+    for index in 0..keys.len() {
+        if index > 0u64 { options.push(",") }
+        let key = keys[index].clone()
+        let .Some(value) = configuration.options.get_view(key.clone()) else { continue }
+        options.push(std.json.encode(key))
+        options.push(":")
+        options.push(std.json.encode(value.clone()))
+    }
+    options.push("}")
+    let model = wrc_json_opt(configuration.model)
+    "{\"agent_id\":${std.json.encode(configuration.agent_id)},\"model\":${model},\"options\":${options}}"
+}
+
+priv fn wrc_selection_json(selection: host_blood.agents.Selection) -> str {
+    "{\"configuration\":${wrc_config_json(selection.configuration)},\"profile_id\":${wrc_json_opt(selection.profile_id)}}"
+}
+
+priv fn wrc_slice_json(decl: WrcSliceDecl) -> str {
+    let base = "{\"id\":${std.json.encode(decl.id)},\"project_id\":${std.json.encode(decl.project_id)},\"title\":${std.json.encode(decl.title)},\"objective\":${std.json.encode(decl.objective)},\"depends_on\":${std.json.encode(decl.depends_on)}"
+    match decl.worker {
+        .Some(configuration) => "${base},\"worker\":${wrc_config_json(configuration)}}",
+        .None => "${base}}",
+    }
+}
+
+priv fn wrc_refs_json(
+    mut db: bsqlite.Database, spec: WrcSpec, project_id: str,
+) -> str needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let schema_rows = db.query(
+        "SELECT type FROM main.sqlite_schema WHERE name='specify_revision_references' COLLATE NOCASE",
+    ) catch { error => fail wrc_db_error(error) }
+    if schema_rows.is_empty() { return "[]" }
+    let rows = db.query_params(
+        "SELECT ordinal,reference_id,metadata_json,content,sha256
+         FROM main.specify_revision_references
+         WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal LIMIT 9",
+        [
+            bsqlite.OwnedVal.text(spec.mission_id.clone()),
+            bsqlite.OwnedVal.Int(spec.revision.to_i64()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    let resolved: Vec<host_blood.missions.specify.ResolvedReference> = []
+    for index in 0..rows.len() {
+        let raw = wrc_text(rows, index, 2u64)?
+        let text = wrc_text(rows, index, 3u64)?
+        let digest = wrc_text(rows, index, 4u64)?
+        let metadata = std.json.decode<host_blood.missions.specify.ReferenceMetadata>(raw) ?? fail .Store
+        if metadata.id != wrc_text(rows, index, 1u64)?
+            || host_blood.missions.specify.reference_digest(text.clone()) != digest
+        { fail .Store }
+        let audience = metadata.audience_project_ids.clone()
+        if audience.len() > 0u64 && !audience.contains(project_id.clone()) { continue }
+        resolved.push(host_blood.missions.specify.ResolvedReference {
+            id: metadata.id,
+            source: metadata.source,
+            purpose: metadata.purpose,
+            audience_project_ids: metadata.audience_project_ids,
+            version: metadata.version,
+            text: text,
+        })
+    }
+    std.json.encode(resolved)
+}
+
+priv fn wrc_workflow(
+    mut db: bsqlite.Database, ledger: WrcLedger, project_id: str, slice_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !wrc_table_exists(mut db, "project_onboarding")? { return .None }
+    let sequential = slice_id == "builder" && wrc_exists_one(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM orchestration_approvals a
+         JOIN build_authorizations b USING(mission_id,revision)
+         JOIN orchestration_handoffs h USING(build_id)
+         WHERE b.build_id=?1 AND a.mode='seq' AND h.step_id='builder')",
+        ledger.build.clone(),
+    )?
+    if sequential && ledger.members.len() > 1u64 {
+        let rows = db.query_params(
+            "SELECT m.project_id,json_extract(p.document,'$.workflow')
+             FROM build_members m LEFT JOIN project_onboarding p
+             ON m.project_id=p.project_id AND json_extract(p.document,'$.state')='done'
+             WHERE m.build_id=?1 ORDER BY m.project_id",
+            [bsqlite.OwnedVal.text(ledger.build.clone())],
+        ) catch { error => fail wrc_db_error(error) }
+        let out = "["
+        for index in 0..rows.len() {
+            if index > 0u64 { out.push(",") }
+            let id = wrc_text(rows, index, 0u64)?
+            let value = wrc_optional_text(rows, index, 1u64)?
+            out.push("[")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(wrc_json_opt(value))
+            out.push("]")
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    let rows = db.query_params(
+        "SELECT json_extract(document,'$.workflow') FROM project_onboarding
+         WHERE project_id=?1 AND json_extract(document,'$.state')='done'",
+        [bsqlite.OwnedVal.text(project_id)],
+    ) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { return .None }
+    wrc_optional_text(rows, 0u64, 0u64)?
+}
+
+priv fn wrc_authority(
+    mut db: bsqlite.Database,
+    row_build: str,
+    row_attempt: str,
+    row_slice: str,
+    row_project: str,
+    row_directory: str,
+    row_branch: str,
+    row_pin: str,
+    row_cwd: str,
+    mode: str,
+    ledger: WrcLedger,
+    current: WrcCurrent,
+) -> str needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let build = WrcBuildKey {
+        mission_id: ledger.mission.clone(),
+        build_id: ledger.build.clone(),
+        spec_revision: ledger.revision,
+    }
+    let attempt = WrcAttemptKey {
+        build_id: row_build.clone(),
+        slice_id: row_slice.clone(),
+        attempt_id: row_attempt.clone(),
+        project_id: row_project.clone(),
+    }
+    let selection_json = wrc_selection_json(current.selection.clone())
+    let assign_rows = db.query_params(
+        "SELECT slice_json,specification_json,requirements_json
+         FROM worker_handoffs WHERE attempt_id=?1",
+        [bsqlite.OwnedVal.text(row_attempt.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if assign_rows.is_empty() { fail .Store }
+    let assign_slice_raw = wrc_text(assign_rows, 0u64, 0u64)?
+    let assign_spec_raw = wrc_text(assign_rows, 0u64, 1u64)?
+    let assign_req_raw = wrc_text(assign_rows, 0u64, 2u64)?
+    let assign_slice = std.json.decode<WrcSliceDecl>(assign_slice_raw) ?? fail .Store
+    let assign_spec = std.json.decode<host_blood.missions.specify.ReferenceRevision>(assign_spec_raw) ?? fail .Store
+    let assign_req = std.json.decode<WrcRequirements>(assign_req_raw) ?? fail .Store
+    let refs_json = wrc_refs_json(mut db, ledger.spec.clone(), row_project.clone())?
+    let workflow = wrc_workflow(mut db, ledger.clone(), row_project.clone(), row_slice.clone())?
+    let workflow_json = wrc_json_opt(workflow)
+
+    let members_json = "["
+    for index in 0..ledger.members.len() {
+        if index > 0u64 { members_json.push(",") }
+        let member = ledger.members[index].clone()
+        members_json.push("[")
+        members_json.push(std.json.encode(member.id))
+        members_json.push(",")
+        members_json.push(std.json.encode(member.base_branch))
+        members_json.push(",")
+        members_json.push(std.json.encode(member.base_commit))
+        members_json.push(",")
+        members_json.push(std.json.encode(member.branch))
+        members_json.push(",")
+        members_json.push(std.json.encode(member.location))
+        members_json.push(",")
+        members_json.push(std.json.encode(member.path))
+        members_json.push(",")
+        members_json.push(std.json.encode(member.directory_id))
+        members_json.push("]")
+    }
+    members_json.push("]")
+
+    let part1 = "[${std.json.encode(build)},${std.json.encode(attempt)},${wrc_slice_json(current.declaration)},${wrc_spec_json(ledger.spec)},${selection_json},null,${std.json.encode(mode)}]"
+    let part2 = "[${std.json.encode(row_directory)},${std.json.encode(row_branch)},${std.json.encode(row_pin)},${std.json.encode(row_cwd)},${members_json},${selection_json},${wrc_slice_json(assign_slice)},${std.json.encode(assign_spec)},${std.json.encode(assign_req)},${refs_json},${workflow_json}]"
+    wrc_sha256("[${part1},${part2}]")
+}
+
+// --- Durable check and boundary ---------------------------------------------
+
+priv fn wrc_same_job(left: WrcJob, right: WrcJob) -> bool {
+    left.attempt_id == right.attempt_id
+        && left.build_id == right.build_id
+        && left.slice_id == right.slice_id
+        && left.project_id == right.project_id
+        && left.generation == right.generation
+        && left.round == right.round
+        && left.phase_version == right.phase_version
+        && left.directory == right.directory
+        && left.pin == right.pin
+        && left.branch == right.branch
+        && left.cwd == right.cwd
+        && left.selection_json == right.selection_json
+        && left.ledger_key == right.ledger_key
+}
+
+priv fn wrc_check(
+    mut db: bsqlite.Database, target: str, prior: str, next: str,
+) -> WrcCheck needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    let _ = next
+    let rows = db.query_params(
+        "SELECT x.attempt_id,x.build_id,x.slice_id,x.project_id,b.mission_id,w.version,r.generation,
+           w.base_commit,w.branch,w.path,w.directory_id,w.permission_mode,w.state,w.error_code,k.safe,k.checkpoint,k.permission_id,
+           r.dispatch,r.process_group,r.reaped,r.output,s.phase,s.round,s.version,s.resume_required,s.blocker,s.review_id
+         FROM worker_workspace_targets t JOIN lifecycle_current_workers x USING(build_id,slice_id)
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,branch,base_commit,path,directory_id)
+         JOIN worker_control k USING(attempt_id) JOIN worker_runs r USING(attempt_id)
+         JOIN build_authorizations b USING(build_id) JOIN lifecycle_state s USING(build_id)
+         WHERE t.target=?1 AND r.operation_id=?2 AND k.intent IS NULL AND a.state='prepared'",
+        [
+            bsqlite.OwnedVal.text(target),
+            bsqlite.OwnedVal.text(prior.clone()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { return .Stale }
+
+    let attempt_id = wrc_text(rows, 0u64, 0u64)?
+    let build = wrc_text(rows, 0u64, 1u64)?
+    let slice = wrc_text(rows, 0u64, 2u64)?
+    let project = wrc_text(rows, 0u64, 3u64)?
+    let mission = wrc_text(rows, 0u64, 4u64)?
+    let version = wrc_u64(rows, 0u64, 5u64)?
+    let generation = wrc_u64(rows, 0u64, 6u64)?
+    let pin = wrc_text(rows, 0u64, 7u64)?
+    let branch = wrc_text(rows, 0u64, 8u64)?
+    let path = wrc_text(rows, 0u64, 9u64)?
+    let directory = wrc_text(rows, 0u64, 10u64)?
+    let mode = wrc_text(rows, 0u64, 11u64)?
+    let state = wrc_text(rows, 0u64, 12u64)?
+    let code = wrc_optional_text(rows, 0u64, 13u64)?
+    let safe = wrc_flag(rows, 0u64, 14u64)?
+    let checkpoint = wrc_optional_text(rows, 0u64, 15u64)?
+    let permission = wrc_optional_text(rows, 0u64, 16u64)?
+    let dispatch = wrc_text(rows, 0u64, 17u64)?
+    let pid = wrc_optional_i64(rows, 0u64, 18u64)?
+    let reaped = wrc_flag(rows, 0u64, 19u64)?
+    let output = wrc_text(rows, 0u64, 20u64)?
+    let phase = wrc_text(rows, 0u64, 21u64)?
+    let round = wrc_u64(rows, 0u64, 22u64)?
+    let state_version = wrc_u64(rows, 0u64, 23u64)?
+    let parked = wrc_flag(rows, 0u64, 24u64)?
+    let blocker = wrc_optional_text(rows, 0u64, 25u64)?
+    let review = wrc_optional_text(rows, 0u64, 26u64)?
+    if wrc_exists_one(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM worker_user_pauses WHERE attempt_id=?1)",
+        attempt_id.clone(),
+    )? { return .Stale }
+    let newer_rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=?1 AND generation>?2)",
+        [
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.Int(generation.to_i64()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if !newer_rows.is_empty() && wrc_flag(newer_rows, 0u64, 0u64)? { return .Stale }
+    let integrated_rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations WHERE build_id=?1 AND slice_id=?2)",
+        [
+            bsqlite.OwnedVal.text(build.clone()),
+            bsqlite.OwnedVal.text(slice.clone()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if !integrated_rows.is_empty() && wrc_flag(integrated_rows, 0u64, 0u64)? { return .Stale }
+    if wrc_exists_one(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_completed_attempts WHERE attempt_id=?1)",
+        attempt_id.clone(),
+    )? { return .Stale }
+
+    let next_generation = if generation == std.u64.MAX { std.u64.MAX } else { generation + 1u64 }
+    if !(state == "interrupted" || state == "paused" || state == "needs_attention" || state == "failed")
+        || version != next_generation
+    { return .Stale }
+
+    if wrc_exists_one(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM worker_workspace_claims WHERE successor=?1)",
+        prior.clone(),
+    )? {
+        return .Blocked { reason: WRC_GAP.clone() }
+    }
+
+    let seal_rows = db.query_params(
+        "SELECT authority,round,phase_version,offered FROM worker_workspace_seals WHERE operation_id=?1",
+        [bsqlite.OwnedVal.text(prior.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if seal_rows.is_empty() {
+        return .Blocked { reason: WRC_NO_SEAL.clone() }
+    }
+    let seal_authority = wrc_text(seal_rows, 0u64, 0u64)?
+    let old_round = wrc_u64(seal_rows, 0u64, 1u64)?
+    let old_version = wrc_u64(seal_rows, 0u64, 2u64)?
+    let offered = wrc_flag(seal_rows, 0u64, 3u64)?
+    let old_next: Option<u64> = if old_version == std.u64.MAX { .None } else { .Some(old_version + 1u64) }
+    if phase != "build"
+        || blocker is .Some(_)
+        || review is .Some(_)
+        || round != old_round
+        || !(state_version == old_version || (parked && old_next == .Some(state_version)))
+    {
+        return .Blocked { reason: WRC_PHASE.clone() }
+    }
+    if !reaped {
+        return .Blocked { reason: WRC_NOT_REAPED.clone() }
+    }
+    if state != "interrupted" || !safe || checkpoint is .Some(_) || permission is .Some(_) {
+        return .Blocked { reason: WRC_UNSAFE.clone() }
+    }
+    let pristine = code == .Some("host_interrupted".clone())
+        && !offered
+        && dispatch == "not_dispatched"
+        && pid is .None
+        && output.is_empty()
+    let timeout = code == .Some("runtime_timeout".clone())
+        && offered
+        && dispatch == "dispatched"
+        && pid is .Some(_)
+    if !pristine && !timeout {
+        return .Blocked { reason: WRC_UNSAFE.clone() }
+    }
+    if wrc_effects(mut db, attempt_id.clone(), prior.clone(), timeout)? {
+        return .Blocked { reason: WRC_EFFECT.clone() }
+    }
+    if pristine {
+        let other_rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM worker_runs
+             WHERE attempt_id=?1 AND operation_id!=?2
+               AND (dispatch!='not_dispatched' OR reaped=0))",
+            [
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(prior.clone()),
+            ],
+        ) catch { error => fail wrc_db_error(error) }
+        if !other_rows.is_empty() && wrc_flag(other_rows, 0u64, 0u64)? {
+            return .Blocked { reason: WRC_UNSAFE.clone() }
+        }
+    }
+
+    let .Some(ledger) = wrc_authorized(mut db, mission.clone())? else {
+        return .Blocked { reason: WRC_PHASE.clone() }
+    }
+    let .Some(current) = wrc_current_selection(
+        mut db, mission.clone(), build.clone(), attempt_id.clone(),
+    )? else {
+        return .Blocked { reason: WRC_PHASE.clone() }
+    }
+    let effective = wrc_effective_selection(mut db, attempt_id.clone())?
+    let runtime_enabled = wrc_plan_runtime_enabled(
+        mut db, current.selection.configuration.agent_id.clone(),
+    )?
+    if ledger.build != build
+        || !wrc_dependencies(mut db, build.clone(), current.declaration.clone())?
+        || mode != wrc_mode(mut db, build.clone())?
+        || current.selection != effective
+        || !runtime_enabled
+    {
+        return .Blocked { reason: WRC_AUTH.clone() }
+    }
+    let source_rows = db.query_params(
+        "SELECT selection FROM worker_operation_models WHERE operation_id=?1",
+        [bsqlite.OwnedVal.text(prior.clone())],
+    ) catch { error => fail wrc_db_error(error) }
+    if source_rows.is_empty() {
+        return .Blocked { reason: WRC_AUTH.clone() }
+    }
+    let source_raw = wrc_text(source_rows, 0u64, 0u64)?
+    let source = std.json.decode<host_blood.agents.Selection>(source_raw) ?? fail .Store
+    if source != current.selection {
+        return .Blocked { reason: WRC_AUTH.clone() }
+    }
+
+    if timeout {
+        // Blood has no provider-native resume proof boundary. A runtime timeout
+        // is never inferred to be pre-offer from the error code alone.
+        return .Blocked { reason: WRC_PROOF.clone() }
+    }
+    if pristine && wrc_table_exists(mut db, "worker_native_dispatches")? {
+        let native_rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM worker_native_dispatches WHERE attempt_id=?1)",
+            [bsqlite.OwnedVal.text(attempt_id.clone())],
+        ) catch { error => fail wrc_db_error(error) }
+        if !native_rows.is_empty() && wrc_flag(native_rows, 0u64, 0u64)? {
+            return .Blocked { reason: WRC_PROOF.clone() }
+        }
+    }
+
+    let authority = wrc_authority(
+        mut db,
+        build.clone(),
+        attempt_id.clone(),
+        slice.clone(),
+        project.clone(),
+        directory.clone(),
+        branch.clone(),
+        pin.clone(),
+        path.clone(),
+        mode.clone(),
+        ledger.clone(),
+        current.clone(),
+    )?
+    if authority != seal_authority {
+        return .Blocked { reason: WRC_AUTH.clone() }
+    }
+
+    let selection_json = wrc_selection_json(current.selection.clone())
+    let ledger_key = "${ledger.mission}|${ledger.build}|${ledger.revision}|${ledger.specification}"
+    .Ready {
+        job: WrcJob {
+            operation_id: prior.clone(),
+            mission_id: mission,
+            build_id: build,
+            slice_id: slice,
+            project_id: project,
+            attempt_id: attempt_id,
+            generation: generation,
+            round: round,
+            phase_version: state_version,
+            directory: directory,
+            pin: pin,
+            branch: branch,
+            cwd: path,
+            selection_json: selection_json,
+            ledger_key: ledger_key,
+        },
+    }
+}
+
+priv fn wrc_required_skills_available(
+    mut db: bsqlite.Database, mission: str, project: str, slice_id: str,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !wrc_table_exists(mut db, "project_onboarding")? { return true }
+    let projects: Vec<str> = []
+    let seq_builder = slice_id == "builder" && wrc_exists_one(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM orchestration_approvals a
+         JOIN build_authorizations b USING(mission_id,revision)
+         JOIN orchestration_handoffs h USING(build_id)
+         WHERE b.mission_id=?1 AND a.mode='seq' AND h.step_id='builder')",
+        mission.clone(),
+    )?
+    if seq_builder {
+        let rows = db.query_params(
+            "SELECT project_id FROM mission_members WHERE mission_id=?1 ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(mission)],
+        ) catch { error => fail wrc_db_error(error) }
+        for index in 0..rows.len() {
+            projects.push(wrc_text(rows, index, 0u64)?)
+        }
+    } else {
+        projects.push(project.clone())
+    }
+    for member in projects.view_of() {
+        let rows = db.query_params(
+            "SELECT json_extract(document,'$.workflow') FROM project_onboarding
+             WHERE project_id=?1 AND json_extract(document,'$.state')='done'",
+            [bsqlite.OwnedVal.text(member.clone())],
+        ) catch { error => fail wrc_db_error(error) }
+        if rows.is_empty() { continue }
+        let .Some(raw) = wrc_optional_text(rows, 0u64, 0u64)? else { continue }
+        let workflow = std.json.decode<Vec<Vec<WrcWorkflowSelection>>>(raw) ?? return false
+        if workflow.len() < 3u64 { return false }
+        if workflow[2u64].len() > 0u64 { return false }
+    }
+    true
+}
+
+priv fn wrc_confirm_launch(
+    mut db: bsqlite.Database,
+    path: str,
+    job: WrcJob,
+) -> WrcCheck needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    let _ = path
+    if !wrc_required_skills_available(
+        mut db, job.mission_id.clone(), job.project_id.clone(), job.slice_id.clone(),
+    )? {
+        return .Blocked { reason: WRC_AUTH.clone() }
+    }
+    let empty_digest = host_blood.missions.specify.reference_digest("")
+    let seal_rows = db.query_params(
+        "SELECT coalesce(skills,?2)=?3 FROM worker_workspace_seals WHERE operation_id=?1",
+        [
+            bsqlite.OwnedVal.text(job.operation_id.clone()),
+            bsqlite.OwnedVal.text(empty_digest.clone()),
+            bsqlite.OwnedVal.text(empty_digest),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if seal_rows.is_empty() || !wrc_flag(seal_rows, 0u64, 0u64)? {
+        return .Blocked { reason: WRC_AUTH.clone() }
+    }
+    // The Blood Host has no provider scope inspection or normal Lifecycle
+    // Worker scheduler wake. Never report a resumable successor that cannot
+    // be proven isolated and launched.
+    .Blocked { reason: WRC_SCOPE.clone() }
+}
+
+priv fn wrc_workspace_check(
+    mut db: bsqlite.Database, path: str, target: str, prior: str, next: str,
+) -> WrcCheck needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    match wrc_check(mut db, target, prior, next)? {
+        .Stale => .Stale,
+        .Blocked { reason } => .Blocked { reason: reason },
+        .Ready { job } => wrc_confirm_launch(mut db, path, job)?,
+    }
+}
+
+// --- Result helpers ---------------------------------------------------------
+
+priv fn wrc_result(
+    target: WorkspaceRecoveryTarget, outcome: str, reason: Option<str>,
+) -> WorkspaceRecoveryResult {
+    WorkspaceRecoveryResult {
+        scope: target.scope.clone(),
+        mission_id: target.mission_id.clone(),
+        attempt_id: target.attempt_id.clone(),
+        outcome: outcome.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn wrc_row(title: str, mission: str, attempt: str, check: WrcCheck) -> Option<str> {
+    match check {
+        .Stale => .None,
+        .Blocked { reason } => .Some(std.json.encode(WorkspaceRecoveryRow {
+            scope: "worker".clone(),
+            mission_id: mission.clone(),
+            attempt_id: attempt.clone(),
+            title: title.clone(),
+            state: "blocked".clone(),
+            reason: .Some(reason.clone()),
+        })),
+        .Ready { job: _ } => .Some(std.json.encode(WorkspaceRecoveryRow {
+            scope: "worker".clone(),
+            mission_id: mission.clone(),
+            attempt_id: attempt.clone(),
+            title: title.clone(),
+            state: "resumable".clone(),
+            reason: .None,
+        })),
+    }
+}
+
+priv fn wrc_saved_in(
+    mut db: bsqlite.Database, request_id: str, target: WorkspaceRecoveryTarget,
+) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if !workspace_recovery_request_member(
+        mut db, request_id.clone(), target.clone(),
+    )? { fail .Store }
+    let rows = db.query_params(
+        "SELECT attempt_id,outcome,reason FROM workspace_recovery_results
+         WHERE request_id=?1 AND mission_id=?2",
+        [
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(target.mission_id.clone()),
+        ],
+    ) catch { error => fail wrc_db_error(error) }
+    if rows.is_empty() { return .None }
+    let attempt = wrc_text(rows, 0u64, 0u64)?
+    let outcome = wrc_text(rows, 0u64, 1u64)?
+    let reason = wrc_optional_text(rows, 0u64, 2u64)?
+    if attempt != target.attempt_id { fail .Store }
+    let valid = if outcome == "resumed" {
+        reason is .None
+    } else if outcome == "blocked" || outcome == "stale" {
+        match reason {
+            .Some(text) => !text.trim().is_empty(),
+            .None => false,
+        }
+    } else { false }
+    if !valid { fail .Store }
+    .Some(WorkspaceRecoveryResult {
+        scope: target.scope.clone(),
+        mission_id: target.mission_id.clone(),
+        attempt_id: target.attempt_id.clone(),
+        outcome: outcome,
+        reason: reason,
+    })
+}
+
+/// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
+pub fn worker_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = wrc_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(
+        "SELECT t.target,r.operation_id,'Worker · ' || w.slice_id,w.attempt_id,r.generation
+         FROM worker_workspace_targets t JOIN lifecycle_current_workers x USING(build_id,slice_id)
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN worker_control k USING(attempt_id) JOIN worker_runs r USING(attempt_id)
+         WHERE w.state IN ('interrupted','paused','needs_attention','failed') AND k.intent IS NULL
+           AND coalesce(w.error_code,'') NOT IN ('user_cancelled','replaced','retired')
+         ORDER BY t.target",
+    ) catch { error => fail wrc_db_error(error) }
+    let out: Vec<WorkspaceRecoveryCandidate> = []
+    for index in 0..rows.len() {
+        let mission_id = wrc_text(rows, index, 0u64)?
+        let attempt_id = wrc_text(rows, index, 1u64)?
+        let title = wrc_text(rows, index, 2u64)?
+        let worker_attempt = wrc_text(rows, index, 3u64)?
+        let generation = wrc_u64(rows, index, 4u64)?
+        if !recovery_wire_uuid(mission_id.clone()) || !recovery_wire_uuid(attempt_id.clone()) {
+            continue
+        }
+        if wrc_exists_one(
+            mut db,
+            "SELECT EXISTS(SELECT 1 FROM worker_user_pauses WHERE attempt_id=?1)",
+            worker_attempt.clone(),
+        )? { continue }
+        let newer = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=?1 AND generation>?2)",
+            [
+                bsqlite.OwnedVal.text(worker_attempt.clone()),
+                bsqlite.OwnedVal.Int(generation.to_i64()),
+            ],
+        ) catch { error => fail wrc_db_error(error) }
+        if !newer.is_empty() && wrc_flag(newer, 0u64, 0u64)? { continue }
+        out.push(WorkspaceRecoveryCandidate {
+            mission_id: mission_id,
+            attempt_id: attempt_id,
+            title: title,
+        })
+    }
+    out
+}
+
+/// List Worker recovery rows with the same stale-filtering and blocker
+/// precedence as the reference Host.
+pub fn list_worker_workspace_recovery(path: str) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { WorkspaceRecoveryError } {
+    let candidates = worker_workspace_recovery_candidates(path.clone())?
+    let out: Vec<str> = []
+    let db = wrc_open(path.clone(), false)?
+    defer bsqlite.Database.close(move db)
+    for candidate in candidates.view_of() {
+        let next_uuid = std.Uuid.v4() ?? fail .Store
+        let next = std.Uuid.text(next_uuid)
+        let check = wrc_workspace_check(
+            mut db,
+            path.clone(),
+            candidate.mission_id.clone(),
+            candidate.attempt_id.clone(),
+            next,
+        )?
+        let row = wrc_row(
+            candidate.title.clone(),
+            candidate.mission_id.clone(),
+            candidate.attempt_id.clone(),
+            check,
+        )
+        match row {
+            .Some(encoded) => out.push(encoded),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Resume one exact Worker recovery target. A durable receipt is returned
+/// without another role effect, including when another writer committed it
+/// between the preflight observation and the immediate writer transaction.
+pub fn resume_worker_workspace_recovery(
+    path: str,
+    request_id: str,
+    target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { WorkspaceRecoveryError } {
+    if target.scope != "worker"
+        || !wrc_canonical_uuid(request_id.clone())
+        || !wrc_canonical_uuid(target.mission_id.clone())
+        || !wrc_canonical_uuid(target.attempt_id.clone())
+    { fail .Store }
+
+    let pre = wrc_open(path.clone(), false)?
+    defer bsqlite.Database.close(move pre)
+    if !workspace_recovery_request_member(
+        mut pre, request_id.clone(), target.clone(),
+    )? { fail .Store }
+    let existing = wrc_saved_in(mut pre, request_id.clone(), target.clone())?
+    if existing is .Some(saved) { return saved }
+
+    let next_uuid = std.Uuid.v4() ?? fail .Store
+    let next = std.Uuid.text(next_uuid)
+    let observed = wrc_workspace_check(
+        mut pre,
+        path.clone(),
+        target.mission_id.clone(),
+        target.attempt_id.clone(),
+        next.clone(),
+    )?
+    let db = wrc_open(path.clone(), true)?
+    defer bsqlite.Database.close(move db)
+    let saved_or_new = db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
+            if !workspace_recovery_request_member(
+                mut tx, request_id.clone(), target.clone(),
+            )? { fail WorkspaceRecoveryError.Store }
+            let raced = wrc_saved_in(mut tx, request_id.clone(), target.clone())?
+            if raced is .Some(saved) { return saved }
+            let current = wrc_workspace_check(
+                mut tx,
+                path.clone(),
+                target.mission_id.clone(),
+                target.attempt_id.clone(),
+                next.clone(),
+            )?
+            let result = match (current, observed) {
+                (.Stale, _) | (_, .Stale) => wrc_result(
+                    target.clone(), "stale", .Some(WRC_STALE.clone()),
+                ),
+                (.Blocked { reason }, _) => wrc_result(
+                    target.clone(), "blocked", .Some(reason.clone()),
+                ),
+                (_, .Blocked { reason }) => wrc_result(
+                    target.clone(), "blocked", .Some(reason.clone()),
+                ),
+                (.Ready { job: now }, .Ready { job: old }) => if wrc_same_job(now, old) {
+                    wrc_result(
+                        target.clone(), "blocked", .Some(WRC_SCOPE.clone()),
+                    )
+                } else {
+                    wrc_result(
+                        target.clone(), "stale", .Some(WRC_STALE.clone()),
+                    )
+                },
+            }
+            insert_workspace_recovery_result(
+                mut tx, request_id.clone(), target.clone(), result.clone(),
+            ) catch {
+                WorkspaceRecoveryError.Conflict => fail WorkspaceRecoveryError.Store,
+                _ => fail WorkspaceRecoveryError.Store,
+            }
+            result
+        }) catch {
+            WorkspaceRecoveryError.Store => fail .Store,
+            WorkspaceRecoveryError.Invalid => fail .Invalid,
+            WorkspaceRecoveryError.Conflict => fail .Conflict,
+            error => fail wrc_db_error(error),
+        }
+    saved_or_new
+}

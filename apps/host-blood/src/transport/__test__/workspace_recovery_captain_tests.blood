@@ -1,0 +1,496 @@
+namespace host_blood
+
+// Focused Captain workspace recovery checks: candidate precedence, stale
+// targets, durable replay, authority rechecks and no successor on ambiguity.
+
+priv const CPT_REQUEST: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CPT_REQUEST_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const CPT_REQUEST_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CPT_LOGICAL: str = "11111111-1111-4111-8111-111111111111"
+priv const CPT_MISSION: str = "22222222-2222-4222-8222-222222222222"
+priv const CPT_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const CPT_OTHER: str = "44444444-4444-4444-8444-444444444444"
+priv const CPT_PROOF: str =
+    "{\"runtime\":\"pi:captain:v1:stamp\",\"salt\":\"salt\",\"profile\":\"profile\"}"
+priv const CPT_SELECTION: str =
+    "{\"configuration\":{\"agent_id\":\"pi\",\"model\":\"fixture/model\",\"options\":{}},\"profile_id\":null}"
+
+priv const CPT_SCHEMA: str = """
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL DEFAULT '',
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT
+);
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    error_project_id TEXT
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY,
+    selection_json TEXT NOT NULL,
+    configured INTEGER NOT NULL DEFAULT 1,
+    explicit INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE captain_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    mission_id TEXT NOT NULL UNIQUE,
+    permission_mode TEXT NOT NULL DEFAULT 'accept_edits'
+);
+CREATE TABLE captain_attempts (
+    logical_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL UNIQUE,
+    prior_proof TEXT,
+    proof TEXT,
+    registry_revision TEXT,
+    inputs_revision TEXT,
+    position TEXT,
+    prior_state TEXT,
+    delivery TEXT,
+    checkpoint_revision TEXT,
+    handoffs TEXT NOT NULL DEFAULT '[]',
+    project_ids TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE captain_handoff_reservations (
+    notification_id TEXT PRIMARY KEY,
+    logical_id TEXT NOT NULL
+);
+CREATE TABLE project_onboarding_notifications (
+    notification_id TEXT PRIMARY KEY,
+    delivered_ms INTEGER
+);
+CREATE TABLE toolkit_plan_decisions (
+    request_id TEXT PRIMARY KEY,
+    proposal TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE mission_preparations (
+    request_id TEXT PRIMARY KEY
+);
+CREATE TABLE codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL
+);
+CREATE TABLE conversation_tool_calls (
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY(scope,turn_id,ordinal)
+);
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL
+);
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY,
+    targets TEXT NOT NULL
+);
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL REFERENCES workspace_recovery_requests(request_id),
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')),
+    reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+);
+"""
+
+priv struct CptAuth {
+    pub selection: bool,
+    pub revision: Option<str>,
+    pub inputs: bool,
+    pub pi: bool,
+    pub continuation: bool,
+}
+
+priv fn cpt_state() -> std.sync.Shared<std.sync.Mutex<CptAuth>> {
+    std.sync.Shared.new_mutex(CptAuth {
+        selection: false,
+        revision: .None,
+        inputs: false,
+        pi: false,
+        continuation: false,
+    })
+}
+
+priv fn cpt_set(
+    cell: view std.sync.Shared<std.sync.Mutex<CptAuth>>, selection: bool,
+    revision: Option<str>, inputs: bool, pi: bool, continuation: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => {
+        state.selection = selection
+        state.revision = revision.clone()
+        state.inputs = inputs
+        state.pi = pi
+        state.continuation = continuation
+    }}
+}
+
+priv layer CptAuthority(
+    cell: view std.sync.Shared<std.sync.Mutex<CptAuth>>,
+): CaptainRecoveryAuthority {
+    fn selection_available(
+        _path: str, _selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        std.sync.Shared.with_mutex(cell) { state => state.selection }
+    }
+
+    fn registry_revision(_path: str, _logical_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex(cell) { state => state.revision.clone() }
+    }
+
+    fn inputs_current(_path: str, _logical_id: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.inputs }
+    }
+
+    fn pi_witness_current(_witness_json: str, _selection_json: str) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.pi }
+    }
+
+    fn continuation_available() -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.continuation }
+    }
+}
+
+priv fn cpt_exec(path: str, sql: str) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn cpt_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn cpt_text(path: str, sql: str) -> Option<str> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn cpt_int(path: str, sql: str) -> i64 needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return -1i64 }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn cpt_fixture(dir: std.test.TempDir) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, std.sys.IoError } {
+    let path = dir.join("host.sqlite3")?
+    cpt_exec(path.clone(), CPT_SCHEMA)?
+    cpt_exec(
+        path.clone(),
+        "INSERT INTO captain_identity(singleton,mission_id) VALUES(1,'${CPT_MISSION}');
+         INSERT INTO plan_turns(sequence,request_id,status,user_text,error_code)
+           VALUES(1,'${CPT_LOGICAL}','interrupted','hello','host_interrupted');
+         INSERT INTO captain_attempts(logical_id,attempt_id,proof,registry_revision)
+           VALUES('${CPT_LOGICAL}','${CPT_ATTEMPT}','${CPT_PROOF}','rev-1');
+         INSERT INTO plan_answer_selections(request_id,selection_json,configured)
+           VALUES('${CPT_LOGICAL}','${CPT_SELECTION}',1);
+         INSERT INTO explorations(exploration_id,request_id,status,error_code)
+           VALUES('${CPT_OTHER}','${CPT_LOGICAL}','interrupted','host_interrupted');",
+    )?
+    path
+}
+
+priv fn cpt_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: "captain".clone(),
+        mission_id: mission.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn cpt_claim(path: str, request: str, target: WorkspaceRecoveryTarget) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let items: Vec<WorkspaceRecoveryTarget> = [target.clone()]
+    let targets = std.json.encode(items)
+    cpt_params(
+        path.clone(),
+        "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(request),
+            bsqlite.OwnedVal.text(targets),
+        ],
+    )?
+}
+
+priv fn cpt_row_reason(encoded: str) -> Option<str> {
+    let row = std.json.decode<WorkspaceRecoveryRow>(encoded) ?? return .None
+    row.reason
+}
+
+test "captain list preserves blocker precedence and fails closed" {
+    let cell = cpt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        CptAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("captain-list")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = cpt_fixture(dir)?
+
+        // Missing selection outranks absent proof.
+        cpt_exec(path.clone(), "DELETE FROM plan_answer_selections")?
+        cpt_exec(path.clone(), "UPDATE captain_attempts SET proof=NULL")?
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert rows.len() == 1u64
+        let row = std.json.decode<WorkspaceRecoveryRow>(rows[0u64])?
+        assert row.state == "blocked"
+        assert row.reason == .Some("This older Captain turn has no verified selection.".clone())
+
+        // Non-Pi runtime outranks proof and effects.
+        cpt_exec(
+            path.clone(),
+            "UPDATE captain_attempts SET proof=NULL;
+             INSERT INTO plan_answer_selections(request_id,selection_json,configured)
+             VALUES('${CPT_LOGICAL}','{\"configuration\":{\"agent_id\":\"codex\",\"options\":{}},\"profile_id\":null}',1)",
+        )?
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("This runtime has no verified Captain recovery boundary.".clone())
+
+        // Auth failure outranks proof absence.
+        cpt_exec(
+            path.clone(),
+            "UPDATE captain_attempts SET proof='${CPT_PROOF}';
+             UPDATE plan_answer_selections SET selection_json='${CPT_SELECTION}';
+             UPDATE plan_turns SET error_code='harness_auth_required'",
+        )?
+        cpt_set(cell, false, .None, false, false, false)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("Check the original provider sign-in.".clone())
+
+        // Missing proof and recorded effects both stay blocked as unknown.
+        cpt_exec(path.clone(), "UPDATE plan_turns SET error_code='host_interrupted'; UPDATE captain_attempts SET proof=NULL")?
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("The prompt or a tool may already have run. Review Captain before sending a new message.".clone())
+        cpt_exec(path.clone(), "UPDATE captain_attempts SET proof='${CPT_PROOF}'")?
+        cpt_exec(path.clone(), "INSERT INTO codemode_runs(script_id,scope,turn_id) VALUES('run-1','plan','${CPT_ATTEMPT}')")?
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("The prompt or a tool may already have run. Review Captain before sending a new message.".clone())
+        cpt_exec(path.clone(), "DELETE FROM codemode_runs")?
+
+        // Then selection, scope, Pi identity, pinned input and missing boundary.
+        cpt_set(cell, false, .Some("rev-1".clone()), true, true, true)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("The frozen model or profile is unavailable.".clone())
+        cpt_set(cell, true, .None, true, true, true)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("The Project scope or checkout changed.".clone())
+        cpt_set(cell, true, .Some("rev-1".clone()), true, false, true)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("The original Pi runtime or account changed.".clone())
+        cpt_set(cell, true, .Some("rev-1".clone()), false, true, true)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        assert cpt_row_reason(rows[0u64]) == .Some("The checkout, pinned input, or workflow changed.".clone())
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, false)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        let blocked = std.json.decode<WorkspaceRecoveryRow>(rows[0u64])?
+        assert blocked.state == "blocked"
+        assert blocked.reason == .Some("The native Pi continuation boundary is unavailable in this Host.".clone())
+
+        // A fully injected authority can still be listed as resumable, while
+        // a completed latest turn or non-canonical attempt is omitted.
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, true)
+        let rows = list_captain_workspace_recovery(path.clone())?
+        let ready = std.json.decode<WorkspaceRecoveryRow>(rows[0u64])?
+        assert ready.state == "resumable"
+        assert ready.reason is .None
+        assert ready.mission_id == CPT_MISSION
+        assert ready.attempt_id == CPT_ATTEMPT
+        assert ready.title == "Captain"
+        cpt_exec(path.clone(), "UPDATE plan_turns SET status='completed'")?
+        assert list_captain_workspace_recovery(path.clone())?.len() == 0u64
+        cpt_exec(path.clone(), "UPDATE plan_turns SET status='failed', error_code='harness_failed'")?
+        cpt_exec(path.clone(), "UPDATE captain_attempts SET attempt_id='AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'")?
+        assert list_captain_workspace_recovery(path.clone())?.len() == 0u64
+    }
+}
+
+test "captain resume blocks ambiguous effects and keeps durable replay" {
+    let cell = cpt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        CptAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("captain-resume-blocked")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = cpt_fixture(dir)?
+        let target = cpt_target(CPT_MISSION.clone(), CPT_ATTEMPT.clone())
+        cpt_claim(path.clone(), CPT_REQUEST.clone(), target.clone())?
+        cpt_exec(path.clone(), "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal) VALUES('plan','${CPT_ATTEMPT}',1)")?
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, true)
+        let first = resume_captain_workspace_recovery(path.clone(), CPT_REQUEST.clone(), target.clone())?
+        assert first.outcome == "blocked"
+        assert first.reason == .Some("The prompt or a tool may already have run. Review Captain before sending a new message.".clone())
+        assert cpt_text(path.clone(), "SELECT attempt_id FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_ATTEMPT.clone())
+        assert cpt_text(path.clone(), "SELECT proof FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_PROOF.clone())
+        assert cpt_text(path.clone(), "SELECT status FROM plan_turns WHERE request_id='${CPT_LOGICAL}'")? == .Some("interrupted".clone())
+        assert cpt_text(path.clone(), "SELECT status FROM explorations WHERE request_id='${CPT_LOGICAL}'")? == .Some("interrupted".clone())
+        assert cpt_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${CPT_REQUEST}'")? == 1i64
+        let replay = resume_captain_workspace_recovery(path.clone(), CPT_REQUEST.clone(), target.clone())?
+        assert std.json.encode(replay) == std.json.encode(first)
+        assert cpt_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${CPT_REQUEST}'")? == 1i64
+        assert cpt_text(path.clone(), "SELECT attempt_id FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_ATTEMPT.clone())
+    }
+}
+
+test "captain resume handles stale targets, races and live boundary" {
+    let cell = cpt_state()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        CptAuthority(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("captain-resume-races")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = cpt_fixture(dir)?
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, false)
+
+        // A stale attempt and a foreign target stay recorded without launch.
+        let stale = cpt_target(CPT_MISSION.clone(), CPT_OTHER.clone())
+        cpt_claim(path.clone(), CPT_REQUEST.clone(), stale.clone())?
+        let stale_receipt = resume_captain_workspace_recovery(path.clone(), CPT_REQUEST.clone(), stale.clone())?
+        assert stale_receipt.outcome == "stale"
+        assert stale_receipt.reason == .Some("This is no longer the current Captain attempt.".clone())
+        assert stale_receipt.attempt_id == CPT_OTHER
+        assert cpt_text(path.clone(), "SELECT attempt_id FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_ATTEMPT.clone())
+
+        let foreign = cpt_target(CPT_OTHER.clone(), CPT_OTHER.clone())
+        let foreign_refused = try {
+            let _ = resume_captain_workspace_recovery(path.clone(), CPT_REQUEST.clone(), foreign)?
+            false
+        } catch {
+            WorkspaceRecoveryError.Store => true,
+            _ => false,
+        }
+        assert foreign_refused
+
+        // Durable result wins over a changed authority on replay.
+        let good = cpt_target(CPT_MISSION.clone(), CPT_ATTEMPT.clone())
+        cpt_claim(path.clone(), CPT_REQUEST_B.clone(), good.clone())?
+        cpt_params(
+            path.clone(),
+            "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
+             VALUES(?1,?2,?3,'stale',?4)",
+            [
+                bsqlite.OwnedVal.text(CPT_REQUEST_B.clone()),
+                bsqlite.OwnedVal.text(CPT_MISSION.clone()),
+                bsqlite.OwnedVal.text(CPT_ATTEMPT.clone()),
+                bsqlite.OwnedVal.text("Already settled.".clone()),
+            ],
+        )?
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, true)
+        let stored = resume_captain_workspace_recovery(path.clone(), CPT_REQUEST_B.clone(), good.clone())?
+        assert stored.outcome == "stale"
+        assert stored.reason == .Some("Already settled.".clone())
+
+        // Matching proof and authority still stay blocked without the native
+        // continuation boundary; no successor row or running turn is written.
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, false)
+        cpt_claim(path.clone(), CPT_REQUEST_C.clone(), good.clone())?
+        let boundary = resume_captain_workspace_recovery(path.clone(), CPT_REQUEST_C.clone(), good.clone())?
+        assert boundary.outcome == "blocked"
+        assert boundary.reason == .Some("The native Pi continuation boundary is unavailable in this Host.".clone())
+        assert cpt_text(path.clone(), "SELECT attempt_id FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_ATTEMPT.clone())
+        assert cpt_text(path.clone(), "SELECT proof FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_PROOF.clone())
+        assert cpt_text(path.clone(), "SELECT status FROM plan_turns WHERE request_id='${CPT_LOGICAL}'")? == .Some("interrupted".clone())
+
+        // With a normal scheduler boundary injected, the exact Rust transition
+        // commits once; a replay returns the old-attempt receipt without a
+        // second successor.
+        let resumed_target = cpt_target(CPT_MISSION.clone(), CPT_ATTEMPT.clone())
+        let next_request = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        cpt_claim(path.clone(), next_request.clone(), resumed_target.clone())?
+        cpt_set(cell, true, .Some("rev-1".clone()), true, true, true)
+        let resumed = resume_captain_workspace_recovery(path.clone(), next_request.clone(), resumed_target.clone())?
+        assert resumed.outcome == "resumed"
+        assert resumed.reason is .None
+        assert resumed.attempt_id == CPT_ATTEMPT
+        let next_attempt = cpt_text(path.clone(), "SELECT attempt_id FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? ?? ""
+        assert next_attempt != CPT_ATTEMPT
+        assert next_attempt != CPT_LOGICAL
+        assert cpt_text(path.clone(), "SELECT prior_proof FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(CPT_PROOF.clone())
+        assert cpt_text(path.clone(), "SELECT proof FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? is .None
+        assert cpt_text(path.clone(), "SELECT status FROM plan_turns WHERE request_id='${CPT_LOGICAL}'")? == .Some("running".clone())
+        assert cpt_text(path.clone(), "SELECT status FROM explorations WHERE request_id='${CPT_LOGICAL}'")? == .Some("running".clone())
+        let replay = resume_captain_workspace_recovery(path.clone(), next_request, resumed_target)?
+        assert std.json.encode(replay) == std.json.encode(resumed)
+        assert cpt_text(path.clone(), "SELECT attempt_id FROM captain_attempts WHERE logical_id='${CPT_LOGICAL}'")? == .Some(next_attempt)
+        assert cpt_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE mission_id='${CPT_MISSION}' AND outcome='resumed'")? == 1i64
+    }
+}
+
+priv layer CptSelections: host_blood.agents.Selections {
+    fn resolve(
+        _role: host_blood.agents.AgentRole,
+        requested: Option<host_blood.agents.Selection>,
+        _fallback: Option<host_blood.agents.Selection>,
+    ) -> host_blood.agents.Selection fails { host_blood.agents.ConfigError } {
+        match requested {
+            .Some(selection) => selection.clone(),
+            .None => fail .AgentUnavailable,
+        }
+    }
+}
+
+priv layer CptPiIdentity: host_blood.agents.PiIdentityResolver {
+    fn resolve(
+        _role: str, _model: Option<str>, _salt: str,
+    ) -> host_blood.agents.PiCurrentIdentity fails { host_blood.agents.PiWitnessError } {
+        host_blood.agents.PiCurrentIdentity {
+            runtime: "stamp".clone(),
+            profile: "profile".clone(),
+        }
+    }
+}
+
+test "captain local authority uses selection and Pi identity checks" {
+    provide {
+        CptSelections, CptPiIdentity, std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc,
+    } {
+        provide { CaptainRecoveryAuthority.Local } {
+            assert CaptainRecoveryAuthority.selection_available("unused", CPT_SELECTION.clone())?
+            assert CaptainRecoveryAuthority.pi_witness_current(CPT_PROOF.clone(), CPT_SELECTION.clone())
+            assert !CaptainRecoveryAuthority.pi_witness_current(
+                "{\"runtime\":\"pi:leader:v1:stamp\",\"salt\":\"salt\",\"profile\":\"profile\"}".clone(),
+                CPT_SELECTION.clone(),
+            )
+            assert CaptainRecoveryAuthority.registry_revision("unused", CPT_LOGICAL.clone()) is .None
+            assert !CaptainRecoveryAuthority.inputs_current("unused", CPT_LOGICAL.clone())
+            assert !CaptainRecoveryAuthority.continuation_available()
+        }
+    }
+}

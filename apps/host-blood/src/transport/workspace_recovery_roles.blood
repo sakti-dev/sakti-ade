@@ -1,0 +1,68 @@
+namespace host_blood
+
+/// Compose the callback implementations over one Host database. Assessment
+/// has no installed owner yet, so it has no discovery rows and rejects a
+/// direct claim just as Rust does before assessment owner registration.
+pub layer WorkspaceRecoveryRoles.Sqlite(path: str): WorkspaceRecoveryRoles needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+    OnboardingRecoveryAuthority, CaptainRecoveryAuthority, LeaderRecoveryAuthority,
+    SubagentRecoveryAuthority,
+} {
+    fn list(scope: str) -> Vec<str> fails { WorkspaceRecoveryError } {
+        match scope {
+            "onboarding" => list_onboarding_workspace_recovery(path.clone())?,
+            "captain" => list_captain_workspace_recovery(path.clone())?,
+            "leader" => list_leader_workspace_recovery(path.clone())?,
+            "worker" => list_worker_workspace_recovery(path.clone())?,
+            "verify" => list_verify_workspace_recovery(path.clone())?,
+            "subagent" => list_subagent_workspace_recovery(path.clone())?,
+            "assessment" => [],
+            _ => fail .Invalid,
+        }
+    }
+
+    fn resume(db_path: str, request_id: str, target: WorkspaceRecoveryTarget) -> WorkspaceRecoveryResult fails { WorkspaceRecoveryError } {
+        if db_path != path { fail .Store }
+        let scope = target.scope.clone()
+        match scope {
+            "onboarding" => resume_onboarding_workspace_recovery(db_path, request_id, target)?,
+            "captain" => resume_captain_workspace_recovery(db_path, request_id, target)?,
+            "leader" => resume_leader_workspace_recovery(db_path, request_id, target)?,
+            "worker" => resume_worker_workspace_recovery(db_path, request_id, target)?,
+            "verify" => resume_verify_workspace_recovery(db_path, request_id, target)?,
+            "subagent" => resume_subagent_workspace_recovery(db_path, request_id, target)?,
+            "assessment" => fail .Store,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+priv fn live_workspace_recovery_route(
+    route: IrohRoute, text: str,
+) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc,
+} {
+    if route.path != "/v1/workspace/recovery"
+        && route.path != "/v1/workspace/recovery/resume-all" {
+        return .None
+    }
+    let path = wr_db_path() ?? return .Some(workspace_recovery_error_reply(.Store))
+    let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return .Some(workspace_recovery_error_reply(.Store))
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+    provide {
+        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.agents.Profiles.Sqlite(path),
+        host_blood.agents.Preferences.Sqlite(path),
+        host_blood.agents.Selections.Live,
+        host_blood.agents.Vibe(program, ["acp"], cwd),
+        host_blood.agents.PiIdentity.Local(root),
+        OnboardingRecoveryAuthority.Local,
+        CaptainRecoveryAuthority.Local,
+        LeaderRecoveryAuthority.Local,
+        SubagentRecoveryAuthority.Local,
+        WorkspaceRecoveryRoles.Sqlite(path),
+    } {
+        workspace_recovery_route_at(path, route, text)
+    }
+}

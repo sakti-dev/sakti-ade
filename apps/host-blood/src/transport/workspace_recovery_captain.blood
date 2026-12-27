@@ -1,0 +1,443 @@
+namespace host_blood
+
+/// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
+pub fn captain_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    workspace_recovery_candidate_rows(path, "SELECT i.mission_id,coalesce(a.attempt_id,t.request_id),'Captain'
+     FROM plan_turns t CROSS JOIN captain_identity i
+     LEFT JOIN captain_attempts a ON a.logical_id=t.request_id
+     WHERE i.singleton=1 AND t.sequence=(SELECT max(sequence) FROM plan_turns)
+       AND t.status IN ('interrupted','failed')")?
+}
+
+/// Exact Rust blocker text for Captain recovery.
+priv const CAPTAIN_NO_SELECTION: str =
+    "This older Captain turn has no verified selection."
+priv const CAPTAIN_UNKNOWN: str =
+    "The prompt or a tool may already have run. Review Captain before sending a new message."
+priv const CAPTAIN_RUNTIME: str =
+    "This runtime has no verified Captain recovery boundary."
+priv const CAPTAIN_AUTH: str = "Check the original provider sign-in."
+priv const CAPTAIN_SELECTION: str = "The frozen model or profile is unavailable."
+priv const CAPTAIN_SCOPE: str = "The Project scope or checkout changed."
+priv const CAPTAIN_PI: str = "The original Pi runtime or account changed."
+priv const CAPTAIN_PINNED: str = "The checkout, pinned input, or workflow changed."
+priv const CAPTAIN_STALE: str = "This is no longer the current Captain attempt."
+
+/// The Blood Host has no durable mount-registry / pinned-input revision
+/// authority or native Pi continuation launcher yet. A matched witness is
+/// never treated as launch authority; the missing boundary stays blocked.
+priv const CAPTAIN_BOUNDARY: str =
+    "The native Pi continuation boundary is unavailable in this Host."
+
+/// Host authority outside the Captain tables. Production `.Local` wires the
+/// available catalog/profile/Pi identity checks and fails closed where the
+/// registry, inputs fingerprint or native Pi scheduler boundary is missing.
+/// Focused tests supply a deterministic fake for every branch.
+pub service CaptainRecoveryAuthority {
+    /// Current catalog/profile/runtime availability for the saved selection.
+    fn selection_available(path: str, selection_json: str) -> bool fails { WorkspaceRecoveryError }
+    /// Current mount-registry revision, or `.None` when that authority is absent.
+    fn registry_revision(path: str, logical_id: str) -> Option<str>
+    /// Whether the current pinned inputs and workflow fingerprint still match.
+    fn inputs_current(path: str, logical_id: str) -> bool
+    /// Validate the saved Pi pre-offer witness against current local identity.
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool
+    /// True only when the normal scheduler seam can launch the exact runtime.
+    fn continuation_available() -> bool
+}
+
+/// Production checks that exist in the Blood Host. Registry/input revision
+/// authority and the native Pi launcher remain unavailable, so live
+/// continuation stays explicitly blocked.
+pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
+    host_blood.agents.Selections, host_blood.agents.PiIdentityResolver,
+} {
+    fn selection_available(
+        _path: str, selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let resolved = try {
+            host_blood.agents.Selections.resolve(.Plan, .Some(selection.clone()), .None)?
+        } catch {
+            host_blood.agents.ConfigError.StoreUnavailable => fail .Store,
+            _ => return false,
+        }
+        let _ = resolved
+        true
+    }
+
+    fn registry_revision(_path: str, _logical_id: str) -> Option<str> {
+        .None
+    }
+
+    fn inputs_current(_path: str, _logical_id: str) -> bool {
+        false
+    }
+
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
+        match try {
+            host_blood.agents.validate_pi_pre_offer(witness_json, selection_json, "captain")?
+        } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn continuation_available() -> bool {
+        host_blood.agents.pi_native_launcher_available()
+    }
+}
+
+/// Fail-closed authority for callers that have not wired agent or Pi layers.
+pub layer CaptainRecoveryAuthority.FailClosed: CaptainRecoveryAuthority {
+    fn selection_available(
+        _path: str, _selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        false
+    }
+
+    fn registry_revision(_path: str, _logical_id: str) -> Option<str> {
+        .None
+    }
+
+    fn inputs_current(_path: str, _logical_id: str) -> bool {
+        false
+    }
+
+    fn pi_witness_current(_witness_json: str, _selection_json: str) -> bool {
+        false
+    }
+
+    fn continuation_available() -> bool {
+        false
+    }
+}
+
+priv const CAPTAIN_CANDIDATE_SQL: str =
+    "SELECT t.request_id,coalesce(a.attempt_id,t.request_id)
+     FROM plan_turns t LEFT JOIN captain_attempts a ON a.logical_id=t.request_id
+     WHERE t.sequence=(SELECT max(sequence) FROM plan_turns)
+       AND t.status IN ('interrupted','failed')"
+
+priv const CAPTAIN_BLOCKER_SQL: str =
+    "SELECT s.selection_json,a.proof,a.registry_revision,t.error_code
+     FROM plan_turns t
+     LEFT JOIN plan_answer_selections s ON s.request_id=t.request_id
+     LEFT JOIN captain_attempts a ON a.logical_id=t.request_id
+     WHERE t.request_id=?1"
+
+priv const CAPTAIN_EFFECTS_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=?1 AND assistant_text<>'')
+       OR EXISTS(SELECT 1 FROM project_onboarding_notifications n
+            JOIN captain_handoff_reservations h USING(notification_id)
+            WHERE h.logical_id=?1 AND n.delivered_ms IS NOT NULL)
+       OR EXISTS(SELECT 1 FROM toolkit_plan_decisions WHERE request_id=?1)
+       OR EXISTS(SELECT 1 FROM mission_preparations WHERE request_id=?1)
+       OR EXISTS(SELECT 1 FROM codemode_runs WHERE scope='plan'
+            AND turn_id IN (?1,(SELECT attempt_id FROM captain_attempts WHERE logical_id=?1)))
+       OR EXISTS(SELECT 1 FROM conversation_tool_calls WHERE scope='plan'
+            AND turn_id IN (?1,(SELECT attempt_id FROM captain_attempts WHERE logical_id=?1)))
+       OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='plan'
+            AND turn_id IN (?1,(SELECT attempt_id FROM captain_attempts WHERE logical_id=?1)))"
+
+priv fn cp_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = try {
+        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    } catch {
+        _ => fail .Store,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn cp_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> str fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.clone()
+}
+
+priv fn cp_optional_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> Option<str> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.clone())
+}
+
+priv fn cp_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+    if rows.is_empty() { fail .Store }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let value = cell.as_i64() ?? fail .Store
+    value != 0i64
+}
+
+/// Canonical lowercase UUIDv4, matching Rust's Captain attempt check.
+priv fn cp_uuid(value: str) -> bool {
+    if !host_blood.missions.specify.valid_uuid(value) { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte >= 65 && byte <= 70 { return false }
+    }
+    true
+}
+
+priv fn cp_candidate(mut db: bsqlite.Database) -> Option<(str, str)> needs {
+    std.sys.Fs,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query(CAPTAIN_CANDIDATE_SQL) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let logical = cp_text_cell(rows, 0u64, 0u64)?
+    let attempt = cp_text_cell(rows, 0u64, 1u64)?
+    .Some((logical, attempt))
+}
+
+priv fn cp_mission(mut db: bsqlite.Database) -> str needs {
+    std.sys.Fs,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query("SELECT mission_id FROM captain_identity WHERE singleton=1") catch {
+        _ => fail .Store,
+    }
+    if rows.is_empty() { fail .Store }
+    cp_text_cell(rows, 0u64, 0u64)?
+}
+
+priv fn cp_effects(mut db: bsqlite.Database, logical: str) -> bool needs {
+    std.sys.Fs,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(CAPTAIN_EFFECTS_SQL, [
+        bsqlite.OwnedVal.text(logical),
+    ]) catch { _ => fail .Store }
+    cp_flag(rows)?
+}
+
+/// Role-specific blocker evaluation in Rust's exact precedence order.
+priv fn cp_blocker(
+    mut db: bsqlite.Database, path: str, logical: str,
+) -> Option<str> needs {
+    std.sys.Fs, CaptainRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let rows = db.query_params(CAPTAIN_BLOCKER_SQL, [
+        bsqlite.OwnedVal.text(logical.clone()),
+    ]) catch { _ => fail .Store }
+    if rows.is_empty() { fail .Store }
+    let selection_json = cp_optional_text_cell(rows, 0u64, 0u64)?
+    let proof = cp_optional_text_cell(rows, 0u64, 1u64)?
+    let registry_revision = cp_optional_text_cell(rows, 0u64, 2u64)?
+    let error_code = cp_optional_text_cell(rows, 0u64, 3u64)?
+    let .Some(selection_json) = selection_json else {
+        return .Some(CAPTAIN_NO_SELECTION.clone())
+    }
+    let selection = std.json.decode<host_blood.agents.Selection>(selection_json.clone()) ?? fail .Store
+    if selection.configuration.agent_id != "pi" {
+        return .Some(CAPTAIN_RUNTIME.clone())
+    }
+    if error_code == .Some("harness_auth_required".clone()) {
+        return .Some(CAPTAIN_AUTH.clone())
+    }
+    if proof.is_none() || cp_effects(mut db, logical.clone())? {
+        return .Some(CAPTAIN_UNKNOWN.clone())
+    }
+    let available = CaptainRecoveryAuthority.selection_available(
+        path.clone(), selection_json.clone(),
+    )?
+    if !available { return .Some(CAPTAIN_SELECTION.clone()) }
+    let current = CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone())
+    let registry_matches = match current {
+        .Some(now) => match registry_revision {
+            .Some(saved) => now == saved,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !registry_matches { return .Some(CAPTAIN_SCOPE.clone()) }
+    let .Some(proof_json) = proof else {
+        return .Some(CAPTAIN_UNKNOWN.clone())
+    }
+    if !CaptainRecoveryAuthority.pi_witness_current(proof_json, selection_json) {
+        return .Some(CAPTAIN_PI.clone())
+    }
+    .None
+}
+
+/// Return encoded raw public rows for the current interrupted or failed
+/// Captain attempt. The returned JSON objects satisfy the shared `valid_row`
+/// check when the shared layer decodes them.
+pub fn list_captain_workspace_recovery(
+    path: str,
+) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock, CaptainRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let db = cp_open(path.clone(), false)?
+    defer bsqlite.Database.close(move db)
+    let .Some((logical, attempt)) = cp_candidate(mut db)? else { return [] }
+    if !cp_uuid(attempt.clone()) { return [] }
+    let mission = cp_mission(mut db)?
+    let reason: Option<str> = cp_blocker(mut db, path.clone(), logical.clone())?
+    // Discovery is advisory. Keep authority inspection outside a write lock and
+    // recheck the candidate before publishing a row.
+    let final_reason: Option<str> = if reason is .None {
+        let inputs_ok = match CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone()) {
+            .Some(_) => CaptainRecoveryAuthority.inputs_current(path.clone(), logical.clone()),
+            .None => false,
+        }
+        if !inputs_ok {
+            .Some(CAPTAIN_PINNED.clone())
+        } else if !CaptainRecoveryAuthority.continuation_available() {
+            .Some(CAPTAIN_BOUNDARY.clone())
+        } else {
+            .None
+        }
+    } else {
+        reason
+    }
+    let .Some((again_logical, again_attempt)) = cp_candidate(mut db)? else { return [] }
+    if again_logical != logical || again_attempt != attempt { return [] }
+    let state = if final_reason.is_some() { "blocked".clone() } else { "resumable".clone() }
+    let row = WorkspaceRecoveryRow {
+        scope: "captain".clone(),
+        mission_id: mission,
+        attempt_id: attempt,
+        title: "Captain".clone(),
+        state: state,
+        reason: final_reason,
+    }
+    [std.json.encode(row)]
+}
+
+priv fn cp_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
+    if error is .Constraint { .Conflict } else { .Store }
+}
+
+/// Claim and resume one Captain target. Authority and proof are rechecked
+/// inside one immediate transaction; a concurrent winner returns its durable
+/// receipt. Live continuation mutates the durable attempt/turn rows only when
+/// the injected authority reports the normal scheduler boundary available.
+pub fn resume_captain_workspace_recovery(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, CaptainRecoveryAuthority,
+} fails { WorkspaceRecoveryError } {
+    let db = cp_open(path.clone(), true)?
+    defer bsqlite.Database.close(move db)
+    // Observe the pre-transaction pinned revision before taking the writer
+    // lock, matching Rust's inspect-before-claim ordering.
+    let pinned: Option<(str, str)> = match cp_candidate(mut db)? {
+        .Some((logical, attempt)) => if attempt == target.attempt_id {
+            match CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone()) {
+                .Some(revision) => if CaptainRecoveryAuthority.inputs_current(path.clone(), logical.clone()) {
+                    .Some((logical, revision))
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    let result = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
+            let member = workspace_recovery_request_member(
+                mut tx, request_id.clone(), target.clone(),
+            ) catch { _ => fail .Store }
+            if !member || target.scope != "captain" { fail .Store }
+            let saved = workspace_recovery_receipt_in(
+                mut tx, request_id.clone(), target.clone(),
+            )?
+            if saved is .Some(existing) { return existing }
+            let mission = cp_mission(mut tx)?
+            let outcome: str = "stale".clone()
+            let reason: Option<str> = .Some(CAPTAIN_STALE.clone())
+            if mission == target.mission_id {
+                let candidate = cp_candidate(mut tx)?
+                if candidate is .Some((logical, attempt)) && attempt == target.attempt_id {
+                    let blocked_reason: Option<str> = cp_blocker(mut tx, path.clone(), logical.clone())?
+                    outcome = "blocked".clone()
+                    let pinned_matches = match pinned {
+                        .Some((id, revision)) => {
+                            if id == logical {
+                                match CaptainRecoveryAuthority.registry_revision(
+                                    path.clone(), logical.clone(),
+                                ) {
+                                    .Some(now) => now == revision,
+                                    .None => false,
+                                }
+                            } else {
+                                false
+                            }
+                        },
+                        .None => false,
+                    }
+                    let final_reason: Option<str> = if blocked_reason is .None && !pinned_matches {
+                        .Some(CAPTAIN_PINNED.clone())
+                    } else {
+                        blocked_reason
+                    }
+                    if final_reason is .None {
+                        if CaptainRecoveryAuthority.continuation_available() {
+                            let next_uuid = std.Uuid.v4() ?? fail .Store
+                            let next = std.Uuid.text(next_uuid)
+                            let updated = tx.exec_params(
+                                "UPDATE captain_attempts SET attempt_id=?1,prior_proof=proof,proof=NULL
+                                 WHERE logical_id=?2 AND attempt_id=?3 AND proof IS NOT NULL",
+                                [
+                                    bsqlite.OwnedVal.text(next),
+                                    bsqlite.OwnedVal.text(logical.clone()),
+                                    bsqlite.OwnedVal.text(attempt.clone()),
+                                ],
+                            ) catch { _ => fail .Store }
+                            if updated != 1i64 { fail .Store }
+                            let updated_turn = tx.exec_params(
+                                "UPDATE plan_turns SET status='running',error_code=NULL,error_project_id=NULL
+                                 WHERE request_id=?1 AND status IN ('interrupted','failed')
+                                   AND assistant_text=''",
+                                [bsqlite.OwnedVal.text(logical.clone())],
+                            ) catch { _ => fail .Store }
+                            if updated_turn != 1i64 { fail .Store }
+                            let _ = tx.exec_params(
+                                "UPDATE explorations SET status='running',error_code=NULL,error_project_id=NULL
+                                 WHERE request_id=?1 AND status IN ('interrupted','failed')",
+                                [bsqlite.OwnedVal.text(logical.clone())],
+                            ) catch { _ => fail .Store }
+                            outcome = "resumed".clone()
+                            reason = .None
+                        } else {
+                            reason = .Some(CAPTAIN_BOUNDARY.clone())
+                        }
+                    } else {
+                        reason = final_reason
+                    }
+                }
+            }
+            let receipt = WorkspaceRecoveryResult {
+                scope: target.scope.clone(),
+                mission_id: target.mission_id.clone(),
+                attempt_id: target.attempt_id.clone(),
+                outcome: outcome,
+                reason: reason,
+            }
+            insert_workspace_recovery_result(
+                mut tx, request_id.clone(), target.clone(), receipt.clone(),
+            ) catch { _ => fail .Store }
+            receipt
+        }) catch {
+            WorkspaceRecoveryError.Invalid => fail .Invalid,
+            WorkspaceRecoveryError.Conflict => fail .Conflict,
+            WorkspaceRecoveryError.Store => fail .Store,
+            error => fail cp_db_error(error),
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
+    }
+    result
+}

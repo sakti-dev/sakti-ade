@@ -101,9 +101,29 @@ entries record their results at the time of the wave.
   snapshots and workspace recovery. Audit the Rust command and event
   contracts and distinguish them from existing subscription/lifecycle
   coverage.
+  - [ ] Compare discovery and resume decisions for all seven workspace
+    recovery scopes: Onboarding, Captain, Leader, Worker, Verify, subagent
+    and assessment. Check active-attempt exclusion and the reason returned
+    when the original attempt, permission, or provider identity has changed.
+  - [x] Register both workspace recovery routes on Iroh. Verify a mixed-role
+    request with a durable receipt per target, an identical replay after
+    restart, and a conflict for a changed target set under the same ID.
+  - [ ] For each resumable role, prove the original attempt did not deliver
+    its prompt or run tools before reserving a successor. Verify the
+    production owner wakes the committed successor once and reconciles it
+    after a restart between the receipt commit and the wake.
+  - [ ] Bind the Assessment owner to the same recovery dispatcher. Port
+    the assignment and attempt journal before exposing assessment
+    candidates so parent approval, evidence, and selected runtime can
+    be rechecked together.
 - [ ] Production provider adapters, installation/probe, managed
   credentials and native session recovery. Verify fake-provider
   startup and persistence before requiring any external credentials.
+  - [ ] Run native Pi session setup with local fake peers, including fresh
+    sessions and a pinned local continuation. Verify that the persisted
+    session position covers the last completed exchange and that a
+    dispatch failure can be classified as pre-offer only when the
+    adapter observed that boundary directly.
 - [ ] Skills catalog and live Project skill inventory. Public Catalog
   list/search and source detail passed Iroh acceptance with disposable
   commands. Verify canonical managed install and enablement with an injected
