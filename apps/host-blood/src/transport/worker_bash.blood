@@ -128,7 +128,7 @@ priv fn worker_bash_filter_message(why: str) -> str {
 }
 
 priv fn worker_bash_pipe_status(receipt: host_blood.toolkits.workspace.Receipt) -> str {
-    if (receipt.exit_code ?? 0) > 1 {
+    if (receipt.capture_failed && receipt.status is .Completed) || (receipt.exit_code ?? 0) > 1 {
         return "failed"
     }
     match receipt.status {

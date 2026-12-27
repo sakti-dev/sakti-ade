@@ -163,6 +163,7 @@ pub struct Receipt {
     pub exit_code: Option<i64>,
     pub output: str,
     pub truncated: bool,
+    pub capture_failed: bool = false,
     pub wall_time_ms: u64,
 }
 
@@ -258,6 +259,11 @@ priv layer BashCapture.PreviewOnly: BashCapture {
     fn append(_bytes: [u8]) -> () fails { BashError } { () }
 }
 
+/// A broken output capture or read settles as an interrupted command with a
+/// truncated output. An append failure with a complete process keeps the
+/// original status and exit code and is marked incomplete explicitly.
+priv fn bash_capture_failed_status() -> Status { .Interrupted }
+
 priv layer BashCapture.Saved(id: str): BashCapture needs { host_blood.toolkits.codemode.BashOutputStore } {
     fn append(bytes: [u8]) -> () fails { BashError } {
         host_blood.toolkits.codemode.BashOutputStore.append(id, bytes) catch { _ => fail .Unavailable }
@@ -302,6 +308,7 @@ pub fn launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (
     let receipt = provide { BashCapture.Saved(id.clone()) } { lab_launch(authorization, .None)? }
     host_blood.toolkits.codemode.BashOutputStore.finish(id, host_blood.toolkits.codemode.BashOutputEnd {
         status: receipt.status, exit_code: receipt.exit_code,
+        capture_failed: receipt.capture_failed,
     }) catch { _ => fail .Unavailable }
     settled = true
     (id.clone(), receipt)
@@ -1396,6 +1403,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
                 exit_code: .None,
                 output: "",
                 truncated: false,
+                capture_failed: false,
                 wall_time_ms: (now - started) / 1_000_000u64,
             }
         }
@@ -1419,6 +1427,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
                 exit_code: .None,
                 output: "",
                 truncated: false,
+                capture_failed: false,
                 wall_time_ms: (now - started) / 1_000_000u64,
             }
         }
@@ -1428,8 +1437,12 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
     let head = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
     let tail = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
     let truncated = false
+    let capture_failed = false
     if !pending.is_empty() {
-        BashCapture.append(pending.view_of())?
+        match try BashCapture.append(pending.view_of()) {
+            .Ok(_) => (),
+            .Err(_) => capture_failed = true,
+        }
         lab_append_preview(mut head, mut tail, pending.view_of(), mut truncated)
     }
     let chunk = std.bytes.Bytes.with_capacity(8_192u64)
@@ -1450,12 +1463,22 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
         chunk.clear()
         let read = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
             std.sys.IoError { kind: .TimedOut, .. } => continue,
-            std.sys.IoError { .. } => fail .Unavailable,
+            std.sys.IoError { .. } => {
+                capture_failed = true
+                status = bash_capture_failed_status()
+                exit_code = .None
+                break
+            },
         }
         if read == 0 {
             break
         }
-        BashCapture.append(chunk.view_of())?
+        if !capture_failed {
+            match try BashCapture.append(chunk.view_of()) {
+                .Ok(_) => (),
+                .Err(_) => capture_failed = true,
+            }
+        }
         lab_append_preview(mut head, mut tail, chunk.view_of(), mut truncated)
     }
 
@@ -1473,7 +1496,11 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
             let wait_ns = std.num.min(deadline - now, BASH_POLL_NS)
             let waited = std.sys.IoChild.wait_within(mut child, wait_ns) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => continue,
-                std.sys.IoError { .. } => fail .Unavailable,
+                std.sys.IoError { .. } => {
+                    status = bash_capture_failed_status()
+                    exit_code = .None
+                    break
+                },
             }
             match waited {
                 .Some(exit) => {
@@ -1493,7 +1520,8 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
         status: status,
         exit_code: exit_code,
         output: text,
-        truncated: clipped,
+        truncated: clipped || capture_failed,
+        capture_failed: capture_failed,
         wall_time_ms: elapsed / 1_000_000u64,
     }
 }

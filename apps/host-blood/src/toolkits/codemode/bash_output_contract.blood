@@ -25,6 +25,7 @@ pub enum BashOutputError {
 pub struct BashOutputEnd {
     pub status: host_blood.toolkits.workspace.Status,
     pub exit_code: Option<i64>,
+    pub capture_failed: bool = false,
 }
 
 pub struct SavedBashOutput {

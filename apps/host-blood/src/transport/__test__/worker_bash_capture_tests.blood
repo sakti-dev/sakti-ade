@@ -1,0 +1,22 @@
+namespace host_blood
+
+priv fn wbc_receipt(
+    status: host_blood.toolkits.workspace.Status,
+    exit_code: Option<i64>,
+    capture_failed: bool,
+) -> host_blood.toolkits.workspace.Receipt {
+    host_blood.toolkits.workspace.Receipt {
+        command: "x", cwd: "", status: status, exit_code: exit_code,
+        output: "", truncated: capture_failed, capture_failed: capture_failed, wall_time_ms: 0u64,
+    }
+}
+
+test "worker bash filter reply reports a completed capture failure as failed" {
+    assert worker_bash_pipe_status(wbc_receipt(.Completed, .Some(0), true)) == "failed"
+    assert worker_bash_pipe_status(wbc_receipt(.Completed, .Some(9), true)) == "failed"
+    assert worker_bash_pipe_status(wbc_receipt(.Completed, .Some(0), false)) == "completed"
+    assert worker_bash_pipe_status(wbc_receipt(.Completed, .Some(1), false)) == "completed"
+    assert worker_bash_pipe_status(wbc_receipt(.Completed, .Some(2), false)) == "failed"
+    assert worker_bash_pipe_status(wbc_receipt(.TimedOut, .None, true)) == "timed_out"
+    assert worker_bash_pipe_status(wbc_receipt(.Interrupted, .None, true)) == "interrupted"
+}

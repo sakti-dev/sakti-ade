@@ -1,0 +1,197 @@
+namespace host_blood.toolkits.workspace
+
+// Focused parity checks for saved Bash capture failures. The Rust reference is
+// `apps/host/src/toolkits/workspace/bash.rs` (`capture_failed`, `mark_incomplete`,
+// and the filter reply).
+
+priv const BCF_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_bash_output (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    project_id TEXT NOT NULL,
+    root_path BLOB NOT NULL,
+    cwd_path BLOB NOT NULL,
+    root_identity BLOB NOT NULL,
+    cwd_identity BLOB NOT NULL,
+    file_identity BLOB NOT NULL,
+    command TEXT NOT NULL CHECK(length(CAST(command AS BLOB)) BETWEEN 1 AND 16384),
+    state TEXT NOT NULL CHECK(state IN ('writing','completed','timed_out','interrupted')),
+    exit_code INTEGER,
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(total_bytes BETWEEN 0 AND 2097152),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    CHECK ((state='writing')=(ended_ms IS NULL)),
+    CHECK (ended_ms IS NULL OR ended_ms >= started_ms),
+    UNIQUE(scope,conversation_id,turn_id,script_id,ordinal)
+) STRICT;
+"""
+
+priv layer BcfAccess(root: str): Access {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+        if scope.mission_id != "mission" || scope.attempt_id != "attempt" { fail .StaleAttempt }
+        if project_id != "project" { fail .UnknownProject }
+        Mount { project_id: project_id.clone(), worktree_root: root.clone(), can_write: true }
+    }
+}
+
+priv layer BcfCancelAfter(
+    cell: view std.sync.Shared<std.sync.Mutex<u64>>,
+    after: u64,
+): host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut n =>
+            n = n + 1u64
+            n >= after
+        }
+    }
+}
+
+priv fn bcf_prepare(root: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    std.sys.write_text(path.clone(), "")?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(BCF_SCHEMA)?
+}
+
+priv fn bcf_owner(root: str, identity: Vec<u8>, ordinal: u64) -> host_blood.toolkits.codemode.BashOutputOwner {
+    host_blood.toolkits.codemode.BashOutputOwner {
+        scope: .Worker, conversation_id: "mission", turn_id: "attempt", script_id: "script",
+        ordinal: ordinal, project_id: "project", root_path: std.bytes.of_str(root.clone()),
+        cwd_path: std.bytes.of_str(root), root_identity: identity.clone(), cwd_identity: identity.clone(),
+    }
+}
+
+priv fn bcf_run(
+    root: str,
+    state: str,
+    path: str,
+    command: str,
+    timeout_ms: Option<u64>,
+    ordinal: u64,
+    cancel_after: u64,
+) -> (host_blood.toolkits.codemode.BashOutputOwner, str, Receipt) needs {
+    std.sys.Host, std.os.Libc,
+} fails { BashError } {
+    let cell = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move cell)
+    let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+    provide {
+        host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, state.clone()),
+        BcfAccess(root.clone()),
+        BcfCancelAfter(cell, cancel_after),
+    } {
+        let mount = Access.mount(scope, "project") catch { error => fail lab_error(error) }
+        let auth = authorize(scope, "project", mount, Request {
+            command: command.clone(), cwd: .None, timeout_ms: timeout_ms,
+        }, false) catch { error => fail error }
+        let owner = bcf_owner(root.clone(), auth.root_identity.clone(), ordinal)
+        let (id, receipt) = launch_saved_bash(auth, SavedBashCall {
+            scope: .Worker, conversation_id: "mission", turn_id: "attempt",
+            script_id: "script", ordinal: ordinal,
+        }) catch { error => fail error }
+        (owner, id, receipt)
+    }
+}
+
+test "saved Bash capture failure keeps the prefix and original exit without hiding the process outcome" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bcf-append")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let state = std.path.join(temp.path(), "host")
+        let root = std.path.join(temp.path(), "worktree")
+        let path = std.path.join(state.clone(), "host.sqlite3")
+        std.sys.Fs.create_dir_mode(state, 0o700)?
+        bcf_prepare(root.clone(), path.clone())?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(
+            "CREATE TRIGGER bcf_block_append BEFORE UPDATE ON codemode_bash_output
+             WHEN NEW.ended_ms IS NULL AND NEW.total_bytes > 6
+             BEGIN SELECT RAISE(ABORT, 'append blocked'); END;"
+        )?
+        let (owner, id, receipt) = bcf_run(
+            root.clone(), state.clone(), path.clone(),
+            "printf 'PREFIX'; sleep 0.2; printf 'TAIL'; exit 7",
+            .Some(5_000u64), 1u64, 1_000u64,
+        )?
+        assert receipt.status is .Completed
+        assert receipt.exit_code is .Some(7)
+        assert receipt.capture_failed
+        assert receipt.truncated
+        assert receipt.output == "PREFIXTAIL"
+        let saved = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.read(owner.clone(), id.clone())?
+        }
+        assert std.text.from_utf8(saved)? == "PREFIX"
+        let described = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.describe(
+                SavedBashCall {
+                    scope: .Worker, conversation_id: "mission", turn_id: "attempt",
+                    script_id: "script", ordinal: 1u64,
+                },
+                Mount { project_id: "project", worktree_root: root, can_write: true },
+                id,
+            )?
+        }
+        assert described.status == "completed"
+        assert described.exit_code is .Some(7)
+        assert described.truncated
+    }
+}
+
+test "saved Bash nonzero exit, timeout and cancellation remain distinct from broken capture" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bcf-outcomes")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let state = std.path.join(temp.path(), "host")
+        let root = std.path.join(temp.path(), "worktree")
+        let path = std.path.join(state.clone(), "host.sqlite3")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700)?
+        bcf_prepare(root.clone(), path.clone())?
+
+        let (owner1, id1, receipt1) = bcf_run(
+            root.clone(), state.clone(), path.clone(), "printf 'FULL'; exit 7",
+            .Some(5_000u64), 1u64, 1_000u64,
+        )?
+        assert receipt1.status is .Completed
+        assert receipt1.exit_code is .Some(7)
+        assert !receipt1.capture_failed
+        assert !receipt1.truncated
+        assert receipt1.output == "FULL"
+        let saved1 = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.read(owner1, id1)?
+        }
+        assert std.text.from_utf8(saved1)? == "FULL"
+
+        let (owner2, id2, receipt2) = bcf_run(
+            root.clone(), state.clone(), path.clone(), "printf 'PART'; sleep 5",
+            .Some(1_000u64), 2u64, 1_000u64,
+        )?
+        assert receipt2.status is .TimedOut
+        assert receipt2.exit_code is .None
+        assert !receipt2.capture_failed
+        assert receipt2.output == "PART"
+        let saved2 = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.read(owner2, id2)?
+        }
+        assert std.text.from_utf8(saved2)? == "PART"
+
+        let (owner3, id3, receipt3) = bcf_run(
+            root.clone(), state.clone(), path.clone(), "printf 'CANCEL'; sleep 5",
+            .Some(5_000u64), 3u64, 4u64,
+        )?
+        assert receipt3.status is .Interrupted
+        assert receipt3.exit_code is .None
+        assert !receipt3.capture_failed
+        let saved3 = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.read(owner3, id3)?
+        }
+        assert saved3.len() <= 6u64
+    }
+}

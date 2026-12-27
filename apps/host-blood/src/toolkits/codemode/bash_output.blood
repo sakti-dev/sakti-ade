@@ -646,7 +646,8 @@ priv fn finish_bash_output(path: str, root: str, id: str, result: BashOutputEnd)
             bsqlite.OwnedVal.text(host_blood.toolkits.workspace.Status.key(result.status)), exit,
             bsqlite.OwnedVal.Int(count.to_i64()),
             bsqlite.OwnedVal.Int(std.time.wall_ns() / 1_000_000i64),
-            bsqlite.OwnedVal.Int(if trim_tail || result.status is .Interrupted { 1 } else { 0 }), bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.Int(if trim_tail || result.capture_failed || result.status is .Interrupted { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(id),
         ],
     ) catch {
         _ => {

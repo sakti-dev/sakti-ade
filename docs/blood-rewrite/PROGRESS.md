@@ -8,6 +8,13 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Bash capture append failure preserves the saved prefix and process exit
+  code. Settlement persists truncation, and a completed filter with failed
+  capture reports a failed pipe. Three focused cases, the package check,
+  build and `plan_to_delivery.py --toolkits` all passed in the isolated
+  snapshot. The focused run injects an append failure through SQLite.
+  Direct stdout read-error coverage and run-long writer locking stay open.
+
 - Workspace grep shares exact serialized-row budgets between live and
   pinned scans. Fourteen focused grep/scan tests cover contextual budgets,
   UTF-8 clipping, Unicode, repeats and Rust-incompatible syntax. The
