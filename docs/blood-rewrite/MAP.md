@@ -121,8 +121,11 @@ entries record their results at the time of the wave.
   - [ ] Workspace and evidence tools, including scan, Git, Bash,
     web fetch and CodeDB. Compare available operations and verify
     Project/Worktree scope and permission handling.
-    Port anchored `read` and callable `hashline_edit` as a pair. Compare the
-    canonical `edit`, `write`, and `apply_patch` schemas and replies. Match
+    Compare Worker anchored `read` and `hashline_edit` against the Rust
+    engine, including stale-anchor relocation, seen-line recovery, no-op
+    escalation, parser normalization and exact diff output. Extend the pair
+    to the other Rust write-capable roles. Compare the canonical
+    `edit`, `write`, and `apply_patch` schemas and replies. Match
     Rust regex behavior and bind pinned Git and scan evidence for applicable
     roles. Port `web_fetch` and its bounded response and overflow behavior.
     For Bash, verify descriptor-pinned Worktree admission, link

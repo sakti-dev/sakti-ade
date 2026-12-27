@@ -412,7 +412,7 @@ test "delivery: read_skill_tool accepts skill_id and optional path, rejects othe
                 d_scope(D_ATTEMPT),
                 "{\"skill_id\":\"${D_SKILL_MATCH}\",\"extra\":\"x\"}",
             )
-            let missing = read_skill_tool(d_scope(D_ATTEMPT), "{}")
+            let missing = read_skill_tool(d_scope(D_ATTEMPT), "{\"path\":\"SKILL.md\"}")
             let wrong_type = read_skill_tool(d_scope(D_ATTEMPT), "{\"skill_id\":7}")
             (ok, path_read, extra, missing, wrong_type)
         }
@@ -428,5 +428,130 @@ test "delivery: read_skill_tool accepts skill_id and optional path, rejects othe
         assert replies.3.result_json.contains("invalid_request")
         assert !replies.4.ok
         assert replies.4.result_json.contains("invalid_request")
+    }
+}
+
+test "delivery: canonical worker read_skill lists granted metadata and serves pinned names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-canonical")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE blood_skill_files (skill_id TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(skill_id, revision, path)); INSERT INTO blood_skill_files VALUES('${D_SKILL_MATCH}',1,'references/notes.md','pinned notes');")?
+        let binding = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
+        let replies = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let _ = Delivery.prepare(binding)?
+            let list = read_skill_tool(d_scope(D_ATTEMPT), "{}")
+            let by_name = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"name\":\"Fixture guidance\"}",
+            )
+            let by_path = read_skill_tool(
+                d_scope(D_ATTEMPT),
+                "{\"name\":\"Fixture guidance\",\"path\":\"references/notes.md\"}",
+            )
+            let foreign = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"name\":\"Foreign guidance\"}",
+            )
+            let disabled = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"name\":\"Disabled guidance\"}",
+            )
+            let bad_path = read_skill_tool(
+                d_scope(D_ATTEMPT),
+                "{\"name\":\"Fixture guidance\",\"path\":\"../outside.md\"}",
+            )
+            let mixed = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"name\":\"Fixture guidance\",\"offset\":0}",
+            )
+            (list, by_name, by_path, foreign, disabled, bad_path, mixed)
+        }
+        assert replies.0.ok
+        assert replies.0.result_json.contains("\"skills\":[{")
+        assert replies.0.result_json.contains("\"name\":\"Fixture guidance\"")
+        assert replies.0.result_json.contains("\"description\":\"Original description\"")
+        assert replies.0.result_json.contains("\"next_offset\":null")
+        assert !replies.0.result_json.contains("Foreign guidance")
+        assert !replies.0.result_json.contains("Disabled guidance")
+        assert !replies.0.result_json.contains("Plan guidance")
+        assert replies.1.ok
+        assert replies.1.result_json.contains("original skill instructions")
+        assert replies.1.result_json.contains("\"revision\":1")
+        assert replies.2.ok
+        assert replies.2.result_json.contains("pinned notes")
+        assert !replies.3.ok
+        assert replies.3.result_json.contains("skill_unavailable")
+        assert !replies.4.ok
+        assert replies.4.result_json.contains("skill_unavailable")
+        assert !replies.5.ok
+        assert replies.5.result_json.contains("skill_file_unavailable")
+        assert !replies.6.ok
+        assert replies.6.result_json.contains("invalid_request")
+    }
+}
+
+test "delivery: canonical worker list and read honor pinned revision and current enablement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-current")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let binding = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
+        let downloaded = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let _ = Delivery.prepare(binding)?
+            read_skill_tool(d_scope(D_ATTEMPT), "{\"name\":\"Fixture guidance\"}")
+        }
+        assert downloaded.ok
+        assert downloaded.result_json.contains("original skill instructions")
+        let moved = provide {
+            FakeRegistry(d_catalog_v2(true), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let list = read_skill_tool(d_scope(D_ATTEMPT), "{}")
+            let named = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"name\":\"Fixture guidance\"}",
+            )
+            let legacy = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"skill_id\":\"${D_SKILL_MATCH}\"}",
+            )
+            (list, named, legacy)
+        }
+        assert moved.0.ok
+        assert moved.0.result_json.contains("Original description")
+        assert !moved.0.result_json.contains("Updated description")
+        assert moved.1.ok
+        assert moved.1.result_json.contains("original skill instructions")
+        assert !moved.1.result_json.contains("updated skill instructions")
+        assert moved.2.ok
+        assert moved.2.result_json.contains("original skill instructions")
+        let disabled = provide {
+            FakeRegistry(d_catalog_v2(false), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let list = read_skill_tool(d_scope(D_ATTEMPT), "{}")
+            let named = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"name\":\"Fixture guidance\"}",
+            )
+            let legacy = read_skill_tool(
+                d_scope(D_ATTEMPT), "{\"skill_id\":\"${D_SKILL_MATCH}\"}",
+            )
+            (list, named, legacy)
+        }
+        assert disabled.0.ok
+        assert disabled.0.result_json.contains("\"skills\":[]")
+        assert !disabled.1.ok
+        assert disabled.1.result_json.contains("skill_unavailable")
+        assert disabled.2.ok
+        assert disabled.2.result_json.contains("original skill instructions")
     }
 }

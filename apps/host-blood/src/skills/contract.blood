@@ -85,6 +85,7 @@ pub struct SkillReceipt {
 
 pub service Delivery {
     fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError }
+    fn list(scope: host_blood.toolkits.codemode.RunScope) -> Vec<SkillItem> fails { SkillError }
     fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError }
     fn read_file(scope: host_blood.toolkits.codemode.RunScope, skill_id: str, path: str) -> PinnedSkillDocument fails { SkillError }
     fn read_workflow(

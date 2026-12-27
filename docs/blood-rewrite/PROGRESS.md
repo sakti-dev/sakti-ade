@@ -1307,7 +1307,17 @@ in-place starter. The parent owns the integrated E2E.
 
 ## Toolkit workspace and tool requests
 
-- Started [the Toolkit wave](briefs/workspace-hashline/README.md) with
-  in-place Blood starters for anchored reads, hashline edits, skill reads
-  and managed scripts. The paint2blood comparison passed for four
-  standalone hashline helpers. Host acceptance stays open for all four lanes.
+- Integrated [the Toolkit wave](briefs/workspace-hashline/README.md) through
+  Worker dispatch. Anchored reads issue a session tag. Single-file hashline
+  edits use that tag and persist only after a successful edit and, in Ask For
+  Approval mode, a consumed approval. Worker skill list/name reads use the
+  pinned revision, and Full Access Workers accept `script.manage` with the
+  Project inferred from the grant.
+- `blood check`, 102 focused tests, and the shared library build passed.
+  `plan_to_delivery.py --toolkits` verified Full Access edit, invalid and
+  stale tag refusals, canonical script status and pinned skill reads over
+  Iroh. `--restricted-single` verified the file stays unchanged until the
+  hashline approval, then covered merge after a crash and resume. Fixed a
+  Specify promotion regression where a multi-Project pinned-base check kept
+  the turn from settling. The [audit](TOOLKIT-PARITY.md) records remaining
+  engine behavior and role gaps.

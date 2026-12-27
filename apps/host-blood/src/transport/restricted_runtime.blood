@@ -7,14 +7,32 @@ priv fn restricted_provider_config() -> Option<host_blood.workers.RestrictedProv
     .Some(std.json.decode<host_blood.workers.RestrictedProvider>(raw) ?? return .None)
 }
 
-priv layer RestrictedWorkspaceTools: host_blood.toolkits.codemode.ToolDispatcher needs {
+priv layer RestrictedWorkspaceTools(project_id: str): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.Access,
+    std.sys.Fs,
 } {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
+            "read" => {
+                let result = snapshots.with { mut store =>
+                    try worker_read(scope, project_id, call.args_json, mut store)
+                }
+                match result {
+                    .Ok(out) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: out },
+                    .Err(error) => worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
+                }
+            },
+            "hashline_edit" => snapshots.with { mut store =>
+                host_blood.toolkits.workspace.workspace_hashline_edit(scope, project_id, call.args_json, mut store)
+            },
             "workspace.edit_text" | "workspace.apply_patch" => {
                 host_blood.toolkits.workspace.structured_tool(scope, call)
             },
@@ -43,6 +61,8 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     let tools = host_blood.workers.worker_tools()
     tools.push("workspace.edit_text")
     tools.push("workspace.apply_patch")
+    tools.push("read")
+    tools.push("hashline_edit")
     tools.push("bash")
     let outcome = provide {
         host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
@@ -51,7 +71,8 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
         host_blood.agents.Vibe(launch.program, launch.arguments, launch.session_cwd),
         host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
-        RestrictedWorkspaceTools, host_blood.workers.RestrictedWorkerTools(db_path.clone(), run.clone()),
+        host_blood.toolkits.workspace.Scan.Host, RestrictedWorkspaceTools(claim.slice.project_id.clone()),
+        host_blood.workers.RestrictedWorkerTools(db_path.clone(), run.clone()),
         MultiWorkerCancellation(db_path.clone(), claim), RestrictedCodeModeRuntime(helper, db_path, data_dir, run),
         host_blood.agents.Granted,
         host_blood.workers.Worker.Host(host_blood.workers.RunConfig {

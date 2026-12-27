@@ -740,8 +740,8 @@ priv fn promote_proposal(mut db: bsqlite.Database, path: str, mission_id: str, t
             _ => fail StoreError.Rejected { error: error },
         },
     }
-    if content.verification_check is .Some(_) && members.len() != 1 {
-        fail StoreError.InvalidRequest
+    if content.verification_check is .Some(check) && check.source != "pinned_base" && members.len() != 1 {
+        fail StoreError.CheckUnavailable
     }
     let snapshot: Option<VerificationCheckSnapshot> = .None
     if explicit_check {

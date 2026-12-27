@@ -65,6 +65,10 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
         delivery_prepare(path, binding)?
     }
 
+    fn list(scope: host_blood.toolkits.codemode.RunScope) -> Vec<SkillItem> fails { SkillError } {
+        delivery_list(path, scope)?
+    }
+
     fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError } {
         delivery_read(path, scope, skill_id)?
     }
@@ -98,6 +102,10 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
 }
 
 pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: str) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
+    match read_skill_request(args_json.clone()) {
+        .Some(request) => return delivery_canonical_tool(scope, request),
+        .None => (),
+    }
     let input = std.json.decode<ReadSkillToolArgs>(args_json) ?? return delivery_refused("invalid_request")
     let .Some(skill_id) = input.skill_id.clone() else { return delivery_refused("invalid_request") }
     if skill_id.is_empty() || skill_id.trim() != skill_id {
@@ -174,6 +182,111 @@ priv fn delivery_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
     host_blood.toolkits.codemode.ToolReply {
         ok: false,
         result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn delivery_skill_error_code(error: SkillError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .UnknownSkill => "unknown_skill",
+        .RequestIdConflict => "request_id_conflict",
+        .StaleRevision => "stale_revision",
+        .Forbidden => "forbidden",
+        .Ambiguous => "skill_ambiguous",
+        .Unavailable => "store_unavailable",
+    }
+}
+
+@derive(std.Json)
+priv struct DeliverySkillRead {
+    pub name: str,
+    pub path: str,
+    pub content: str,
+    pub skill_id: str,
+    pub revision: u64,
+}
+
+priv fn delivery_canonical_document(
+    name: str,
+    path: str,
+    content: str,
+    skill_id: str,
+    revision: u64,
+) -> host_blood.toolkits.codemode.ToolReply {
+    let encoded = std.json.encode(DeliverySkillRead {
+        name: name.clone(),
+        path: path.clone(),
+        content: content.clone(),
+        skill_id: skill_id.clone(),
+        revision: revision,
+    })
+    if encoded.len() > READ_SKILL_REPLY_BYTES {
+        return delivery_refused("skill_unavailable")
+    }
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: encoded }
+}
+
+priv fn delivery_canonical_tool(
+    scope: host_blood.toolkits.codemode.RunScope,
+    request: ReadSkillRequest,
+) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
+    match request {
+        .List(offset) => {
+            let items = Delivery.list(scope.clone()) catch {
+                error => return delivery_refused(delivery_skill_error_code(error)),
+            }
+            let entries: Vec<SkillListEntry> = []
+            for item in items.view_of() {
+                entries.push(SkillListEntry {
+                    name: item.name.clone(), description: item.description.clone(),
+                })
+            }
+            let encoded = std.json.encode(read_skill_page(entries, offset))
+            if encoded.len() > READ_SKILL_REPLY_BYTES {
+                return delivery_refused("skill_unavailable")
+            }
+            host_blood.toolkits.codemode.ToolReply { ok: true, result_json: encoded }
+        },
+        .Read { name: name, path: path } => {
+            if !read_skill_valid_path(path.clone()) {
+                return delivery_refused("skill_file_unavailable")
+            }
+            let pinned = Delivery.read_workflow(
+                scope.clone(), SkillIdentity.Name(name.clone()), Option.None,
+                Option.Some(path.clone()),
+            ) catch {
+                error => return delivery_refused(delivery_skill_error_code(error)),
+            }
+            if pinned is .Some(document) {
+                return delivery_canonical_document(
+                    name, path, document.content, document.skill_id, document.revision,
+                )
+            }
+            let items = Delivery.list(scope.clone()) catch {
+                error => return delivery_refused(delivery_skill_error_code(error)),
+            }
+            let found: Option<SkillItem> = .None
+            for item in items.view_of() {
+                if item.name == name { found = .Some(item.clone()) }
+            }
+            let .Some(item) = found else { return delivery_refused("skill_unavailable") }
+            if path == READ_SKILL_DEFAULT_PATH {
+                let version = Delivery.read(scope, item.skill_id.clone()) catch {
+                    error => return delivery_refused(delivery_skill_error_code(error)),
+                }
+                return delivery_canonical_document(
+                    name, path, version.markdown, item.skill_id, version.revision,
+                )
+            }
+            let document = Delivery.read_file(scope, item.skill_id.clone(), path.clone()) catch {
+                SkillError.UnknownSkill => return delivery_refused("skill_file_unavailable"),
+                SkillError.InvalidRequest => return delivery_refused("skill_file_unavailable"),
+                error => return delivery_refused(delivery_skill_error_code(error)),
+            }
+            delivery_canonical_document(
+                name, path, document.content, document.skill_id, document.revision,
+            )
+        },
     }
 }
 
@@ -291,6 +404,73 @@ priv fn delivery_text_order(left: str, right: str) -> Ordering {
     if left < right { return .Less }
     if left > right { return .Greater }
     .Equal
+}
+
+priv fn delivery_list(
+    path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> Vec<SkillItem> needs {
+    Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs,
+} fails { SkillError } {
+    let live = delivery_live_binding(scope.clone())?
+    let key = delivery_generation_key(live.generation)
+    let db = delivery_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let pinned = try {
+        let header = delivery_header_tx(
+            mut db, scope.mission_id.clone(), scope.attempt_id.clone(), key.clone(),
+        )?
+        match header {
+            .Some(header) => {
+                if header.role != delivery_role_label(live.role)
+                    || !delivery_same_projects(
+                        std.json.decode<Vec<str>>(header.project_ids) ?? fail SkillError.Unavailable,
+                        live.project_ids.clone(),
+                    )
+                    || header.allow_script_control != live.allow_script_control
+                    || header.allow_skills != live.allow_skills
+                {
+                    fail SkillError.Forbidden
+                }
+                delivery_manifest_tx(mut db, scope.mission_id.clone(), scope.attempt_id.clone(), key.clone())?
+            },
+            .None => {
+                let other = db.query_params(
+                    "SELECT 1 FROM blood_skill_deliveries WHERE mission_id=? AND attempt_id=?",
+                    [
+                        bsqlite.OwnedVal.text(scope.mission_id.clone()),
+                        bsqlite.OwnedVal.text(scope.attempt_id.clone()),
+                    ],
+                )?
+                if !other.is_empty() { fail SkillError.StaleRevision }
+                delivery_select(live)?
+            },
+        }
+    } catch {
+        SkillError.InvalidRequest => fail .InvalidRequest,
+        SkillError.UnknownSkill => fail .UnknownSkill,
+        SkillError.RequestIdConflict => fail .RequestIdConflict,
+        SkillError.StaleRevision => fail .StaleRevision,
+        SkillError.Forbidden => fail .Forbidden,
+        SkillError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    let listed = Registry.list() catch { error => fail delivery_registry_error(error) }
+    let out: Vec<SkillItem> = []
+    let names: Vec<str> = []
+    for item in pinned.view_of() {
+        let current = false
+        for candidate in listed.view_of() {
+            if candidate.skill_id == item.skill_id && candidate.revision >= 1u64 {
+                current = candidate.enabled
+            }
+        }
+        if !current { continue }
+        if names.contains(item.name.clone()) { continue }
+        let _ = names.push(item.name.clone())
+        out.push(item.clone())
+    }
+    out
 }
 
 priv fn delivery_select(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> needs { Registry } fails { SkillError } {

@@ -31,7 +31,7 @@ runtime tests.
 | Approval, session consent and artifacts | Blood has approval storage, leases, admission policy, artifact reads and Worker overflow. Restricted Worker tests cover some write and Bash decisions. Live composer-mode changes, in-flight approval/lease transitions, broader role attachment and overflow publication and cleanup still need coverage. [Rust approvals](../../apps/host/src/toolkits/codemode/approvals.rs) · [Blood admission](../../apps/host-blood/src/toolkits/codemode/approval_admission.blood) · [Blood artifact publication](../../apps/host-blood/src/toolkits/codemode/artifact_publish.blood) |
 | Assessment and turn environment | No corresponding Assessment toolkit runner and journal surfaced in Blood's role grants. Review or repair results alone do not cover assessment recovery, output admission, or role-specific native environment construction. [Rust assessment](../../apps/host/src/toolkits/codemode/assessment.rs) · [Rust turn environment](../../apps/host/src/toolkits/codemode/turn_environment.rs) |
 | Script management | Blood provides discovery, durable runs and a native process bridge for `manage_script`. Check Rust `script.manage` naming and schemas, non-Worker grants, package manager handling, process cleanup and stale Worktree behavior. [Rust scripts](../../apps/host/src/toolkits/scripts/mod.rs) · [Blood script tool](../../apps/host-blood/src/toolkits/scripts/manage_tool.blood) |
-| Skill reader | Blood `read_skill` can serve pinned revision files and has exercised delivery dispatch. Compare Rust `skill.read`, input selection, inventory, project and role scoping, output metadata and read-with-paging behavior. [Rust skill reader](../../apps/host/src/toolkits/skill_reader.rs) · [Blood delivery](../../apps/host-blood/src/skills/delivery.blood) |
+| Skill reader | Blood `read_skill` can serve pinned revision files and has exercised delivery dispatch. Compare Rust `read_skill`, input selection, inventory, project and role scoping, output metadata and read-with-paging behavior. [Rust skill reader](../../apps/host/src/toolkits/skill_reader.rs) · [Blood delivery](../../apps/host-blood/src/skills/delivery.blood) |
 | Worker observation, activity and snapshots | Blood has Worker attempts, activity and Iroh projections. No matching grant/dispatch was found for `worker.list`, `worker.status`, `worker.read`, snapshot verification or Rust's general tool activity settlement. Audit caller fences, stable identity and cursor shape through ACP. [Rust observation](../../apps/host/src/toolkits/worker_observation/mod.rs) · [Rust activity](../../apps/host/src/toolkits/activity.rs) · [Rust snapshot](../../apps/host/src/toolkits/snapshot.rs) |
 | Domain tools, Leader queue and subagents | No equivalent full callable surface found for `list_missions`, `get_mission`, `orchestration_status`, `message_worker`, `manage_work_slice`, `message_leader`, `complete_task`, `update_todos`, `get_verify_findings`, `propose_repair_slices`, `explore`, `delegate_subagent` or the subagent inspection and continuity paths. Some actions have separate Host APIs. Verify queue execution and recovery as well as tools. [Rust domain](../../apps/host/src/toolkits/domain.rs) · [Rust dispatch](../../apps/host/src/toolkits/mod.rs) · [Rust Leader](../../apps/host/src/toolkits/leader.rs) · [Rust subagents](../../apps/host/src/toolkits/subagents.rs) |
 
@@ -67,3 +67,15 @@ matches based on the dispatch paths above.
    discovery, then add the missing runtime roles and domain tool bindings.
    Test replay, interrupted work and restart wherever the Rust contract
    retains state.
+
+## Worker implementation follow-up
+
+- Anchored reads and single-file hashline edits now share a per-Worker
+  snapshot store. The current edit engine covers replacements, inserts and
+  cuts. Rust's stale-anchor relocation, unseen-line retries, no-op loop
+  escalation, path normalization and exact diff layout remain open.
+- The Worker skill reader now accepts canonical listing and name requests
+  in addition to pinned ID requests. Check cross-role inventory and reply
+  parity separately, including legacy and local skill visibility.
+- Full Access Workers now have the canonical `script.manage` request.
+  Leader Build dispatch and Restricted Worker script admission remain open.

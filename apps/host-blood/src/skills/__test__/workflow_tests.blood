@@ -526,3 +526,35 @@ test "workflow: worker read_skill by ID keeps the frozen SKILL.md and supporting
         assert !replies.1.result_json.contains("worker notes two")
     }
 }
+
+test "role glue: approved pinned role skill stays readable when globally disabled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-disabled")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        wf_seed_skill(path, WF_SKILL, 1u64, "pinned-skill", "pinned one", true)?
+        wf_seed_scope(path, WF_SKILL, 1u64, "[\"plan\"]", "[]")?
+        publish_workflow(path, "approval-disabled", WF_PROJECT_A, wf_groups(["pinned-skill"], [], [], []))?
+        wf_seed_skill(path, WF_SKILL, 1u64, "pinned-skill", "pinned one", false)?
+        let disabled = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            role_skill_tool("{\"name\":\"pinned-skill\"}", .Plan, [WF_PROJECT_A])
+        }
+        assert disabled.ok
+        assert disabled.result_json.contains("pinned one")
+        assert disabled.result_json.contains("\"revision\":1")
+        wf_seed_skill(path, WF_SKILL, 1u64, "pinned-skill", "pinned one", true)?
+        let reenabled = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            role_skill_tool("{\"name\":\"pinned-skill\"}", .Plan, [WF_PROJECT_A])
+        }
+        assert reenabled.ok
+        assert reenabled.result_json.contains("pinned one")
+        assert reenabled.result_json.contains("\"revision\":1")
+    }
+}

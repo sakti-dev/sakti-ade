@@ -143,6 +143,7 @@ priv layer WorkerCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess needs {
 
 priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.workspace.Access,
     host_blood.toolkits.workspace.GitEvidence,
     host_blood.toolkits.workspace.Scan,
     host_blood.toolkits.codemode.ToolkitAuthority,
@@ -154,12 +155,15 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
     host_blood.skills.Delivery,
     std.sys.Fs,
 } {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
             return host_blood.toolkits.codemode.tool(scope, call)
         }
         if worker_scan_tool_names().contains(call.name) {
-            return worker_scan_tool(scope, call)
+            return snapshots.with { mut store => worker_scan_tool(scope, call, mut store) }
         }
         if host_blood.toolkits.workspace.canonical_git_tool(call.name).is_some() {
             return provide { host_blood.toolkits.workspace.GitEvidenceTools } {
@@ -168,7 +172,17 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
         }
         match call.name {
             "manage_script" => host_blood.toolkits.scripts.manage_script(scope, call.args_json),
+            "script.manage" => host_blood.toolkits.scripts.manage_script_canonical(scope, call.args_json),
             "read_skill" => host_blood.skills.read_skill_tool(scope, call.args_json),
+            "hashline_edit" => {
+                let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
+                    _ => return worker_scan_error("forbidden"),
+                }
+                let .Some(project_id) = binding.project_ids.get_cloned(0) else { return worker_scan_error("forbidden") }
+                snapshots.with { mut store =>
+                    host_blood.toolkits.workspace.workspace_hashline_edit(scope, project_id.clone(), call.args_json, mut store)
+                }
+            },
             "workspace.edit_text" | "workspace.apply_patch" => {
                 let _ = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
                     _ => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"forbidden\"}" },

@@ -197,6 +197,26 @@ pub fn validate_guarded_call(
         return .Err("stale_attempt")
     }
     match call.name {
+        "read" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json)
+                ?? return .Err("invalid_request")
+            if input.project.is_some() && input.project != .Some(run.project_id.clone())
+                || input.offset == .Some(0u64)
+                || input.format.is_some() && input.format != .Some("raw") && input.format != .Some("anchored") {
+                return .Err("invalid_request")
+            }
+            let path = host_blood.toolkits.workspace.relative_path(input.path.clone()) ?? return .Err("invalid_request")
+            .Ok(validated_workspace_call(call, path, std.json.encode(input), false))
+        },
+        "hashline_edit" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.HashlineToolInput>(call.args_json)
+                ?? return .Err("invalid_request")
+            let header = host_blood.toolkits.workspace.peek_hashline_header(input.input.clone()) catch {
+                _ => return .Err("invalid_request"),
+            }
+            let path = host_blood.toolkits.workspace.relative_path(header.path) ?? return .Err("invalid_request")
+            .Ok(validated_workspace_call(call, path, std.json.encode(input), true))
+        },
         "workspace.read_text" => {
             let input = std.json.decode<GuardReadArgs>(call.args_json) ?? return .Err("invalid_request")
             if input.project != run.project_id {
@@ -369,6 +389,23 @@ pub fn validate_guarded_call(
             })
         },
         _ => .Err("policy_unsupported"),
+    }
+}
+
+priv fn validated_workspace_call(
+    call: host_blood.toolkits.codemode.ToolCall,
+    path: str,
+    canonical: str,
+    write: bool,
+) -> ValidatedCall {
+    ValidatedCall {
+        call: host_blood.toolkits.codemode.ToolCall {
+            call_id: call.call_id, name: call.name.clone(), args_json: canonical.clone(),
+        },
+        action: PermissionAction {
+            tool: call.name.clone(), path: path.clone(), args_json: canonical.clone(),
+        },
+        write,
     }
 }
 

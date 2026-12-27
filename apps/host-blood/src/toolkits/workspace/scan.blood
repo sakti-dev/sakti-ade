@@ -82,6 +82,16 @@ pub struct ScanGrep {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScanReadRequest {
+    pub project: Option<str> = .None,
+    pub path: str,
+    pub offset: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+    pub format: Option<str> = .None,
+}
+
+@derive(std.Json)
 pub struct ScanRead {
     pub path: str,
     @std.Json(omit_empty)
@@ -100,6 +110,44 @@ pub struct ScanRead {
     pub total_lines: Option<u64> = .None,
     @std.Json(omit_empty)
     pub truncated: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub tag: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub anchored_content: Option<str> = .None,
+}
+
+pub fn anchored_workspace_read(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    mut snapshots: HashlineSnapshotStore,
+) -> ScanRead needs { Access, std.sys.Fs } fails { Error } {
+    let mount = Access.mount(scope, project_id)?
+    if !mount.can_write { fail .Forbidden }
+    let target = scan_target(mount, path)?
+    let data = scan_file_bytes(target.path.clone())?
+    let view = data.view_of()
+    let .Some(text) = scan_text_of_data(view) else {
+        return scan_binary_reply(path, view.len())
+    }
+    let start = offset ?? 1u64
+    if start == 0u64 { fail .InvalidPath }
+    let page = hashline_read_page(
+        path.clone(), text, start, limit ?? SCAN_READ_DEFAULT_LIMIT,
+        SCAN_READ_PAGE_BYTES, mut snapshots, target.path,
+    )
+    ScanRead {
+        path: path.clone(),
+        content: .Some(page.content),
+        start_line: .Some(page.start_line),
+        end_line: .Some(page.end_line),
+        total_lines: .Some(page.total_lines),
+        truncated: .Some(page.truncated),
+        tag: .Some(page.tag),
+        anchored_content: .Some(page.anchored_content),
+    }
 }
 
 /// Bounded read, directory listing, file search and content search over one
@@ -148,34 +196,11 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         limit: Option<u64>,
     ) -> ScanRead fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
-            .Some(stat) => stat,
-            .None => fail .NotFound,
-        }
-        if stat.kind != .File || stat.nlink > 1u64 {
-            fail .Forbidden
-        }
-        if stat.len > SCAN_MAX_BLOB_BYTES {
-            fail .LimitExceeded
-        }
-        let data = scan_read_bytes(target.path.clone(), SCAN_MAX_BLOB_BYTES)?
+        let data = scan_file_bytes(target.path)?
         let view = data.view_of()
         let text: Option<str> = scan_text_of_data(view)
         match text {
-            .None => {
-                let hint = scan_mime_hint(path.clone())
-                ScanRead {
-                    path: path.clone(),
-                    binary: .Some(true),
-                    bytes: .Some(view.len()),
-                    mime_hint: .Some(hint),
-                    content: .None,
-                    start_line: .None,
-                    end_line: .None,
-                    total_lines: .None,
-                    truncated: .None,
-                }
-            }
+            .None => scan_binary_reply(path, view.len()),
             .Some(body) => {
                 let start: u64 = match offset {
                     .Some(value) => value,
@@ -478,6 +503,22 @@ priv fn scan_read_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sy
         std.sys.IoError { kind: .Invalid, .. } => fail .LimitExceeded,
         std.sys.IoError { kind: .IsDir, .. } => fail .Forbidden,
         std.sys.IoError { .. } => fail .Unavailable,
+    }
+}
+
+priv fn scan_file_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let .Some(stat) = stat_of(path.clone())? else { fail .NotFound }
+    if stat.kind != .File || stat.nlink > 1u64 { fail .Forbidden }
+    if stat.len > SCAN_MAX_BLOB_BYTES { fail .LimitExceeded }
+    scan_read_bytes(path, SCAN_MAX_BLOB_BYTES)?
+}
+
+priv fn scan_binary_reply(path: str, size: u64) -> ScanRead {
+    ScanRead {
+        path: path.clone(),
+        binary: .Some(true),
+        bytes: .Some(size),
+        mime_hint: .Some(scan_mime_hint(path)),
     }
 }
 

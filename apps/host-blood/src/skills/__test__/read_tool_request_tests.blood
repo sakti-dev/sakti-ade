@@ -1,0 +1,92 @@
+namespace host_blood.skills
+
+priv fn rt_list_offset(args_json: str) -> Option<u64> {
+    let .Some(request) = read_skill_request(args_json.clone()) else { return .None }
+    match request {
+        .List(offset) => .Some(offset),
+        .Read { .. } => .None,
+    }
+}
+
+priv fn rt_read_args(args_json: str) -> Option<(str, str)> {
+    let .Some(request) = read_skill_request(args_json.clone()) else { return .None }
+    match request {
+        .List(_) => .None,
+        .Read { name, path } => .Some((name, path)),
+    }
+}
+
+test "read_skill request: strict canonical selection and bounded offsets" {
+    assert rt_list_offset("{}") is .Some(0u64)
+    assert rt_list_offset("{\"offset\":25}") is .Some(25u64)
+    assert rt_list_offset("{\"offset\":99999}") is .Some(8192u64)
+    assert rt_list_offset("{\"offset\":null}") is .None
+    assert rt_list_offset("{\"offset\":-1}") is .None
+    assert rt_list_offset("{\"offset\":1.5}") is .None
+    assert rt_list_offset("{\"offset\":1,\"name\":\"demo\"}") is .None
+    assert rt_list_offset("[]") is .None
+    assert rt_list_offset("{\"extra\":1}") is .None
+
+    let .Some(default_read) = rt_read_args("{\"name\":\"demo\"}") else { assert false; return }
+    assert default_read.0 == "demo"
+    assert default_read.1 == "SKILL.md"
+    let .Some(path_read) = rt_read_args("{\"name\":\"demo\",\"path\":\"references/notes.md\"}") else { assert false; return }
+    assert path_read.0 == "demo"
+    assert path_read.1 == "references/notes.md"
+    let .Some(reordered) = rt_read_args("{\"path\":\"references/notes.md\",\"name\":\"demo\"}") else { assert false; return }
+    assert reordered.0 == "demo"
+    assert reordered.1 == "references/notes.md"
+    assert rt_read_args("{\"name\":\"demo\",\"path\":\"references/notes.md\",\"offset\":0}") is .None
+    assert rt_read_args("{\"path\":\"references/notes.md\"}") is .None
+    assert rt_read_args("{\"name\":\"demo\",\"extra\":1}") is .None
+    assert rt_read_args("{\"name\":null}") is .None
+    assert rt_read_args("{\"name\":7}") is .None
+    assert rt_read_args("{\"name\":\"   \"}") is .None
+    assert rt_read_args("{\"name\":\"demo\",\"path\":\"\"}") is .None
+    assert rt_read_args("{\"name\":\"demo\",\"path\":7}") is .None
+    assert rt_read_args("{\"name\":\"demo\",\"path\":\"  \"}") is .None
+    let max_name = ""
+    loop (index: u64 = 0) {
+        if index >= 256u64 { break }
+        max_name.push("a")
+        continue(index + 1u64)
+    }
+    let .Some(max_read) = rt_read_args("{\"name\":\"${max_name}\"}") else { assert false; return }
+    assert max_read.0 == max_name
+    assert max_read.1 == "SKILL.md"
+    max_name.push("a")
+    assert read_skill_request("{\"name\":\"${max_name}\"}") is .None
+}
+
+test "read_skill page: ordered metadata, 24 item cap, byte cap and next offset" {
+    let entries: Vec<SkillListEntry> = []
+    for index in 0..30u64 {
+        let name = "skill-"
+        std.text.push_u64(mut name, index)
+        entries.push(SkillListEntry { name: name, description: "Fixture description." })
+    }
+    let first = read_skill_page(entries.clone(), 0u64)
+    assert first.skills.len() == 24u64
+    assert first.skills[0].name == "skill-0"
+    assert first.skills[23].name == "skill-23"
+    assert first.next_offset is .Some(24u64)
+    let second = read_skill_page(entries.clone(), 24u64)
+    assert second.skills.len() == 6u64
+    assert second.skills[0].name == "skill-24"
+    assert second.next_offset is .None
+    let clamped = read_skill_page(entries.clone(), 99999u64)
+    assert clamped.skills.is_empty()
+    assert clamped.next_offset is .None
+
+    let huge: Vec<SkillListEntry> = []
+    let description = "x"
+    loop (index: u64 = 0) {
+        if index >= 24576u64 { break }
+        description.push("x")
+        continue(index + 1u64)
+    }
+    huge.push(SkillListEntry { name: "huge", description: description })
+    let capped = read_skill_page(huge, 0u64)
+    assert capped.skills.is_empty()
+    assert capped.next_offset is .Some(0u64)
+}

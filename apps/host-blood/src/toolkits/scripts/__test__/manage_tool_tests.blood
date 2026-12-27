@@ -713,3 +713,284 @@ test "manage_script status filters scripts and isolates Mission, attempt and gen
         assert other_mission_result.runs.len() == 0u64
     }
 }
+
+priv fn mt_invoke_canonical(
+    scope: host_blood.toolkits.codemode.RunScope,
+    auth: AuthConfig,
+    workspace: WorkspaceConfig,
+    manifest: Option<str>,
+    cell: std.sync.Shared<std.sync.Mutex<MtCalls>>,
+    path: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    provide {
+        MtAuthority(auth.clone(), cell),
+        MtWorkspace(workspace.clone(), cell),
+        MtRead(manifest.clone()),
+        ScriptDiscovery.Manifest,
+        MtProcess(cell),
+        ScriptRuns.Sqlite(path.clone()),
+    } {
+        manage_script_canonical(scope, args_json)
+    }
+}
+
+test "script.manage canonical status resolves grant Project and rejects missing script ID" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("canonical-script-status")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let scope = mt_scope(MT_MISSION, MT_ATTEMPT)
+        let status = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\"}",
+        )
+        assert status.ok
+        let view = std.json.decode<ManageScriptStatusResult>(status.result_json) ?? assert false
+        assert view.projects.len() == 1u64
+        assert view.projects[0u64].id == MT_PROJECT_A
+        assert view.projects[0u64].name == "API"
+        assert view.projects[0u64].directory is .Some("/fixture/attempt")
+        assert view.projects[0u64].scripts.len() == 2u64
+        assert view.projects[0u64].scripts[0u64].state == "idle"
+        assert view.projects[0u64].scripts[0u64].exit_code is .None
+        assert view.runs.len() == 0u64
+
+        let selected_missing = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\",\"script_id\":\"${MT_PROJECT_A}:missing\"}",
+        )
+        assert !selected_missing.ok
+        assert selected_missing.result_json.contains("unknown_script")
+        let auth_before = mt_auth_calls(cell)
+        let workspace_before = mt_workspace_calls(cell).len()
+        let discovery_before = mt_discovery_calls(cell).len()
+
+        let missing_id = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"run\"}",
+        )
+        assert !missing_id.ok
+        assert missing_id.result_json.contains("invalid_request")
+        assert mt_auth_calls(cell) == auth_before
+        assert mt_workspace_calls(cell).len() == workspace_before
+        assert mt_discovery_calls(cell).len() == discovery_before
+        assert mt_starts(cell).is_empty()
+
+        let bad: Vec<str> = [
+            "{\"action\":\"status\",\"project_id\":\"${MT_PROJECT_A}\"}",
+            "{\"action\":\"status\",\"cwd\":\"/tmp\"}",
+            "{\"action\":\"launch\"}",
+            "{",
+        ]
+        for args in bad.view_of() {
+            let reply = mt_invoke_canonical(
+                scope,
+                mt_auth(MT_PROJECT_A, 3u64),
+                mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+                .Some(MT_MANIFEST.clone()),
+                cell,
+                path,
+                args,
+            )
+            assert !reply.ok
+            assert reply.result_json.contains("invalid_request")
+        }
+        assert mt_auth_calls(cell) == auth_before
+        assert mt_workspace_calls(cell).len() == workspace_before
+        assert mt_discovery_calls(cell).len() == discovery_before
+        assert mt_starts(cell).is_empty()
+    }
+}
+
+test "script.manage canonical runs a fake process and refuses a stale generation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("canonical-script-run")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let scope = mt_scope(MT_MISSION, MT_ATTEMPT)
+        let launched = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"run\",\"script_id\":\"${MT_PROJECT_A}:test\"}",
+        )
+        assert launched.ok
+        let mutation = std.json.decode<ManageScriptMutationResult>(launched.result_json) ?? assert false
+        let run = mutation.run
+        assert run.script_id == "${MT_PROJECT_A}:test"
+        assert run.name == "test"
+        assert run.command == "npm run test"
+        assert run.state == .Running
+        assert run.exit_code is .None
+        assert run.run_id.len() > 0u64
+        assert mt_auth_calls(cell) == 2u64
+        assert mt_starts(cell).len() == 1u64
+        assert mt_starts(cell)[0u64] == run.run_id
+
+        let status = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\"}",
+        )
+        assert status.ok
+        let view = std.json.decode<ManageScriptStatusResult>(status.result_json) ?? assert false
+        assert view.runs.len() == 1u64
+        assert view.runs[0u64].run_id == run.run_id
+        assert view.runs[0u64].state == .Running
+        let test_state = false
+        for script in view.projects[0u64].scripts.view_of() {
+            if script.id == "${MT_PROJECT_A}:test" {
+                assert script.state == "running"
+                test_state = true
+            } else {
+                assert script.state == "idle"
+            }
+        }
+        assert test_state
+
+        let stopped = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"stop\",\"script_id\":\"${MT_PROJECT_A}:test\"}",
+        )
+        assert stopped.ok
+        let stopped_result = std.json.decode<ManageScriptMutationResult>(stopped.result_json) ?? assert false
+        assert stopped_result.run.state == .Stopped
+
+        let stale_cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move stale_cell)
+        let auth = mt_auth(MT_PROJECT_A, 3u64)
+        auth.bump_after_first = true
+        let stale = mt_invoke_canonical(
+            scope,
+            auth,
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            stale_cell,
+            path,
+            "{\"action\":\"run\",\"script_id\":\"${MT_PROJECT_A}:test\"}",
+        )
+        assert !stale.ok
+        assert stale.result_json.contains("stale_attempt")
+        assert mt_auth_calls(stale_cell) == 2u64
+        assert mt_starts(stale_cell).is_empty()
+    }
+}
+
+test "script.manage canonical requires one Worker mount and scopes script IDs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("canonical-script-grant")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let scope = mt_scope(MT_MISSION, MT_ATTEMPT)
+
+        let multi_cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move multi_cell)
+        let multi = mt_auth(MT_PROJECT_A, 3u64)
+        multi.project_ids = [MT_PROJECT_A.clone(), MT_PROJECT_B.clone()]
+        let reply = mt_invoke_canonical(
+            scope,
+            multi,
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            multi_cell,
+            path,
+            "{\"action\":\"status\"}",
+        )
+        assert !reply.ok
+        assert reply.result_json.contains("forbidden")
+        assert mt_workspace_calls(multi_cell).is_empty()
+        assert mt_discovery_calls(multi_cell).is_empty()
+
+        let role_cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move role_cell)
+        let roles: Vec<host_blood.toolkits.codemode.ToolkitRole> = [.Plan, .Specify, .Verify]
+        for role in roles.view_of() {
+            let auth = mt_auth(MT_PROJECT_A, 3u64)
+            auth.role = role
+            let role_reply = mt_invoke_canonical(
+                scope,
+                auth,
+                mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+                .Some(MT_MANIFEST.clone()),
+                role_cell,
+                path,
+                "{\"action\":\"status\"}",
+            )
+            assert !role_reply.ok
+            assert role_reply.result_json.contains("forbidden")
+        }
+        assert mt_workspace_calls(role_cell).is_empty()
+        assert mt_discovery_calls(role_cell).is_empty()
+
+        let generation_cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move generation_cell)
+        let ungenerated = mt_auth(MT_PROJECT_A, 3u64)
+        ungenerated.generation = .None
+        let generation_reply = mt_invoke_canonical(
+            scope,
+            ungenerated,
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            generation_cell,
+            path,
+            "{\"action\":\"status\"}",
+        )
+        assert !generation_reply.ok
+        assert generation_reply.result_json.contains("stale_attempt")
+        assert mt_workspace_calls(generation_cell).is_empty()
+
+        let prefix_cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move prefix_cell)
+        let prefix_reply = mt_invoke_canonical(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            prefix_cell,
+            path,
+            "{\"action\":\"run\",\"script_id\":\"${MT_PROJECT_B}:test\"}",
+        )
+        assert !prefix_reply.ok
+        assert prefix_reply.result_json.contains("invalid_request")
+        assert mt_workspace_calls(prefix_cell).is_empty()
+        assert mt_discovery_calls(prefix_cell).is_empty()
+        assert mt_starts(prefix_cell).is_empty()
+    }
+}

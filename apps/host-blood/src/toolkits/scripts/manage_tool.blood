@@ -238,3 +238,189 @@ pub fn manage_script(
     }
     ok(std.json.encode(result))
 }
+
+priv fn canonical_state_label(state: RunState) -> str {
+    match state {
+        .Running => "running",
+        .Finished => "finished",
+        .Failed => "failed",
+        .Stopped => "stopped",
+        .Interrupted => "interrupted",
+        .CleanupFailed => "cleanup_failed",
+    }
+}
+
+priv fn canonical_run(run: ScriptRun) -> ManageScriptViewRun {
+    ManageScriptViewRun {
+        script_id: run.script_id.clone(),
+        name: run.name.clone(),
+        command: run.command.clone(),
+        run_id: run.run_id.clone(),
+        state: run.state,
+        exit_code: run.exit_code,
+    }
+}
+
+priv fn canonical_status_reply(
+    member: host_blood.toolkits.workspace.WorkspaceMember,
+    selected: Option<str>,
+    scope_key: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { ScriptDiscovery, ScriptRuns } {
+    let catalog = match try ScriptDiscovery.catalog(member) {
+        .Ok(catalog) => catalog,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    let runs = match try ScriptRuns.list(scope_key) {
+        .Ok(runs) => runs,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    let filtered_runs: Vec<ScriptRun> = []
+    for run in runs.view_of() {
+        if selected.is_none() || selected == .Some(run.script_id.clone()) {
+            filtered_runs.push(run.clone())
+        }
+    }
+    let view: Vec<ManageScriptViewScript> = []
+    for script in catalog.scripts.view_of() {
+        if selected.is_none() || selected == .Some(script.id.clone()) {
+            let state = "idle"
+            let exit_code: Option<i32> = .None
+            for run in filtered_runs.view_of() {
+                if run.script_id == script.id {
+                    state = canonical_state_label(run.state)
+                    exit_code = run.exit_code
+                }
+            }
+            view.push(ManageScriptViewScript {
+                id: script.id.clone(),
+                name: script.name.clone(),
+                command: script.command.clone(),
+                state: state.clone(),
+                exit_code: exit_code,
+            })
+        }
+    }
+    let splits: Vec<ScriptSplit> = []
+    if selected.is_none() {
+        for split in catalog.splits.view_of() {
+            splits.push(split.clone())
+        }
+    }
+    if selected is .Some(_) && view.is_empty() && filtered_runs.is_empty() {
+        return refused("unknown_script")
+    }
+    let directory: Option<str> = match member.tree {
+        .Some(tree) => .Some(tree.root.clone()),
+        .None => .None,
+    }
+    let project = ManageScriptViewProject {
+        id: catalog.id.clone(),
+        name: catalog.name.clone(),
+        notice: catalog.notice.clone(),
+        directory: directory,
+        scripts: view,
+        splits: splits,
+    }
+    let projects: Vec<ManageScriptViewProject> = []
+    projects.push(project)
+    let public_runs: Vec<ManageScriptViewRun> = []
+    for run in filtered_runs.view_of() {
+        public_runs.push(canonical_run(run))
+    }
+    let result = ManageScriptStatusResult { projects: projects, runs: public_runs }
+    ok(std.json.encode(result))
+}
+
+/// Canonical Code Mode adapter. The Project comes from the single live grant
+/// mount, and the request carries only action and optional script ID.
+pub fn manage_script_canonical(
+    scope: host_blood.toolkits.codemode.RunScope,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    ScriptWorkspace,
+    ScriptDiscovery,
+    ScriptRuns,
+} {
+    if args_json.len() > MANAGE_ARGS_LIMIT {
+        return refused("invalid_request")
+    }
+    let request = parse_canonical_script_args(args_json) ?? return refused("invalid_request")
+    let binding = match live_binding(scope) {
+        .Ok(binding) => binding,
+        .Err(code) => return refused(code),
+    }
+    if binding.project_ids.len() != 1u64 {
+        return refused("forbidden")
+    }
+    let project_id = binding.project_ids[0u64].clone()
+    if project_id.is_empty() {
+        return refused("forbidden")
+    }
+    let generation: u64 = match binding.generation {
+        .Some(generation) => generation,
+        .None => return refused("stale_attempt"),
+    }
+    let control = is_control_action(request.action)
+    let selected: Option<str> = request.script_id.clone()
+    if selected is .Some(script_id) {
+        if !scoped_script_id(project_id, script_id) {
+            return refused("invalid_request")
+        }
+    } else if control {
+        return refused("invalid_request")
+    }
+
+    let member = match try ScriptWorkspace.member(scope, project_id) {
+        .Ok(member) => member,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    if member.project_id != project_id {
+        return refused("worktree_not_ready")
+    }
+    let scope_key = attempt_scope_key(
+        binding.scope.mission_id,
+        binding.scope.attempt_id,
+        generation,
+        project_id,
+    )
+    if !control {
+        return canonical_status_reply(member, selected, scope_key)
+    }
+
+    let .Some(script_id) = selected else { return refused("invalid_request") }
+    let command = match try ScriptDiscovery.resolve(member, script_id) {
+        .Ok(command) => command,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    if command.script.id != script_id {
+        return refused("unknown_script")
+    }
+    let .Some(member_tree) = member.tree.clone() else {
+        return refused("worktree_not_ready")
+    }
+    if command.tree.commit.is_some()
+        || command.tree.root != member_tree.root
+        || command.tree.common_dir != member_tree.common_dir {
+        return refused("worktree_not_ready")
+    }
+
+    let live = match live_binding(scope) {
+        .Ok(binding) => binding,
+        .Err(code) => return refused(code),
+    }
+    if live.generation != .Some(generation) {
+        return refused("stale_attempt")
+    }
+    if live.project_ids.len() != 1u64 || live.project_ids[0u64] != project_id {
+        return refused("forbidden")
+    }
+
+    let applied = match try ScriptRuns.apply(scope_key, request.action, command) {
+        .Ok(applied) => applied,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    let .Some(run) = applied else { return refused("unknown_script") }
+    let result = ManageScriptMutationResult { run: canonical_run(run) }
+    ok(std.json.encode(result))
+}

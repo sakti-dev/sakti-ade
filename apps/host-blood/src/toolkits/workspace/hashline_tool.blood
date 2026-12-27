@@ -1,0 +1,91 @@
+namespace host_blood.toolkits.workspace
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HashlineToolInput {
+    pub input: str,
+}
+
+@derive(std.Json)
+priv struct HashlineToolResult {
+    pub path: str,
+    pub tag: str,
+    pub first_changed_line: u32,
+    pub edits_applied: u64,
+    pub diff: str,
+    pub updated_excerpt: str,
+    pub warnings: Vec<str>,
+}
+
+pub fn workspace_hashline_edit(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
+    let args = std.json.decode<HashlineToolInput>(args_json)
+        ?? return hashline_tool_refused("invalid_request", "Provide a single hashline edit input.")
+    let result = apply_workspace_hashline(scope, project_id, args.input, mut snapshots) catch {
+        error => return hashline_tool_refused(Error.code(error), Error.message(error)),
+    }
+    match result {
+        .Ok(value) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(value) },
+        .Err(error) => error,
+    }
+}
+
+priv fn apply_workspace_hashline(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    input: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> Result<HashlineToolResult, host_blood.toolkits.codemode.ToolReply> needs { Access, Files, std.sys.Fs } fails { Error } {
+    let header = peek_hashline_header(input.clone()) catch {
+        error => return .Err(hashline_tool_refused(HashlineEditError.code(error), HashlineEditError.message(error))),
+    }
+    let mount = Access.mount(scope.clone(), project_id.clone())?
+    if !mount.can_write { fail Error.Forbidden }
+    let target = resolve_target(mount, header.path.clone())?
+    let data = scan_file_bytes(target.path.clone())?
+    let text = scan_text_of_data(data.view_of()) ?? fail Error.Forbidden
+    if text.contains("\0") { fail Error.Forbidden }
+    let lookup = match header.tag {
+        .Some(tag) => HashlineSnapshotStore.lookup_tag(snapshots, target.path.clone(), tag),
+        .None => HashlineTagLookup.NeverIssued,
+    }
+    let outcome = apply_single_file_edit(input, lookup, text.clone()) catch {
+        error => return .Err(hashline_tool_refused(HashlineEditError.code(error), HashlineEditError.message(error))),
+    }
+    Files.write_text(scope, project_id, header.path.clone(), .Some(text), outcome.disk_text.clone())?
+
+    let after = hashline_normalize_text(outcome.disk_text)
+    let center = std.num.max(outcome.first_changed_line, 1u32)
+    let start = std.num.max(center.saturating_sub(2u32), 1u32)
+    let end = std.num.min(center + 5u32, after.split("\n").len().to_u32())
+    let seen: Vec<u32> = []
+    for line in start..end + 1u32 {
+        seen.push(line)
+    }
+    let _ = HashlineSnapshotStore.record(mut snapshots, target.path, after, seen)
+    let diff = if outcome.diff.len() > SCAN_READ_PAGE_BYTES {
+        let cut = outcome.diff.floor_char_boundary(SCAN_READ_PAGE_BYTES)
+        "${outcome.diff[0..cut]}\n[diff truncated]"
+    } else {
+        outcome.diff.clone()
+    }
+    .Ok(HashlineToolResult {
+        path: outcome.path,
+        tag: outcome.tag,
+        first_changed_line: outcome.first_changed_line,
+        edits_applied: outcome.edits_applied,
+        diff,
+        updated_excerpt: outcome.updated_excerpt,
+        warnings: outcome.warnings,
+    })
+}
+
+priv fn hashline_tool_refused(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false, result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+    }
+}

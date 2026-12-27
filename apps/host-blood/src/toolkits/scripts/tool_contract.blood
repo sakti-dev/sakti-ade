@@ -19,3 +19,55 @@ pub struct ManageScriptResult {
     pub runs: Vec<ScriptRun> = [],
     pub run: Option<ScriptRun> = .None,
 }
+
+/// The canonical Code Mode request gets its Project from the granted scope.
+pub fn parse_canonical_script_args(args_json: str) -> Option<ScriptRequest> {
+    let request = std.json.decode<ScriptRequest>(args_json) ?? return .None
+    if request.script_id is .Some(id) {
+        if id.len() > SCRIPT_ID_LIMIT { return .None }
+    } else if request.action != .Status {
+        return .None
+    }
+    .Some(request)
+}
+
+/// Rust-shaped canonical `script.manage` response records.
+@derive(std.Json)
+pub struct ManageScriptViewScript {
+    pub id: str,
+    pub name: str,
+    pub command: str,
+    pub state: str,
+    pub exit_code: Option<i32> = .None,
+}
+
+@derive(std.Json)
+pub struct ManageScriptViewProject {
+    pub id: str,
+    pub name: str,
+    pub notice: Option<str> = .None,
+    pub directory: Option<str> = .None,
+    pub scripts: Vec<ManageScriptViewScript> = [],
+    pub splits: Vec<ScriptSplit> = [],
+}
+
+@derive(std.Json)
+pub struct ManageScriptViewRun {
+    pub script_id: str,
+    pub name: str,
+    pub command: str,
+    pub run_id: str,
+    pub state: RunState,
+    pub exit_code: Option<i32> = .None,
+}
+
+@derive(std.Json)
+pub struct ManageScriptStatusResult {
+    pub projects: Vec<ManageScriptViewProject> = [],
+    pub runs: Vec<ManageScriptViewRun> = [],
+}
+
+@derive(std.Json)
+pub struct ManageScriptMutationResult {
+    pub run: ManageScriptViewRun,
+}

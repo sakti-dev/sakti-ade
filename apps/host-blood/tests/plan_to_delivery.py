@@ -137,6 +137,9 @@ for line in sys.stdin:
                         (52, "return await manage_script(" + json.dumps({
                             "action": "run", "project_id": project, "script_id": project + ":dev",
                         }) + ");", False),
+                        (54, "return await tool_call({name:'script.manage',arguments:{action:'status'}});", False),
+                        (55, "return await read_skill({});", False),
+                        (56, "return await read_skill({name:'Fixture guidance'});", False),
                     ):
                         send({"method": transport["call"], "id": number, "params": {
                             "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -144,8 +147,12 @@ for line in sys.stdin:
                         }})
                         result = json.loads(sys.stdin.readline())
                         assert result["id"] == number and result["result"]["isError"] == denied_call, result
-                        if number == 51:
+                        if number in (51, 56):
                             assert "original skill instructions" in json.dumps(result), result
+                        if number == 55:
+                            page = json.loads(result["result"]["content"][0]["text"])
+                            assert page["skills"] == [{"name": "Fixture guidance", "description": "Local test guidance"}], page
+                            assert page["next_offset"] is None, page
                     deadline = time.monotonic() + 5
                     while not (root / "toolkit-script-ok").exists():
                         assert time.monotonic() < deadline, "own Project script never ran"
@@ -208,6 +215,30 @@ for line in sys.stdin:
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 42 and not reply["result"]["isError"], reply
                 if deliverable == "api-slice" and toolkit_file.exists():
+                    def hashline_call(call_id, source, *, refused=False):
+                        send({"method": transport["call"], "id": call_id, "params": {
+                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                            "name": "sakti_codemode", "arguments": {"code": source},
+                        }})
+                        answer = json.loads(sys.stdin.readline())
+                        assert answer["id"] == call_id and answer["result"]["isError"] == refused, answer
+                        if not refused:
+                            return json.loads(answer["result"]["content"][0]["text"])
+
+                    raw = hashline_call(60, "return await read({path:'TOOLKIT.md',format:'raw'});")
+                    assert raw["content"] == "after" and "tag" not in raw, raw
+                    anchored = hashline_call(61, "return await read({path:'TOOLKIT.md',format:'anchored'});")
+                    tag = anchored["tag"]
+                    assert len(tag) == 4 and all(ch in "0123456789ABCDEF" for ch in tag), anchored
+                    assert anchored["anchored_content"] == f"[TOOLKIT.md#{tag}]\n1:after", anchored
+                    invalid = f"[TOOLKIT.md#ZZZZ]\nPUT 1.=1:\n+invalid"
+                    hashline_call(62, "return await hashline_edit({input:" + json.dumps(invalid) + "});", refused=True)
+                    edit = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+anchored"
+                    edited = hashline_call(63, "return await hashline_edit({input:" + json.dumps(edit) + "});")
+                    assert edited["first_changed_line"] == 1 and edited["edits_applied"] == 1, edited
+                    assert edited["tag"] != tag and "anchored" in edited["updated_excerpt"], edited
+                    outdated = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+stale overwrite"
+                    hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
                     send({"method": transport["call"], "id": 47, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": (
@@ -759,7 +790,7 @@ return {{verified: true}};
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
             assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact
-            assert (api / "TOOLKIT.md").read_text() == "after\n"
+            assert (api / "TOOLKIT.md").read_text() == "anchored\n"
             assert (workspace / "toolkit-script-ok").exists()
             pid = int((workspace / "toolkit-script-ok").read_text())
             try:
@@ -1665,6 +1696,10 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         worktree_file = workspace / "worker-worktrees" / edit["attempt_id"] / "RESULT.md"
         assert worktree_file.read_text() == "guarded\n"
         answer(edit, "allow")
+        hashline = pending("RESULT.md", resumed["attempt_id"], tool="hashline_edit")
+        assert hashline["permission_id"] != edit["permission_id"]
+        assert worktree_file.read_text() == "approved structured edit\n"
+        answer(hashline, "allow")
         patch = pending(None, resumed["attempt_id"], tool="workspace.apply_patch")
         assert set(json.loads(patch["path"])) == {"MOVE-ME.md", "MOVED.md", "DELETE-ME.md"}
         assert (worktree_file.parent / "MOVE-ME.md").exists()
@@ -1690,14 +1725,14 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
     statuses = {"expired", "denied", "consumed"}
     assert {row["status"] for row in entries} == statuses, entries
     assert all("args_json" not in row for row in entries)
-    expected = "approved structured edit\n" if desktop is None else "guarded\n"
+    expected = "approved hashline edit\n" if desktop is None else "guarded\n"
     assert (api / "RESULT.md").read_text() == expected
     assert (api / "ACCEPTANCE.md").read_text() == "guarded\n"
     if desktop is None:
         assert (api / "MOVED.md").read_text() == "after move\n"
         assert not (api / "MOVE-ME.md").exists()
         assert not (api / "DELETE-ME.md").exists()
-        assert len(entries) == 7, entries
+        assert len(entries) == 8, entries
         assert (api / "BASH-APPROVED.md").read_text() == "approved shell\n"
         assert not (api / "BASH-DENIED.md").exists()
         print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")

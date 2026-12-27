@@ -31,6 +31,10 @@ def prompt(params):
             "edits": [{"old_text": "guarded", "new_text": "approved structured edit"}],
         }
         assert mutate(transport, "workspace_edit_text", edit) == "written"
+        page = json.loads(call_code(transport, "return await read({path:'RESULT.md',format:'anchored'});"))
+        assert page["anchored_content"] == f"[RESULT.md#{page['tag']}]\n1:approved structured edit", page
+        edit_text = f"[RESULT.md#{page['tag']}]\nPUT 1.=1:\n+approved hashline edit"
+        assert mutate(transport, "hashline_edit", {"input": edit_text}) == "written"
         patch = (
             "*** Begin Patch\n"
             "*** Update File: MOVE-ME.md\n*** Move to: MOVED.md\n@@\n"
@@ -47,6 +51,17 @@ def write(transport, project, path):
                   {"project": project, "path": path, "text": "guarded\n"})
 
 
+def call_code(transport, code):
+    call_id = next(CALL_IDS)
+    send({"method": transport["call"], "id": call_id, "params": {
+        "sessionId": SESSION, "binding": transport["binding"],
+        "name": "sakti_codemode", "arguments": {"code": code},
+    }})
+    reply = json.loads(sys.stdin.readline())
+    assert reply["id"] == call_id and not reply["result"]["isError"], reply
+    return reply["result"]["content"][0]["text"]
+
+
 def mutate(transport, tool, args):
     code = (
         f"try {{ await {tool}(" + json.dumps(args) + "); return 'written'; } "
@@ -57,19 +72,12 @@ def mutate(transport, tool, args):
     assert not os.path.exists("/etc/passwd")
     deadline = time.monotonic() + 22
     while time.monotonic() < deadline:
-        call_id = next(CALL_IDS)
-        send({"method": transport["call"], "id": call_id, "params": {
-            "sessionId": SESSION, "binding": transport["binding"],
-            "name": "sakti_codemode", "arguments": {"code": code},
-        }})
-        reply = json.loads(sys.stdin.readline())
-        assert reply["id"] == call_id, reply
-        result = reply["result"]["content"][0]["text"]
+        result = call_code(transport, code)
         if "permission_denied" in result:
             return "denied"
         if "written" in result:
             return "written"
-        assert "approval_required" in result, reply
+        assert "approval_required" in result, result
         time.sleep(0.25)
     raise RuntimeError("permission response timed out")
 
