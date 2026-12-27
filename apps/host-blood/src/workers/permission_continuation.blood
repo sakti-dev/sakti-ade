@@ -188,6 +188,7 @@ priv fn invoke_continued(
     host_blood.toolkits.codemode.ToolDispatcher,
     PermissionGate,
     host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames,
 } {
     let policy = worker_tool_policy(run.mode, call.name)
     if policy is .Unsupported {
@@ -210,6 +211,7 @@ priv fn invoke_continued(
 /// derived from the run and validated action, never read from script arguments.
 pub layer RestrictedWorkerTools(db_path: str, run: PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames,
     host_blood.toolkits.codemode.ToolDispatcher,
     std.sys.Fs,
     std.sys.Clock,

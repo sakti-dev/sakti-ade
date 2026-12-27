@@ -20,7 +20,10 @@ def prompt(params):
     transport = params["_meta"]["saktiTools"]
     text = json.dumps(params)
     project = re.search(r"Project ID: ([a-f0-9-]+)", text)[1]
-    check_scan(transport, project)
+    names = next((json.loads(arg.removeprefix("scan-names:")) for arg in sys.argv[2:]
+                  if arg.startswith("scan-names:")), [])
+    name_index = int("(desktop-slice)" in text)
+    check_scan(transport, project, names[name_index] if names else None)
     if "web-fetch" in sys.argv[2:]:
         seeded = call_code(transport, "store('restricted-receipt', 'persisted'); return true;")
         assert json.loads(seeded) is True, seeded
@@ -72,7 +75,7 @@ def prompt(params):
         assert mutate(transport, "bash", {"command": "printf 'approved shell\\n' > BASH-APPROVED.md"}) == "written"
 
 
-def check_scan(transport, project):
+def check_scan(transport, project, project_name=None):
     code = (
         "const project = " + json.dumps(project) + ";"
         "const files = await find({project,pattern:'README.md'});"
@@ -90,6 +93,10 @@ def check_scan(transport, project):
         "return true;"
     )
     assert json.loads(call_code(transport, code)) is True
+    if project_name is not None:
+        args = json.dumps({"project": project_name, "path": "README.md", "format": "raw"})
+        page = json.loads(call_code(transport, "return await read(" + args + ");"))
+        assert page["content"], page
 
 
 def write(transport, project, path):

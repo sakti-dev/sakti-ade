@@ -337,6 +337,7 @@ test "controlled Worker adapter proves exact approved effects and denies everyth
             DbSlices(db_path.clone()),
             host_blood.workers.WorkerAccess(claim),
             host_blood.toolkits.workspace.Files.Host,
+            host_blood.toolkits.workspace.ProjectNames.Omitted,
             host_blood.workers.WorkerTools,
             host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
         } {
@@ -448,6 +449,7 @@ test "restart expires consent, retains the draft, and successor generation needs
             DbSlices(db_path.clone()),
             host_blood.workers.WorkerAccess(claim_a),
             host_blood.toolkits.workspace.Files.Host,
+            host_blood.toolkits.workspace.ProjectNames.Omitted,
             host_blood.workers.WorkerTools,
             host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
         } {
@@ -544,6 +546,7 @@ test "restart expires consent, retains the draft, and successor generation needs
             DbSlices(db_path.clone()),
             host_blood.workers.WorkerAccess(claim_b),
             host_blood.toolkits.workspace.Files.Host,
+            host_blood.toolkits.workspace.ProjectNames.Omitted,
             host_blood.workers.WorkerTools,
             host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
         } {

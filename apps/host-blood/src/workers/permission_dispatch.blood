@@ -80,11 +80,8 @@ pub struct ValidatedCall {
 
 /// Validate the bounded read/scan request before any downstream tool call.
 priv fn scan_request_valid(
-    project_id: str,
-    project: Option<str>,
     path: str,
 ) -> bool {
-    if project.is_some() && project != .Some(project_id.clone()) { return false }
     if path == "." || path.is_empty() { return true }
     host_blood.toolkits.workspace.relative_path(path).is_some()
 }
@@ -106,6 +103,7 @@ pub fn invoke_guarded(
     host_blood.toolkits.codemode.ToolDispatcher,
     PermissionGate,
     host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames,
 } {
     let policy = worker_tool_policy(run.mode, call.name)
     if policy is .Unsupported {
@@ -203,7 +201,7 @@ pub fn validate_guarded_call(
     run: PermissionRun,
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-) -> Result<ValidatedCall, str> {
+) -> Result<ValidatedCall, str> needs { host_blood.toolkits.workspace.ProjectNames } {
     if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {
         return .Err("stale_attempt")
     }
@@ -232,35 +230,46 @@ pub fn validate_guarded_call(
         "read" => {
             let input = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json)
                 ?? return .Err("invalid_request")
-            if input.project.is_some() && input.project != .Some(run.project_id.clone())
-                || input.offset == .Some(0u64)
+            if input.offset == .Some(0u64)
                 || input.format.is_some() && input.format != .Some("raw") && input.format != .Some("anchored") {
                 return .Err("invalid_request")
             }
             let path = host_blood.toolkits.workspace.relative_path(input.path.clone()) ?? return .Err("invalid_request")
+            host_blood.toolkits.workspace.validate_workspace_project(run.project_id.clone(), input.project.clone()) catch {
+                error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
+            }
             .Ok(validated_workspace_call(call, path, std.json.encode(input), false))
         },
         "ls" => {
             let input = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json)
                 ?? return .Err("invalid_request")
-            if !scan_request_valid(run.project_id.clone(), input.project, input.path.clone()) {
+            if !scan_request_valid(input.path.clone()) {
                 return .Err("invalid_request")
+            }
+            host_blood.toolkits.workspace.validate_workspace_project(run.project_id.clone(), input.project.clone()) catch {
+                error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
             }
             .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
         },
         "find" => {
             let input = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json)
                 ?? return .Err("invalid_request")
-            if !scan_request_valid(run.project_id.clone(), input.project, input.path.clone()) {
+            if !scan_request_valid(input.path.clone()) {
                 return .Err("invalid_request")
+            }
+            host_blood.toolkits.workspace.validate_workspace_project(run.project_id.clone(), input.project.clone()) catch {
+                error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
             }
             .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
         },
         "grep" => {
             let input = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json)
                 ?? return .Err("invalid_request")
-            if !scan_request_valid(run.project_id.clone(), input.project, input.path.clone()) {
+            if !scan_request_valid(input.path.clone()) {
                 return .Err("invalid_request")
+            }
+            host_blood.toolkits.workspace.validate_workspace_project(run.project_id.clone(), input.project.clone()) catch {
+                error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
             }
             .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
         },

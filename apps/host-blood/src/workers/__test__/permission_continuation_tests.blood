@@ -247,7 +247,7 @@ test "continuation: pending returns immediately, exact retry writes once, replay
         let scope = cp_scope()
         let effects = cp_effects()
         defer std.sync.Shared.release_mutex(move effects)
-        provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run) } {
+        provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run) } {
             // A read is allowed without opening a permission row.
             let read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_read("README.md"))
             assert read.ok
@@ -310,7 +310,7 @@ test "continuation: changed args need their own consent and never reuse an appro
         let scope = cp_scope()
         let effects = cp_effects()
         defer std.sync.Shared.release_mutex(move effects)
-        provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run) } {
+        provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run) } {
             let first = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_write("B.md", "one\n"))
             assert !first.ok
             let allowed_id = cp_permission_id(first)
@@ -351,7 +351,7 @@ test "continuation: deny is observable and never applies the action" {
         let scope = cp_scope()
         let effects = cp_effects()
         defer std.sync.Shared.release_mutex(move effects)
-        provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run) } {
+        provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run) } {
             let pending = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_write("DENIED.md", "no\n"))
             assert !pending.ok
             let permission_id = cp_permission_id(pending)
@@ -382,7 +382,7 @@ test "continuation: an old generation cannot reuse consent and needs a fresh app
         let effects = cp_effects()
         defer std.sync.Shared.release_mutex(move effects)
         let permission_id = {
-            provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run0) } {
+            provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run0) } {
                 let pending = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_write("GEN.md", "old\n"))
                 assert !pending.ok
                 cp_permission_id(pending)
@@ -392,7 +392,7 @@ test "continuation: an old generation cannot reuse consent and needs a fresh app
             db_path, CP_MISSION, CP_ATTEMPT, permission_id, cp_decision("req-allow-old", .Allow),
         )?
         cp_set_generation(db_path, 1u64)?
-        provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run0) } {
+        provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run0) } {
             // The old generation's allowed row is expired and never applies.
             let old = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_write("GEN.md", "old\n"))
             assert !old.ok
@@ -400,7 +400,7 @@ test "continuation: an old generation cannot reuse consent and needs a fresh app
             assert cp_writes(effects) == 0u64
         }
         let run1 = cp_run(1u64)
-        provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run1) } {
+        provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run1) } {
             // The new generation derives a fresh ID and asks again.
             let fresh = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_write("GEN.md", "old\n"))
             assert !fresh.ok
@@ -431,7 +431,7 @@ test "continuation: denied structured edit never reaches the filesystem" {
         cp_seed(db_path)?
         let run = cp_run(0u64)
         let scope = cp_scope()
-        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run) } {
+        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run) } {
             let pending = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Changed"))
             assert !pending.ok
             assert pending.result_json.contains("approval_required")
@@ -459,7 +459,7 @@ test "continuation: structured edit stale consent and changed arguments cannot m
         let run0 = cp_run(0u64)
         let scope = cp_scope()
         let permission_id = {
-            provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run0) } {
+            provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run0) } {
                 let pending = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
                 assert !pending.ok
                 cp_permission_id(pending)
@@ -469,14 +469,14 @@ test "continuation: structured edit stale consent and changed arguments cannot m
             db_path, CP_MISSION, CP_ATTEMPT, permission_id, cp_decision("structured-old", .Allow),
         )?
         cp_set_generation(db_path, 1u64)?
-        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run0) } {
+        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run0) } {
             let stale = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
             assert !stale.ok
             assert stale.result_json.contains("stale_attempt") || stale.result_json.contains("permission_expired")
             assert cp_file(target.clone()) == "Draft\n"
         }
         let run1 = cp_run(1u64)
-        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run1) } {
+        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run1) } {
             let fresh = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
             assert !fresh.ok
             assert fresh.result_json.contains("approval_required")
@@ -524,7 +524,7 @@ test "continuation: scan reads need no permission row in both restricted modes" 
             let scope = cp_scope()
             let effects = cp_effects()
             defer std.sync.Shared.release_mutex(move effects)
-            provide { CpCountingTools(effects), CpAccess(), RestrictedWorkerTools(db_path.clone(), run) } {
+            provide { CpCountingTools(effects), CpAccess(), host_blood.toolkits.workspace.ProjectNames.Omitted, RestrictedWorkerTools(db_path.clone(), run) } {
                 let calls = [
                     host_blood.toolkits.codemode.ToolCall {
                         call_id: 10u64, name: "read",

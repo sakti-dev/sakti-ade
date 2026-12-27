@@ -279,7 +279,7 @@ test "reads are allowed in every mode and reach the downstream tool" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let reply = invoke_guarded(
             run,
             HostPermission.New { permission_id: "perm-unused" },
@@ -306,7 +306,7 @@ test "unsupported tools never reach the gate or the downstream tool" {
         defer std.sync.Shared.release_mutex(move gate)
         defer std.sync.Shared.release_mutex(move sink)
         defer std.sync.Shared.release_mutex(move access)
-        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
             let reply = invoke_guarded(
                 run,
                 HostPermission.New { permission_id: "perm-unused" },
@@ -331,7 +331,7 @@ test "canonical patch approval binds both sides of a move" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let valid = host_blood.toolkits.codemode.ToolCall {
             call_id: 1u64,
             name: "apply_patch",
@@ -364,7 +364,7 @@ test "ask mode write opens a pending action and does not write" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let reply = invoke_guarded(
             run,
             HostPermission.New { permission_id: "perm-1" },
@@ -392,7 +392,7 @@ test "exact retry consumes one Host-selected permission and writes once" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let first = invoke_guarded(
             run,
             HostPermission.New { permission_id: "perm-1" },
@@ -431,7 +431,7 @@ test "mismatched action cannot consume an approved permission" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let first = invoke_guarded(
             run,
             HostPermission.New { permission_id: "perm-1" },
@@ -468,7 +468,7 @@ test "denied pending expired consumed and unavailable decisions never write" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let first = invoke_guarded(
             run,
             HostPermission.New { permission_id: "perm-1" },
@@ -532,7 +532,7 @@ test "stale generation scope and effect recheck are rejected before Files" {
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         std.sync.Shared.with_mutex(gate) { mut state => state.view_generation = .Some(2u64) }
         let stale_open = invoke_guarded(
             run,
@@ -583,7 +583,7 @@ test "provider supplied permission ids and other projects are rejected as argume
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let injected = host_blood.toolkits.codemode.ToolCall {
             call_id: 1u64,
             name: "workspace.write_text",
@@ -632,7 +632,7 @@ test "accept edits and full access writes skip the approval gate" {
         defer std.sync.Shared.release_mutex(move gate)
         defer std.sync.Shared.release_mutex(move sink)
         defer std.sync.Shared.release_mutex(move access)
-        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
             let reply = invoke_guarded(
                 run,
                 HostPermission.New { permission_id: "perm-unused" },
@@ -657,7 +657,7 @@ test "structured edit and patch require strict canonical actions before consent"
     defer std.sync.Shared.release_mutex(move gate)
     defer std.sync.Shared.release_mutex(move sink)
     defer std.sync.Shared.release_mutex(move access)
-    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
         let injected = host_blood.toolkits.codemode.ToolCall {
             call_id: 1u64,
             name: "workspace.edit_text",
@@ -717,6 +717,12 @@ test "structured edit and patch require strict canonical actions before consent"
     }
 }
 
+priv layer GuardScanNames: host_blood.toolkits.workspace.ProjectNames {
+    fn registered_name(project_id: str) -> Option<str> fails { host_blood.toolkits.workspace.Error } {
+        if project_id == "project" { .Some("Registered Project") } else { .None }
+    }
+}
+
 test "scan reads are allowed without consent and malformed or foreign requests stay downstream-free in both restricted modes" {
     let modes = [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits]
     for mode in modes {
@@ -728,7 +734,7 @@ test "scan reads are allowed without consent and malformed or foreign requests s
         defer std.sync.Shared.release_mutex(move gate)
         defer std.sync.Shared.release_mutex(move sink)
         defer std.sync.Shared.release_mutex(move access)
-        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), GuardScanNames } {
             let allowed = [
                 host_blood.toolkits.codemode.ToolCall {
                     call_id: 10u64, name: "read",
@@ -736,7 +742,7 @@ test "scan reads are allowed without consent and malformed or foreign requests s
                 },
                 host_blood.toolkits.codemode.ToolCall {
                     call_id: 11u64, name: "read",
-                    args_json: "{\"path\":\"src/a.txt\",\"format\":\"anchored\"}",
+                    args_json: "{\"project\":\"Registered Project\",\"path\":\"src/a.txt\",\"format\":\"anchored\"}",
                 },
                 host_blood.toolkits.codemode.ToolCall {
                     call_id: 12u64, name: "ls",
@@ -805,9 +811,10 @@ test "scan reads are allowed without consent and malformed or foreign requests s
             ]
             let before = calls(sink)
             for call in refused {
+                let code = if call.call_id <= 23u64 { "unknown_project" } else { "invalid_request" }
                 let reply = invoke_guarded(run, HostPermission.New { permission_id: "perm-unused" }, scope, call)
                 assert !reply.ok
-                assert reply.result_json == "{\"code\":\"invalid_request\"}"
+                assert reply.result_json == "{\"code\":\"${code}\"}"
             }
             assert calls(sink) == before
             assert opened(gate) == 0u64

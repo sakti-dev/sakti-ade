@@ -77,6 +77,20 @@ priv layer RsAccess(root: str): host_blood.toolkits.workspace.Access {
     }
 }
 
+priv layer RsNames: host_blood.toolkits.workspace.ProjectNames {
+    fn registered_name(project_id: str) -> Option<str> fails { host_blood.toolkits.workspace.Error } {
+        if project_id == RS_PROJECT { .Some("Bound Project".clone()) } else { .None }
+    }
+}
+
+priv fn rs_project(selector: Option<str>) -> str needs { host_blood.toolkits.workspace.ProjectNames } {
+    try {
+        worker_scan_project(RS_PROJECT, selector)?
+    } catch {
+        error => "error:${host_blood.toolkits.workspace.Error.code(error)}",
+    }
+}
+
 priv fn rs_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir.clone(), name.clone())
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
@@ -90,7 +104,7 @@ priv fn rs_invoke(
 ) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
     provide {
         RsAccess(root),
-        host_blood.toolkits.workspace.ProjectNames.Omitted,
+        RsNames,
         host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host,
         RsGate,
@@ -179,6 +193,97 @@ test "restricted scan: bound Project serves anchored read, ls, find and grep" {
     }
 }
 
+test "restricted scan: selector accepts only the bound id or exact registered name" {
+    provide { RsNames } {
+        assert rs_project(.None) == RS_PROJECT
+        assert rs_project(.Some(RS_PROJECT.clone())) == RS_PROJECT
+        assert rs_project(.Some("Bound Project".clone())) == RS_PROJECT
+        assert rs_project(.Some("bound project".clone())) == "error:unknown_project"
+        assert rs_project(.Some(RS_OTHER.clone())) == "error:unknown_project"
+        assert rs_project(.Some("Other Project".clone())) == "error:unknown_project"
+    }
+}
+
+test "restricted scan: exact name and omitted arguments stay inside the granted Project" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-rs-select")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let src = std.path.join(root.clone(), "src")
+        std.sys.Fs.make_dir_all(src.clone())?
+        rs_write(src, "a.txt", "alpha\nneedle\n")?
+        let scope = rs_scope()
+        let run = rs_run()
+
+        let by_name = [
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 30u64, name: "read",
+                args_json: "{\"project\":\"Bound Project\",\"path\":\"src/a.txt\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 31u64, name: "ls",
+                args_json: "{\"project\":\"Bound Project\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 32u64, name: "find",
+                args_json: "{\"project\":\"Bound Project\",\"pattern\":\"**/*.txt\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 33u64, name: "grep",
+                args_json: "{\"project\":\"Bound Project\",\"pattern\":\"needle\"}",
+            },
+        ]
+        for call in by_name {
+            let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
+            assert reply.ok
+        }
+
+        let by_id = [
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 34u64, name: "read",
+                args_json: "{\"project\":\"${RS_PROJECT}\",\"path\":\"src/a.txt\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 35u64, name: "ls",
+                args_json: "{\"project\":\"${RS_PROJECT}\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 36u64, name: "find",
+                args_json: "{\"project\":\"${RS_PROJECT}\",\"pattern\":\"**/*.txt\"}",
+            },
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 37u64, name: "grep",
+                args_json: "{\"project\":\"${RS_PROJECT}\",\"pattern\":\"needle\"}",
+            },
+        ]
+        for call in by_id {
+            let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
+            assert reply.ok
+        }
+
+        let ls_default = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 38u64, name: "ls", args_json: "{}",
+        }, run.clone(), root.clone())
+        assert ls_default.ok
+        let ls = rs_ls(ls_default)
+        assert ls.entries.len() == 1u64
+        assert ls.entries[0u64].name == "src"
+
+        let find_default = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 39u64, name: "find",
+            args_json: "{\"pattern\":\"**/*.txt\"}",
+        }, run.clone(), root.clone())
+        assert find_default.ok
+        assert rs_find(find_default).files == ["src/a.txt"]
+
+        let grep_default = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            call_id: 40u64, name: "grep", args_json: "{\"pattern\":\"needle\"}",
+        }, run.clone(), root.clone())
+        assert grep_default.ok
+        assert rs_grep(grep_default).total_shown == 1u64
+    }
+}
+
 test "restricted scan: foreign and malformed requests are refused before Scan" {
     provide { std.sys.Host, std.os.Libc } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-rs-refuse")?
@@ -201,17 +306,17 @@ test "restricted scan: foreign and malformed requests are refused before Scan" {
             },
             host_blood.toolkits.codemode.ToolCall {
                 call_id: 12u64, name: "find",
-                args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+                args_json: "{\"project\":\"Other Project\",\"pattern\":\"*.txt\"}",
             },
             host_blood.toolkits.codemode.ToolCall {
                 call_id: 13u64, name: "grep",
-                args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\".\",\"pattern\":\"needle\"}",
+                args_json: "{\"project\":\"bound project\",\"pattern\":\"needle\"}",
             },
         ]
         for call in foreign {
             let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
             assert !reply.ok
-            assert reply.result_json == "{\"code\":\"forbidden\"}"
+            assert reply.result_json == "{\"code\":\"unknown_project\"}"
         }
 
         let malformed = [

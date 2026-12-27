@@ -103,6 +103,15 @@ cases. Older entries below preserve the results of each wave.
   while retaining the read-only assertions. Python syntax validation,
   `blood check --all-errors`, the shared library build, and
   `plan_to_delivery.py --toolkits` all passed.
+- Worker scan now resolves exact registered Project names alongside IDs
+  using the Host-bound grant in both the tool dispatcher and Restricted
+  admission. Foreign selectors fail before reaching the scan or consent
+  ledger. The scan worker passed four Restricted scan tests and seven
+  Project selector tests before the admission wiring. The headless
+  fixtures now exercise named selectors in Full Access and Restricted
+  Workers. `blood check --all-errors`, 23 permission/continuation/scan
+  tests, and the shared library build passed. Both `--restricted-single`
+  and `--toolkits` passed over Iroh with fake ACP and disposable data.
 The Project → Plan → agent integration runs over Iroh against a disposable
 Host database and fake Vibe ACP process. The end-to-end harness verifies
 Project-scoped acceptance, committed text and terminal events, duplicate

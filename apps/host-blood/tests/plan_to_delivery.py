@@ -228,6 +228,8 @@ for line in sys.stdin:
                         "if (!files.files.includes('README.md')) throw Error('missing file');"
                         "const listing = await ls({});"
                         "if (!listing.entries.some(e => e.name === 'README.md')) throw Error('missing entry');"
+                        "const named = await ls({project:" + (root / "project-names.json").read_text() + "[0]});"
+                        "if (!named.entries.some(e => e.name === 'README.md')) throw Error('named Project scan');"
                         "const matches = await grep({pattern:'api baseline', literal:true});"
                         "if (!matches.matches.some(m => m.path === 'README.md')) throw Error('missing match');"
                         "const regex = await tool_call({name:'grep', arguments:{path:'README.md',pattern:'(?i:API) baseline'}});"
@@ -664,6 +666,7 @@ for line in sys.stdin:
         ids = [project["project_id"] for project in projects]
         assert len(set(ids)) == 2, ids
         (workspace / "projects.json").write_text(json.dumps(ids))
+        (workspace / "project-names.json").write_text(json.dumps([project["name"] for project in projects]))
 
         if toolkits:
             skill_id = str(uuid.uuid4())
@@ -1434,7 +1437,9 @@ for line in sys.stdin:
             "launcher": shutil.which("bwrap"),
             "executable": str(python),
             "runtime_roots": closure,
-            "arguments": ["-I", "-c", fixture, str(api), "web-fetch"] + (["structured"] if single_project else []),
+            "arguments": ["-I", "-c", fixture, str(api), "web-fetch",
+                          "scan-names:" + json.dumps([path.name for path in checkouts])]
+                         + (["structured"] if single_project else []),
         })
         provider.write_text(provider.read_text().replace("if count == 1\n                else", "if False\n                else"))
 
@@ -1479,6 +1484,8 @@ for line in sys.stdin:
         bases = dict(zip(ids, checkout_bases))
         assert len(set(ids)) == len(checkouts), ids
         (workspace / "projects.json").write_text(json.dumps(ids))
+        if restricted:
+            assert [project["name"] for project in projects] == [path.name for path in checkouts], projects
 
         plan_body = {
             "request_id": plan_request,

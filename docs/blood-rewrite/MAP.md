@@ -157,8 +157,9 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     matches the tested repeated-line tie-breaks and keeps localized hunks
     above the former matrix budget. Verify the fallback when the new
     search limits are exhausted.
-    Worker scan covers Full Access and Restricted modes. Compare Rust's
-    scan selectors, allowed paths, and argument defaults. Finish regex
+    Worker scan covers Full Access and Restricted modes, including exact
+    registered Project names and foreign-selector refusal over Iroh.
+    Compare remaining Rust path rules and argument defaults. Finish regex
     engine limits, Unicode tables, repeat behavior, and truncation parity.
     Keep verified Full Access Worker Git evidence. Compare remaining role
     grants and concrete Rust argument and reply differences.
