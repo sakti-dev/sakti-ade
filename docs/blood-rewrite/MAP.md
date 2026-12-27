@@ -1,54 +1,34 @@
 # Blood Host port map
 
-This is the Host port checklist. Tick an item after its normal Blood Host entry point passes the listed headless acceptance check. An unchecked item can contain working code. The acceptance check says what still needs proof. [PROGRESS.md](PROGRESS.md) records commits and test results. UI is outside scope.
+Toolkit and Code Mode come first. Each checkbox covers a related group of work that can be implemented in parallel and verified together. Tick a group when its headless acceptance passes. [PROGRESS.md](PROGRESS.md) records commits and test results. UI is outside scope.
 
 ## Open acceptance checklist
 
-### Current wave before native harnesses
+- [ ] **1. Toolkit and Code Mode. Current priority.**
+  - Finish tool availability and grants by role. Cover anchored reads and edits, canonical mutations, scans, Git evidence, Bash workspace boundaries, web fetch, and CodeDB. Compare discovery, argument and result shapes, and scope refusal, including Restricted Worker, Leader, and subagents.
+  - Finish approval events and session grants. Over Iroh, verify event replay after reconnect, allow and deny, interruption and mode switch, and exact-action reuse only within the approved ACP session and scope. Also verify console, paused-line, and artifact receipts.
+  - Finish Verify budget and enabled skill coverage. Exercise the shared evidence limit, compare the optional CodeDB and tool-free grants with Rust, and verify managed skill installation, enablement, and live Project inventory with disposable sources.
+  - **Already verified:** Leader Deny and Approve Once, the public pending approval card, pinned Verify evidence and verdict receipts, and enabled skill reads. See the [Toolkit parity audit](TOOLKIT-PARITY.md#acceptance-evidence-for-follow-up-waves).
 
-- [x] **Live Worker recovery.** Fake ACP submits advice through Psychoscript, the public Iroh route returns it, and restart preserves it without launching the provider again. Verified in `f72092fe`.
-- [ ] **Approval events.** Subscribe over Iroh, see the pending card and its resolution, then reconnect from the saved cursor. Cover allow, deny, interruption, and mode switch without duplicate events. The pending card already works in the conversation snapshot.
-- [ ] **Approve for session.** An identical action reuses approval in the same ACP session. A changed action, workspace, session, or permission mode requires a fresh decision.
-- [ ] **Graph Build verification checks.** Reject stale snapshots and unsupported multi-Project worktree checks before starting work. Run the approved frozen check in the supported graph flow, including after restart.
-- [ ] **Interrupted Assessment recovery.** List eligible and blocked attempts through Workspace recovery. Claim a successor only with proof that the old attempt never received the prompt or ran a tool. Verify exact receipt replay and a single successor launch after restart. The original Assessment launch and startup reconciliation already work.
+- [ ] **2. Recovery, Worker handoff, and conversations.**
+  - Complete Workspace recovery across Onboarding, Captain, Leader, Worker, Verify, subagent, and Assessment. Check active-attempt and stale-identity refusals. Require proof of no dispatch before reserving a successor and verify one wake after restart or request replay.
+  - Adopt an inherited Rust active Build and Worker without replaying Git publication. Verify Worker chat and handoff, Verify follow-ups, context snapshots, and reconnect over Iroh.
+  - **Already verified:** Mixed-role recovery receipts and request-ID replay. Live Worker recovery publishes advice and returns the same result after restart with one provider launch (`f72092fe`). Resuming an interrupted Assessment is still open.
 
-### Remaining Host parity
+- [ ] **3. Mission, Specification, and Build lifecycle.**
+  - Round-trip full proposal evidence, including inherited Explore pins and concurrent changes. Keep captured references and verification checks on Markdown-only edits, support explicit clearing, and reject missing evidence without writing a revision.
+  - Match transition, stale-refusal, and replay behavior for proposal revision, Specification commands, Build preview/retry, and Verify, Integration, and Merge repair. Verify persisted Plan and Mission permission settings.
+  - Bring frozen verification checks to Graph Build. Reject stale snapshots and unsupported multi-Project worktree checks before starting work. Verify the approved frozen bytes execute after restart.
+  - **Already verified:** Main delivery path over Iroh, Single-Project frozen verification checks, and failed Integration replay.
 
-#### Mission and Specification
+- [ ] **4. Packaged Host and headless cutover.**
+  - Verify default data and log paths, environment overrides, startup and shutdown diagnostics, and packaged restart with disposable state. Compare data migration and restore against the Rust Host and exercise the supported headless cutover path.
+  - **Already verified:** Direct Iroh and HTTPS relay-only Iroh on one machine.
 
-- [ ] **Proposal evidence.** Round-trip the complete Rust proposal evidence through collection and approval, including inherited Explore pins and a concurrent change.
-- [ ] **Mission commands.** Verify proposal revision, Specification references and revisions, Build preview/retry, and Verify, Integration, and Merge repair against the Rust routes. For each, check the state transition, stale refusal, and exact request replay. The main delivery path already passes Iroh.
-- [ ] **Markdown-only Specification edits.** Preserve captured references and verification checks on a plain save. An explicit empty reference list clears the references. Reject missing evidence without creating a revision or receipt.
-- [ ] **Plan and Mission permission settings.** Verify mode persistence, role scope, stale approval refusal, and exact replay through the Host APIs.
-
-#### Recovery and conversation
-
-- [ ] **Worker chat, handoff, and Verify follow-ups.** Compare Rust command and event payloads and context snapshots. Verify delivery, interruption, and reconnect over Iroh.
-- [ ] **Workspace recovery across all roles.** Check Onboarding, Captain, Leader, Worker, Verify, subagent, and Assessment. Test exclusion of active attempts, stale permissions or provider identity, and an interruption between successor commit and wake. Mixed-role receipts and request-ID replay already pass.
-- [ ] **Inherited active Workers.** Open a Rust-written active Build and verify Work Slice and Worker generation checks, adoption, and a single Git publication on retry. Failed Integration replay and sibling receipt preservation already pass.
-
-#### Toolkit and skills
-
-- [ ] **Workspace read and edit by role.** Add the remaining anchored read, hashline edit, and canonical mutation bindings. Verify selectors with multiple grants, exact patches, anchor relocation, and fallback when patch search limits are exhausted.
-- [ ] **Workspace scan and Git evidence.** Compare remaining path rules, defaults, regex limits, and Git argument and response shapes. Verify permitted and foreign projects per role.
-- [ ] **Bash workspace boundary.** Verify descriptor-pinned admission, preflight link checks, and the sanitized read-only Git view. Spool retention and restart recovery already have coverage.
-- [ ] **Web fetch and CodeDB by role.** Check remaining declarations, grants, and scope refusal. Verify CodeDB scanner ownership and syscall restrictions against the Rust behavior.
-- [ ] **Code Mode execution details.** Match role-specific operation and review identity, console and paused-line receipts, and remaining artifact and session supervision behavior. Exercise allow, refuse, interrupt, and replay with fake ACP.
-- [ ] **Leader, subagent, and Worker tools.** Compare the remaining live tool bindings with Rust, including Specify background restart and provider-witness resume. Verify observations and receipts through the public Host.
-- [ ] **Discovery and grant parity.** For each Rust role, check advertised versus callable tools, namespace and parameter metadata, and refusal outside the grant. Include Restricted Worker and roles with special-case bindings.
-- [ ] **Verify evidence budget and grant.** Exhaust the shared 48 KiB budget with real tool calls and verify that calls adding evidence beyond the limit are refused. Compare the optional CodeDB grant and tool-free reviewer behavior against the Rust contract. Pinned evidence, verdict receipts, and enabled skill reads already work.
-- [ ] **Live Project skill inventory.** Verify canonical managed install and enablement with an injected source, live Project inventory, and upstream connectivity. Public Catalog list, search, and source detail already pass.
-
-#### Packaged Host
-
-- [ ] **Headless operational parity.** Compare default data and log paths, environment overrides, and packaged startup and shutdown diagnostics. Run against disposable state and confirm restart. Direct Iroh and HTTPS relay-only Iroh already pass on one machine.
-
-#### Native provider harnesses
-
-- [ ] **Pi fresh session and continuation.** Use local fake peers to prove the pinned continuation resumes after the last completed exchange. Only classify a failure as pre-offer when the adapter observed that boundary.
-- [ ] **Codex and Antigravity adapters.** Port the production sessions and verify startup, tool exchange, cancellation, and any supported continuation with fake peers.
-- [ ] **Managed Vibe lifecycle.** Verify parity for installation, readiness and authentication probes, restricted process setup, and session recovery. Blood already runs the Vibe ACP path with fake peers.
-- [ ] **Provider installation and diagnostics.** Check executable discovery, installation, and readiness errors for the supported providers. Verify startup and durable state with fake peers before any live credential checks.
+- [ ] **5. Native provider harnesses.**
+  - Start with Pi fresh sessions and pinned continuation. With fake peers, prove continuation resumes after the last completed exchange and that a pre-offer result comes from observing that boundary.
+  - Port the remaining Codex and Antigravity session handling. Verify Managed Vibe parity and the supported providers' install, discovery, authentication/readiness, cancellation, and recovery behavior. Use disposable local peers for startup and durable-state acceptance.
+  - **Already verified:** Vibe ACP with fake peers and Pi model inventory and config ownership checks.
 
 <details>
 <summary>Detailed acceptance notes and verified subcases</summary>
