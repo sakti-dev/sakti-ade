@@ -508,7 +508,25 @@ for line in sys.stdin:
             sys.stdin.readline()
             break
         script = Path(__file__).with_name("codemode.js")
-        if script.exists():
+        if script.exists() and Path(__file__).with_name("bound-codemode").exists():
+            transport = request["params"]["_meta"]["saktiTools"]
+            def rpc(method, call_id, arguments):
+                print(json.dumps({"jsonrpc": "2.0", "method": method, "id": call_id,
+                                  "params": arguments}), flush=True)
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == call_id, reply
+                return reply
+            scope = {"sessionId": "fixture", "binding": transport["binding"]}
+            stale = rpc(transport["list"], "stale", {**scope, "binding": "stale"})
+            assert stale["error"]["code"] == -32010, stale
+            found = rpc(transport["list"], "discovery", scope)
+            assert found["result"]["tools"][0]["name"] == "sakti_codemode", found
+            reply = rpc(transport["call"], "review", {
+                **scope, "name": "sakti_codemode", "arguments": {"code": script.read_text()},
+            })
+            assert not reply["result"]["isError"], reply
+            Path(__file__).with_name("bound-result.json").write_text(reply["result"]["content"][0]["text"])
+        elif script.exists():
             print(json.dumps({"jsonrpc": "2.0", "method": "_sakti/codemode", "params": {
                 "sessionId": "fixture", "code": script.read_text()}}), flush=True)
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -599,6 +617,8 @@ def check_plan(probe, library, database, checkout):
 
 # Onboarding coverage uses a separate Host and repository fixture.
 def check_onboarding(probe, library, database, checkout, home):
+    from plan_to_delivery import write_fixture_web_helper
+
     with sqlite3.connect(database) as db:
         db.execute("PRAGMA journal_mode=WAL")
     git(home, "config", "user.name", "Sakti Fixture", cwd=checkout)
@@ -611,6 +631,7 @@ def check_onboarding(probe, library, database, checkout, home):
         "SAKTI_BLOOD_VIBE_CWD": str(database.parent),
         "SAKTI_BLOOD_DATA_DIR": str(database.parent),
         "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
+        "SAKTI_BLOOD_WEB_FETCH_HELPER": write_fixture_web_helper(database.parent),
     }
 
     def payload(method, path, body=None):
@@ -648,6 +669,8 @@ def check_onboarding(probe, library, database, checkout, home):
             assert partial.get("event") == {"type": "text_delta", "delta": "fixture answer"}, partial
 
     hold.unlink()
+    bound = fake.with_name("bound-codemode")
+    bound.touch()
     (draft / "README.md").write_text("reviewed setup\n")
     fake.with_name("codemode.js").write_text("""
 const intent = {summary: 'Setup README', captain_handoff: 'Use the reviewed setup',
@@ -658,7 +681,9 @@ const first = await onboarding_ready(intent);
 if (!first.ready || first.status !== 'staged') throw Error(JSON.stringify(first));
 const repeated = await onboarding_ready(intent);
 if (repeated.status !== 'already_staged') throw Error(JSON.stringify(repeated));
-return first;
+const web = await web_fetch({url: "https://example.test/report", max_chars: 256, timeout_ms: 8000});
+if (!web.truncated || !web.overflow_id) throw Error(JSON.stringify(web));
+return {review: first, web};
 """)
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         def post(action, **options):
@@ -678,6 +703,16 @@ return first;
         expect(post("fixture_review"), 404)
         projected = expect(call(payload("GET", route)), 200)["session"]
         review = projected["proposal"]
+        result = json.loads(fake.with_name("bound-result.json").read_text())
+        assert result["review"]["status"] == "staged", result
+        artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{result['web']['overflow_id']}")), 200)
+        assert artifact["content"] == "\u03b1" * 300, artifact
+        with sqlite3.connect(database) as db:
+            owner = db.execute(
+                "SELECT scope,conversation_id,turn_id FROM codemode_overflow_artifacts WHERE artifact_id=?",
+                (result["web"]["overflow_id"],),
+            ).fetchone()
+        assert owner == ("onboarding", mission, second_id), owner
         assert review["paths"] == ["README.md"] and not review["confirmed"], review
         assert review["summary"] == "Setup README", review
         git_view = expect(call(payload("GET", f"{mission_path}/git")), 200)
@@ -697,6 +732,7 @@ return first;
 
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         assert expect(call(payload("GET", route)), 200) == saved
+        assert expect(call(payload("GET", f"/v1/codemode/artifacts/{result['web']['overflow_id']}")), 200) == artifact
         assert [turn["assistant"] for turn in saved["session"]["history"]] == ["fixture answer"] * 2
         with iroh_subscription(probe, startup, first_terminal["seq"], scope="onboarding", conversation=mission) as receive:
             assert [receive()["seq"] for _ in range(3)] == [4, 5, 6]
@@ -717,6 +753,7 @@ return first;
     # A blocked child never sends Finished. The Host must time it out and reap it.
     hung = database.parent / "hung-helper"
     pid_file = hung.with_suffix(".pid")
+    bound.unlink()
     hung.write_text(
         f"#!{sys.executable}\n"
         "import os, sys, time\n"
@@ -744,7 +781,7 @@ return first;
             }
         assert not Path(f"/proc/{pid_file.read_text()}").exists(), "timed-out helper was not reaped"
         assert expect(call(payload("GET", timeout_route)), 200)["session"].get("proposal") is None
-    print("Onboarding Iroh passed: managed draft, real Psychoscript, recovery, approval, and completion")
+    print("Onboarding Iroh passed: bound ACP discovery, web overflow, review, restart, and completion")
 
 
 def check_specify(probe, library, database, checkout, *, native_check=False):
@@ -1557,17 +1594,27 @@ def run(host_binary, probe_binary, library, root):
 def main():
     args = sys.argv[1:]
     native_check = args[:1] == ["--native-check"]
-    if native_check:
+    onboarding_only = args[:1] == ["--onboarding"]
+    if native_check or onboarding_only:
         args = args[1:]
     if len(args) != 3:
         raise SystemExit(
-            "usage: projects_parity.py [--native-check] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: projects_parity.py [--native-check|--onboarding] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host_binary, probe_binary, library = (Path(arg).resolve() for arg in args)
     for path in (host_binary, probe_binary, library, library.with_name("sakti-psychoscript-helper")):
         assert path.is_file(), f"missing {path}"
     root = Path(tempfile.mkdtemp(prefix="sakti-projects-parity-")).resolve()
     try:
+        if onboarding_only:
+            with RustHost(host_binary, root / "baseline"):
+                pass
+            database = copy_store(root / "baseline", root / "blood") / DB_FILE
+            home = root / "home"
+            home.mkdir()
+            checkout = make_checkout(home, root / "project", "repository evidence")
+            check_onboarding(probe_binary, library, database, checkout, home)
+            return
         if native_check:
             with RustHost(host_binary, root / "baseline"):
                 pass

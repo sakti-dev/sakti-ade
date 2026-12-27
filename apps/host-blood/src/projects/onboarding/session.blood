@@ -89,6 +89,7 @@ pub enum Step {
     /// A text delta is committed with its journal event.
     Delta(str),
     CodeMode(str),
+    ProviderCall { session_id: str, frame: str },
     /// The turn reached and committed a terminal outcome, and the run is closed.
     Finished(Turn),
     /// Storage could not be read or written. The turn was left in its committed state and the
@@ -208,6 +209,12 @@ pub fn message(configured: Option<host_blood.agents.Selection>, request: Message
 /// the one running is refused. The run does not depend on a client connection: the transport
 /// calls this from its detached run thread, not from the request that accepted the turn.
 pub fn begin(mission_id: str, attempt_id: str) -> Started needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
+    begin_bound(mission_id, attempt_id, .None)?
+}
+
+pub fn begin_bound(
+    mission_id: str, attempt_id: str, binding: Option<str>,
+) -> Started needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
     let mission = mission_uuid(mission_id)?
     let attempt = attempt_uuid(attempt_id)?
     let session = load(mission)?
@@ -223,6 +230,7 @@ pub fn begin(mission_id: str, attempt_id: str) -> Started needs { Store, host_bl
         effective_selection: turn.selection.clone(),
         text: turn.user_text.clone(),
         history: eligible_history(session.turns, attempt),
+        tool_binding: binding.clone(),
     }
     let started = try host_blood.agents.Adapter.start(request)
     match started {
@@ -254,15 +262,34 @@ pub fn drive(mission_id: str, attempt_id: str, wait_ms: u64) -> Step needs { Sto
 /// Callers that must observe shutdown, cancellation, or a slow consumer keep their own loop over
 /// this call; [[drive]] is that loop for a thread with no other work to do.
 pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    pump_bound(mut run, wait_ms, false)
+}
+
+pub fn pump_bound(mut run: Run, wait_ms: u64, bound: bool) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
     let update = try host_blood.agents.Adapter.next(run.adapter_run_id, wait_ms)
     match update {
         .Ok(.Pending) => .Pending,
         .Ok(.TextDelta(delta)) => save_delta(mut run, delta),
         .Ok(.CodeMode(code)) => .CodeMode(code),
-        .Ok(.ProviderCall { .. }) => finish_step(run, .Failed, .Some("harness_failed")),
+        .Ok(.ProviderCall { session_id, frame }) => if bound {
+            .ProviderCall { session_id, frame }
+        } else {
+            finish_step(run, .Failed, .Some("harness_failed"))
+        },
         .Ok(.Completed) => finish_step(run, .Completed, .None),
         .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
     }
+}
+
+pub fn turn_is_active(scope: host_blood.toolkits.codemode.RunScope) -> bool needs { Store } {
+    let session = load(scope.mission_id) catch { _ => return false }
+    if session.turns.is_empty() { return false }
+    let last = session.turns[session.turns.len() - 1u64]
+    last.attempt_id == scope.attempt_id && last.status == .Running
+}
+
+pub layer ActiveTurn: host_blood.toolkits.codemode.Cancellation needs { Store } {
+    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool { !turn_is_active(scope) }
 }
 
 /// Stop an active run and commit its turn as interrupted.

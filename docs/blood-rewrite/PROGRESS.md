@@ -24,8 +24,12 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
   the owning conversation, turn and script. The package check, four focused
   web runtime tests, and three disposable Iroh scenarios passed: Plan
   Exploration, Plan-to-Delivery Toolkit, and Leader takeover. Verify
-  refused web fetch. Onboarding still needs an ACP provider request/reply
-  loop before exposing these tools.
+  refused web fetch. Onboarding now exposes review, skill read and
+  configured web fetch over its bound ACP loop. All 22 focused tests and
+  `projects_parity.py --onboarding` passed over Iroh with fake ACP. The
+  fixture refused a stale binding, read the turn-owned overflow after
+  restart, confirmed and applied the managed review, and exercised the
+  legacy helper timeout and process cleanup.
 
 ## Landed in `11809f28`
 
