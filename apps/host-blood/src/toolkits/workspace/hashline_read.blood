@@ -69,6 +69,7 @@ priv struct HashlinePathHistory {
 /// per-session host runtime), keyed by canonical path strings.
 pub struct HashlineSnapshotStore {
     priv paths: Map<str, HashlinePathHistory>,
+    priv noops: HashlineNoopTracker,
     priv max_paths: u64,
     priv max_versions: u64,
     priv max_total_bytes: u64,
@@ -91,6 +92,7 @@ pub fn HashlineSnapshotStore.with_limits(
 ) -> HashlineSnapshotStore {
     HashlineSnapshotStore {
         paths: Map.new(),
+        noops: HashlineNoopTracker.new(),
         max_paths: max_paths,
         max_versions: max_versions,
         max_total_bytes: max_total_bytes,
@@ -692,6 +694,29 @@ pub fn HashlineSnapshotStore.record_seen_lines(
         hr_evict(mut store)
     }
     updated
+}
+
+/// The consecutive no-op count and escalation `record_noop` would return.
+pub fn HashlineSnapshotStore.peek_noop(
+    store: HashlineSnapshotStore,
+    path: str,
+    payload: str,
+) -> (u32, bool) {
+    store.noops.peek(path, payload)
+}
+
+/// Record one identical no-op payload against a canonical path.
+pub fn HashlineSnapshotStore.record_noop(
+    mut store: HashlineSnapshotStore,
+    path: str,
+    payload: str,
+) -> (u32, bool) {
+    store.noops.record(path, payload)
+}
+
+/// Clear one path's consecutive no-op count after a successful edit.
+pub fn HashlineSnapshotStore.reset_noop(mut store: HashlineSnapshotStore, path: str) -> () {
+    store.noops.reset(path)
 }
 
 /// Format a Rust-equivalent anchored read body and record its snapshot.

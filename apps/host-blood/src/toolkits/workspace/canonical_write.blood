@@ -1,0 +1,73 @@
+namespace host_blood.toolkits.workspace
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CanonicalWriteArgs {
+    pub path: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct CanonicalWriteReply {
+    pub path: str,
+    pub bytes_written: u64,
+    pub created: bool,
+}
+
+pub fn canonical_write_args(input: str) -> Option<CanonicalWriteArgs> {
+    let args = std.json.decode<CanonicalWriteArgs>(input) ?? return .None
+    if relative_path(args.path).is_none() { return .None }
+    .Some(args)
+}
+
+/// Create or replace one worktree file through the Host-bound Project and
+/// record the normalized written text as the session's current hashline
+/// snapshot. The reply keeps the Rust wire fields.
+pub fn canonical_write(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args: CanonicalWriteArgs,
+    mut snapshots: HashlineSnapshotStore,
+) -> CanonicalWriteReply needs { Access, std.sys.Fs } fails { Error } {
+    let outcome: CanonicalWriteOutcome = write_canonical(
+        scope, project_id, args.path, args.content,
+    )?
+    let normalized: str = hashline_normalize_text(args.content)
+    let _ = HashlineSnapshotStore.record(mut snapshots, outcome.path, normalized, [])
+    CanonicalWriteReply {
+        path: args.path.clone(),
+        bytes_written: args.content.len(),
+        created: outcome.created,
+    }
+}
+
+/// Tool adapter for the canonical `write` request shape.
+pub fn workspace_canonical_write(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, std.sys.Fs } {
+    let .Some(args) = canonical_write_args(args_json) else {
+        return canonical_write_refused(
+            "invalid_request",
+            "Provide a relative path and text content for the write.",
+        )
+    }
+    let result: CanonicalWriteReply = canonical_write(
+        scope, project_id, args, mut snapshots,
+    ) catch {
+        error => return canonical_write_refused(Error.code(error), Error.message(error)),
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true,
+        result_json: std.json.encode(result),
+    }
+}
+
+priv fn canonical_write_refused(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+    }
+}

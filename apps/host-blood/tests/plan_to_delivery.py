@@ -222,8 +222,8 @@ for line in sys.stdin:
                         }})
                         answer = json.loads(sys.stdin.readline())
                         assert answer["id"] == call_id and answer["result"]["isError"] == refused, answer
-                        if not refused:
-                            return json.loads(answer["result"]["content"][0]["text"])
+                        body = answer["result"]["content"][0]["text"]
+                        return body if refused else json.loads(body)
 
                     raw = hashline_call(60, "return await read({path:'TOOLKIT.md',format:'raw'});")
                     assert raw["content"] == "after" and "tag" not in raw, raw
@@ -239,6 +239,33 @@ for line in sys.stdin:
                     assert edited["tag"] != tag and "anchored" in edited["updated_excerpt"], edited
                     outdated = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+stale overwrite"
                     hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
+                    created = hashline_call(65, "return await write({path:'CANONICAL.md',content:'one\\ntwo\\n'});")
+                    assert created == {"path": "CANONICAL.md", "bytes_written": 8, "created": True}, created
+                    changed = hashline_call(66, "return await edit({path:'CANONICAL.md',oldText:'two',newText:'TWO'});")
+                    assert changed["first_changed_line"] == 2 and changed["edits_applied"] == 1, changed
+                    assert "-two" in changed["diff"] and "+TWO" in changed["diff"], changed
+                    updated = hashline_call(67, "return await write({path:'CANONICAL.md',content:'current\\n'});")
+                    assert updated == {"path": "CANONICAL.md", "bytes_written": 8, "created": False}, updated
+                    recovery_path = "RECOVERY.md"
+                    initial = "heading\ncontext before\nold target\ncontext after\nfooter\n"
+                    write_code = "return await write(" + json.dumps({"path": recovery_path, "content": initial}) + ");"
+                    hashline_call(68, write_code)
+                    prior = hashline_call(69, "return await read({path:'RECOVERY.md'});")
+                    later = "inserted\n" + initial
+                    write_code = "return await write(" + json.dumps({"path": recovery_path, "content": later}) + ");"
+                    hashline_call(70, write_code)
+                    shifted = f"[RECOVERY.md#{prior['tag']}]\nPUT 3.=3:\n+recovered target"
+                    recovered = hashline_call(71, "return await hashline_edit({input:" + json.dumps(shifted) + "});")
+                    assert recovered["first_changed_line"] == 4 and recovered["warnings"], recovered
+                    identical = f"[RECOVERY.md#{recovered['tag']}]\nPUT 4.=4:\n+recovered target"
+                    for call_id in (72, 73, 74):
+                        refusal = hashline_call(
+                            call_id, "return await hashline_edit({input:" + json.dumps(identical) + "});", refused=True,
+                        )
+                        if call_id < 74:
+                            assert "produced no change" in refusal, refusal
+                        else:
+                            assert "3 times in a row" in refusal, refusal
                     send({"method": transport["call"], "id": 47, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": (
@@ -791,6 +818,10 @@ return {{verified: true}};
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
             assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact
             assert (api / "TOOLKIT.md").read_text() == "anchored\n"
+            assert (api / "CANONICAL.md").read_text() == "current\n"
+            assert (api / "RECOVERY.md").read_text() == (
+                "inserted\nheading\ncontext before\nrecovered target\ncontext after\nfooter\n"
+            )
             assert (workspace / "toolkit-script-ok").exists()
             pid = int((workspace / "toolkit-script-ok").read_text())
             try:
@@ -1700,6 +1731,12 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         assert hashline["permission_id"] != edit["permission_id"]
         assert worktree_file.read_text() == "approved structured edit\n"
         answer(hashline, "allow")
+        canonical_edit = pending("RESULT.md", resumed["attempt_id"], tool="edit")
+        assert worktree_file.read_text() == "approved hashline edit\n"
+        answer(canonical_edit, "allow")
+        canonical_write = pending("CANONICAL.md", resumed["attempt_id"], tool="write")
+        check_absent(canonical_write)
+        answer(canonical_write, "allow")
         patch = pending(None, resumed["attempt_id"], tool="workspace.apply_patch")
         assert set(json.loads(patch["path"])) == {"MOVE-ME.md", "MOVED.md", "DELETE-ME.md"}
         assert (worktree_file.parent / "MOVE-ME.md").exists()
@@ -1725,14 +1762,15 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
     statuses = {"expired", "denied", "consumed"}
     assert {row["status"] for row in entries} == statuses, entries
     assert all("args_json" not in row for row in entries)
-    expected = "approved hashline edit\n" if desktop is None else "guarded\n"
+    expected = "approved canonical edit\n" if desktop is None else "guarded\n"
     assert (api / "RESULT.md").read_text() == expected
     assert (api / "ACCEPTANCE.md").read_text() == "guarded\n"
     if desktop is None:
         assert (api / "MOVED.md").read_text() == "after move\n"
         assert not (api / "MOVE-ME.md").exists()
         assert not (api / "DELETE-ME.md").exists()
-        assert len(entries) == 8, entries
+        assert len(entries) == 10, entries
+        assert (api / "CANONICAL.md").read_text() == "approved write\n"
         assert (api / "BASH-APPROVED.md").read_text() == "approved shell\n"
         assert not (api / "BASH-DENIED.md").exists()
         print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")

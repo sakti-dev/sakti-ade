@@ -1185,6 +1185,15 @@ pub fn apply_single_file_edit(
     lookup: HashlineTagLookup,
     current_text: str,
 ) -> HashlineEditOutcome fails { HashlineEditError } {
+    apply_single_file_edit_with_head(input, lookup, current_text, true)?
+}
+
+pub fn apply_single_file_edit_with_head(
+    input: str,
+    lookup: HashlineTagLookup,
+    current_text: str,
+    snapshot_is_head: bool,
+) -> HashlineEditOutcome fails { HashlineEditError } {
     let document = parse_document(input)?
     let has_body = false
     for line in document.body.view_of() {
@@ -1240,12 +1249,37 @@ pub fn apply_single_file_edit(
         fail HashlineEditError.UnknownTag { message: message, fresh_tag: current_tag }
     }
     if expected_tag != current_tag {
-        let lines = split_lines_lf(normalized.clone())
-        let anchors = hunk_anchors(hunks)
-        let rows = context_rows(anchors.clone(), anchors.clone(), lines)
-        let preview = join_lines_lf(rows)
-        let message = "Edit rejected for ${path}: file changed since #${expected_tag}; the header needs this file's current tag, #${current_tag}. The current file hashes to #${current_tag}. If you still mean these rows, resend the edit under #${current_tag}; otherwise re-read the file with `read` and copy its [path#tag] header verbatim.\n${preview}"
-        fail HashlineEditError.StaleTag { message: message, fresh_tag: current_tag }
+        let recovered = hashline_try_recover(
+            found.text.clone(),
+            normalized.clone(),
+            hunks.clone(),
+            snapshot_is_head,
+        )
+        match recovered {
+            .Some(recovery) => {
+                let recovered_warnings = warnings.clone()
+                recovered_warnings.push(recovery.warning.clone())
+                let attempted: Option<HashlineEditOutcome> = try {
+                    let outcome = apply_hashline_hunks(
+                        path.clone(),
+                        normalized.clone(),
+                        current_text.clone(),
+                        recovery.hunks.clone(),
+                        recovered_warnings.clone(),
+                    )?
+                    Option.Some(outcome)
+                } catch {
+                    HashlineEditError.OutOfRange { .. } => Option.None,
+                    HashlineEditError.NoChange { .. } => Option.None,
+                    _ => ?,
+                }
+                match attempted {
+                    .Some(outcome) => return outcome,
+                    .None => fail stale_tag_error(path, expected_tag, current_tag, hunks, normalized),
+                }
+            }
+            .None => fail stale_tag_error(path, expected_tag, current_tag, hunks, normalized),
+        }
     }
     // Seen-line provenance is enforced only when the current text is exactly
     // the retained version carrying this tag, matching Rust by_content.
@@ -1264,6 +1298,31 @@ pub fn apply_single_file_edit(
             fail HashlineEditError.UnseenLines { message: message, fresh_tag: current_tag, revealed: reveal_lines }
         }
     }
+    apply_hashline_hunks(path, normalized, current_text, hunks, warnings)?
+}
+
+priv fn stale_tag_error(
+    path: str,
+    expected_tag: str,
+    current_tag: str,
+    hunks: Vec<HashlineHunk>,
+    normalized: str,
+) -> HashlineEditError {
+    let lines = split_lines_lf(normalized)
+    let anchors = hunk_anchors(hunks)
+    let rows = context_rows(anchors, anchors, lines)
+    let preview = join_lines_lf(rows)
+    let message = "Edit rejected for ${path}: file changed since #${expected_tag}; the header needs this file's current tag, #${current_tag}. The current file hashes to #${current_tag}. If you still mean these rows, resend the edit under #${current_tag}; otherwise re-read the file with `read` and copy its [path#tag] header verbatim.\n${preview}"
+    HashlineEditError.StaleTag { message: message, fresh_tag: current_tag.clone() }
+}
+
+priv fn apply_hashline_hunks(
+    path: str,
+    normalized: str,
+    current_text: str,
+    hunks: Vec<HashlineHunk>,
+    warnings: Vec<str>,
+) -> HashlineEditOutcome fails { HashlineEditError } {
     let lines = split_lines_lf(normalized.clone())
     let phantom = normalized.ends_with("\n")
     let content_count = if phantom && lines.len() > 0u64 { lines.len() - 1u64 } else { lines.len() }
@@ -1339,13 +1398,13 @@ pub fn apply_single_file_edit(
     let disk_text = if bom { "\u{FEFF}${disk_body}" } else { disk_body }
     let edits_applied: u64 = hunks.len()
     HashlineEditOutcome {
-        path: path,
+        path: path.clone(),
         tag: new_tag,
         first_changed_line: first_changed_line,
         edits_applied: edits_applied,
         diff: diff,
         updated_excerpt: excerpt,
-        warnings: warnings,
+        warnings: warnings.clone(),
         disk_text: disk_text,
     }
 }

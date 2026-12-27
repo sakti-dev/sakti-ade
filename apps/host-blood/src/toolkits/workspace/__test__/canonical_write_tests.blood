@@ -1,0 +1,205 @@
+namespace host_blood.toolkits.workspace
+
+priv const CW_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CW_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CW_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn cw_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: CW_MISSION,
+        attempt_id: CW_ATTEMPT,
+    }
+}
+
+priv layer Access.CwFixed(root: str, can_write: bool): Access {
+    fn mount(_scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+        if project_id != CW_PROJECT {
+            fail .UnknownProject
+        }
+        Mount { project_id: CW_PROJECT, worktree_root: root.clone(), can_write: can_write }
+    }
+}
+
+priv fn cw_write(
+    root: str,
+    can_write: bool,
+    path: str,
+    content: str,
+) -> Result<CanonicalWriteReply, Error> needs { std.sys.Fs } {
+    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+    provide { Access.CwFixed(root, can_write) } {
+        try canonical_write(
+            cw_scope(), CW_PROJECT,
+            CanonicalWriteArgs { path: path.clone(), content: content.clone() },
+            mut store,
+        )
+    }
+}
+
+priv fn cw_reply_json(
+    root: str,
+    path: str,
+    content: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
+    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+    provide { Access.CwFixed(root, true) } {
+        workspace_canonical_write(
+            cw_scope(), CW_PROJECT,
+            std.json.encode(CanonicalWriteArgs { path: path.clone(), content: content.clone() }),
+            mut store,
+        )
+    }
+}
+
+priv fn cw_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+test "canonical write: creates nested paths, overwrites, counts bytes and permits empty content" {
+    provide { std.sys.Host } {
+    let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cw-create")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let root: str = dir.path()
+    let nested: str = std.path.join(root, "src/deep/new.txt")
+
+    let created = cw_write(root.clone(), true, "src/deep/new.txt", "héllo\n")
+    match created {
+        .Ok(reply) => {
+            assert reply.path == "src/deep/new.txt"
+            assert reply.bytes_written == 7u64
+            assert reply.created
+        }
+        .Err(_) => assert false,
+    }
+    assert cw_read(nested.clone()) == "héllo\n"
+
+    let replaced = cw_write(root.clone(), true, "src/deep/new.txt", "")
+    match replaced {
+        .Ok(reply) => {
+            assert reply.bytes_written == 0u64
+            assert !reply.created
+        }
+        .Err(_) => assert false,
+    }
+    assert cw_read(nested.clone()) == ""
+
+    let empty_created = cw_write(root.clone(), true, "empty.txt", "")
+    match empty_created {
+        .Ok(reply) => {
+            assert reply.bytes_written == 0u64
+            assert reply.created
+        }
+        .Err(_) => assert false,
+    }
+    assert cw_read(std.path.join(root, "empty.txt")) == ""
+
+    let reply = cw_reply_json(root.clone(), "wire.txt", "wire\n")
+    assert reply.ok
+    let decoded: CanonicalWriteReply = std.json.decode<CanonicalWriteReply>(reply.result_json.clone())?
+    assert decoded.path == "wire.txt"
+    assert decoded.bytes_written == 5u64
+    assert decoded.created
+    assert cw_read(std.path.join(root, "wire.txt")) == "wire\n"
+    }
+}
+
+test "canonical write: overwriting an executable file preserves its permission bits" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cw-mode")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let path: str = std.path.join(root, "run.sh")
+        assert cw_write(root.clone(), true, "run.sh", "one\n") is .Ok(_)
+        let fd: std.os.Fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 493u32)?
+        assert cw_write(root.clone(), true, "run.sh", "two\n") is .Ok(_)
+        let stat: std.sys.Stat = std.sys.Fs.lstat(path.clone())?
+        assert (stat.mode & 511u16) == 493u16
+        assert cw_read(path) == "two\n"
+    }
+}
+
+test "canonical write: refused paths, read-only grants and non-files leave targets untouched" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cw-deny")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let outside: str = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside.clone())?
+        std.sys.write_text(std.path.join(outside, "secret.txt"), "secret\n")?
+        let mount: str = std.path.join(root, "worktree")
+        std.sys.Fs.make_dir_all(mount.clone())?
+        std.sys.write_text(std.path.join(mount, "keep.txt"), "keep\n")?
+
+        assert canonical_write_args("{\"path\":\"../x\",\"content\":\"x\"}").is_none()
+        assert canonical_write_args("{\"path\":\"/tmp/x\",\"content\":\"x\"}").is_none()
+        assert canonical_write_args("{\"path\":\".git/config\",\"content\":\"x\"}").is_none()
+        assert canonical_write_args("{\"path\":\"a\",\"content\":\"x\",\"extra\":1}").is_none()
+
+        let invalid = cw_reply_json(mount.clone(), "../x", "x")
+        assert !invalid.ok
+        assert invalid.result_json.contains("invalid_request")
+
+        std.os.symlink(outside.clone(), std.path.join(mount, "escape"))?
+        let escaped = cw_write(mount.clone(), true, "escape/secret.txt", "overwritten\n")
+        assert escaped is .Err(.InvalidPath)
+        assert cw_read(std.path.join(outside, "secret.txt")) == "secret\n"
+
+        let read_only = cw_write(mount.clone(), false, "keep.txt", "changed\n")
+        assert read_only is .Err(.Forbidden)
+        assert cw_read(std.path.join(mount, "keep.txt")) == "keep\n"
+
+        std.sys.Fs.make_dir_all(std.path.join(mount, "folder"))?
+        let directory = cw_write(mount.clone(), true, "folder", "x\n")
+        assert directory is .Err(.Forbidden)
+        assert cw_read(std.path.join(mount, "keep.txt")) == "keep\n"
+    }
+}
+
+test "canonical write: success records normalized text as the current hashline snapshot" {
+    provide { std.sys.Host } {
+    let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cw-snapshot")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let root: str = dir.path()
+    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+    let result: Result<CanonicalWriteReply, Error> = provide {
+        Access.CwFixed(root.clone(), true),
+    } {
+        try canonical_write(
+            cw_scope(), CW_PROJECT,
+            CanonicalWriteArgs { path: "note.txt", content: "\u{FEFF}one\r\ntwo\r\n" },
+            mut store,
+        )
+    }
+    assert result is .Ok(_)
+    let canonical_path: str = std.path.join(std.path.resolve(root.clone())?, "note.txt")
+    let head: Option<HashlineSnapshot> = HashlineSnapshotStore.head(store, canonical_path.clone())
+    match head {
+        .Some(snapshot) => {
+            assert snapshot.text == "one\ntwo\n"
+            assert snapshot.tag == hashline_content_tag("one\ntwo\n")
+            assert snapshot.seen_lines.is_empty()
+        }
+        .None => assert false,
+    }
+    assert HashlineSnapshotStore.lookup_tag(store, canonical_path, hashline_content_tag("one\ntwo\n")) is .Current(_)
+
+    // A refused write does not record a snapshot.
+    let refused: Result<CanonicalWriteReply, Error> = provide {
+        Access.CwFixed(root.clone(), false),
+    } {
+        try canonical_write(
+            cw_scope(), CW_PROJECT,
+            CanonicalWriteArgs { path: "refused.txt", content: "no\n" },
+            mut store,
+        )
+    }
+    assert refused is .Err(.Forbidden)
+    let refused_path: str = std.path.join(std.path.resolve(root)?, "refused.txt")
+    assert HashlineSnapshotStore.head(store, refused_path).is_none()
+    }
+}

@@ -17,12 +17,35 @@ priv struct HashlineToolResult {
     pub warnings: Vec<str>,
 }
 
+pub service HashlineWriteAdmission {
+    fn refuse(scope: host_blood.toolkits.codemode.RunScope, path: str)
+        -> Option<host_blood.toolkits.codemode.ToolReply>
+}
+
+priv layer HashlineWriteAdmission.Immediate: HashlineWriteAdmission {
+    fn refuse(scope: host_blood.toolkits.codemode.RunScope, path: str)
+        -> Option<host_blood.toolkits.codemode.ToolReply> {
+        .None
+    }
+}
+
 pub fn workspace_hashline_edit(
     scope: host_blood.toolkits.codemode.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
+    provide { HashlineWriteAdmission.Immediate } {
+        workspace_hashline_edit_with_admission(scope, project_id, args_json, mut snapshots)
+    }
+}
+
+pub fn workspace_hashline_edit_with_admission(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, HashlineWriteAdmission, std.sys.Fs } {
     let args = std.json.decode<HashlineToolInput>(args_json)
         ?? return hashline_tool_refused("invalid_request", "Provide a single hashline edit input.")
     let result = apply_workspace_hashline(scope, project_id, args.input, mut snapshots) catch {
@@ -39,7 +62,7 @@ priv fn apply_workspace_hashline(
     project_id: str,
     input: str,
     mut snapshots: HashlineSnapshotStore,
-) -> Result<HashlineToolResult, host_blood.toolkits.codemode.ToolReply> needs { Access, Files, std.sys.Fs } fails { Error } {
+) -> Result<HashlineToolResult, host_blood.toolkits.codemode.ToolReply> needs { Access, Files, HashlineWriteAdmission, std.sys.Fs } fails { Error } {
     let header = peek_hashline_header(input.clone()) catch {
         error => return .Err(hashline_tool_refused(HashlineEditError.code(error), HashlineEditError.message(error))),
     }
@@ -53,10 +76,36 @@ priv fn apply_workspace_hashline(
         .Some(tag) => HashlineSnapshotStore.lookup_tag(snapshots, target.path.clone(), tag),
         .None => HashlineTagLookup.NeverIssued,
     }
-    let outcome = apply_single_file_edit(input, lookup, text.clone()) catch {
-        error => return .Err(hashline_tool_refused(HashlineEditError.code(error), HashlineEditError.message(error))),
+    let snapshot_is_head = header.tag == HashlineSnapshotStore.head_tag(snapshots, target.path.clone())
+    let outcome = apply_single_file_edit_with_head(input, lookup, text.clone(), snapshot_is_head) catch {
+        error => match error {
+            .NoChange { .. } => {
+                let (count, escalated) = HashlineSnapshotStore.record_noop(
+                    mut snapshots, target.path.clone(), input.clone(),
+                )
+                let message = if escalated {
+                    hashline_no_change_loop_diagnostic(header.path.clone(), count)
+                } else {
+                    hashline_no_change_diagnostic(header.path.clone())
+                }
+                return .Err(hashline_tool_refused("no_change", message))
+            }
+            .UnseenLines { message, fresh_tag, revealed } => {
+                let _ = HashlineSnapshotStore.record_seen_lines(
+                    mut snapshots, target.path.clone(), fresh_tag, revealed,
+                )
+                return .Err(hashline_tool_refused("unseen_lines", message))
+            }
+            other => return .Err(hashline_tool_refused(
+                HashlineEditError.code(other), HashlineEditError.message(other),
+            )),
+        },
+    }
+    if HashlineWriteAdmission.refuse(scope, header.path.clone()) is .Some(reply) {
+        return .Err(reply)
     }
     Files.write_text(scope, project_id, header.path.clone(), .Some(text), outcome.disk_text.clone())?
+    HashlineSnapshotStore.reset_noop(mut snapshots, target.path.clone())
 
     let after = hashline_normalize_text(outcome.disk_text)
     let center = std.num.max(outcome.first_changed_line, 1u32)

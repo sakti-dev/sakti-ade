@@ -197,6 +197,16 @@ pub fn validate_guarded_call(
         return .Err("stale_attempt")
     }
     match call.name {
+        "edit" => {
+            let input = host_blood.toolkits.workspace.canonical_edit_args(call.args_json)
+                ?? return .Err("invalid_request")
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
+        },
+        "write" => {
+            let input = host_blood.toolkits.workspace.canonical_write_args(call.args_json)
+                ?? return .Err("invalid_request")
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
+        },
         "read" => {
             let input = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json)
                 ?? return .Err("invalid_request")

@@ -141,10 +141,7 @@ pub layer Files.Host: Files needs { Access, std.sys.Fs } {
         if fresh.root != target.root || fresh.path != target.path {
             fail .Conflict
         }
-        std.sys.Fs.write_atomic(target.path, std.bytes.of_str(text)) catch {
-            std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
-            std.sys.IoError { .. } => fail .Unavailable,
-        }
+        let _ = publish_text(target.path, text)?
     }
 
     fn delete_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: str) -> () fails { Error } {
@@ -248,6 +245,95 @@ priv fn check_previous(path: str, previous: Option<str>) -> () needs { std.sys.F
         fail .Conflict
     }
     ()
+}
+
+/// Replace or create one already-resolved path with `text`, preserving an
+/// existing regular file's permission bits and reporting whether it was new.
+///
+/// `std.sys.Fs.write` publishes through a sibling temporary file and rename,
+/// matching the Rust `persist` behavior for existing file modes.
+priv fn publish_text(path: str, text: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let created: bool = match stat_of(path)? {
+        .Some(stat) => {
+            if stat.kind != .File {
+                fail .Forbidden
+            }
+            false
+        }
+        .None => true,
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { kind: .Denied, .. } => fail .Forbidden,
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    created
+}
+
+/// One canonical write's resolved target and creation result.
+pub struct CanonicalWriteOutcome {
+    pub path: str,
+    pub created: bool,
+}
+
+/// Unconditionally create or replace one worktree file, matching the Rust
+/// `write` branch: missing parent directories are created, the destination
+/// must be absent or a regular file, and an existing file keeps its mode.
+///
+/// The Project comes from the Host-bound turn, not the script arguments. The
+/// attempt and containment are checked again before creating parents and
+/// immediately before the effect.
+pub fn write_canonical(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    path: str,
+    text: str,
+) -> CanonicalWriteOutcome needs { Access, std.sys.Fs } fails { Error } {
+    let mount: Mount = Access.mount(scope, project_id)?
+    if !mount.can_write {
+        fail .Forbidden
+    }
+    if text.contains("\0") {
+        fail .Forbidden
+    }
+    if text.len() > MAX_WRITE_BYTES {
+        fail .LimitExceeded
+    }
+    let target: Target = resolve_target(mount, path)?
+    match stat_of(target.path)? {
+        .Some(stat) => if stat.kind != .File {
+            fail .Forbidden
+        },
+        .None => (),
+    }
+    let parent: str = match try std.path.parent(target.path) {
+        .Ok(parent) => parent,
+        .Err(_) => fail .InvalidPath,
+    }
+    // Check the attempt and containment before creating any parent directory.
+    let before: Target = resolve_target(
+        Access.mount(scope, project_id)?, path,
+    )?
+    if before.root != target.root || before.path != target.path {
+        fail .Conflict
+    }
+    match stat_of(parent)? {
+        .Some(stat) => if stat.kind != .Dir {
+            fail .NotFound
+        },
+        .None => std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind: .Exists, .. } => fail .NotFound,
+            std.sys.IoError { kind: .Denied, .. } => fail .Forbidden,
+            std.sys.IoError { .. } => fail .Unavailable,
+        },
+    }
+    // Recheck the attempt and containment immediately before the effect.
+    let fresh: Target = resolve_target(Access.mount(scope, project_id)?, path)?
+    if fresh.root != target.root || fresh.path != target.path {
+        fail .Conflict
+    }
+    let created: bool = publish_text(fresh.path, text)?
+    CanonicalWriteOutcome { path: fresh.path, created: created }
 }
 
 // ---------------------------------------------------------------------------------------------

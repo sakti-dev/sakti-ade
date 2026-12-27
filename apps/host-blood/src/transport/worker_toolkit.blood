@@ -174,13 +174,17 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
             "manage_script" => host_blood.toolkits.scripts.manage_script(scope, call.args_json),
             "script.manage" => host_blood.toolkits.scripts.manage_script_canonical(scope, call.args_json),
             "read_skill" => host_blood.skills.read_skill_tool(scope, call.args_json),
-            "hashline_edit" => {
+            "hashline_edit" | "edit" | "write" => {
                 let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
                     _ => return worker_scan_error("forbidden"),
                 }
                 let .Some(project_id) = binding.project_ids.get_cloned(0) else { return worker_scan_error("forbidden") }
                 snapshots.with { mut store =>
-                    host_blood.toolkits.workspace.workspace_hashline_edit(scope, project_id.clone(), call.args_json, mut store)
+                    match call.name {
+                        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit(scope, project_id, call.args_json, mut store),
+                        "write" => host_blood.toolkits.workspace.workspace_canonical_write(scope, project_id, call.args_json, mut store),
+                        _ => host_blood.toolkits.workspace.workspace_hashline_edit(scope, project_id, call.args_json, mut store),
+                    }
                 }
             },
             "workspace.edit_text" | "workspace.apply_patch" => {

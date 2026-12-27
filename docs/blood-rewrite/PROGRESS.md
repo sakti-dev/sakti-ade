@@ -1321,3 +1321,19 @@ in-place starter. The parent owns the integrated E2E.
   Specify promotion regression where a multi-Project pinned-base check kept
   the turn from settling. The [audit](TOOLKIT-PARITY.md) records remaining
   engine behavior and role gaps.
+
+- The [Toolkit contracts wave](briefs/toolkit-contracts/README.md) added
+  stale-anchor recovery, unseen-line and no-op diagnostics, canonical exact
+  edits and canonical writes. `blood check`, 52 focused tests and the
+  shared library build passed on the integrated source snapshot.
+  `plan_to_delivery.py --toolkits` passed with canonical edit/write, an
+  edit that followed a shifted anchor, and the third-repeat no-op message.
+  `--restricted-single` passed with a no-op refusal before permission
+  admission, exact approvals for valid edits and writes, crash recovery
+  and Merge. Project selector parity and some unified diff tie-breaks
+  remain open.
+
+- The canonical `apply_patch` lane is underway in parallel. The
+  [brief](briefs/canonical-patch/apply-patch.md) tracks Rust's request shape,
+  diff and snapshot contract, including the order of filesystem effects
+  if a later hunk fails.

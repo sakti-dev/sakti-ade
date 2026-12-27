@@ -275,6 +275,8 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             tools.push("workspace.edit_text")
             tools.push("workspace.apply_patch")
             tools.push("hashline_edit")
+            tools.push("edit")
+            tools.push("write")
             tools.push("script.manage")
             for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
             for name in worker_scan_tool_names() { tools.push(name.clone()) }

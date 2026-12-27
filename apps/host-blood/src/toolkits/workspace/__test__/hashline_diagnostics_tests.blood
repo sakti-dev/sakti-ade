@@ -1,0 +1,148 @@
+namespace host_blood.toolkits.workspace
+
+priv const HD_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const HD_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const HD_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn hd_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: HD_MISSION,
+        attempt_id: HD_ATTEMPT,
+    }
+}
+
+priv layer Access.HdFixed(
+    active: host_blood.toolkits.codemode.RunScope,
+    root: str,
+): Access {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project: str) -> Mount fails { Error } {
+        if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
+            fail .StaleAttempt
+        }
+        if project != HD_PROJECT {
+            fail .UnknownProject
+        }
+        Mount {
+            project_id: project.clone(),
+            worktree_root: root.clone(),
+            can_write: true,
+        }
+    }
+}
+
+priv fn hd_edit(
+    scope: host_blood.toolkits.codemode.RunScope,
+    input: str,
+    mut store: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Fs,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Files,
+} {
+    let args: str = std.json.encode(HashlineToolInput { input: input.clone() })
+    workspace_hashline_edit(scope, HD_PROJECT, args, mut store)
+}
+
+test "hashline noop tracker counts identical payload, changes payload, resets and stays isolated" {
+    let tracker = HashlineNoopTracker.new()
+    let path: str = "/repo/a.rs"
+    let other: str = "/repo/b.rs"
+    assert tracker.record(path.clone(), "one") == (1u32, false)
+    assert tracker.peek(path.clone(), "one") == (2u32, false)
+    assert tracker.record(path.clone(), "one") == (2u32, false)
+    assert tracker.record(path.clone(), "one") == (3u32, true)
+    assert tracker.record(path.clone(), "two") == (1u32, false)
+    assert tracker.record(other.clone(), "one") == (1u32, false)
+    tracker.reset(path.clone())
+    assert tracker.record(path.clone(), "two") == (1u32, false)
+    let bounded = HashlineNoopTracker.with_limit(2u64)
+    assert bounded.record("/a", "p") == (1u32, false)
+    assert bounded.record("/a", "p") == (2u32, false)
+    assert bounded.record("/b", "p") == (1u32, false)
+    assert bounded.record("/c", "p") == (1u32, false)
+    assert bounded.record("/a", "p") == (1u32, false)
+}
+
+test "hashline snapshot store keeps noop state per canonical path and resets it" {
+    let store = HashlineSnapshotStore.new()
+    let a: str = "/repo/a.rs"
+    let b: str = "/repo/b.rs"
+    assert store.peek_noop(a.clone(), "payload") == (1u32, false)
+    assert store.record_noop(a.clone(), "payload") == (1u32, false)
+    assert store.record_noop(a.clone(), "payload") == (2u32, false)
+    assert store.record_noop(b.clone(), "payload") == (1u32, false)
+    assert store.record_noop(a.clone(), "payload") == (3u32, true)
+    assert store.record_noop(a.clone(), "different") == (1u32, false)
+    assert store.record_noop(a.clone(), "different") == (2u32, false)
+    store.reset_noop(a.clone())
+    assert store.record_noop(a.clone(), "different") == (1u32, false)
+}
+
+test "hashline tool reports the third identical noop and resets counts after success" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-hashline-noop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = std.path.join(root.clone(), "same.rs")
+        std.sys.write_text(file.clone(), "hello\nworld\n")?
+        let canonical = std.path.resolve(file.clone())?
+        let store = HashlineSnapshotStore.new()
+        let tag = store.record(canonical.clone(), "hello\nworld\n", [1u32, 2u32])
+        let scope = hd_scope()
+        let patch = "[same.rs#${tag}]\nPUT 1.=1:\n+hello"
+        provide { Access.HdFixed(scope.clone(), root.clone()), Files.Host } {
+            let first = hd_edit(scope.clone(), patch.clone(), mut store)
+            assert !first.ok && first.result_json.contains("produced no change")
+            let second = hd_edit(scope.clone(), patch.clone(), mut store)
+            assert !second.ok && second.result_json.contains("produced no change")
+            let third = hd_edit(scope.clone(), patch.clone(), mut store)
+            assert !third.ok && third.result_json.contains("3 times in a row")
+            // Reset after a successful edit: the same payload starts at one again.
+            let edit = "[same.rs#${tag}]\nPUT 1.=1:\n+HELLO"
+            let edited = hd_edit(scope.clone(), edit, mut store)
+            assert edited.ok
+            let next_tag = hashline_content_tag("HELLO\nworld\n")
+            let back = "[same.rs#${next_tag}]\nPUT 1.=1:\n+hello"
+            let restored = hd_edit(scope.clone(), back, mut store)
+            assert restored.ok
+            let after = hd_edit(scope.clone(), patch.clone(), mut store)
+            assert !after.ok && after.result_json.contains("produced no change")
+            assert !after.result_json.contains("times in a row")
+            let again = hd_edit(scope.clone(), patch.clone(), mut store)
+            assert !again.ok && again.result_json.contains("produced no change")
+            // A changed payload starts at one, not three.
+            let changed = "[same.rs#${tag}]\nPUT 1.=1:\n+hello\nPUT 2.=2:\n+world"
+            let changed_reply = hd_edit(scope.clone(), changed.clone(), mut store)
+            assert !changed_reply.ok && changed_reply.result_json.contains("produced no change")
+            assert !changed_reply.result_json.contains("times in a row")
+            let changed_second = hd_edit(scope.clone(), changed.clone(), mut store)
+            assert !changed_second.ok && changed_second.result_json.contains("produced no change")
+            assert !changed_second.result_json.contains("times in a row")
+            let changed_third = hd_edit(scope.clone(), changed, mut store)
+            assert !changed_third.ok && changed_third.result_json.contains("3 times in a row")
+        }
+    }
+}
+
+test "hashline tool records an unseen-line reveal so the retry succeeds" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-hashline-reveal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = std.path.join(root.clone(), "big.rs")
+        std.sys.write_text(file.clone(), "l1\nl2\nl3\nl4\nl5\nl6\n")?
+        let canonical = std.path.resolve(file.clone())?
+        let store = HashlineSnapshotStore.new()
+        let tag = store.record(canonical.clone(), "l1\nl2\nl3\nl4\nl5\nl6\n", [1u32, 2u32])
+        let patch = "[big.rs#${tag}]\nPUT 5.=5:\n+FIVE"
+        let scope = hd_scope()
+        provide { Access.HdFixed(scope.clone(), root.clone()), Files.Host } {
+            let refused = hd_edit(scope.clone(), patch.clone(), mut store)
+            assert !refused.ok && refused.result_json.contains("unseen_lines")
+            assert refused.result_json.contains("5:l5")
+            let retried = hd_edit(scope.clone(), patch, mut store)
+            assert retried.ok
+        }
+        assert std.sys.Fs.read_text(file)?.contains("FIVE")
+    }
+}

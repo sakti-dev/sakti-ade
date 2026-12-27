@@ -27,7 +27,7 @@ pub fn needs_approval(mode: host_blood.missions.delivery.PermissionMode, tool: s
 pub fn worker_tool_policy(mode: host_blood.missions.delivery.PermissionMode, tool: str) -> WorkerToolPolicy {
     match tool {
         "read" | "workspace.read_text" | "workspace.search_text" => .Allowed,
-        "hashline_edit" => if needs_approval(mode, tool) { .ApprovalRequired } else { .Allowed },
+        "edit" | "write" | "hashline_edit" => if needs_approval(mode, tool) { .ApprovalRequired } else { .Allowed },
         "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" =>
             if needs_approval(mode, "write") { .ApprovalRequired } else { .Allowed },
         "bash" => if needs_approval(mode, "bash") { .ApprovalRequired } else { .Allowed },

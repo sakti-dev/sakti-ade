@@ -1,0 +1,636 @@
+namespace host_blood.toolkits.workspace
+
+// Canonical exact `edit` tool contract.
+//
+// This is the Blood port of `apps/host/src/toolkits/workspace/fs.rs`
+// (`normalize`, `edits` and the unified diff rendering around them). The
+// parser accepts the Rust shorthand and legacy field aliases, including a
+// stringified edits array, then returns one strict canonical request. The
+// workspace adapter applies the request through [[Files]]' compare-and-swap
+// boundary, preserves a UTF-8 BOM and CRLF line endings, and records the new
+// normalized version in the session snapshot store so later hashline calls can
+// reference it.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CanonicalEditArgs {
+    pub path: str,
+    pub edits: Vec<TextEdit>,
+}
+
+@derive(std.Json)
+pub struct CanonicalEditReply {
+    pub path: str,
+    pub diff: str,
+    pub first_changed_line: u64,
+    pub edits_applied: u64,
+}
+
+/// First changed line in LF-normalized text, or zero for an exact no-op.
+pub fn canonical_edit_first_line(before: str, after: str) -> u64 {
+    if before == after { return 0u64 }
+    let line = 1u64
+    let end = std.num.min(before.len(), after.len())
+    for index in 0..end {
+        if before.byte(index) != after.byte(index) { break }
+        if before.byte(index) == 10u8 { line += 1u64 }
+    }
+    line
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strict canonical argument parsing
+// ---------------------------------------------------------------------------------------------
+
+priv fn ce_kind(c: std.json.Cursor) -> std.json.Kind fails { std.json.Bad } {
+    c.kind()?
+}
+
+priv fn ce_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { std.json.Bad } {
+    c.next_field()?
+}
+
+priv fn ce_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    c.next_elem()?
+}
+
+priv fn ce_parse_edit(c: std.json.Cursor) -> Option<TextEdit> fails { std.json.Bad } {
+    if ce_kind(c)? != .Object { return .None }
+    let has_old_text = false
+    let old_text = ""
+    let has_old_camel = false
+    let old_camel = ""
+    let has_new_text = false
+    let new_text = ""
+    let has_new_camel = false
+    let new_camel = ""
+    let it: std.json.Cursor = c
+    loop {
+        match ce_next_field(mut it)? {
+            .Some(field) => {
+                if field.key_eq("old_text") {
+                    if has_old_text || ce_kind(field.value)? != .Str { return .None }
+                    has_old_text = true
+                    old_text = field.value.as_str()?
+                } else if field.key_eq("oldText") {
+                    if has_old_camel || ce_kind(field.value)? != .Str { return .None }
+                    has_old_camel = true
+                    old_camel = field.value.as_str()?
+                } else if field.key_eq("new_text") {
+                    if has_new_text || ce_kind(field.value)? != .Str { return .None }
+                    has_new_text = true
+                    new_text = field.value.as_str()?
+                } else if field.key_eq("newText") {
+                    if has_new_camel || ce_kind(field.value)? != .Str { return .None }
+                    has_new_camel = true
+                    new_camel = field.value.as_str()?
+                } else {
+                    return .None
+                }
+            },
+            .None => break,
+        }
+    }
+    if has_old_text && has_old_camel { return .None }
+    if has_new_text && has_new_camel { return .None }
+    let old: str = if has_old_text {
+        old_text
+    } else if has_old_camel {
+        old_camel
+    } else {
+        return .None
+    }
+    let new: str = if has_new_text {
+        new_text
+    } else if has_new_camel {
+        new_camel
+    } else {
+        return .None
+    }
+    .Some(TextEdit { old_text: old, new_text: new })
+}
+
+priv fn ce_parse_edits_array(c: std.json.Cursor) -> Option<Vec<TextEdit>> fails { std.json.Bad } {
+    if ce_kind(c)? != .Array { return .None }
+    let edits: Vec<TextEdit> = []
+    let it: std.json.Cursor = c
+    loop {
+        match ce_next_elem(mut it)? {
+            .Some(elem) => {
+                let maybe_edit = ce_parse_edit(elem)?
+                let .Some(edit) = maybe_edit else { return .None }
+                edits.push(edit)
+            },
+            .None => break,
+        }
+    }
+    .Some(edits)
+}
+
+priv fn ce_parse_args(input: str) -> Option<CanonicalEditArgs> fails { std.json.Bad } {
+    let src: Vec<u8> = std.bytes.of_str(input)
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    if ce_kind(c)? != .Object { return .None }
+    let has_path = false
+    let path = ""
+    let has_project = false
+    let has_old_text = false
+    let old_text = ""
+    let has_old_camel = false
+    let old_camel = ""
+    let has_new_text = false
+    let new_text = ""
+    let has_new_camel = false
+    let new_camel = ""
+    let has_edits = false
+    let parsed_edits: Option<Vec<TextEdit>> = .None
+    let it: std.json.Cursor = c
+    loop {
+        match ce_next_field(mut it)? {
+            .Some(field) => {
+                if field.key_eq("path") {
+                    if has_path || ce_kind(field.value)? != .Str { return .None }
+                    has_path = true
+                    path = field.value.as_str()?
+                } else if field.key_eq("project") {
+                    if has_project || ce_kind(field.value)? != .Str { return .None }
+                    has_project = true
+                    let _ = field.value.as_str()?
+                } else if field.key_eq("old_text") {
+                    if has_old_text || ce_kind(field.value)? != .Str { return .None }
+                    has_old_text = true
+                    old_text = field.value.as_str()?
+                } else if field.key_eq("oldText") {
+                    if has_old_camel || ce_kind(field.value)? != .Str { return .None }
+                    has_old_camel = true
+                    old_camel = field.value.as_str()?
+                } else if field.key_eq("new_text") {
+                    if has_new_text || ce_kind(field.value)? != .Str { return .None }
+                    has_new_text = true
+                    new_text = field.value.as_str()?
+                } else if field.key_eq("newText") {
+                    if has_new_camel || ce_kind(field.value)? != .Str { return .None }
+                    has_new_camel = true
+                    new_camel = field.value.as_str()?
+                } else if field.key_eq("edits") {
+                    if has_edits { return .None }
+                    has_edits = true
+                    let kind = ce_kind(field.value)?
+                    if kind == .Str {
+                        let text = field.value.as_str()?
+                        let nested_src: Vec<u8> = std.bytes.of_str(text)
+                        let nested: std.json.Cursor = std.json.Cursor.new(nested_src)
+                        let parsed = ce_parse_edits_array(nested)?
+                        let .Some(list) = parsed else { return .None }
+                        parsed_edits = .Some(list)
+                    } else if kind == .Array {
+                        let parsed = ce_parse_edits_array(field.value)?
+                        let .Some(list) = parsed else { return .None }
+                        parsed_edits = .Some(list)
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            },
+            .None => break,
+        }
+    }
+    if !has_path { return .None }
+    if relative_path(path.clone()).is_none() { return .None }
+    if has_old_text && has_old_camel { return .None }
+    if has_new_text && has_new_camel { return .None }
+    let has_legacy_old = has_old_text || has_old_camel
+    let has_legacy_new = has_new_text || has_new_camel
+    let has_shorthand = has_legacy_old || has_legacy_new
+    let edits: Vec<TextEdit> = []
+    if has_shorthand {
+        if has_edits || !has_legacy_old || !has_legacy_new { return .None }
+        let old: str = if has_old_text { old_text } else { old_camel }
+        let new: str = if has_new_text { new_text } else { new_camel }
+        edits.push(TextEdit { old_text: old, new_text: new })
+    } else if has_edits {
+        let .Some(list) = parsed_edits else { return .None }
+        for edit in list.view_of() {
+            edits.push(edit.clone())
+        }
+    } else {
+        return .None
+    }
+    if edits.is_empty() { return .None }
+    for edit in edits.view_of() {
+        if edit.old_text.is_empty()
+            || edit.old_text.len() > MAX_WRITE_BYTES
+            || edit.new_text.len() > MAX_WRITE_BYTES
+            || edit.old_text.contains("\0")
+            || edit.new_text.contains("\0") {
+            return .None
+        }
+    }
+    .Some(CanonicalEditArgs { path: path, edits: edits })
+}
+
+/// Parse one `edit` tool argument object into its strict canonical form.
+///
+/// Accepts the Rust shorthand (`oldText`/`newText` or `old_text`/`new_text`
+/// without `edits`), legacy aliases inside each edit, and a stringified
+/// `edits` array. Alias duplication, unknown fields, traversal, empty edits
+/// and empty/oversized/NUL replacement strings are refused.
+pub fn canonical_edit_args(input: str) -> Option<CanonicalEditArgs> {
+    try { ce_parse_args(input)? } catch { std.json.Bad { .. } => .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unified diff (matches similar::TextDiff::from_lines with radius 2)
+// ---------------------------------------------------------------------------------------------
+
+priv struct CeLineOp {
+    pub kind: str,
+    pub old_start: u64,
+    pub old_len: u64,
+    pub new_start: u64,
+    pub new_len: u64,
+}
+
+priv fn ce_tokenize_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..i + 1u64].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].clone())
+    }
+    out
+}
+
+/// Build line diff ops for the exact-edit reply.
+///
+/// Known gaps against `similar` 2.7: ambiguous repeated lines can choose a
+/// different LCS tie-break than Myers+Compact, and line matrices above four
+/// million cells fall back to common prefix/suffix plus one replacement block.
+/// Focused fixtures with ordinary edits match `TextDiff::from_lines` output
+/// byte for byte, including radius-2 hunks and missing-newline hints.
+priv fn ce_diff_ops(old: Vec<str>, new: Vec<str>) -> Vec<CeLineOp> {
+    let n: u64 = old.len()
+    let m: u64 = new.len()
+    let raw: Vec<CeLineOp> = []
+    if n == 0u64 && m == 0u64 {
+        return raw
+    }
+    if (n + 1u64) * (m + 1u64) <= 4_000_000u64 {
+        let cols: u64 = m + 1u64
+        let dp: Vec<u64> = Vec.filled((n + 1u64) * cols, 0u64)
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let j = m
+            while j > 0u64 {
+                j -= 1u64
+                if old[i] == new[j] {
+                    dp[i * cols + j] = dp[(i + 1u64) * cols + j + 1u64] + 1u64
+                } else {
+                    let down = dp[(i + 1u64) * cols + j]
+                    let right = dp[i * cols + j + 1u64]
+                    dp[i * cols + j] = std.num.max(down, right)
+                }
+            }
+        }
+        let oi: u64 = 0u64
+        let ni: u64 = 0u64
+        while oi < n && ni < m {
+            if old[oi] == new[ni] {
+                raw.push(CeLineOp {
+                    kind: "equal".clone(), old_start: oi, old_len: 1u64,
+                    new_start: ni, new_len: 1u64,
+                })
+                oi += 1u64
+                ni += 1u64
+            } else if dp[(oi + 1u64) * cols + ni] >= dp[oi * cols + ni + 1u64] {
+                raw.push(CeLineOp {
+                    kind: "change".clone(), old_start: oi, old_len: 1u64,
+                    new_start: ni, new_len: 0u64,
+                })
+                oi += 1u64
+            } else {
+                raw.push(CeLineOp {
+                    kind: "change".clone(), old_start: oi, old_len: 0u64,
+                    new_start: ni, new_len: 1u64,
+                })
+                ni += 1u64
+            }
+        }
+        while oi < n {
+            raw.push(CeLineOp {
+                kind: "change".clone(), old_start: oi, old_len: 1u64,
+                new_start: ni, new_len: 0u64,
+            })
+            oi += 1u64
+        }
+        while ni < m {
+            raw.push(CeLineOp {
+                kind: "change".clone(), old_start: oi, old_len: 0u64,
+                new_start: ni, new_len: 1u64,
+            })
+            ni += 1u64
+        }
+    } else {
+        // Fallback for very large line matrices: common prefix/suffix plus one
+        // replacement block. Focused canonical edit fixtures stay below the cap.
+        let limit = std.num.min(n, m)
+        let prefix = 0u64
+        while prefix < limit && old[prefix] == new[prefix] {
+            prefix += 1u64
+        }
+        let suffix = 0u64
+        while suffix < limit - prefix
+            && old[n - 1u64 - suffix] == new[m - 1u64 - suffix] {
+            suffix += 1u64
+        }
+        if prefix > 0u64 {
+            raw.push(CeLineOp {
+                kind: "equal".clone(), old_start: 0u64, old_len: prefix,
+                new_start: 0u64, new_len: prefix,
+            })
+        }
+        let old_mid = n - prefix - suffix
+        let new_mid = m - prefix - suffix
+        if old_mid > 0u64 || new_mid > 0u64 {
+            raw.push(CeLineOp {
+                kind: "change".clone(), old_start: prefix, old_len: old_mid,
+                new_start: prefix, new_len: new_mid,
+            })
+        }
+        if suffix > 0u64 {
+            raw.push(CeLineOp {
+                kind: "equal".clone(), old_start: n - suffix, old_len: suffix,
+                new_start: m - suffix, new_len: suffix,
+            })
+        }
+    }
+    let merged: Vec<CeLineOp> = []
+    for op in raw.view_of() {
+        if merged.is_empty() {
+            merged.push(op.clone())
+            continue
+        }
+        let last = merged.len() - 1u64
+        if merged[last].kind == op.kind {
+            merged[last].old_len += op.old_len
+            merged[last].new_len += op.new_len
+        } else {
+            merged.push(op.clone())
+        }
+    }
+    merged
+}
+
+priv fn ce_group_ops(ops: Vec<CeLineOp>, radius: u64) -> Vec<Vec<CeLineOp>> {
+    let groups: Vec<Vec<CeLineOp>> = []
+    if ops.is_empty() { return groups }
+    let work: Vec<CeLineOp> = []
+    for op in ops.view_of() {
+        work.push(op.clone())
+    }
+    if work[0u64].kind == "equal" && work[0u64].old_len > radius {
+        let offset = work[0u64].old_len - radius
+        work[0u64].old_start += offset
+        work[0u64].new_start += offset
+        work[0u64].old_len -= offset
+        work[0u64].new_len -= offset
+    }
+    let last_index = work.len() - 1u64
+    if work[last_index].kind == "equal" && work[last_index].old_len > radius {
+        work[last_index].old_len = radius
+        work[last_index].new_len = radius
+    }
+    let pending: Vec<CeLineOp> = []
+    for op in work.view_of() {
+        if op.kind == "equal" && op.old_len > radius * 2u64 {
+            pending.push(CeLineOp {
+                kind: "equal".clone(), old_start: op.old_start, old_len: radius,
+                new_start: op.new_start, new_len: radius,
+            })
+            groups.push(pending.clone())
+            pending.clear()
+            let offset = op.old_len - radius
+            pending.push(CeLineOp {
+                kind: "equal".clone(), old_start: op.old_start + offset, old_len: radius,
+                new_start: op.new_start + offset, new_len: radius,
+            })
+            continue
+        }
+        pending.push(op.clone())
+    }
+    if pending.len() == 1u64 && pending[0u64].kind == "equal" {
+        // No change group.
+    } else if !pending.is_empty() {
+        groups.push(pending)
+    }
+    groups
+}
+
+priv fn ce_hunk_range(start: u64, end: u64) -> str {
+    let beginning = start + 1u64
+    let len = if end > start { end - start } else { 0u64 }
+    if len == 1u64 {
+        return "${beginning}"
+    }
+    if len == 0u64 {
+        return "${beginning - 1u64},0"
+    }
+    "${beginning},${len}"
+}
+
+priv fn ce_append_change(mut out: str, tag: str, token: str) {
+    out.push(tag)
+    out.push(token.clone())
+    if !token.ends_with("\n") {
+        out.push("\n\\ No newline at end of file\n")
+    }
+}
+
+priv fn ce_unified_diff(before: str, after: str) -> str {
+    if before == after { return "" }
+    let old_lines = ce_tokenize_lines(before)
+    let new_lines = ce_tokenize_lines(after)
+    let ops = ce_diff_ops(old_lines.clone(), new_lines.clone())
+    let groups = ce_group_ops(ops, 2u64)
+    if groups.is_empty() { return "" }
+    let out: str = "--- before\n+++ after\n"
+    for group in groups.view_of() {
+        let first = group[0u64]
+        let last = group[group.len() - 1u64]
+        let old_start = first.old_start
+        let old_end = last.old_start + last.old_len
+        let new_start = first.new_start
+        let new_end = last.new_start + last.new_len
+        out.push("@@ -${ce_hunk_range(old_start, old_end)} +${ce_hunk_range(new_start, new_end)} @@\n")
+        for op in group.view_of() {
+            if op.kind == "equal" {
+                let k = 0u64
+                while k < op.old_len {
+                    ce_append_change(mut out, " ".clone(), old_lines[op.old_start + k].clone())
+                    k += 1u64
+                }
+            } else {
+                let k = 0u64
+                while k < op.old_len {
+                    ce_append_change(mut out, "-".clone(), old_lines[op.old_start + k].clone())
+                    k += 1u64
+                }
+                let k2 = 0u64
+                while k2 < op.new_len {
+                    ce_append_change(mut out, "+".clone(), new_lines[op.new_start + k2].clone())
+                    k2 += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace adapter
+// ---------------------------------------------------------------------------------------------
+
+/// Apply one strict canonical edit request through [[Files]] and update the
+/// session snapshot store with the LF-normalized result.
+pub fn apply_canonical_edit(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    request: CanonicalEditArgs,
+    mut snapshots: HashlineSnapshotStore,
+) -> CanonicalEditReply needs { Access, Files, std.sys.Fs } fails { Error } {
+    if request.edits.is_empty() {
+        fail .InvalidPath
+    }
+    let mount = Access.mount(scope.clone(), project_id.clone())?
+    if !mount.can_write {
+        fail .Forbidden
+    }
+    let target = resolve_target(mount, request.path.clone())?
+    let original = Files.read_text(scope.clone(), project_id.clone(), request.path.clone())?
+    let bom = original.starts_with("\u{FEFF}")
+    let crlf = match try original.find("\n") {
+        .Ok(index) => index > 0u64 && original.byte(index - 1u64) == 13u8,
+        .Err(_) => false,
+    }
+    let without_bom: str = if bom {
+        original[3..original.len()].clone()
+    } else {
+        original.clone()
+    }
+    let before: str = if without_bom.contains("\r\n") {
+        without_bom.replace("\r\n", "\n")
+    } else {
+        without_bom
+    }
+    let normalized: Vec<TextEdit> = []
+    for edit in request.edits.view_of() {
+        let old: str = if edit.old_text.contains("\r\n") {
+            edit.old_text.replace("\r\n", "\n")
+        } else {
+            edit.old_text.clone()
+        }
+        let new: str = if edit.new_text.contains("\r\n") {
+            edit.new_text.replace("\r\n", "\n")
+        } else {
+            edit.new_text.clone()
+        }
+        normalized.push(TextEdit { old_text: old, new_text: new })
+    }
+    let after = apply_text_edits(before.clone(), normalized.clone())?
+    let first = canonical_edit_first_line(before.clone(), after.clone())
+    let full_diff = ce_unified_diff(before.clone(), after.clone())
+    let diff: str = if full_diff.len() > SCAN_READ_PAGE_BYTES {
+        let cut = full_diff.floor_char_boundary(SCAN_READ_PAGE_BYTES)
+        "${full_diff[0..cut]}\n[diff truncated]"
+    } else {
+        full_diff
+    }
+    let disk: str = ""
+    if bom {
+        disk.push("\u{FEFF}")
+    }
+    if crlf {
+        disk.push(after.replace("\n", "\r\n"))
+    } else {
+        disk.push(after.clone())
+    }
+    Files.write_text(
+        scope.clone(),
+        project_id.clone(),
+        request.path.clone(),
+        .Some(original.clone()),
+        disk,
+    )?
+    let edits_applied = normalized.len()
+    let _ = HashlineSnapshotStore.record(
+        mut snapshots,
+        target.path.clone(),
+        after.clone(),
+        [],
+    )
+    CanonicalEditReply {
+        path: request.path.clone(),
+        diff: diff,
+        first_changed_line: first,
+        edits_applied: edits_applied,
+    }
+}
+
+priv fn ce_tool_error(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+    }
+}
+
+/// Apply one canonical edit through the Host-bound Project, preserving the
+/// `canonical_write` adapter shape.
+pub fn canonical_edit(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    request: CanonicalEditArgs,
+    mut snapshots: HashlineSnapshotStore,
+) -> CanonicalEditReply needs { Access, Files, std.sys.Fs } fails { Error } {
+    apply_canonical_edit(scope, project_id, request, mut snapshots)?
+}
+
+/// Tool adapter for the `edit` tool. Takes the bound Project and scope chosen
+/// by the Host; the request cannot widen either.
+pub fn workspace_canonical_edit(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
+    let request = match canonical_edit_args(args_json) {
+        .Some(value) => value,
+        .None => return ce_tool_error("invalid_request", "Provide a path and exact edits."),
+    }
+    let result = apply_canonical_edit(scope, project_id, request, mut snapshots) catch {
+        error => return ce_tool_error(Error.code(error), Error.message(error)),
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true,
+        result_json: std.json.encode(result),
+    }
+}
+
+/// Compatibility alias matching the Rust workspace tool name.
+pub fn workspace_edit(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    args_json: str,
+    mut snapshots: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
+    workspace_canonical_edit(scope, project_id, args_json, mut snapshots)
+}

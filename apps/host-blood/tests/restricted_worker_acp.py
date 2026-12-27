@@ -33,8 +33,15 @@ def prompt(params):
         assert mutate(transport, "workspace_edit_text", edit) == "written"
         page = json.loads(call_code(transport, "return await read({path:'RESULT.md',format:'anchored'});"))
         assert page["anchored_content"] == f"[RESULT.md#{page['tag']}]\n1:approved structured edit", page
+        noop = f"[RESULT.md#{page['tag']}]\nPUT 1.=1:\n+approved structured edit"
+        noop_call = "try { await hashline_edit(" + json.dumps({"input": noop}) + "); } catch (error) { return String(error); }"
+        assert "produced no change" in call_code(transport, noop_call)
         edit_text = f"[RESULT.md#{page['tag']}]\nPUT 1.=1:\n+approved hashline edit"
         assert mutate(transport, "hashline_edit", {"input": edit_text}) == "written"
+        assert mutate(transport, "edit", {
+            "path": path, "oldText": "approved hashline edit", "newText": "approved canonical edit",
+        }) == "written"
+        assert mutate(transport, "write", {"path": "CANONICAL.md", "content": "approved write\n"}) == "written"
         patch = (
             "*** Begin Patch\n"
             "*** Update File: MOVE-ME.md\n*** Move to: MOVED.md\n@@\n"
