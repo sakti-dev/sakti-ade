@@ -63,6 +63,49 @@ priv fn completed_leader_tree(scope: host_blood.toolkits.codemode.RunScope, proj
     tree
 }
 
+/// Resolve the read-only CodeDB grant for a completed Leader turn from the
+/// exact saved Project snapshot. A stale turn, live or inactive Mission,
+/// foreign Project, or unpinned Project is refused before any query reaches a
+/// backend.
+priv layer CompletedLeaderCodeDbAccess(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+): host_blood.toolkits.codemode.CodeDbAccess needs {
+    std.sys.Clock, std.sys.Fs,
+    host_blood.toolkits.workspace.MissionWorkspace,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        if scope.mission_id != mission_id || scope.attempt_id != turn_id {
+            fail .StaleAttempt
+        }
+        match completed_leader_grant(
+            db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+        ) {
+            .Ok(_) => (),
+            .Err(.StaleTurn) => fail .StaleAttempt,
+            .Err(.StoreUnavailable) => fail .Unavailable,
+            .Err(_) => fail .Forbidden,
+        }
+        let tree = completed_leader_tree(scope.clone(), project_id.clone()) catch {
+            host_blood.toolkits.workspace.Error.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .Unavailable,
+        }
+        host_blood.toolkits.codemode.CodeDbGrant {
+            mount: host_blood.toolkits.workspace.Mount {
+                project_id: project_id.clone(),
+                worktree_root: tree.root.clone(),
+                can_write: false,
+            },
+            pinned_commit: tree.commit,
+        }
+    }
+}
+
 priv layer CompletedLeaderFiles: host_blood.toolkits.workspace.Files needs {
     host_blood.toolkits.workspace.MissionWorkspace, host_blood.toolkits.workspace.WorkspaceRead,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
@@ -226,6 +269,8 @@ priv layer CompletedLeaderTools(
     host_blood.toolkits.workspace.Files,
     host_blood.skills.Registry,
     host_blood.skills.SkillInstall,
+    host_blood.toolkits.codemode.CodeDbAccess,
+    host_blood.toolkits.codemode.CodeDbBackend,
 } {
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope,
@@ -261,6 +306,10 @@ priv layer CompletedLeaderTools(
             "read_skill" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.toolkits.codemode.ToolkitRole.Specify, projects.clone(),
             ),
+            "codedb.context" | "codedb.explain" | "codedb.callpath"
+            | "codedb.symbol" | "codedb.callers" | "codedb.outline" => {
+                host_blood.toolkits.codemode.tool(scope, call)
+            },
             "worker.list" | "worker.status" | "worker.read" => {
                 let value = host_blood.toolkits.worker_observation.observe(
                     db_path.clone(), .Specify, scope.attempt_id.clone(),
@@ -638,7 +687,7 @@ priv fn run_completed_leader_job(
 } {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     let projects = saved_members(config.db, job.mission_id) ?? return .Failed { code: "store_unavailable" }
-    let tools: Vec<str> = completed_leader_tool_names()
+    let tools: Vec<str> = completed_leader_runtime_tools()
     if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
         tools.push("web_fetch")
     }
@@ -647,6 +696,8 @@ priv fn run_completed_leader_job(
         host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(config.db.clone()),
         host_blood.toolkits.workspace.WorkspaceRead.Git,
         host_blood.toolkits.workspace.MissionWorkspace.Sqlite(config.db.clone(), config.data_dir.clone()),
+        CompletedLeaderCodeDbAccess(config.db.clone(), job.mission_id.clone(), job.turn_id.clone()),
+        host_blood.toolkits.codemode.CodeDbBackend.Pinned(config.data_dir.clone()),
         CompletedLeaderFiles,
         host_blood.skills.Registry.Sqlite(config.db.clone()),
         host_blood.skills.SkillFs.Host,
@@ -658,4 +709,20 @@ priv fn run_completed_leader_job(
         let required: str = ""
         run_agent(job, turn, std.Uuid.text(id), .None, required, tools)
     }
+}
+
+priv fn completed_leader_code_db_available() -> bool needs { std.sys.Env } {
+    let .Some(scanner) = host_blood.toolkits.codemode.scanner_from_env() else { return false }
+    !scanner.is_empty()
+}
+
+priv fn completed_leader_runtime_tools() -> Vec<str> needs { std.sys.Env } {
+    let tools: Vec<str> = completed_leader_tool_names()
+    if !completed_leader_code_db_available() {
+        return tools
+    }
+    for name in host_blood.toolkits.codemode.model_tool_names() {
+        tools.push(name.clone())
+    }
+    tools
 }

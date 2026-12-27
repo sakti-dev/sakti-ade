@@ -183,6 +183,8 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     interrupted writers, publication retry, and older writable spools.
     CodeDB has a scoped scanner and private index lifecycle. Full Access
     Worker dispatch and candidate-pinned Verify are verified over Iroh.
+    Completed Leader CodeDB passed after restart with a pinned snapshot,
+    foreign Project refusal, and grant omission when unconfigured.
     Match remaining role bindings and the Rust scanner's syscall restrictions
     and ownership checks.
   - [ ] Code Mode approvals, artifacts, assessment and turn

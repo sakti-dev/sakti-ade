@@ -30,6 +30,15 @@ priv layer LlCheckpoint(
     }
 }
 
+priv layer LlCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess {
+    fn grant(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        _project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        fail .Unavailable
+    }
+}
+
 priv fn llt_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
@@ -360,6 +369,8 @@ test "completed Mission grants read-only Leader tools and refuses writes and tak
             host_blood.skills.SkillFs.Host,
             host_blood.skills.PackageSource.Fixture("".clone()),
             host_blood.skills.SkillInstall.Sqlite(path.clone()),
+            LlCodeDbAccess,
+            host_blood.toolkits.codemode.CodeDbBackend.Unindexed,
             CompletedLeaderTools(
                 path.clone(), LL_MISSION, LL_TURN, [LL_PROJECT.clone()],
             ),

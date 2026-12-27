@@ -1106,6 +1106,19 @@ for (const name of ["workspace.write_text", "work_slice.manage", "subagent.run"]
 const discovery = await tool_search({{query:"web_fetch"}});
 const declaration = discovery.tools.find(t => t.name === "web_fetch");
 if (!declaration) throw Error("missing completed Leader web_fetch declaration");
+const codedb = await tool_search({{query:"codedb.symbol"}});
+const hasCodeDb = codedb.tools.some(t => t.name === "codedb.symbol");
+if (hasCodeDb !== {json.dumps(bool(os.environ.get("SAKTI_CODEDB_BIN")))}) {{
+    throw Error("completed Leader CodeDB grant does not match configuration");
+}}
+if (hasCodeDb) {{
+    const hit = await tool_call({{name:"codedb.symbol",arguments:{{project,name:"toolkit_api_marker"}}}});
+    if (!hit.text.includes("toolkit_api_marker")) throw Error("missing completed Project symbol");
+    let refused = false;
+    try {{ await tool_call({{name:"codedb.symbol",arguments:{{project:"foreign",name:"toolkit_api_marker"}}}}); }}
+    catch (_) {{ refused = true; }}
+    if (!refused) throw Error("completed Leader CodeDB admitted a foreign Project");
+}}
 const web = await tool_call({{name:"web_fetch", arguments:{{url:"https://example.test/report",
     format:"markdown", max_chars:256, timeout_ms:8000}}}});
 return {{verified:true, web, declaration}};

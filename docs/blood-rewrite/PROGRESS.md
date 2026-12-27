@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Completed Leader CodeDB queries the saved Project snapshot. The package
+  check, six focused Leader tests and library build passed. Iroh
+  `plan_to_delivery.py --toolkits` passed with and without the pinned
+  scanner. The completed Leader found its Project symbol, refused a
+  foreign Project, and lacked the grant when the scanner was unset.
+  An initial run used an unsupported profile symlink and another stopped
+  on an intermittent Worker skill read before reaching Leader Done.
+
 - Bash capture append failure preserves the saved prefix and process exit
   code. Settlement persists truncation, and a completed filter with failed
   capture reports a failed pipe. Three focused cases, the package check,

@@ -1,0 +1,355 @@
+namespace host_blood.missions.specify
+
+// Completed Leader CodeDB is verified at the runtime seam: a durable completed
+// grant, a saved Project snapshot from MissionWorkspace, and a fake backend
+// that records the exact proof it receives. Real disposable Git proves the
+// pinned snapshot is the saved commit rather than the current checkout HEAD.
+
+priv const CLC_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const CLC_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const CLC_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CLC_FOREIGN: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const CLC_TURN: str = "33333333-3333-4333-8333-333333333333"
+priv const CLC_STALE: str = "44444444-4444-4444-8444-444444444444"
+
+priv fn clc_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn clc_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.trim()
+}
+
+priv fn clc_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir.clone())?
+    clc_git(dir.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    std.sys.write_text(std.path.join(dir.clone(), "sample.rs"), "pub fn completed_base_marker() {}\n")?
+    clc_git(dir.clone(), ["add", "-A"])?
+    clc_git(dir.clone(), ["commit", "--quiet", "-m", "base"])?
+}
+
+priv fn clc_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE NOT NULL,conversation_id TEXT NOT NULL DEFAULT 'conversation');")?
+    let _ = db.exec("CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,revision INTEGER NOT NULL,specification TEXT NOT NULL,state TEXT NOT NULL,error TEXT);")?
+    let _ = db.exec("CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL,spec_revision INTEGER NOT NULL,approved_revision INTEGER NOT NULL,build_id TEXT);")?
+    let _ = db.exec("CREATE TABLE specify_approvals(mission_id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(mission_id,revision));")?
+    let _ = db.exec("CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY NOT NULL,phase TEXT NOT NULL,round INTEGER NOT NULL,version INTEGER NOT NULL,review_id TEXT,resume_required INTEGER NOT NULL DEFAULT 0,blocker TEXT);")?
+    let _ = db.exec("CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,prompt TEXT NOT NULL,selection TEXT NOT NULL,revision_at_submit INTEGER NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);")?
+    let _ = db.exec("CREATE TABLE blood_leader_turn_builds(turn_id TEXT PRIMARY KEY NOT NULL,build_id TEXT NOT NULL);")?
+    let _ = db.exec("CREATE TABLE leader_build_recovery(turn_id TEXT PRIMARY KEY NOT NULL,build_id TEXT NOT NULL,operation_count INTEGER NOT NULL);")?
+    let _ = db.exec_params("INSERT INTO mission_approvals(mission_id) VALUES(?)", [bsqlite.OwnedVal.text(CLC_MISSION)])?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?,?,1,'{}','ready')",
+        [bsqlite.OwnedVal.text(CLC_BUILD), bsqlite.OwnedVal.text(CLC_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(CLC_MISSION), bsqlite.OwnedVal.text(CLC_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
+        [bsqlite.OwnedVal.text(CLC_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?,'done',1,1,NULL,0,NULL)",
+        [bsqlite.OwnedVal.text(CLC_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
+         VALUES(?,?,?,'Inspect completed Mission','{}',1,'running',0)",
+        [
+            bsqlite.OwnedVal.text(CLC_TURN),
+            bsqlite.OwnedVal.text(CLC_MISSION),
+            bsqlite.OwnedVal.text(CLC_TURN),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(CLC_TURN), bsqlite.OwnedVal.text(CLC_BUILD)],
+    )?
+    ()
+}
+
+priv layer ClcMissionWorkspace(
+    project_id: str,
+    root: str,
+    common_dir: str,
+    base: str,
+    tip: str,
+): host_blood.toolkits.workspace.MissionWorkspace {
+    fn members(_mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> fails {
+        host_blood.toolkits.workspace.ViewError,
+    } {
+        fail .InvalidRequest
+    }
+
+    fn project(
+        mission_id: str,
+        requested: str,
+    ) -> host_blood.toolkits.workspace.WorkspaceMember fails { host_blood.toolkits.workspace.ViewError } {
+        if mission_id != CLC_MISSION || requested != project_id {
+            fail .UnknownProject
+        }
+        host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: requested.clone(),
+            name: "Completed Project",
+            status: "ready",
+            tree: .Some(host_blood.toolkits.workspace.ViewRoot {
+                root: root.clone(),
+                common_dir: common_dir.clone(),
+                base_commit: .Some(base.clone()),
+                commit: .Some(tip.clone()),
+            }),
+            workers: [],
+        }
+    }
+
+    fn changes(_mission_id: str) -> host_blood.toolkits.workspace.MissionGitView fails {
+        host_blood.toolkits.workspace.ViewError,
+    } {
+        fail .InvalidRequest
+    }
+}
+
+priv struct ClcCall {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub common_dir: str,
+    pub head: str,
+    pub pinned_commit: Option<str>,
+    pub stamp: str,
+    pub operation: str,
+    pub args_json: str,
+}
+
+priv struct ClcState {
+    pub calls: Vec<ClcCall>,
+}
+
+priv fn clc_state() -> std.sync.Shared<std.sync.Mutex<ClcState>> {
+    std.sync.Shared.new_mutex(ClcState { calls: [] })
+}
+
+priv fn clc_calls(cell: std.sync.Shared<std.sync.Mutex<ClcState>>) -> Vec<ClcCall> {
+    std.sync.Shared.with_mutex(cell) { state => state.calls.clone() }
+}
+
+priv layer ClcBackend(cell: view std.sync.Shared<std.sync.Mutex<ClcState>>): host_blood.toolkits.codemode.CodeDbBackend {
+    fn query(
+        query: host_blood.toolkits.codemode.CodeDbQuery,
+    ) -> str fails { host_blood.toolkits.codemode.CodeDbError } {
+        let project_id = query.project_id.clone()
+        let worktree_root = query.worktree_root.clone()
+        let common_dir = query.common_dir.clone()
+        let head = query.head.clone()
+        let pinned_commit = query.pinned_commit.clone()
+        let stamp = query.stamp.clone()
+        let operation = query.operation.clone()
+        let args_json = query.args_json.clone()
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls.push(ClcCall {
+                project_id: project_id.clone(),
+                worktree_root: worktree_root.clone(),
+                common_dir: common_dir.clone(),
+                head: head.clone(),
+                pinned_commit: pinned_commit.clone(),
+                stamp: stamp.clone(),
+                operation: operation.clone(),
+                args_json: args_json.clone(),
+            })
+        }
+        "{\"indexed\":true,\"operation\":${std.json.encode(operation)}}"
+    }
+}
+
+test "completed Leader CodeDB grant exposes only configured read-only model operations" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+        assert !completed_leader_code_db_available()
+        assert completed_leader_runtime_tools() == completed_leader_tool_names()
+
+        std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "")
+        assert !completed_leader_code_db_available()
+        assert completed_leader_runtime_tools() == completed_leader_tool_names()
+
+        std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "/pinned/codedb")
+        assert completed_leader_code_db_available()
+        let tools = completed_leader_runtime_tools()
+        let models = host_blood.toolkits.codemode.model_tool_names()
+        assert models.len() == 6u64
+        for name in models.view_of() {
+            assert tools.contains(name.clone())
+        }
+        assert !tools.contains("codedb_read")
+        assert !tools.contains("codedb_status")
+        assert !tools.contains("codedb_search")
+        assert !tools.contains("codedb_list_dir")
+        assert !tools.contains("workspace.write_text")
+        assert !tools.contains("work_slice.manage")
+        assert !tools.contains("subagent.run")
+        std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+    }
+}
+
+test "completed Leader CodeDB dispatches the saved Project snapshot and refuses foreign Projects" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("completed-leader-codedb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "host.sqlite3")
+        clc_seed(path)?
+        let repo = std.path.join(dir.path(), "repo")
+        clc_repo(repo.clone())?
+        let base = clc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        std.sys.write_text(std.path.join(repo.clone(), "sample.rs"), "pub fn completed_saved_marker() {}\n")?
+        clc_git(repo.clone(), ["add", "-A"])?
+        clc_git(repo.clone(), ["commit", "--quiet", "-m", "saved snapshot"])?
+        let saved_tip = clc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        // Advance the checkout after the completed snapshot was saved.
+        std.sys.write_text(std.path.join(repo.clone(), "sample.rs"), "pub fn completed_live_marker() {}\n")?
+        clc_git(repo.clone(), ["add", "-A"])?
+        clc_git(repo.clone(), ["commit", "--quiet", "-m", "later worktree"])?
+        let live_head = clc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        assert live_head != saved_tip
+        let root = std.path.resolve(repo.clone()) ?? repo.clone()
+        let common = std.path.resolve(std.path.join(repo.clone(), ".git")) ?? repo.clone()
+        let scope = host_blood.toolkits.codemode.RunScope {
+            mission_id: CLC_MISSION,
+            attempt_id: CLC_TURN,
+        }
+        let mount = MountConfig {
+            mounts: [MountGrant { path: root.clone(), project_id: CLC_PROJECT.clone() }],
+        }
+        let cell = clc_state()
+        defer std.sync.Shared.release_mutex(move cell)
+        provide {
+            Store.Sqlite(path.clone()),
+            ReadOnlyTurnAccess(path.clone(), mount),
+            host_blood.toolkits.workspace.Files.Host,
+            host_blood.skills.Registry.Sqlite(path.clone()),
+            host_blood.skills.SkillFs.Host,
+            host_blood.skills.PackageSource.Fixture(""),
+            host_blood.skills.SkillInstall.Sqlite(path.clone()),
+            ClcMissionWorkspace(
+                CLC_PROJECT.clone(), root.clone(), common.clone(), base.clone(), saved_tip.clone(),
+            ),
+            CompletedLeaderCodeDbAccess(path.clone(), CLC_MISSION, CLC_TURN),
+            ClcBackend(cell),
+            CompletedLeaderTools(path.clone(), CLC_MISSION, CLC_TURN, [CLC_PROJECT.clone()]),
+        } {
+            let grant = host_blood.toolkits.codemode.CodeDbAccess.grant(scope.clone(), CLC_PROJECT.clone())?
+            assert grant.mount.project_id == CLC_PROJECT
+            assert !grant.mount.can_write
+            assert grant.mount.worktree_root == root
+            assert grant.pinned_commit == .Some(saved_tip.clone())
+            let stale = try host_blood.toolkits.codemode.CodeDbAccess.grant(
+                host_blood.toolkits.codemode.RunScope {
+                    mission_id: CLC_MISSION,
+                    attempt_id: CLC_STALE,
+                },
+                CLC_PROJECT.clone(),
+            )
+            assert stale is .Err(.StaleAttempt)
+            let foreign_grant = try host_blood.toolkits.codemode.CodeDbAccess.grant(
+                scope.clone(), CLC_FOREIGN.clone(),
+            )
+            assert foreign_grant is .Err(.UnknownProject)
+
+            let reply = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                scope.clone(),
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 1u64,
+                    name: "codedb.symbol",
+                    args_json: "{\"project\":\"${CLC_PROJECT}\",\"name\":\"completed_saved_marker\"}",
+                },
+            )
+            assert reply.ok
+            assert reply.result_json.contains("\"operation\":\"codedb_symbol\"")
+
+            let legacy = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                scope.clone(),
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 2u64,
+                    name: "codedb_read",
+                    args_json: "{\"project\":\"${CLC_PROJECT}\",\"path\":\"sample.rs\"}",
+                },
+            )
+            assert !legacy.ok
+            assert legacy.result_json.contains("unknown_tool")
+
+            let foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                scope.clone(),
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 3u64,
+                    name: "codedb.symbol",
+                    args_json: "{\"project\":\"${CLC_FOREIGN}\",\"name\":\"completed_saved_marker\"}",
+                },
+            )
+            assert !foreign.ok
+            assert foreign.result_json.contains("unknown_project")
+
+            let write = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                scope.clone(),
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 4u64,
+                    name: "workspace.write_text",
+                    args_json: "{\"project\":\"${CLC_PROJECT}\",\"path\":\"sample.rs\",\"text\":\"changed\\n\"}",
+                },
+            )
+            assert !write.ok
+            assert write.result_json.contains("write_denied")
+
+            clc_exec(path.clone(), "UPDATE specify_turns SET state='cancelled' WHERE turn_id='${CLC_TURN}'")?
+            let revoked = try host_blood.toolkits.codemode.CodeDbAccess.grant(scope, CLC_PROJECT.clone())
+            assert revoked is .Err(.StaleAttempt)
+        }
+        let calls = clc_calls(cell)
+        assert calls.len() == 1u64
+        assert calls[0u64].project_id == CLC_PROJECT
+        assert calls[0u64].worktree_root == root
+        assert calls[0u64].common_dir == common
+        assert calls[0u64].pinned_commit == .Some(saved_tip.clone())
+        assert calls[0u64].head == saved_tip
+        assert calls[0u64].head != live_head
+        assert calls[0u64].operation == "codedb_symbol"
+        assert calls[0u64].args_json == "{\"name\":\"completed_saved_marker\"}"
+        assert !calls[0u64].stamp.is_empty()
+    }
+}
+
+priv fn clc_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+    ()
+}
