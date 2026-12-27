@@ -24,7 +24,7 @@ Forge, and test layout.
 3. If evidence already covers the current behavior, record the link in
    `MAP.md` and close the matching checklist item. Run the existing fixture
    as a regression check when touching its dependencies. If the gap is
-   evidence only, scope the lane to verification. Reopen implementation
+   evidence only, run verification yourself. Reopen implementation
    for a reproduced regression, a concrete contract difference, or a
    Rust role that still lacks the behavior.
 4. In each follow-up brief, cite the completed behavior and identify the
@@ -33,6 +33,12 @@ Forge, and test layout.
    current evidence and update the brief before dispatch.
 
 ## Before worker dispatch
+
+Delegate implementation only. The integration owner personally writes
+or updates tests and fixtures, runs builds, focused checks, parity, and
+headless E2E, and records the results. This includes disposable probes
+and fixture-only work. Fill free worker slots with independent
+implementation work when available.
 
 1. **Define behavior first.** Identify the Rust reference and describe
    inputs, outputs, errors, state ownership, and the wave's acceptance
@@ -75,16 +81,18 @@ Forge, and test layout.
    through runtime shutdown and verify a clean standalone Host exit.
    Put the brief under
    `docs/blood-rewrite/briefs/<wave>/`. Send a short prompt that names
-   the brief. Follow the user's concurrency limit and the provider's
+   the brief and states that the assignment is implementation only.
+   Remove any instructions in the brief that assign test or fixture
+   edits, build commands, or verification to the worker. Follow the
+   user's concurrency limit and the provider's
    retry delay. Before dispatch, check `git status --short` for the target
    files, including new untracked files, and confirm each brief names the
    actual starter function. Dispatch when authorized.
 
 When several lanes add functions used by one entry point, keep the entry
-point wiring out of the shared package until those functions bind. This
-lets workers run focused checks while the other lanes are in progress.
-If a lane needs an early integration check, wire its functions in a
-scratch package and keep the temporary bindings there.
+point wiring out of the shared package until those functions bind.
+For an early integration check, the integration owner can wire the
+functions in a scratch package and keep the temporary bindings there.
 If a focused test cannot load because another lane is editing the
 shared package, send the diagnostic to that lane and continue with a
 disposable probe if useful. Include the native sources required to
@@ -137,12 +145,12 @@ the next action and open gaps there too. After compaction, reopen those
 files and check that the artifacts still exist before repeating the
 translation. Rebuild from the recorded input if scratch is gone.
 
-At handoff, ask what code was reused and passed tests, which step needed
+At handoff, ask what code was reused, which step needed
 the most iteration, what unblocked it, and what would have helped at the
 start. Use observed examples and include elapsed time only if measured.
 In a shared checkout, send diagnostics back to the lane owner while they
-are editing. Re-run the focused checks after the final handoff so the
-result covers the exact files being integrated.
+are editing. As integration owner, run the focused checks yourself
+after the final handoff so the result covers the exact files being integrated.
 Follow the
 [blood-rewrite-e2e skill](../blood-rewrite-e2e/SKILL.md) for the combined
 verification after integration.
@@ -178,8 +186,8 @@ against the existing item, and keep any new behavior in its own item.
 ## Refine after a wave
 
 When closing a wave, review worker handoffs and user feedback. Use
-observed evidence such as when the translation arrived, which bodies
-were reused and passed tests, artifact paths that workers could open,
+observed evidence such as when the translation arrived, which reused
+bodies passed the integration owner's tests, artifact paths that workers could open,
 interface changes after dispatch, and rate-limit responses. If a lesson
 changes how to prepare future waves, revise the relevant step in this
 skill before handing back. Keep wave-specific results and open items in

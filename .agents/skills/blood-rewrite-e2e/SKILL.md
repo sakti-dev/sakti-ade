@@ -11,6 +11,15 @@ Use the [Host README](../../../apps/host-blood/README.md) for the executable
 commands and the [parity harness](../../../apps/host-blood/tests/projects_parity.py)
 for the current scenarios.
 
+## Verification ownership
+
+The integration owner personally writes or updates tests and fixtures,
+including fake ACP scripts, and runs all builds, focused checks, parity,
+and headless E2E. Keep worker assignments implementation-only. Use
+disposable data on one machine for acceptance. Give private helpers
+and constants file-specific names when sibling Blood tests share a
+namespace.
+
 ## Rebuild the artifact that changed
 
 Check for active test or build processes in the checkout first. Reuse

@@ -3,9 +3,14 @@
 Read [AGENTS.md](../../../AGENTS.md), the interfaces linked from your batch, and your
 assigned brief. Source paths in these briefs are relative to the repository
 root. The integration owner owns shared interfaces, package manifests and
-lockfiles, transport entry points, and the combined end-to-end run. Report
+lockfiles, and transport entry points. Report
 required changes to those files with the reason and exact dependency or
-interface change. Edit only the paths assigned in your brief.
+interface change. Edit only the implementation paths assigned in your brief.
+
+The integration owner writes tests and fixtures and personally runs all
+builds, focused checks, tests, parity comparisons, and headless E2E.
+Treat any check commands or fixture paths in your brief as acceptance
+references for the integration owner.
 
 ## Batches
 
@@ -23,55 +28,15 @@ interface change. Edit only the paths assigned in your brief.
 - [Agent adapter](project-plan/agent.md)
 - [Project and UI contract](project-plan/project-ui.md)
 
-## Iterate against the compiler
+## Work in small edits
 
-**Make a small, reversible edit, run it, and use the result to decide what
-to do next.** A first draft may fail to compile or fail a test. That is
-expected in your assigned files or a temporary probe.
-
-1. **Read enough to choose the first check.** Batch the brief, shared
-   interface, and the relevant files from its artifact list. Pick one
-   behavior you can observe through the module interface and identify its
-   expected result. Once you know the input, expected result, and file you
-   own, start writing. Read further when a concrete question comes up.
-2. **Write the smallest version that can answer the question.** For a
-   behavioral change, write one focused test and enough code to exercise it.
-   For an uncertain language construct or library call, write a minimal
-   Blood probe with actual values. A probe can live in a temporary package
-   and be discarded once it answers the question.
-3. **Run the cheapest check that answers the question.** Use `blood check`
-   for an uncertain type, capability, or ownership rule. Use
-   `blood test path/to/your_tests.blood` for behavior. In a shared checkout,
-   follow the build guidance below and run the focused check in a temporary
-   package when necessary. Use the same compiler and dependency pins as the
-   project.
-4. **Make the next edit from evidence.** Fix the first actionable compiler
-   error or failed assertion and rerun the same check. Read the specific
-   signature or original test if the result is unclear. Once it passes,
-   move on to the next behavior. Save the full test run for integration.
-
-Examples from this batch:
-
-- **SQLite:** To check parameter binding, insert one turn into a disposable
-  database and read it back. Once that works, add the case where an existing
-  request ID returns its saved turn. Check transaction and replay behavior
-  as you add each operation.
-- **Plan:** Use a fake Store and Agent Adapter to submit one valid request.
-  Check that it launches once. Then submit the same request again and check
-  that it returns the saved turn with no second launch.
-- **Agent adapter:** Send one prompt to a fake ACP process and assert that
-  its text delta reaches the adapter output. Then add malformed output and
-  verify cleanup. If you are unsure how a process API handles partial
-  reads, exercise that call with a tiny local fixture first.
-- **Project selection:** Start with two Projects in a fixture and verify
-  that the returned scope follows canonical ID order. Add unknown IDs and
-  an empty selection after the first case passes.
-
-If a test exposes a problem outside your assigned paths, continue with a
-local fake or probe when you can. Report the exact file or interface that
-needs an integration change, with the failing command and the smallest
-reproduction. Label any branch of behavior you could only inspect or
-draft as unverified in the handoff.
+1. Read the brief, shared interface, and relevant source. Identify the
+   input and expected result for the first behavior, then start editing.
+2. Start from the named function in the target module and make the smallest
+   reversible edit that implements that behavior. Consult the pinned Blood
+   guide and nearby call sites for language or library questions.
+3. Flag uncertain behavior or cases the integration owner should exercise.
+   If the owner sends a diagnostic, use it to make the next focused edit.
 
 ## Use the brief's translation artifacts
 
@@ -82,34 +47,49 @@ each assigned target module. You should see it in Git changes. See the
 [wave preparation skill](../../../.agents/skills/blood-rewrite-wave/SKILL.md).
 
 Start with the paths and functions listed in your brief. Reuse helpers
-marked for reuse, apply the listed adjustments, and verify them against
-the shared interface. Use the Rust reference and first check in the brief
+marked for reuse, apply the listed adjustments, and follow
+the shared interface. Use the Rust reference and expected behavior in the brief
 for each assigned TODO. If an artifact is missing or unusable, report the
 path and continue from the Rust reference where possible. A fresh
 translation is optional when it answers a concrete question.
 
-Use `blood guide` and the pinned compiler for syntax checks. Reuse the
-[Iroh parity harness](../../../apps/host-blood/tests/projects_parity.py)
-and Rust tests for behavior they already cover. Keep generated packages
-and temporary fixtures outside tracked source.
+Use `blood guide` as a language reference and consult existing Rust tests
+for the behavior they cover. Keep generated packages outside tracked source.
 
-## Build and handoff
+## Run Python scripts
 
-Run in the pinned Nix shell. Build and test Rust with Forge. Limit Rust to
-two build jobs and two test jobs, and coordinate one compilation or test
-runner per checkout. When other workers are editing or testing in the shared
-checkout, use a temporary Blood package with the pinned dependencies and the
-minimum source needed for your focused check. The integration owner runs
-the full combined checks once the patches are ready.
-Use Blood 0.0.23, keep searches scoped to the repository or pinned package
-source, and avoid broad `/nix/store` scans. Keep fixtures separate from real
-Host data and provider credentials.
+Start at the repository root (`cd "$(git rev-parse --show-toplevel)"`).
+The default Nix development shell provides `python3`. Prefix one-off
+commands with `nix develop -c`, then pass the script path and its arguments
+to `python3`. Use `-B` before the script path to keep bytecode caches out of
+the checkout.
 
-Return the paths changed, behavior implemented, exact checks run and their
-results, remaining gaps, and any integration decisions needed.
+```sh
+nix develop -c python3 --version
+nix develop -c python3 -B .agents/skills/blood-anything/scripts/ba.py translate --help
+nix develop -c python3 -B apps/host-blood/tests/iroh_peers.py --help
+```
+
+For repeated commands, run `nix develop` once from the root and use the
+same `python3 -B …` commands inside that shell. If `python3` is missing in
+your current shell, run the first command above to verify the pinned
+environment. If Python reports `can't open file`, check your working
+directory and the script path before retrying.
+
+Use the inputs and output directory in your brief for translation. The
+integration owner runs the headless harness with disposable data.
+
+## Implementation handoff
+
+Use the Blood version from the pinned Nix shell. Keep searches scoped to the
+repository or pinned package source, and avoid broad `/nix/store` scans.
+
+Return the paths changed, behavior implemented, remaining gaps, and any
+integration decisions needed. Point out scenarios the integration owner
+should check.
 
 Include a short starter and translation retrospective. Name the artifact
-and any reused bodies that passed tests. Identify the step with the most
+and any bodies you reused. Identify the step with the most
 iteration, the blocker and its fix, and what the starter or brief could have
 provided earlier. Report elapsed time only when measured. If you reran
 the translator, include the input, command, and generated and TODO counts.
@@ -122,5 +102,5 @@ four workers.
 
 > Read `docs/blood-rewrite/briefs/README.md` and
 > `docs/blood-rewrite/briefs/<wave>/<assignment>.md` in the checkout. Implement
-> the smallest checkable slice first, validate it with Blood, then iterate.
-> Report the handoff.
+> the assigned code and report the handoff. The integration owner writes
+> tests and fixtures and runs all builds, checks, and E2E.
