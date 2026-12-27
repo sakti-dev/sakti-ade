@@ -92,6 +92,36 @@ pub struct ScanReadRequest {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScanListRequest {
+    pub project: Option<str> = .None,
+    pub path: str = ".",
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScanFindRequest {
+    pub project: Option<str> = .None,
+    pub path: str = ".",
+    pub pattern: str,
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScanGrepRequest {
+    pub project: Option<str> = .None,
+    pub path: str = ".",
+    pub pattern: str,
+    pub glob: Option<str> = .None,
+    pub literal: bool = false,
+    pub ignore_case: bool = false,
+    pub context: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
 pub struct ScanRead {
     pub path: str,
     @std.Json(omit_empty)
@@ -363,8 +393,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         if single && stat.len > SCAN_MAX_BLOB_BYTES {
             fail .LimitExceeded
         }
-        let raw_pattern = if literal { scan_regex_escape(pattern.clone()) } else { pattern.clone() }
-        let prog = scan_regex_compile(raw_pattern)?
+        let matcher = scan_grep_matcher(pattern.clone(), literal, ignore_case)?
         let glob_patterns: Vec<str> = match glob {
             .Some(value) => scan_glob_patterns(value.clone())?,
             .None => [],
@@ -391,7 +420,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
             .Some(value) => value,
             .None => 0u64,
         }
-        let ctx = if raw_context > SCAN_MAX_CONTEXT { SCAN_MAX_CONTEXT } else { raw_context }
+        let ctx = grep_context_limit(raw_context)
         let hits: Vec<ScanHit> = []
         let truncated = false
         let used = 0u64
@@ -430,7 +459,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
                     break
                 }
                 let line = lines[index]
-                if scan_regex_is_match(prog.view_of(), line.clone(), ignore_case) {
+                if regex.is_match(matcher, line.clone()) {
                     if hits.len() >= cap || used >= SCAN_MATCH_BYTES {
                         truncated = true
                         stop = true
@@ -465,14 +494,15 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
                         }
                         .Some(values)
                     }
-                    used += snippet.len() + row.name.len() + 64u64
-                    hits.push(ScanHit {
+                    let hit = ScanHit {
                         path: row.name.clone(),
                         line: index + 1u64,
                         text: snippet,
                         before: before,
                         after: after,
-                    })
+                    }
+                    used += std.json.encode(hit.clone()).len()
+                    hits.push(hit)
                 }
                 index += 1u64
             }
@@ -555,11 +585,7 @@ priv fn scan_split_lines(text: str) -> Vec<str> {
         i += 1u64
     }
     if start < text.len() {
-        let end = text.len()
-        if end > start && text.byte(end - 1u64) == '\r' {
-            end -= 1u64
-        }
-        lines.push(text[start..end].clone())
+        lines.push(text[start..text.len()].clone())
     }
     lines
 }
@@ -1056,596 +1082,23 @@ priv fn scan_find_close(pattern: str, from: u64) -> Option<u64> {
     .None
 }
 
-// ---------------------------------------------------------------------------------------------
-// Regex matching for grep (a bounded byte-oriented subset of the Rust regex crate)
-// ---------------------------------------------------------------------------------------------
-
-@derive(Copy)
-priv enum Inst {
-    Byte(u8),
-    Any,
-    Class { lo: u64, hi: u64, negated: bool },
-    Split { first: u64, second: u64 },
-    Jump(u64),
-    AnchorStart,
-    AnchorEnd,
-    Match,
-}
-
-@derive(Copy)
-priv struct Thread {
-    pub pc: u64,
-    pub ti: u64,
-}
-
-priv const RE_EMPTY: u8 = 0u8
-priv const RE_BYTE: u8 = 1u8
-priv const RE_ANY: u8 = 2u8
-priv const RE_CLASS: u8 = 3u8
-priv const RE_SEQ: u8 = 4u8
-priv const RE_ALT: u8 = 5u8
-priv const RE_REPEAT: u8 = 6u8
-priv const RE_START: u8 = 7u8
-priv const RE_END: u8 = 8u8
-priv const RE_INF: u64 = 18_446_744_073_709_551_615u64
-
-priv struct ReNode {
-    pub kind: u8,
-    pub byte: u8,
-    pub lo: u64,
-    pub hi: u64,
-    pub negated: bool,
-    pub children: Vec<u64>,
-    pub min: u64,
-    pub max: u64,
-}
-
-priv struct ReParser {
-    pub src: str,
-    pub pos: u64,
-    pub nodes: Vec<ReNode>,
-}
-
-priv fn scan_regex_compile(pattern: str) -> Vec<Inst> fails { Error } {
-    let parser: ReParser = ReParser { src: pattern.clone(), pos: 0u64, nodes: [] }
-    let root = scan_re_parse_alt(mut parser)?
-    if parser.pos != parser.src.len() {
-        fail .InvalidPath
-    }
-    let prog: Vec<Inst> = []
-    scan_re_compile_node(parser.nodes.view_of(), root, mut prog)?
-    prog.push(.Match)
-    prog
-}
-
-priv fn scan_re_push(mut p: ReParser, node: ReNode) -> u64 {
-    let index = p.nodes.len()
-    p.nodes.push(node.clone())
-    index
-}
-
-priv fn scan_re_parse_alt(mut p: ReParser) -> u64 fails { Error } {
-    let branches: Vec<u64> = []
-    branches.push(scan_re_parse_seq(mut p)?)
-    loop {
-        if p.pos < p.src.len() && p.src.byte(p.pos) == '|' {
-            p.pos += 1u64
-            branches.push(scan_re_parse_seq(mut p)?)
-        } else {
-            break
-        }
-    }
-    if branches.len() == 1u64 {
-        return branches[0u64]
-    }
-    scan_re_push(mut p, ReNode {
-        kind: RE_ALT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-        children: branches, min: 0u64, max: 0u64,
-    })
-}
-
-priv fn scan_re_parse_seq(mut p: ReParser) -> u64 fails { Error } {
-    let children: Vec<u64> = []
-    while p.pos < p.src.len() {
-        let b = p.src.byte(p.pos)
-        if b == '|' || b == ')' {
-            break
-        }
-        children.push(scan_re_parse_repeat(mut p)?)
-    }
-    if children.len() == 1u64 {
-        return children[0u64]
-    }
-    scan_re_push(mut p, ReNode {
-        kind: RE_SEQ, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-        children: children, min: 0u64, max: 0u64,
-    })
-}
-
-priv fn scan_re_parse_repeat(mut p: ReParser) -> u64 fails { Error } {
-    let node = scan_re_parse_atom(mut p)?
-    loop {
-        if p.pos >= p.src.len() {
-            break
-        }
-        let b = p.src.byte(p.pos)
-        if b == '*' {
-            p.pos += 1u64
-            node = scan_re_push(mut p, ReNode {
-                kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-                children: [node], min: 0u64, max: RE_INF,
-            })
-        } else if b == '+' {
-            p.pos += 1u64
-            node = scan_re_push(mut p, ReNode {
-                kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-                children: [node], min: 1u64, max: RE_INF,
-            })
-        } else if b == '?' {
-            p.pos += 1u64
-            node = scan_re_push(mut p, ReNode {
-                kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-                children: [node], min: 0u64, max: 1u64,
-            })
-        } else if b == '{' {
-            match scan_re_parse_braces(mut p) {
-                .Some(pair) => {
-                    if pair.1 != RE_INF && pair.1 < pair.0 {
-                        fail .InvalidPath
-                    }
-                    node = scan_re_push(mut p, ReNode {
-                        kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-                        children: [node], min: pair.0, max: pair.1,
-                    })
-                }
-                .None => break,
-            }
-        } else {
-            break
-        }
-    }
-    node
-}
-
-priv fn scan_re_parse_digits(src: str, from: u64, to: u64) -> u64 {
-    let value = 0u64
-    let i = from
-    while i < to {
-        value = value * 10u64 + (src.byte(i) - 48u8).to_u64()
-        i += 1u64
-    }
-    value
-}
-
-priv fn scan_re_parse_braces(mut p: ReParser) -> Option<(u64, u64)> {
-    if p.pos >= p.src.len() || p.src.byte(p.pos) != '{' {
-        return .None
-    }
-    let i = p.pos + 1u64
-    let min_start = i
-    while i < p.src.len() && p.src.byte(i) >= '0' && p.src.byte(i) <= '9' {
-        i += 1u64
-    }
-    if i == min_start || i >= p.src.len() {
-        return .None
-    }
-    let min = scan_re_parse_digits(p.src.clone(), min_start, i)
-    if p.src.byte(i) == '}' {
-        p.pos = i + 1u64
-        return .Some((min, min))
-    }
-    if p.src.byte(i) != ',' {
-        return .None
-    }
-    i += 1u64
-    let max_start = i
-    while i < p.src.len() && p.src.byte(i) >= '0' && p.src.byte(i) <= '9' {
-        i += 1u64
-    }
-    if i >= p.src.len() || p.src.byte(i) != '}' {
-        return .None
-    }
-    let max = if i == max_start {
-        RE_INF
-    } else {
-        scan_re_parse_digits(p.src.clone(), max_start, i)
-    }
-    p.pos = i + 1u64
-    .Some((min, max))
-}
-
-priv fn scan_re_parse_atom(mut p: ReParser) -> u64 fails { Error } {
-    if p.pos >= p.src.len() {
-        return scan_re_push(mut p, scan_re_empty())
-    }
-    let b = p.src.byte(p.pos)
-    if b == '(' {
-        p.pos += 1u64
-        let inner = scan_re_parse_alt(mut p)?
-        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' {
-            fail .InvalidPath
-        }
-        p.pos += 1u64
-        return inner
-    }
-    if b == '^' {
-        p.pos += 1u64
-        return scan_re_push(mut p, ReNode {
-            kind: RE_START, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-            children: [], min: 0u64, max: 0u64,
-        })
-    }
-    if b == '$' {
-        p.pos += 1u64
-        return scan_re_push(mut p, ReNode {
-            kind: RE_END, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-            children: [], min: 0u64, max: 0u64,
-        })
-    }
-    if b == '.' {
-        p.pos += 1u64
-        return scan_re_push(mut p, ReNode {
-            kind: RE_ANY, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-            children: [], min: 0u64, max: 0u64,
-        })
-    }
-    if b == '[' {
-        return scan_re_parse_class(mut p)?
-    }
-    if b == '\\' {
-        return scan_re_parse_escape(mut p)?
-    }
-    if b == '*' || b == '+' || b == '?' {
-        fail .InvalidPath
-    }
-    p.pos += 1u64
-    scan_re_push(mut p, ReNode {
-        kind: RE_BYTE, byte: b, lo: 0u64, hi: 0u64, negated: false,
-        children: [], min: 0u64, max: 0u64,
-    })
-}
-
-priv fn scan_re_empty() -> ReNode {
-    ReNode {
-        kind: RE_EMPTY, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
-        children: [], min: 0u64, max: 0u64,
+/// Compile the same grep expression for live worktrees and pinned Git trees.
+priv fn scan_grep_matcher(pattern: str, literal: bool, ignore_case: bool) -> regex.Matcher fails { Error } {
+    let raw_pattern = if literal { scan_regex_escape(pattern) } else { pattern }
+    let effective: str = if ignore_case { "(?i:${raw_pattern})" } else { raw_pattern }
+    regex.Matcher.compile(effective, regex.CompileOptions { budget: .Runtime }) catch {
+        _ => fail .InvalidPath,
     }
 }
 
-priv fn scan_re_bit(lo: u64, hi: u64, byte: u64) -> (u64, u64) {
-    if byte < 64u64 {
-        (lo | (1u64 << byte), hi)
-    } else if byte < 128u64 {
-        (lo, hi | (1u64 << (byte - 64u64)))
-    } else {
-        (lo, hi)
-    }
-}
-
-priv fn scan_re_class_node(mut p: ReParser, lo: u64, hi: u64, negated: bool) -> u64 {
-    scan_re_push(mut p, ReNode {
-        kind: RE_CLASS, byte: 0u8, lo: lo, hi: hi, negated: negated,
-        children: [], min: 0u64, max: 0u64,
-    })
-}
-
-priv fn scan_re_parse_class(mut p: ReParser) -> u64 fails { Error } {
-    p.pos += 1u64
-    let negated = false
-    if p.pos < p.src.len() && (p.src.byte(p.pos) == '^' || p.src.byte(p.pos) == '!') {
-        negated = true
-        p.pos += 1u64
-    }
-    let lo = 0u64
-    let hi = 0u64
-    let first = true
-    while p.pos < p.src.len() {
-        let c = p.src.byte(p.pos)
-        if c == ']' && !first {
-            p.pos += 1u64
-            return scan_re_class_node(mut p, lo, hi, negated)
-        }
-        first = false
-        let start = c
-        p.pos += 1u64
-        if c == '\\' && p.pos < p.src.len() {
-            let esc = p.src.byte(p.pos)
-            p.pos += 1u64
-            if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
-                let mlo = 0u64
-                let mhi = 0u64
-                let invert = esc == 'D' || esc == 'W' || esc == 'S'
-                if esc == 'd' || esc == 'D' {
-                    let b = 48u64
-                    while b <= 57u64 { let pair = scan_re_bit(mlo, mhi, b); mlo = pair.0; mhi = pair.1; b += 1u64 }
-                } else if esc == 'w' || esc == 'W' {
-                    let b = 0u64
-                    while b < 128u64 {
-                        let ch = b.to_u8()
-                        let keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
-                        if keep { let pair = scan_re_bit(mlo, mhi, b); mlo = pair.0; mhi = pair.1 }
-                        b += 1u64
-                    }
-                } else {
-                    let b = 0u64
-                    while b < 128u64 {
-                        let ch = b.to_u8()
-                        let keep = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 11u8 || ch == 12u8
-                        if keep { let pair = scan_re_bit(mlo, mhi, b); mlo = pair.0; mhi = pair.1 }
-                        b += 1u64
-                    }
-                }
-                if invert {
-                    mlo = mlo ^ 18_446_744_073_709_551_615u64
-                    mhi = mhi ^ 18_446_744_073_709_551_615u64
-                }
-                lo |= mlo
-                hi |= mhi
-                continue
-            }
-            start = esc
-        }
-        let end = start
-        if p.pos + 1u64 < p.src.len() && p.src.byte(p.pos) == '-' && p.src.byte(p.pos + 1u64) != ']' {
-            p.pos += 1u64
-            end = p.src.byte(p.pos)
-            p.pos += 1u64
-            if end == '\\' && p.pos < p.src.len() {
-                end = p.src.byte(p.pos)
-                p.pos += 1u64
-            }
-        }
-        let b = start.to_u64()
-        let last = end.to_u64()
-        while b <= last {
-            let pair = scan_re_bit(lo, hi, b)
-            lo = pair.0
-            hi = pair.1
-            b += 1u64
-        }
-    }
-    fail .InvalidPath
-}
-
-priv fn scan_re_parse_escape(mut p: ReParser) -> u64 fails { Error } {
-    p.pos += 1u64
-    if p.pos >= p.src.len() {
-        fail .InvalidPath
-    }
-    let esc = p.src.byte(p.pos)
-    p.pos += 1u64
-    if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
-        let lo = 0u64
-        let hi = 0u64
-        let invert = esc == 'D' || esc == 'W' || esc == 'S'
-        if esc == 'd' || esc == 'D' {
-            let b = 48u64
-            while b <= 57u64 { let pair = scan_re_bit(lo, hi, b); lo = pair.0; hi = pair.1; b += 1u64 }
-        } else if esc == 'w' || esc == 'W' {
-            let b = 0u64
-            while b < 128u64 {
-                let ch = b.to_u8()
-                let keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
-                if keep { let pair = scan_re_bit(lo, hi, b); lo = pair.0; hi = pair.1 }
-                b += 1u64
-            }
-        } else {
-            let b = 0u64
-            while b < 128u64 {
-                let ch = b.to_u8()
-                let keep = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 11u8 || ch == 12u8
-                if keep { let pair = scan_re_bit(lo, hi, b); lo = pair.0; hi = pair.1 }
-                b += 1u64
-            }
-        }
-        return scan_re_class_node(mut p, lo, hi, invert)
-    }
-    let byte: u8 = if esc == 'n' {
-        '\n'
-    } else if esc == 'r' {
-        '\r'
-    } else if esc == 't' {
-        '\t'
-    } else {
-        esc
-    }
-    scan_re_push(mut p, ReNode {
-        kind: RE_BYTE, byte: byte, lo: 0u64, hi: 0u64, negated: false,
-        children: [], min: 0u64, max: 0u64,
-    })
-}
-
-priv fn scan_re_compile_node(nodes: [ReNode], id: u64, mut prog: Vec<Inst>) -> () fails { Error } {
-    let node = nodes[id]
-    if node.kind == RE_EMPTY {
-        return ()
-    }
-    if node.kind == RE_BYTE {
-        prog.push(.Byte(node.byte))
-        return ()
-    }
-    if node.kind == RE_ANY {
-        prog.push(.Any)
-        return ()
-    }
-    if node.kind == RE_CLASS {
-        prog.push(.Class { lo: node.lo, hi: node.hi, negated: node.negated })
-        return ()
-    }
-    if node.kind == RE_START {
-        prog.push(.AnchorStart)
-        return ()
-    }
-    if node.kind == RE_END {
-        prog.push(.AnchorEnd)
-        return ()
-    }
-    if node.kind == RE_SEQ {
-        for child in node.children.view_of() {
-            scan_re_compile_node(nodes, child, mut prog)?
-        }
-        return ()
-    }
-    if node.kind == RE_ALT {
-        let jumps: Vec<u64> = []
-        let i = 0u64
-        while i < node.children.len() {
-            if i + 1u64 == node.children.len() {
-                scan_re_compile_node(nodes, node.children[i], mut prog)?
-            } else {
-                let split_idx = prog.len()
-                prog.push(.Split { first: split_idx + 1u64, second: 0u64 })
-                scan_re_compile_node(nodes, node.children[i], mut prog)?
-                let jump_idx = prog.len()
-                prog.push(.Jump(0u64))
-                jumps.push(jump_idx)
-                let alt_start = prog.len()
-                prog[split_idx] = .Split { first: split_idx + 1u64, second: alt_start }
-            }
-            i += 1u64
-        }
-        let end = prog.len()
-        for jump_idx in jumps.view_of() {
-            prog[jump_idx] = .Jump(end)
-        }
-        return ()
-    }
-    if node.kind == RE_REPEAT {
-        let inner = node.children[0u64]
-        let count = 0u64
-        while count < node.min {
-            scan_re_compile_node(nodes, inner, mut prog)?
-            count += 1u64
-        }
-        if node.max == RE_INF {
-            let star_start = prog.len()
-            prog.push(.Split { first: star_start + 1u64, second: 0u64 })
-            scan_re_compile_node(nodes, inner, mut prog)?
-            prog.push(.Jump(star_start))
-            let end = prog.len()
-            prog[star_start] = .Split { first: star_start + 1u64, second: end }
-        } else {
-            let i = node.min
-            while i < node.max {
-                let split_idx = prog.len()
-                prog.push(.Split { first: split_idx + 1u64, second: 0u64 })
-                scan_re_compile_node(nodes, inner, mut prog)?
-                let end = prog.len()
-                prog[split_idx] = .Split { first: split_idx + 1u64, second: end }
-                i += 1u64
-            }
-        }
-        return ()
-    }
-    fail .InvalidPath
-}
-
-priv fn scan_ascii_lower(byte: u8) -> u8 {
-    if byte >= 'A' && byte <= 'Z' {
-        byte + 32u8
-    } else {
-        byte
-    }
-}
-
-priv fn scan_re_byte_eq(a: u8, b: u8, ignore_case: bool) -> bool {
-    if ignore_case {
-        scan_ascii_lower(a) == scan_ascii_lower(b)
-    } else {
-        a == b
-    }
-}
-
-priv fn scan_re_class_has(lo: u64, hi: u64, byte: u8) -> bool {
-    let b = byte.to_u64()
-    if b < 64u64 {
-        ((lo >> b) & 1u64) != 0u64
-    } else if b < 128u64 {
-        ((hi >> (b - 64u64)) & 1u64) != 0u64
-    } else {
-        false
-    }
-}
-
-priv fn scan_re_class_match(lo: u64, hi: u64, negated: bool, byte: u8, ignore_case: bool) -> bool {
-    let hit = scan_re_class_has(lo, hi, byte)
-    if ignore_case {
-        if byte >= 'A' && byte <= 'Z' {
-            hit = hit || scan_re_class_has(lo, hi, byte + 32u8)
-        } else if byte >= 'a' && byte <= 'z' {
-            hit = hit || scan_re_class_has(lo, hi, byte - 32u8)
-        }
-    }
-    if negated { !hit } else { hit }
-}
-
-priv fn scan_regex_is_match(prog: [Inst], line: str, ignore_case: bool) -> bool {
-    let start = 0u64
-    while start <= line.len() {
-        if scan_regex_run(prog, line.clone(), start, ignore_case) {
-            return true
-        }
-        start += 1u64
-    }
-    false
-}
-
-priv fn scan_regex_run(prog: [Inst], text: str, at: u64, ignore_case: bool) -> bool {
-    let stack: Vec<Thread> = []
-    stack.push(Thread { pc: 0u64, ti: at })
-    let steps = 0u64
-    while !stack.is_empty() {
-        steps += 1u64
-        if steps > 200_000u64 {
-            return false
-        }
-        let thread = match try stack.pop() {
-            .Ok(value) => value,
-            .Err(_) => break,
-        }
-        let pc = thread.pc
-        let ti = thread.ti
-        loop {
-            steps += 1u64
-            if steps > 200_000u64 {
-                return false
-            }
-            if pc >= prog.len() {
-                break
-            }
-            let inst = prog[pc]
-            let matched = match inst {
-                .Match => return true,
-                .Jump(target) => {
-                    pc = target
-                    continue
-                },
-                .Split { first, second } => {
-                    stack.push(Thread { pc: second, ti: ti })
-                    pc = first
-                    continue
-                },
-                .AnchorStart => if ti == 0u64 { pc += 1u64; continue } else { false },
-                .AnchorEnd => if ti == text.len() { pc += 1u64; continue } else { false },
-                .Any => if ti < text.len() && text.byte(ti) != '\n' { pc += 1u64; ti += 1u64; continue } else { false },
-                .Byte(byte) => if ti < text.len() && scan_re_byte_eq(text.byte(ti), byte, ignore_case) { pc += 1u64; ti += 1u64; continue } else { false },
-                .Class { lo, hi, negated } => if ti < text.len() && scan_re_class_match(lo, hi, negated, text.byte(ti), ignore_case) { pc += 1u64; ti += 1u64; continue } else { false },
-            }
-            if !matched {
-                break
-            }
-        }
-    }
-    false
-}
-
+/// Escape every literal metacharacter the Rust reference escapes with `regex::escape`.
 priv fn scan_regex_escape(pattern: str) -> str {
     let out = ""
     let i = 0u64
     let segment = 0u64
     while i < pattern.len() {
         let b = pattern.byte(i)
-        let meta = b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$'
+        let meta = b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$' || b == '#' || b == '&' || b == '-' || b == '~'
         if b < 128u8 && meta {
             if i > segment {
                 out.push(pattern[segment..i].clone())

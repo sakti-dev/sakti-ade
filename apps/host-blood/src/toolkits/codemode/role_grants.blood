@@ -72,6 +72,9 @@ pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
             for name in model_tool_names() {
                 tools.push(name.clone())
             }
+            for name in ["read", "ls", "find", "grep"] {
+                tools.push(name.clone())
+            }
         }
     }
     tools

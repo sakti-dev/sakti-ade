@@ -1,5 +1,9 @@
 namespace host_blood.toolkits.workspace
 
+test "scan: line splitting preserves a carriage return without a newline" {
+    assert scan_split_lines("first\r\nlast\r") == ["first", "last\r"]
+}
+
 // The read and scan tools are exercised through a real [[Scan.Host]] layer over
 // disposable worktrees, with a fake [[Access]] that can name two Projects.
 // The fixture includes ignored files, a nested ignore file, `.git`, a binary
@@ -380,5 +384,253 @@ test "scan: ls, find and grep truncate deterministically and honour options" {
             )
         }
         assert invalid is .Err(.InvalidPath)
+    }
+}
+
+test "scan: grep matches Rust regex, flag, literal, invalid and paging contracts" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-regex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "a")
+        let b = std.path.join(root.clone(), "b")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+        sc_write(a.clone(), "unicode.txt", "café\nCAFÉ\ncafés\ncafé!\n")?
+        sc_write(a.clone(), "boundary.txt", "needle!\nneedles\n_needle\nx needle\n")?
+        sc_write(a.clone(), "flags.txt", "foo\nFOO\nFoo\nbar\n")?
+        sc_write(a.clone(), "literal.txt", "a+b\naab\na.b\n")?
+        sc_write(a.clone(), "page.txt", "hit 1\nmiss\nhit 2\nmiss\nhit 3\n")?
+        sc_write(a.clone(), "ctx.txt", "l01\nl02\nl03\nl04\nl05\nl06\nl07\nl08\nl09\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\nl21\nl22\nl23\nl24\nl25\n")?
+        let scan_scope = sc_scope(SC_ATTEMPT)
+
+        let unicode = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "unicode.txt", "^café$", .None,
+                false, true, .None, .None,
+            )
+        }
+        match unicode {
+            .Ok(result) => {
+                assert result.total_shown == 2u64
+                assert result.matches[0u64].line == 1u64
+                assert result.matches[1u64].line == 2u64
+                assert !result.truncated
+            }
+            .Err(_) => assert false,
+        }
+
+        let word = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "unicode.txt", "\\bcafé\\b", .None,
+                false, true, .None, .None,
+            )
+        }
+        match word {
+            .Ok(result) => {
+                assert result.total_shown == 3u64
+                assert result.matches[0u64].line == 1u64
+                assert result.matches[1u64].line == 2u64
+                assert result.matches[2u64].line == 4u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let ascii_word = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "boundary.txt", "\\bneedle\\b", .None,
+                false, false, .None, .None,
+            )
+        }
+        match ascii_word {
+            .Ok(result) => {
+                assert result.total_shown == 2u64
+                assert result.matches[0u64].line == 1u64
+                assert result.matches[1u64].line == 4u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let inline = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "flags.txt", "(?i)^foo$", .None,
+                false, false, .None, .None,
+            )
+        }
+        match inline {
+            .Ok(result) => {
+                assert result.total_shown == 3u64
+                assert result.matches[2u64].line == 3u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let negated_flag = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "flags.txt", "^(?-i:foo)$", .None,
+                false, true, .None, .None,
+            )
+        }
+        match negated_flag {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].line == 1u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let literal = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "literal.txt", "a+b", .None,
+                true, false, .None, .None,
+            )
+        }
+        match literal {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].line == 1u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let as_regex = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "literal.txt", "a+b", .None,
+                false, false, .None, .None,
+            )
+        }
+        match as_regex {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].line == 2u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let invalid_patterns: Vec<str> = ["(", "[", "*", "a{2,1}", "\\q", "\\1", ")"]
+        for bad in invalid_patterns.view_of() {
+            let invalid: Result<ScanGrep, Error> = provide {
+                Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+            } {
+                try Scan.grep(
+                    scan_scope.clone(), SC_PROJECT_A, "literal.txt", bad.clone(), .None,
+                    false, false, .None, .None,
+                )
+            }
+            assert invalid is .Err(.InvalidPath)
+        }
+
+        assert grep_context_limit(50u64) == SCAN_MAX_CONTEXT
+        assert grep_context_limit(3u64) == 3u64
+
+        let bounded = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "ctx.txt", "^l15$", .None,
+                false, false, .Some(50u64), .None,
+            )
+        }
+        match bounded {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert !result.truncated
+                match result.matches[0u64].before {
+                    .Some(values) => {
+                        assert values.len() == 10u64
+                        assert values[0u64] == "l05"
+                        assert values[9u64] == "l14"
+                    }
+                    .None => assert false,
+                }
+                match result.matches[0u64].after {
+                    .Some(values) => {
+                        assert values.len() == 10u64
+                        assert values[0u64] == "l16"
+                        assert values[9u64] == "l25"
+                    }
+                    .None => assert false,
+                }
+            }
+            .Err(_) => assert false,
+        }
+
+        let near_start = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "ctx.txt", "^l02$", .None,
+                false, false, .Some(3u64), .None,
+            )
+        }
+        match near_start {
+            .Ok(result) => {
+                match result.matches[0u64].before {
+                    .Some(values) => {
+                        assert values.len() == 1u64
+                        assert values[0u64] == "l01"
+                    }
+                    .None => assert false,
+                }
+                match result.matches[0u64].after {
+                    .Some(values) => {
+                        assert values.len() == 3u64
+                        assert values[0u64] == "l03"
+                        assert values[2u64] == "l05"
+                    }
+                    .None => assert false,
+                }
+            }
+            .Err(_) => assert false,
+        }
+
+        let page_one = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "page.txt", "^hit", .None,
+                false, false, .None, .Some(1u64),
+            )
+        }
+        match page_one {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.truncated
+                assert result.matches[0u64].line == 1u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let page_two = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "page.txt", "^hit", .None,
+                false, false, .None, .Some(2u64),
+            )
+        }
+        match page_two {
+            .Ok(result) => {
+                assert result.total_shown == 2u64
+                assert result.truncated
+                assert result.matches[0u64].line == 1u64
+                assert result.matches[1u64].line == 3u64
+            }
+            .Err(_) => assert false,
+        }
     }
 }

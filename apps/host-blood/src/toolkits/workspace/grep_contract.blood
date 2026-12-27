@@ -1,0 +1,6 @@
+namespace host_blood.toolkits.workspace
+
+/// The Rust scan limits context to ten source lines on either side.
+pub fn grep_context_limit(requested: u64) -> u64 {
+    std.num.min(requested, SCAN_MAX_CONTEXT)
+}

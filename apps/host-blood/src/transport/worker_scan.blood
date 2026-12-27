@@ -1,35 +1,5 @@
 namespace host_blood
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct WorkerListArgs {
-    pub project: Option<str> = .None,
-    pub path: str = ".",
-    pub limit: Option<u64> = .None,
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct WorkerFindArgs {
-    pub project: Option<str> = .None,
-    pub path: str = ".",
-    pub pattern: str,
-    pub limit: Option<u64> = .None,
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct WorkerGrepArgs {
-    pub project: Option<str> = .None,
-    pub path: str = ".",
-    pub pattern: str,
-    pub glob: Option<str> = .None,
-    pub literal: bool = false,
-    pub ignore_case: bool = false,
-    pub context: Option<u64> = .None,
-    pub limit: Option<u64> = .None,
-}
-
 priv fn worker_scan_tool_names() -> Vec<str> {
     ["read", "ls", "find", "grep"]
 }
@@ -55,15 +25,15 @@ priv fn worker_scan_call(
             worker_read(scope, project, call.args_json, mut snapshots)?
         },
         "ls" => {
-            let args = std.json.decode<WorkerListArgs>(call.args_json) ?? fail .InvalidPath
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
             std.json.encode(host_blood.toolkits.workspace.Scan.ls(scope, args.project ?? project, args.path, args.limit)?)
         },
         "find" => {
-            let args = std.json.decode<WorkerFindArgs>(call.args_json) ?? fail .InvalidPath
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
             std.json.encode(host_blood.toolkits.workspace.Scan.find(scope, args.project ?? project, args.path, args.pattern, args.limit)?)
         },
         "grep" => {
-            let args = std.json.decode<WorkerGrepArgs>(call.args_json) ?? fail .InvalidPath
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
             std.json.encode(host_blood.toolkits.workspace.Scan.grep(
                 scope, args.project ?? project, args.path, args.pattern,
                 args.glob, args.literal, args.ignore_case, args.context, args.limit,

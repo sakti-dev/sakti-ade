@@ -1,0 +1,172 @@
+namespace host_blood.toolkits.codemode
+
+pub fn git_namespace_declaration() -> NamespaceDeclaration {
+    NamespaceDeclaration {
+        name: "git",
+        summary: "Read-only Git evidence",
+        guide: .None,
+        is_mcp: false,
+    }
+}
+
+/// Workspace declarations for the active-grant discovery responder. Names,
+/// descriptions, examples and schemas follow Rust's Code Mode Workspace
+/// catalog; the Git entries keep the read-only Git evidence names Blood
+/// exposes on the Worker dispatcher.
+pub fn workspace_documents() -> Vec<ToolDeclaration> {
+    let out: Vec<ToolDeclaration> = []
+    out.push(ws_doc(WsDocSpec {
+        name: "read",
+        summary: "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available.",
+        guideline: "Offsets are 1-based; each page is at most 64 KiB. When hashline_edit is offered, use those anchors for the first edit. For literal whitespace in a fallback patch or replacement, reread just the affected lines with format: \"raw\", offset and limit. Never paste line numbers or the snapshot header into replacement text.",
+        example: "{path:'README.md'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"format\":{\"type\":\"string\",\"enum\":[\"anchored\",\"raw\"]},\"project\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        output_schema: "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"binary\":{\"type\":\"boolean\"},\"bytes\":{\"type\":\"integer\"},\"mime_hint\":{\"type\":\"string\"}},\"required\":[\"path\",\"binary\",\"bytes\",\"mime_hint\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"total_lines\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"tag\":{\"type\":\"string\"},\"anchored_content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\",\"start_line\",\"end_line\",\"total_lines\",\"truncated\"],\"additionalProperties\":false}]}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "ls",
+        summary: "List directory entries lexicographically.",
+        guideline: "Use find to search recursively.",
+        example: "{}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"entries\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"name\",\"kind\"],\"additionalProperties\":false}},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"entries\",\"truncated\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "find",
+        summary: "Find relative paths matching a glob.",
+        guideline: "Use a filename glob or a path glob relative to the search root.",
+        example: "{pattern:'**/*.rs'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"files\",\"truncated\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "grep",
+        summary: "Search text with regex or literal matching.",
+        guideline: "Request context for nearby lines; binary data is skipped.",
+        example: "{pattern:'TODO',literal:true}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"literal\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"matches\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"before\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"after\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\",\"line\",\"text\"],\"additionalProperties\":false}},\"total_shown\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"matches\",\"total_shown\",\"truncated\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "write",
+        summary: "Create or replace a worktree file.",
+        guideline: "Use hashline_edit, apply_patch, or edit to preserve unrelated content.",
+        example: "{path:'notes.txt',content:'done'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"bytes_written\":{\"type\":\"integer\"},\"created\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"bytes_written\",\"created\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "edit",
+        summary: "Apply disjoint exact replacements atomically.",
+        guideline: "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Each old_text must occur exactly once in the original. For whitespace-sensitive fallback edits, reread the affected lines with format: \"raw\"; keep anchor headers and line numbers out of patch context and replacement text.",
+        example: "{path:'README.md',edits:[{old_text:'Draft',new_text:'Ready'}]}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"],\"additionalProperties\":false}}},\"required\":[\"path\",\"edits\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"diff\":{\"type\":\"string\"},\"first_changed_line\":{\"type\":\"integer\"},\"edits_applied\":{\"type\":\"integer\"}},\"required\":[\"path\",\"diff\",\"first_changed_line\",\"edits_applied\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "hashline_edit",
+        summary: "Apply line-anchored edits using [path#TAG] from read.",
+        guideline: "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Single file per call: [path#TAG] header + PUT N.=M: / PUT <N: / PUT >N: / CUT N.=M + '+' payload rows. For whitespace-sensitive fallback edits, reread the affected lines with format: \"raw\"; keep anchor headers and line numbers out of patch context and replacement text.",
+        example: "{input:'[README.md#1A2B]\\nPUT 1.=1:\\n+# Ready'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"first_changed_line\":{\"type\":\"integer\"},\"edits_applied\":{\"type\":\"integer\"},\"diff\":{\"type\":\"string\"},\"updated_excerpt\":{\"type\":\"string\"},\"warnings\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\",\"tag\",\"first_changed_line\",\"edits_applied\",\"diff\",\"updated_excerpt\",\"warnings\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "apply_patch",
+        summary: "Apply a multi-file Codex-format patch (*** Begin Patch ... *** End Patch).",
+        guideline: "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Supports Add File, Delete File, Update File, and Move to. For whitespace-sensitive fallback edits, reread the affected lines with format: \"raw\"; keep anchor headers and line numbers out of patch context and replacement text.",
+        example: "{input:'*** Begin Patch\\n*** Update File: README.md\\n@@\\n-Draft\\n+Ready\\n*** End Patch'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"added\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"modified\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"deleted\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"diff\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"added\",\"modified\",\"deleted\",\"diff\",\"truncated\"],\"additionalProperties\":false}",
+    }))
+    out.push(git_doc(WsDocSpec {
+        name: "git.status",
+        summary: "Summarize staged, unstaged and untracked paths.",
+        guideline: "A pinned review has no mutable index.",
+        example: "{project:'project-id'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}},\"required\":[\"project\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"branch\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"head\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"dirty\":{\"type\":\"boolean\"},\"staged\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"unstaged\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"untracked\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"branch\",\"head\",\"dirty\",\"staged\",\"unstaged\",\"untracked\"],\"additionalProperties\":false}",
+    }))
+    out.push(git_doc(WsDocSpec {
+        name: "git.diff",
+        summary: "Inspect a bounded patch and diffstat.",
+        guideline: "Verify compares only its frozen tree.",
+        example: "{project:'project-id',stat_only:true}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"base\":{\"type\":\"string\"},\"head\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"path\":{\"type\":\"string\"},\"stat_only\":{\"type\":\"boolean\"},\"project\":{\"type\":\"string\"}},\"required\":[\"project\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"diff\":{\"type\":\"string\"},\"stat\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"diff\",\"stat\",\"truncated\"],\"additionalProperties\":false}",
+    }))
+    out.push(git_doc(WsDocSpec {
+        name: "git.log",
+        summary: "List commit headers.",
+        guideline: "At most 100 entries; a pinned review sees its one commit.",
+        example: "{project:'project-id',limit:5}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"rev\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"}},\"required\":[\"project\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"commits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oid\":{\"type\":\"string\"},\"short_oid\":{\"type\":\"string\"},\"author\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"}},\"required\":[\"oid\",\"short_oid\",\"author\",\"date\",\"subject\"],\"additionalProperties\":false}}},\"required\":[\"commits\"],\"additionalProperties\":false}",
+    }))
+    out.push(git_doc(WsDocSpec {
+        name: "git.show",
+        summary: "Inspect one commit, optionally restricted to a path.",
+        guideline: "Use a revision name, not command flags.",
+        example: "{project:'project-id',rev:'HEAD',stat_only:true}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"rev\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"stat_only\":{\"type\":\"boolean\"},\"project\":{\"type\":\"string\"}},\"required\":[\"project\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"oid\":{\"type\":\"string\"},\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"diff\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"oid\",\"subject\",\"body\",\"diff\",\"truncated\"],\"additionalProperties\":false}",
+    }))
+    out.push(git_doc(WsDocSpec {
+        name: "git.branches",
+        summary: "List local branches.",
+        guideline: "Pinned reviews never enumerate mutable branch refs.",
+        example: "{project:'project-id'}",
+        input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}},\"required\":[\"project\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"current\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"branches\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"is_current\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"oid\",\"is_current\"],\"additionalProperties\":false}}},\"required\":[\"current\",\"branches\"],\"additionalProperties\":false}",
+    }))
+    out
+}
+
+priv struct WsDocSpec {
+    pub name: str,
+    pub summary: str,
+    pub guideline: str,
+    pub example: str,
+    pub input_schema: str,
+    pub output_schema: str,
+}
+
+priv fn ws_doc(spec: WsDocSpec) -> ToolDeclaration {
+    let guidelines: Vec<str> = []
+    guidelines.push(spec.guideline.clone())
+    let examples: Vec<str> = []
+    examples.push("text(await ${spec.name}(${spec.example}));")
+    ToolDeclaration {
+        name: spec.name.clone(),
+        r#namespace: .None,
+        summary: spec.summary.clone(),
+        guidelines: guidelines,
+        examples: examples,
+        input_schema: spec.input_schema.clone(),
+        output_schema: spec.output_schema.clone(),
+        mcp_annotations: .None,
+        is_mcp: false,
+        inline_eligible: true,
+        omit_project_for_single_project: true,
+    }
+}
+
+priv fn git_doc(spec: WsDocSpec) -> ToolDeclaration {
+    let guidelines: Vec<str> = []
+    guidelines.push(spec.guideline.clone())
+    let examples: Vec<str> = []
+    examples.push("text(await ${binding_of(spec.name)}(${spec.example}));")
+    ToolDeclaration {
+        name: spec.name.clone(),
+        r#namespace: .Some("git"),
+        summary: spec.summary.clone(),
+        guidelines: guidelines,
+        examples: examples,
+        input_schema: spec.input_schema.clone(),
+        output_schema: spec.output_schema.clone(),
+        mcp_annotations: .None,
+        is_mcp: false,
+        inline_eligible: false,
+        omit_project_for_single_project: false,
+    }
+}

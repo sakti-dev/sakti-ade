@@ -1,0 +1,128 @@
+namespace host_blood.toolkits.codemode
+
+// Focused Workspace declaration coverage through the same discovery functions
+// the Host responder uses. A declaration is only visible when its name is in
+// the active grant, and namespace selectors cannot reach outside that grant.
+
+test "workspace documents: names and metadata match the Workspace and Git catalog" {
+    let docs = workspace_documents()
+    assert docs.len() == 13u64
+    validate_declarations(docs.view_of())?
+
+    let names: Vec<str> = []
+    for doc in docs.view_of() {
+        names.push(doc.name.clone())
+        assert !doc.summary.is_empty()
+        assert doc.guidelines.len() == 1u64
+        assert doc.examples.len() == 1u64
+        assert doc.input_schema.starts_with("{\"type\":\"object\"")
+        assert !doc.output_schema.is_empty()
+        assert doc.output_schema != "{}"
+    }
+    assert names[0u64] == "read"
+    assert names[1u64] == "ls"
+    assert names[2u64] == "find"
+    assert names[3u64] == "grep"
+    assert names[4u64] == "write"
+    assert names[5u64] == "edit"
+    assert names[6u64] == "hashline_edit"
+    assert names[7u64] == "apply_patch"
+    assert names[8u64] == "git.status"
+    assert names[9u64] == "git.diff"
+    assert names[10u64] == "git.log"
+    assert names[11u64] == "git.show"
+    assert names[12u64] == "git.branches"
+
+    let read = docs[0u64]
+    assert read.r#namespace is .None
+    assert read.summary == "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available."
+    assert read.examples[0u64] == "text(await read({path:'README.md'}));"
+    assert read.input_schema.contains("\"format\":{\"type\":\"string\",\"enum\":[\"anchored\",\"raw\"]}")
+    assert read.input_schema.contains("\"required\":[\"path\"]")
+    assert read.output_schema.contains("\"anchored_content\"")
+    assert read.output_schema.contains("\"mime_hint\"")
+
+    let edit = docs[5u64]
+    assert edit.input_schema.contains("\"edits\":{\"type\":\"array\",\"items\":{")
+    assert edit.input_schema.contains("\"required\":[\"old_text\",\"new_text\"]")
+    assert edit.output_schema.contains("\"first_changed_line\"")
+
+    let hashline = docs[6u64]
+    assert hashline.examples[0u64].contains("\\nPUT 1.=1:")
+    assert hashline.output_schema.contains("\"updated_excerpt\"")
+
+    let status = docs[8u64]
+    assert status.r#namespace == .Some("git")
+    assert status.examples[0u64] == "text(await git_status({project:'project-id'}));"
+    assert status.input_schema.contains("\"required\":[\"project\"]")
+    assert status.output_schema.contains("\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]")
+    assert !status.inline_eligible
+    assert !status.omit_project_for_single_project
+}
+
+test "workspace documents: discovery exposes only granted declarations and withholds the rest" {
+    let docs = workspace_documents()
+    let cat: Catalog = catalog_of(["read", "grep", "git.status"])?
+    let visible = discover(cat, docs.view_of())?
+    assert visible.len() == 3u64
+    assert visible[0u64].name == "read"
+    assert visible[0u64].summary == "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available."
+    assert visible[1u64].name == "grep"
+    assert visible[2u64].name == "git.status"
+    assert visible[2u64].summary == "Summarize staged, unstaged and untracked paths."
+
+    match try discover_selector(cat, docs.view_of(), "write") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "write",
+        _ => assert false,
+    }
+    match try discover_selector(cat, docs.view_of(), "git.branches") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "git.branches",
+        _ => assert false,
+    }
+    match try parse_tool_call_args(cat, "{\"name\":\"write\",\"arguments\":{}}") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "write",
+        _ => assert false,
+    }
+    let call: ToolCallTarget = parse_tool_call_args(cat, "{\"name\":\"read\",\"arguments\":{}}")?
+    assert call.name == "read"
+
+    let only_read: Catalog = catalog_of(["read"])?
+    let one = discover(only_read, docs.view_of())?
+    assert one.len() == 1u64
+    assert one[0u64].name == "read"
+    assert one[0u64].input_schema.contains("\"properties\"")
+}
+
+test "workspace documents: namespace selectors and discovery JSON stay inside the grant" {
+    let docs = workspace_documents()
+    let cat: Catalog = catalog_of(["read", "git.status", "git.diff", "git.show"])?
+    let selected = discover_selector(cat, docs.view_of(), "git")?
+    assert selected.len() == 3u64
+    assert selected[0u64].name == "git.status"
+    assert selected[1u64].name == "git.diff"
+    assert selected[2u64].name == "git.show"
+
+    let exact = discover_selector(cat, docs.view_of(), "read")?
+    assert exact.len() == 1u64
+    assert exact[0u64].name == "read"
+
+    let found = search(cat, docs.view_of(), "Git")?
+    assert found.len() == 3u64
+    assert found[0u64].name == "git.status"
+
+    let namespaces: Vec<NamespaceDeclaration> = [
+        NamespaceDeclaration {
+            name: "git",
+            summary: "Read-only Git evidence",
+            guide: .None,
+            is_mcp: false,
+        },
+    ]
+    let report: str = discovery_json(cat, docs.view_of(), namespaces.view_of())?
+    assert report.contains("\"name\":\"git.status\",\"binding\":\"git_status\"")
+    assert report.contains("\"namespace\":\"git\"")
+    assert report.contains("\"namespaces\":[{\"name\":\"git\",\"summary\":\"Read-only Git evidence\",\"guide\":null,\"isMcp\":false}]")
+    assert report.contains("\"name\":\"read\",\"binding\":\"read\"")
+    assert !report.contains("\"name\":\"write\"")
+    assert !report.contains("\"name\":\"git.log\"")
+}

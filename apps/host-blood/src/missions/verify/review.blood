@@ -171,12 +171,12 @@ pub fn single_review_pin(input: Input, target_branch: str) -> Option<host_blood.
     })
 }
 
-/// The Verify turn grants only the Rust Verify role's read-only CodeDB tools.
+/// The Verify turn grants read-only tools over the combined candidate.
 priv const REVIEW_TOOL_TIMEOUT_MS: u64 = 30_000u64
 
 priv const REVIEW_TOOLS_NOTE: str = """
 
-Read-only CodeDB tools are bound for this turn. You may call codedb.* against the pinned combined candidate; any other tool, write or shell command is unavailable. CodeDB evidence describes only the exact combined candidate, never newer branch or working-tree contents.
+Read-only CodeDB tools and Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes and shell commands are unavailable.
 """
 
 /// Start one tool-free ACP turn, accumulate its bounded text, then judge it.

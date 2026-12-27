@@ -1342,3 +1342,18 @@ in-place starter. The parent owns the integrated E2E.
   failed. `plan_to_delivery.py --restricted-single` also passed and verified
   the canonical patch has no filesystem effect before consent. Repeated-line
   diff tie-breaks and patches above the diff matrix limit remain open.
+
+- The [scan and discovery wave](briefs/scan-discovery/README.md) added
+  active-grant Workspace declarations and moved live and pinned grep
+  to the same bounded Unicode regex engine. Blood's existing Git tools
+  advertise the required Project ID and callable JavaScript bindings.
+  The pinned scan tests distinguish committed data from both newer HEAD
+  and working-tree contents. `blood check`, 28 focused tests, and the
+  shared library build passed. `plan_to_delivery.py --toolkits` passed
+  over Iroh with fake ACP. It covered Worker schemas, grant filtering
+  and inline-flag grep, and Verify's candidate read, ls, find and grep,
+  refusal of foreign or ambiguous Projects, and withholding writes.
+  Verify still uses its tool-free fallback when the CodeDB scanner is absent.
+  Remaining regex parity
+  cases include syntax the Rust parser rejects, engine size limits, Unicode
+  table differences, and exact serialized-byte truncation.

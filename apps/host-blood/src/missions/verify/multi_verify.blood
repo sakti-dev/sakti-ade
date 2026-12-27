@@ -516,7 +516,7 @@ priv const MV_REVIEW_GRANT_TIMEOUT_MS: u64 = 30_000u64
 
 priv const MV_REVIEW_TOOLS_NOTE: str = """
 
-Read-only CodeDB tools are bound for this turn. You may call codedb.* against the pinned combined candidates; any other tool, write or shell command is unavailable. CodeDB evidence describes only the exact combined candidate, never newer branch or working-tree contents.
+Read-only CodeDB tools and Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate for the supplied Project ID. Writes and shell commands are unavailable.
 """
 
 /// Drive the reviewer with the Host-issued Verify turn grant. The provider

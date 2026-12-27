@@ -8,35 +8,53 @@ pub layer VerifyCodeDbAccess(scope: host_blood.toolkits.codemode.RunScope, pins:
     fn grant(request: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.codemode.CodeDbGrant fails {
         host_blood.toolkits.codemode.CodeDbError,
     } {
-        if request.mission_id != scope.mission_id || request.attempt_id != scope.attempt_id { fail .StaleAttempt }
-        for pin in pins.view_of() {
-            if pin.project.project_id != project_id { continue }
-            if project_id.is_empty() || !mv_full_oid(pin.candidate.clone()) { fail .Forbidden }
-            let root = match mv_lookup(project_id) {
-                .Found(path) => path.clone(),
-                .Missing => fail .UnknownProject,
-                .Unavailable => fail .Unavailable,
-            }
-            let checkout = host_blood.projects.CheckoutResolver.resolve(root) catch {
-                host_blood.projects.ProjectError.StoreUnavailable => fail .Unavailable,
-                _ => fail .Stale,
-            }
-            // Verify's mount is read-only and always named by the delivery
-            // candidate, not the branch tip or working tree.
-            return host_blood.toolkits.codemode.CodeDbGrant {
-                mount: host_blood.toolkits.workspace.Mount {
-                    project_id: project_id.clone(), worktree_root: checkout.root_path.clone(), can_write: false,
-                },
-                pinned_commit: .Some(pin.candidate.clone()),
-            }
+        let tree = verify_view(scope, request, pins.view_of(), .Some(project_id.clone()))?
+        host_blood.toolkits.codemode.CodeDbGrant {
+            mount: host_blood.toolkits.workspace.Mount {
+                project_id: project_id.clone(), worktree_root: tree.root.clone(), can_write: false,
+            },
+            pinned_commit: tree.commit,
         }
-        fail .UnknownProject
     }
 }
 
-/// The read-only reviewer tool binding. These are the Code Mode tools the Rust
-/// Verify role exposes against a pinned index; no write, shell, web or Git
-/// operation is reachable from a Verify reviewer script.
+priv fn verify_view(
+    scope: host_blood.toolkits.codemode.RunScope,
+    request: host_blood.toolkits.codemode.RunScope,
+    pins: [host_blood.missions.delivery.ProjectPin],
+    project: Option<str>,
+) -> host_blood.toolkits.workspace.ViewRoot needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+} fails { host_blood.toolkits.codemode.CodeDbError } {
+    if request.mission_id != scope.mission_id || request.attempt_id != scope.attempt_id { fail .StaleAttempt }
+    let project_id: str = match project {
+        .Some(id) => id,
+        .None => {
+            if pins.len() != 1u64 { fail .InvalidRequest }
+            pins[0u64].project.project_id.clone()
+        },
+    }
+    for pin in pins {
+        if pin.project.project_id != project_id { continue }
+        if project_id.is_empty() || !mv_full_oid(pin.candidate.clone()) { fail .Forbidden }
+        let root = match mv_lookup(project_id) {
+            .Found(path) => path.clone(),
+            .Missing => fail .UnknownProject,
+            .Unavailable => fail .Unavailable,
+        }
+        let checkout = host_blood.projects.CheckoutResolver.resolve(root) catch {
+            host_blood.projects.ProjectError.StoreUnavailable => fail .Unavailable,
+            _ => fail .Stale,
+        }
+        return host_blood.toolkits.workspace.ViewRoot {
+            root: checkout.root_path.clone(), common_dir: checkout.common_dir.clone(),
+            commit: .Some(pin.candidate.clone()),
+        }
+    }
+    fail .UnknownProject
+}
+
+/// The CodeDB half of the read-only Verify tool binding.
 pub layer VerifyToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.CodeDbAccess,
     host_blood.toolkits.codemode.CodeDbBackend,
@@ -46,9 +64,7 @@ pub layer VerifyToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher n
         scope: host_blood.toolkits.codemode.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
-        let allowed = host_blood.toolkits.codemode.role_tool_names(
-            host_blood.toolkits.codemode.ToolkitRole.Verify,
-        )
+        let allowed = host_blood.toolkits.codemode.model_tool_names()
         if allowed.contains(call.name.clone()) {
             return host_blood.toolkits.codemode.tool(scope, call)
         }
@@ -56,6 +72,86 @@ pub layer VerifyToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher n
             ok: false,
             result_json: "{\"code\":\"unknown_tool\"}",
         }
+    }
+}
+
+pub layer VerifyPinnedToolkitDispatcher(
+    expected_scope: host_blood.toolkits.codemode.RunScope,
+    pins: Vec<host_blood.missions.delivery.ProjectPin>,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "read" | "ls" | "find" | "grep" => {
+                let result = verify_scan(expected_scope, scope, pins.view_of(), call) catch {
+                    error => return host_blood.toolkits.codemode.ToolReply {
+                        ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+                    },
+                }
+                host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+            },
+            _ => provide { VerifyToolkitDispatcher } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            },
+        }
+    }
+}
+
+priv fn verify_scan(
+    expected: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.toolkits.codemode.RunScope,
+    pins: [host_blood.missions.delivery.ProjectPin],
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> str needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.workspace.Error } {
+    match call.name {
+        "read" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json) ?? fail .InvalidPath
+            if args.format.is_some() && args.format != .Some("raw") && args.format != .Some("anchored") { fail .InvalidPath }
+            let tree = verify_scan_view(expected, scope, pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_read(tree, args.path, args.offset, args.limit)?)
+        },
+        "ls" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
+            let tree = verify_scan_view(expected, scope, pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_ls(tree, args.path, args.limit)?)
+        },
+        "find" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
+            let tree = verify_scan_view(expected, scope, pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_find(tree, args.path, args.pattern, args.limit)?)
+        },
+        "grep" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
+            let tree = verify_scan_view(expected, scope, pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_grep(
+                tree, args.path, args.pattern, args.glob, args.literal, args.ignore_case, args.context, args.limit,
+            )?)
+        },
+        _ => fail .InvalidPath,
+    }
+}
+
+priv fn verify_scan_view(
+    expected: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.toolkits.codemode.RunScope,
+    pins: [host_blood.missions.delivery.ProjectPin],
+    project: Option<str>,
+) -> host_blood.toolkits.workspace.ViewRoot needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+} fails { host_blood.toolkits.workspace.Error } {
+    verify_view(expected, scope, pins, project) catch {
+        host_blood.toolkits.codemode.CodeDbError.InvalidRequest => fail .InvalidPath,
+        host_blood.toolkits.codemode.CodeDbError.Stale | host_blood.toolkits.codemode.CodeDbError.Unavailable => fail .Unavailable,
+        _ => fail .Forbidden,
     }
 }
 
@@ -71,14 +167,14 @@ pub layer VerifyCodeModeRuntime(
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.toolkits.codemode.Cancellation,
-    std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,
     ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
         provide {
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
-            VerifyToolkitDispatcher,
+            VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
         } {
             host_blood.toolkits.codemode.execute_process(helper.clone(), script)?
         }

@@ -77,10 +77,14 @@ priv fn invoke_granted(catalog: Catalog, scope: RunScope, call: ToolCall) -> Too
     if call.name == "tool_search" {
         let query = parse_tool_search_args(call.args_json) ?? return invalid
         let declared = documents()
+        let workspace = workspace_documents()
+        for tool in workspace.view_of() { declared.push(tool.clone()) }
         let matches = search(catalog, declared.view_of(), query) ?? return invalid
         let names: Vec<str> = []
         for tool in matches.view_of() { names.push(tool.name.clone()) }
-        let json = discovery_json(Catalog { tools: names }, matches.view_of(), [namespace_declaration()]) ?? return invalid
+        let json = discovery_json(
+            Catalog { tools: names }, matches.view_of(), [namespace_declaration(), git_namespace_declaration()],
+        ) ?? return invalid
         return ToolReply { ok: true, result_json: json }
     }
     if call.name == "tool_call" {

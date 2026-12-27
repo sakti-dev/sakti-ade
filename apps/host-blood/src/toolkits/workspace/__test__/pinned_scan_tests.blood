@@ -1,0 +1,361 @@
+namespace host_blood.toolkits.workspace
+
+// Pinned scan is exercised against a real disposable checkout whose committed
+// HEAD and working tree both diverge from the Host-issued commit pin. The pin
+// is never supplied to an operation: every entry point reads `ViewRoot.commit`.
+
+priv fn pn_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn pn_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    pn_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn pn_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    pn_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn pn_write(repo: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(repo.clone(), name)
+    let parent = match try std.path.parent(path.clone()) {
+        .Ok(value) => value.clone(),
+        .Err(_) => repo.clone(),
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn pn_setup_repo(repo: str) -> str needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    std.sys.Fs.make_dir_all(repo.clone())?
+    pn_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+
+    pn_write(repo.clone(), "README.md", "base\n")?
+    pn_write(repo.clone(), "notes.txt", "old needle\n")?
+    pn_write(repo.clone(), "gone.txt", "gone needle\n")?
+    pn_write(repo.clone(), "lines.txt", "one\nsecond\n\nfourth\n")?
+    pn_write(repo.clone(), "scan.txt", "prefix\nA.b\naXb\nend\n")?
+    pn_write(repo.clone(), "src/main.rs", "fn main() {}\n")?
+    pn_write(repo.clone(), "src/deep/more.rs", "needle deep\n")?
+    let binary = std.bytes.Bytes.new()
+    binary.push_str("needle")
+    binary.push_byte(0u8)
+    std.sys.Fs.write(std.path.join(repo.clone(), "image.png"), std.bytes.Bytes.into_vec(move binary))?
+    std.os.symlink("README.md", std.path.join(repo.clone(), "link.txt"))?
+
+    pn_git(repo.clone(), ["add", "-A"])?
+    pn_git(repo.clone(), ["commit", "--quiet", "-m", "base"])?
+    let base = pn_git_text(repo.clone(), ["rev-parse", "HEAD"])
+
+    // HEAD moves beyond the pin.
+    pn_write(repo.clone(), "README.md", "newer\n")?
+    pn_write(repo.clone(), "notes.txt", "newer needle\n")?
+    pn_write(repo.clone(), "added.txt", "added needle\n")?
+    pn_write(repo.clone(), "new.rs", "needle newer\n")?
+    std.sys.Fs.remove(std.path.join(repo.clone(), "gone.txt"))?
+    pn_git(repo.clone(), ["add", "-A"])?
+    pn_git(repo.clone(), ["commit", "--quiet", "-m", "tip"])?
+
+    // The working tree diverges from both HEAD and the pin.
+    pn_write(repo.clone(), "README.md", "working\n")?
+    pn_write(repo.clone(), "notes.txt", "working needle\n")?
+    pn_write(repo.clone(), "untracked.txt", "needle untracked\n")?
+    base
+}
+
+priv fn pn_has_entry(entries: [ScanEntry], wanted: str) -> bool {
+    for entry in entries {
+        if entry.name == wanted { return true }
+    }
+    false
+}
+
+priv fn pn_entry_is(entries: [ScanEntry], wanted: str, kind: str) -> bool {
+    for entry in entries {
+        if entry.name == wanted && entry.kind == kind { return true }
+    }
+    false
+}
+
+priv fn pn_has_file(files: [str], wanted: str) -> bool {
+    for file in files {
+        if file == wanted { return true }
+    }
+    false
+}
+
+test "pinned scan reads the pinned commit instead of divergent HEAD and working files" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("sakti-pinned-scan-read")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let base = pn_setup_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let view = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .Some(base.clone()),
+        }
+
+        let notes = pinned_scan_read(view, "notes.txt", .None, .None)?
+        assert notes.content is .Some("old needle")
+        assert notes.start_line is .Some(1u64)
+        assert notes.end_line is .Some(1u64)
+        assert notes.total_lines is .Some(1u64)
+        assert notes.truncated is .Some(false)
+
+        let readme = pinned_scan_read(view, "README.md", .None, .None)?
+        assert readme.content is .Some("base")
+
+        let page = pinned_scan_read(view, "lines.txt", .Some(2u64), .Some(1u64))?
+        assert page.content is .Some("second")
+        assert page.start_line is .Some(2u64)
+        assert page.end_line is .Some(2u64)
+        assert page.total_lines is .Some(4u64)
+        assert page.truncated is .Some(true)
+
+        let whole = pinned_scan_read(view, "lines.txt", .None, .None)?
+        assert whole.content is .Some("one\nsecond\n\nfourth")
+        assert whole.end_line is .Some(4u64)
+        assert whole.truncated is .Some(false)
+
+        let binary = pinned_scan_read(view, "image.png", .None, .None)?
+        assert binary.binary is .Some(true)
+        assert binary.bytes is .Some(7u64)
+        assert binary.mime_hint is .Some("image/png")
+        assert binary.content is .None
+
+        let added: Result<ScanRead, Error> = try pinned_scan_read(view, "added.txt", .None, .None)
+        assert added is .Err(.NotFound)
+        let untracked: Result<ScanRead, Error> = try pinned_scan_read(view, "untracked.txt", .None, .None)
+        assert untracked is .Err(.NotFound)
+        let deleted_later = pinned_scan_read(view, "gone.txt", .None, .None)?
+        assert deleted_later.content is .Some("gone needle")
+        let missing: Result<ScanRead, Error> = try pinned_scan_read(view, "missing.txt", .None, .None)
+        assert missing is .Err(.NotFound)
+        let directory: Result<ScanRead, Error> = try pinned_scan_read(view, ".", .None, .None)
+        assert directory is .Err(.Forbidden)
+        let traversal: Result<ScanRead, Error> = try pinned_scan_read(view, "../outside.txt", .None, .None)
+        assert traversal is .Err(.InvalidPath)
+        let metadata: Result<ScanRead, Error> = try pinned_scan_read(view, ".git/config", .None, .None)
+        assert metadata is .Err(.InvalidPath)
+        let symlink: Result<ScanRead, Error> = try pinned_scan_read(view, "link.txt", .None, .None)
+        assert symlink is .Err(.Forbidden)
+        let zero: Result<ScanRead, Error> = try pinned_scan_read(view, "lines.txt", .Some(0u64), .None)
+        assert zero is .Err(.InvalidPath)
+
+        let no_pin = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .None,
+        }
+        let missing_pin: Result<ScanRead, Error> = try pinned_scan_read(no_pin, "notes.txt", .None, .None)
+        assert missing_pin is .Err(.Forbidden)
+        let malformed = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .Some("deadbeef"),
+        }
+        let bad_pin: Result<ScanRead, Error> = try pinned_scan_read(malformed, "notes.txt", .None, .None)
+        assert bad_pin is .Err(.InvalidPath)
+        let absent = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        }
+        let absent_pin: Result<ScanRead, Error> = try pinned_scan_read(absent, "notes.txt", .None, .None)
+        assert absent_pin is .Err(.Unavailable)
+        let bad_common = ViewRoot {
+            root: root.clone(),
+            common_dir: root.clone(),
+            base_commit: .None,
+            commit: .Some(base.clone()),
+        }
+        let bad_checkout: Result<ScanRead, Error> = try pinned_scan_read(bad_common, "notes.txt", .None, .None)
+        assert bad_checkout is .Err(.Unavailable)
+    }
+}
+
+test "pinned scan ls, find and grep match the committed tree ordering, bounds and options" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("sakti-pinned-scan-ops")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let base = pn_setup_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let view = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .Some(base.clone()),
+        }
+
+        let listed = pinned_scan_ls(view, ".", .None)?
+        assert !listed.truncated
+        assert listed.entries.len() > 0u64
+        assert listed.entries[0u64].name == "README.md"
+        assert pn_has_entry(listed.entries.view_of(), "gone.txt")
+        assert pn_has_entry(listed.entries.view_of(), "image.png")
+        assert pn_has_entry(listed.entries.view_of(), "lines.txt")
+        assert pn_has_entry(listed.entries.view_of(), "scan.txt")
+        assert pn_entry_is(listed.entries.view_of(), "src", "dir")
+        assert pn_entry_is(listed.entries.view_of(), "link.txt", "symlink")
+        assert !pn_has_entry(listed.entries.view_of(), "added.txt")
+        assert !pn_has_entry(listed.entries.view_of(), "new.rs")
+        assert !pn_has_entry(listed.entries.view_of(), "untracked.txt")
+        assert !pn_has_entry(listed.entries.view_of(), ".git")
+
+        let limited = pinned_scan_ls(view, ".", .Some(1u64))?
+        assert limited.truncated
+        assert limited.entries.len() == 1u64
+        assert limited.entries[0u64].name == "README.md"
+
+        let src = pinned_scan_ls(view, "src", .None)?
+        assert src.entries.len() == 2u64
+        assert src.entries[0u64].name == "deep"
+        assert src.entries[0u64].kind == "dir"
+        assert src.entries[1u64].name == "main.rs"
+        assert src.entries[1u64].kind == "file"
+        assert src.entries[1u64].size is .Some(13u64)
+
+        let ls_file: Result<ScanLs, Error> = try pinned_scan_ls(view, "notes.txt", .None)
+        assert ls_file is .Err(.Forbidden)
+        let ls_missing: Result<ScanLs, Error> = try pinned_scan_ls(view, "added.txt", .None)
+        assert ls_missing is .Err(.NotFound)
+
+        let all_rs = pinned_scan_find(view, ".", "**/*.rs", .None)?
+        assert !all_rs.truncated
+        assert all_rs.files.len() == 2u64
+        assert all_rs.files[0u64] == "src/deep/more.rs"
+        assert all_rs.files[1u64] == "src/main.rs"
+        assert !pn_has_file(all_rs.files.view_of(), "new.rs")
+
+        let one_rs = pinned_scan_find(view, ".", "*.rs", .Some(1u64))?
+        assert one_rs.truncated
+        assert one_rs.files.len() == 1u64
+        assert one_rs.files[0u64] == "src/deep/more.rs"
+
+        let src_rs = pinned_scan_find(view, "src", "*.rs", .None)?
+        assert src_rs.files.len() == 2u64
+        assert src_rs.files[0u64] == "deep/more.rs"
+        assert src_rs.files[1u64] == "main.rs"
+
+        let symlink_find = pinned_scan_find(view, ".", "link.txt", .None)?
+        assert symlink_find.files.len() == 0u64
+        let find_file: Result<ScanFind, Error> = try pinned_scan_find(view, "notes.txt", "*.txt", .None)
+        assert find_file is .Err(.Forbidden)
+
+        let hits = pinned_scan_grep(
+            view, ".", "needle", .None, false, false, .None, .None,
+        )?
+        assert !hits.truncated
+        assert hits.total_shown == 3u64
+        assert hits.matches[0u64].path == "gone.txt"
+        assert hits.matches[0u64].line == 1u64
+        assert hits.matches[0u64].text == "gone needle"
+        assert hits.matches[1u64].path == "notes.txt"
+        assert hits.matches[1u64].text == "old needle"
+        assert hits.matches[2u64].path == "src/deep/more.rs"
+        assert hits.matches[2u64].text == "needle deep"
+        for hit in hits.matches.view_of() {
+            assert hit.path != "added.txt"
+            assert hit.path != "new.rs"
+            assert hit.path != "untracked.txt"
+            assert hit.path != "image.png"
+        }
+
+        let src_hits = pinned_scan_grep(
+            view, "src", "needle", .None, false, false, .None, .None,
+        )?
+        assert src_hits.total_shown == 1u64
+        assert src_hits.matches[0u64].path == "deep/more.rs"
+
+        let single = pinned_scan_grep(
+            view, "src/deep/more.rs", "needle", .None, false, false, .None, .None,
+        )?
+        assert single.total_shown == 1u64
+        assert single.matches[0u64].path == "more.rs"
+
+        let literal = pinned_scan_grep(
+            view, ".", "a.b", .Some("*.txt"), true, true, .Some(1u64), .Some(10u64),
+        )?
+        assert literal.total_shown == 1u64
+        assert literal.matches[0u64].path == "scan.txt"
+        assert literal.matches[0u64].line == 2u64
+        assert literal.matches[0u64].text == "A.b"
+        match literal.matches[0u64].before {
+            .Some(values) => {
+                assert values.len() == 1u64
+                assert values[0u64] == "prefix"
+            },
+            .None => assert false,
+        }
+        match literal.matches[0u64].after {
+            .Some(values) => {
+                assert values.len() == 1u64
+                assert values[0u64] == "aXb"
+            },
+            .None => assert false,
+        }
+
+        let capped = pinned_scan_grep(
+            view, ".", "needle", .None, false, false, .None, .Some(1u64),
+        )?
+        assert capped.truncated
+        assert capped.total_shown == 1u64
+        assert capped.matches[0u64].path == "gone.txt"
+
+        let binary = pinned_scan_grep(
+            view, "image.png", "needle", .None, false, false, .None, .None,
+        )?
+        assert binary.total_shown == 0u64
+        assert !binary.truncated
+
+        let invalid: Result<ScanGrep, Error> = try pinned_scan_grep(
+            view, ".", "(", .None, false, false, .None, .None,
+        )
+        assert invalid is .Err(.InvalidPath)
+        let grep_missing: Result<ScanGrep, Error> = try pinned_scan_grep(
+            view, "added.txt", "needle", .None, false, false, .None, .None,
+        )
+        assert grep_missing is .Err(.NotFound)
+        let grep_symlink: Result<ScanGrep, Error> = try pinned_scan_grep(
+            view, "link.txt", "needle", .None, false, false, .None, .None,
+        )
+        assert grep_symlink is .Err(.Forbidden)
+    }
+}

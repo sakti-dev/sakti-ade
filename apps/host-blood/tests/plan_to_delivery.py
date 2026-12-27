@@ -181,6 +181,13 @@ for line in sys.stdin:
                         "const found = await tool_search({query:'workspace.read_text'});"
                         "if (!found.tools.some(t => t.name === 'workspace.read_text')) throw Error('missing tool');"
                         "if (found.tools.some(t => t.name === 'specify.propose')) throw Error('foreign tool');"
+                        "const readDocs = await tool_search({query:'read'});"
+                        "const readDoc = readDocs.tools.find(t => t.name === 'read');"
+                        "if (!readDoc?.inputSchema.required.includes('path')) throw Error('missing read schema');"
+                        "const gitDocs = await tool_search({query:'git.status'});"
+                        "const gitDoc = gitDocs.tools.find(t => t.name === 'git.status');"
+                        "if (gitDoc?.binding !== 'git_status' || !gitDoc.inputSchema.required.includes('project')) "
+                        "throw Error('missing Git schema or binding');"
                         "await tool_call({name:'workspace.read_text', arguments:"
                         + json.dumps({"project": project, "path": "README.md"}) + "});"
                         "let refused = false;"
@@ -201,6 +208,9 @@ for line in sys.stdin:
                         "if (!listing.entries.some(e => e.name === 'README.md')) throw Error('missing entry');"
                         "const matches = await grep({pattern:'api baseline', literal:true});"
                         "if (!matches.matches.some(m => m.path === 'README.md')) throw Error('missing match');"
+                        "const regex = await tool_call({name:'grep', arguments:{path:'README.md',pattern:'(?i:API) baseline'}});"
+                        "if (regex.matches.length !== 1 || !regex.matches[0].text.includes('api baseline')) "
+                        "throw Error('missing inline-flag match');"
                         "let foreignScan = false;"
                         "try { await ls(" + json.dumps({"project": projects[1]}) + "); }"
                         "catch (_) { foreignScan = true; }"
@@ -406,6 +416,34 @@ for line in sys.stdin:
                         assert reply["id"] == call_id and not reply["result"]["isError"], reply
                         result = json.loads(reply["result"]["content"][0]["text"])
                         assert symbol in result["text"], result
+                    scan_code = (
+                        "const project = " + json.dumps(projects[0]) + ";"
+                        "const page = await read({project,path:'RESULT.md',format:'raw'});"
+                        "if (!page.content.includes('api-slice') || page.tag) throw Error('wrong candidate read');"
+                        "const list = await ls({project});"
+                        "if (!list.entries.some(e => e.name === 'RESULT.md')) throw Error('missing candidate entry');"
+                        "const found = await find({project,pattern:'RESULT.md'});"
+                        "if (!found.files.includes('RESULT.md')) throw Error('missing candidate file');"
+                        "const hit = await grep({project,path:'toolkit_sample.rs',pattern:'toolkit_api_marker'});"
+                        "if (hit.matches.length !== 1) throw Error('missing candidate match');"
+                        "let foreign = false;"
+                        "try { await read({project:'foreign',path:'RESULT.md'}); } catch (_) { foreign = true; }"
+                        "if (!foreign) throw Error('foreign project admitted');"
+                        "let ambiguous = false;"
+                        "try { await read({path:'RESULT.md'}); } catch (_) { ambiguous = true; }"
+                        "if (!ambiguous) throw Error('ambiguous project admitted');"
+                        "const writes = await tool_search({query:'write'});"
+                        "if (writes.tools.length) throw Error('write exposed during Verify');"
+                        "return true;"
+                    )
+                    send({"method": transport["call"], "id": 63, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {"code": scan_code},
+                    }})
+                    reply = json.loads(sys.stdin.readline())
+                    assert reply["id"] == 63 and not reply["result"]["isError"], reply
+                    assert json.loads(reply["result"]["content"][0]["text"]) is True, reply
+                    (root / "toolkit-verify-scan-ok").touch()
                     (root / "toolkit-verify-codedb-ok").touch()
             log("verify")
             with (root / "review-prompt").open("a") as handle:
@@ -839,6 +877,7 @@ return {{verified: true}};
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
             assert (workspace / "toolkit-verify-codedb-ok").exists()
+            assert (workspace / "toolkit-verify-scan-ok").exists()
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
             assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact

@@ -127,9 +127,10 @@ entries record their results at the time of the wave.
     Check canonical `edit` and `write` Project selector parity and diff
     tie-breaking. Finish [canonical apply_patch](briefs/canonical-patch/apply-patch.md)
     parity for repeated-line diff tie-breaks and large inputs that exceed
-    the Blood diff matrix budget. Verify the remaining Rust role bindings. Match
-    Rust regex behavior and bind pinned Git and scan evidence for applicable
-    roles. Port `web_fetch` and its bounded response and overflow behavior.
+    the Blood diff matrix budget. Verify the remaining Rust role bindings.
+    Finish Rust regex syntax rejection, engine limits, and truncation parity.
+    Compare pinned Git exposure with Rust's read-only Bash view and Verify's
+    read-only scan grant. Port `web_fetch` and its bounded response and overflow behavior.
     For Bash, verify descriptor-pinned Worktree admission, link
     preflight, the sanitized read-only Git view, persistent output
     and filtering before exposing the full shell surface.
@@ -157,10 +158,9 @@ entries record their results at the time of the wave.
     Compare advertised and callable tools for each role, including
     the Restricted Worker policy, then verify them through normal
     headless sessions.
-  - [ ] Code Mode tool search and discovery. Verify namespaces,
-    declarations and schemas, including `tool_search` and `tool_call`,
-    under the active role. Check that a tool omitted from the grant
-    cannot be invoked by name.
+  - [ ] Code Mode tool search and discovery. Worker Workspace schemas and
+    active-grant exclusion have headless coverage. Verify the remaining
+    namespaces, declarations and schemas under their actual role grants.
     Cover alias collisions when distinct names such as
     `workspace.read_text` and `workspace_read_text` map to one
     Psychoscript global.
