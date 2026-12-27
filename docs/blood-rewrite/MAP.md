@@ -125,8 +125,9 @@ entries record their results at the time of the wave.
     write-capable roles. Compare parser normalization, exact diff output,
     and edge cases in anchor relocation and snapshot provenance.
     Check canonical `edit` and `write` Project selector parity and diff
-    tie-breaking. Complete [canonical apply_patch](briefs/canonical-patch/apply-patch.md)
-    and verify the Rust reply, ordered partial effects and snapshot handling. Match
+    tie-breaking. Finish [canonical apply_patch](briefs/canonical-patch/apply-patch.md)
+    parity for repeated-line diff tie-breaks and large inputs that exceed
+    the Blood diff matrix budget. Verify the remaining Rust role bindings. Match
     Rust regex behavior and bind pinned Git and scan evidence for applicable
     roles. Port `web_fetch` and its bounded response and overflow behavior.
     For Bash, verify descriptor-pinned Worktree admission, link

@@ -1333,7 +1333,12 @@ in-place starter. The parent owns the integrated E2E.
   and Merge. Project selector parity and some unified diff tie-breaks
   remain open.
 
-- The canonical `apply_patch` lane is underway in parallel. The
-  [brief](briefs/canonical-patch/apply-patch.md) tracks Rust's request shape,
-  diff and snapshot contract, including the order of filesystem effects
-  if a later hunk fails.
+- The [canonical `apply_patch` lane](briefs/canonical-patch/apply-patch.md)
+  added Rust request framing, add/update/move/delete, ordered partial effects
+  and snapshot invalidation to Worker dispatch. `blood check`, 29 focused
+  patch, write and permission tests, and the shared library build passed.
+  `plan_to_delivery.py --toolkits` passed over Iroh with fake ACP, including
+  diff headers and preservation of an earlier write after a later hunk
+  failed. `plan_to_delivery.py --restricted-single` also passed and verified
+  the canonical patch has no filesystem effect before consent. Repeated-line
+  diff tie-breaks and patches above the diff matrix limit remain open.

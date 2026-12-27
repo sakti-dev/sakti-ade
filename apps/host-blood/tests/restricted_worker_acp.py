@@ -42,6 +42,8 @@ def prompt(params):
             "path": path, "oldText": "approved hashline edit", "newText": "approved canonical edit",
         }) == "written"
         assert mutate(transport, "write", {"path": "CANONICAL.md", "content": "approved write\n"}) == "written"
+        canonical_patch = "*** Begin Patch\n*** Add File: CANONICAL-PATCH.md\n+approved canonical patch\n*** End Patch"
+        assert mutate(transport, "apply_patch", {"input": canonical_patch}) == "written"
         patch = (
             "*** Begin Patch\n"
             "*** Update File: MOVE-ME.md\n*** Move to: MOVED.md\n@@\n"

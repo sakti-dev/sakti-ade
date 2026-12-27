@@ -1,0 +1,353 @@
+namespace host_blood.toolkits.workspace
+
+priv const CP_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CP_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CP_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn cp_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: CP_MISSION,
+        attempt_id: CP_ATTEMPT,
+    }
+}
+
+priv layer Access.CpFixed(root: str, can_write: bool): Access {
+    fn mount(_scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+        if project_id != CP_PROJECT {
+            fail .UnknownProject
+        }
+        Mount { project_id: CP_PROJECT, worktree_root: root.clone(), can_write: can_write }
+    }
+}
+
+priv fn cp_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+priv fn cp_call_with(
+    root: str,
+    can_write: bool,
+    patch: str,
+    mut store: HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
+    provide { Access.CpFixed(root.clone(), can_write) } {
+        workspace_canonical_patch(
+            cp_scope(), CP_PROJECT,
+            std.json.encode(CanonicalPatchArgs { input: patch.clone() }),
+            mut store,
+        )
+    }
+}
+
+priv fn cp_call(root: str, patch: str) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
+    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+    cp_call_with(root, true, patch, mut store)
+}
+
+priv fn cp_decode(reply: host_blood.toolkits.codemode.ToolReply) -> CanonicalPatchReply fails { std.json.Bad } {
+    let value = try std.json.decode<CanonicalPatchReply>(reply.result_json)
+    match value {
+        .Ok(decoded) => decoded,
+        .Err(error) => fail error,
+    }
+}
+
+test "canonical patch: add update delete move overwrite wire fields and diff headers" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-main")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        std.sys.write_text(std.path.join(root, "old.txt"), "one\ntwo\nthree\n")?
+        std.sys.write_text(std.path.join(root, "gone.txt"), "bye\n")?
+        std.sys.write_text(std.path.join(root, "move-src.txt"), "a\n")?
+        std.sys.write_text(std.path.join(root, "over.txt"), "old\n")?
+
+        let patch = "*** Begin Patch\n*** Add File: added.txt\n+hello\n+world\n*** Add File: over.txt\n+new\n*** Update File: old.txt\n@@\n one\n-two\n+TWO\n three\n*** Delete File: gone.txt\n*** Update File: move-src.txt\n*** Move to: dir/moved.txt\n@@\n-a\n+b\n*** End Patch"
+        let reply = cp_call(root.clone(), patch)
+        assert reply.ok
+        let decoded = cp_decode(reply)?
+        assert decoded.added.len() == 2u64
+        assert decoded.added[0] == "added.txt"
+        assert decoded.added[1] == "over.txt"
+        assert decoded.modified.len() == 2u64
+        assert decoded.modified[0] == "old.txt"
+        assert decoded.modified[1] == "dir/moved.txt"
+        assert decoded.deleted.len() == 1u64
+        assert decoded.deleted[0] == "gone.txt"
+        assert !decoded.truncated
+        assert decoded.diff.contains("--- /dev/null\n+++ added.txt\n")
+        assert decoded.diff.contains("--- /dev/null\n+++ over.txt\n")
+        assert decoded.diff.contains("--- old.txt\n+++ old.txt\n")
+        assert decoded.diff.contains("--- gone.txt\n+++ /dev/null\n")
+        assert decoded.diff.contains("--- move-src.txt\n+++ dir/moved.txt\n")
+
+        assert cp_read(std.path.join(root, "added.txt")) == "hello\nworld\n"
+        assert cp_read(std.path.join(root, "over.txt")) == "new\n"
+        assert cp_read(std.path.join(root, "old.txt")) == "one\nTWO\nthree\n"
+        assert cp_read(std.path.join(root, "gone.txt")) == "missing"
+        assert cp_read(std.path.join(root, "move-src.txt")) == "missing"
+        assert cp_read(std.path.join(root, "dir/moved.txt")) == "b\n"
+
+        let paths = canonical_patch_paths(
+            std.json.encode(CanonicalPatchArgs { input: patch }),
+        )?
+        assert paths.len() == 6u64
+        assert paths[0] == "added.txt"
+        assert paths[1] == "over.txt"
+        assert paths[2] == "old.txt"
+        assert paths[3] == "gone.txt"
+        assert paths[4] == "move-src.txt"
+        assert paths[5] == "dir/moved.txt"
+    }
+}
+
+test "canonical patch: move overwrites destination regular file and delete removes only regular entries" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-overwrite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        std.sys.write_text(std.path.join(root, "src.txt"), "source\n")?
+        std.sys.write_text(std.path.join(root, "dest.txt"), "old destination\n")?
+        let patch = "*** Begin Patch\n*** Update File: src.txt\n*** Move to: dest.txt\n@@\n-source\n+changed\n*** End Patch"
+        let reply = cp_call(root.clone(), patch)
+        assert reply.ok
+        let decoded = cp_decode(reply)?
+        assert decoded.modified.len() == 1u64
+        assert decoded.modified[0] == "dest.txt"
+        assert decoded.diff.contains("--- src.txt\n+++ dest.txt\n")
+        assert cp_read(std.path.join(root, "src.txt")) == "missing"
+        assert cp_read(std.path.join(root, "dest.txt")) == "changed\n"
+    }
+}
+
+test "canonical patch: context matching, unicode normalization, EOF marker and missing newline" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-context")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        std.sys.write_text(std.path.join(root, "ctx.txt"), "def f():\n    pass\n")?
+        let ctx_patch = "*** Begin Patch\n*** Update File: ctx.txt\n@@ def f():\n-    pass\n+    return 123\n*** End Patch"
+        assert cp_call(root.clone(), ctx_patch).ok
+        assert cp_read(std.path.join(root, "ctx.txt")) == "def f():\n    return 123\n"
+
+        std.sys.write_text(std.path.join(root, "unicode.txt"), "\u{201C}hello\u{201D} \u{2014} world  \n")?
+        let norm_patch = "*** Begin Patch\n*** Update File: unicode.txt\n@@\n-\"hello\" - world\n+normalized\n*** End Patch"
+        assert cp_call(root.clone(), norm_patch).ok
+        assert cp_read(std.path.join(root, "unicode.txt")) == "normalized\n"
+
+        std.sys.write_text(std.path.join(root, "eof.txt"), "foo\nbar\nbaz\n")?
+        let insert_patch = "*** Begin Patch\n*** Update File: eof.txt\n@@\n+quux\n*** End of File\n*** End Patch"
+        assert cp_call(root.clone(), insert_patch).ok
+        assert cp_read(std.path.join(root, "eof.txt")) == "foo\nbar\nbaz\nquux\n"
+
+        let end_match = "*** Begin Patch\n*** Update File: eof.txt\n@@\n-quux\n+last\n*** End of File\n*** End Patch"
+        assert cp_call(root.clone(), end_match).ok
+        assert cp_read(std.path.join(root, "eof.txt")) == "foo\nbar\nbaz\nlast\n"
+
+        std.sys.write_text(std.path.join(root, "crlf.txt"), "one\r\ntwo\r\n")?
+        let crlf_patch = "*** Begin Patch\n*** Update File: crlf.txt\n@@\n-two\n+2\n*** End Patch"
+        assert cp_call(root.clone(), crlf_patch).ok
+        assert cp_read(std.path.join(root, "crlf.txt")) == "one\r\n2\r\n"
+
+        std.sys.write_text(std.path.join(root, "nonewline.txt"), "one\ntwo")?
+        let missing_newline = "*** Begin Patch\n*** Update File: nonewline.txt\n@@\n-two\n+TWO\n*** End Patch"
+        let reply = cp_call(root.clone(), missing_newline)
+        assert reply.ok
+        let decoded = cp_decode(reply)?
+        assert decoded.diff.contains("\\ No newline at end of file\n")
+        assert cp_read(std.path.join(root, "nonewline.txt")) == "one\nTWO\n"
+    }
+}
+
+test "canonical patch: ordered hunks commit in input order" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-order")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        std.sys.write_text(std.path.join(root, "a.txt"), "a\n")?
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-a\n+A\n*** Update File: a.txt\n@@\n-A\n+AA\n*** End Patch"
+        let reply = cp_call(root.clone(), patch)
+        assert reply.ok
+        assert cp_read(std.path.join(root, "a.txt")) == "AA\n"
+    }
+}
+
+test "canonical patch: partial execution survives a runtime failure; parse refusal applies nothing" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-partial")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+
+        let missing_patch = "*** Begin Patch\n*** Add File: first.txt\n+first\n*** Update File: missing.txt\n@@\n-old\n+new\n*** End Patch"
+        let first = cp_call(root.clone(), missing_patch)
+        assert !first.ok
+        assert first.result_json.contains("\"code\":\"not_found\"")
+        assert cp_read(std.path.join(root, "first.txt")) == "first\n"
+
+        std.sys.write_text(std.path.join(root, "expected.txt"), "actual\n")?
+        let conflict_patch = "*** Begin Patch\n*** Add File: second.txt\n+second\n*** Update File: expected.txt\n@@\n-expected\n+replaced\n*** End Patch"
+        let second = cp_call(root.clone(), conflict_patch)
+        assert !second.ok
+        assert second.result_json.contains("\"code\":\"conflict\"")
+        assert cp_read(std.path.join(root, "second.txt")) == "second\n"
+        assert cp_read(std.path.join(root, "expected.txt")) == "actual\n"
+
+        let malformed_patch = "*** Begin Patch\n*** Add File: never.txt\n+never\n*** Bogus\n*** End Patch"
+        let third = cp_call(root.clone(), malformed_patch)
+        assert !third.ok
+        assert third.result_json.contains("\"code\":\"invalid_path\"")
+        assert cp_read(std.path.join(root, "never.txt")) == "missing"
+
+        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+        let unknown_args = provide { Access.CpFixed(root.clone(), true) } {
+            workspace_canonical_patch(
+                cp_scope(), CP_PROJECT, "{\"input\":\"x\",\"extra\":true}", mut store,
+            )
+        }
+        assert !unknown_args.ok
+        assert unknown_args.result_json.contains("\"code\":\"invalid_request\"")
+    }
+}
+
+test "canonical patch: refused path, read-only grant and symlink entry refuse before effects" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-refuse")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+
+        let escape_patch = "*** Begin Patch\n*** Add File: safe.txt\n+safe\n*** Delete File: ../outside.txt\n*** End Patch"
+        let refused = cp_call(root.clone(), escape_patch)
+        assert !refused.ok
+        assert refused.result_json.contains("\"code\":\"invalid_path\"")
+        assert cp_read(std.path.join(root, "safe.txt")) == "missing"
+
+        let ext: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-ext")?
+        defer std.test.TempDir.close_quiet(move ext)
+        std.sys.write_text(std.path.join(ext.path(), "victim.txt"), "safe\n")?
+        std.sys.Fs.symlink(
+            std.path.join(ext.path(), "victim.txt"),
+            std.path.join(root, "escape.txt"),
+        )?
+        let symlink_dest = "*** Begin Patch\n*** Add File: before.txt\n+before\n*** Add File: escape.txt\n+pwn\n*** End Patch"
+        let blocked = cp_call(root.clone(), symlink_dest)
+        assert !blocked.ok
+        assert cp_read(std.path.join(root, "before.txt")) == "missing"
+        assert cp_read(std.path.join(ext.path(), "victim.txt")) == "safe\n"
+
+        let readonly_patch = "*** Begin Patch\n*** Add File: ro.txt\n+nope\n*** End Patch"
+        let ro_store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+        let ro_reply = cp_call_with(root.clone(), false, readonly_patch, mut ro_store)
+        assert !ro_reply.ok
+        assert ro_reply.result_json.contains("\"code\":\"forbidden\"")
+        assert cp_read(std.path.join(root, "ro.txt")) == "missing"
+
+        std.sys.write_text(std.path.join(root, "target.txt"), "keep\n")?
+        std.sys.Fs.symlink(
+            std.path.join(root, "target.txt"),
+            std.path.join(root, "link.txt"),
+        )?
+        let delete_link = "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch"
+        let link_reply = cp_call(root.clone(), delete_link)
+        assert !link_reply.ok
+        assert link_reply.result_json.contains("\"code\":\"forbidden\"")
+        assert cp_read(std.path.join(root, "target.txt")) == "keep\n"
+    }
+}
+
+test "canonical patch: diff truncates at 65,536 UTF-8 bytes with a valid boundary" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-truncate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let payload = ""
+        let i: u64 = 0u64
+        while i < 33_000u64 {
+            payload.push("é".clone())
+            i += 1u64
+        }
+        let patch = "*** Begin Patch\n*** Add File: big.txt\n+${payload}\n*** End Patch"
+        let reply = cp_call(root.clone(), patch)
+        assert reply.ok
+        let decoded = cp_decode(reply)?
+        assert decoded.truncated
+        assert decoded.diff.ends_with("\n[diff truncated]")
+        assert decoded.diff.len() <= SCAN_READ_PAGE_BYTES + 20u64
+        assert cp_read(std.path.join(root, "big.txt")) == "${payload}\n"
+    }
+}
+
+test "canonical patch: request framing accepts heredoc and environment id, refuses malformed shapes" {
+    provide { std.sys.Host } {
+        let body = "*** Begin Patch\n*** Environment ID: remote\n*** Add File: one.txt\n+one\n*** End Patch"
+        let paths = canonical_patch_paths(std.json.encode(CanonicalPatchArgs { input: body }))?
+        assert paths.len() == 1u64
+        assert paths[0] == "one.txt"
+
+        let heredoc = "<<EOF\n*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-x\n+y\n*** End Patch\nEOF\n"
+        let moved = canonical_patch_paths(std.json.encode(CanonicalPatchArgs { input: heredoc }))?
+        assert moved.len() == 2u64
+        assert moved[0] == "a.txt"
+        assert moved[1] == "b.txt"
+
+        let empty_hunks = "*** Begin Patch\n*** End Patch"
+        let empty_refused = try {
+            let _ = canonical_patch_paths(std.json.encode(CanonicalPatchArgs { input: empty_hunks }))?
+            false
+        } catch {
+            error => Error.code(error) == "invalid_path",
+        }
+        assert empty_refused
+
+        let bad_path = "*** Begin Patch\n*** Add File: ../escape.txt\n+x\n*** End Patch"
+        let bad_path_refused = try {
+            let _ = canonical_patch_paths(std.json.encode(CanonicalPatchArgs { input: bad_path }))?
+            false
+        } catch {
+            error => Error.code(error) == "invalid_path",
+        }
+        assert bad_path_refused
+
+        let empty_move = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n*** End Patch"
+        let empty_move_refused = try {
+            let _ = canonical_patch_paths(std.json.encode(CanonicalPatchArgs { input: empty_move }))?
+            false
+        } catch {
+            error => Error.code(error) == "invalid_path",
+        }
+        assert empty_move_refused
+    }
+}
+
+test "canonical patch: stale snapshots are invalidated only after complete success" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-snapshot")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        std.sys.write_text(std.path.join(root, "src.txt"), "a\nb\n")?
+        std.sys.write_text(std.path.join(root, "dest.txt"), "old\n")?
+        std.sys.write_text(std.path.join(root, "failure.txt"), "x\n")?
+        let canonical_root = std.path.resolve(root.clone())?
+        let src_path = std.path.join(canonical_root.clone(), "src.txt")
+        let dest_path = std.path.join(canonical_root.clone(), "dest.txt")
+        let failure_path = std.path.join(canonical_root.clone(), "failure.txt")
+        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
+        let _ = HashlineSnapshotStore.record(mut store, src_path.clone(), "a\nb\n", [])
+        let _ = HashlineSnapshotStore.record(mut store, dest_path.clone(), "old\n", [])
+        let _ = HashlineSnapshotStore.record(mut store, failure_path.clone(), "x\n", [])
+
+        let patch = "*** Begin Patch\n*** Update File: src.txt\n*** Move to: dest.txt\n@@\n-a\n+A\n*** End Patch"
+        let reply = cp_call_with(root.clone(), true, patch, mut store)
+        assert reply.ok
+        assert HashlineSnapshotStore.head_tag(store, src_path) is .None
+        assert HashlineSnapshotStore.head_tag(store, dest_path.clone()) is .None
+        assert HashlineSnapshotStore.head_tag(store, failure_path.clone()) is .Some(_)
+
+        let partial = "*** Begin Patch\n*** Add File: first.txt\n+first\n*** Update File: missing.txt\n@@\n-old\n+new\n*** End Patch"
+        let failed = cp_call_with(root.clone(), true, partial, mut store)
+        assert !failed.ok
+        assert HashlineSnapshotStore.head_tag(store, failure_path) is .Some(_)
+    }
+}

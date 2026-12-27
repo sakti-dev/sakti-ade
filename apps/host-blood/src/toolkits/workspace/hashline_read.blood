@@ -719,6 +719,24 @@ pub fn HashlineSnapshotStore.reset_noop(mut store: HashlineSnapshotStore, path: 
     store.noops.reset(path)
 }
 
+/// Remove one path's retained snapshots, issued tags and no-op state, matching
+/// Rust `EditStore::invalidate` called after a complete `apply_patch` batch.
+pub fn HashlineSnapshotStore.invalidate(mut store: HashlineSnapshotStore, path: str) -> () {
+    let removed: Option<HashlinePathHistory> = store.paths.remove(path.clone())
+    match removed {
+        .Some(history) => {
+            let bytes = hr_history_bytes(history) + path.len()
+            if store.retained_bytes >= bytes {
+                store.retained_bytes -= bytes
+            } else {
+                store.retained_bytes = 0u64
+            }
+        },
+        .None => (),
+    }
+    store.noops.reset(path)
+}
+
 /// Format a Rust-equivalent anchored read body and record its snapshot.
 pub fn format_hashline_anchored_read(
     display_path: str,

@@ -68,6 +68,9 @@ priv layer RestrictedWorkspaceTools(run: host_blood.workers.PermissionRun): host
             "write" => snapshots.with { mut store =>
                 host_blood.toolkits.workspace.workspace_canonical_write(scope, project_id, call.args_json, mut store)
             },
+            "apply_patch" => snapshots.with { mut store =>
+                host_blood.toolkits.workspace.workspace_canonical_patch(scope, project_id, call.args_json, mut store)
+            },
             "workspace.edit_text" | "workspace.apply_patch" => {
                 host_blood.toolkits.workspace.structured_tool(scope, call)
             },
@@ -115,6 +118,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     tools.push("workspace.apply_patch")
     tools.push("read")
     tools.push("hashline_edit")
+    tools.push("apply_patch")
     tools.push("edit")
     tools.push("write")
     tools.push("bash")

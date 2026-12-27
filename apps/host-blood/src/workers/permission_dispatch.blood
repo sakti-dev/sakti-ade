@@ -197,6 +197,17 @@ pub fn validate_guarded_call(
         return .Err("stale_attempt")
     }
     match call.name {
+        "apply_patch" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.CanonicalPatchArgs>(call.args_json)
+                ?? return .Err("invalid_request")
+            let canonical = std.json.encode(input)
+            let paths = host_blood.toolkits.workspace.canonical_patch_paths(canonical) catch {
+                _ => return .Err("invalid_request"),
+            }
+            let display = std.json.encode(paths)
+            if display.len() > 4096u64 { return .Err("invalid_request") }
+            .Ok(validated_workspace_call(call, display, canonical, true))
+        },
         "edit" => {
             let input = host_blood.toolkits.workspace.canonical_edit_args(call.args_json)
                 ?? return .Err("invalid_request")

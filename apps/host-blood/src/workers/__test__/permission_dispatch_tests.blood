@@ -298,7 +298,7 @@ test "reads are allowed in every mode and reach the downstream tool" {
 test "unsupported tools never reach the gate or the downstream tool" {
     let run = run_with(.FullAccess)
     let scope = scope_for(run)
-    let names = ["bash", "script.manage", "write", "workspace.delete", ""]
+    let names = ["bash", "script.manage", "workspace.delete", ""]
     for name in names {
         let gate = gate_cell()
         let sink = sink_cell()
@@ -319,6 +319,39 @@ test "unsupported tools never reach the gate or the downstream tool" {
             assert opened(gate) == 0u64
             assert consumed(gate) == 0u64
         }
+    }
+}
+
+test "canonical patch approval binds both sides of a move" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+        let valid = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "apply_patch",
+            args_json: "{\"input\":\"*** Begin Patch\\n*** Update File: src/old.txt\\n*** Move to: src/new.txt\\n@@\\n-before\\n+after\\n*** End Patch\"}",
+        }
+        let pending = invoke_guarded(run, .New { permission_id: "perm-patch" }, scope, valid)
+        assert !pending.ok
+        assert pending.result_json == "{\"code\":\"approval_required\",\"permission_id\":\"perm-patch\"}"
+        let approved_paths = std.sync.Shared.with_mutex(gate) { mut state => state.path.clone() }
+        assert approved_paths == "[\"src/old.txt\",\"src/new.txt\"]"
+
+        let outside = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64,
+            name: "apply_patch",
+            args_json: "{\"input\":\"*** Begin Patch\\n*** Update File: src/old.txt\\n*** Move to: ../new.txt\\n@@\\n-before\\n+after\\n*** End Patch\"}",
+        }
+        let rejected = invoke_guarded(run, .New { permission_id: "perm-outside" }, scope, outside)
+        assert rejected.result_json == "{\"code\":\"invalid_request\"}"
+        assert opened(gate) == 1u64
+        assert calls(sink) == 0u64
     }
 }
 

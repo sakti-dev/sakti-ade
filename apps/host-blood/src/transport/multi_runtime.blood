@@ -275,6 +275,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             tools.push("workspace.edit_text")
             tools.push("workspace.apply_patch")
             tools.push("hashline_edit")
+            tools.push("apply_patch")
             tools.push("edit")
             tools.push("write")
             tools.push("script.manage")

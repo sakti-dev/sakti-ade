@@ -266,6 +266,31 @@ for line in sys.stdin:
                             assert "produced no change" in refusal, refusal
                         else:
                             assert "3 times in a row" in refusal, refusal
+                    seed_patch = (
+                        "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+before\n"
+                        "*** Add File: PATCH-DELETE.md\n+retired\n*** End Patch"
+                    )
+                    added = hashline_call(75, "return await apply_patch(" + json.dumps({"input": seed_patch}) + ");")
+                    assert added["added"] == ["PATCH-SOURCE.md", "PATCH-DELETE.md"], added
+                    assert added["modified"] == added["deleted"] == [] and not added["truncated"], added
+                    assert "--- /dev/null\n+++ PATCH-SOURCE.md\n" in added["diff"], added
+                    mutate_patch = (
+                        "*** Begin Patch\n*** Update File: PATCH-SOURCE.md\n*** Move to: PATCH-MOVED.md\n"
+                        "@@\n-before\n+after\n*** Delete File: PATCH-DELETE.md\n*** End Patch"
+                    )
+                    modified = hashline_call(76, "return await apply_patch(" + json.dumps({"input": mutate_patch}) + ");")
+                    assert modified["added"] == [] and modified["modified"] == ["PATCH-MOVED.md"], modified
+                    assert modified["deleted"] == ["PATCH-DELETE.md"] and not modified["truncated"], modified
+                    assert "--- PATCH-SOURCE.md\n+++ PATCH-MOVED.md\n" in modified["diff"], modified
+                    partial = (
+                        "*** Begin Patch\n*** Add File: PATCH-FIRST.md\n+kept\n"
+                        "*** Update File: PATCH-MOVED.md\n@@\n-missing context\n+never written\n*** End Patch"
+                    )
+                    hashline_call(77, "return await apply_patch(" + json.dumps({"input": partial}) + ");", refused=True)
+                    resulting_file = hashline_call(78, "return await read({path:'PATCH-FIRST.md',format:'raw'});")
+                    assert resulting_file["content"] == "kept", resulting_file
+                    moved = hashline_call(79, "return await read({path:'PATCH-MOVED.md',format:'raw'});")
+                    assert moved["content"] == "after", moved
                     send({"method": transport["call"], "id": 47, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": (
@@ -822,6 +847,10 @@ return {{verified: true}};
             assert (api / "RECOVERY.md").read_text() == (
                 "inserted\nheading\ncontext before\nrecovered target\ncontext after\nfooter\n"
             )
+            assert (api / "PATCH-MOVED.md").read_text() == "after\n"
+            assert (api / "PATCH-FIRST.md").read_text() == "kept\n"
+            assert not (api / "PATCH-SOURCE.md").exists()
+            assert not (api / "PATCH-DELETE.md").exists()
             assert (workspace / "toolkit-script-ok").exists()
             pid = int((workspace / "toolkit-script-ok").read_text())
             try:
@@ -1737,6 +1766,10 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         canonical_write = pending("CANONICAL.md", resumed["attempt_id"], tool="write")
         check_absent(canonical_write)
         answer(canonical_write, "allow")
+        canonical_patch = pending(None, resumed["attempt_id"], tool="apply_patch")
+        assert json.loads(canonical_patch["path"]) == ["CANONICAL-PATCH.md"], canonical_patch
+        assert not (worktree_file.parent / "CANONICAL-PATCH.md").exists()
+        answer(canonical_patch, "allow")
         patch = pending(None, resumed["attempt_id"], tool="workspace.apply_patch")
         assert set(json.loads(patch["path"])) == {"MOVE-ME.md", "MOVED.md", "DELETE-ME.md"}
         assert (worktree_file.parent / "MOVE-ME.md").exists()
@@ -1769,8 +1802,9 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         assert (api / "MOVED.md").read_text() == "after move\n"
         assert not (api / "MOVE-ME.md").exists()
         assert not (api / "DELETE-ME.md").exists()
-        assert len(entries) == 10, entries
+        assert len(entries) == 11, entries
         assert (api / "CANONICAL.md").read_text() == "approved write\n"
+        assert (api / "CANONICAL-PATCH.md").read_text() == "approved canonical patch\n"
         assert (api / "BASH-APPROVED.md").read_text() == "approved shell\n"
         assert not (api / "BASH-DENIED.md").exists()
         print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")
