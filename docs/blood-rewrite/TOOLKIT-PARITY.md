@@ -23,6 +23,10 @@ from the baseline audit below.
 The live Worker `script.manage` namespace fallback passed
 `plan_to_delivery.py --toolkits`. The Git attribute-source correction
 passed the focused live diff and pinned show fixture.
+The public artifact harness now verifies that Iroh startup removes the
+unreceipted final and staging files while retaining committed and
+unrelated files. Five focused reconciliation tests include the live
+publisher transaction exclusion.
 
 | Behavior | Evidence already recorded | Exact follow-up |
 | --- | --- | --- |

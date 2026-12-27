@@ -48,6 +48,14 @@ cases. Older entries below preserve the results of each wave.
   HEAD that differs from the reviewed commit. The rebuilt library passed
   `plan_to_delivery.py --toolkits` over Iroh with fake ACP, including
   the live Worker's `script.manage` search and default namespace metadata.
+- Overflow artifact reconciliation runs at Iroh startup under the artifact
+  receipt writer lock. All five focused reconciliation tests passed,
+  including a rolled-back publication and a contended live writer.
+  The Forge probe build, Blood package check and library build passed.
+  `toolkit_artifacts.py` verified removal of an unreceipted final file and
+  a staging file before Iroh serves requests. It also verified that a
+  committed receipt remains readable after restart and that unrelated
+  files and symlink targets are preserved.
 
 ## Landed in `11809f28`
 

@@ -1,0 +1,240 @@
+namespace host_blood.toolkits.codemode
+
+/// Counts from one startup overflow-artifact reconciliation.
+@derive(Copy)
+pub struct ArtifactReconcileResult {
+    pub removed_artifacts: u64,
+    pub removed_temps: u64,
+}
+
+@derive(Copy)
+pub enum ArtifactReconcileError {
+    Unavailable,
+}
+
+/// Reconcile the private overflow artifact directory with the durable receipt
+/// table at Host startup, before serving writers.
+///
+/// Publication writes the private `codemode-artifacts/<id>.txt` file inside the
+/// caller's writer transaction, before that transaction commits. A process death
+/// between publication and receipt commit leaves a file that no receipt owns,
+/// or a Host temp leaf `.${id}.${bytes}.${attempt}.tmp` when it dies before the
+/// file is linked. This removes only those Host-owned leaves and leaves every
+/// receipted file, Bash spool, unrelated entry and receipt row untouched.
+///
+/// The scan and deletions run inside one `BEGIN IMMEDIATE` transaction on the
+/// shared Host database, so a live publisher holding its receipt transaction
+/// excludes the scan and the scan excludes new publishers. The artifact
+/// directory is additionally pinned and validated private before any unlink.
+pub fn reconcile_overflow_artifacts(
+    path: str,
+    root: str,
+) -> ArtifactReconcileResult needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} fails { ArtifactReconcileError } {
+    let db = host_blood.missions.integration.open_delivery(path, true) catch {
+        _ => fail .Unavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> ArtifactReconcileResult {
+        let tables = tx.query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_overflow_artifacts'",
+        ) catch { _ => fail ArtifactReconcileError.Unavailable }
+        if tables.is_empty() {
+            return ArtifactReconcileResult { removed_artifacts: 0u64, removed_temps: 0u64 }
+        }
+        let rows = tx.query(
+            "SELECT artifact_id, relative_path FROM codemode_overflow_artifacts",
+        ) catch { _ => fail ArtifactReconcileError.Unavailable }
+        let retained_names: Set<str> = Set.new()
+        for index in 0..rows.len() {
+            let .Some(id_cell) = rows.cell(index, 0u64) else {
+                fail ArtifactReconcileError.Unavailable
+            }
+            let .Some(id_value) = id_cell.as_str() else {
+                fail ArtifactReconcileError.Unavailable
+            }
+            let id = id_value.clone()
+            if artifact_name(id.clone()) is .Some(expected) {
+                retained_names.insert(expected)
+            }
+            let .Some(path_cell) = rows.cell(index, 1u64) else {
+                fail ArtifactReconcileError.Unavailable
+            }
+            let .Some(path_value) = path_cell.as_str() else {
+                fail ArtifactReconcileError.Unavailable
+            }
+            // Preserve any receipt-named leaf even if the row is malformed.
+            retained_names.insert(path_value.clone())
+        }
+        reconcile_artifact_directory(root.clone(), retained_names)?
+    }) catch { _ => fail .Unavailable }
+}
+
+priv fn reconcile_artifact_directory(
+    root: str,
+    retained_names: Set<str>,
+) -> ArtifactReconcileResult needs {
+    std.sys.Fs, std.os.Libc,
+} fails { ArtifactReconcileError } {
+    let data = std.os.DirFd.open_dir_nofollow(root) catch { _ => fail .Unavailable }
+    defer std.os.DirFd.close_quiet(move data)
+    let present = try {
+        let _ = std.os.DirFd.fstatat(data, "codemode-artifacts", std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                false
+            } else {
+                fail .Unavailable
+            }
+        },
+    }
+    if !present {
+        return ArtifactReconcileResult { removed_artifacts: 0u64, removed_temps: 0u64 }
+    }
+    let directory = open_artifact_dir(data, false) catch { _ => fail .Unavailable }
+    defer std.os.DirFd.close_quiet(move directory)
+    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        _ => fail .Unavailable,
+    }
+    let listing = std.os.list_dir_lossless("/proc/self/fd/${std.os.DirFd.raw_fd(directory)}") catch {
+        _ => fail .Unavailable,
+    }
+    let removed_artifacts = 0u64
+    let removed_temps = 0u64
+    let changed = false
+    for entry in listing.entries.view_of() {
+        let name = entry.name.clone()
+        let is_artifact = reconcile_is_artifact_name(name.clone())
+        let is_temp = !is_artifact && reconcile_is_temp_name(name.clone())
+        if !is_artifact && !is_temp { continue }
+        if is_artifact && retained_names.contains(name.clone()) { continue }
+        match try reconcile_reap_leaf(directory, directory_stat, name) {
+            .Ok(reaped) => {
+                if !reaped { continue }
+                changed = true
+                if is_artifact {
+                    removed_artifacts += 1u64
+                } else {
+                    removed_temps += 1u64
+                }
+            },
+            .Err(error) => fail error,
+        }
+    }
+    if changed {
+        std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
+    }
+    ArtifactReconcileResult {
+        removed_artifacts: removed_artifacts,
+        removed_temps: removed_temps,
+    }
+}
+
+/// Match only the Host's private artifact leaf name: `<valid-id>.txt`.
+priv fn reconcile_is_artifact_name(name: str) -> bool {
+    let suffix = ".txt"
+    if name.len() <= suffix.len() || !name.ends_with(suffix) { return false }
+    let id = name[0..name.len() - suffix.len()]
+    let .Some(expected) = artifact_name(id.clone()) else { return false }
+    expected == name
+}
+
+/// Match only the Host's atomic staging leaf:
+/// `.${artifact_id}.${total_bytes}.${attempt}.tmp`.
+priv fn reconcile_is_temp_name(name: str) -> bool {
+    if name.len() < 7u64 || !name.starts_with(".") || !name.ends_with(".tmp") { return false }
+    let inner = name[1u64..name.len() - 4u64].clone()
+    let parts = inner.split(".")
+    if parts.len() != 3u64 { return false }
+    let id = parts[0u64]
+    let total = parts[1u64]
+    let attempt = parts[2u64]
+    if artifact_name(id.clone()) is .None { return false }
+    if !reconcile_canonical_decimal(total.clone()) || !reconcile_canonical_decimal(attempt.clone()) {
+        return false
+    }
+    let total_value = std.num.parse_u64(total.clone()) catch { _ => return false }
+    let attempt_value = std.num.parse_u64(attempt.clone()) catch { _ => return false }
+    total_value <= 9_223_372_036_854_775_807u64 && attempt_value < 32u64
+}
+
+priv fn reconcile_canonical_decimal(value: str) -> bool {
+    if value.is_empty() { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48u8 || byte > 57u8 { return false }
+    }
+    if value.len() > 1u64 && value.byte(0u64) == 48u8 { return false }
+    true
+}
+
+/// Remove one unreceipted Host-named leaf inside the pinned private directory,
+/// revalidating its shape, owner, link count, and identity before unlink. A
+/// directory with a Host-like name is preserved. Non-file leaves are unlinked
+/// without following them.
+priv fn reconcile_reap_leaf(
+    directory: std.os.DirFd,
+    directory_stat: std.sys.CStat,
+    name: str,
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { ArtifactReconcileError } {
+    let stat = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            fail .Unavailable
+        },
+    }
+    let meta = std.sys.stat_meta(stat)
+    if meta.kind is .Dir { return false }
+    if meta.kind != .File {
+        std.os.DirFd.unlink_at(directory, name.clone(), 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return false }
+                fail .Unavailable
+            },
+        }
+        return true
+    }
+    if std.sys.stat_nlink(stat) != 1u64 || std.sys.stat_uid(stat) != std.sys.stat_uid(directory_stat)
+        || (std.sys.stat_mode(stat) & 0o077u16) != 0u16 {
+        std.os.DirFd.unlink_at(directory, name.clone(), 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return false }
+                fail .Unavailable
+            },
+        }
+        return true
+    }
+    let os_name = std.path.OsPath.from_str(name.clone())
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.DirFd.open_at_bytes(directory, os_name.view_of(), flags, 0u32) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            if code == std.os.ELOOP || code == std.os.ENOTDIR || code == std.os.EACCES {
+                std.os.DirFd.unlink_at(directory, name.clone(), 0) catch { _ => () }
+                return true
+            }
+            fail .Unavailable
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.flock(fd, .ExclusiveNonBlocking) catch { _ => return false }
+    let opened = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+    if std.sys.stat_meta(opened).kind != .File || std.sys.stat_nlink(opened) != 1u64 { return false }
+    let current = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        _ => return false,
+    }
+    if std.sys.stat_dev(current) != std.sys.stat_dev(opened)
+        || std.sys.stat_ino(current) != std.sys.stat_ino(opened) {
+        return false
+    }
+    std.os.DirFd.unlink_at(directory, name, 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return true }
+            fail .Unavailable
+        },
+    }
+    true
+}

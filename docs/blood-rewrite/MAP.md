@@ -181,9 +181,8 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     restart checks pass over Iroh for the integrated flows. Role timeout
     clamps and the enclosing turn budget have focused tests. Match Rust
     operation and review identity, console and paused-line receipts,
-    overflow artifact cleanup after process death before receipt commit,
-    and assessment and subagent bindings. Bash spool startup
-    reconciliation already passed.
+    and assessment and subagent bindings. Bash spool startup recovery
+    and overflow cleanup for unreceipted publication files passed.
   - [ ] Leader and subagent tools, Worker observation, activity and
     snapshots. Use the production Rust bindings as the wire reference,
     including `mission.list`, `mission.get`, `orchestration.status`,

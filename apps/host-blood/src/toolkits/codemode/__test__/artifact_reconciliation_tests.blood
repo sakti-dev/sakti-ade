@@ -1,0 +1,256 @@
+namespace host_blood.toolkits.codemode
+
+// Focused overflow artifact reconciliation tests over disposable migrated
+// fixtures using the same private namespace and reader the Host consumes.
+
+priv const AR_SCHEMA: str = """
+CREATE TABLE codemode_overflow_artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT,
+    relative_path TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0)
+) STRICT;
+"""
+
+priv struct ArFixture {
+    pub root: str,
+    pub database: str,
+    pub directory: str,
+}
+
+priv fn ar_fixture(base: str, directory_mode: u32) -> ArFixture needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(base, "data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let database = std.path.join(root.clone(), "host.sqlite3")
+    std.sys.write_text(database.clone(), "")?
+    let db = bsqlite.Database.open_rw(database.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(AR_SCHEMA)?
+    let directory = std.path.join(root.clone(), "codemode-artifacts")
+    std.sys.Fs.create_dir_mode(directory.clone(), directory_mode)?
+    ArFixture { root: root, database: database, directory: directory }
+}
+
+priv fn ar_owner() -> OverflowOwner {
+    OverflowOwner {
+        scope: .Worker,
+        conversation_id: "chat",
+        turn_id: "turn",
+        script_id: .Some("script"),
+    }
+}
+
+priv fn ar_publish_committed(fixture: ArFixture, id: str, text: str, ended_ms: u64) needs {
+    std.sys.Fs, std.os.Libc,
+} {
+    let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
+    let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
+    let content = std.bytes.of_str(text.clone())
+    let artifact = stage_overflow(mut db, fixture.root.clone(), ar_owner(), id.clone(), content.view_of(), ended_ms) catch {
+        _ => assert false,
+    }
+    let _ = db.exec_params("COMMIT", []) catch { _ => assert false }
+    artifact.keep()
+    bsqlite.Database.close(move db)
+}
+
+priv fn ar_write_private(path: str, text: str) needs { std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    let fd = std.os.open(path, flags, 0o600u32) catch { _ => assert false }
+    std.os.write_all(fd, std.bytes.of_str(text).view_of()) catch { _ => assert false }
+    std.os.sync(fd) catch { _ => assert false }
+    std.os.close_quiet(move fd)
+}
+
+priv fn ar_count_receipts(database: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(database)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM codemode_overflow_artifacts")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { assert false }
+    let .Some(value) = cell.as_i64() else { assert false }
+    value.to_u64()
+}
+
+test "artifact reconciliation removes unreceipted Host leaves and preserves receipts and other namespace files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifact-reconcile")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = ar_fixture(temp.path(), 0o700)?
+        ar_publish_committed(fixture, "kept", "kept content", 3u64)
+
+        let orphan = std.path.join(fixture.directory.clone(), "orphan.txt")
+        ar_write_private(orphan.clone(), "orphan")
+        let crash_temp = std.path.join(fixture.directory.clone(), ".crash.12.3.tmp")
+        ar_write_private(crash_temp.clone(), "partial")
+        let stale_temp = std.path.join(fixture.directory.clone(), ".kept.99.0.tmp")
+        ar_write_private(stale_temp.clone(), "stale")
+        let bash_spool = std.path.join(fixture.directory.clone(), "run-000000000000.bashlog")
+        ar_write_private(bash_spool.clone(), "bash")
+        let unrelated = std.path.join(fixture.directory.clone(), "notes.md")
+        ar_write_private(unrelated.clone(), "notes")
+        let malformed_temp = std.path.join(fixture.directory.clone(), ".bad.1.tmp")
+        ar_write_private(malformed_temp.clone(), "bad")
+        let invalid_id = std.path.join(fixture.directory.clone(), "bad name.txt")
+        ar_write_private(invalid_id.clone(), "bad")
+        let nested = std.path.join(fixture.directory.clone(), "nested.txt")
+        std.sys.Fs.create_dir_mode(nested.clone(), 0o700)?
+
+        let result = reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone()) catch {
+            _ => assert false,
+        }
+        assert result.removed_artifacts == 1u64
+        assert result.removed_temps == 2u64
+        assert !(std.sys.Fs.exists(orphan)?)
+        assert !(std.sys.Fs.exists(crash_temp)?)
+        assert !(std.sys.Fs.exists(stale_temp)?)
+        assert std.sys.Fs.exists(bash_spool)?
+        assert std.sys.Fs.exists(unrelated)?
+        assert std.sys.Fs.exists(malformed_temp)?
+        assert std.sys.Fs.exists(invalid_id)?
+        assert std.sys.Fs.exists(nested)?
+        assert std.sys.Fs.exists(std.path.join(fixture.directory.clone(), "kept.txt"))?
+
+        let slice = match try read_overflow(fixture.root.clone(), "kept".clone(), 0u64, 64u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert slice.content == "kept content"
+        assert ar_count_receipts(fixture.database.clone())? == 1u64
+
+        let again = reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone()) catch {
+            _ => assert false,
+        }
+        assert again.removed_artifacts == 0u64
+        assert again.removed_temps == 0u64
+    }
+}
+
+test "artifact reconciliation covers publication before receipt commit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifact-reconcile-crash")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = ar_fixture(temp.path(), 0o700)?
+        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
+        let content = std.bytes.of_str("published before commit")
+        let _artifact = stage_overflow(
+            mut db, fixture.root.clone(), ar_owner(), "crash", content.view_of(), 4u64,
+        ) catch { _ => assert false }
+        let published = std.path.join(fixture.directory.clone(), "crash.txt")
+        assert std.sys.Fs.exists(published.clone())?
+        // Roll back without discarding, as process death would leave the published leaf behind.
+        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
+        assert std.sys.Fs.exists(published.clone())?
+        assert (try read_overflow(fixture.root.clone(), "crash".clone(), 0u64, 64u64)) is .Ok(.None)
+
+        let half_temp = std.path.join(fixture.directory.clone(), ".crash.20.1.tmp")
+        ar_write_private(half_temp.clone(), "half written")
+        let result = reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone()) catch {
+            _ => assert false,
+        }
+        assert result.removed_artifacts == 1u64
+        assert result.removed_temps == 1u64
+        assert !(std.sys.Fs.exists(published)?)
+        assert !(std.sys.Fs.exists(half_temp)?)
+        assert ar_count_receipts(fixture.database.clone())? == 0u64
+        assert (try read_overflow(fixture.root.clone(), "crash".clone(), 0u64, 64u64)) is .Ok(.None)
+    }
+}
+
+test "artifact reconciliation refuses a live publisher transaction and preserves its staged file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifact-reconcile-live")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = ar_fixture(temp.path(), 0o700)?
+        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
+        let content = std.bytes.of_str("live")
+        let artifact = stage_overflow(
+            mut db, fixture.root.clone(), ar_owner(), "live", content.view_of(), 5u64,
+        ) catch { _ => assert false }
+        let live = std.path.join(fixture.directory.clone(), "live.txt")
+        assert std.sys.Fs.exists(live.clone())?
+
+        let outcome = try reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone())
+        assert outcome is .Err(.Unavailable)
+        assert std.sys.Fs.exists(live.clone())?
+
+        let _ = db.exec_params("COMMIT", []) catch { _ => assert false }
+        artifact.keep()
+        let result = reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone()) catch {
+            _ => assert false,
+        }
+        assert result.removed_artifacts == 0u64
+        assert result.removed_temps == 0u64
+        assert std.sys.Fs.exists(live.clone())?
+        let slice = match try read_overflow(fixture.root.clone(), "live".clone(), 0u64, 64u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert slice.content == "live"
+    }
+}
+
+test "artifact reconciliation refuses a linked or loose artifact directory without deleting" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifact-reconcile-private")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = ar_fixture(temp.path(), 0o700)?
+        let outside = std.test.TempDir.with_prefix("artifact-reconcile-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        let escaped = std.path.join(outside.path(), "escape.txt")
+        ar_write_private(escaped.clone(), "keep")
+        std.sys.Fs.remove_tree(fixture.directory.clone())?
+        std.os.symlink(outside.path(), fixture.directory.clone())?
+        let linked = try reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone())
+        assert linked is .Err(.Unavailable)
+        assert std.sys.Fs.exists(escaped.clone())?
+
+        std.os.unlink(fixture.directory.clone())?
+        std.sys.Fs.create_dir_mode(fixture.directory.clone(), 0o755)?
+        let loose = std.path.join(fixture.directory.clone(), "loose.txt")
+        ar_write_private(loose.clone(), "keep")
+        let rejected = try reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone())
+        assert rejected is .Err(.Unavailable)
+        assert std.sys.Fs.exists(loose)?
+    }
+}
+
+test "artifact reconciliation skips an absent receipt table or artifact directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifact-reconcile-skip")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "data")
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let database = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(database.clone(), "")?
+        let directory = std.path.join(root.clone(), "codemode-artifacts")
+        std.sys.Fs.create_dir_mode(directory.clone(), 0o700)?
+        let orphan = std.path.join(directory.clone(), "orphan.txt")
+        ar_write_private(orphan.clone(), "unowned without schema")
+        let missing_table = reconcile_overflow_artifacts(database.clone(), root.clone()) catch {
+            _ => assert false,
+        }
+        assert missing_table.removed_artifacts == 0u64
+        assert missing_table.removed_temps == 0u64
+        assert std.sys.Fs.exists(orphan)?
+
+        let second = std.test.TempDir.with_prefix("artifact-reconcile-skip-dir")?
+        defer std.test.TempDir.close_quiet(move second)
+        let fixture = ar_fixture(second.path(), 0o700)?
+        std.sys.Fs.remove_tree(fixture.directory.clone())?
+        let fixture_orphan = std.path.join(fixture.root.clone(), "codemode-artifacts")
+        assert !(std.sys.Fs.exists(fixture_orphan)?)
+        let missing_dir = reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone()) catch {
+            _ => assert false,
+        }
+        assert missing_dir.removed_artifacts == 0u64
+        assert missing_dir.removed_temps == 0u64
+    }
+}

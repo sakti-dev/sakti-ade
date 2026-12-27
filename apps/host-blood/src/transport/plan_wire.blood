@@ -185,6 +185,7 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             match host_blood.toolkits.codemode.artifacts_data_root() {
                 .Some(root) => provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root) } {
                     host_blood.toolkits.codemode.BashOutputStore.recover() ?? return -18
+                    let _ = host_blood.toolkits.codemode.reconcile_overflow_artifacts(path, root) ?? return -18
                 },
                 .None => (),
             }

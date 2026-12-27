@@ -29,7 +29,17 @@ def run(host, probe, library, root):
             (len(contents),),
         )
 
-    config = {"SAKTI_BLOOD_DATA_DIR": str(data)}
+    orphan = artifacts / "orphan.txt"
+    staged = artifacts / ".abandoned.5.0.tmp"
+    unrelated = artifacts / "notes.md"
+    for leaf in (orphan, staged, unrelated):
+        leaf.write_text("fixture")
+        leaf.chmod(0o600)
+
+    config = {
+        "SAKTI_BLOOD_DATA_DIR": str(data),
+        "SAKTI_BLOOD_PLAN_DB": str(database),
+    }
     base = "/v1/codemode/artifacts"
     expected = {
         "artifact_id": "fixture", "content": "水", "offset_bytes": 4,
@@ -37,6 +47,8 @@ def run(host, probe, library, root):
     }
     for _ in range(2):
         with iroh_host(probe, library, database, plan_env=config) as (call, _):
+            assert not orphan.exists() and not staged.exists()
+            assert unrelated.read_text() == "fixture"
             assert get(call, f"{base}/fixture?offset=2&limit=5") == expected
             assert get(call, f"{base}/missing", 404) == {"code": "artifact_not_found"}
             assert get(call, f"{base}/fixture?limit=1&limit=2", 400) == {"code": "invalid_request"}
