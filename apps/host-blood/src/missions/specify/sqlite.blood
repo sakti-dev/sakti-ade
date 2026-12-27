@@ -188,8 +188,17 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
             fail StoreError.Busy
         }
         let gate = read_gate(mut tx, mission_id.clone())?
-        if gate.build is .Some(_) {
-            fail StoreError.WrongPhase
+        if gate.build is .Some(build_id) {
+            if !valid_uuid(build_id) || gate.approved != .Some(gate.current) {
+                fail StoreError.WrongPhase
+            }
+            let bound = tx.query_params(
+                "SELECT 1 FROM build_authorizations b JOIN specify_approvals a USING(mission_id,revision)
+                 WHERE b.mission_id=? AND b.build_id=? AND b.revision=?",
+                [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(build_id),
+                 bsqlite.OwnedVal.Int(gate.current.to_i64())],
+            )?
+            if bound.is_empty() { fail StoreError.WrongPhase }
         }
         if gate.current != revision_at_submit {
             fail StoreError.StaleRevision
@@ -216,6 +225,13 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
                 bsqlite.OwnedVal.text(turn_id.clone()),
             ],
         )?
+        if gate.build is .Some(build_id) {
+            let _ = tx.exec(LEADER_TURN_BUILD_SCHEMA)?
+            let _ = tx.exec_params(
+                "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
+                [bsqlite.OwnedVal.text(turn_id.clone()), bsqlite.OwnedVal.text(build_id)],
+            )?
+        }
         append_activity(mut tx, conversation_id, turn_id.clone(), ts_ms, host_blood.conversations.Event.TurnStarted)?
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.Unavailable }
         AcceptOutcome { turn: turn, replayed: false }

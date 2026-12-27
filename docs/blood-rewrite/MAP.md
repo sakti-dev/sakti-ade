@@ -168,9 +168,12 @@ entries record their results at the time of the wave.
     readback also pass over Iroh. The Plan-to-Delivery fixture verifies
     Worker completion replay, a single Git witness, and refusal of a
     subsequent tool write. Leader dispatch and generation-fenced takeover
-    are wired. Verify populated observations and takeover completion through
-    the public Host. Leader background scheduling and provider-witness
-    resume remain open.
+    are wired. A headless Leader turn verifies populated observations,
+    takeover of a paused attempt, frozen Git diff, exact replay and
+    Integration. Port the live `slice:<id>` Worktree grant, including
+    directory identity and permission mode, so a Leader can edit the
+    takeover target before sealing it. Leader background scheduling and
+    provider-witness resume remain open.
   - [ ] Existing Blood workspace, scripts and skill-reader tools.
     Compare advertised and callable tools for each role, including
     the Restricted Worker policy, then verify them through normal

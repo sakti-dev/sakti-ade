@@ -349,6 +349,7 @@ pub fn orchestration_status(
             [bsqlite.OwnedVal.text(build_id.clone())],
         )?
         let slices: Vec<StatusSlice> = []
+        let takeovers_ready = lt_table_exists(mut tx, "blood_work_slice_takeovers")?
         for index in 0..rows.len() {
             let id = lt_text_cell(rows, index, 0) ?? ""
             let project_id = lt_text_cell(rows, index, 1) ?? ""
@@ -381,26 +382,28 @@ pub fn orchestration_status(
                 .None
             }
             let takeover: Option<StatusTakeover> = .None
-            let rows_take = tx.query_params(
-                "SELECT owner_kind,state,reason,attempt_id,prior_version,fenced_version,summary,result_commit
-                 FROM blood_work_slice_takeovers WHERE build_id=? AND slice_id=?",
-                [
-                    bsqlite.OwnedVal.text(build_id.clone()),
-                    bsqlite.OwnedVal.text(id.clone()),
-                ],
-            )?
-            if !rows_take.is_empty() {
-                takeover = .Some(StatusTakeover {
-                    owner_kind: lt_text_cell(rows_take, 0, 0) ?? "worker",
-                    state: lt_text_cell(rows_take, 0, 1) ?? "",
-                    reason: lt_text_cell(rows_take, 0, 2) ?? "",
-                    attempt_id: lt_text_cell(rows_take, 0, 3) ?? "",
-                    prior_version: lt_u64_cell(rows_take, 0, 4) ?? 0u64,
-                    fenced_version: lt_u64_cell(rows_take, 0, 5) ?? 0u64,
-                    project: "slice:${id}",
-                    summary: lt_optional_text(rows_take, 0, 6),
-                    result_commit: lt_optional_text(rows_take, 0, 7),
-                })
+            if takeovers_ready {
+                let rows_take = tx.query_params(
+                    "SELECT owner_kind,state,reason,attempt_id,prior_version,fenced_version,summary,result_commit
+                     FROM blood_work_slice_takeovers WHERE build_id=? AND slice_id=?",
+                    [
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(id.clone()),
+                    ],
+                )?
+                if !rows_take.is_empty() {
+                    takeover = .Some(StatusTakeover {
+                        owner_kind: lt_text_cell(rows_take, 0, 0) ?? "worker",
+                        state: lt_text_cell(rows_take, 0, 1) ?? "",
+                        reason: lt_text_cell(rows_take, 0, 2) ?? "",
+                        attempt_id: lt_text_cell(rows_take, 0, 3) ?? "",
+                        prior_version: lt_u64_cell(rows_take, 0, 4) ?? 0u64,
+                        fenced_version: lt_u64_cell(rows_take, 0, 5) ?? 0u64,
+                        project: "slice:${id}",
+                        summary: lt_optional_text(rows_take, 0, 6),
+                        result_commit: lt_optional_text(rows_take, 0, 7),
+                    })
+                }
             }
             let owner_kind = match takeover {
                 .Some(_) => "leader",
@@ -1541,8 +1544,7 @@ priv fn lt_takeover_diff(
     target: CompleteTarget,
     result_commit: str,
 ) -> Option<host_blood.missions.work_slices.ResultDiff> needs {
-    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
-    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    host_blood.projects.Store,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     if result_commit == target.base_commit {
@@ -1557,30 +1559,10 @@ priv fn lt_takeover_diff(
         }
     }
     if root_path.is_empty() { return .None }
-    let preflight = host_blood.projects.onboarding.Review.preflight(root_path) catch {
-        _ => return .None,
-    }
-    let checkout = preflight.checkout
-    checkout.head_oid = target.base_commit.clone()
-    let .Some(root) = host_blood.projects.onboarding.DraftRoot.root() else { return .None }
-    let worktree = std.path.join(
-        std.path.join(root, host_blood.projects.onboarding.DraftRoot.directory_name()),
-        target.attempt_id.clone(),
-    )
-    let review = host_blood.projects.onboarding.Review.capture(
-        host_blood.projects.onboarding.ReviewKey {
-            project_id: target.project_id.clone(),
-            mission_id: target.mission_id.clone(),
-            attempt_id: target.attempt_id.clone(),
-            proposal_id: target.attempt_id.clone(),
-        },
-        checkout,
-        worktree,
+    let diff = host_blood.missions.integration.combined_diff(
+        root_path, target.base_commit.clone(), result_commit,
     ) catch { _ => return .None }
-    .Some(host_blood.missions.work_slices.ResultDiff {
-        paths: review.changed_paths.clone(),
-        patch: review.diff.clone(),
-    })
+    .Some(diff)
 }
 
 priv fn lt_complete_prepare(
@@ -1723,8 +1705,7 @@ pub fn complete_takeover_manage(
     ts_ms: u64,
 ) -> str needs {
     std.sys.Fs, std.sys.Clock, host_blood.workers.Checkpoint,
-    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
-    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    host_blood.projects.Store,
     std.sys.Process, std.sys.Env,
 } fails { LeaderToolError } {
     let .Some(request) = lt_manage_request(args_json.clone()) else {
@@ -1898,8 +1879,7 @@ pub layer LeaderCoordinationTools(
     build_id: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     std.sys.Clock, std.sys.Fs, host_blood.workers.Checkpoint,
-    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
-    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    host_blood.projects.Store,
     std.sys.Process, std.sys.Env,
 } {
     fn invoke(

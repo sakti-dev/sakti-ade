@@ -1,5 +1,11 @@
 namespace host_blood.missions.specify
 
+priv const LEADER_TURN_BUILD_SCHEMA: str =
+    "CREATE TABLE IF NOT EXISTS blood_leader_turn_builds (
+        turn_id TEXT PRIMARY KEY REFERENCES specify_turns(turn_id),
+        build_id TEXT NOT NULL REFERENCES build_authorizations(build_id)
+    ) STRICT;"
+
 /// Coordination is offered only after the Host resolves an active Build
 /// for the same Mission and a Leader turn with live Build authority.
 pub fn live_leader_tool_names() -> Vec<str> {
@@ -130,7 +136,19 @@ priv fn ll_classify(
     let .Some(recovery_build) = ll_text(turn_rows, 0, 3) else { return .Err(.StoreUnavailable) }
     if !recovery_build.is_empty() { return .Ok(.Recovery) }
     let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
-    if build_id.is_empty() { return .Ok(.Specify) }
+    let admitted_build: Option<str> = if ll_table_exists(mut db, "blood_leader_turn_builds") {
+        let admitted = db.query_params(
+            "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        ) ?? return .Err(.StoreUnavailable)
+        ll_text(admitted, 0, 0)
+    } else {
+        .None
+    }
+    if build_id.is_empty() {
+        return .Ok(if admitted_build.is_none() { .Specify } else { .Inactive })
+    }
+    if admitted_build != .Some(build_id.clone()) { return .Ok(.Inactive) }
 
     let stamp = if ll_table_exists(mut db, "specify_approvals") {
         match try db.query_params(

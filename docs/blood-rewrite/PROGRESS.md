@@ -1255,6 +1255,23 @@ in-place starter. The parent owns the integrated E2E.
   write refusal, candidate-pinned Verify, Merge and restart replay.
   The final shared package check and all 24 focused Worker, Leader,
   Explore and witness tests passed.
+- The [workspace recovery wave](briefs/workspace-recovery/request-journal.md)
+  starts from `aad4c269`. Four Pi DeepSeek lanes cover the shared request
+  journal, Leader background authority, the subagent receipt transaction
+  and Pi identity proof validation. Each starter is in its target
+  module. The typed generator emitted the role-scoped Pi stamp helper
+  with no blocked functions. No native Pi launch or recovery acceptance
+  has been verified.
+  The first headless Leader takeover test found that submitting a
+  normal turn in Build returned `wrong_phase`. The admission fix stores
+  the Build selected during submission and rechecks it before granting
+  live tools. The next run also found that the first orchestration
+  status read assumed the takeover table had been created. Status now
+  handles a fresh store, and takeover publishes the diff from the sealed
+  commit. Package check, all three focused Leader tests and the headless
+  `--leader-takeover` scenario passed. The fixture checks populated
+  observation, the frozen edit, exact replay and Integration. Live
+  Leader edits through a takeover mount remain open.
 - Bash startup recovery now drops a writing receipt when its spool
   identity has changed. It preserves the replacement file. Lock or I/O
   failures remain recovery errors and preserve the receipt. `blood check`,

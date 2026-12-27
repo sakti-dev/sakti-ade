@@ -42,6 +42,7 @@ priv fn llt_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id, revision));")?
     let _ = db.exec("CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY NOT NULL, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL DEFAULT 0, blocker TEXT);")?
     let _ = db.exec("CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, prompt TEXT NOT NULL, selection TEXT NOT NULL, revision_at_submit INTEGER NOT NULL, state TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0);")?
+    let _ = db.exec(LEADER_TURN_BUILD_SCHEMA)?
     let _ = db.exec(BUILD_RECOVERY_SQLITE_SCHEMA)?
     let _ = db.exec_params("INSERT INTO mission_approvals(mission_id) VALUES(?)", [bsqlite.OwnedVal.text(LL_MISSION)])?
     let _ = db.exec_params(
@@ -80,6 +81,10 @@ priv fn llt_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
             bsqlite.OwnedVal.text(LL_MISSION),
             bsqlite.OwnedVal.text("ll-build-request"),
         ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(LL_TURN), bsqlite.OwnedVal.text(LL_BUILD)],
     )?
     let _ = db.exec_params(
         "INSERT INTO blood_multi_slices(
@@ -192,6 +197,12 @@ test "live leader grant refuses recovery advisory turns and inactive Builds" {
             let live = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
             assert live.ok
             assert live.result_json.contains("\"build_id\":\"${LL_BUILD}\"")
+
+            llt_exec(path.clone(), "DELETE FROM blood_leader_turn_builds WHERE turn_id='${LL_TURN}'")?
+            let unbound = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
+            assert !unbound.ok
+            assert unbound.result_json.contains("leader_authority_denied")
+            llt_exec(path.clone(), "INSERT INTO blood_leader_turn_builds VALUES('${LL_TURN}','${LL_BUILD}')")?
 
             llt_exec(path.clone(), "INSERT INTO leader_build_recovery(turn_id,build_id,operation_count) VALUES('${LL_TURN}','${LL_BUILD}',1)")?
             let recovery = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())

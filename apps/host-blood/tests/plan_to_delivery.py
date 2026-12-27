@@ -1068,7 +1068,7 @@ return {{verified: true}};
 
 
 def check_mission_recovery(probe, library, database, home, *, restricted=False, lifecycle=False,
-                           single_project=False):
+                           single_project=False, leader_takeover=False):
     """Recovery, permission guard, repair and fresh review over public Iroh."""
     plan_request = "a1111111-1111-4111-8111-111111111111"
     proposal_request = "a2222222-2222-4222-8222-222222222222"
@@ -1117,9 +1117,16 @@ def check_mission_recovery(probe, library, database, home, *, restricted=False, 
 import json
 import sys
 import time
+import traceback
 from pathlib import Path
 
 root = Path(__file__).parent
+
+def log_provider_failure(kind, value, stack):
+    with (root / "provider-errors.log").open("a") as handle:
+        traceback.print_exception(kind, value, stack, file=handle)
+
+sys.excepthook = log_provider_failure
 
 def send(frame):
     print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
@@ -1147,6 +1154,7 @@ def tool(transport, code):
     }})
     reply = json.loads(sys.stdin.readline())
     assert reply["id"] == 42 and not reply["result"]["isError"], reply
+    return json.loads(reply["result"]["content"][0]["text"])
 
 def write_tool(transport, project, path, text):
     args = json.dumps({"project": project, "path": path, "text": text})
@@ -1209,6 +1217,11 @@ for line in sys.stdin:
                     write_tool(transport, api_project, "REPLACEMENT.md", "replacement-slice\n")
                 else:
                     write_tool(transport, api_project, "REPAIR.md", "repair-slice\n")
+            elif "Take over the frozen API slice" in prompt:
+                result = tool(transport, (root / "leader-takeover.js").read_text())
+                receipt = root / "leader-takeover.tmp"
+                receipt.write_text(json.dumps(result))
+                receipt.replace(root / "leader-takeover.json")
             elif "Cancel this draft" in prompt:
                 log("specify-gated")
                 wait_gate("release-specify")
@@ -1670,6 +1683,49 @@ return {{verified: true}};
             assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
             assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
             assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
+            if leader_takeover:
+                (workspace / "leader-takeover.js").write_text("""
+const manage = (args) => tool_call({name: "work_slice.manage", arguments: args});
+const before = await tool_call({name: "orchestration.status", arguments: {}});
+const workers = await tool_call({name: "worker.list", arguments: {}});
+const started = await manage({slice_id: "api-slice", action: "take_over", reason: "Continue the paused work"});
+if (!started.taken_over) throw Error(JSON.stringify(started));
+const completion = {slice_id: "api-slice", action: "complete_takeover", summary: "Preserved the partial edit"};
+const completed = await manage(completion);
+if (!completed.completed) throw Error(JSON.stringify(completed));
+const replay = await manage(completion);
+return {before, workers, started, completed, replay};
+""")
+                leader = expect(call(payload("POST", f"{prefix}/turns", {
+                    "request_id": str(uuid.uuid4()), "text": "Take over the frozen API slice",
+                })), 202)
+                outcome = workspace / "leader-takeover.json"
+                deadline = time.monotonic() + 40
+                while not outcome.exists():
+                    conversation = expect(call(payload("GET", f"{prefix}/conversation")), 200)
+                    turn = next(t for t in conversation["turns"] if t["turn_id"] == leader["turn_id"])
+                    provider_log = workspace / "provider-errors.log"
+                    assert turn["status"] in {"queued", "running"}, (
+                        turn, provider_log.read_text() if provider_log.exists() else "",
+                    )
+                    assert time.monotonic() < deadline, turn
+                    time.sleep(0.08)
+                result = json.loads(outcome.read_text())
+                assert result["started"]["attempt_id"] == api_attempt, result
+                assert result["started"]["fenced_version"] == result["started"]["prior_version"] + 1, result
+                assert result["completed"] == result["replay"], result
+                assert result["completed"]["attempt_id"] == api_attempt, result
+                assert api_attempt in json.dumps(result["before"]), result
+                assert api_attempt in json.dumps(result["workers"]), result
+                witness = (f"refs/sakti/leader-checkpoints/{mission['mission_id']}/{api_attempt}/"
+                           f"{result['started']['fenced_version']}")
+                assert git(home, "rev-parse", "--verify", witness, cwd=api) == result["completed"]["result_commit"]
+                assert git(home, "show", f"{witness}:PARTIAL.md", cwd=api) == "partial"
+                slices = wait_slices(lambda items: items["api-slice"]["slice"]["state"] == "integrated")
+                assert slices["api-slice"]["slice"]["attempt_id"] == api_attempt, slices
+                assert prompt_counts()["worker:api-slice"] == 1, prompt_counts()
+                print("Leader takeover Iroh passed: populated observation, frozen edit, checkpoint replay and integration")
+                return
         else:
             worker(desktop_attempt, "cancel", cancel_request, 202)
             (workspace / "release-desktop").touch()
@@ -2004,7 +2060,7 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
 
 
 def run_mission_recovery(host, probe, library, root, *, restricted=False, lifecycle=False,
-                         single_project=False):
+                         single_project=False, leader_takeover=False):
     home = root / "mission-recovery-home"
     home.mkdir()
     baseline = root / "mission-recovery-baseline"
@@ -2012,7 +2068,7 @@ def run_mission_recovery(host, probe, library, root, *, restricted=False, lifecy
         pass
     database = copy_store(baseline, root / "blood-mission-recovery") / DB_FILE
     check_mission_recovery(probe, library, database, home, restricted=restricted, lifecycle=lifecycle,
-                           single_project=single_project)
+                           single_project=single_project, leader_takeover=leader_takeover)
 
 def uuid_text(value):
     return (
@@ -2041,20 +2097,21 @@ if __name__ == "__main__":
     single_project = bool(arguments and arguments[0] == "--restricted-single")
     restricted = single_project or bool(arguments and arguments[0] == "--restricted")
     lifecycle = bool(arguments and arguments[0] == "--lifecycle")
-    recovery = restricted or lifecycle or bool(arguments and arguments[0] == "--recovery")
+    leader_takeover = bool(arguments and arguments[0] == "--leader-takeover")
+    recovery = restricted or lifecycle or leader_takeover or bool(arguments and arguments[0] == "--recovery")
     agent_configuration = bool(arguments and arguments[0] == "--agent-configuration")
     toolkits = bool(arguments and arguments[0] == "--toolkits")
     if recovery or agent_configuration or toolkits:
         arguments = arguments[1:]
     if len(arguments) != 3:
         raise SystemExit(
-            "usage: plan_to_delivery.py [--recovery|--restricted|--restricted-single|--lifecycle|--agent-configuration|--toolkits] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: plan_to_delivery.py [--recovery|--restricted|--restricted-single|--lifecycle|--leader-takeover|--agent-configuration|--toolkits] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host, probe, library = (Path(value).resolve() for value in arguments)
     prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
     with TemporaryDirectory(prefix=prefix) as root:
         if recovery:
             run_mission_recovery(host, probe, library, Path(root), restricted=restricted, lifecycle=lifecycle,
-                                 single_project=single_project)
+                                 single_project=single_project, leader_takeover=leader_takeover)
         else:
             run_plan_to_delivery(host, probe, library, Path(root), agent_configuration=agent_configuration, toolkits=toolkits)

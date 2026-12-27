@@ -34,6 +34,14 @@ isolation before the full Host build. Use a bounded dynamic buffer for
 large JSON responses in Blood. A large fixed array literal can make
 native code generation dominate the run.
 
+Reuse the checkout or the same disposable package path across rebuilds.
+Give each Host run fresh data and Git checkouts inside its fixture. In
+Blood 0.0.23, compare `du -sh ~/.cache/blood/v1/ws ~/.cache/blood/objs`
+with `blood cache prune --max-gb 3 --dry-run` when diagnosing space
+growth. The prune budget did not cover workspace objects or test
+bundles in the observed cache. Build snapshots at new paths can leave
+additional workspace cache buckets.
+
 ## Drive the public flow
 
 ```sh
