@@ -166,8 +166,9 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     publication for Workers, Captain, Specify, active Build Leader and
     Explore, plus Onboarding through its bound ACP request/reply loop.
     Verify refusal passed over Iroh. Leader Done now has a verified
-    read-only grant. Verify its configured web fetch and remaining Rust
-    declarations separately.
+    read-only grant. Its configured web fetch passed over Iroh after
+    restart, including discovery, clipped content and overflow readback.
+    Compare its remaining Rust declarations separately.
     For Bash, verify descriptor-pinned Worktree admission, link preflight,
     and the sanitized read-only Git view. Match Rust's capture-failure
     status, persistent writer lock, and settled spool permissions.

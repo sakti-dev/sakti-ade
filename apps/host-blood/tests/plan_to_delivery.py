@@ -487,7 +487,12 @@ for line in sys.stdin:
                 }})
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 43 and not reply["result"]["isError"], reply
-                assert json.loads(reply["result"]["content"][0]["text"]) == {"verified": True}, reply
+                result = json.loads(reply["result"]["content"][0]["text"])
+                if "Inspect the completed Mission" in prompt:
+                    (root / "toolkit-leader-web-result.json").write_text(json.dumps(result))
+                    assert result["verified"] is True, result
+                else:
+                    assert result == {"verified": True}, reply
                 send({"method": "session/update", "params": {
                     "sessionId": "plan-to-delivery-fixture", "update": {
                         "sessionUpdate": "agent_message_chunk",
@@ -1087,7 +1092,12 @@ for (const name of ["workspace.write_text", "work_slice.manage", "subagent.run"]
     catch (_) {{ refused = true; }}
     if (!refused) throw Error("unexpected completed Leader grant: " + name);
 }}
-return {{verified:true}};
+const discovery = await tool_search({{query:"web_fetch"}});
+const declaration = discovery.tools.find(t => t.name === "web_fetch");
+if (!declaration) throw Error("missing completed Leader web_fetch declaration");
+const web = await tool_call({{name:"web_fetch", arguments:{{url:"https://example.test/report",
+    format:"markdown", max_chars:256, timeout_ms:8000}}}});
+return {{verified:true, web, declaration}};
 """)
             completed_turn = expect(call(payload("POST", f"{prefix}/turns", {
                 "request_id": str(uuid.uuid4()), "text": "Inspect the completed Mission",
@@ -1101,6 +1111,55 @@ return {{verified:true}};
                 assert row["status"] in {"queued", "running"} and time.monotonic() < deadline, row
                 time.sleep(0.05)
             assert git(home, "rev-parse", "HEAD", cwd=api) == landing_by_project[ids[0]]
+            completed_web = json.loads((workspace / "toolkit-leader-web-result.json").read_text())
+            web = completed_web["web"]
+            assert web["url"] == "https://example.test/report", web
+            assert web["final_url"] == "https://example.test/summary", web
+            assert web["status"] == 200 and web["content_type"] == "text/html", web
+            assert web["format"] == "markdown" and web["title"] == "Fixture page", web
+            assert web["content"] == "\u03b1" * 256 and web["truncated"] is True, web
+            assert web["overflow_id"], web
+            leader_web_artifact = expect(
+                call(payload("GET", f"/v1/codemode/artifacts/{web['overflow_id']}")), 200,
+            )
+            assert leader_web_artifact["content"] == "\u03b1" * 300, leader_web_artifact
+            assert leader_web_artifact["total_bytes"] == 600, leader_web_artifact
+            declaration = completed_web["declaration"]
+            assert declaration["name"] == "web_fetch" and declaration["binding"] == "web_fetch", declaration
+            assert declaration["namespace"] is None and declaration["isMcp"] is False, declaration
+            assert declaration["inputSchema"] == {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "format": {"type": "string", "enum": ["markdown", "text", "raw"]},
+                    "max_chars": {"type": "integer"},
+                    "timeout_ms": {"type": "integer"},
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            }, declaration["inputSchema"]
+            assert declaration["outputSchema"] == {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "final_url": {"type": "string"},
+                    "status": {"type": "integer"},
+                    "content_type": {"type": "string"},
+                    "format": {"type": "string"},
+                    "content": {"type": "string"},
+                    "truncated": {"type": "boolean"},
+                    "title": {"type": "string"},
+                    "overflow_id": {"type": "string"},
+                },
+                "required": [
+                    "url", "final_url", "status", "content_type",
+                    "format", "content", "truncated",
+                ],
+                "additionalProperties": False,
+            }, declaration["outputSchema"]
+            assert declaration["summary"] == (
+                "Fetch a public HTTP(S) URL and extract readable Markdown, plain text, or raw text."
+            ), declaration["summary"]
             print("Toolkits Iroh passed: scoped script control, cleanup, and pinned skill receipt after restart")
         if workspace_check is not None:
             workspace_check(call, prefix, ids, (api, desktop))

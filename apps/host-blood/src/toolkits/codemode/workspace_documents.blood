@@ -121,9 +121,9 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     }))
     out.push(ws_doc(WsDocSpec {
         name: "web_fetch",
-        summary: "Read a public HTTP or HTTPS page.",
-        guideline: "Use Markdown for page structure, text for plain reading, or raw for the original text response. Large pages can return an overflow artifact.",
-        example: "{url:'https://example.com/',format:'markdown'}",
+        summary: "Fetch a public HTTP(S) URL and extract readable Markdown, plain text, or raw text.",
+        guideline: "Public http:// and https:// URLs only; loopback, private-network, link-local, metadata, and credentialed URLs are blocked. Defaults to format:'markdown' and 20s timeout.",
+        example: "{url:'https://example.com'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"markdown\",\"text\",\"raw\"]},\"max_chars\":{\"type\":\"integer\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"url\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"final_url\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"content_type\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"},\"title\":{\"type\":\"string\"},\"overflow_id\":{\"type\":\"string\"}},\"required\":[\"url\",\"final_url\",\"status\",\"content_type\",\"format\",\"content\",\"truncated\"],\"additionalProperties\":false}",
     }))
@@ -155,7 +155,7 @@ priv fn ws_doc(spec: WsDocSpec) -> ToolDeclaration {
         mcp_annotations: .None,
         is_mcp: false,
         inline_eligible: true,
-        omit_project_for_single_project: true,
+        omit_project_for_single_project: spec.name != "web_fetch",
     }
 }
 

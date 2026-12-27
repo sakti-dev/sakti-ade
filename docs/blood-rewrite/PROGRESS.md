@@ -97,6 +97,12 @@ cases. Older entries below preserve the results of each wave.
 
 ## Project-to-Plan integration
 
+  The configured web-fetch follow-up matches Rust's discovery copy and
+  single-Project declaration flag. The expanded fixture checks discovery,
+  invocation, UTF-8 clipping and Iroh overflow readback after restart,
+  while retaining the read-only assertions. Python syntax validation,
+  `blood check --all-errors`, the shared library build, and
+  `plan_to_delivery.py --toolkits` all passed.
 The Project → Plan → agent integration runs over Iroh against a disposable
 Host database and fake Vibe ACP process. The end-to-end harness verifies
 Project-scoped acceptance, committed text and terminal events, duplicate
