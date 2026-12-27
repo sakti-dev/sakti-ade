@@ -151,6 +151,45 @@ priv fn cmappr_seed_call(
     )?
 }
 
+priv fn cmappr_seed_pending(
+    path: str,
+    approval_id: str,
+    scope: str,
+    conversation_id: str,
+    turn_id: str,
+    status: str,
+    created_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    cmappr_exec_params(
+        path,
+        "INSERT INTO codemode_pending_approvals(
+            approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
+            project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
+            status,created_ms)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(approval_id),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text("script-read"),
+            bsqlite.OwnedVal.text("workspace.write_text"),
+            bsqlite.OwnedVal.text("Allow workspace write?"),
+            bsqlite.OwnedVal.text("Write NOTES.md under ask_for_approval"),
+            bsqlite.OwnedVal.text("project-1"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text("NOTES.md"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Int(7),
+            bsqlite.OwnedVal.text("ask_for_approval"),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.Int(created_ms),
+        ],
+    )?
+}
+
 priv fn cmappr_fixture(base: str) -> str needs {
     std.sys.Fs,
 } fails { std.sys.IoError, bsqlite.Error } {
@@ -538,5 +577,50 @@ test "approval service binds session grants and narrows modes without executing 
             assert cmappr_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("accept_edits")
             assert Approvals.resolution("lease-7", narrow_card.approval_id, action7)? is .Interrupted
         }
+    }
+}
+
+test "pending approval reader scopes exact Specify conversation, turn and pending status" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("codemode-pending-reader")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cmappr_fixture(temp.path())?
+        cmappr_seed_pending(path, "foreign-scope", "worker", "chat", "turn-1", "pending", 1)?
+        cmappr_seed_pending(path, "foreign-conversation", "specify", "other", "turn-1", "pending", 2)?
+        cmappr_seed_pending(path, "foreign-turn", "specify", "chat", "turn-2", "pending", 3)?
+        cmappr_seed_pending(path, "resolved", "specify", "chat", "turn-1", "approved", 4)?
+        assert pending_turn_approval(path, ConversationScope.Specify, "chat", "turn-1")? is .None
+        cmappr_seed_pending(path, "pending-first", "specify", "chat", "turn-1", "pending", 10)?
+        cmappr_seed_pending(path, "pending-second", "specify", "chat", "turn-1", "pending", 20)?
+
+        let found = pending_turn_approval(path, ConversationScope.Specify, "chat", "turn-1")?
+        let .Some(card) = found else { assert false; return }
+        assert card.approval_id == "pending-first"
+        assert card.scope is .Specify
+        assert card.conversation_id == "chat"
+        assert card.turn_id == "turn-1"
+        assert card.script_id == "script-read"
+        assert card.tool_name == "workspace.write_text"
+        assert card.title == "Allow workspace write?"
+        assert card.summary == "Write NOTES.md under ask_for_approval"
+        assert card.project == .Some("project-1")
+        assert card.command.is_none()
+        assert card.cwd.is_none()
+        assert card.path == .Some("NOTES.md")
+        assert card.diff_preview.is_none()
+        assert card.paused_line == .Some(7u32)
+        assert card.current_mode == .Some("ask_for_approval")
+        assert card.can_switch_mode
+        assert !card.can_approve_for_session
+        assert card.status is .Pending
+        assert card.created_ms == 10
+
+        cmappr_exec(path, "UPDATE codemode_pending_approvals SET status='approved' WHERE approval_id='pending-first'")?
+        let next = pending_turn_approval(path, ConversationScope.Specify, "chat", "turn-1")?
+        let .Some(next_card) = next else { assert false; return }
+        assert next_card.approval_id == "pending-second"
+
+        cmappr_exec(path, "UPDATE codemode_pending_approvals SET status='denied' WHERE approval_id='pending-second'")?
+        assert pending_turn_approval(path, ConversationScope.Specify, "chat", "turn-1")? is .None
     }
 }

@@ -14,6 +14,31 @@ priv const SP_REQUEST_3: str = "66666666-6666-4666-8666-666666666666"
 priv const SP_TURN_3: str = "77777777-7777-4777-8777-777777777777"
 priv const SP_CONFIRM: str = "88888888-8888-4888-8888-888888888888"
 
+@derive(std.Json)
+priv struct SpWireTurn {
+    pub turn_id: Option<str> = .None,
+    pub request_id: str,
+    pub user_text: str,
+    pub assistant_text: str,
+    pub activity: Option<TurnActivity> = .None,
+    pub status: TurnStatus,
+    pub error_code: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SpWireConversation {
+    pub mission_id: str,
+    pub can_message_leader: bool,
+    pub turns: Vec<SpWireTurn>,
+    pub cursor: u64,
+}
+
+@derive(std.Json)
+priv struct SpConversationReply {
+    pub status: u16,
+    pub body: SpWireConversation,
+}
+
 priv const SP_SCHEMA: str = """
 CREATE TABLE mission_proposals (
     sequence INTEGER PRIMARY KEY,
@@ -180,6 +205,89 @@ priv fn sp_proposal(markdown: str) -> Proposal {
             reference_ids: [],
         }],
     }
+}
+
+priv fn sp_approval_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    project TEXT,
+    command TEXT,
+    cwd TEXT,
+    path TEXT,
+    diff_preview TEXT,
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    current_mode TEXT,
+    can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
+    decision_note TEXT,
+    switched_mode TEXT,
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+    resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
+) STRICT;
+""")?
+}
+
+priv fn sp_seed_approval(
+    path: str,
+    approval_id: str,
+    scope: str,
+    conversation_id: str,
+    turn_id: str,
+    status: str,
+    created_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO codemode_pending_approvals(
+            approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
+            project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
+            status,created_ms)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(approval_id),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text("script-conversation"),
+            bsqlite.OwnedVal.text("workspace.write_text"),
+            bsqlite.OwnedVal.text("Allow workspace write?"),
+            bsqlite.OwnedVal.text("Write NOTES.md under ask_for_approval"),
+            bsqlite.OwnedVal.text("project-1"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.text("NOTES.md"),
+            bsqlite.OwnedVal.Null,
+            bsqlite.OwnedVal.Int(7),
+            bsqlite.OwnedVal.text("ask_for_approval"),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.Int(created_ms),
+        ],
+    )?
+}
+
+priv fn sp_approval_status(path: str, approval_id: str, status: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE codemode_pending_approvals SET status=?, resolved_ms=created_ms
+         WHERE approval_id=?",
+        [
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.text(approval_id),
+        ],
+    )?
 }
 
 test "Store.start keeps exact text, replays an identical request, and refuses overlap or conflict" {
@@ -380,6 +488,104 @@ test "Store reads an old revision without a verification check as absent" {
         match review.proposal.verification_check {
             .None => (),
             .Some(_) => assert false,
+        }
+    }
+}
+
+test "Specify conversation exposes the first pending approval and ignores resolved or foreign receipts" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("specify-conversation-approval")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "leader", 0)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+
+        // A narrow fixture without the approval table keeps the old snapshot shape.
+        let plain = provide { Store.Sqlite(path) } { Store.conversation(SP_MISSION)? }
+        assert plain.mission_id == SP_MISSION
+        assert plain.turns.len() == 1
+        assert plain.turns[0].turn_id == SP_TURN_1
+        assert plain.turns[0].activity.is_none()
+
+        sp_approval_schema(path)?
+        sp_seed_approval(path, "foreign-scope", "worker", "specify-conversation", SP_TURN_1, "pending", 1)?
+        sp_seed_approval(path, "foreign-conversation", "specify", "another-conversation", SP_TURN_1, "pending", 2)?
+        sp_seed_approval(path, "foreign-turn", "specify", "specify-conversation", SP_TURN_2, "pending", 3)?
+        sp_seed_approval(path, "resolved-receipt", "specify", "specify-conversation", SP_TURN_1, "approved", 4)?
+        sp_seed_approval(path, "approval-first", "specify", "specify-conversation", SP_TURN_1, "pending", 10)?
+        sp_seed_approval(path, "approval-second", "specify", "specify-conversation", SP_TURN_1, "pending", 20)?
+
+        let conversation = provide { Store.Sqlite(path) } { Store.conversation(SP_MISSION)? }
+        assert conversation.mission_id == SP_MISSION
+        assert conversation.can_message_leader == plain.can_message_leader
+        assert conversation.cursor == plain.cursor
+        assert conversation.turns.len() == 1
+        let turn = conversation.turns[0]
+        assert turn.turn_id == SP_TURN_1
+        assert turn.request_id == SP_REQUEST_1
+        assert turn.text == "leader"
+        assert turn.assistant_text == ""
+        assert turn.state is .Running
+        let .Some(activity) = turn.activity else { assert false; return }
+        assert activity.started_ms == 10
+        assert activity.ended_ms.is_none()
+        assert activity.calls.len() == 0
+        assert !activity.truncated
+        let .Some(card) = activity.pending_approval else { assert false; return }
+        assert card.approval_id == "approval-first"
+        assert card.scope is .Specify
+        assert card.conversation_id == "specify-conversation"
+        assert card.turn_id == SP_TURN_1
+        assert card.script_id == "script-conversation"
+        assert card.tool_name == "workspace.write_text"
+        assert card.title == "Allow workspace write?"
+        assert card.summary == "Write NOTES.md under ask_for_approval"
+        assert card.project == .Some("project-1")
+        assert card.command.is_none()
+        assert card.cwd.is_none()
+        assert card.path == .Some("NOTES.md")
+        assert card.diff_preview.is_none()
+        assert card.paused_line == .Some(7u32)
+        assert card.current_mode == .Some("ask_for_approval")
+        assert card.can_switch_mode
+        assert !card.can_approve_for_session
+        assert card.status is .Pending
+        assert card.created_ms == 10
+
+        provide { Store.Sqlite(path), Specify.Live } {
+            let reply_text = host_blood.specify_conversation_read("GET", "/v1/missions/$SP_MISSION/conversation")
+            assert reply_text.contains("\"activity\":{")
+            assert reply_text.contains("\"pending_approval\":{")
+            let reply = std.json.decode<SpConversationReply>(reply_text) ?? assert false
+            assert reply.status == 200
+            assert reply.body.mission_id == SP_MISSION
+            assert reply.body.cursor == plain.cursor
+            assert reply.body.turns.len() == 1
+            assert reply.body.turns[0].turn_id == .Some(SP_TURN_1)
+            assert reply.body.turns[0].request_id == SP_REQUEST_1
+            assert reply.body.turns[0].user_text == "leader"
+            let .Some(wire_activity) = reply.body.turns[0].activity else { assert false; return }
+            let .Some(wire_card) = wire_activity.pending_approval else { assert false; return }
+            assert wire_card.approval_id == "approval-first"
+        }
+
+        sp_approval_status(path, "approval-first", "approved")?
+        sp_approval_status(path, "approval-second", "denied")?
+        let after = provide { Store.Sqlite(path) } { Store.conversation(SP_MISSION)? }
+        assert after.turns.len() == 1
+        assert after.turns[0].activity.is_none()
+        provide { Store.Sqlite(path), Specify.Live } {
+            let reply_text = host_blood.specify_conversation_read("GET", "/v1/missions/$SP_MISSION/conversation")
+            assert !reply_text.contains("\"activity\"")
+            let reply = std.json.decode<SpConversationReply>(reply_text) ?? assert false
+            assert reply.status == 200
+            assert reply.body.turns.len() == 1
+            assert reply.body.turns[0].user_text == "leader"
         }
     }
 }

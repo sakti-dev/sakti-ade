@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- The Mission conversation now exposes the Build Leader's pending Code
+  Mode approval for the exact active turn. The lookup supports Blood's
+  Mission-keyed scripts and inherited Rust conversation IDs. The package
+  check, 22 focused tests, and shared library build passed. Leader
+  takeover over Iroh reads approval IDs from the public conversation,
+  submits Deny and Approve Once, and confirms the pending card is absent
+  after completion. Approval events and session grants remain open.
+
 - Single-Project Verify with Code Mode now uses the shared evidence filter,
   checks its own durable review and Git pins, and requires a submitted
   verdict. The Reylo migration adds an optional receipt and keeps the

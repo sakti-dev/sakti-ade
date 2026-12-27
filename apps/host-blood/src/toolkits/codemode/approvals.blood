@@ -372,6 +372,13 @@ priv fn approval_cell_bool(rows: bsqlite.RowSet, row: u64, column: u64) -> bool 
     approval_cell_u64(rows, row, column) != 0u64
 }
 
+priv fn approval_opt_cell_u32(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<u32> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 1i64 || value > 4294967295i64 { return .None }
+    .Some(value.to_u32())
+}
+
 priv fn approval_opt_val(value: Option<str>) -> bsqlite.OwnedVal {
     match value {
         .Some(text) => bsqlite.OwnedVal.text(text),
@@ -748,6 +755,77 @@ priv fn approval_load_receipt(mut db: bsqlite.Database, approval_id: str) -> Opt
         decision_note: approval_opt_cell_text(rows, 0, 7),
         switched_mode: approval_opt_cell_text(rows, 0, 8),
     })
+}
+
+/// First durable pending approval card for the exact Specify conversation and
+/// turn, over an already-open connection.
+///
+/// The read mirrors Rust `get_turn_approval.sql`: only `pending` receipts for
+/// `scope='specify'`, the Mission conversation and the active turn match, with
+/// the earliest `created_ms` and then `approval_id` winning. A narrow fixture
+/// without the shared table has no pending card.
+pub fn pending_turn_approval_tx(
+    mut db: bsqlite.Database,
+    scope: ConversationScope,
+    conversation_id: str,
+    turn_id: str,
+) -> Option<ApprovalCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !approval_table_exists(mut db, "codemode_pending_approvals")? {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
+                project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
+                status,created_ms
+         FROM codemode_pending_approvals
+         WHERE scope=? AND conversation_id=? AND turn_id=? AND status='pending'
+         ORDER BY created_ms, approval_id
+         LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(approval_scope_key(scope)),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(ApprovalCard {
+        approval_id: approval_cell_text(rows, 0, 0),
+        scope: scope,
+        conversation_id: approval_cell_text(rows, 0, 2),
+        turn_id: approval_cell_text(rows, 0, 3),
+        script_id: approval_cell_text(rows, 0, 4),
+        tool_name: approval_cell_text(rows, 0, 5),
+        title: approval_cell_text(rows, 0, 6),
+        summary: approval_cell_text(rows, 0, 7),
+        project: approval_opt_cell_text(rows, 0, 8),
+        command: approval_opt_cell_text(rows, 0, 9),
+        cwd: approval_opt_cell_text(rows, 0, 10),
+        path: approval_opt_cell_text(rows, 0, 11),
+        diff_preview: approval_opt_cell_text(rows, 0, 12),
+        paused_line: approval_opt_cell_u32(rows, 0, 13),
+        current_mode: approval_opt_cell_text(rows, 0, 14),
+        can_switch_mode: approval_cell_bool(rows, 0, 15),
+        can_approve_for_session: false,
+        status: .Pending,
+        created_ms: approval_cell_u64(rows, 0, 17),
+    })
+}
+
+/// First durable pending Specify approval for the exact Mission conversation
+/// and active turn. The path-level wrapper opens the Host database read-only.
+pub fn pending_turn_approval(
+    path: str,
+    scope: ConversationScope,
+    conversation_id: str,
+    turn_id: str,
+) -> Option<ApprovalCard> needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    let db = approval_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    pending_turn_approval_tx(mut db, scope, conversation_id, turn_id) catch {
+        _ => fail .StoreUnavailable,
+    }
 }
 
 /// A lease is live only while its row is open and the shared Rust

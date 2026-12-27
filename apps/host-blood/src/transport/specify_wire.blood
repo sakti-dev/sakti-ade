@@ -23,6 +23,8 @@ priv struct SpecifyWireTurn {
     pub request_id: str,
     pub user_text: str,
     pub assistant_text: str,
+    @std.Json(omit_empty)
+    pub activity: Option<host_blood.missions.specify.TurnActivity> = .None,
     pub status: host_blood.missions.specify.TurnStatus,
     /// Null while queued, running, or completed, exactly as the reference encodes it.
     pub error_code: Option<str>,
@@ -151,6 +153,7 @@ priv fn specify_wire_turn(turn: host_blood.missions.specify.Turn) -> SpecifyWire
         request_id: turn.request_id.clone(),
         user_text: turn.text.clone(),
         assistant_text: turn.assistant_text.clone(),
+        activity: turn.activity.clone(),
         status: turn.status,
         error_code: turn.error_code.clone(),
     }
@@ -304,7 +307,8 @@ pub fn specify_activity_read(method: str, path: str) -> str needs { host_blood.m
 
 // Narrower behavior in this slice, for the integration owner and the parity harness:
 //
-// - The turn view omits the reference `origin`, `selection`, and `activity` fields.
+// - The turn view omits the reference `origin` and `selection` fields; `activity`
+//   carries only the durable pending approval snapshot.
 // - Build-bound recovery, cancellation, and revision save are dispatched
 //   alongside these wire projections in the Iroh runtime.
 // - `GET .../conversation` has no `conversation_id` or `default_selection`; `cursor` is added.

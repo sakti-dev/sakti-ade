@@ -2001,14 +2001,11 @@ return {before, workers, child, started, completed, replay, web};
                         turn, provider_log.read_text() if provider_log.exists() else "",
                     )
                     assert time.monotonic() < deadline, turn
-                    with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
-                        pending = db.execute(
-                            "SELECT approval_id,path,current_mode FROM codemode_pending_approvals "
-                            "WHERE scope='specify' AND turn_id=? AND status='pending'",
-                            (leader["turn_id"],),
-                        ).fetchall()
-                    for approval_id, path, current_mode in pending:
-                        assert current_mode == "ask_for_approval", pending
+                    pending = (turn.get("activity") or {}).get("pending_approval")
+                    if pending:
+                        approval_id, path = pending["approval_id"], pending["path"]
+                        assert pending["current_mode"] == "ask_for_approval", pending
+                        assert pending["scope"] == "specify" and pending["turn_id"] == leader["turn_id"], pending
                         assert path in decisions and path not in answered, pending
                         assert (leader_tree / "PARTIAL.md").read_text() == "partial\n"
                         assert not (leader_tree / path).exists(), path
@@ -2041,6 +2038,7 @@ return {before, workers, child, started, completed, replay, web};
                     conversation = expect(call(payload("GET", f"{prefix}/conversation")), 200)
                     turn = next(t for t in conversation["turns"] if t["turn_id"] == leader["turn_id"])
                     if turn["status"] == "completed":
+                        assert not (turn.get("activity") or {}).get("pending_approval"), turn
                         break
                     assert turn["status"] == "running" and time.monotonic() < deadline, turn
                     time.sleep(0.08)

@@ -550,7 +550,29 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
         )?
         let turns: Vec<TurnRecord> = []
         for ordinal in 0..rows.len() {
-            turns.push(turn_row(rows, ordinal)?)
+            let turn = turn_row(rows, ordinal)?
+            if turn.state is .Running {
+                let approval = host_blood.toolkits.codemode.pending_turn_approval_tx(
+                    mut tx, .Specify, conversation_id, turn.turn_id,
+                )?
+                // Blood durable Specify scripts use the Mission ID as the
+                // conversation key. Inherited Rust receipts use conversation_id.
+                if approval.is_none() && conversation_id != mission_id {
+                    approval = host_blood.toolkits.codemode.pending_turn_approval_tx(
+                        mut tx, .Specify, mission_id, turn.turn_id,
+                    )?
+                }
+                if approval is .Some(card) {
+                    turn.activity = .Some(TurnActivity {
+                        started_ms: card.created_ms,
+                        ended_ms: .None,
+                        calls: [],
+                        truncated: false,
+                        pending_approval: .Some(card),
+                    })
+                }
+            }
+            turns.push(turn)
         }
         let cursor = journal_head(mut tx, conversation_id)?
         let active = tx.query_params(
