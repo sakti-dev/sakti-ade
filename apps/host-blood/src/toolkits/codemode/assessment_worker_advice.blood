@@ -1,0 +1,255 @@
+namespace host_blood.toolkits.codemode
+
+/// Maximum raw advice document accepted from a recovery assessment turn.
+pub const WORKER_ASSESSMENT_MAX_RESPONSE: u64 = 32 * 1024
+
+priv const WORKER_ASSESSMENT_REASON_MAX: u64 = 1024
+priv const WORKER_ASSESSMENT_DIRECTION_MAX: u64 = 4096
+
+/// Worker recovery accepts advice under two fixed actions.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerAssessmentAdvice {
+    pub action: str,
+    pub reason: str,
+    pub suggested_direction: Option<str>,
+}
+
+pub fn worker_assessment_action_allowed(action: str) -> bool {
+    action == "retry" || action == "ask_user"
+}
+
+// --- Strict JSON boundary ----------------------------------------------------
+//
+// Rust accepts only a top-level object with exactly the three serialized
+// fields. `suggested_direction` is required but may be null, because serde's
+// custom `deserialize_with` keeps an Option field mandatory. The action must be
+// a literal string, never an externally tagged object such as {"retry":null}.
+
+priv fn wa_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    match try c.kind() {
+        .Ok(kind) => .Some(kind),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wa_str(c: std.json.Cursor) -> Option<str> {
+    if wa_kind(c) != .Some(.Str) { return .None }
+    match try c.as_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wa_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    match try c.next_field() {
+        .Ok(field) => field,
+        .Err(_) => .None,
+    }
+}
+
+// --- Prose checks mirrored from Rust wire::plain and wire::advisory ---------
+
+/// Unicode category Cc, matching Rust `char::is_control`.
+priv fn wa_is_control(scalar: u32) -> bool {
+    scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32)
+}
+
+/// Unicode White_Space, matching Rust `char::is_whitespace`.
+priv fn wa_is_whitespace(scalar: u32) -> bool {
+    if scalar <= 32u32 {
+        scalar == 32u32 || (scalar >= 9u32 && scalar <= 13u32)
+    } else if scalar < 133u32 || scalar > 12288u32 {
+        false
+    } else {
+        scalar == 133u32
+            || scalar == 160u32
+            || scalar == 5760u32
+            || (scalar >= 8192u32 && scalar <= 8202u32)
+            || (scalar >= 8232u32 && scalar <= 8233u32)
+            || scalar == 8239u32
+            || scalar == 8287u32
+            || scalar == 12288u32
+    }
+}
+
+priv fn wa_trimmed_empty(text: str) -> bool {
+    for scalar in text.chars() {
+        if !wa_is_whitespace(scalar) { return false }
+    }
+    true
+}
+
+/// Split on Unicode whitespace, matching Rust `str::split_whitespace`.
+priv fn wa_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current: str = ""
+    let in_word = false
+    for scalar in text.chars() {
+        if wa_is_whitespace(scalar) {
+            if in_word {
+                out.push(current.clone())
+                current.clear()
+                in_word = false
+            }
+        } else {
+            std.text.push_scalar(mut current, scalar)
+            in_word = true
+        }
+    }
+    if in_word { out.push(current.clone()) }
+    out
+}
+
+/// A run of at least 24 ASCII alphanumerics mixing letters and digits looks
+/// like a credential or opaque token. Rust splits on every non-ASCII-alnum
+/// scalar, so scanning raw bytes with non-alnum bytes as separators is exact.
+priv fn wa_has_long_token(text: str) -> bool {
+    let run: u64 = 0u64
+    let has_alpha = false
+    let has_digit = false
+    for byte in std.bytes.of_str(text).view_of() {
+        let is_digit = byte >= 48u8 && byte <= 57u8
+        let is_alpha = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+        if is_digit || is_alpha {
+            run += 1u64
+            if is_alpha { has_alpha = true }
+            if is_digit { has_digit = true }
+        } else {
+            if run >= 24u64 && has_alpha && has_digit { return true }
+            run = 0u64
+            has_alpha = false
+            has_digit = false
+        }
+    }
+    run >= 24u64 && has_alpha && has_digit
+}
+
+/// Input is already the Worker adapter's sanitized assistant channel. Fail
+/// closed on residual paths, frames, permission material or credential markers.
+/// Never truncate before screening: a cutoff could remove a sensitive prefix.
+priv fn wa_plain(text: str) -> bool {
+    for scalar in text.chars() {
+        if wa_is_control(scalar) && scalar != 10u32 && scalar != 13u32 && scalar != 9u32 {
+            return false
+        }
+        if scalar == 47u32 || scalar == 92u32 || scalar == 123u32 || scalar == 125u32
+            || scalar == 60u32 || scalar == 62u32 || scalar == 36u32
+            || (scalar >= 0x202au32 && scalar <= 0x202eu32)
+            || (scalar >= 0x2066u32 && scalar <= 0x2069u32) {
+            return false
+        }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    let keys: Vec<str> = [
+        "authorization", "permission", "approved action", "credential", "bearer",
+        "token", "secret", "private key", "private_key", "password", "passwd", "cookie",
+        "private_", "private-", ".env", ".ssh", ".npmrc", ".netrc", "access key",
+        "api_key", "api-key", "apikey", "api key", "sk-", "ghp_", "github_pat_", "xox",
+        "akia", "eyj", "-----begin", "jsonrpc", "tool_call", "tool_use", "session_id",
+        "stdout", "stderr", "agent_message_chunk", "data:", "file:", "javascript:",
+    ]
+    for key in keys.view_of() {
+        if lower.contains(key.clone()) { return false }
+    }
+    !wa_has_long_token(text)
+}
+
+priv fn wa_advisory(s: str, cap: u64) -> bool {
+    if wa_trimmed_empty(s.clone()) || s.len() > cap || !wa_plain(s.clone()) {
+        return false
+    }
+    if s.contains("`") || s.contains(";") || s.contains("&") || s.contains("|")
+        || s.contains("[") || s.contains("]") || s.contains("=") || s.contains("@") {
+        return false
+    }
+    // Suggestions are prose, never executable commands or tool arguments.
+    let lower = std.text.ascii_lower_str(s)
+    let words = wa_words(lower)
+    let commands: Vec<str> = [
+        "git", "sudo", "bash", "sh", "zsh", "curl", "wget", "rm", "chmod",
+        "chown", "cargo", "npm", "npx", "node", "python", "python3",
+        "powershell", "cmd", "exec", "eval", "command", "tool",
+    ]
+    let i = 0u64
+    while i + 1u64 < words.len() {
+        let word = std.text.trim_matches(words[i].clone(), ":\"'")
+        if commands.contains(word) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// --- Parsing -----------------------------------------------------------------
+
+priv fn wa_parse_object(raw: str) -> Option<WorkerAssessmentAdvice> {
+    // Validate the whole document and trailing bytes before field lookups.
+    let _ = std.json.decode<std.json.Value>(raw.clone()) ?? return .None
+    let src: Vec<u8> = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(src)
+    if wa_kind(root) != .Some(.Object) { return .None }
+    let action = ""
+    let action_seen = false
+    let reason = ""
+    let reason_seen = false
+    let direction: Option<str> = .None
+    let direction_seen = false
+    let it = root
+    loop {
+        match wa_next_field(mut it) {
+            .Some(field) => {
+                if field.key_eq("action") {
+                    if action_seen { return .None }
+                    action_seen = true
+                    action = wa_str(field.value) ?? return .None
+                } else if field.key_eq("reason") {
+                    if reason_seen { return .None }
+                    reason_seen = true
+                    reason = wa_str(field.value) ?? return .None
+                } else if field.key_eq("suggested_direction") {
+                    if direction_seen { return .None }
+                    direction_seen = true
+                    let kind = wa_kind(field.value) ?? return .None
+                    if kind == .Null {
+                        direction = .None
+                    } else if kind == .Str {
+                        direction = .Some(wa_str(field.value) ?? return .None)
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            },
+            .None => break,
+        }
+    }
+    if !action_seen || !reason_seen || !direction_seen { return .None }
+    if !worker_assessment_action_allowed(action.clone()) { return .None }
+    if !wa_advisory(reason.clone(), WORKER_ASSESSMENT_REASON_MAX) { return .None }
+    if direction is .Some(text) {
+        if !wa_advisory(text.clone(), WORKER_ASSESSMENT_DIRECTION_MAX) { return .None }
+    }
+    .Some(WorkerAssessmentAdvice {
+        action: action,
+        reason: reason,
+        suggested_direction: direction,
+    })
+}
+
+/// Strict raw decoder for persisted advice, matching Rust `wire::parse`.
+pub fn parse_worker_assessment_advice(raw: str) -> Option<WorkerAssessmentAdvice> {
+    if raw.len() > WORKER_ASSESSMENT_MAX_RESPONSE { return .None }
+    if !raw.trim_start().starts_with("{") { return .None }
+    wa_parse_object(raw)
+}
+
+/// Strict validator for already parsed tool-call arguments, matching Rust
+/// `wire::validate`. The caller supplies the tool argument JSON object.
+pub fn validate_worker_assessment_advice(args_json: str) -> Option<WorkerAssessmentAdvice> {
+    wa_parse_object(args_json)
+}
+
+pub fn valid_worker_assessment_advice(args_json: str) -> bool {
+    validate_worker_assessment_advice(args_json).is_some()
+}

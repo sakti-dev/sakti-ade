@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Worker recovery notice publication revalidates the exact claim and only
+  stores canonical advice. The Iroh recovery read returns the saved state
+  and advice without mutating the notice. The package check, 16 focused
+  notice and advice tests, and library build passed. Both Legacy Integration
+  Retry Iroh cases read the startup-parked Rust notice, refuse a foreign
+  attempt, and read the same response after restart. Live advisory launch
+  and Assessment scheduler integration remain open.
+
 - Build Leader live Code Mode writes now bind approval to the durable
   script, exact action and pinned Worktree. The decision route revalidates
   the lease and applies mode switches transactionally. The package check,

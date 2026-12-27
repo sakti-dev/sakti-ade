@@ -2,12 +2,64 @@ namespace host_blood.workers
 
 /// Durable Worker recovery notice storage. Mirrors the Rust recovery store:
 /// scan only authorized failed attempts with owner evidence, claim at most one
-/// queued notice under an IMMEDIATE transaction with full revalidation, and
-/// park abandoned dispatches once at startup.
+/// queued notice under an IMMEDIATE transaction with full revalidation, park
+/// abandoned dispatches once at startup, recheck a claim right before launch,
+/// and publish one dispatch under an IMMEDIATE transaction.
 @derive(Copy, Eq)
 pub enum WorkerRecoveryError {
     StoreUnavailable,
 }
+
+/// The Worker failure facts offered to one advisory turn. Mirrors the Rust
+/// `FailureEvidence`; `last_reply` is the sanitized suffix of the reply.
+@derive(Eq)
+pub struct WorkerRecoveryEvidence {
+    pub error_code: str,
+    pub title: str,
+    pub dependencies: Vec<str>,
+    pub last_reply: Option<str>,
+}
+
+/// The sealed claim contract mirroring the Rust recovery `Job`. Every field is
+/// the snapshot read under the claim's IMMEDIATE transaction. The launch
+/// recheck and publication refuse once the same notice no longer reproduces
+/// this exact value, including the digest of the full Worker run output.
+@derive(Eq)
+pub struct WorkerRecoveryClaim {
+    pub notice: str,
+    pub mission_id: str,
+    pub build_id: str,
+    pub spec_revision: u32,
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub worker_version: i64,
+    pub phase_version: i64,
+    pub operation: str,
+    pub state: str,
+    pub dispatch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: str,
+    pub directory_id: str,
+    pub process_group: Option<i64>,
+    pub mode: str,
+    pub round: u32,
+    pub output_digest: str,
+    pub selection: host_blood.agents.Selection,
+    pub evidence: WorkerRecoveryEvidence,
+}
+
+priv const WORKER_RECOVERY_PUBLISH_SQL: str =
+    "UPDATE worker_recovery_notices SET state=?1,advice_json=?2
+     WHERE notice_id=?3 AND state='dispatching'"
+
+priv const WORKER_RECOVERY_STILL_CLAIMED_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM worker_recovery_notices
+     WHERE notice_id=?1 AND attempt_id=?2 AND state='dispatching')"
+
+priv const WORKER_RECOVERY_OUTPUT_DIGEST_SQL: str =
+    "SELECT CAST(output AS BLOB) FROM worker_runs WHERE operation_id=?1 AND attempt_id=?2"
 
 /// Bounded keyset page cursor: `after` is compared with the current Worker
 /// attempt id. Returns the last candidate attempt id when a page had rows.
@@ -57,7 +109,7 @@ pub fn worker_recovery_scan(
                 project_id,
                 attempt_id.clone(),
             )?
-            if evidence is .Some(error_code) {
+            if evidence is .Some(value) {
                 let notice_id = std.Uuid.text(std.Uuid.v4() ?? fail WorkerRecoveryError.StoreUnavailable)
                 let _ = tx.exec_params(
                     "INSERT INTO worker_recovery_notices
@@ -68,7 +120,7 @@ pub fn worker_recovery_scan(
                         bsqlite.OwnedVal.text(attempt_id),
                         bsqlite.OwnedVal.Int(worker_version),
                         bsqlite.OwnedVal.Int(phase_version),
-                        bsqlite.OwnedVal.text(error_code),
+                        bsqlite.OwnedVal.text(value.error_code),
                     ],
                 )?
             }
@@ -83,15 +135,16 @@ pub fn worker_recovery_scan(
 /// Claim at most one queued notice. The candidate's frozen authority is
 /// revalidated inside this IMMEDIATE transaction; an invalid candidate is
 /// parked as `stale`, and only an exact live notice becomes `dispatching`.
-/// Return the canonical notice id expected by the reservation producer.
+/// Return the sealed claim the launch recheck, the advisory turn and the
+/// publication all bind to.
 pub fn worker_recovery_claim(
     db_path: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+) -> Option<WorkerRecoveryClaim> needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
     let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
     defer bsqlite.Database.close(move db)
-    let result = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<str> {
+    let result = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<WorkerRecoveryClaim> {
         let rows = tx.query_params(
             "SELECT n.notice_id FROM worker_recovery_notices n
              JOIN lifecycle_worker_attempts w USING(attempt_id)
@@ -103,19 +156,19 @@ pub fn worker_recovery_claim(
             return .None
         }
         let notice_id = rn_text(rows, 0u64, 0u64) ?? fail WorkerRecoveryError.StoreUnavailable
-        let valid = rn_current(mut tx, notice_id.clone())?
-        let state = if valid { "dispatching".clone() } else { "stale".clone() }
+        let current = rn_current(mut tx, notice_id.clone())?
+        let state = if current.is_some() { "dispatching".clone() } else { "stale".clone() }
         let changed = tx.exec_params(
             "UPDATE worker_recovery_notices SET state=?1 WHERE notice_id=?2 AND state='queued'",
             [
                 bsqlite.OwnedVal.text(state),
-                bsqlite.OwnedVal.text(notice_id.clone()),
+                bsqlite.OwnedVal.text(notice_id),
             ],
         )?
         if changed != 1i64 {
             fail WorkerRecoveryError.StoreUnavailable
         }
-        if valid { .Some(notice_id) } else { .None }
+        current
     }) catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
@@ -137,14 +190,120 @@ pub fn worker_recovery_restart(
     let _ = result
 }
 
+/// Final recheck immediately before any data reaches the provider adapter.
+/// Mirrors `still_claimed_sqlx`: the notice must still be `dispatching` for the
+/// claimed attempt, and the frozen owner identity must still equal the claim.
+/// A retry that committed after the claim, a retired dispatch, or any changed
+/// evidence answers false so the scheduler launches nothing.
+pub fn worker_recovery_still_claimed(
+    db_path: str,
+    claim: WorkerRecoveryClaim,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let result = db.transaction(|mut tx: bsqlite.Database| -> bool {
+        let claimed = tx.query_params(
+            WORKER_RECOVERY_STILL_CLAIMED_SQL,
+            [
+                bsqlite.OwnedVal.text(claim.notice.clone()),
+                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+            ],
+        )?
+        if claimed.is_empty() || rn_i64(claimed, 0u64, 0u64) != .Some(1i64) {
+            return false
+        }
+        rn_current(mut tx, claim.notice.clone())? == .Some(claim.clone())
+    }) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    result
+}
+
+/// Settle one dispatch under an IMMEDIATE transaction. Mirrors `publish_sqlx`:
+/// a claim whose frozen identity no longer matches is parked `stale`; validated
+/// canonical advice becomes `ready`; a turn without advice parks `unavailable`.
+/// Advice that fails the shared validator publishes nothing, exactly like an
+/// unvalidated turn in Rust. A notice that already left `dispatching` (retired
+/// by startup or published twice) refuses with `StoreUnavailable` and is never
+/// overwritten.
+pub fn worker_recovery_publish(
+    db_path: str,
+    claim: WorkerRecoveryClaim,
+    advice: Option<host_blood.toolkits.codemode.WorkerAssessmentAdvice>,
+) needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let result = db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let current = rn_current(mut tx, claim.notice.clone())?
+        let canonical: Option<str> = .None
+        match advice.clone() {
+            .Some(value) => canonical = rn_canonical_advice(value),
+            .None => (),
+        }
+        let state: str = "stale".clone()
+        let raw: Option<str> = .None
+        if current == .Some(claim.clone()) {
+            match canonical {
+                .Some(value) => {
+                    state = "ready".clone()
+                    raw = .Some(value)
+                },
+                .None => state = "unavailable".clone(),
+            }
+        }
+        let advice_value = match raw {
+            .Some(value) => bsqlite.OwnedVal.text(value),
+            .None => bsqlite.OwnedVal.Null,
+        }
+        let changed = tx.exec_params(
+            WORKER_RECOVERY_PUBLISH_SQL,
+            [
+                bsqlite.OwnedVal.text(state),
+                advice_value,
+                bsqlite.OwnedVal.text(claim.notice.clone()),
+            ],
+        )?
+        if changed != 1i64 {
+            fail WorkerRecoveryError.StoreUnavailable
+        }
+    }) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    let _ = result
+}
+
+/// Canonical persisted advice document, byte-for-byte the Rust serialization
+/// of `wire::Advice`, revalidated because Blood advice fields are public.
+priv fn rn_canonical_advice(
+    advice: host_blood.toolkits.codemode.WorkerAssessmentAdvice,
+) -> Option<str> {
+    let direction = match advice.suggested_direction.clone() {
+        .Some(value) => std.json.encode(value),
+        .None => "null",
+    }
+    let canonical = "{\"action\":${std.json.encode(advice.action.clone())},\"reason\":${std.json.encode(advice.reason.clone())},\"suggested_direction\":${direction}}"
+    if host_blood.toolkits.codemode.validate_worker_assessment_advice(canonical.clone()).is_none() {
+        return .None
+    }
+    .Some(canonical)
+}
+
 // --- Current claim revalidation ---------------------------------------------
 
+/// Rebuild the sealed claim from one notice. Mirrors `current_sqlx`: the frozen
+/// versions and error code must still match the Worker attempt and lifecycle
+/// phase, the owner evidence must still be authorized, and the full run output
+/// is bound through its digest without being retained.
 priv fn rn_current(
     mut tx: bsqlite.Database,
     notice: str,
-) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<WorkerRecoveryClaim> needs { std.sys.Fs } fails { bsqlite.Error } {
     if !rn_canonical_uuid(notice.clone()) {
-        return false
+        return .None
     }
     let rows = tx.query_params(
         "SELECT b.mission_id,w.build_id,b.revision,w.slice_id,w.project_id,w.attempt_id,
@@ -161,29 +320,95 @@ priv fn rn_current(
         [bsqlite.OwnedVal.text(notice)],
     )?
     if rows.is_empty() {
-        return false
+        return .None
     }
-    let mission = rn_text(rows, 0u64, 0u64) ?? return false
-    let build = rn_text(rows, 0u64, 1u64) ?? return false
-    let revision_raw = rn_i64(rows, 0u64, 2u64) ?? return false
+    let mission_id = rn_text(rows, 0u64, 0u64) ?? return .None
+    let build_id = rn_text(rows, 0u64, 1u64) ?? return .None
+    let revision_raw = rn_i64(rows, 0u64, 2u64) ?? return .None
     if revision_raw < 0i64 || revision_raw > 4294967295i64 {
-        return false
+        return .None
     }
-    let slice_id = rn_text(rows, 0u64, 3u64) ?? return false
-    let project_id = rn_text(rows, 0u64, 4u64) ?? return false
-    let attempt_id = rn_text(rows, 0u64, 5u64) ?? return false
-    match rn_evidence(
+    let spec_revision = revision_raw.to_u32()
+    let slice_id = rn_text(rows, 0u64, 3u64) ?? return .None
+    let project_id = rn_text(rows, 0u64, 4u64) ?? return .None
+    let attempt_id = rn_text(rows, 0u64, 5u64) ?? return .None
+    let worker_version = rn_i64(rows, 0u64, 6u64) ?? return .None
+    let phase_version = rn_i64(rows, 0u64, 7u64) ?? return .None
+    let operation = rn_text(rows, 0u64, 8u64) ?? return .None
+    let state = rn_text(rows, 0u64, 9u64) ?? return .None
+    let dispatch = rn_text(rows, 0u64, 10u64) ?? return .None
+    let base_commit = rn_text(rows, 0u64, 11u64) ?? return .None
+    let branch = rn_text(rows, 0u64, 12u64) ?? return .None
+    let path = rn_text(rows, 0u64, 13u64) ?? return .None
+    let directory_id = rn_text(rows, 0u64, 14u64) ?? return .None
+    let process_group = rn_optional_i64(rows, 0u64, 15u64)
+    let mode = rn_text(rows, 0u64, 16u64) ?? return .None
+    let round_raw = rn_i64(rows, 0u64, 17u64) ?? return .None
+    if round_raw < 0i64 || round_raw > 4294967295i64 {
+        return .None
+    }
+    let .Some(evidence) = rn_evidence(
         mut tx,
-        mission,
-        build,
-        revision_raw.to_u32(),
-        slice_id,
-        project_id,
-        attempt_id,
-    )? {
-        .Some(_) => true,
-        .None => false,
+        mission_id.clone(),
+        build_id.clone(),
+        spec_revision,
+        slice_id.clone(),
+        project_id.clone(),
+        attempt_id.clone(),
+    )? else { return .None }
+    let .Some(selection) = rn_selection(mut tx, mission_id.clone())? else { return .None }
+    let digest_rows = tx.query_params(
+        WORKER_RECOVERY_OUTPUT_DIGEST_SQL,
+        [
+            bsqlite.OwnedVal.text(operation.clone()),
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+        ],
+    )?
+    if digest_rows.is_empty() {
+        return .None
     }
+    let digest_cell = digest_rows.cell(0u64, 0u64) ?? return .None
+    let output = digest_cell.as_blob() ?? return .None
+    .Some(WorkerRecoveryClaim {
+        notice: notice.clone(),
+        mission_id: mission_id,
+        build_id: build_id,
+        spec_revision: spec_revision,
+        slice_id: slice_id,
+        project_id: project_id,
+        attempt_id: attempt_id,
+        worker_version: worker_version,
+        phase_version: phase_version,
+        operation: operation,
+        state: state,
+        dispatch: dispatch,
+        base_commit: base_commit,
+        branch: branch,
+        path: path,
+        directory_id: directory_id,
+        process_group: process_group,
+        mode: mode,
+        round: round_raw.to_u32(),
+        output_digest: rn_sha256_hex(output),
+        selection: selection,
+        evidence: evidence,
+    })
+}
+
+priv fn rn_selection(
+    mut tx: bsqlite.Database,
+    mission: str,
+) -> Option<host_blood.agents.Selection> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
+        [bsqlite.OwnedVal.text(mission)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let raw = rn_text(rows, 0u64, 0u64) ?? return .None
+    let selection = std.json.decode<host_blood.agents.Selection>(raw) ?? return .None
+    .Some(selection)
 }
 
 // --- Evidence and authorization ---------------------------------------------
@@ -225,7 +450,7 @@ priv fn rn_evidence(
     slice_id: str,
     project_id: str,
     attempt_id: str,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<WorkerRecoveryEvidence> needs { std.sys.Fs } fails { bsqlite.Error } {
     if !rn_canonical_uuid(attempt_id.clone()) {
         return .None
     }
@@ -287,7 +512,8 @@ priv fn rn_evidence(
     }
 
     let rows = tx.query_params(
-        "SELECT w.error_code,k.selection_json,r.operation_id,r.generation
+        "SELECT w.error_code,k.selection_json,r.operation_id,r.generation,
+                CASE WHEN r.dispatch='dispatched' THEN r.output ELSE '' END
          FROM lifecycle_worker_attempts w
          JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
          JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
@@ -319,6 +545,7 @@ priv fn rn_evidence(
     let frozen = rn_text(rows, 0u64, 1u64) ?? return .None
     let operation = rn_text(rows, 0u64, 2u64) ?? return .None
     let generation = rn_i64(rows, 0u64, 3u64) ?? return .None
+    let output = rn_text(rows, 0u64, 4u64) ?? return .None
     if !rn_canonical_uuid(operation.clone()) {
         return .None
     }
@@ -413,7 +640,41 @@ priv fn rn_evidence(
     if frozen_selection != resolved {
         return .None
     }
-    .Some(error_code)
+    .Some(WorkerRecoveryEvidence {
+        error_code: error_code,
+        title: declaration.title.clone(),
+        dependencies: declaration.depends_on.clone(),
+        last_reply: rn_tail(output),
+    })
+}
+
+/// Mirrors `wire::tail`: the sanitized suffix of a dispatched Worker reply.
+priv fn rn_tail(output: str) -> Option<str> {
+    if output.trim().is_empty() || !rn_plain(output.clone()) {
+        return .None
+    }
+    if output.len() <= 8192u64 {
+        return .Some(output.clone())
+    }
+    let first = output.len() - 8192u64
+    while first < output.len() && !output.is_char_boundary(first) {
+        first += 1u64
+    }
+    .Some(output[first..output.len()].clone())
+}
+
+/// Lowercase hexadecimal SHA-256, the Rust `output_digest` encoding.
+priv fn rn_sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32 {
+        let byte = digest[i]
+        let high = byte >> 4u8
+        let low = byte & 15u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
+    }
+    out.to_str() ?? ""
 }
 
 priv fn rn_authorized(
@@ -820,5 +1081,13 @@ priv fn rn_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Opt
 
 priv fn rn_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
     let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn rn_optional_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    if cell.is_null() {
+        return .None
+    }
     cell.as_i64()
 }

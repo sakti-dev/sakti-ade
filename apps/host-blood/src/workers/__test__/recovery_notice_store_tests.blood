@@ -323,7 +323,28 @@ test "worker recovery claim revalidates queued evidence and returns the exact no
         wrn_seed(path2.clone())?
         wrn_queue_notice(path2.clone(), WRN_NOTICE1.clone(), WRN_ATTEMPT1.clone(), "dirty_worktree".clone())?
         let exact = worker_recovery_claim(path2.clone()) catch { _ => assert false }
-        assert exact == .Some(WRN_NOTICE1.clone())
+        let .Some(claim) = exact else { assert false }
+        assert claim.notice == WRN_NOTICE1.clone()
+        assert claim.attempt_id == WRN_ATTEMPT1.clone()
+        assert claim.mission_id == WRN_MISSION.clone()
+        assert claim.build_id == WRN_BUILD.clone()
+        assert claim.slice_id == WRN_SLICE1.clone()
+        assert claim.project_id == WRN_PROJECT.clone()
+        assert claim.spec_revision == 1u32
+        assert claim.worker_version == 2i64
+        assert claim.phase_version == 2i64
+        assert claim.operation == WRN_RUN_OP1.clone()
+        assert claim.state == "failed".clone()
+        assert claim.dispatch == "dispatched".clone()
+        assert claim.process_group == .Some(4242i64)
+        assert claim.mode == "full_access".clone()
+        assert claim.round == 1u32
+        // SHA-256 of the fixture output "The build failed with a dirty worktree."
+        assert claim.output_digest == "7d2c407674ac12d315e58b928b3c4b7c1a0f40fffbe7051d2ef158d91a9d77af".clone()
+        assert claim.evidence.error_code == "dirty_worktree".clone()
+        assert claim.evidence.title == "Check feature".clone()
+        assert claim.evidence.dependencies.is_empty()
+        assert claim.evidence.last_reply == .Some("The build failed with a dirty worktree.".clone())
         assert wrn_notice_state(path2.clone(), WRN_NOTICE1.clone())? == .Some("dispatching".clone())
     }
 }
@@ -339,12 +360,14 @@ test "worker recovery competing claims each take at most one queued notice" {
         wrn_queue_notice(path.clone(), WRN_NOTICE2.clone(), WRN_ATTEMPT2.clone(), "reply_too_large".clone())?
 
         let first = worker_recovery_claim(path.clone()) catch { _ => assert false }
-        assert first == .Some(WRN_NOTICE1.clone())
+        let .Some(claim1) = first else { assert false }
+        assert claim1.notice == WRN_NOTICE1.clone()
         assert wrn_notice_state(path.clone(), WRN_NOTICE1.clone())? == .Some("dispatching".clone())
         assert wrn_notice_state(path.clone(), WRN_NOTICE2.clone())? == .Some("queued".clone())
 
         let second = worker_recovery_claim(path.clone()) catch { _ => assert false }
-        assert second == .Some(WRN_NOTICE2.clone())
+        let .Some(claim2) = second else { assert false }
+        assert claim2.notice == WRN_NOTICE2.clone()
         assert wrn_notice_state(path.clone(), WRN_NOTICE1.clone())? == .Some("dispatching".clone())
         assert wrn_notice_state(path.clone(), WRN_NOTICE2.clone())? == .Some("dispatching".clone())
 
@@ -365,7 +388,8 @@ test "worker recovery startup parks a claimed dispatch and leaves queued notices
         let notice1 = wrn_text_cell(path.clone(), "SELECT notice_id FROM worker_recovery_notices WHERE attempt_id='${WRN_ATTEMPT1}'")? ?? ""
         let notice2 = wrn_text_cell(path.clone(), "SELECT notice_id FROM worker_recovery_notices WHERE attempt_id='${WRN_ATTEMPT2}'")? ?? ""
         let claimed = worker_recovery_claim(path.clone()) catch { _ => assert false }
-        assert claimed == .Some(notice1.clone())
+        let .Some(claim) = claimed else { assert false }
+        assert claim.notice == notice1.clone()
         assert wrn_notice_state(path.clone(), notice1.clone())? == .Some("dispatching".clone())
         assert wrn_notice_state(path.clone(), notice2.clone())? == .Some("queued".clone())
 
@@ -375,9 +399,135 @@ test "worker recovery startup parks a claimed dispatch and leaves queued notices
 
         // The parked claim is not reclaimed; the queued successor still is.
         let after = worker_recovery_claim(path.clone()) catch { _ => assert false }
-        assert after == .Some(notice2.clone())
+        let .Some(claim2) = after else { assert false }
+        assert claim2.notice == notice2.clone()
         worker_recovery_restart(path.clone()) catch { _ => assert false }
         worker_recovery_restart(path.clone()) catch { _ => assert false }
         assert wrn_notice_state(path.clone(), notice2.clone())? == .Some("unavailable".clone())
+    }
+}
+
+test "worker recovery still claimed rechecks exact frozen identity before launch" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-still-claimed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrn_seed(path.clone())?
+        let queued = worker_recovery_scan(path.clone(), "".clone()) catch { _ => assert false }
+        assert queued == .Some(WRN_ATTEMPT1.clone())
+        let claimed = worker_recovery_claim(path.clone()) catch { _ => assert false }
+        let .Some(claim) = claimed else { assert false }
+
+        // An untouched live claim is valid immediately before launch.
+        let live = worker_recovery_still_claimed(path.clone(), claim.clone()) catch { _ => assert false }
+        assert live
+
+        // A retry can commit after the claim and bump the attempt version.
+        wrn_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET version=3 WHERE attempt_id='${WRN_ATTEMPT1}'")?
+        let bumped = worker_recovery_still_claimed(path.clone(), claim.clone()) catch { _ => assert false }
+        assert !bumped
+        wrn_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET version=2 WHERE attempt_id='${WRN_ATTEMPT1}'")?
+        let restored = worker_recovery_still_claimed(path.clone(), claim.clone()) catch { _ => assert false }
+        assert restored
+
+        // Changed run output alters the sealed digest even outside the tail.
+        wrn_exec(path.clone(), "UPDATE worker_runs SET output='The reply changed after the claim.' WHERE attempt_id='${WRN_ATTEMPT1}'")?
+        let changed = worker_recovery_still_claimed(path.clone(), claim.clone()) catch { _ => assert false }
+        assert !changed
+        wrn_exec(path.clone(), "UPDATE worker_runs SET output='The build failed with a dirty worktree.' WHERE attempt_id='${WRN_ATTEMPT1}'")?
+        let exact = worker_recovery_still_claimed(path.clone(), claim.clone()) catch { _ => assert false }
+        assert exact
+
+        // Startup parking retires the dispatch: the claim is no longer live.
+        worker_recovery_restart(path.clone()) catch { _ => assert false }
+        let retired = worker_recovery_still_claimed(path.clone(), claim.clone()) catch { _ => assert false }
+        assert !retired
+    }
+}
+
+test "worker recovery publish persists canonical advice and refuses retired or duplicate claims" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-publish")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrn_seed(path.clone())?
+        let queued = worker_recovery_scan(path.clone(), "".clone()) catch { _ => assert false }
+        assert queued == .Some(WRN_ATTEMPT1.clone())
+        let claimed = worker_recovery_claim(path.clone()) catch { _ => assert false }
+        let .Some(claim) = claimed else { assert false }
+        let advice = host_blood.toolkits.codemode.WorkerAssessmentAdvice {
+            action: "retry".clone(),
+            reason: "Inspect the failed check.".clone(),
+            suggested_direction: .Some("Confirm the worktree is clean before retrying.".clone()),
+        }
+        worker_recovery_publish(path.clone(), claim.clone(), .Some(advice.clone())) catch { _ => assert false }
+        assert wrn_notice_state(path.clone(), claim.notice.clone())? == .Some("ready".clone())
+        assert wrn_text_cell(path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")?
+            == .Some("{\"action\":\"retry\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":\"Confirm the worktree is clean before retrying.\"}".clone())
+
+        // Publishing the same claim again refuses and keeps the first advice.
+        let duplicate = try {
+            worker_recovery_publish(path.clone(), claim.clone(), .Some(advice.clone()))?
+            false
+        } catch {
+            WorkerRecoveryError.StoreUnavailable => true,
+        }
+        assert duplicate
+        assert wrn_notice_state(path.clone(), claim.notice.clone())? == .Some("ready".clone())
+        assert wrn_text_cell(path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")?
+            == .Some("{\"action\":\"retry\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":\"Confirm the worktree is clean before retrying.\"}".clone())
+
+        // A turn without advice parks the dispatch unavailable with no advice row.
+        let path2 = dir.join("host2.sqlite3")?
+        wrn_seed(path2.clone())?
+        wrn_queue_notice(path2.clone(), WRN_NOTICE1.clone(), WRN_ATTEMPT1.clone(), "dirty_worktree".clone())?
+        let claimed2 = worker_recovery_claim(path2.clone()) catch { _ => assert false }
+        let .Some(claim2) = claimed2 else { assert false }
+        worker_recovery_publish(path2.clone(), claim2.clone(), .None) catch { _ => assert false }
+        assert wrn_notice_state(path2.clone(), WRN_NOTICE1.clone())? == .Some("unavailable".clone())
+        assert wrn_i64_cell(path2.clone(), "SELECT advice_json IS NULL FROM worker_recovery_notices WHERE notice_id='${WRN_NOTICE1}'")? == .Some(1i64)
+
+        // Evidence that changed after the claim parks it stale and keeps no advice.
+        let path3 = dir.join("host3.sqlite3")?
+        wrn_seed(path3.clone())?
+        wrn_queue_notice(path3.clone(), WRN_NOTICE1.clone(), WRN_ATTEMPT1.clone(), "dirty_worktree".clone())?
+        let claimed3 = worker_recovery_claim(path3.clone()) catch { _ => assert false }
+        let .Some(claim3) = claimed3 else { assert false }
+        wrn_exec(path3.clone(), "UPDATE worker_control SET intent='pause' WHERE attempt_id='${WRN_ATTEMPT1}'")?
+        worker_recovery_publish(path3.clone(), claim3, .Some(advice.clone())) catch { _ => assert false }
+        assert wrn_notice_state(path3.clone(), WRN_NOTICE1.clone())? == .Some("stale".clone())
+        assert wrn_i64_cell(path3.clone(), "SELECT advice_json IS NULL FROM worker_recovery_notices WHERE notice_id='${WRN_NOTICE1}'")? == .Some(1i64)
+
+        // A claim retired by startup never publishes and keeps its parked state.
+        let path4 = dir.join("host4.sqlite3")?
+        wrn_seed(path4.clone())?
+        wrn_queue_notice(path4.clone(), WRN_NOTICE1.clone(), WRN_ATTEMPT1.clone(), "dirty_worktree".clone())?
+        let claimed4 = worker_recovery_claim(path4.clone()) catch { _ => assert false }
+        let .Some(claim4) = claimed4 else { assert false }
+        worker_recovery_restart(path4.clone()) catch { _ => assert false }
+        let retired = try {
+            worker_recovery_publish(path4.clone(), claim4, .Some(advice.clone()))?
+            false
+        } catch {
+            WorkerRecoveryError.StoreUnavailable => true,
+        }
+        assert retired
+        assert wrn_notice_state(path4.clone(), WRN_NOTICE1.clone())? == .Some("unavailable".clone())
+        assert wrn_i64_cell(path4.clone(), "SELECT advice_json IS NULL FROM worker_recovery_notices WHERE notice_id='${WRN_NOTICE1}'")? == .Some(1i64)
+
+        // Advice failing the shared validator publishes nothing, like an invalid turn.
+        let path5 = dir.join("host5.sqlite3")?
+        wrn_seed(path5.clone())?
+        wrn_queue_notice(path5.clone(), WRN_NOTICE1.clone(), WRN_ATTEMPT1.clone(), "dirty_worktree".clone())?
+        let claimed5 = worker_recovery_claim(path5.clone()) catch { _ => assert false }
+        let .Some(claim5) = claimed5 else { assert false }
+        let bad = host_blood.toolkits.codemode.WorkerAssessmentAdvice {
+            action: "retry".clone(),
+            reason: "Run git status before retrying.".clone(),
+            suggested_direction: .None,
+        }
+        worker_recovery_publish(path5.clone(), claim5, .Some(bad)) catch { _ => assert false }
+        assert wrn_notice_state(path5.clone(), WRN_NOTICE1.clone())? == .Some("unavailable".clone())
+        assert wrn_i64_cell(path5.clone(), "SELECT advice_json IS NULL FROM worker_recovery_notices WHERE notice_id='${WRN_NOTICE1}'")? == .Some(1i64)
     }
 }

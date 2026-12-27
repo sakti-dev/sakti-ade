@@ -1,0 +1,106 @@
+namespace host_blood.toolkits.codemode
+
+priv fn waa_valid(raw: str) -> bool {
+    parse_worker_assessment_advice(raw).is_some()
+}
+
+priv fn waa_valid_tool(args_json: str) -> bool {
+    valid_worker_assessment_advice(args_json)
+}
+
+test "worker advice accepts the exact object with required nullable direction" {
+    let retry = r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":null}"#
+    match parse_worker_assessment_advice(retry) {
+        .Some(advice) => {
+            assert advice.action == "retry"
+            assert advice.reason == "Inspect the failed check."
+            assert advice.suggested_direction.is_none()
+        },
+        .None => assert false,
+    }
+    let ask = r#"{"action":"ask_user","reason":"Review the failed check.","suggested_direction":"Rerun the focused regression test."}"#
+    match validate_worker_assessment_advice(ask) {
+        .Some(advice) => {
+            assert advice.action == "ask_user"
+            assert advice.reason == "Review the failed check."
+            match advice.suggested_direction {
+                .Some(text) => assert text == "Rerun the focused regression test.",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    assert waa_valid(retry) && waa_valid_tool(ask)
+    // Leading JSON whitespace is allowed before the object boundary.
+    assert waa_valid(" \n\t${retry}")
+    assert worker_assessment_action_allowed("retry")
+    assert worker_assessment_action_allowed("ask_user")
+    assert !worker_assessment_action_allowed("pause")
+    assert !worker_assessment_action_allowed("Retry")
+}
+
+test "worker advice rejects malformed objects, duplicates, and non-string actions" {
+    assert !waa_valid(r#"{"action":"retry","action":"ask_user","reason":"Inspect the failed check.","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":{"retry":null},"reason":"Inspect the failed check.","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check."}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":null,"extra":true}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":null,"suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":false}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":123}"#)
+    assert !waa_valid(r#"["retry","Inspect the failed check.",null]"#)
+    assert !waa_valid(r#"{"action":"pause","reason":"Inspect the failed check.","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":null,"suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":12,"suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":null"} trailing"#)
+    assert !waa_valid("{")
+    // persisted raw text is capped at 32 KiB
+    let padded: str = r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":null}"#
+    for _ in 0..32768u64 { padded.push(" ") }
+    assert !waa_valid(padded)
+}
+
+test "worker advice enforces prose bounds and checks without provider startup" {
+    let reason_1024: str = ""
+    for _ in 0..1024u64 { reason_1024.push("a") }
+    let reason_1025: str = reason_1024.clone()
+    reason_1025.push("a")
+    let framed = "{\"action\":\"retry\",\"reason\":${std.json.encode(reason_1024.clone())},\"suggested_direction\":null}"
+    assert waa_valid(framed)
+    let too_long = "{\"action\":\"retry\",\"reason\":${std.json.encode(reason_1025.clone())},\"suggested_direction\":null}"
+    assert !waa_valid(too_long)
+
+    let direction_4096: str = ""
+    for _ in 0..4096u64 { direction_4096.push("a") }
+    let direction_4097: str = direction_4096.clone()
+    direction_4097.push("a")
+    let framed_direction = "{\"action\":\"ask_user\",\"reason\":\"Review the failed check.\",\"suggested_direction\":${std.json.encode(direction_4096.clone())}}"
+    assert waa_valid(framed_direction)
+    let too_long_direction = "{\"action\":\"ask_user\",\"reason\":\"Review the failed check.\",\"suggested_direction\":${std.json.encode(direction_4097.clone())}}"
+    assert !waa_valid(too_long_direction)
+
+    // Blankness uses Unicode whitespace, matching Rust str::trim.
+    let nbsp = std.text.from_scalar(160u32)
+    let blank_reason = "{\"action\":\"retry\",\"reason\":${std.json.encode(nbsp.clone())},\"suggested_direction\":null}"
+    assert !waa_valid(blank_reason)
+    assert !waa_valid(r#"{"action":"retry","reason":"   ","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":""}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":"  "}"#)
+
+    // Residual paths, controls, frames, markers and opaque tokens fail closed.
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect /tmp/out.txt","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect {frame}","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Run with \u0001 control","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Check authorization header","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Use abcdefghijklmnopqrstuvwx123456","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Use `ls` now","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Run tool; stop","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"See [link]","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Set a=b","suggested_direction":null}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Ping @team","suggested_direction":null}"#)
+    // Suggestions are prose, never commands or tool arguments.
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":"Run git status now"}"#)
+    assert !waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":"Use :npm: install"}"#)
+    assert waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":"Rerun the focused regression test."}"#)
+    // A command-like final word is allowed by Rust's peek condition.
+    assert waa_valid(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":"Next step: git"}"#)
+}

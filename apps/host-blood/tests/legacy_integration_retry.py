@@ -94,6 +94,13 @@ def run(host, probe, library, root, *, with_sibling=False):
                    (build, project, base, mission_branch, location, str(mission_tree)))
         db.execute("INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
                    (approval, build))
+        graph = {"slices": [
+            {"id": item["id"], "project_id": item["project_id"], "title": item["title"],
+             "objective": "Finish inherited work", "depends_on": item["requires"]}
+            for item in deliverables
+        ]}
+        db.execute("INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES(?,?,'ready',?)",
+                   (build, str(uuid.uuid4()), json.dumps(graph)))
         db.execute("INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required) VALUES(?,'build',1,1,0)", (build,))
         db.execute("INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode) "
                    "VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access')",
@@ -138,6 +145,8 @@ def run(host, probe, library, root, *, with_sibling=False):
     prefix = f"/v1/missions/{mission}"
     inventory = json.dumps(envelope("GET", f"{prefix}/worker-integrations")).encode()
     request = json.dumps(envelope("POST", f"{prefix}/worker-integrations/{attempt}/retry", {"request_id": retry})).encode()
+    recovery_path = f"{prefix}/work-slices/{slice_id}/attempts/{abandoned_attempt}/recovery"
+    recovery_request = json.dumps(envelope("GET", recovery_path)).encode()
     branch = f"refs/heads/sakti/blood-missions/{build}"
     with iroh_host(probe, library, database, plan_env=env) as (call, _):
         before = call(inventory)
@@ -146,6 +155,14 @@ def run(host, probe, library, root, *, with_sibling=False):
             assert db.execute("SELECT state FROM worker_recovery_notices WHERE notice_id=?", (notice,)).fetchone() == (
                 "unavailable",
             )
+        recovery = call(recovery_request)
+        assert recovery == {"status": 200, "body": {
+            "attempt_id": abandoned_attempt, "state": "unavailable", "advice": None,
+        }}, recovery
+        unknown_recovery = call(json.dumps(envelope("GET", recovery_path.replace(
+            abandoned_attempt, str(uuid.uuid4())
+        ))).encode())
+        assert unknown_recovery == {"status": 404, "body": {"code": "attempt_not_found"}}, unknown_recovery
         entries = {entry["attempt"]["attempt_id"]: entry for entry in before["body"]["integrations"]}
         entry = entries[attempt]
         assert entry["attempt"]["attempt_id"] == attempt and entry["state"] == "conflict", entry
@@ -170,6 +187,7 @@ def run(host, probe, library, root, *, with_sibling=False):
         assert git(home, "rev-parse", branch, cwd=repo) == integrated
         assert git(home, "show", f"{integrated}:worker.txt", cwd=repo) == "inherited worker result"
     with iroh_host(probe, library, database, plan_env=env) as (call, _):
+        assert call(recovery_request) == recovery
         assert call(request) == {"status": 200, "body": {"request_id": retry}}
         after = call(inventory)
         assert after["status"] == 200, after

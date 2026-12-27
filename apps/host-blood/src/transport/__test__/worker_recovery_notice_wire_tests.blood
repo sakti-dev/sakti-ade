@@ -1,0 +1,315 @@
+namespace host_blood
+
+// Focused Worker recovery notice read route tests: route matching, method and
+// query refusal, Mission/Work Slice/attempt fencing, no notice, persisted
+// advice, bounded decoding, and stale read revalidation without mutation.
+
+priv const WRNW_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WRNW_MISSION_MISSING: str = "22222222-2222-4222-8222-222222222222"
+priv const WRNW_MISSION_NO_BUILD: str = "33333333-3333-4333-8333-333333333333"
+priv const WRNW_BUILD: str = "44444444-4444-4444-8444-444444444444"
+priv const WRNW_PROJECT: str = "55555555-5555-4555-8555-555555555555"
+priv const WRNW_SLICE1: str = "slice-1"
+priv const WRNW_SLICE2: str = "slice-2"
+priv const WRNW_ATTEMPT1: str = "66666666-6666-4666-8666-666666666666"
+priv const WRNW_ATTEMPT2: str = "77777777-7777-4777-8777-777777777777"
+priv const WRNW_NOTICE: str = "88888888-8888-4888-8888-888888888888"
+priv const WRNW_PROPOSAL: str = "99999999-9999-4999-8999-999999999999"
+priv const WRNW_GRAPH_OP: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WRNW_RUN_OP: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const WRNW_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const WRNW_SELECTION: str = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}"
+priv const WRNW_ADVICE: str = "{\"action\":\"ask_user\",\"reason\":\"Review test results.\",\"suggested_direction\":null}"
+
+@derive(std.Json)
+priv struct WrnwReply {
+    pub status: u16,
+    pub body: host_blood.workers.WorkerRecoveryResult,
+}
+
+@derive(std.Json)
+priv struct WrnwErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct WrnwErrorReply {
+    pub status: u16,
+    pub body: WrnwErrorBody,
+}
+
+priv const WRNW_SCHEMA: str = """
+CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);
+CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL, brief_json TEXT NOT NULL, selection_json TEXT NOT NULL);
+CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY, spec_revision INTEGER NOT NULL, approved_revision INTEGER, build_id TEXT UNIQUE);
+CREATE TABLE mission_members(mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, project_json TEXT NOT NULL, PRIMARY KEY(mission_id,ordinal), UNIQUE(mission_id,project_id));
+CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE build_members(build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL, directory_id TEXT, path TEXT, state TEXT NOT NULL, PRIMARY KEY(build_id,project_id));
+CREATE TABLE specify_revisions(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL, source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, state TEXT NOT NULL, error_code TEXT, graph TEXT);
+CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT);
+CREATE TABLE lifecycle_rework(build_id TEXT NOT NULL, round INTEGER NOT NULL, graph_json TEXT NOT NULL, PRIMARY KEY(build_id,round));
+CREATE TABLE lifecycle_worker_attempts(attempt_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, directory_id TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, permission_mode TEXT NOT NULL, error_code TEXT);
+CREATE TABLE lifecycle_current_workers(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE lifecycle_completed_attempts(attempt_id TEXT PRIMARY KEY, result_commit TEXT NOT NULL);
+CREATE TABLE lifecycle_integrations(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, previous_mission_commit TEXT NOT NULL, mission_commit TEXT NOT NULL, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE slice_attempts(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL, branch TEXT NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE, directory_id TEXT, state TEXT NOT NULL, error_code TEXT, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE worker_control(attempt_id TEXT PRIMARY KEY, selection_json TEXT NOT NULL, intent TEXT, checkpoint TEXT, permission_id TEXT, safe INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE worker_runs(operation_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, generation INTEGER NOT NULL, dispatch TEXT NOT NULL, reaped INTEGER NOT NULL DEFAULT 0, process_group INTEGER, error_code TEXT, output TEXT NOT NULL DEFAULT '', UNIQUE(attempt_id,generation));
+CREATE TABLE worker_permissions(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, summary TEXT NOT NULL, decision TEXT, applied_by TEXT UNIQUE);
+CREATE TABLE worker_action_requests(permission_id TEXT NOT NULL, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT, disposition TEXT NOT NULL DEFAULT 'open', PRIMARY KEY(permission_id,attempt_id,operation_id,action_sha256,context_sha256,decision));
+CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT NOT NULL);
+CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
+"""
+
+priv fn wrnw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wrnw_exec_params(
+    path: str,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn wrnw_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails {
+    bsqlite.Error,
+} {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn wrnw_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+}
+
+priv fn wrnw_disable() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD_DB")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PROJECT_DB")
+}
+
+priv fn wrnw_dispatch(method: str, path: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    worker_recovery_notice_wire(method, path)
+}
+
+priv fn wrnw_path(mission: str, slice_id: str, attempt_id: str) -> str {
+    "/v1/missions/${mission}/work-slices/${slice_id}/attempts/${attempt_id}/recovery"
+}
+
+priv fn wrnw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(WRNW_SCHEMA)?
+    let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
+    let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRNW_PROJECT}\",\"markdown\":\"Appendix\"}]}"
+    let spec = "{\"mission_id\":\"${WRNW_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
+    let project = "{\"project_id\":\"${WRNW_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRNW_BASE}\"}"
+    let location = "{\"root\":\"/tmp/wrw-project\",\"common\":\"/tmp/wrw-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
+    let graph = "{\"slices\":[{\"id\":\"${WRNW_SLICE1}\",\"project_id\":\"${WRNW_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]},{\"id\":\"${WRNW_SLICE2}\",\"project_id\":\"${WRNW_PROJECT}\",\"title\":\"Check second\",\"objective\":\"Do more\",\"depends_on\":[]}]}"
+    let worker_branch = "sakti/w/${WRNW_MISSION}/${WRNW_ATTEMPT1}"
+    let builder_branch = "sakti/m/${WRNW_MISSION}/${WRNW_PROJECT}"
+    let _ = db.exec("
+INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRNW_PROJECT}','Project','/tmp/wrw-project','/tmp/wrw-project/.git');
+INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRNW_MISSION}','${WRNW_PROPOSAL}',1,'conversation-1','${brief}','${WRNW_SELECTION}');
+INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(2,'${WRNW_MISSION_NO_BUILD}','cccccccc-cccc-4ccc-8ccc-cccccccccccc',1,'conversation-2','${brief}','${WRNW_SELECTION}');
+INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${WRNW_MISSION}',0,'${WRNW_PROJECT}','${project}');
+INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('${WRNW_MISSION}',1,1,'${WRNW_BUILD}');
+INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES('${WRNW_BUILD}','${WRNW_MISSION}',1,'${spec}','ready');
+INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES('${WRNW_BUILD}','${WRNW_PROJECT}','refs/heads/main','${WRNW_BASE}','${builder_branch}','${location}','1:1','/tmp/wrw-project','ready');
+INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES('${WRNW_MISSION}',1,'leader','turn-1','${content}');
+INSERT INTO specify_approvals(mission_id,revision) VALUES('${WRNW_MISSION}',1);
+INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES('${WRNW_BUILD}','${WRNW_GRAPH_OP}','ready','${graph}');
+INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker) VALUES('${WRNW_BUILD}','build',1,2,NULL,0,NULL);
+INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRNW_ATTEMPT1}','${WRNW_BUILD}','${WRNW_SLICE1}','${WRNW_PROJECT}','${WRNW_BASE}','${worker_branch}','/tmp/wrw-attempt-1','1:1','failed',2,'full_access','dirty_worktree');
+INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${WRNW_BUILD}','${WRNW_SLICE1}','${WRNW_PROJECT}','${WRNW_ATTEMPT1}');
+INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRNW_BUILD}','${WRNW_SLICE1}','${WRNW_PROJECT}','${WRNW_ATTEMPT1}','${WRNW_BASE}','${worker_branch}','/tmp/wrw-attempt-1','1:1','prepared',NULL);
+INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRNW_ATTEMPT1}','${WRNW_SELECTION}',NULL,NULL,NULL,1);
+INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRNW_RUN_OP}','${WRNW_ATTEMPT1}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
+")?
+}
+
+priv fn wrnw_add_foreign_attempt(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let worker_branch = "sakti/w/${WRNW_MISSION}/${WRNW_ATTEMPT2}"
+    wrnw_exec(path, "
+INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRNW_ATTEMPT2}','${WRNW_BUILD}','${WRNW_SLICE2}','${WRNW_PROJECT}','${WRNW_BASE}','${worker_branch}','/tmp/wrw-attempt-2','1:1','failed',2,'full_access','dirty_worktree');
+INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRNW_BUILD}','${WRNW_SLICE2}','${WRNW_PROJECT}','${WRNW_ATTEMPT2}','${WRNW_BASE}','${worker_branch}','/tmp/wrw-attempt-2','1:1','prepared',NULL);
+")?
+}
+
+priv fn wrnw_notice(path: str, state: str, advice: Option<str>) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let value = match advice {
+        .Some(raw) => bsqlite.OwnedVal.text(raw),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    wrnw_exec_params(
+        path,
+        "INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state,advice_json)
+         VALUES(?1,?2,2,2,'dirty_worktree',?3,?4)",
+        [
+            bsqlite.OwnedVal.text(WRNW_NOTICE.clone()),
+            bsqlite.OwnedVal.text(WRNW_ATTEMPT1.clone()),
+            bsqlite.OwnedVal.text(state),
+            value,
+        ],
+    )?
+}
+
+test "worker recovery notice route matches only its exact GET path and refuses other methods and queries" {
+  provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    let path = wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)
+    assert wrnw_dispatch("POST", path.clone()) == .Some(iroh_error(405, "method_not_allowed"))
+    assert wrnw_dispatch("HEAD", path.clone()) == .Some(iroh_error(405, "method_not_allowed"))
+    assert wrnw_dispatch("GET", "${path}?force=1") == .Some(iroh_error(400, "invalid_request"))
+    assert wrnw_dispatch("GET", "/v1/missions/${WRNW_MISSION}/work-slices/${WRNW_SLICE1}/attempts/${WRNW_ATTEMPT1}/recovery/extra") is .None
+    assert wrnw_dispatch("GET", "/v1/projects") is .None
+    assert wrnw_dispatch("GET", wrnw_path("not-a-uuid", WRNW_SLICE1, WRNW_ATTEMPT1))
+        == .Some(iroh_error(400, "invalid_request"))
+    assert wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, "bad slice", WRNW_ATTEMPT1))
+        == .Some(iroh_error(400, "invalid_request"))
+    assert wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, "not-a-uuid"))
+        == .Some(iroh_error(400, "invalid_request"))
+}
+}
+
+test "worker recovery notice route fences missing and foreign identifiers and returns no notice read-only" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path.clone(), "")?
+        wrnw_seed(path.clone())?
+        wrnw_add_foreign_attempt(path.clone())?
+        wrnw_enable(path.clone())
+        defer wrnw_disable()
+
+        let missing_mission = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION_MISSING, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let missing = std.json.decode<WrnwErrorReply>(missing_mission)?
+        assert missing.status == 404
+        assert missing.body.code == "mission_not_found"
+
+        let no_build = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION_NO_BUILD, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let missing_build = std.json.decode<WrnwErrorReply>(no_build)?
+        assert missing_build.status == 404
+        assert missing_build.body.code == "work_slice_not_found"
+
+        let foreign_slice = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, "unknown-slice", WRNW_ATTEMPT1)) ?? ""
+        let slice_error = std.json.decode<WrnwErrorReply>(foreign_slice)?
+        assert slice_error.status == 404
+        assert slice_error.body.code == "work_slice_not_found"
+
+        let foreign_attempt = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT2)) ?? ""
+        let attempt_error = std.json.decode<WrnwErrorReply>(foreign_attempt)?
+        assert attempt_error.status == 404
+        assert attempt_error.body.code == "attempt_not_found"
+
+        let none_reply = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let none = std.json.decode<WrnwReply>(none_reply.clone())?
+        assert none.status == 200
+        assert none.body.attempt_id == WRNW_ATTEMPT1
+        assert none.body.state == "none"
+        assert none.body.advice is .None
+        assert none.body.assessment_attempts.len() == 0
+        assert !none_reply.contains("assessment_attempts")
+        assert !none_reply.contains("advice\":{")
+        assert wrnw_text_cell(path.clone(), "SELECT CAST(count(*) AS TEXT) FROM worker_recovery_notices")? == .Some("0".clone())
+    }
+}
+
+test "worker recovery notice route serves persisted canonical advice and leaves state unchanged" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-advice")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path.clone(), "")?
+        wrnw_seed(path.clone())?
+        wrnw_notice(path.clone(), "ready".clone(), .Some(WRNW_ADVICE.clone()))?
+        wrnw_enable(path.clone())
+        defer wrnw_disable()
+
+        let reply = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let decoded = std.json.decode<WrnwReply>(reply)?
+        assert decoded.status == 200
+        assert decoded.body.attempt_id == WRNW_ATTEMPT1
+        assert decoded.body.state == "ready"
+        let advice = decoded.body.advice ?? assert false
+        assert advice.action == "ask_user"
+        assert advice.reason == "Review test results."
+        assert advice.suggested_direction is .None
+        assert decoded.body.assessment_attempts.len() == 0
+        assert wrnw_text_cell(path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${WRNW_NOTICE}'")? == .Some("ready".clone())
+        assert wrnw_text_cell(path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${WRNW_NOTICE}'")? == .Some(WRNW_ADVICE.clone())
+    }
+}
+
+test "worker recovery notice route decodes bounded advice and reports stale notices without writing" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("worker-recovery-bounds")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path.clone(), "")?
+        wrnw_seed(path.clone())?
+        wrnw_enable(path.clone())
+        defer wrnw_disable()
+
+        let invalid = "{\"action\":\"retry\",\"reason\":\"Inspect /tmp\",\"suggested_direction\":null}"
+        wrnw_notice(path.clone(), "ready".clone(), .Some(invalid))?
+        let invalid_reply = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let invalid_error = std.json.decode<WrnwErrorReply>(invalid_reply)?
+        assert invalid_error.status == 503
+        assert invalid_error.body.code == "store_unavailable"
+        assert wrnw_text_cell(path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${WRNW_NOTICE}'")? == .Some("ready".clone())
+
+        let huge = WRNW_ADVICE.clone()
+        for _ in 0..33000u64 {
+            huge.push(" ")
+        }
+        wrnw_exec_params(
+            path.clone(),
+            "UPDATE worker_recovery_notices SET advice_json=?1 WHERE notice_id=?2",
+            [
+                bsqlite.OwnedVal.text(huge),
+                bsqlite.OwnedVal.text(WRNW_NOTICE.clone()),
+            ],
+        )?
+        let huge_reply = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let huge_error = std.json.decode<WrnwErrorReply>(huge_reply)?
+        assert huge_error.status == 503
+        assert huge_error.body.code == "store_unavailable"
+        assert wrnw_text_cell(path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${WRNW_NOTICE}'")? == .Some("ready".clone())
+
+        // A notice whose frozen phase version no longer reproduces is reported
+        // stale by the read transaction without changing the stored row.
+        wrnw_exec_params(
+            path.clone(),
+            "UPDATE worker_recovery_notices SET advice_json=?1 WHERE notice_id=?2",
+            [
+                bsqlite.OwnedVal.text(WRNW_ADVICE.clone()),
+                bsqlite.OwnedVal.text(WRNW_NOTICE.clone()),
+            ],
+        )?
+        wrnw_exec(path.clone(), "UPDATE lifecycle_state SET version=3")?
+        let stale_reply = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
+        let stale = std.json.decode<WrnwReply>(stale_reply)?
+        assert stale.status == 200
+        assert stale.body.state == "stale"
+        assert stale.body.advice is .None
+        assert wrnw_text_cell(path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${WRNW_NOTICE}'")? == .Some("ready".clone())
+    }
+}
