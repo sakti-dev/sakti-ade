@@ -28,6 +28,19 @@ def run(host, probe, library, root):
                VALUES ('fixture', 'worker', 'chat', 'turn', NULL, 'fixture.txt', ?, 0)""",
             (len(contents),),
         )
+        for state in ("reserved", "running", "interrupted", "completed"):
+            db.execute(
+                """INSERT INTO assessment_sessions
+                   (id, parent, kind, mission, seal, selection, cwd_identity, active)
+                   VALUES (?, ?, 'worker', 'mission', 'seal', '{}', '1:1', ?)""",
+                (state, f"parent-{state}", state),
+            )
+            db.execute(
+                """INSERT INTO assessment_attempts (id, session, state, partial, submission)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (state, state, state, "partial" if state == "running" else "",
+                 '{"result":true}' if state == "completed" else None),
+            )
 
     orphan = artifacts / "orphan.txt"
     staged = artifacts / ".abandoned.5.0.tmp"
@@ -52,6 +65,16 @@ def run(host, probe, library, root):
             assert get(call, f"{base}/fixture?offset=2&limit=5") == expected
             assert get(call, f"{base}/missing", 404) == {"code": "artifact_not_found"}
             assert get(call, f"{base}/fixture?limit=1&limit=2", 400) == {"code": "invalid_request"}
+            with sqlite3.connect(database) as db:
+                recovered = db.execute(
+                    "SELECT id, state, partial, submission FROM assessment_attempts ORDER BY id"
+                ).fetchall()
+            assert recovered == [
+                ("completed", "completed", "", '{"result":true}'),
+                ("interrupted", "interrupted", "", None),
+                ("reserved", "unknown", "", None),
+                ("running", "unknown", "partial", None),
+            ], recovered
 
     (artifacts / "fixture.txt").unlink()
     outside = root / "outside.txt"
@@ -59,7 +82,7 @@ def run(host, probe, library, root):
     (artifacts / "fixture.txt").symlink_to(outside)
     with iroh_host(probe, library, database, plan_env=config) as (call, _):
         assert get(call, f"{base}/fixture", 500) == {"code": "artifact_unavailable"}
-    print("Code Mode artifact Iroh passed: restart, UTF-8 slicing, and linked-file refusal")
+    print("Code Mode Iroh passed: artifact readback and Assessment restart recovery")
 
 
 if __name__ == "__main__":

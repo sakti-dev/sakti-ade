@@ -98,6 +98,11 @@ cases. Older entries below preserve the results of each wave.
 ## Project-to-Plan integration
 
   The configured web-fetch follow-up matches Rust's discovery copy and
+- Assessment startup reconciliation matches the Rust startup transition.
+  `toolkit_artifacts.py` ran against a rebuilt Blood Host with an inherited
+  Rust database and two Iroh restarts. Reserved and running attempts
+  became unknown. Partial text, completed submissions and interrupted
+  rows survived both restarts. The Blood package check and build passed.
   single-Project declaration flag. The expanded fixture checks discovery,
   invocation, UTF-8 clipping and Iroh overflow readback after restart,
   while retaining the read-only assertions. Python syntax validation,

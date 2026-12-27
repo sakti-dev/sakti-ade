@@ -124,6 +124,8 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     the assignment and attempt journal before exposing assessment
     candidates so parent approval, evidence, and selected runtime can
     be rechecked together.
+    Startup reconciliation is verified over Iroh for inherited `reserved`
+    and `running` attempts, preserving terminal rows and durable evidence.
 - [ ] Production provider adapters, installation/probe, managed
   credentials and native session recovery. Verify fake-provider
   startup and persistence before requiring any external credentials.

@@ -101,6 +101,16 @@ priv fn durable_open(path: str, writable: bool) -> bsqlite.Database needs {
     }
 }
 
+/// A restarted Host cannot know whether an unsettled Assessment turn ran.
+/// Keep its evidence and reserve resumability for proven interruption.
+pub fn recover_assessment_attempts(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+    let db = durable_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("UPDATE assessment_attempts SET state='unknown' WHERE state IN ('reserved','running')") catch {
+        error => fail durable_db_error(error),
+    }
+}
+
 /// Admit one running receipt and allocate its turn ordinal inside the writer
 /// transaction, matching Rust `admit_run` and `next_run_ordinal.sql`.
 pub fn admit_durable_run(
