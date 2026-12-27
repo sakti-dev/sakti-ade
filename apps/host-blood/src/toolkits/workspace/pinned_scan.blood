@@ -291,14 +291,15 @@ pub fn pinned_scan_grep(
                     }
                     .Some(values)
                 }
-                used += snippet.len() + row.name.len() + 64u64
-                hits.push(ScanHit {
+                let hit = ScanHit {
                     path: row.name.clone(),
                     line: index + 1u64,
                     text: snippet,
                     before: before,
                     after: after,
-                })
+                }
+                used += scan_grep_hit_bytes(hit)
+                hits.push(hit)
             }
             index += 1u64
         }

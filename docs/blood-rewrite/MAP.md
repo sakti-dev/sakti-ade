@@ -161,8 +161,10 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     search limits are exhausted.
     Worker scan covers Full Access and Restricted modes, including exact
     registered Project names and foreign-selector refusal over Iroh.
-    Compare remaining Rust path rules and argument defaults. Finish regex
-    engine limits, Unicode tables, repeat behavior, and truncation parity.
+    Compare remaining Rust path rules, argument defaults and regex engine
+    ceilings. Live and pinned grep share serialized-row budgets and UTF-8
+    clipping. Iroh covers verbose comments with case-insensitive matching
+    for Worker and Verify, and focused tests cover Unicode and repeats.
     Keep verified Full Access Worker Git evidence. Compare remaining role
     grants and concrete Rust argument and reply differences.
     `web_fetch` has bounded transport and overflow

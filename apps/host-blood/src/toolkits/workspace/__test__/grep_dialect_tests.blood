@@ -15,6 +15,8 @@ test "grep dialect: rejects Rust lookaround and numeric backreferences" {
         "(?=x)", "(?!x)", "(?<=x)", "(?<!x)",
         "(?x)(?! x)",
         "(a)\\1", "\\0", "[\\0]", "[\\1]",
+        "\\p{^Greek}", "\\P{^Greek}", "[\\p{^Greek}]",
+        "(?x)\\p{ ^Greek}", "(?x)\\p{# comment\n^Greek}",
         "(?x)# comment\n(?=x)",
     ]
     for pattern in refused.view_of() {
@@ -46,4 +48,38 @@ test "grep dialect: preserves escapes classes verbose comments flags and stacked
         assert !grep_rust_dialect_refused(pattern.clone())
         assert gd_matcher_ok(pattern.clone(), false, false)
     }
+}
+
+test "grep dialect: case-insensitive matching keeps trailing verbose comments valid" {
+    let matcher = scan_grep_matcher("(?x)foo # trailing comment", false, true)?
+    assert regex.is_match(matcher, "FOO")
+    let sensitive = scan_grep_matcher("(?x)foo # trailing comment", false, false)?
+    assert regex.is_match(sensitive, "foo")
+    assert !regex.is_match(sensitive, "FOO")
+}
+
+test "grep parity: Unicode folding and bounded repeats match the Rust matcher" {
+    let matcher = scan_grep_matcher("\\bcafé\\b", false, true)?
+    assert regex.is_match(matcher, "CAFÉ!")
+    assert regex.is_match(matcher, "café!")
+    assert !regex.is_match(matcher, "cafés!")
+
+    let folded = scan_grep_matcher("(?i)k{2}", false, false)?
+    assert regex.is_match(folded, "KK")
+    assert regex.is_match(folded, "KK")
+    assert !regex.is_match(folded, "K")
+
+    let bounded = scan_grep_matcher("^é{2,3}$", false, false)?
+    assert regex.is_match(bounded, "ééé")
+    assert !regex.is_match(bounded, "éééé")
+
+    let large = scan_grep_matcher("^a{1,4097}$", false, false)?
+    assert regex.is_match(large, "aaa")
+    assert !regex.is_match(large, "")
+
+    let stacked = scan_grep_matcher("^a{2,3}{2}$", false, false)?
+    assert regex.is_match(stacked, "aaaaaa")
+    assert regex.is_match(stacked, "aaaa")
+    assert !regex.is_match(stacked, "aaa")
+    assert !regex.is_match(stacked, "aaaaaaa")
 }

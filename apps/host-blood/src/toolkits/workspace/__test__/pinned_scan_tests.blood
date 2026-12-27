@@ -359,3 +359,97 @@ test "pinned scan ls, find and grep match the committed tree ordering, bounds an
         assert grep_symlink is .Err(.Forbidden)
     }
 }
+
+test "pinned scan grep budget and UTF-8 clipping match the live scan" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("sakti-pinned-scan-grep")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let _ = pn_setup_repo(repo.clone())?
+
+        let line = "hit"
+        line.push(std.text.repeat("x", 4093u64))
+        let body = ""
+        for _i in 0..300u64 {
+            body.push(line.clone())
+            body.push("\n")
+        }
+        pn_write(repo.clone(), "budget.txt", body)?
+
+        let before = std.text.repeat("p", 4094u64)
+        before.push("é")
+        let before_line = before.clone()
+        before_line.push("tailB")
+        let match_line = "hit"
+        match_line.push(std.text.repeat("m", 4092u64))
+        match_line.push("é")
+        match_line.push("tailA")
+        let after = "after"
+        after.push(std.text.repeat("q", 4089u64))
+        after.push("é")
+        let after_line = after.clone()
+        after_line.push("tailC")
+        let unicode = before_line.clone()
+        unicode.push("\n")
+        unicode.push(match_line.clone())
+        unicode.push("\n")
+        unicode.push(after_line.clone())
+        unicode.push("\n")
+        pn_write(repo.clone(), "unicode.txt", unicode)?
+
+        pn_git(repo.clone(), ["add", "budget.txt", "unicode.txt"])?
+        pn_git(repo.clone(), ["commit", "--quiet", "-m", "scan parity"])?
+        let pin = pn_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let view = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .Some(pin.clone()),
+        }
+
+        let plain = pinned_scan_grep(
+            view, "budget.txt", "^hit", .None, false, false, .None, .Some(1_000u64),
+        )?
+        assert plain.truncated
+        assert plain.total_shown == 254u64
+        assert plain.matches.len() == 254u64
+        assert plain.matches[253u64].line == 254u64
+
+        let contextual = pinned_scan_grep(
+            view, "budget.txt", "^hit", .None, false, false, .Some(1u64), .Some(1_000u64),
+        )?
+        assert contextual.truncated
+        assert contextual.total_shown == 86u64
+        assert contextual.matches.len() == 86u64
+        assert contextual.matches[85u64].line == 86u64
+
+        let clipped = pinned_scan_grep(
+            view, "unicode.txt", "^hit", .None, false, false, .Some(1u64), .None,
+        )?
+        assert clipped.total_shown == 1u64
+        let hit = clipped.matches[0u64]
+        assert hit.line == 2u64
+        let expected = "hit"
+        expected.push(std.text.repeat("m", 4092u64))
+        assert hit.text == expected
+        assert hit.text.len() == 4095u64
+        match hit.before {
+            .Some(values) => {
+                assert values.len() == 1u64
+                assert values[0u64] == before
+                assert values[0u64].len() == 4096u64
+            }
+            .None => assert false,
+        }
+        match hit.after {
+            .Some(values) => {
+                assert values.len() == 1u64
+                assert values[0u64] == after
+                assert values[0u64].len() == 4096u64
+            }
+            .None => assert false,
+        }
+    }
+}

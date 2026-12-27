@@ -634,3 +634,132 @@ test "scan: grep matches Rust regex, flag, literal, invalid and paging contracts
         }
     }
 }
+
+test "scan: grep clips UTF-8 snippets and context at the Rust byte cap" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-snippet")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "a")
+        let b = std.path.join(root.clone(), "b")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+
+        let before = std.text.repeat("p", 4094u64)
+        before.push("é")
+        let before_line = before.clone()
+        before_line.push("tailB")
+        let match_line = "hit"
+        match_line.push(std.text.repeat("m", 4092u64))
+        match_line.push("é")
+        match_line.push("tailA")
+        let after = "after"
+        after.push(std.text.repeat("q", 4089u64))
+        after.push("é")
+        let after_line = after.clone()
+        after_line.push("tailC")
+        let body = before_line.clone()
+        body.push("\n")
+        body.push(match_line.clone())
+        body.push("\n")
+        body.push(after_line.clone())
+        body.push("\n")
+        sc_write(a.clone(), "snippet.txt", body)?
+
+        let scan_scope = sc_scope(SC_ATTEMPT)
+        let result = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "snippet.txt", "^hit", .None,
+                false, false, .Some(1u64), .None,
+            )
+        }
+        match result {
+            .Ok(hits) => {
+                assert hits.total_shown == 1u64
+                let hit = hits.matches[0u64]
+                assert hit.line == 2u64
+                let expected = "hit"
+                expected.push(std.text.repeat("m", 4092u64))
+                assert hit.text == expected
+                assert hit.text.len() == 4095u64
+                match hit.before {
+                    .Some(values) => {
+                        assert values.len() == 1u64
+                        assert values[0u64] == before
+                        assert values[0u64].len() == 4096u64
+                    }
+                    .None => assert false,
+                }
+                match hit.after {
+                    .Some(values) => {
+                        assert values.len() == 1u64
+                        assert values[0u64] == after
+                        assert values[0u64].len() == 4096u64
+                    }
+                    .None => assert false,
+                }
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "scan: grep match budget counts exact serialized row bytes with context" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-budget")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "a")
+        let b = std.path.join(root.clone(), "b")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+
+        let line = "hit"
+        line.push(std.text.repeat("x", 4093u64))
+        let body = ""
+        for _i in 0..300u64 {
+            body.push(line.clone())
+            body.push("\n")
+        }
+        sc_write(a.clone(), "budget.txt", body)?
+
+        let scan_scope = sc_scope(SC_ATTEMPT)
+        let plain = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "budget.txt", "^hit", .None,
+                false, false, .None, .Some(1_000u64),
+            )
+        }
+        match plain {
+            .Ok(result) => {
+                assert result.truncated
+                assert result.total_shown == 254u64
+                assert result.matches.len() == 254u64
+                assert result.matches[253u64].line == 254u64
+            }
+            .Err(_) => assert false,
+        }
+
+        let contextual = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "budget.txt", "^hit", .None,
+                false, false, .Some(1u64), .Some(1_000u64),
+            )
+        }
+        match contextual {
+            .Ok(result) => {
+                assert result.truncated
+                assert result.total_shown == 86u64
+                assert result.matches.len() == 86u64
+                assert result.matches[85u64].line == 86u64
+            }
+            .Err(_) => assert false,
+        }
+    }
+}

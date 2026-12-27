@@ -501,7 +501,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
                         before: before,
                         after: after,
                     }
-                    used += std.json.encode(hit.clone()).len()
+                    used += scan_grep_hit_bytes(hit)
                     hits.push(hit)
                 }
                 index += 1u64
@@ -646,6 +646,11 @@ priv fn scan_snippet(line: str) -> str {
     }
     let end = line.floor_char_boundary(SCAN_SNIPPET_BYTES)
     line[0..end].clone()
+}
+
+/// Rust adds the exact serialized JSON row length to the grep match budget.
+priv fn scan_grep_hit_bytes(hit: ScanHit) -> u64 {
+    std.json.encode(hit.clone()).len()
 }
 
 priv fn scan_text_order(left: str, right: str) -> Ordering {
@@ -1088,7 +1093,14 @@ priv fn scan_grep_matcher(pattern: str, literal: bool, ignore_case: bool) -> reg
     if grep_rust_dialect_refused(raw_pattern) {
         fail .InvalidPath
     }
-    let effective: str = if ignore_case { "(?i:${raw_pattern})" } else { raw_pattern }
+    // A prefix flag keeps a trailing `(?x)` comment from swallowing a wrapper `)`.
+    let effective: str = if ignore_case {
+        let scoped = "(?i)"
+        scoped.push(raw_pattern)
+        scoped
+    } else {
+        raw_pattern
+    }
     regex.Matcher.compile(effective, regex.CompileOptions { budget: .Runtime }) catch {
         _ => fail .InvalidPath,
     }

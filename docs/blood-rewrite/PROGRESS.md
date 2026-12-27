@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Workspace grep shares exact serialized-row budgets between live and
+  pinned scans. Fourteen focused grep/scan tests cover contextual budgets,
+  UTF-8 clipping, Unicode, repeats and Rust-incompatible syntax. The
+  isolated package check, library build and `plan_to_delivery.py --toolkits`
+  passed. Fake ACP verified the trailing verbose comment with ignore-case
+  in both Worker and Verify after correcting the fixture's regex. Engine
+  ceilings and other scan path/default differences remain open.
+
 - Bash spool settlement seals the pinned descriptor to owner-read `0400`.
   The isolated package check, all eight `bash_output_tests.blood` cases,
   library build, and `plan_to_delivery.py --toolkits` passed. The live
