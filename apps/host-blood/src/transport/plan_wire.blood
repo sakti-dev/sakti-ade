@@ -183,6 +183,7 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             let _ = host_blood.toolkits.codemode.interrupt_durable_runs(path, host_blood.plan.now_ms()) ?? return -19
             let _ = host_blood.toolkits.subagents.recover_children(path, host_blood.plan.now_ms()) ?? return -20
             host_blood.toolkits.codemode.recover_assessment_attempts(path) ?? return -21
+            host_blood.workers.worker_recovery_restart(path) ?? return -22
             match host_blood.toolkits.codemode.artifacts_data_root() {
                 .Some(root) => provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root) } {
                     host_blood.toolkits.codemode.BashOutputStore.recover() ?? return -18

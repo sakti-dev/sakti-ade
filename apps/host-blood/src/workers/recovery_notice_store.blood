@@ -1,0 +1,824 @@
+namespace host_blood.workers
+
+/// Durable Worker recovery notice storage. Mirrors the Rust recovery store:
+/// scan only authorized failed attempts with owner evidence, claim at most one
+/// queued notice under an IMMEDIATE transaction with full revalidation, and
+/// park abandoned dispatches once at startup.
+@derive(Copy, Eq)
+pub enum WorkerRecoveryError {
+    StoreUnavailable,
+}
+
+/// Bounded keyset page cursor: `after` is compared with the current Worker
+/// attempt id. Returns the last candidate attempt id when a page had rows.
+pub fn worker_recovery_scan(
+    db_path: str,
+    after: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkerRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let result = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<str> {
+        let rows = tx.query_params(
+            "SELECT b.mission_id,w.build_id,b.revision,w.slice_id,w.project_id,w.attempt_id,
+                    w.version,s.version
+             FROM lifecycle_current_workers x
+             JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+             JOIN lifecycle_state s USING(build_id)
+             JOIN build_authorizations b USING(build_id)
+             WHERE w.attempt_id>?1 AND w.state IN ('failed','needs_attention')
+               AND w.error_code IN ('dirty_worktree','reply_too_large','protocol_error')
+               AND s.phase='build' AND s.resume_required=0
+               AND NOT EXISTS (SELECT 1 FROM worker_recovery_notices n WHERE n.attempt_id=w.attempt_id)
+             ORDER BY w.attempt_id LIMIT 16",
+            [bsqlite.OwnedVal.text(after.clone())],
+        )?
+        let cursor: Option<str> = .None
+        for ordinal in 0..rows.len() {
+            let mission = rn_text(rows, ordinal, 0u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            let build = rn_text(rows, ordinal, 1u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            let revision_raw = rn_i64(rows, ordinal, 2u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            if revision_raw < 0i64 || revision_raw > 4294967295i64 {
+                fail WorkerRecoveryError.StoreUnavailable
+            }
+            let slice_id = rn_text(rows, ordinal, 3u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            let project_id = rn_text(rows, ordinal, 4u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            let attempt_id = rn_text(rows, ordinal, 5u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            let worker_version = rn_i64(rows, ordinal, 6u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            let phase_version = rn_i64(rows, ordinal, 7u64) ?? fail WorkerRecoveryError.StoreUnavailable
+            cursor = .Some(attempt_id.clone())
+            let evidence = rn_evidence(
+                mut tx,
+                mission,
+                build,
+                revision_raw.to_u32(),
+                slice_id,
+                project_id,
+                attempt_id.clone(),
+            )?
+            if evidence is .Some(error_code) {
+                let notice_id = std.Uuid.text(std.Uuid.v4() ?? fail WorkerRecoveryError.StoreUnavailable)
+                let _ = tx.exec_params(
+                    "INSERT INTO worker_recovery_notices
+                        (notice_id,attempt_id,worker_version,phase_version,error_code,state)
+                     VALUES(?1,?2,?3,?4,?5,'queued') ON CONFLICT(attempt_id) DO NOTHING",
+                    [
+                        bsqlite.OwnedVal.text(notice_id),
+                        bsqlite.OwnedVal.text(attempt_id),
+                        bsqlite.OwnedVal.Int(worker_version),
+                        bsqlite.OwnedVal.Int(phase_version),
+                        bsqlite.OwnedVal.text(error_code),
+                    ],
+                )?
+            }
+        }
+        cursor
+    }) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    result
+}
+
+/// Claim at most one queued notice. The candidate's frozen authority is
+/// revalidated inside this IMMEDIATE transaction; an invalid candidate is
+/// parked as `stale`, and only an exact live notice becomes `dispatching`.
+/// Return the canonical notice id expected by the reservation producer.
+pub fn worker_recovery_claim(
+    db_path: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let result = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<str> {
+        let rows = tx.query_params(
+            "SELECT n.notice_id FROM worker_recovery_notices n
+             JOIN lifecycle_worker_attempts w USING(attempt_id)
+             LEFT JOIN lifecycle_state s USING(build_id)
+             WHERE n.state='queued' AND coalesce(s.resume_required,0)=0 ORDER BY n.seq LIMIT 1",
+            [],
+        )?
+        if rows.is_empty() {
+            return .None
+        }
+        let notice_id = rn_text(rows, 0u64, 0u64) ?? fail WorkerRecoveryError.StoreUnavailable
+        let valid = rn_current(mut tx, notice_id.clone())?
+        let state = if valid { "dispatching".clone() } else { "stale".clone() }
+        let changed = tx.exec_params(
+            "UPDATE worker_recovery_notices SET state=?1 WHERE notice_id=?2 AND state='queued'",
+            [
+                bsqlite.OwnedVal.text(state),
+                bsqlite.OwnedVal.text(notice_id.clone()),
+            ],
+        )?
+        if changed != 1i64 {
+            fail WorkerRecoveryError.StoreUnavailable
+        }
+        if valid { .Some(notice_id) } else { .None }
+    }) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    result
+}
+
+/// Park notices abandoned in `dispatching` by an earlier Host process. The
+/// startup owner calls this exactly once under the Host process lock.
+pub fn worker_recovery_restart(
+    db_path: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let result = db.exec(WORKER_RECOVERY_PARK_DISPATCHES_SQL) catch {
+        _ => fail WorkerRecoveryError.StoreUnavailable,
+    }
+    let _ = result
+}
+
+// --- Current claim revalidation ---------------------------------------------
+
+priv fn rn_current(
+    mut tx: bsqlite.Database,
+    notice: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !rn_canonical_uuid(notice.clone()) {
+        return false
+    }
+    let rows = tx.query_params(
+        "SELECT b.mission_id,w.build_id,b.revision,w.slice_id,w.project_id,w.attempt_id,
+                n.worker_version,n.phase_version,r.operation_id,w.state,r.dispatch,
+                a.base_commit,a.branch,a.path,a.directory_id,r.process_group,w.permission_mode,s.round
+         FROM worker_recovery_notices n
+         JOIN lifecycle_worker_attempts w USING(attempt_id)
+         JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id)
+         JOIN build_authorizations b USING(build_id)
+         JOIN lifecycle_state s USING(build_id)
+         JOIN worker_runs r USING(attempt_id)
+         WHERE n.notice_id=?1 AND n.worker_version=w.version AND n.phase_version=s.version
+           AND n.error_code=w.error_code AND r.generation=w.version-1",
+        [bsqlite.OwnedVal.text(notice)],
+    )?
+    if rows.is_empty() {
+        return false
+    }
+    let mission = rn_text(rows, 0u64, 0u64) ?? return false
+    let build = rn_text(rows, 0u64, 1u64) ?? return false
+    let revision_raw = rn_i64(rows, 0u64, 2u64) ?? return false
+    if revision_raw < 0i64 || revision_raw > 4294967295i64 {
+        return false
+    }
+    let slice_id = rn_text(rows, 0u64, 3u64) ?? return false
+    let project_id = rn_text(rows, 0u64, 4u64) ?? return false
+    let attempt_id = rn_text(rows, 0u64, 5u64) ?? return false
+    match rn_evidence(
+        mut tx,
+        mission,
+        build,
+        revision_raw.to_u32(),
+        slice_id,
+        project_id,
+        attempt_id,
+    )? {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// --- Evidence and authorization ---------------------------------------------
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RnGraphSlice {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub objective: str,
+    pub depends_on: Vec<str>,
+    pub worker: Option<host_blood.agents.Configuration> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RnGraph {
+    pub slices: Vec<RnGraphSlice>,
+}
+
+@derive(std.Json)
+priv struct RnProjectJson {
+    pub project_id: str,
+    pub base_branch: str,
+}
+
+@derive(std.Json)
+priv struct RnLocation {
+    pub root: str,
+    pub common: str,
+}
+
+priv fn rn_evidence(
+    mut tx: bsqlite.Database,
+    mission: str,
+    build: str,
+    spec_revision: u32,
+    slice_id: str,
+    project_id: str,
+    attempt_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !rn_canonical_uuid(attempt_id.clone()) {
+        return .None
+    }
+    if !rn_authorized(mut tx, mission.clone(), build.clone(), spec_revision)? {
+        return .None
+    }
+    let graph_rows = tx.query_params(
+        "SELECT b.build_id,g.state,g.graph FROM mission_approvals a
+         JOIN build_authorizations b USING(mission_id)
+         LEFT JOIN slice_generations g USING(build_id) WHERE a.mission_id=?1",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    )?
+    if graph_rows.is_empty() {
+        return .None
+    }
+    let graph_build = rn_text(graph_rows, 0u64, 0u64) ?? return .None
+    if graph_build != build {
+        return .None
+    }
+    let state = rn_text(graph_rows, 0u64, 1u64) ?? return .None
+    let graph_raw = rn_text(graph_rows, 0u64, 2u64) ?? return .None
+    if state != "ready" {
+        return .None
+    }
+    if graph_raw.len() > 32768u64 {
+        return .None
+    }
+    let graph = std.json.decode<RnGraph>(graph_raw.clone()) ?? return .None
+    if !rn_valid_graph(graph.clone(), graph_raw.len()) {
+        return .None
+    }
+    let target: Option<RnGraphSlice> = .None
+    for slice in graph.slices.view_of() {
+        if slice.id == slice_id && slice.project_id == project_id {
+            target = .Some(slice.clone())
+        }
+    }
+    let .Some(declaration) = target else { return .None }
+    if !rn_plain(declaration.title.clone()) {
+        return .None
+    }
+    for dependency in declaration.depends_on.view_of() {
+        if !rn_plain(dependency.clone()) {
+            return .None
+        }
+        let done = tx.query_params(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+             JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
+             JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+             WHERE build_id=?1 AND slice_id=?2 AND state='completed')",
+            [
+                bsqlite.OwnedVal.text(build.clone()),
+                bsqlite.OwnedVal.text(dependency.clone()),
+            ],
+        )?
+        if done.is_empty() || rn_i64(done, 0u64, 0u64) != .Some(1i64) {
+            return .None
+        }
+    }
+
+    let rows = tx.query_params(
+        "SELECT w.error_code,k.selection_json,r.operation_id,r.generation
+         FROM lifecycle_worker_attempts w
+         JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
+         JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
+         JOIN lifecycle_state s USING(build_id)
+         JOIN worker_control k USING(attempt_id)
+         JOIN worker_runs r USING(attempt_id)
+         WHERE w.build_id=?1 AND w.slice_id=?2 AND w.attempt_id=?3 AND w.project_id=?4
+           AND w.state IN ('failed','needs_attention') AND a.state='prepared'
+           AND w.error_code IN ('dirty_worktree','reply_too_large','protocol_error')
+           AND r.error_code=w.error_code AND r.generation=w.version-1 AND r.reaped=1
+           AND ((r.dispatch='dispatched' AND r.process_group IS NOT NULL)
+                OR (r.dispatch='not_dispatched' AND k.safe=1 AND r.output=''))
+           AND s.phase='build' AND s.resume_required=0 AND s.blocker IS NULL AND s.review_id IS NULL
+           AND k.intent IS NULL AND k.checkpoint IS NULL AND k.permission_id IS NULL",
+        [
+            bsqlite.OwnedVal.text(build.clone()),
+            bsqlite.OwnedVal.text(slice_id.clone()),
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.text(project_id),
+        ],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let error_code = rn_text(rows, 0u64, 0u64) ?? return .None
+    if !worker_recovery_error_eligible(error_code.clone()) {
+        return .None
+    }
+    let frozen = rn_text(rows, 0u64, 1u64) ?? return .None
+    let operation = rn_text(rows, 0u64, 2u64) ?? return .None
+    let generation = rn_i64(rows, 0u64, 3u64) ?? return .None
+    if !rn_canonical_uuid(operation.clone()) {
+        return .None
+    }
+    let newer = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM worker_runs z WHERE z.attempt_id=?1
+           AND (z.generation>?2 OR z.reaped=0 OR z.dispatch='unknown'))",
+        [
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.Int(generation),
+        ],
+    )?
+    if rn_i64(newer, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let completed = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_completed_attempts c WHERE c.attempt_id=?1)",
+        [bsqlite.OwnedVal.text(attempt_id.clone())],
+    )?
+    if rn_i64(completed, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let integrated = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=?1 AND i.slice_id=?2)",
+        [
+            bsqlite.OwnedVal.text(build.clone()),
+            bsqlite.OwnedVal.text(slice_id.clone()),
+        ],
+    )?
+    if rn_i64(integrated, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let permission = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM worker_permissions p WHERE p.attempt_id=?1
+           AND (p.decision IS NULL OR p.applied_by IS NULL OR p.applied_by=?2))",
+        [
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.text(operation.clone()),
+        ],
+    )?
+    if rn_i64(permission, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let unclaimed = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+           WHERE p.attempt_id=?1 AND p.disposition!='claimed')",
+        [bsqlite.OwnedVal.text(attempt_id.clone())],
+    )?
+    if rn_i64(unclaimed, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let missing_receipt = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+           LEFT JOIN worker_action_receipts t USING(permission_id,attempt_id,operation_id)
+           WHERE p.attempt_id=?1 AND t.decision IS NULL)",
+        [bsqlite.OwnedVal.text(attempt_id.clone())],
+    )?
+    if rn_i64(missing_receipt, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let allowed_receipt = tx.query_params(
+        "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+           JOIN worker_action_receipts t USING(permission_id,attempt_id,operation_id)
+           WHERE p.attempt_id=?1 AND p.operation_id=?2 AND t.decision='allow')",
+        [
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.text(operation.clone()),
+        ],
+    )?
+    if rn_i64(allowed_receipt, 0u64, 0u64) != .Some(0i64) {
+        return .None
+    }
+    let approved_rows = tx.query_params(
+        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    )?
+    if approved_rows.is_empty() {
+        return .None
+    }
+    let approved_raw = rn_text(approved_rows, 0u64, 0u64) ?? return .None
+    let leader = std.json.decode<host_blood.agents.Selection>(approved_raw.clone()) ?? return .None
+    if declaration.worker.is_none() && frozen != approved_raw {
+        return .None
+    }
+    let frozen_selection = std.json.decode<host_blood.agents.Selection>(frozen.clone()) ?? return .None
+    let resolved = match declaration.worker.clone() {
+        .Some(configuration) => host_blood.agents.Selection {
+            configuration: configuration,
+            profile_id: .None,
+        },
+        .None => leader,
+    }
+    if frozen_selection != resolved {
+        return .None
+    }
+    .Some(error_code)
+}
+
+priv fn rn_authorized(
+    mut tx: bsqlite.Database,
+    mission: str,
+    build: str,
+    spec_revision: u32,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !rn_canonical_uuid(mission.clone()) || !rn_canonical_uuid(build.clone()) {
+        return false
+    }
+    let ledger = tx.query_params(
+        "SELECT b.mission_id,b.revision,b.specification FROM build_authorizations b
+         JOIN mission_delivery_gate d USING(mission_id,build_id)
+         WHERE b.build_id=?1 AND b.state='ready' AND d.approved_revision=b.revision
+           AND d.spec_revision=b.revision
+           AND NOT EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=b.build_id AND m.state!='ready')
+           AND (SELECT count(*) FROM build_members m WHERE m.build_id=b.build_id) =
+               (SELECT count(*) FROM mission_members m WHERE m.mission_id=b.mission_id)",
+        [bsqlite.OwnedVal.text(build.clone())],
+    )?
+    if ledger.is_empty() {
+        return false
+    }
+    let ledger_mission = rn_text(ledger, 0u64, 0u64) ?? return false
+    let revision_raw = rn_i64(ledger, 0u64, 1u64) ?? return false
+    if revision_raw < 0i64 || revision_raw > 4294967295i64 {
+        return false
+    }
+    let specification = rn_text(ledger, 0u64, 2u64) ?? return false
+    if ledger_mission != mission || revision_raw.to_u32() != spec_revision {
+        return false
+    }
+    let members = tx.query_params(
+        "SELECT m.project_id,m.base_branch,m.base_commit,m.branch,m.location,m.path,m.directory_id,
+                a.project_id IS NOT NULL
+         FROM build_members m LEFT JOIN mission_members a ON a.mission_id=?1 AND a.project_id=m.project_id
+         WHERE m.build_id=?2 ORDER BY m.project_id",
+        [
+            bsqlite.OwnedVal.text(mission.clone()),
+            bsqlite.OwnedVal.text(build.clone()),
+        ],
+    )?
+    if members.is_empty() || members.len() > 8u64 {
+        return false
+    }
+    for i in 0..members.len() {
+        let id = rn_text(members, i, 0u64) ?? return false
+        let base_branch = rn_text(members, i, 1u64) ?? return false
+        let base_commit = rn_text(members, i, 2u64) ?? return false
+        let branch = rn_text(members, i, 3u64) ?? return false
+        let location = rn_text(members, i, 4u64) ?? return false
+        let path = rn_text(members, i, 5u64) ?? return false
+        let directory = rn_text(members, i, 6u64) ?? return false
+        let present = rn_i64(members, i, 7u64) ?? return false
+        if present == 0i64 {
+            return false
+        }
+        if !rn_canonical_uuid(id.clone()) || !rn_oid(base_commit.clone()) || !rn_branch(base_branch.clone()) {
+            return false
+        }
+        if branch != "sakti/m/${mission}/${id}" {
+            return false
+        }
+        if location.len() == 0u64 || path.len() == 0u64 || directory.len() == 0u64 {
+            return false
+        }
+        let project_rows = tx.query_params(
+            "SELECT m.project_json,p.root_path,p.common_dir FROM mission_members m
+             JOIN projects p USING(project_id) WHERE m.mission_id=?1 AND m.project_id=?2",
+            [
+                bsqlite.OwnedVal.text(mission.clone()),
+                bsqlite.OwnedVal.text(id.clone()),
+            ],
+        )?
+        if project_rows.is_empty() {
+            return false
+        }
+        let project_raw = rn_text(project_rows, 0u64, 0u64) ?? return false
+        let root = rn_text(project_rows, 0u64, 1u64) ?? return false
+        let common = rn_text(project_rows, 0u64, 2u64) ?? return false
+        let project = std.json.decode<RnProjectJson>(project_raw) ?? return false
+        let parsed_location = std.json.decode<RnLocation>(location) ?? return false
+        if project.project_id != id || project.base_branch != base_branch {
+            return false
+        }
+        if parsed_location.root != root || parsed_location.common != common {
+            return false
+        }
+    }
+    let spec_rows = tx.query_params(
+        "SELECT r.origin,r.source_turn_id,r.content FROM specify_revisions r
+         JOIN specify_approvals p USING(mission_id,revision)
+         WHERE r.mission_id=?1 AND r.revision=?2",
+        [
+            bsqlite.OwnedVal.text(mission.clone()),
+            bsqlite.OwnedVal.Int(spec_revision.to_i64()),
+        ],
+    )?
+    if spec_rows.is_empty() {
+        return false
+    }
+    let origin = rn_text(spec_rows, 0u64, 0u64) ?? return false
+    let source_turn = rn_optional_text(spec_rows, 0u64, 1u64)
+    let content_raw = rn_text(spec_rows, 0u64, 2u64) ?? return false
+    let specification_value = std.json.decode<host_blood.missions.specify.ReferenceRevision>(specification) ?? return false
+    if specification_value.mission_id != mission {
+        return false
+    }
+    if specification_value.revision != spec_revision.to_u64() {
+        return false
+    }
+    if specification_value.origin != origin {
+        return false
+    }
+    if specification_value.source_turn_id != source_turn {
+        return false
+    }
+    let content_value = std.json.decode<host_blood.missions.specify.ReferenceContent>(content_raw) ?? return false
+    if std.json.encode(specification_value.content) != std.json.encode(content_value) {
+        return false
+    }
+    true
+}
+
+// --- Persisted predicates and graph shape -----------------------------------
+
+priv fn rn_valid_graph(graph: RnGraph, raw_len: u64) -> bool {
+    if raw_len > 32768u64 {
+        return false
+    }
+    if graph.slices.is_empty() || graph.slices.len() > 64u64 {
+        return false
+    }
+    for slice in graph.slices.view_of() {
+        if slice.id.is_empty() || slice.id.len() > 64u64 {
+            return false
+        }
+        for i in 0..slice.id.len() {
+            let byte = slice.id.byte(i)
+            let alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            let digit = byte >= '0' && byte <= '9'
+            if !alpha && !digit && byte != '_' && byte != '-' {
+                return false
+            }
+        }
+        if slice.title.trim().is_empty() || slice.title.len() > 128u64 {
+            return false
+        }
+        if slice.objective.trim().is_empty() || slice.objective.len() > 2048u64 {
+            return false
+        }
+        if slice.depends_on.len() > 32u64 {
+            return false
+        }
+        match slice.worker.clone() {
+            .Some(worker) => {
+                if !rn_valid_worker(worker) {
+                    return false
+                }
+            },
+            .None => (),
+        }
+    }
+    for i in 0..graph.slices.len() {
+        for j in (i + 1u64)..graph.slices.len() {
+            if graph.slices[i].id == graph.slices[j].id {
+                return false
+            }
+        }
+    }
+    let completed: Vec<str> = []
+    for _ in 0..graph.slices.len() {
+        if completed.len() == graph.slices.len() {
+            return true
+        }
+        let before = completed.len()
+        for slice in graph.slices.view_of() {
+            if rn_vec_contains(completed, slice.id.clone()) {
+                continue
+            }
+            let ready = true
+            for dependency in slice.depends_on.view_of() {
+                if !rn_vec_contains(completed, dependency.clone()) {
+                    ready = false
+                }
+            }
+            if ready {
+                completed.push(slice.id.clone())
+            }
+        }
+        if completed.len() == before {
+            return false
+        }
+    }
+    completed.len() == graph.slices.len()
+}
+
+priv fn rn_vec_contains(items: Vec<str>, value: str) -> bool {
+    for item in items.view_of() {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rn_valid_worker(config: host_blood.agents.Configuration) -> bool {
+    let agent = config.agent_id == "mistral-vibe"
+        || config.agent_id == "pi"
+        || config.agent_id == "codex"
+        || config.agent_id == "antigravity"
+    if !agent {
+        return false
+    }
+    match config.model.clone() {
+        .Some(value) => {
+            if !rn_selection_value(value) {
+                return false
+            }
+        },
+        .None => (),
+    }
+    if config.options.len() > 32u64 {
+        return false
+    }
+    for key in config.options.keys_view() {
+        if !rn_option_key(key.clone()) {
+            return false
+        }
+        let .Some(value) = config.options.get_view(key.clone()) else { return false }
+        if !rn_selection_value(value.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rn_option_key(key: str) -> bool {
+    key == "thinking"
+        || key == "reasoning"
+        || key == "reasoning_effort"
+        || key == "reasoning-effort"
+        || key == "thought_level"
+        || key == "thought-level"
+        || key == "thinking_level"
+        || key == "thinkingLevel"
+}
+
+priv fn rn_selection_value(value: str) -> bool {
+    if value.len() > 256u64 || value.is_empty() || value.trim() != value {
+        return false
+    }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
+            return false
+        }
+    }
+    true
+}
+
+/// Mirrors `wire::plain` in the Rust recovery boundary.
+priv fn rn_plain(text: str) -> bool {
+    for scalar in text.chars() {
+        if scalar < 32u32 && scalar != 10u32 && scalar != 13u32 && scalar != 9u32 {
+            return false
+        }
+        if (scalar >= 127u32 && scalar <= 159u32)
+            || scalar == 47u32 || scalar == 92u32 || scalar == 123u32 || scalar == 125u32
+            || scalar == 60u32 || scalar == 62u32 || scalar == 36u32
+            || (scalar >= 0x202au32 && scalar <= 0x202eu32)
+            || (scalar >= 0x2066u32 && scalar <= 0x2069u32) {
+            return false
+        }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    let keys: Vec<str> = [
+        "authorization", "permission", "approved action", "credential", "bearer",
+        "token", "secret", "private key", "private_key", "password", "passwd", "cookie",
+        "private_", "private-", ".env", ".ssh", ".npmrc", ".netrc", "access key",
+        "api_key", "api-key", "apikey", "api key", "sk-", "ghp_", "github_pat_", "xox",
+        "akia", "eyj", "-----begin", "jsonrpc", "tool_call", "tool_use", "session_id",
+        "stdout", "stderr", "agent_message_chunk", "data:", "file:", "javascript:",
+    ]
+    for key in keys.view_of() {
+        if lower.contains(key.clone()) {
+            return false
+        }
+    }
+    let run: u64 = 0u64
+    let has_alpha = false
+    let has_digit = false
+    for byte in std.bytes.of_str(text).view_of() {
+        let is_digit = byte >= 48u8 && byte <= 57u8
+        let is_alpha = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+        if is_digit || is_alpha {
+            run += 1u64
+            if is_alpha {
+                has_alpha = true
+            }
+            if is_digit {
+                has_digit = true
+            }
+        } else {
+            if run >= 24u64 && has_alpha && has_digit {
+                return false
+            }
+            run = 0u64
+            has_alpha = false
+            has_digit = false
+        }
+    }
+    !(run >= 24u64 && has_alpha && has_digit)
+}
+
+priv fn rn_oid(value: str) -> bool {
+    if value.len() != 40u64 && value.len() != 64u64 {
+        return false
+    }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rn_branch(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 255u64 {
+        return false
+    }
+    if !value.starts_with("refs/heads/") || value.ends_with(".") {
+        return false
+    }
+    if value.contains("..") || value.contains("@{") {
+        return false
+    }
+    for part in value.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") {
+            return false
+        }
+    }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte <= 32u8 || byte == 127u8 {
+            return false
+        }
+        if byte == '~' || byte == '^' || byte == ':' || byte == '?' || byte == '*'
+            || byte == '[' || byte == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rn_canonical_uuid(value: str) -> bool {
+    if value.len() != 36u64 {
+        return false
+    }
+    for i in 0..36u64 {
+        let byte = value.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if byte != '-' {
+                return false
+            }
+        } else if i == 14u64 {
+            if byte != '4' {
+                return false
+            }
+        } else if i == 19u64 {
+            if byte != '8' && byte != '9' && byte != 'a' && byte != 'b' {
+                return false
+            }
+        } else {
+            let digit = byte >= '0' && byte <= '9'
+            let lower = byte >= 'a' && byte <= 'f'
+            if !digit && !lower {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// --- Cells ------------------------------------------------------------------
+
+priv fn rn_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn rn_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    if cell.is_null() {
+        return .None
+    }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn rn_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}

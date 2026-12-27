@@ -8,6 +8,12 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Worker recovery notice scan, claim and parking passed the package check
+  and all seven focused tests. Host startup now parks abandoned dispatches.
+  The shared library build and both Legacy Integration Retry Iroh
+  scenarios passed, checking the abandoned notice and the original Git
+  publication and replay. Scheduler wiring and provider launch remain open.
+
 - Multi-Project Verify with Code Mode now requires one valid verdict
   receipt after pinned Git evidence. The existing review write persists
   the full receipt, including the summary and scoped finding evidence.

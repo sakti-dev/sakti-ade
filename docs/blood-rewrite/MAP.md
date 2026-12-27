@@ -204,6 +204,10 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     operation and review identity, console and paused-line receipts,
     and assessment and subagent bindings. Bash spool startup recovery
     and overflow cleanup for unreceipted publication files passed.
+    Worker recovery notice scan and claim have focused coverage. Host
+    startup parks interrupted notice dispatches, verified over Iroh
+    using an inherited Worker attempt. Wire scheduling and Assessment
+    launch before closing the Worker recovery flow.
   - [ ] Leader and subagent tools, Worker observation, activity and
     snapshots. Use the production Rust bindings as the wire reference,
     including `mission.list`, `mission.get`, `orchestration.status`,

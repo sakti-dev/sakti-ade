@@ -22,6 +22,7 @@ def run(host, probe, library, root, *, with_sibling=False):
     mission, project, build, attempt, operation, approval, retry = (
         str(uuid.uuid4()) for _ in range(7)
     )
+    abandoned_attempt, notice = (str(uuid.uuid4()) for _ in range(2))
     slice_id = "legacy-slice"
     mission_branch = f"sakti/m/{mission}/{project}"
     worker_branch = f"sakti/w/{mission}/{attempt}"
@@ -99,6 +100,13 @@ def run(host, probe, library, root, *, with_sibling=False):
                    (attempt, build, slice_id, project, base, worker_branch, str(worker_tree)))
         db.execute("INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
                    (build, slice_id, project, attempt))
+        db.execute("INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,"
+                   "base_commit,branch,path,directory_id,state,version,permission_mode,error_code) "
+                   "VALUES(?,?,?,?,?,?,?,'old-dir','failed',2,'full_access','dirty_worktree')",
+                   (abandoned_attempt, build, slice_id, project, base,
+                    f"sakti/w/{mission}/{abandoned_attempt}", str(worker_tree.with_name(abandoned_attempt))))
+        db.execute("INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state) "
+                   "VALUES(?,?,2,1,'dirty_worktree','dispatching')", (notice, abandoned_attempt))
         db.execute("INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)", (attempt, result))
         db.execute("INSERT INTO wi_operations(operation_id,build_id,slice_id,project_id,attempt_id,evidence,state,before_oid,error_code) "
                    "VALUES(?,?,?,?,?,'{}','conflict',?,'integration_conflict')",
@@ -134,6 +142,10 @@ def run(host, probe, library, root, *, with_sibling=False):
     with iroh_host(probe, library, database, plan_env=env) as (call, _):
         before = call(inventory)
         assert before["status"] == 200, before
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT state FROM worker_recovery_notices WHERE notice_id=?", (notice,)).fetchone() == (
+                "unavailable",
+            )
         entries = {entry["attempt"]["attempt_id"]: entry for entry in before["body"]["integrations"]}
         entry = entries[attempt]
         assert entry["attempt"]["attempt_id"] == attempt and entry["state"] == "conflict", entry
