@@ -6,7 +6,7 @@
 /.agents/skills/*
 !/.agents/skills/blood-rewrite-e2e/
 !/.agents/skills/blood-rewrite-wave/
-!/.agents/skills/blood-bisect/
+!/.agents/skills/blood-troubleshoot/
 /.hermes/
 .gemini/settings.json
 .scratch/

@@ -26,7 +26,7 @@ Every item below actually broke `blood check` or `blood test` in Waves 1–3. Fo
 - **Trap:** Passing a `view str` from `get_view(i)` or `view_of()` into `sql"..."` — **even with `.clone()`** — can poison Blood `0.0.25`'s shared `sql:sql.QueryBuilder.val` access check with `view_escapes`.
   - `blood check --all-errors` still reports `ok: check`!
   - `blood test` fails **every** test in the package (even non-SQL tests) and disables verdict caching (`0/N` hits), turning normal runs into multi-minute hangs.
-- **Rule:** Use `get_cloned(i)` or bind an owned `str` local *before* constructing `sql"..."`:
+- **Rule:** Use `get_cloned(i)` or bind an owned `str` local *before* constructing `sql"..."`. Also avoid `sql.frag(...)` inside `sql"..."` — branch on `if` with static SQL strings instead.
   ```blood
   // BAD:
   let .Some(project_id) = project_ids.get_view(index) else { fail .StoreUnavailable }
@@ -127,6 +127,13 @@ Always alias computed expressions with `AS <field_name>` (e.g., `coalesce(..., 0
   2. Provide `provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) }` **OUTSIDE** `provide { <Layer> }` at the caller/test boundary so the caller, layer, and callee all share the exact same `sql.Db` connection and `sql.Tx`.
   3. Keep a convenience wrapper (like `decide_approval` using `ReceiptOnlyApprovalAuthority`) owning `provide { sql.sqlite.Open(...) }` only when the layer it provides does **not** touch `sql.Db`.
 
+### 11. Do NOT run multi-test `--list` while `blood check` still fails
+- **Trap:** Even **1** remaining error (including an expected cross-lane error outside your assigned files) prevents Blood from caching verdicts (`0/N` hits). Running `blood test <multi-test-file> --list` then repeats the full uncached check wave *once per test* (5–8 tests easily blow past `timeout 90`/`150`).
+- **Rule:**
+  1. Only run `blood test <assigned-lane-test> --list` **when `blood check --all-errors` returns `ok: check`**.
+  2. If the only remaining `blood check` error(s) are outside your assigned files, **skip `--list` and hand off immediately** with the exact error list.
+  3. Never keep bumping `timeout` on a hanging `--list` — stop and report the exact `blood check` status.
+
 ---
 
 ## Remaining work inventory (after `b49b3d19`)
@@ -164,9 +171,10 @@ After Lanes 4A–4D pass:
 - Edit **only** assigned files (and any directly affected test file **only** when a public/service signature in your lane flips from `bsqlite.Database` to `sql.Tx` — list every test file touched in your handoff). Do **not** edit `package.blood`, `package.lock`, `migrations/`, or `src/db/` unless explicitly assigned.
 - **Work with the compiler in your isolated worktree:**
   1. Run `cd apps/host-blood && nix develop ../.. -c blood check --all-errors` and fix diagnostics inside your assigned files until `ok: check`. (Do not fix unrelated lanes.)
-  2. Run **one** single-file reaching probe with a timeout:
+  2. **Only if `blood check --all-errors` prints `ok: check`**, run **one** single-file reaching probe with a timeout (add `-k "<one test>"` if the file has many tests; do **not** bump `timeout` if it hangs):
      `cd apps/host-blood && time timeout 90 nix develop ../.. -c blood test <assigned-lane-test> --list`
      Fix any `[access]` / `sql:sql.QueryBuilder.val` / `scope=reaching` errors this reveals (never ignore `view_escapes` in a dependency package).
+     If the only remaining `blood check` error(s) are outside your assigned files, **skip `--list` and hand off immediately**.
   3. Do **not** run full runtime test suites, multi-directory `blood test`, `for` loops, `cargo`, or `forge`.
 - Hand back a concise list of changed files, exact `blood check` + `--list` results, and any remaining cross-lane blockers.
 
@@ -174,5 +182,5 @@ After Lanes 4A–4D pass:
 - Merge each completed worktree's changes into the main checkout cleanly.
 - After all lanes land, run `blood check --all-errors` until `ok: check`.
 - Run affected `blood test` files **one file at a time** (never multi-directory batches, never `for` loops that hide output until the end, never buffer slow runs behind `| tail`).
-- If `blood check` passes but `blood test` hangs, slows down, or reports an error inside a dependency package (like `sql:sql.QueryBuilder.val`), load `.agents/skills/blood-bisect/SKILL.md` immediately.
+- If `blood check` passes but `blood test` hangs, slows down, or reports an error inside a dependency package (like `sql:sql.QueryBuilder.val`), load `.agents/skills/blood-troubleshoot/SKILL.md` immediately.
 - Once all tests pass, rebuild `apps/host-blood/target/libhost_blood.so` (`blood build host_blood --emit cdylib --emit-header target/iroh_abi.h -o target/libhost_blood.so`), run `./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so`, and run headless Iroh E2E acceptance (`blood-rewrite-e2e` skill).
