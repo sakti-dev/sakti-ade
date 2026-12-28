@@ -70,6 +70,12 @@ pub fn artifacts_data_root() -> Option<str> needs { std.sys.Env } {
 /// different file, an artifact directory that is not private and owned like
 /// the data root, a linked or replaced file, a size mismatch, or invalid UTF-8
 /// fails, matching the Rust reader's refusal.
+@derive(sql.Row)
+priv struct OverflowReceiptRow {
+    pub relative_path: str,
+    pub total_bytes: i64,
+}
+
 pub fn read_overflow(
     data_root: str,
     artifact_id: str,
@@ -82,24 +88,24 @@ pub fn read_overflow(
         fail .InvalidRequest
     }
     let database = std.path.join(data_root.clone(), "host.sqlite3")
-    let db = host_blood.missions.integration.open_delivery(database, false) catch {
+    if !(std.sys.Fs.exists(database.clone()) ?? false) {
+        fail .Unavailable
+    }
+    let found = try {
+        provide { sql.sqlite.Open(database, host_blood.db.db_open_options()) } {
+            sql.query_opt<OverflowReceiptRow>(
+                "SELECT relative_path, total_bytes FROM codemode_overflow_artifacts WHERE artifact_id = ?",
+                [sql.text(artifact_id.clone())],
+            )?
+        }
+    } catch {
         _ => fail .Unavailable,
     }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT relative_path, total_bytes FROM codemode_overflow_artifacts WHERE artifact_id = ?",
-        [bsqlite.OwnedVal.text(artifact_id.clone())],
-    ) catch {
-        _ => fail .Unavailable,
-    }
-    if rows.is_empty() {
+    let .Some(row) = found else {
         return .None
     }
-    let .Some(path_cell) = rows.cell(0u64, 0u64) else { fail .Unavailable }
-    let .Some(path_value) = path_cell.as_str() else { fail .Unavailable }
-    let relative_path = path_value.clone()
-    let .Some(total_cell) = rows.cell(0u64, 1u64) else { fail .Unavailable }
-    let .Some(total_value) = total_cell.as_i64() else { fail .Unavailable }
+    let relative_path = row.relative_path.clone()
+    let total_value = row.total_bytes
     if total_value < 0i64 {
         fail .Unavailable
     }

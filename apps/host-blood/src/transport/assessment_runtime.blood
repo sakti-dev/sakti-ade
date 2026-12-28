@@ -200,18 +200,18 @@ priv fn ar_private_cwd(
 priv fn ar_attempt_parked(
     path: str,
     binding: host_blood.toolkits.codemode.AssessmentBinding,
-) -> Option<bool> needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) ?? return .None
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT previous IS NOT NULL FROM assessment_attempts WHERE id=?1 AND session=?2",
-        [
-            bsqlite.OwnedVal.text(binding.attempt_id),
-            bsqlite.OwnedVal.text(binding.session_id),
-        ],
-    ) ?? return .None
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let value = cell.as_i64() ?? return .None
-    .Some(value != 0i64)
+) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let parked = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<i64>(
+                "SELECT (previous IS NOT NULL) FROM assessment_attempts WHERE id=?1 AND session=?2",
+                [sql.text(binding.attempt_id), sql.text(binding.session_id)],
+            )?
+        }
+    } catch { _ => return .None }
+    match parked {
+        .Some(value) => .Some(value != 0i64),
+        .None => .None,
+    }
 }

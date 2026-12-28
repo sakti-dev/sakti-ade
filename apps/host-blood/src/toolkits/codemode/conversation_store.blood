@@ -16,30 +16,35 @@ priv const STORE_SIZE_SQL: str = "SELECT COALESCE(SUM(
 priv const STORE_DELETE_SQL: str = "DELETE FROM codemode_store
     WHERE scope=? AND conversation_id=? AND key=?"
 
+@derive(sql.Row)
+priv struct StoreSnapshotRow {
+    pub key: str,
+    pub value_json: str,
+}
+
 /// Load one conversation's bounded snapshot as stored JSON text, ordered by key.
 pub fn load_conversation_store(
     path: str,
     scope: OverflowScope,
     conversation_id: str,
 ) -> Vec<StoreEntry> needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) catch {
-        _ => fail .Unavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        STORE_SNAPSHOT_SQL,
-        [
-            bsqlite.OwnedVal.text(scope_key(scope)),
-            bsqlite.OwnedVal.text(conversation_id),
-        ],
-    ) catch { _ => fail .Unavailable }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<StoreSnapshotRow>(
+                "SELECT key, value_json FROM codemode_store WHERE scope=? AND conversation_id=? ORDER BY key",
+                [
+                    sql.text(scope_key(scope)),
+                    sql.text(conversation_id),
+                ],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
     let entries: Vec<StoreEntry> = Vec.with_capacity(rows.len())
     let total_bytes: u64 = 0u64
-    for index in 0..rows.len() {
-        let key_cell = rows.cell(index, 0u64) ?? fail .Unavailable
-        let key = (key_cell.as_str() ?? fail .Unavailable).clone()
-        let value_cell = rows.cell(index, 1u64) ?? fail .Unavailable
-        let value_json = (value_cell.as_str() ?? fail .Unavailable).clone()
+    for row in rows {
+        let key = row.key.clone()
+        let value_json = row.value_json.clone()
         if key.is_empty() {
             fail .Unavailable
         }

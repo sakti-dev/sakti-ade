@@ -10,6 +10,22 @@ pub struct InheritedWorkerPlan {
     pub handoff: Option<host_blood.missions.specify.LeaderControlHandoff> = .None,
 }
 
+@derive(sql.Row)
+priv struct AgentHandoffGraphRow {
+    pub graph: str,
+}
+
+@derive(sql.Row)
+priv struct AgentHandoffPayloadRow {
+    pub payload: str,
+}
+
+@derive(sql.Row)
+priv struct AgentBuildSelectionRow {
+    pub worker_selection: str,
+    pub verify_selection: str,
+}
+
 pub fn inherited_selection(config: host_blood.agents.Configuration) -> host_blood.agents.Selection {
     let configuration = config.clone()
     if configuration.agent_id == "mistral-vibe" { configuration.agent_id = "vibe" }
@@ -21,55 +37,102 @@ pub fn inherited_selection(config: host_blood.agents.Configuration) -> host_bloo
 pub fn inherited_worker_plan(path: str, build: str, slice: str, project: str) -> Option<InheritedWorkerPlan> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { Error } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let table = db.query("SELECT 1 FROM sqlite_schema WHERE name='blood_lifecycle_handoffs'") ?? fail Error.StoreUnavailable
-    if table.is_empty() { return .None }
-    let graph = db.query_params(
-        "SELECT g.graph FROM slice_generations g JOIN blood_lifecycle_handoffs h USING(build_id,operation_id)
-         WHERE g.build_id=? AND g.state='ready'",
-        [bsqlite.OwnedVal.text(build)],
-    ) ?? fail Error.StoreUnavailable
-    if graph.is_empty() { return .None }
-    let launch = std.json.decode<host_blood.missions.specify.SettledLaunchGraph>(text_cell(graph, 0u64, 0u64)?) ?? fail Error.StoreUnavailable
-    for item in launch.slices.view_of() {
-        if item.id != slice { continue }
-        if item.project_id != project { fail Error.PinChanged }
-        let handoff: Option<host_blood.missions.specify.LeaderControlHandoff> = .None
-        let schema = db.query("SELECT 1 FROM sqlite_schema WHERE name='orchestration_handoffs'") ?? fail Error.StoreUnavailable
-        if !schema.is_empty() {
-            let rows = db.query_params(
-                "SELECT payload FROM orchestration_handoffs WHERE build_id=? AND step_id=?",
-                [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(slice)],
-            ) ?? fail Error.StoreUnavailable
-            if !rows.is_empty() {
-                let saved = std.json.decode<host_blood.missions.specify.LeaderControlHandoff>(
-                    text_cell(rows, 0u64, 0u64)?,
-                ) ?? fail Error.StoreUnavailable
-                if saved.step_id != slice || saved.objective != item.objective { fail Error.PinChanged }
-                handoff = .Some(saved)
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    let plan = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let table = sql.scalar_opt<i64>(
+                "SELECT 1 FROM sqlite_schema WHERE name='blood_lifecycle_handoffs'", [],
+            )?
+            if table is .None { return .None }
+            let graph = sql.query_opt<AgentHandoffGraphRow>(
+                "SELECT g.graph FROM slice_generations g JOIN blood_lifecycle_handoffs h USING(build_id,operation_id)
+                 WHERE g.build_id=? AND g.state='ready'",
+                [sql.text(build.clone())],
+            )?
+            let .Some(graph_row) = graph else { return .None }
+            let launch = std.json.decode<host_blood.missions.specify.SettledLaunchGraph>(graph_row.graph.clone()) ?? fail Error.StoreUnavailable
+            for item in launch.slices.view_of() {
+                if item.id != slice { continue }
+                if item.project_id != project { fail Error.PinChanged }
+                let handoff: Option<host_blood.missions.specify.LeaderControlHandoff> = .None
+                let schema = sql.scalar_opt<i64>(
+                    "SELECT 1 FROM sqlite_schema WHERE name='orchestration_handoffs'", [],
+                )?
+                if schema is .Some(_) {
+                    let row = sql.query_opt<AgentHandoffPayloadRow>(
+                        "SELECT payload FROM orchestration_handoffs WHERE build_id=? AND step_id=?",
+                        [sql.text(build.clone()), sql.text(slice.clone())],
+                    )?
+                    if row is .Some(saved_row) {
+                        let saved = std.json.decode<host_blood.missions.specify.LeaderControlHandoff>(saved_row.payload.clone()) ?? fail Error.StoreUnavailable
+                        if saved.step_id != slice || saved.objective != item.objective { fail Error.PinChanged }
+                        handoff = .Some(saved)
+                    }
+                }
+                return .Some(InheritedWorkerPlan { declaration: item.clone(), handoff })
             }
+            fail Error.PinChanged
         }
-        return .Some(InheritedWorkerPlan { declaration: item.clone(), handoff })
+    } catch {
+        Error.InvalidRequest => fail Error.InvalidRequest,
+        Error.UnknownMission => fail Error.UnknownMission,
+        Error.StaleRevision => fail Error.StaleRevision,
+        Error.RequestIdConflict => fail Error.RequestIdConflict,
+        Error.BuildExists => fail Error.BuildExists,
+        Error.Busy => fail Error.Busy,
+        Error.StaleAttempt => fail Error.StaleAttempt,
+        Error.PinChanged => fail Error.PinChanged,
+        Error.Conflict => fail Error.Conflict,
+        Error.DirtyCheckout => fail Error.DirtyCheckout,
+        Error.GitUnavailable => fail Error.GitUnavailable,
+        Error.CheckUnavailable => fail Error.CheckUnavailable,
+        Error.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
+        Error.CheckSnapshotStale => fail Error.CheckSnapshotStale,
+        Error.SingleProjectRequired => fail Error.SingleProjectRequired,
+        Error.StoreUnavailable => fail Error.StoreUnavailable,
+        _ => fail Error.StoreUnavailable,
     }
-    fail Error.PinChanged
+    plan
 }
 
 /// Adopted builds without a binding keep their original managed defaults.
 pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT worker_selection,verify_selection FROM blood_build_agent_selections WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
-    ) ?? fail Error.StoreUnavailable
-    if rows.is_empty() {
-        return BuildSelections {
-            worker: host_blood.harnesses.providers.vibe.managed_default(),
-            verify: host_blood.harnesses.providers.vibe.managed_default(),
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    let selections = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let rows = sql.query_as<AgentBuildSelectionRow>(
+                "SELECT worker_selection,verify_selection FROM blood_build_agent_selections WHERE build_id=?",
+                [sql.text(build_id.clone())],
+            )?
+            if rows.is_empty() {
+                return BuildSelections {
+                    worker: host_blood.harnesses.providers.vibe.managed_default(),
+                    verify: host_blood.harnesses.providers.vibe.managed_default(),
+                }
+            }
+            let row = rows[0].clone()
+            let worker = std.json.decode<host_blood.agents.Selection>(row.worker_selection.clone()) ?? fail Error.StoreUnavailable
+            let verify = std.json.decode<host_blood.agents.Selection>(row.verify_selection.clone()) ?? fail Error.StoreUnavailable
+            BuildSelections { worker, verify }
         }
+    } catch {
+        Error.InvalidRequest => fail Error.InvalidRequest,
+        Error.UnknownMission => fail Error.UnknownMission,
+        Error.StaleRevision => fail Error.StaleRevision,
+        Error.RequestIdConflict => fail Error.RequestIdConflict,
+        Error.BuildExists => fail Error.BuildExists,
+        Error.Busy => fail Error.Busy,
+        Error.StaleAttempt => fail Error.StaleAttempt,
+        Error.PinChanged => fail Error.PinChanged,
+        Error.Conflict => fail Error.Conflict,
+        Error.DirtyCheckout => fail Error.DirtyCheckout,
+        Error.GitUnavailable => fail Error.GitUnavailable,
+        Error.CheckUnavailable => fail Error.CheckUnavailable,
+        Error.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
+        Error.CheckSnapshotStale => fail Error.CheckSnapshotStale,
+        Error.SingleProjectRequired => fail Error.SingleProjectRequired,
+        Error.StoreUnavailable => fail Error.StoreUnavailable,
+        _ => fail Error.StoreUnavailable,
     }
-    let worker = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 0)?) ?? fail Error.StoreUnavailable
-    let verify = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 1)?) ?? fail Error.StoreUnavailable
-    BuildSelections { worker, verify }
+    selections
 }

@@ -101,30 +101,34 @@ pub fn effective_takeover_permission_mode(
 ) -> Result<host_blood.missions.delivery.PermissionMode, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
-        _ => return .Err(.Unavailable),
-    }
-    defer bsqlite.Database.close(move db)
-    if ta_table_exists(mut db, "worker_modes") {
-        let rows = match try db.query_params(
-            "SELECT mode FROM worker_modes WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.Unavailable),
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Unavailable) }
+    let outcome = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<host_blood.missions.delivery.PermissionMode, TakeoverAccessError> {
+                if ta_table_exists(tx, "worker_modes") {
+                    let rows = match try sql_rows_tx(tx,
+                        "SELECT mode FROM worker_modes WHERE build_id=?",
+                        [sql.text(build_id.clone())],
+                    ) {
+                        .Ok(rows) => rows,
+                        .Err(_) => return .Err(.Unavailable),
+                    }
+                    if !rows.is_empty() {
+                        let .Some(label) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
+                        return .Ok(ta_parse_mode(label) ?? .AskForApproval)
+                    }
+                }
+                let canonical = ta_effective_mode_tx(tx, mission_id.clone()) catch {
+                    _ => return .Err(.Unavailable),
+                }
+                match canonical {
+                    .Some(mode) => .Ok(ta_mode_from_capability(mode)),
+                    .None => .Ok(.AskForApproval),
+                }
+            })?
         }
-        if !rows.is_empty() {
-            let .Some(label) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
-            return .Ok(ta_parse_mode(label) ?? .AskForApproval)
-        }
-    }
-    let canonical = host_blood.missions.approval.effective_mode_in_db(mut db, mission_id.clone()) catch {
-        _ => return .Err(.Unavailable),
-    }
-    match canonical {
-        .Some(mode) => .Ok(ta_mode_from_capability(mode)),
-        .None => .Ok(.AskForApproval),
-    }
+    } catch { _ => return .Err(.Unavailable) }
+    outcome
 }
 
 /// Whether the effective mode grants workspace writes without an approval
@@ -266,34 +270,26 @@ pub fn active_takeover_mounts(
     if grant.mission_id != scope.mission_id {
         return .Err(.StaleTurn)
     }
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
-        _ => return .Err(.Unavailable),
-    }
-    let rows = match try db.query_params(
-        "SELECT t.slice_id FROM blood_work_slice_takeovers t
-         JOIN blood_multi_builds b ON b.build_id=t.build_id
-         WHERE t.build_id=? AND b.mission_id=? AND t.owner_kind='leader' AND t.state='active'
-         ORDER BY t.slice_id",
-        [
-            bsqlite.OwnedVal.text(grant.build_id.clone()),
-            bsqlite.OwnedVal.text(grant.mission_id.clone()),
-        ],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => {
-            bsqlite.Database.close(move db)
-            return .Err(.Unavailable)
-        },
-    }
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .Err(.Unavailable) }
+    let rows = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql_rows_auto(
+                "SELECT t.slice_id FROM blood_work_slice_takeovers t
+                 JOIN blood_multi_builds b ON b.build_id=t.build_id
+                 WHERE t.build_id=? AND b.mission_id=? AND t.owner_kind='leader' AND t.state='active'
+                 ORDER BY t.slice_id",
+                [
+                    sql.text(grant.build_id.clone()),
+                    sql.text(grant.mission_id.clone()),
+                ],
+            )?
+        }
+    } catch { _ => return .Err(.Unavailable) }
     let slice_ids: Vec<str> = []
     for index in 0..rows.len() {
-        let .Some(id) = ta_text(rows, index, 0) else {
-            bsqlite.Database.close(move db)
-            return .Err(.Unavailable)
-        }
+        let .Some(id) = ta_text(rows, index, 0) else { return .Err(.Unavailable) }
         slice_ids.push(id)
     }
-    bsqlite.Database.close(move db)
     let mounts: Vec<TakeoverMount> = []
     for slice_id in slice_ids.view_of() {
         let project_id = "slice:${slice_id}"
@@ -362,10 +358,10 @@ priv struct TaTakeover {
     pub base_commit: str,
 }
 
-priv fn ta_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
+priv fn ta_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.Fs } {
+    let rows = match try sql_rows_tx(tx,
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+        [sql.text(name)],
     ) {
         .Ok(rows) => rows,
         .Err(_) => return false,
@@ -377,25 +373,62 @@ priv fn ta_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std
     }
 }
 
-priv fn ta_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
-}
-
-priv fn ta_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
+priv fn ta_effective_mode_tx(
+    tx: sql.Tx, mission_id: str,
+) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if ta_table_exists(tx, "mission_delivery_gate") && ta_table_exists(tx, "worker_modes") {
+        let rows = sql_rows_tx(tx,
+            "SELECT w.mode FROM mission_delivery_gate g
+             JOIN worker_modes w USING(build_id) WHERE g.mission_id=?",
+            [sql.text(mission_id.clone())],
+        )?
+        if !rows.is_empty() {
+            let .Some(label) = ta_text(rows, 0, 0) else { fail sql.Error.Decode }
+            let .Some(mode) = host_blood.missions.approval.permission_mode_from_label(label) else {
+                fail sql.Error.Decode
+            }
+            return .Some(mode)
+        }
     }
+    if ta_table_exists(tx, "mission_permission_overrides") {
+        let rows = sql_rows_tx(tx,
+            "SELECT mode FROM mission_permission_overrides WHERE mission_id=?",
+            [sql.text(mission_id.clone())],
+        )?
+        if !rows.is_empty() {
+            let .Some(label) = ta_text(rows, 0, 0) else { fail sql.Error.Decode }
+            let .Some(mode) = host_blood.missions.approval.permission_mode_from_label(label) else {
+                fail sql.Error.Decode
+            }
+            return .Some(mode)
+        }
+    }
+    if ta_table_exists(tx, "mission_permission_modes") {
+        let rows = sql_rows_tx(tx,
+            "SELECT mode FROM mission_permission_modes WHERE mission_id=?",
+            [sql.text(mission_id.clone())],
+        )?
+        if !rows.is_empty() {
+            let .Some(label) = ta_text(rows, 0, 0) else { fail sql.Error.Decode }
+            let .Some(mode) = host_blood.missions.approval.permission_mode_from_label(label) else {
+                fail sql.Error.Decode
+            }
+            return .Some(mode)
+        }
+    }
+    .None
 }
 
-priv fn ta_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0i64 { return .None }
-    .Some(value.to_u64())
+priv fn ta_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    sql_text_cell(rows, ordinal, column)
+}
+
+priv fn ta_optional_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    sql_text_cell(rows, ordinal, column)
+}
+
+priv fn ta_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
+    sql_u64_cell(rows, ordinal, column)
 }
 
 priv fn ta_parse_mode(label: str) -> Option<host_blood.missions.delivery.PermissionMode> {
@@ -417,7 +450,7 @@ priv fn ta_mode_from_capability(
     }
 }
 
-priv fn ta_takeover_row(rows: bsqlite.RowSet, ordinal: u64) -> Option<TaTakeover> {
+priv fn ta_takeover_row(rows: sql.Rows, ordinal: u64) -> Option<TaTakeover> {
     let .Some(project_id) = ta_text(rows, ordinal, 0) else { return .None }
     let .Some(attempt_id) = ta_text(rows, ordinal, 1) else { return .None }
     let .Some(fenced_version) = ta_u64(rows, ordinal, 2) else { return .None }
@@ -438,21 +471,19 @@ priv fn ta_read_takeover(
 ) -> Result<Option<TaTakeover>, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
-        _ => return .Err(.Unavailable),
-    }
-    defer bsqlite.Database.close(move db)
-    let rows = match try db.query_params(
-        TAKEOVER_ACCESS_SQL,
-        [
-            bsqlite.OwnedVal.text(build_id.clone()),
-            bsqlite.OwnedVal.text(slice_id.clone()),
-            bsqlite.OwnedVal.text(mission_id.clone()),
-        ],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return .Err(.Unavailable),
-    }
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .Err(.Unavailable) }
+    let rows = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql_rows_auto(
+                TAKEOVER_ACCESS_SQL,
+                [
+                    sql.text(build_id.clone()),
+                    sql.text(slice_id.clone()),
+                    sql.text(mission_id.clone()),
+                ],
+            )?
+        }
+    } catch { _ => return .Err(.Unavailable) }
     if rows.is_empty() { return .Ok(.None) }
     let .Some(row) = ta_takeover_row(rows, 0) else { return .Err(.Unavailable) }
     .Ok(.Some(row))
@@ -469,46 +500,50 @@ priv fn ta_pin_status(
 ) -> Result<bool, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
-        _ => return .Err(.Unavailable),
-    }
-    defer bsqlite.Database.close(move db)
-    if !ta_table_exists(mut db, "blood_takeover_mount_pins") {
-        return .Ok(false)
-    }
-    let rows = match try db.query_params(
-        "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
-         FROM blood_takeover_mount_pins
-         WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
-        [
-            bsqlite.OwnedVal.text(build_id.clone()),
-            bsqlite.OwnedVal.text(slice_id.clone()),
-            bsqlite.OwnedVal.text(takeover.attempt_id.clone()),
-            bsqlite.OwnedVal.Int(takeover.fenced_version.to_i64()),
-        ],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return .Err(.Unavailable),
-    }
-    if rows.is_empty() { return .Ok(false) }
-    let .Some(project_id) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
-    let .Some(path) = ta_text(rows, 0, 1) else { return .Err(.Unavailable) }
-    let .Some(directory_id) = ta_text(rows, 0, 2) else { return .Err(.Unavailable) }
-    let .Some(admin_id) = ta_text(rows, 0, 3) else { return .Err(.Unavailable) }
-    let .Some(root_id) = ta_text(rows, 0, 4) else { return .Err(.Unavailable) }
-    let .Some(common_id) = ta_text(rows, 0, 5) else { return .Err(.Unavailable) }
-    let .Some(base_commit) = ta_text(rows, 0, 6) else { return .Err(.Unavailable) }
-    if project_id != takeover.project_id
-        || path != worktree.path
-        || directory_id != worktree.dir_id
-        || admin_id != worktree.admin_id
-        || root_id != worktree.root_id
-        || common_id != worktree.common_id
-        || base_commit != takeover.base_commit
-    {
-        return .Err(.ReplacedWorktree)
-    }
-    .Ok(true)
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Unavailable) }
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<bool, TakeoverAccessError> {
+                if !ta_table_exists(tx, "blood_takeover_mount_pins") {
+                    return .Ok(false)
+                }
+                let rows = match try sql_rows_tx(tx,
+                    "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
+                     FROM blood_takeover_mount_pins
+                     WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
+                    [
+                        sql.text(build_id.clone()),
+                        sql.text(slice_id.clone()),
+                        sql.text(takeover.attempt_id.clone()),
+                        sql.int(takeover.fenced_version.to_i64()),
+                    ],
+                ) {
+                    .Ok(rows) => rows,
+                    .Err(_) => return .Err(.Unavailable),
+                }
+                if rows.is_empty() { return .Ok(false) }
+                let .Some(project_id) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
+                let .Some(path) = ta_text(rows, 0, 1) else { return .Err(.Unavailable) }
+                let .Some(directory_id) = ta_text(rows, 0, 2) else { return .Err(.Unavailable) }
+                let .Some(admin_id) = ta_text(rows, 0, 3) else { return .Err(.Unavailable) }
+                let .Some(root_id) = ta_text(rows, 0, 4) else { return .Err(.Unavailable) }
+                let .Some(common_id) = ta_text(rows, 0, 5) else { return .Err(.Unavailable) }
+                let .Some(base_commit) = ta_text(rows, 0, 6) else { return .Err(.Unavailable) }
+                if project_id != takeover.project_id
+                    || path != worktree.path
+                    || directory_id != worktree.dir_id
+                    || admin_id != worktree.admin_id
+                    || root_id != worktree.root_id
+                    || common_id != worktree.common_id
+                    || base_commit != takeover.base_commit
+                {
+                    return .Err(.ReplacedWorktree)
+                }
+                .Ok(true)
+            })?
+        }
+    } catch { _ => return .Err(.Unavailable) }
+    result
 }
 
 /// Record the directory identity pin for one active takeover. Inside the
@@ -525,19 +560,17 @@ priv fn ta_pin_worktree(
 ) -> () needs {
     std.sys.Fs, std.sys.Clock,
 } fails { TakeoverAccessError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
-        _ => fail .Unavailable,
-    }
-    defer bsqlite.Database.close(move db)
     let now = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec(TAKEOVER_ACCESS_SCHEMA)?
-        let rows = tx.query_params(
+    try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = sql_exec_script_tx(tx, TAKEOVER_ACCESS_SCHEMA)?
+        let rows = sql_rows_tx(tx, 
             TAKEOVER_ACCESS_SQL,
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
+                sql.text(build_id.clone()),
+                sql.text(slice_id.clone()),
+                sql.text(mission_id.clone()),
             ],
         )?
         if rows.is_empty() { fail TakeoverAccessError.InactiveTakeover }
@@ -549,15 +582,15 @@ priv fn ta_pin_worktree(
         {
             fail TakeoverAccessError.InactiveTakeover
         }
-        let pinned = tx.query_params(
+        let pinned = sql_rows_tx(tx, 
             "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
              FROM blood_takeover_mount_pins
              WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-                bsqlite.OwnedVal.text(takeover.attempt_id.clone()),
-                bsqlite.OwnedVal.Int(takeover.fenced_version.to_i64()),
+                sql.text(build_id.clone()),
+                sql.text(slice_id.clone()),
+                sql.text(takeover.attempt_id.clone()),
+                sql.int(takeover.fenced_version.to_i64()),
             ],
         )?
         if !pinned.is_empty() {
@@ -584,9 +617,9 @@ priv fn ta_pin_worktree(
         // admission-time identity and must match before the pin is created.
         let lc_path: Option<str> = .None
         let lc_dir: Option<str> = .None
-        match try tx.query_params(
+        match try sql_rows_tx(tx, 
             "SELECT path,directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(takeover.attempt_id.clone())],
+            [sql.text(takeover.attempt_id.clone())],
         ) {
             .Ok(rows) => {
                 if !rows.is_empty() {
@@ -604,29 +637,31 @@ priv fn ta_pin_worktree(
             .Some(directory_id) => if directory_id != worktree.dir_id { fail TakeoverAccessError.ReplacedWorktree },
             .None => (),
         }
-        let inserted = tx.exec_params(
+        let inserted = sql_exec_tx(tx, 
             "INSERT INTO blood_takeover_mount_pins(
                 build_id,slice_id,attempt_id,project_id,fenced_version,path,
                 directory_id,admin_id,root_id,common_id,base_commit,created_ms)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-                bsqlite.OwnedVal.text(takeover.attempt_id.clone()),
-                bsqlite.OwnedVal.text(takeover.project_id.clone()),
-                bsqlite.OwnedVal.Int(takeover.fenced_version.to_i64()),
-                bsqlite.OwnedVal.text(worktree.path.clone()),
-                bsqlite.OwnedVal.text(worktree.dir_id.clone()),
-                bsqlite.OwnedVal.text(worktree.admin_id.clone()),
-                bsqlite.OwnedVal.text(worktree.root_id.clone()),
-                bsqlite.OwnedVal.text(worktree.common_id.clone()),
-                bsqlite.OwnedVal.text(takeover.base_commit.clone()),
-                bsqlite.OwnedVal.Int(now),
+                sql.text(build_id.clone()),
+                sql.text(slice_id.clone()),
+                sql.text(takeover.attempt_id.clone()),
+                sql.text(takeover.project_id.clone()),
+                sql.int(takeover.fenced_version.to_i64()),
+                sql.text(worktree.path.clone()),
+                sql.text(worktree.dir_id.clone()),
+                sql.text(worktree.admin_id.clone()),
+                sql.text(worktree.root_id.clone()),
+                sql.text(worktree.common_id.clone()),
+                sql.text(takeover.base_commit.clone()),
+                sql.int(now),
             ],
         )?
         if inserted != 1i64 { fail TakeoverAccessError.Unavailable }
         ()
-    }) catch {
+            })?
+        }
+    } catch {
         TakeoverAccessError.InactiveTakeover => fail .InactiveTakeover,
         TakeoverAccessError.ReplacedWorktree => fail .ReplacedWorktree,
         _ => fail .Unavailable,

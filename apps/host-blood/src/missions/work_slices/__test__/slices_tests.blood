@@ -90,12 +90,12 @@ priv fn ws_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } f
     }
 }
 
-priv fn ws_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs } fails { Error } {
+priv fn ws_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     provide { Slices.Sqlite(path) } { Slices.view(build_id, after_seq, limit)? }
 }
 
 test "materialization is idempotent and only one of two attempts wins the claim" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("work-slice-claim")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -165,7 +165,7 @@ test "materialization is idempotent and only one of two attempts wins the claim"
 }
 
 test "the result and its activity commit together and a stale attempt cannot replace them" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("work-slice-result")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -262,7 +262,7 @@ test "the result and its activity commit together and a stale attempt cannot rep
 }
 
 test "recovery interrupts a running attempt once, keeps its identity, and leaves queued work for the selector" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("work-slice-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

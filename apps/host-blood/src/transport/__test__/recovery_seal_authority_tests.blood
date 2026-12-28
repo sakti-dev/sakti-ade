@@ -91,18 +91,19 @@ test "leader local seal authority verifies clean mounts and current authority an
             return
         }
         assert mount.clean
-        let db = bsqlite.Database.open(db_path.clone())?
-        let stamp = ldr_compute_stamp(mut db, RSA_MISSION) ?? {
-            bsqlite.Database.close(move db)
+        let (stamp_opt, registry_opt) = provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> (Option<LeaderStamp>, Option<str>) {
+                (ldr_compute_stamp(tx, RSA_MISSION), ldr_registry_digest(tx, RSA_MISSION))
+            })?
+        }
+        let stamp = stamp_opt ?? {
             assert false
             return
         }
-        let registry = ldr_registry_digest(mut db, RSA_MISSION) ?? {
-            bsqlite.Database.close(move db)
+        let registry = registry_opt ?? {
             assert false
             return
         }
-        bsqlite.Database.close(move db)
         let workflow = ldr_sha256_str("")
         let selection = host_blood.agents.Selection {
             configuration: host_blood.agents.Configuration {

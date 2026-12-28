@@ -69,27 +69,29 @@ pub layer OnboardingRecoveryAuthority.Local: OnboardingRecoveryAuthority needs {
     fn project_active(path: str, project_id: str) -> bool {
         // The Blood turn document records an in-flight turn as running on its
         // latest exchange. A missing table (a pure Rust fixture) is not active.
-        let db = bsqlite.Database.open(path) catch { _ => return false }
-        defer bsqlite.Database.close(move db)
-        let tables = match try db.query(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='blood_onboarding'",
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return false,
+        if !(std.sys.Fs.exists(path.clone()) ?? false) { return false }
+        match try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> bool {
+                    let table = tx.scalar_opt<i64>(
+                        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_onboarding'",
+                    )?
+                    if table is .None { return false }
+                    let rows = ob_rows_tx(tx,
+                        "SELECT EXISTS(SELECT 1 FROM blood_onboarding
+                         WHERE project_id=?1
+                           AND json_extract(session_json,'$.turns[#-1].status')='running')",
+                        [sql.text(project_id)],
+                    )?
+                    if rows.is_empty() { return false }
+                    let .Some(cell) = ob_val_at(rows, 0u64, 0u64) else { return false }
+                    (cell.as_i64() ?? 0i64) != 0i64
+                })?
+            }
+        } {
+            .Ok(value) => value,
+            .Err(_) => false,
         }
-        let .Some(table_cell) = tables.cell(0u64, 0u64) else { return false }
-        if (table_cell.as_i64() ?? 0i64) == 0i64 { return false }
-        let rows = match try db.query_params(
-            "SELECT EXISTS(SELECT 1 FROM blood_onboarding
-             WHERE project_id=?1
-               AND json_extract(session_json,'$.turns[#-1].status')='running')",
-            [bsqlite.OwnedVal.text(project_id)],
-        ) {
-            .Ok(found) => found,
-            .Err(_) => return false,
-        }
-        let .Some(cell) = rows.cell(0u64, 0u64) else { return false }
-        (cell.as_i64() ?? 0i64) != 0i64
     }
 
     fn selection_available(
@@ -221,29 +223,44 @@ priv enum ObObserved {
     },
 }
 
-priv fn ob_open(
-    path: str, writable: bool,
-) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
-    let db = try {
-        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-    } catch {
-        _ => fail .Store,
+priv fn ob_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
     }
-    db.set_busy_timeout(std.time.millis(500))
-    db
+}
+
+priv fn ob_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn ob_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
 }
 
 priv fn ob_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = ob_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
-    text.clone()
+    text.to_owned()
 }
 
-priv fn ob_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+priv fn ob_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = ob_val_at(rows, row, column) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.to_owned())
+}
+
+priv fn ob_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let .Some(cell) = ob_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
 }
@@ -258,8 +275,12 @@ priv fn ob_valid_id(value: str) -> bool {
     true
 }
 
-priv fn ob_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
-    if error is .Constraint { .Conflict } else { .Store }
+priv fn ob_db_error(error: sql.Error) -> WorkspaceRecoveryError {
+    if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {
+        .Conflict
+    } else {
+        .Store
+    }
 }
 
 priv fn ob_candidate(doc: ObDocument) -> bool {
@@ -270,30 +291,30 @@ priv fn ob_candidate(doc: ObDocument) -> bool {
 }
 
 priv fn ob_approval(
-    mut db: bsqlite.Database, mission: str, attempt: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, mission: str, attempt: str,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = ob_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals
          WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)",
         [
-            bsqlite.OwnedVal.text(mission),
-            bsqlite.OwnedVal.text(attempt),
+            sql.text(mission),
+            sql.text(attempt),
         ],
     ) catch { _ => fail .Store }
     ob_flag(rows)?
 }
 
 priv fn ob_has_effects(
-    mut db: bsqlite.Database, mission: str, attempt: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, mission: str, attempt: str,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = ob_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM codemode_runs
                        WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)
          OR EXISTS(SELECT 1 FROM codemode_pending_approvals
                    WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)",
         [
-            bsqlite.OwnedVal.text(mission),
-            bsqlite.OwnedVal.text(attempt),
+            sql.text(mission),
+            sql.text(attempt),
         ],
     ) catch { _ => fail .Store }
     ob_flag(rows)?
@@ -319,8 +340,8 @@ priv fn ob_seal_json(doc: ObDocument) -> Option<str> {
 
 /// Checks that happen before provider identity inspection in Rust's `reason`.
 priv fn ob_pre_blocker(
-    mut db: bsqlite.Database, mission: str, doc: ObDocument,
-) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    tx: sql.Tx, mission: str, doc: ObDocument,
+) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
     if doc.restart_interrupted {
         return .Some(OB_UNKNOWN.clone())
     }
@@ -331,7 +352,7 @@ priv fn ob_pre_blocker(
         return .Some(OB_UNKNOWN.clone())
     }
     let last = doc.history[doc.history.len() - 1].clone()
-    if ob_approval(mut db, mission, doc.attempt.clone())?
+    if ob_approval(tx, mission, doc.attempt.clone())?
         || doc.pending_dirty_commit.clone() is .Some(_)
         || doc.integration_oid.clone() is .Some(_)
         || doc.ready_payload.clone() is .Some(_)
@@ -370,9 +391,9 @@ priv fn ob_pre_blocker(
 }
 
 priv fn ob_after_witness_blocker(
-    mut db: bsqlite.Database, mission: str, doc: ObDocument,
+    tx: sql.Tx, mission: str, doc: ObDocument,
     witness: OnboardingWitnessCheck,
-) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
     match witness {
         .AuthRequired => return .Some(OB_AUTH.clone()),
         .Unavailable => return .Some(OB_SELECT.clone()),
@@ -390,7 +411,7 @@ priv fn ob_after_witness_blocker(
     if prior != doc.attempt
         || last.completed != .Some(false)
         || !last.assistant.is_empty()
-        || ob_has_effects(mut db, mission, doc.attempt.clone())?
+        || ob_has_effects(tx, mission, doc.attempt.clone())?
     {
         return .Some(OB_UNKNOWN.clone())
     }
@@ -400,11 +421,11 @@ priv fn ob_after_witness_blocker(
 /// Evaluate one Rust-format document and the role authority. Provider and
 /// selection checks happen outside any writer transaction in the resume path.
 priv fn ob_document_blocker(
-    mut db: bsqlite.Database, path: str, mission: str, doc: ObDocument,
+    tx: sql.Tx, path: str, mission: str, doc: ObDocument,
 ) -> Option<str> needs {
-    std.sys.Fs, OnboardingRecoveryAuthority,
+    sql.Db, std.sys.Fs, OnboardingRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let pre = ob_pre_blocker(mut db, mission.clone(), doc.clone())?
+    let pre = ob_pre_blocker(tx, mission.clone(), doc.clone())?
     if pre is .Some(_) {
         return pre
     }
@@ -416,7 +437,7 @@ priv fn ob_document_blocker(
         witness_json, selection_json.clone(),
     )
     let post = ob_after_witness_blocker(
-        mut db, mission.clone(), doc.clone(), witness,
+        tx, mission.clone(), doc.clone(), witness,
     )?
     if post is .Some(_) {
         return post
@@ -434,36 +455,36 @@ priv fn ob_document_blocker(
 }
 
 priv fn ob_mission_project(
-    mut db: bsqlite.Database, mission: str,
-) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, mission: str,
+) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = ob_rows_tx(tx,
         "SELECT project_id FROM onboarding_missions WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission)],
+        [sql.text(mission)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
     .Some(ob_text_cell(rows, 0u64, 0u64)?)
 }
 
 priv fn ob_document(
-    mut db: bsqlite.Database, project: str,
-) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, project: str,
+) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = ob_rows_tx(tx,
         "SELECT document FROM project_onboarding WHERE project_id=?1",
-        [bsqlite.OwnedVal.text(project)],
+        [sql.text(project)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
     .Some(ob_text_cell(rows, 0u64, 0u64)?)
 }
 
 priv fn ob_observe(
-    mut db: bsqlite.Database, path: str, target: WorkspaceRecoveryTarget,
+    tx: sql.Tx, path: str, target: WorkspaceRecoveryTarget,
 ) -> ObObserved needs {
-    std.sys.Fs, OnboardingRecoveryAuthority,
+    sql.Db, std.sys.Fs, OnboardingRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let .Some(project) = ob_mission_project(mut db, target.mission_id.clone())? else {
+    let .Some(project) = ob_mission_project(tx, target.mission_id.clone())? else {
         return .Stale
     }
-    let .Some(raw) = ob_document(mut db, project)? else {
+    let .Some(raw) = ob_document(tx, project)? else {
         return .Stale
     }
     let doc = std.json.decode<ObDocument>(raw.clone()) ?? fail .Store
@@ -473,7 +494,7 @@ priv fn ob_observe(
     {
         return .Stale
     }
-    let pre = ob_pre_blocker(mut db, target.mission_id.clone(), doc.clone())?
+    let pre = ob_pre_blocker(tx, target.mission_id.clone(), doc.clone())?
     if pre is .Some(_) {
         return .Ready {
             project: project,
@@ -492,7 +513,7 @@ priv fn ob_observe(
         witness_json, selection_json.clone(),
     )
     let post = ob_after_witness_blocker(
-        mut db, target.mission_id.clone(), doc.clone(), witness,
+        tx, target.mission_id.clone(), doc.clone(), witness,
     )?
     if post is .Some(_) {
         return .Ready {
@@ -533,35 +554,44 @@ pub fn list_onboarding_workspace_recovery(path: str) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, OnboardingRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     let candidates = onboarding_workspace_recovery_candidates(path.clone())?
-    let db = ob_open(path.clone(), false)?
-    defer bsqlite.Database.close(move db)
-    let out: Vec<str> = []
-    for candidate in candidates {
-        let .Some(project) = ob_mission_project(mut db, candidate.mission_id.clone())? else {
-            continue
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return [] }
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Vec<str> {
+                let out: Vec<str> = []
+                for candidate in candidates {
+                    let .Some(project) = ob_mission_project(tx, candidate.mission_id.clone())? else {
+                        continue
+                    }
+                    if OnboardingRecoveryAuthority.project_active(path.clone(), project.clone()) {
+                        continue
+                    }
+                    let .Some(raw) = ob_document(tx, project)? else { continue }
+                    let doc = std.json.decode<ObDocument>(raw) ?? fail .Store
+                    if !ob_candidate(doc.clone()) || !ob_valid_id(doc.attempt.clone()) {
+                        continue
+                    }
+                    let reason = ob_document_blocker(
+                        tx, path.clone(), candidate.mission_id.clone(), doc.clone(),
+                    )?
+                    let state = if reason is .Some(_) { "blocked".clone() } else { "resumable".clone() }
+                    out.push(std.json.encode(WorkspaceRecoveryRow {
+                        scope: "onboarding".clone(),
+                        mission_id: candidate.mission_id.clone(),
+                        attempt_id: doc.attempt.clone(),
+                        title: candidate.title.clone(),
+                        state: state,
+                        reason: reason,
+                    }))
+                }
+                out
+            })?
         }
-        if OnboardingRecoveryAuthority.project_active(path.clone(), project.clone()) {
-            continue
-        }
-        let .Some(raw) = ob_document(mut db, project)? else { continue }
-        let doc = std.json.decode<ObDocument>(raw) ?? fail .Store
-        if !ob_candidate(doc.clone()) || !ob_valid_id(doc.attempt.clone()) {
-            continue
-        }
-        let reason = ob_document_blocker(
-            mut db, path.clone(), candidate.mission_id.clone(), doc.clone(),
-        )?
-        let state = if reason is .Some(_) { "blocked".clone() } else { "resumable".clone() }
-        out.push(std.json.encode(WorkspaceRecoveryRow {
-            scope: "onboarding".clone(),
-            mission_id: candidate.mission_id.clone(),
-            attempt_id: doc.attempt.clone(),
-            title: candidate.title.clone(),
-            state: state,
-            reason: reason,
-        }))
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
     }
-    out
 }
 
 /// Resume one exact Onboarding target. Provider and selection inspection stays
@@ -580,107 +610,105 @@ pub fn resume_onboarding_workspace_recovery(
     {
         fail .Invalid
     }
-    let pre = ob_open(path.clone(), false)?
-    defer bsqlite.Database.close(move pre)
-    if !workspace_recovery_request_member(
-        mut pre, request_id.clone(), target.clone(),
-    )? {
-        fail .Store
-    }
-    let existing = workspace_recovery_receipt_in(
-        mut pre, request_id.clone(), target.clone(),
+    let existing = stored_workspace_recovery_receipt(
+        path.clone(), request_id.clone(), target.clone(),
     )?
     if existing is .Some(saved) { return saved }
-    let observed = ob_observe(mut pre, path.clone(), target.clone())?
-
-    let db = ob_open(path.clone(), true)?
-    defer bsqlite.Database.close(move db)
-    let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
-            if !workspace_recovery_request_member(
-                mut tx, request_id.clone(), target.clone(),
-            )? {
-                fail WorkspaceRecoveryError.Store
-            }
-            let saved = workspace_recovery_receipt_in(
-                mut tx, request_id.clone(), target.clone(),
-            )?
-            if saved is .Some(existing) { return existing }
-            let outcome: str = "stale".clone()
-            let reason: Option<str> = .Some(OB_STALE.clone())
-            match observed.clone() {
-                .Stale => (),
-                .Ready { project, raw, doc, witness, selection_ok, seal_ok } => {
-                    let current = match ob_observe_raw(
-                        mut tx, target.mission_id.clone(),
-                    )? {
-                        .Some((current_project, value)) => {
-                            current_project == project && value == raw
-                        },
-                        .None => false,
-                    }
-                    if current {
-                        let pre_reason = ob_pre_blocker(
-                            mut tx, target.mission_id.clone(), doc.clone(),
-                        )?
-                        if pre_reason is .Some(text) {
-                            outcome = "blocked".clone()
-                            reason = .Some(text)
-                        } else {
-                            match witness {
-                                .Some(check) => {
-                                    let post = ob_after_witness_blocker(
-                                        mut tx, target.mission_id.clone(), doc.clone(), check,
-                                    )?
-                                    if post is .Some(text) {
-                                        outcome = "blocked".clone()
-                                        reason = .Some(text)
-                                    } else if !selection_ok {
-                                        outcome = "blocked".clone()
-                                        reason = .Some(OB_SELECT.clone())
-                                    } else if !seal_ok {
-                                        outcome = "blocked".clone()
-                                        reason = .Some(OB_DRAFT.clone())
-                                    } else {
-                                        outcome = "blocked".clone()
-                                        reason = .Some(OB_BOUNDARY.clone())
-                                    }
-                                },
-                                .None => (),
-                            }
-                        }
-                    }
-                },
-            }
-            let receipt = WorkspaceRecoveryResult {
-                scope: target.scope.clone(),
-                mission_id: target.mission_id.clone(),
-                attempt_id: target.attempt_id.clone(),
-                outcome: outcome,
-                reason: reason,
-            }
-            insert_workspace_recovery_result(
-                mut tx, request_id.clone(), target.clone(), receipt.clone(),
-            ) catch { _ => fail .Store }
-            receipt
-        }) catch {
-            WorkspaceRecoveryError.Invalid => fail .Invalid,
-            WorkspaceRecoveryError.Conflict => fail .Conflict,
-            WorkspaceRecoveryError.Store => fail .Store,
-            error => fail ob_db_error(error),
+    let observed = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> ObObserved {
+                ob_observe(tx, path.clone(), target.clone())?
+            })?
         }
     } catch {
         WorkspaceRecoveryError.Invalid => fail .Invalid,
         WorkspaceRecoveryError.Conflict => fail .Conflict,
         _ => fail .Store,
     }
-    result
+
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> WorkspaceRecoveryResult {
+                if !wr_sql_request_member(
+                    tx, request_id.clone(), target.clone(),
+                )? {
+                    fail WorkspaceRecoveryError.Store
+                }
+                let saved = wr_sql_receipt_in(
+                    tx, request_id.clone(), target.clone(),
+                )?
+                if saved is .Some(existing) { return existing }
+                let outcome: str = "stale".clone()
+                let reason: Option<str> = .Some(OB_STALE.clone())
+                match observed.clone() {
+                    .Stale => (),
+                    .Ready { project, raw, doc, witness, selection_ok, seal_ok } => {
+                        let current = match ob_observe_raw(
+                            tx, target.mission_id.clone(),
+                        )? {
+                            .Some((current_project, value)) => {
+                                current_project == project && value == raw
+                            },
+                            .None => false,
+                        }
+                        if current {
+                            let pre_reason = ob_pre_blocker(
+                                tx, target.mission_id.clone(), doc.clone(),
+                            )?
+                            if pre_reason is .Some(text) {
+                                outcome = "blocked".clone()
+                                reason = .Some(text)
+                            } else {
+                                match witness {
+                                    .Some(check) => {
+                                        let post = ob_after_witness_blocker(
+                                            tx, target.mission_id.clone(), doc.clone(), check,
+                                        )?
+                                        if post is .Some(text) {
+                                            outcome = "blocked".clone()
+                                            reason = .Some(text)
+                                        } else if !selection_ok {
+                                            outcome = "blocked".clone()
+                                            reason = .Some(OB_SELECT.clone())
+                                        } else if !seal_ok {
+                                            outcome = "blocked".clone()
+                                            reason = .Some(OB_DRAFT.clone())
+                                        } else {
+                                            outcome = "blocked".clone()
+                                            reason = .Some(OB_BOUNDARY.clone())
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        }
+                    },
+                }
+                let receipt = WorkspaceRecoveryResult {
+                    scope: target.scope.clone(),
+                    mission_id: target.mission_id.clone(),
+                    attempt_id: target.attempt_id.clone(),
+                    outcome: outcome,
+                    reason: reason,
+                }
+                wr_sql_insert_result(
+                    tx, request_id.clone(), target.clone(), receipt.clone(),
+                ) catch { _ => fail .Store }
+                receipt
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
+    }
 }
 
 priv fn ob_observe_raw(
-    mut db: bsqlite.Database, mission: str,
-) -> Option<(str, str)> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let .Some(project) = ob_mission_project(mut db, mission)? else { return .None }
-    let .Some(raw) = ob_document(mut db, project.clone())? else { return .None }
+    tx: sql.Tx, mission: str,
+) -> Option<(str, str)> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let .Some(project) = ob_mission_project(tx, mission)? else { return .None }
+    let .Some(raw) = ob_document(tx, project.clone())? else { return .None }
     .Some((project, raw))
 }

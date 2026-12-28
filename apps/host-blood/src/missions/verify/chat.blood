@@ -69,77 +69,129 @@ pub struct VerifyReworkResult {
     pub request_id: str,
 }
 
-priv const VC_ISSUE_SQL: str =
-    "SELECT v.build_id,r.kind='review' AND a.run_id IS NULL AND n.successor IS NULL
-     FROM verify_runs r JOIN lifecycle_reviews v USING(review_id)
-     JOIN build_authorizations b USING(build_id)
-     LEFT JOIN verify_chat_attempts a USING(run_id)
-     LEFT JOIN verify_native_successors n ON n.successor=r.run_id
-     WHERE b.mission_id=?1 AND v.review_id=?2 AND r.run_id=?3";
-
-priv const VC_MESSAGES_SQL: str =
-    "SELECT m.sequence,m.request_id,m.text,r.state,r.partial_text,r.error_code,
-            s.review_id IS v.review_id AND s.phase='verify' AND v.verdict_json IS NULL,
-            latest.state,latest.error_code,r.run_id IS latest.run_id
-     FROM verify_chat_messages m JOIN verify_runs origin ON origin.run_id=m.run_id
-     JOIN lifecycle_reviews v ON v.review_id=origin.review_id
-     JOIN lifecycle_state s ON s.build_id=v.build_id
-     JOIN verify_runs latest ON latest.seq=(
-         SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
-     LEFT JOIN verify_chat_attempts a ON a.id=(
-         SELECT max(id) FROM verify_chat_attempts WHERE ordinal=m.ordinal)
-     LEFT JOIN verify_runs r ON r.run_id=a.run_id
-     WHERE m.run_id=?1 AND m.sequence>?2 AND (?3 IS NULL OR m.request_id=?3)
-     ORDER BY m.sequence LIMIT ?4";
-
-priv fn vc_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { VerifyChatError } {
-    host_blood.missions.integration.open_bsqlite_retry(path, writable) catch { _ => fail .Store }
+@derive(sql.Row)
+priv struct IssueBuildRow {
+    pub build_id: str,
+    pub ok: bool,
 }
 
-priv fn vc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-        [bsqlite.OwnedVal.text(name)],
-    ) {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return false }
-    (cell.as_i64() ?? 0i64) != 0i64
+@derive(sql.Row)
+priv struct GateRow {
+    pub phase: str,
+    pub review_id: Option<str>,
+    pub resume_required: bool,
+    pub blocker: Option<str>,
+    pub round: i64,
 }
 
-priv fn vc_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { VerifyChatError } {
-    let .Some(cell) = rows.cell(row, col) else { fail .Store }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    text.clone()
+@derive(sql.Row)
+priv struct VerdictOptRow {
+    pub verdict_json: Option<str>,
 }
 
-priv fn vc_opt_text(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails {
-    VerifyChatError,
-} {
-    let .Some(cell) = rows.cell(row, col) else { fail .Store }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.clone())
+@derive(sql.Row)
+priv struct RunStateRow {
+    pub run_id: str,
+    pub kind: str,
+    pub state: str,
 }
 
-priv fn vc_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { VerifyChatError } {
-    let .Some(cell) = rows.cell(row, col) else { fail .Store }
-    cell.as_i64() ?? fail .Store
+@derive(sql.Row)
+priv struct RootRunRow {
+    pub root_run_id: str,
 }
 
-priv fn vc_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails {
-    VerifyChatError,
-} {
-    let .Some(cell) = rows.cell(row, col) else { fail .Store }
-    if cell.is_null() { return .None }
-    .Some(cell.as_i64() ?? fail .Store)
+@derive(sql.Row)
+priv struct SealOptRow {
+    pub seal: Option<str>,
 }
 
-priv fn vc_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { VerifyChatError } {
-    vc_i64(rows, row, col)? != 0i64
+@derive(sql.Row)
+priv struct SealTextRow {
+    pub seal: str,
+}
+
+@derive(sql.Row)
+priv struct SelectionOptRow {
+    pub selection_json: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SelectionTextRow {
+    pub selection_json: str,
+}
+
+@derive(sql.Row)
+priv struct FollowUpAssignedRow {
+    pub prior_json: str,
+    pub seal: Option<str>,
+    pub selection_json: Option<str>,
+    pub origin_review_id: Option<str>,
+    pub base_review_id: Option<str>,
+    pub origin_kind: Option<str>,
+    pub base_kind: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct ProjectIdRow {
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct ChatMessageRow {
+    pub sequence: i64,
+    pub request_id: str,
+    pub text: str,
+    pub state: Option<str>,
+    pub partial_text: Option<str>,
+    pub error_code: Option<str>,
+    pub active: bool,
+    pub latest_state: str,
+    pub latest_error: Option<str>,
+    pub same_run: bool,
+}
+
+@derive(sql.Row)
+priv struct ReplayRow {
+    pub mission_id: str,
+    pub review_id: str,
+    pub run_id: str,
+    pub text: str,
+}
+
+@derive(sql.Row)
+priv struct PayloadRow {
+    pub payload: str,
+}
+
+@derive(sql.Row)
+priv struct RunIdRow {
+    pub run_id: str,
+}
+
+@derive(sql.Row)
+priv struct ReworkGateRow {
+    pub build_id: str,
+    pub phase: str,
+    pub round: i64,
+    pub version: i64,
+    pub review_id: Option<str>,
+    pub resume_required: bool,
+    pub blocker: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct RunKindStateRow {
+    pub run_id: str,
+    pub kind: str,
+    pub state: str,
+}
+
+priv fn vc_table_exists(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } {
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
+    ) catch { _ => return false }
+    found is .Some(_)
 }
 
 priv fn vc_canonical(value: str) -> bool {
@@ -234,216 +286,196 @@ priv fn vc_token_allowed(token: str) -> bool {
     true
 }
 
-priv fn vc_mission_exists(mut db: bsqlite.Database, mission: str) -> bool needs { std.sys.Fs } fails {
+priv fn vc_mission_exists(tx: sql.Tx, mission: str) -> bool needs { std.sys.Fs, sql.Db } fails {
     VerifyChatError,
 } {
-    let rows = db.query_params(
-        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?1)",
-        [bsqlite.OwnedVal.text(mission)],
+    let flag = tx.scalar<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=${mission.clone()})",
     ) catch { _ => fail .Store }
-    if rows.is_empty() { fail .Store }
-    vc_bool(rows, 0u64, 0u64)?
+    flag != 0i64
 }
 
 priv fn vc_issue_build(
-    mut db: bsqlite.Database, mission: str, review: str, run: str,
-) -> str needs { std.sys.Fs } fails { VerifyChatError } {
-    if !vc_mission_exists(mut db, mission.clone())? { fail .MissionNotFound }
-    let rows = db.query_params(
-        VC_ISSUE_SQL,
-        [
-            bsqlite.OwnedVal.text(mission),
-            bsqlite.OwnedVal.text(review),
-            bsqlite.OwnedVal.text(run),
-        ],
+    tx: sql.Tx, mission: str, review: str, run: str,
+) -> str needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
+    if !vc_mission_exists(tx, mission.clone())? { fail .MissionNotFound }
+    let row = tx.query_opt<IssueBuildRow>(
+        sql"SELECT v.build_id AS build_id,
+            (r.kind='review' AND a.run_id IS NULL AND n.successor IS NULL) AS ok
+         FROM verify_runs r JOIN lifecycle_reviews v USING(review_id)
+         JOIN build_authorizations b USING(build_id)
+         LEFT JOIN verify_chat_attempts a USING(run_id)
+         LEFT JOIN verify_native_successors n ON n.successor=r.run_id
+         WHERE b.mission_id=${mission.clone()} AND v.review_id=${review.clone()} AND r.run_id=${run.clone()}",
     ) catch { _ => fail .Store }
-    if rows.is_empty() { fail .ReviewNotFound }
-    let build = vc_text(rows, 0u64, 0u64)?
-    if !vc_bool(rows, 0u64, 1u64)? { fail .Stale }
-    build
+    let .Some(row) = row else { fail .ReviewNotFound }
+    if !row.ok { fail .Stale }
+    row.build_id
 }
 
 priv fn vc_active(
-    mut db: bsqlite.Database, mission: str, review: str, run: str, build: str,
-) -> bool needs { std.sys.Fs } fails { VerifyChatError } {
-    let gate = db.query_params(
-        "SELECT phase,review_id,resume_required,blocker,round FROM lifecycle_state WHERE build_id=?1",
-        [bsqlite.OwnedVal.text(build.clone())],
+    tx: sql.Tx, mission: str, review: str, run: str, build: str,
+) -> bool needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
+    let gate = tx.query_opt<GateRow>(
+        sql"SELECT phase AS phase,review_id AS review_id,resume_required AS resume_required,
+            blocker AS blocker,round AS round FROM lifecycle_state WHERE build_id=${build.clone()}",
     ) catch { _ => fail .Store }
-    if gate.is_empty() { return false }
-    let phase = vc_text(gate, 0u64, 0u64)?
-    let gate_review = vc_opt_text(gate, 0u64, 1u64)?
-    let resumed = vc_bool(gate, 0u64, 2u64)?
-    let blocker = vc_opt_text(gate, 0u64, 3u64)?
-    let round = vc_i64(gate, 0u64, 4u64)?
-    if phase != "verify" || gate_review != .Some(review.clone())
-        || resumed || blocker is .Some(_)
+    let .Some(gate_row) = gate else { return false }
+    if gate_row.phase != "verify" || gate_row.review_id != .Some(review.clone())
+        || gate_row.resume_required || gate_row.blocker is .Some(_)
     {
         return false
     }
-    let review_rows = db.query_params(
-        "SELECT verdict_json FROM lifecycle_reviews
-         WHERE review_id=?1 AND build_id=?2 AND round=?3",
-        [
-            bsqlite.OwnedVal.text(review.clone()),
-            bsqlite.OwnedVal.text(build.clone()),
-            bsqlite.OwnedVal.Int(round),
-        ],
+    let review_row = tx.query_opt<VerdictOptRow>(
+        sql"SELECT verdict_json AS verdict_json FROM lifecycle_reviews
+         WHERE review_id=${review.clone()} AND build_id=${build.clone()} AND round=${gate_row.round}",
     ) catch { _ => fail .Store }
-    if review_rows.is_empty() { return false }
-    if vc_opt_text(review_rows, 0u64, 0u64)? is .Some(_) { return false }
-    let latest = db.query_params(
-        "SELECT run_id,kind,state FROM verify_runs WHERE review_id=?1 ORDER BY seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(review.clone())],
+    let .Some(review_row) = review_row else { return false }
+    if review_row.verdict_json is .Some(_) { return false }
+    let latest = tx.query_opt<RunStateRow>(
+        sql"SELECT run_id AS run_id,kind AS kind,state AS state FROM verify_runs
+         WHERE review_id=${review.clone()} ORDER BY seq DESC LIMIT 1",
     ) catch { _ => fail .Store }
-    if latest.is_empty() { return false }
-    let latest_id = vc_text(latest, 0u64, 0u64)?
-    let latest_kind = vc_text(latest, 0u64, 1u64)?
-    let latest_state = vc_text(latest, 0u64, 2u64)?
-    if latest_kind != "review"
-        || !(latest_state == "queued" || latest_state == "running")
+    let .Some(latest_row) = latest else { return false }
+    if latest_row.kind != "review"
+        || !(latest_row.state == "queued" || latest_row.state == "running")
     {
         return false
     }
     // The public run id is the root of any follow-up chain.
+    let latest_id = latest_row.run_id.clone()
     let root = latest_id.clone()
-    if vc_table_exists(mut db, "verify_chat_attempts") {
-        let attempts = db.query_params(
-            "SELECT root_run_id FROM verify_chat_attempts WHERE run_id=?1",
-            [bsqlite.OwnedVal.text(latest_id.clone())],
+    if vc_table_exists(tx, "verify_chat_attempts") {
+        let attempts = tx.query_opt<RootRunRow>(
+            sql"SELECT root_run_id AS root_run_id FROM verify_chat_attempts WHERE run_id=${latest_id.clone()}",
         ) catch { _ => fail .Store }
-        if !attempts.is_empty() {
-            root = vc_text(attempts, 0u64, 0u64)?
+        if attempts is .Some(value) {
+            root = value.root_run_id
         }
     }
-    if root == latest_id && vc_table_exists(mut db, "verify_native_successors") {
-        let successors = db.query_params(
-            "SELECT root_run_id FROM verify_native_successors WHERE successor=?1",
-            [bsqlite.OwnedVal.text(latest_id.clone())],
+    if root == latest_id && vc_table_exists(tx, "verify_native_successors") {
+        let successors = tx.query_opt<RootRunRow>(
+            sql"SELECT root_run_id AS root_run_id FROM verify_native_successors WHERE successor=${latest_id.clone()}",
         ) catch { _ => fail .Store }
-        if !successors.is_empty() {
-            root = vc_text(successors, 0u64, 0u64)?
+        if successors is .Some(value) {
+            root = value.root_run_id
         }
     }
     if root != run { return false }
-    let inputs = db.query_params(
-        "SELECT seal FROM verify_inputs WHERE review_id=?1",
-        [bsqlite.OwnedVal.text(review.clone())],
+    let inputs = tx.query_opt<SealOptRow>(
+        sql"SELECT seal AS seal FROM verify_inputs WHERE review_id=${review.clone()}",
     ) catch { _ => fail .Store }
-    if inputs.is_empty() { return false }
-    let .Some(seal) = vc_opt_text(inputs, 0u64, 0u64)? else { return false }
-    let reviewer: Option<str> = if vc_table_exists(mut db, "verify_reviewer_bindings") {
-        let bindings = db.query_params(
-            "SELECT selection_json FROM verify_reviewer_bindings WHERE run_id=?1",
-            [bsqlite.OwnedVal.text(latest_id.clone())],
+    let .Some(inputs_row) = inputs else { return false }
+    let .Some(seal) = inputs_row.seal else { return false }
+    let reviewer: Option<str> = if vc_table_exists(tx, "verify_reviewer_bindings") {
+        let bindings = tx.query_opt<SelectionOptRow>(
+            sql"SELECT selection_json AS selection_json FROM verify_reviewer_bindings WHERE run_id=${latest_id.clone()}",
         ) catch { _ => fail .Store }
-        if bindings.is_empty() { .None } else { vc_opt_text(bindings, 0u64, 0u64)? }
+        match bindings {
+            .Some(row) => row.selection_json,
+            .None => .None,
+        }
     } else {
         .None
     }
     let selection = match reviewer {
         .Some(raw) => raw,
         .None => {
-            let approved = db.query_params(
-                "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
-                [bsqlite.OwnedVal.text(mission)],
+            let approved = tx.query_opt<SelectionTextRow>(
+                sql"SELECT selection_json AS selection_json FROM mission_approvals WHERE mission_id=${mission.clone()}",
             ) catch { _ => fail .Store }
-            if approved.is_empty() { return false }
-            vc_text(approved, 0u64, 0u64)?
+            let .Some(approved_row) = approved else { return false }
+            approved_row.selection_json
         },
     }
     if !vc_valid_selection(selection.clone()) { return false }
-    vc_follow_up_authorized(mut db, latest_id, review, seal, selection)?
+    vc_follow_up_authorized(tx, latest_id, review, seal, selection)?
 }
 
 /// A logical root is a routing key. An assigned follow-up also needs the
 /// original review's seal, frozen reviewer and a valid prior verdict.
 priv fn vc_follow_up_authorized(
-    mut db: bsqlite.Database, run: str, review: str, seal: str, selection: str,
-) -> bool needs { std.sys.Fs } fails { VerifyChatError } {
-    if !vc_table_exists(mut db, "verify_chat_attempts") { return true }
-    let assigned = db.query_params(
-        "SELECT a.prior_json,m.seal,m.selection_json,origin.review_id,base.review_id,
-                origin.kind,base.kind
+    tx: sql.Tx, run: str, review: str, seal: str, selection: str,
+) -> bool needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
+    if !vc_table_exists(tx, "verify_chat_attempts") { return true }
+    let assigned = tx.query_opt<FollowUpAssignedRow>(
+        sql"SELECT a.prior_json AS prior_json,m.seal AS seal,m.selection_json AS selection_json,
+                origin.review_id AS origin_review_id,base.review_id AS base_review_id,
+                origin.kind AS origin_kind,base.kind AS base_kind
          FROM verify_chat_attempts a LEFT JOIN verify_chat_messages m USING(ordinal)
          LEFT JOIN verify_runs origin ON origin.run_id=m.run_id
-         LEFT JOIN verify_runs base ON base.run_id=a.root_run_id WHERE a.run_id=?1",
-        [bsqlite.OwnedVal.text(run)],
+         LEFT JOIN verify_runs base ON base.run_id=a.root_run_id WHERE a.run_id=${run.clone()}",
     ) catch { _ => fail .Store }
-    if assigned.is_empty() { return true }
-    if vc_opt_text(assigned, 0u64, 1u64)? != .Some(seal.clone())
-        || vc_opt_text(assigned, 0u64, 3u64)? != .Some(review.clone())
-        || vc_opt_text(assigned, 0u64, 4u64)? != .Some(review.clone())
-        || vc_opt_text(assigned, 0u64, 5u64)? != .Some("review")
-        || vc_opt_text(assigned, 0u64, 6u64)? != .Some("review")
+    let .Some(row) = assigned else { return true }
+    if row.seal != .Some(seal.clone())
+        || row.origin_review_id != .Some(review.clone())
+        || row.base_review_id != .Some(review.clone())
+        || row.origin_kind != .Some("review".clone())
+        || row.base_kind != .Some("review".clone())
     {
         return false
     }
     let current = std.json.decode<host_blood.agents.Selection>(selection) ?? return false
-    let frozen_json = vc_text(assigned, 0u64, 2u64)?
-    let frozen = std.json.decode<host_blood.agents.Selection>(frozen_json) ?? return false
+    let frozen = std.json.decode<host_blood.agents.Selection>(row.selection_json ?? return false) ?? return false
     if current != frozen { return false }
-    let prior_json = vc_text(assigned, 0u64, 0u64)?
-    let .Some(prior) = parse_review_verdict_receipt(prior_json) else { return false }
-    let members = db.query_params(
-        "SELECT json_extract(p.value,'$.project_id')
+    let .Some(prior) = parse_review_verdict_receipt(row.prior_json.clone()) else { return false }
+    let members = tx.query_as<ProjectIdRow>(
+        sql"SELECT json_extract(p.value,'$.project_id') AS project_id
          FROM lifecycle_reviews r,json_each(r.input_json,'$.projects') p
-         WHERE r.review_id=?1",
-        [bsqlite.OwnedVal.text(review)],
+         WHERE r.review_id=${review.clone()}",
     ) catch { _ => fail .Store }
     let project_ids: Vec<str> = []
-    for index in 0..members.len() {
-        project_ids.push(vc_text(members, index, 0u64)?)
+    for member in members {
+        project_ids.push(member.project_id.clone())
     }
     valid_review_verdict_receipt(prior, project_ids.view_of())
 }
 
 priv fn vc_messages(
-    mut db: bsqlite.Database, run: str, after: i64, limit: u64, request: Option<str>,
-) -> Vec<VerifyChatMessage> needs { std.sys.Fs } fails { VerifyChatError } {
-    let request_bind = match request.clone() {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let rows = db.query_params(
-        VC_MESSAGES_SQL,
-        [
-            bsqlite.OwnedVal.text(run),
-            bsqlite.OwnedVal.Int(after),
-            request_bind,
-            bsqlite.OwnedVal.Int(limit.to_i64()),
-        ],
+    tx: sql.Tx, run: str, after: i64, limit: u64, request: Option<str>,
+) -> Vec<VerifyChatMessage> needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
+    let request_bind = host_blood.db.sql_opt_text(request.clone())
+    let rows = tx.query_as<ChatMessageRow>(
+        sql"SELECT m.sequence AS sequence,m.request_id AS request_id,m.text AS text,
+                r.state AS state,r.partial_text AS partial_text,r.error_code AS error_code,
+                (s.review_id IS v.review_id AND s.phase='verify' AND v.verdict_json IS NULL) AS active,
+                latest.state AS latest_state,latest.error_code AS latest_error,
+                (r.run_id IS latest.run_id) AS same_run
+         FROM verify_chat_messages m JOIN verify_runs origin ON origin.run_id=m.run_id
+         JOIN lifecycle_reviews v ON v.review_id=origin.review_id
+         JOIN lifecycle_state s ON s.build_id=v.build_id
+         JOIN verify_runs latest ON latest.seq=(
+             SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
+         LEFT JOIN verify_chat_attempts a ON a.id=(
+             SELECT max(id) FROM verify_chat_attempts WHERE ordinal=m.ordinal)
+         LEFT JOIN verify_runs r ON r.run_id=a.run_id
+         WHERE m.run_id=${run.clone()} AND m.sequence>${after} AND (${request_bind} IS NULL OR m.request_id=${request_bind})
+         ORDER BY m.sequence LIMIT ${limit.to_i64()}",
     ) catch { _ => fail .Store }
     let out: Vec<VerifyChatMessage> = []
-    for index in 0..rows.len() {
-        let state = vc_opt_text(rows, index, 3u64)?
-        let text = vc_opt_text(rows, index, 4u64)?
-        let active = vc_bool(rows, index, 6u64)?
-        let latest_state = vc_text(rows, index, 7u64)?
-        let latest_error = vc_opt_text(rows, index, 8u64)?
-        let same_run = vc_bool(rows, index, 9u64)?
+    for row in rows.view_of() {
         let status: str = ""
         let error_code: Option<str> = .None
-        let has_state = state is .Some(_)
-        match state.clone() {
+        let has_state = row.state is .Some(_)
+        match row.state.clone() {
             .Some(value) if value == "passed" || value == "findings" => {
                 status = "completed".clone()
             },
             .Some(value) if value == "failed" => {
                 status = "failed".clone()
-                error_code = vc_opt_text(rows, index, 5u64)?
+                error_code = row.error_code.clone()
             },
             .Some(value) if value == "interrupted" => {
                 status = "interrupted".clone()
-                error_code = vc_opt_text(rows, index, 5u64)?
+                error_code = row.error_code.clone()
             },
-            _ if !active || (has_state && !same_run) => {
+            _ if !row.active || (has_state && !row.same_run) => {
                 status = "interrupted".clone()
                 error_code = .Some("stale_state".clone())
             },
-            .None if latest_state == "failed" || latest_state == "interrupted" => {
+            .None if row.latest_state == "failed" || row.latest_state == "interrupted" => {
                 status = "interrupted".clone()
-                error_code = latest_error
+                error_code = row.latest_error.clone()
             },
             .Some(value) if value == "running" => {
                 status = "running".clone()
@@ -456,17 +488,16 @@ priv fn vc_messages(
             },
             _ => fail .Store,
         }
-        let sequence_value = vc_i64(rows, index, 0u64)?
-        if sequence_value <= 0i64 { fail .Store }
-        let body = match text {
+        if row.sequence <= 0i64 { fail .Store }
+        let body = match row.partial_text.clone() {
             .Some(value) => value,
             .None => "".clone(),
         }
         let reply = if vc_safe(body.clone()) { body } else { "[redacted]".clone() }
         out.push(VerifyChatMessage {
-            sequence: sequence_value.to_u64(),
-            request_id: vc_text(rows, index, 1u64)?,
-            text: vc_text(rows, index, 2u64)?,
+            sequence: row.sequence.to_u64(),
+            request_id: row.request_id.clone(),
+            text: row.text.clone(),
             status: status,
             reply_text: reply,
             error_code: error_code,
@@ -476,28 +507,36 @@ priv fn vc_messages(
 }
 
 priv fn vc_replay(
-    mut db: bsqlite.Database, mission: str, review: str, run: str, request_id: str,
-    text: str,
-) -> Option<VerifyChatMessage> needs { std.sys.Fs } fails { VerifyChatError } {
-    let rows = db.query_params(
-        "SELECT b.mission_id,v.review_id,m.run_id,m.text FROM verify_chat_messages m
+    tx: sql.Tx, mission: str, review: str, run: str, request_id: str, text: str,
+) -> Option<VerifyChatMessage> needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
+    let row = tx.query_opt<ReplayRow>(
+        sql"SELECT b.mission_id AS mission_id,v.review_id AS review_id,m.run_id AS run_id,m.text AS text
+         FROM verify_chat_messages m
          JOIN verify_runs r USING(run_id) JOIN lifecycle_reviews v USING(review_id)
-         JOIN build_authorizations b USING(build_id) WHERE m.request_id=?1",
-        [bsqlite.OwnedVal.text(request_id.clone())],
+         JOIN build_authorizations b USING(build_id) WHERE m.request_id=${request_id.clone()}",
     ) catch { _ => fail .Store }
-    if rows.is_empty() { return .None }
-    let old_mission = vc_text(rows, 0u64, 0u64)?
-    let old_review = vc_text(rows, 0u64, 1u64)?
-    let old_run = vc_text(rows, 0u64, 2u64)?
-    let old_text = vc_text(rows, 0u64, 3u64)?
-    if old_mission != mission || old_review != review || old_run != run
-        || old_text != text
+    let .Some(old) = row else { return .None }
+    if old.mission_id != mission || old.review_id != review || old.run_id != run
+        || old.text != text
     {
         fail .Conflict
     }
-    let found = vc_messages(mut db, run, 0i64, 1u64, .Some(request_id.clone()))?
+    let found = vc_messages(tx, run, 0i64, 1u64, .Some(request_id.clone()))?
     if found.is_empty() { fail .Store }
     .Some(found[0u64].clone())
+}
+
+priv fn vc_read_pins(path: str, mission: str, review: str) -> Option<VerifyChatPins> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { VerifyChatError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<VerifyChatPins> {
+                vc_pins(tx, mission.clone(), review.clone())?
+            })?
+        }
+    } catch { _ => fail .Store }
 }
 
 // Read one Verify reviewer follow-up transcript page.
@@ -522,27 +561,40 @@ priv fn vc_load_transcript(
         } else { value.to_i64() },
         .None => 0i64,
     }
-    let db = vc_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let build = vc_issue_build(mut db, mission.clone(), review.clone(), run.clone())?
-    let can_send = vc_active(mut db, mission.clone(), review.clone(), run.clone(), build.clone())?
-    let messages = vc_messages(mut db, run.clone(), after, page_limit + 1u64, .None)?
-    let keep = if messages.len() > page_limit { page_limit } else { messages.len() }
-    let next_cursor: Option<u64> = if messages.len() > page_limit && keep > 0u64 {
-        .Some(messages[keep - 1u64].sequence)
-    } else {
-        .None
-    }
-    let kept: Vec<VerifyChatMessage> = []
-    for index in 0..keep { kept.push(messages[index].clone()) }
-    VerifyChatTranscript {
-        mission_id: mission.clone(),
-        build_id: build.clone(),
-        review_id: review.clone(),
-        run_id: run.clone(),
-        can_send: can_send,
-        messages: kept,
-        next_cursor: next_cursor,
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> VerifyChatTranscript {
+                let build = vc_issue_build(tx, mission.clone(), review.clone(), run.clone())?
+            let can_send = vc_active(tx, mission.clone(), review.clone(), run.clone(), build.clone())?
+            let messages = vc_messages(tx, run.clone(), after, page_limit + 1u64, .None)?
+            let keep = if messages.len() > page_limit { page_limit } else { messages.len() }
+            let next_cursor: Option<u64> = if messages.len() > page_limit && keep > 0u64 {
+                .Some(messages[keep - 1u64].sequence)
+            } else {
+                .None
+            }
+            let kept: Vec<VerifyChatMessage> = []
+            for index in 0..keep { kept.push(messages[index].clone()) }
+            VerifyChatTranscript {
+                mission_id: mission.clone(),
+                build_id: build.clone(),
+                review_id: review.clone(),
+                run_id: run.clone(),
+                can_send: can_send,
+                messages: kept,
+                next_cursor: next_cursor,
+            }
+            })?
+        }
+    } catch {
+        VerifyChatError.Invalid => fail .Invalid,
+        VerifyChatError.MissionNotFound => fail .MissionNotFound,
+        VerifyChatError.ReviewNotFound => fail .ReviewNotFound,
+        VerifyChatError.Stale => fail .Stale,
+        VerifyChatError.Conflict => fail .Conflict,
+        VerifyChatError.TooLarge => fail .TooLarge,
+        _ => fail .Store,
     }
 }
 
@@ -552,13 +604,12 @@ pub fn verify_chat_transcript(
 ) -> VerifyChatTranscript needs {
     std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process,
 } fails { VerifyChatError } {
-    let before = vc_load_transcript(path, mission, review, run, after_sequence, limit)?
+    let before = vc_load_transcript(path, mission.clone(), review.clone(), run.clone(), after_sequence, limit)?
     if !before.can_send { return before }
-    let db = vc_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let inspected = vc_inspected(path, vc_pins(mut db, mission, review)?)
-    let result = vc_load_transcript(path, mission, review, run, after_sequence, limit)?
-    result.can_send = result.can_send && inspected.is_some() && inspected == vc_pins(mut db, mission, review)?
+    let inspected = vc_inspected(path, vc_read_pins(path, mission.clone(), review.clone())?)
+    let result = vc_load_transcript(path, mission.clone(), review.clone(), run.clone(), after_sequence, limit)?
+    let current = vc_read_pins(path, mission, review)?
+    result.can_send = result.can_send && inspected.is_some() && inspected == current
     result
 }
 
@@ -575,74 +626,75 @@ pub fn verify_chat_send(
         fail .Invalid
     }
     if text.len() > 8192u64 { fail .TooLarge }
-    let db = vc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    if vc_replay(mut db, mission, review, run, request_id, text)? is .Some(old) {
-        return VerifyChatSend { created: false, message: old.clone() }
-    }
-    let pins = vc_inspected(path, vc_pins(mut db, mission, review)?)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> VerifyChatSend {
-        if vc_replay(
-            mut tx, mission.clone(), review.clone(), run.clone(), request_id.clone(), text.clone(),
-        )? is .Some(old) {
-            return VerifyChatSend { created: false, message: old }
-        }
-        let build = vc_issue_build(mut tx, mission.clone(), review.clone(), run.clone())?
-        if !vc_active(mut tx, mission.clone(), review.clone(), run.clone(), build.clone())? {
-            fail .Stale
-        }
-        if pins.is_none() || pins != vc_pins(mut tx, mission, review)? { fail .Stale }
-        let inputs = tx.query_params(
-            "SELECT seal FROM verify_inputs WHERE review_id=?1",
-            [bsqlite.OwnedVal.text(review.clone())],
-        ) catch { _ => fail .Store }
-        if inputs.is_empty() { fail .Stale }
-        let seal = vc_text(inputs, 0u64, 0u64)?
-        let latest_rows = tx.query_params(
-            "SELECT run_id FROM verify_runs WHERE review_id=?1 ORDER BY seq DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(review.clone())],
-        ) catch { _ => fail .Store }
-        if latest_rows.is_empty() { fail .Stale }
-        let latest_run = vc_text(latest_rows, 0u64, 0u64)?
-        let reviewer: Option<str> = if vc_table_exists(mut tx, "verify_reviewer_bindings") {
-            let bindings = tx.query_params(
-                "SELECT selection_json FROM verify_reviewer_bindings WHERE run_id=?1",
-                [bsqlite.OwnedVal.text(latest_run.clone())],
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let replayed = sql.tx(|mut tx: sql.Tx| -> Option<VerifyChatMessage> {
+                vc_replay(tx, mission.clone(), review.clone(), run.clone(), request_id.clone(), text.clone())?
+            })?
+            if replayed is .Some(old) {
+                return VerifyChatSend { created: false, message: old.clone() }
+            }
+        let before_pins = sql.tx(|mut tx: sql.Tx| -> Option<VerifyChatPins> {
+            vc_pins(tx, mission.clone(), review.clone())?
+        }) catch { _ => fail .Store }
+        let pins = vc_inspected(path, before_pins)
+        sql.tx_write(|mut tx: sql.Tx| -> VerifyChatSend {
+            if vc_replay(
+                tx, mission.clone(), review.clone(), run.clone(), request_id.clone(), text.clone(),
+            )? is .Some(old) {
+                return VerifyChatSend { created: false, message: old }
+            }
+            let build = vc_issue_build(tx, mission.clone(), review.clone(), run.clone())?
+            if !vc_active(tx, mission.clone(), review.clone(), run.clone(), build.clone())? {
+                fail .Stale
+            }
+            if pins.is_none() || pins != vc_pins(tx, mission.clone(), review.clone())? { fail .Stale }
+            let inputs = tx.query_opt<SealTextRow>(
+                sql"SELECT seal AS seal FROM verify_inputs WHERE review_id=${review.clone()}",
             ) catch { _ => fail .Store }
-            if bindings.is_empty() { .None } else { vc_opt_text(bindings, 0u64, 0u64)? }
-        } else {
-            .None
-        }
-        let selection = match reviewer {
-            .Some(raw) => raw,
-            .None => {
-                let approved = tx.query_params(
-                    "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
-                    [bsqlite.OwnedVal.text(mission.clone())],
+            let .Some(inputs_row) = inputs else { fail .Stale }
+            let seal = inputs_row.seal
+            let latest_rows = tx.query_opt<RunIdRow>(
+                sql"SELECT run_id AS run_id FROM verify_runs WHERE review_id=${review.clone()} ORDER BY seq DESC LIMIT 1",
+            ) catch { _ => fail .Store }
+            let .Some(latest_row) = latest_rows else { fail .Stale }
+            let latest_run = latest_row.run_id
+            let reviewer: Option<str> = if vc_table_exists(tx, "verify_reviewer_bindings") {
+                let bindings = tx.query_opt<SelectionOptRow>(
+                    sql"SELECT selection_json AS selection_json FROM verify_reviewer_bindings WHERE run_id=${latest_run.clone()}",
                 ) catch { _ => fail .Store }
-                if approved.is_empty() { fail .Stale }
-                vc_text(approved, 0u64, 0u64)?
-            },
+                match bindings {
+                    .Some(row) => row.selection_json,
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let selection = match reviewer {
+                .Some(raw) => raw,
+                .None => {
+                    let approved = tx.query_opt<SelectionTextRow>(
+                        sql"SELECT selection_json AS selection_json FROM mission_approvals WHERE mission_id=${mission.clone()}",
+                    ) catch { _ => fail .Store }
+                    let .Some(approved_row) = approved else { fail .Stale }
+                    approved_row.selection_json
+                },
+            }
+            let _ = tx.exec(
+                sql"INSERT INTO verify_chat_messages(run_id,sequence,request_id,text,seal,selection_json)
+                 SELECT ${run.clone()},coalesce(max(sequence),0)+1,${request_id.clone()},${text.clone()},${seal.clone()},${selection.clone()}
+                 FROM verify_chat_messages WHERE run_id=${run.clone()}",
+            )?
+            let .Some(inserted) = vc_replay(
+                tx, mission.clone(), review.clone(), run.clone(), request_id.clone(), text.clone(),
+            )? else {
+                fail .Store
+            }
+            VerifyChatSend { created: true, message: inserted }
+            })?
         }
-        let _ = tx.exec_params(
-            "INSERT INTO verify_chat_messages(run_id,sequence,request_id,text,seal,selection_json)
-             SELECT ?1,coalesce(max(sequence),0)+1,?2,?3,?4,?5
-             FROM verify_chat_messages WHERE run_id=?1",
-            [
-                bsqlite.OwnedVal.text(run.clone()),
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(text.clone()),
-                bsqlite.OwnedVal.text(seal),
-                bsqlite.OwnedVal.text(selection),
-            ],
-        ) catch { _ => fail .Store }
-        let .Some(inserted) = vc_replay(
-            mut tx, mission.clone(), review.clone(), run.clone(), request_id.clone(), text.clone(),
-        )? else {
-            fail .Store
-        }
-        VerifyChatSend { created: true, message: inserted }
-    }) catch {
+    } catch {
         VerifyChatError.Invalid => fail .Invalid,
         VerifyChatError.MissionNotFound => fail .MissionNotFound,
         VerifyChatError.ReviewNotFound => fail .ReviewNotFound,
@@ -672,150 +724,124 @@ pub fn verify_rework(
     }
     if direction.trim().is_empty() || direction.len() > 8192u64 { fail .Invalid }
     let payload = vc_action_payload(review.clone(), direction.clone())
-    let db = vc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let replayed = db.query_params("SELECT payload FROM verify_requests WHERE mission_id=?1 AND request_id=?2",
-        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(request_id)]) catch { _ => fail .Store }
-    if !replayed.is_empty() {
-        if vc_text(replayed, 0u64, 0u64)? != payload { fail .Conflict }
-        return VerifyReworkResult { created: false, request_id: request_id.clone() }
-    }
-    let pins = vc_inspected(path, vc_pins(mut db, mission, review)?)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> VerifyReworkResult {
-        let previous = tx.query_params(
-            "SELECT payload FROM verify_requests WHERE mission_id=?1 AND request_id=?2",
-            [
-                bsqlite.OwnedVal.text(mission.clone()),
-                bsqlite.OwnedVal.text(request_id.clone()),
-            ],
-        ) catch { _ => fail .Store }
-        if !previous.is_empty() {
-            let old = vc_text(previous, 0u64, 0u64)?
-            if old != payload { fail .Conflict }
-            return VerifyReworkResult { created: false, request_id: request_id.clone() }
-        }
-        if !vc_mission_exists(mut tx, mission.clone())? { fail .MissionNotFound }
-        let exists = tx.query_params(
-            "SELECT EXISTS(SELECT 1 FROM lifecycle_reviews JOIN build_authorizations USING(build_id)
-             WHERE mission_id=?1 AND review_id=?2)",
-            [
-                bsqlite.OwnedVal.text(mission.clone()),
-                bsqlite.OwnedVal.text(review.clone()),
-            ],
-        ) catch { _ => fail .Store }
-        if exists.is_empty() || !vc_bool(exists, 0u64, 0u64)? { fail .ReviewNotFound }
-        let gate = tx.query_params(
-            "SELECT s.build_id,s.phase,s.round,s.version,s.review_id,s.resume_required,s.blocker
-             FROM lifecycle_state s JOIN build_authorizations b USING(build_id) WHERE b.mission_id=?1",
-            [bsqlite.OwnedVal.text(mission.clone())],
-        ) catch { _ => fail .Store }
-        if gate.is_empty() { fail .Stale }
-        let build = vc_text(gate, 0u64, 0u64)?
-        let phase = vc_text(gate, 0u64, 1u64)?
-        let round = vc_i64(gate, 0u64, 2u64)?
-        let version = vc_i64(gate, 0u64, 3u64)?
-        let gate_review = vc_opt_text(gate, 0u64, 4u64)?
-        let parked = vc_bool(gate, 0u64, 5u64)?
-        let blocker = vc_opt_text(gate, 0u64, 6u64)?
-        if gate_review != .Some(review.clone()) {
-            fail .Stale
-        }
-        match blocker {
-            .Some(value) => if value == "merge_active" || value == "merge_uncertain" {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let replayed = sql.tx(|mut tx: sql.Tx| -> Option<PayloadRow> {
+                tx.query_opt<PayloadRow>(
+                    sql"SELECT payload AS payload FROM verify_requests WHERE mission_id=${mission.clone()} AND request_id=${request_id.clone()}",
+                )?
+            })?
+            if replayed is .Some(old) {
+                if old.payload != payload { fail .Conflict }
+                return VerifyReworkResult { created: false, request_id: request_id.clone() }
+            }
+            let before_pins = sql.tx(|mut tx: sql.Tx| -> Option<VerifyChatPins> {
+                vc_pins(tx, mission.clone(), review.clone())?
+            })?
+            let pins = vc_inspected(path, before_pins)
+            sql.tx_write(|mut tx: sql.Tx| -> VerifyReworkResult {
+                let previous = tx.query_opt<PayloadRow>(
+                sql"SELECT payload AS payload FROM verify_requests WHERE mission_id=${mission.clone()} AND request_id=${request_id.clone()}",
+            )?
+            if previous is .Some(old) {
+                if old.payload != payload { fail .Conflict }
+                return VerifyReworkResult { created: false, request_id: request_id.clone() }
+            }
+            if !vc_mission_exists(tx, mission.clone())? { fail .MissionNotFound }
+            let exists = tx.scalar<i64>(
+                sql"SELECT EXISTS(SELECT 1 FROM lifecycle_reviews JOIN build_authorizations USING(build_id)
+                 WHERE mission_id=${mission.clone()} AND review_id=${review.clone()})",
+            )?
+            if exists == 0i64 { fail .ReviewNotFound }
+            let gates = tx.query_as<ReworkGateRow>(
+                sql"SELECT s.build_id AS build_id,s.phase AS phase,s.round AS round,s.version AS version,
+                    s.review_id AS review_id,s.resume_required AS resume_required,s.blocker AS blocker
+                 FROM lifecycle_state s JOIN build_authorizations b USING(build_id) WHERE b.mission_id=${mission.clone()}",
+            )?
+            if gates.is_empty() { fail .Stale }
+            let gate = gates[0u64]
+            let build = gate.build_id.clone()
+            let phase = gate.phase.clone()
+            let round = gate.round
+            let version = gate.version
+            let gate_review = gate.review_id.clone()
+            let parked = gate.resume_required
+            let blocker = gate.blocker.clone()
+            if gate_review != .Some(review.clone()) {
                 fail .Stale
-            },
-            .None => (),
+            }
+            match blocker {
+                .Some(value) => if value == "merge_active" || value == "merge_uncertain" {
+                    fail .Stale
+                },
+                .None => (),
+            }
+            let run_row = tx.query_opt<RunKindStateRow>(
+                sql"SELECT run_id AS run_id,kind AS kind,state AS state FROM verify_runs
+                 WHERE review_id=${review.clone()} ORDER BY seq DESC LIMIT 1",
+            )?
+            let .Some(run_row) = run_row else { fail .Stale }
+            let run_kind = run_row.kind
+            let run_state = run_row.state
+            let review_row = tx.query_opt<VerdictOptRow>(
+                sql"SELECT verdict_json AS verdict_json FROM lifecycle_reviews WHERE review_id=${review.clone()}",
+            )?
+            let verdict: Option<str> = match review_row {
+                .Some(row) => row.verdict_json,
+                .None => .None,
+            }
+            let parsed: Option<ReviewVerdictReceipt> = match verdict {
+                .Some(raw) => parse_review_verdict_receipt(raw),
+                .None => .None,
+            }
+            let passed = parsed is .Some(.Passed { .. })
+            let has_findings = match parsed {
+                .Some(.Findings { findings }) => !findings.is_empty(),
+                _ => false,
+            }
+            let evidence_blocker = match blocker.clone() {
+                .Some(code) => code == "verify_budget" || code == "verify_no_progress"
+                    || code == "verify_invalid_graph" || code == "verify_evidence_required"
+                    || code == "verify_worker_integrated" || code == "verify_stale",
+                .None => false,
+            }
+            let owns_failed = run_kind == "leader" && run_state == "failed"
+                && blocker == .Some("verify_rework".clone())
+            let allowed = !parked && (
+                (phase == "in_review" && blocker is .None && passed)
+                || (phase == "build" && has_findings && (evidence_blocker || owns_failed))
+            )
+            if !allowed { fail .Stale }
+            if pins.is_none() || pins != vc_pins(tx, mission.clone(), review.clone())? { fail .Stale }
+            if blocker != .Some("verify_evidence_required".clone()) {
+                let _ = tx.exec(
+                    sql"INSERT INTO verify_windows VALUES(${build.clone()},${round},3,${direction.clone()},${request_id.clone()})
+                     ON CONFLICT(build_id) DO UPDATE SET
+                     start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
+                )?
+            }
+            let blocker_bind = host_blood.db.sql_opt_text(blocker.clone())
+            let review_bind = host_blood.db.sql_opt_text(gate_review.clone())
+            let resume_flag = if parked { 1i64 } else { 0i64 }
+            let changed = tx.exec(
+                sql"UPDATE lifecycle_state SET phase='build',blocker='verify_rework',version=version+1
+                 WHERE build_id=${build.clone()} AND phase=${phase.clone()} AND round=${round} AND version=${version}
+                   AND review_id IS ${review_bind} AND blocker IS ${blocker_bind} AND resume_required=${resume_flag}
+                   AND version<9223372036854775807",
+            )?
+            if changed != 1i64 { fail .Stale }
+            let run_id = std.Uuid.text(std.Uuid.v4() ?? fail .Store)
+            let _ = tx.exec(
+                sql"INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(${run_id},${review.clone()},'leader',${direction.clone()},'queued')",
+            )?
+            let _ = tx.exec(
+                sql"INSERT INTO verify_requests(mission_id,request_id,payload) VALUES(${mission.clone()},${request_id.clone()},${payload.clone()})",
+            )?
+            VerifyReworkResult { created: true, request_id: request_id.clone() }
+            })?
         }
-        let run_rows = tx.query_params(
-            "SELECT run_id,kind,state FROM verify_runs WHERE review_id=?1 ORDER BY seq DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(review.clone())],
-        ) catch { _ => fail .Store }
-        if run_rows.is_empty() { fail .Stale }
-        let run_kind = vc_text(run_rows, 0u64, 1u64)?
-        let run_state = vc_text(run_rows, 0u64, 2u64)?
-        let review_rows = tx.query_params(
-            "SELECT verdict_json FROM lifecycle_reviews WHERE review_id=?1",
-            [bsqlite.OwnedVal.text(review.clone())],
-        ) catch { _ => fail .Store }
-        let verdict: Option<str> = if review_rows.is_empty() { .None } else { vc_opt_text(review_rows, 0u64, 0u64)? }
-        let parsed: Option<ReviewVerdictReceipt> = match verdict {
-            .Some(raw) => parse_review_verdict_receipt(raw),
-            .None => .None,
-        }
-        let passed = parsed is .Some(.Passed { .. })
-        let has_findings = match parsed {
-            .Some(.Findings { findings }) => !findings.is_empty(),
-            _ => false,
-        }
-        let evidence_blocker = match blocker.clone() {
-            .Some(code) => code == "verify_budget" || code == "verify_no_progress"
-                || code == "verify_invalid_graph" || code == "verify_evidence_required"
-                || code == "verify_worker_integrated" || code == "verify_stale",
-            .None => false,
-        }
-        let owns_failed = run_kind == "leader" && run_state == "failed"
-            && blocker == .Some("verify_rework".clone())
-        let allowed = !parked && (
-            (phase == "in_review" && blocker is .None && passed)
-            || (phase == "build" && has_findings && (evidence_blocker || owns_failed))
-        )
-        if !allowed { fail .Stale }
-        if pins.is_none() || pins != vc_pins(mut tx, mission, review)? { fail .Stale }
-        if blocker != .Some("verify_evidence_required".clone()) {
-            let _ = tx.exec_params(
-                "INSERT INTO verify_windows VALUES(?1,?2,3,?3,?4)
-                 ON CONFLICT(build_id) DO UPDATE SET
-                 start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
-                [
-                    bsqlite.OwnedVal.text(build.clone()),
-                    bsqlite.OwnedVal.Int(round),
-                    bsqlite.OwnedVal.text(direction.clone()),
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                ],
-            ) catch { _ => fail .Store }
-        }
-        let blocker_bind = match blocker.clone() {
-            .Some(value) => bsqlite.OwnedVal.text(value),
-            .None => bsqlite.OwnedVal.Null,
-        }
-        let review_bind = match gate_review.clone() {
-            .Some(value) => bsqlite.OwnedVal.text(value),
-            .None => bsqlite.OwnedVal.Null,
-        }
-        let changed = tx.exec_params(
-            "UPDATE lifecycle_state SET phase='build',blocker='verify_rework',version=version+1
-             WHERE build_id=?1 AND phase=?2 AND round=?3 AND version=?4 AND review_id IS ?5
-               AND blocker IS ?6 AND resume_required=?7 AND version<9223372036854775807",
-            [
-                bsqlite.OwnedVal.text(build),
-                bsqlite.OwnedVal.text(phase),
-                bsqlite.OwnedVal.Int(round),
-                bsqlite.OwnedVal.Int(version),
-                review_bind,
-                blocker_bind,
-                bsqlite.OwnedVal.Int(if parked { 1i64 } else { 0i64 }),
-            ],
-        ) catch { _ => fail .Store }
-        if changed != 1i64 { fail .Stale }
-        let run_id = std.Uuid.text(std.Uuid.v4() ?? fail .Store)
-        let _ = tx.exec_params(
-            "INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(?1,?2,'leader',?3,'queued')",
-            [
-                bsqlite.OwnedVal.text(run_id),
-                bsqlite.OwnedVal.text(review),
-                bsqlite.OwnedVal.text(direction),
-            ],
-        ) catch { _ => fail .Store }
-        let _ = tx.exec_params(
-            "INSERT INTO verify_requests(mission_id,request_id,payload) VALUES(?1,?2,?3)",
-            [
-                bsqlite.OwnedVal.text(mission),
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(payload),
-            ],
-        ) catch { _ => fail .Store }
-        VerifyReworkResult { created: true, request_id: request_id.clone() }
-    }) catch {
+    } catch {
         VerifyChatError.Invalid => fail .Invalid,
         VerifyChatError.MissionNotFound => fail .MissionNotFound,
         VerifyChatError.ReviewNotFound => fail .ReviewNotFound,

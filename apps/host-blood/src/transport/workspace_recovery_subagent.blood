@@ -225,18 +225,28 @@ priv struct SgrOutcome {
     pub launch: Option<SgrLaunch>,
 }
 
-priv fn sgr_db_error(_error: bsqlite.Error) -> WorkspaceRecoveryError {
+priv fn sgr_db_error(_error: sql.Error) -> WorkspaceRecoveryError {
     .Store
 }
 
-priv fn sgr_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { WorkspaceRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .Store,
+priv fn sgr_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
     }
-    db.set_busy_timeout(std.time.millis(500))
-    db
+}
+
+priv fn sgr_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn sgr_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
 }
 
 priv fn sgr_uuid(value: str) -> bool {
@@ -249,43 +259,43 @@ priv fn sgr_uuid(value: str) -> bool {
 }
 
 priv fn sgr_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = sgr_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
-    text.clone()
+    text.to_owned()
 }
 
 priv fn sgr_opt_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = sgr_val_at(rows, row, column) else { fail .Store }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.clone())
+    .Some(text.to_owned())
 }
 
-priv fn sgr_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+priv fn sgr_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let .Some(cell) = sgr_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
 }
 
 priv fn sgr_table_exists(
-    mut db: bsqlite.Database, name: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, name: str,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = sgr_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-        [bsqlite.OwnedVal.text(name)],
+        [sql.text(name)],
     ) catch { _ => fail .Store }
     sgr_flag(rows)?
 }
 
-priv fn sgr_row(rows: bsqlite.RowSet, index: u64) -> SgrRow fails {
+priv fn sgr_row(rows: sql.Rows, index: u64) -> SgrRow fails {
     WorkspaceRecoveryError,
 } {
-    let .Some(background_cell) = rows.cell(index, 10u64) else { fail .Store }
+    let .Some(background_cell) = sgr_val_at(rows, index, 10u64) else { fail .Store }
     let background_value = background_cell.as_i64() ?? fail .Store
     SgrRow {
         id: sgr_text_cell(rows, index, 0u64)?,
@@ -305,24 +315,33 @@ priv fn sgr_row(rows: bsqlite.RowSet, index: u64) -> SgrRow fails {
 priv fn sgr_observe_all(path: str) -> Vec<SgrRow> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WorkspaceRecoveryError } {
-    let db = sgr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("${SGR_OBSERVE} ORDER BY s.id") catch { _ => fail .Store }
-    let out: Vec<SgrRow> = []
-    for index in 0..rows.len() {
-        out.push(sgr_row(rows, index)?)
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Vec<SgrRow> {
+                let rows = sgr_rows_tx(tx, "${SGR_OBSERVE} ORDER BY s.id", []) catch { _ => fail .Store }
+                let out: Vec<SgrRow> = []
+                for index in 0..rows.len() {
+                    out.push(sgr_row(rows, index)?)
+                }
+                out
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
     }
-    out
 }
 
 priv fn sgr_observe_one_db(
-    mut db: bsqlite.Database, child_id: str, attempt_id: str,
-) -> Option<SgrRow> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, child_id: str, attempt_id: str,
+) -> Option<SgrRow> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = sgr_rows_tx(tx,
         "${SGR_OBSERVE} AND s.id=?1 AND a.current_attempt=?2",
         [
-            bsqlite.OwnedVal.text(child_id),
-            bsqlite.OwnedVal.text(attempt_id),
+            sql.text(child_id),
+            sql.text(attempt_id),
         ],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
@@ -330,10 +349,10 @@ priv fn sgr_observe_one_db(
 }
 
 priv fn sgr_no_effects(
-    mut db: bsqlite.Database, attempt_id: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(SGR_NO_EFFECTS_SQL, [
-        bsqlite.OwnedVal.text(attempt_id),
+    tx: sql.Tx, attempt_id: str,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = sgr_rows_tx(tx, SGR_NO_EFFECTS_SQL, [
+        sql.text(attempt_id),
     ]) catch { _ => fail .Store }
     sgr_flag(rows)?
 }
@@ -341,27 +360,37 @@ priv fn sgr_no_effects(
 priv fn sgr_old_has_effects(
     path: str, attempt_id: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
-    let db = sgr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    !sgr_no_effects(mut db, attempt_id)?
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                !sgr_no_effects(tx, attempt_id)?
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
+    }
 }
 
 priv fn sgr_plan_legacy_current(
-    mut db: bsqlite.Database, parent: str, selection: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(SGR_PLAN_LEGACY_CURRENT_SQL, [
-        bsqlite.OwnedVal.text(parent),
-        bsqlite.OwnedVal.text(selection),
+    tx: sql.Tx, parent: str, selection: str,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = sgr_rows_tx(tx, SGR_PLAN_LEGACY_CURRENT_SQL, [
+        sql.text(parent),
+        sql.text(selection),
     ]) catch { _ => fail .Store }
     sgr_flag(rows)?
 }
 
 priv fn sgr_plan_legacy_stamp(
-    mut db: bsqlite.Database, parent: str, selection: str,
-) -> Option<str> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(SGR_PLAN_LEGACY_STAMP_SQL, [
-        bsqlite.OwnedVal.text(parent),
-        bsqlite.OwnedVal.text(selection),
+    tx: sql.Tx, parent: str, selection: str,
+) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = sgr_rows_tx(tx, SGR_PLAN_LEGACY_STAMP_SQL, [
+        sql.text(parent),
+        sql.text(selection),
     ]) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
     let raw = sgr_text_cell(rows, 0u64, 0u64)?
@@ -369,33 +398,33 @@ priv fn sgr_plan_legacy_stamp(
 }
 
 priv fn sgr_parent_stamp_plan(
-    mut db: bsqlite.Database, path: str, parent: str, selection: str, background: bool,
+    tx: sql.Tx, path: str, parent: str, selection: str, background: bool,
 ) -> Option<str> needs {
-    std.sys.Fs, SubagentRecoveryAuthority,
+    sql.Db, std.sys.Fs, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let installed = sgr_table_exists(mut db, "captain_attempts")?
+    let installed = sgr_table_exists(tx, "captain_attempts")?
     if !installed {
         if background { return .None }
-        if !sgr_plan_legacy_current(mut db, parent.clone(), selection.clone())? {
+        if !sgr_plan_legacy_current(tx, parent.clone(), selection.clone())? {
             return .None
         }
-        return sgr_plan_legacy_stamp(mut db, parent, selection)?
+        return sgr_plan_legacy_stamp(tx, parent, selection)?
     }
-    let rows = db.query_params(SGR_PLAN_CURRENT_SQL, [
-        bsqlite.OwnedVal.text(parent.clone()),
-        bsqlite.OwnedVal.text(selection.clone()),
-        bsqlite.OwnedVal.Int(if background { 1i64 } else { 0i64 }),
+    let rows = sgr_rows_tx(tx, SGR_PLAN_CURRENT_SQL, [
+        sql.text(parent.clone()),
+        sql.text(selection.clone()),
+        sql.int(if background { 1i64 } else { 0i64 }),
     ]) catch { _ => fail .Store }
     if rows.is_empty() {
         if background { return .None }
-        let owns = db.query_params(SGR_PLAN_OWNS_SQL, [
-            bsqlite.OwnedVal.text(parent.clone()),
+        let owns = sgr_rows_tx(tx, SGR_PLAN_OWNS_SQL, [
+            sql.text(parent.clone()),
         ]) catch { _ => fail .Store }
         if sgr_flag(owns)? { return .None }
-        if !sgr_plan_legacy_current(mut db, parent.clone(), selection.clone())? {
+        if !sgr_plan_legacy_current(tx, parent.clone(), selection.clone())? {
             return .None
         }
-        return sgr_plan_legacy_stamp(mut db, parent, selection)?
+        return sgr_plan_legacy_stamp(tx, parent, selection)?
     }
     let logical = sgr_text_cell(rows, 0u64, 0u64)?
     let revision = sgr_opt_text_cell(rows, 0u64, 1u64)?
@@ -404,9 +433,9 @@ priv fn sgr_parent_stamp_plan(
         path, logical,
     ) else { return .None }
     if current_revision != saved_revision { return .None }
-    let plan_rows = db.query_params(SGR_PARENT_STAMP_PLAN, [
-        bsqlite.OwnedVal.text(parent),
-        bsqlite.OwnedVal.Int(if background { 1i64 } else { 0i64 }),
+    let plan_rows = sgr_rows_tx(tx, SGR_PARENT_STAMP_PLAN, [
+        sql.text(parent),
+        sql.int(if background { 1i64 } else { 0i64 }),
     ]) catch { _ => fail .Store }
     if plan_rows.is_empty() { return .None }
     let raw = sgr_text_cell(plan_rows, 0u64, 0u64)?
@@ -414,28 +443,28 @@ priv fn sgr_parent_stamp_plan(
 }
 
 priv fn sgr_parent_stamp(
-    mut db: bsqlite.Database, path: str, scope: str, parent: str,
+    tx: sql.Tx, path: str, scope: str, parent: str,
     selection: str, background: bool,
 ) -> Option<str> needs {
-    std.sys.Fs, SubagentRecoveryAuthority,
+    sql.Db, std.sys.Fs, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     match scope {
-        "plan" => sgr_parent_stamp_plan(mut db, path, parent, selection, background)?,
+        "plan" => sgr_parent_stamp_plan(tx, path, parent, selection, background)?,
         "onboarding" => {
             if background { return .None }
-            let rows = db.query_params(SGR_PARENT_STAMP_ONBOARDING, [
-                bsqlite.OwnedVal.text(parent),
-                bsqlite.OwnedVal.text(selection),
+            let rows = sgr_rows_tx(tx, SGR_PARENT_STAMP_ONBOARDING, [
+                sql.text(parent),
+                sql.text(selection),
             ]) catch { _ => fail .Store }
             if rows.is_empty() { return .None }
             let raw = sgr_text_cell(rows, 0u64, 0u64)?
             .Some(host_blood.missions.specify.reference_digest(raw))
         },
         "specify" => {
-            let rows = db.query_params(SGR_PARENT_STAMP_SPECIFY, [
-                bsqlite.OwnedVal.text(parent),
-                bsqlite.OwnedVal.text(selection),
-                bsqlite.OwnedVal.Int(if background { 1i64 } else { 0i64 }),
+            let rows = sgr_rows_tx(tx, SGR_PARENT_STAMP_SPECIFY, [
+                sql.text(parent),
+                sql.text(selection),
+                sql.int(if background { 1i64 } else { 0i64 }),
             ]) catch { _ => fail .Store }
             if rows.is_empty() { return .None }
             let raw = sgr_text_cell(rows, 0u64, 0u64)?
@@ -446,15 +475,15 @@ priv fn sgr_parent_stamp(
 }
 
 priv fn sgr_current(
-    mut db: bsqlite.Database, path: str, row: SgrRow,
+    tx: sql.Tx, path: str, row: SgrRow,
 ) -> bool needs {
-    std.sys.Fs, SubagentRecoveryAuthority,
+    sql.Db, std.sys.Fs, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     if !sgr_uuid(row.id.clone()) || !sgr_uuid(row.op.clone()) || row.stamp.is_empty() {
         return false
     }
     let current = sgr_parent_stamp(
-        mut db,
+        tx,
         path,
         row.scope.clone(),
         row.parent.clone(),
@@ -468,12 +497,12 @@ priv fn sgr_current(
 }
 
 priv fn sgr_runtime_enabled(
-    mut db: bsqlite.Database, agent: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    if !sgr_table_exists(mut db, "agents_disabled")? { return true }
-    let rows = db.query_params(
+    tx: sql.Tx, agent: str,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    if !sgr_table_exists(tx, "agents_disabled")? { return true }
+    let rows = sgr_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM agents_disabled WHERE agent_id=?1)",
-        [bsqlite.OwnedVal.text(agent)],
+        [sql.text(agent)],
     ) catch { _ => fail .Store }
     !sgr_flag(rows)?
 }
@@ -508,11 +537,11 @@ priv fn sgr_validate_proof(
 /// effect evidence first, then live channel ownership and authority, provider
 /// enablement and finally Pi pre-offer proof.
 priv fn sgr_blocker(
-    mut db: bsqlite.Database, path: str, row: SgrRow, live: Option<str>, proof: bool,
+    tx: sql.Tx, path: str, row: SgrRow, live: Option<str>, proof: bool,
 ) -> Option<str> needs {
-    std.sys.Fs, SubagentRecoveryAuthority,
+    sql.Db, std.sys.Fs, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    if !sgr_pre_offer_state(row.state.clone()) || !sgr_no_effects(mut db, row.op.clone())? {
+    if !sgr_pre_offer_state(row.state.clone()) || !sgr_no_effects(tx, row.op.clone())? {
         return .Some(match row.reason {
             .Some(text) => text.clone(),
             .None => SGR_EFFECT_REASON.clone(),
@@ -528,7 +557,7 @@ priv fn sgr_blocker(
         _ => return .Some(SGR_PROOF_REASON.clone()),
     }
     let agent = selection.configuration.agent_id
-    if !sgr_runtime_enabled(mut db, agent)? {
+    if !sgr_runtime_enabled(tx, agent)? {
         return .Some(SGR_DISABLED_REASON.clone())
     }
     if !proof { return .Some(SGR_PROOF_REASON.clone()) }
@@ -542,30 +571,40 @@ priv fn sgr_list_one(
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let db = sgr_open(path.clone(), false)?
-    defer bsqlite.Database.close(move db)
-    let latest_opt = sgr_observe_one_db(
-        mut db, row.id.clone(), row.op.clone(),
-    )?
-    let latest = match latest_opt {
-        .Some(value) => value,
-        .None => return .None,
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<str> {
+                let latest_opt = sgr_observe_one_db(
+                    tx, row.id.clone(), row.op.clone(),
+                )?
+                let latest = match latest_opt {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                if !sgr_current(tx, path.clone(), latest.clone())? {
+                    return .None
+                }
+                let reason = sgr_blocker(
+                    tx, path, latest.clone(), live, proof,
+                )?
+                let state = if reason.is_some() { "blocked".clone() } else { "resumable".clone() }
+                .Some(std.json.encode(WorkspaceRecoveryRow {
+                    scope: "subagent".clone(),
+                    mission_id: latest.id.clone(),
+                    attempt_id: latest.op.clone(),
+                    title: "Subagent".clone(),
+                    state: state,
+                    reason: reason,
+                }))
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
     }
-    if !sgr_current(mut db, path.clone(), latest.clone())? {
-        return .None
-    }
-    let reason = sgr_blocker(
-        mut db, path, latest.clone(), live, proof,
-    )?
-    let state = if reason.is_some() { "blocked".clone() } else { "resumable".clone() }
-    .Some(std.json.encode(WorkspaceRecoveryRow {
-        scope: "subagent".clone(),
-        mission_id: latest.id.clone(),
-        attempt_id: latest.op.clone(),
-        title: "Subagent".clone(),
-        state: state,
-        reason: reason,
-    }))
 }
 
 /// Return encoded raw public rows for the current failed or interrupted
@@ -611,28 +650,38 @@ priv fn sgr_pre(
 ) -> SgrPre needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WorkspaceRecoveryError } {
-    let db = sgr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    if !workspace_recovery_request_member(
-        mut db, request_id.clone(), target.clone(),
-    )? {
-        fail .Store
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> SgrPre {
+                if !wr_sql_request_member(
+                    tx, request_id.clone(), target.clone(),
+                )? {
+                    fail .Store
+                }
+                let saved = wr_sql_receipt_in(
+                    tx, request_id, target.clone(),
+                )?
+                if saved is .Some(_) {
+                    return SgrPre { saved: saved, old: .None, eligible: false }
+                }
+                let old = sgr_observe_one_db(
+                    tx, target.mission_id.clone(), target.attempt_id.clone(),
+                )?
+                let eligible = match old.clone() {
+                    .Some(row) => sgr_pre_offer_state(row.state.clone())
+                        && sgr_no_effects(tx, row.op.clone())?,
+                    .None => false,
+                }
+                SgrPre { saved: saved, old: old, eligible: eligible }
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
     }
-    let saved = workspace_recovery_receipt_in(
-        mut db, request_id, target.clone(),
-    )?
-    if saved is .Some(_) {
-        return SgrPre { saved: saved, old: .None, eligible: false }
-    }
-    let old = sgr_observe_one_db(
-        mut db, target.mission_id.clone(), target.attempt_id.clone(),
-    )?
-    let eligible = match old.clone() {
-        .Some(row) => sgr_pre_offer_state(row.state.clone())
-            && sgr_no_effects(mut db, row.op.clone())?,
-        .None => false,
-    }
-    SgrPre { saved: saved, old: old, eligible: eligible }
 }
 
 /// Resume one exact Subagent target. Discovery, proof inspection and provider
@@ -685,95 +734,91 @@ pub fn resume_subagent_workspace_recovery(
         false
     }
 
-    let db = sgr_open(path.clone(), true)?
-    defer bsqlite.Database.close(move db)
     let outcome = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> SgrOutcome {
-            let cached = workspace_recovery_receipt_in(
-                mut tx, request_id.clone(), target.clone(),
-            )?
-            if cached is .Some(saved) {
-                return SgrOutcome { receipt: saved, launch: .None }
-            }
-            let latest = sgr_observe_one_db(
-                mut tx, target.mission_id.clone(), target.attempt_id.clone(),
-            )?
-            let outcome_name: str = "stale".clone()
-            let reason: Option<str> = .Some(SGR_STALE_REASON.clone())
-            let launch: Option<SgrLaunch> = .None
-            match latest {
-                .Some(row) => {
-                    if sgr_current(mut tx, path.clone(), row.clone())? {
-                        outcome_name = "blocked".clone()
-                        let matched = proof && old_witness == row.witness
-                        reason = sgr_blocker(
-                            mut tx,
-                            path.clone(),
-                            row.clone(),
-                            live.clone(),
-                            matched,
-                        )?
-                        if reason is .None {
-                            let next_uuid = std.Uuid.v4() ?? fail .Store
-                            let next = std.Uuid.text(next_uuid)
-                            let changed = tx.exec_params(
-                                "UPDATE subagent_assignments SET current_attempt=?1
-                                 WHERE child_id=?2 AND current_attempt=?3 AND cancelled=0",
-                                [
-                                    bsqlite.OwnedVal.text(next.clone()),
-                                    bsqlite.OwnedVal.text(row.id.clone()),
-                                    bsqlite.OwnedVal.text(row.op.clone()),
-                                ],
-                            ) catch { _ => fail .Store }
-                            if changed != 1i64 { fail .Store }
-                            let inserted = tx.exec_params(
-                                "INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
-                                 VALUES(?1,?2,?3,'admitted')",
-                                [
-                                    bsqlite.OwnedVal.text(next.clone()),
-                                    bsqlite.OwnedVal.text(row.id.clone()),
-                                    bsqlite.OwnedVal.text(row.op.clone()),
-                                ],
-                            ) catch { _ => fail .Store }
-                            if inserted != 1i64 { fail .Store }
-                            let updated = tx.exec_params(
-                                "UPDATE subagent_runs SET status='running',ended_ms=NULL
-                                 WHERE id=?1 AND status='interrupted' AND result_json IS NULL",
-                                [bsqlite.OwnedVal.text(row.id.clone())],
-                            ) catch { _ => fail .Store }
-                            if updated != 1i64 { fail .Store }
-                            let .Some(token) = live.clone() else { fail .Store }
-                            launch = .Some(SgrLaunch {
-                                token: token,
-                                next_attempt_id: next,
-                            })
-                            outcome_name = "resumed".clone()
-                            reason = .None
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> SgrOutcome {
+                let cached = wr_sql_receipt_in(
+                    tx, request_id.clone(), target.clone(),
+                )?
+                if cached is .Some(saved) {
+                    return SgrOutcome { receipt: saved, launch: .None }
+                }
+                let latest = sgr_observe_one_db(
+                    tx, target.mission_id.clone(), target.attempt_id.clone(),
+                )?
+                let outcome_name: str = "stale".clone()
+                let reason: Option<str> = .Some(SGR_STALE_REASON.clone())
+                let launch: Option<SgrLaunch> = .None
+                match latest {
+                    .Some(row) => {
+                        if sgr_current(tx, path.clone(), row.clone())? {
+                            outcome_name = "blocked".clone()
+                            let matched = proof && old_witness == row.witness
+                            reason = sgr_blocker(
+                                tx,
+                                path.clone(),
+                                row.clone(),
+                                live.clone(),
+                                matched,
+                            )?
+                            if reason is .None {
+                                let next_uuid = std.Uuid.v4() ?? fail .Store
+                                let next = std.Uuid.text(next_uuid)
+                                let changed = sgr_exec_tx(tx,
+                                    "UPDATE subagent_assignments SET current_attempt=?1
+                                     WHERE child_id=?2 AND current_attempt=?3 AND cancelled=0",
+                                    [
+                                        sql.text(next.clone()),
+                                        sql.text(row.id.clone()),
+                                        sql.text(row.op.clone()),
+                                    ],
+                                ) catch { _ => fail .Store }
+                                if changed != 1i64 { fail .Store }
+                                let inserted = sgr_exec_tx(tx,
+                                    "INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
+                                     VALUES(?1,?2,?3,'admitted')",
+                                    [
+                                        sql.text(next.clone()),
+                                        sql.text(row.id.clone()),
+                                        sql.text(row.op.clone()),
+                                    ],
+                                ) catch { _ => fail .Store }
+                                if inserted != 1i64 { fail .Store }
+                                let updated = sgr_exec_tx(tx,
+                                    "UPDATE subagent_runs SET status='running',ended_ms=NULL
+                                     WHERE id=?1 AND status='interrupted' AND result_json IS NULL",
+                                    [sql.text(row.id.clone())],
+                                ) catch { _ => fail .Store }
+                                if updated != 1i64 { fail .Store }
+                                let .Some(token) = live.clone() else { fail .Store }
+                                launch = .Some(SgrLaunch {
+                                    token: token,
+                                    next_attempt_id: next,
+                                })
+                                outcome_name = "resumed".clone()
+                                reason = .None
+                            }
                         }
-                    }
-                },
-                .None => (),
-            }
-            let receipt = WorkspaceRecoveryResult {
-                scope: target.scope.clone(),
-                mission_id: target.mission_id.clone(),
-                attempt_id: target.attempt_id.clone(),
-                outcome: outcome_name,
-                reason: reason,
-            }
-            insert_workspace_recovery_result(
-                mut tx, request_id.clone(), target.clone(), receipt.clone(),
-            ) catch { _ => fail .Store }
-            SgrOutcome { receipt: receipt, launch: launch }
-        }) catch {
-            WorkspaceRecoveryError.Invalid => fail .Invalid,
-            WorkspaceRecoveryError.Conflict => fail .Conflict,
-            WorkspaceRecoveryError.Store => fail .Store,
-            error => fail sgr_db_error(error),
+                    },
+                    .None => (),
+                }
+                let receipt = WorkspaceRecoveryResult {
+                    scope: target.scope.clone(),
+                    mission_id: target.mission_id.clone(),
+                    attempt_id: target.attempt_id.clone(),
+                    outcome: outcome_name,
+                    reason: reason,
+                }
+                wr_sql_insert_result(
+                    tx, request_id.clone(), target.clone(), receipt.clone(),
+                ) catch { _ => fail .Store }
+                SgrOutcome { receipt: receipt, launch: launch }
+            })?
         }
     } catch {
         WorkspaceRecoveryError.Invalid => fail .Invalid,
         WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
         _ => fail .Store,
     }
     match outcome.launch {

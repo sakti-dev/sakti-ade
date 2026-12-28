@@ -134,6 +134,12 @@ priv fn captain_confirm_clone(data: str, home: str, arguments: str) -> host_bloo
     }
 }
 
+@derive(sql.Row)
+priv struct CaptainRegisteredProject {
+    pub project_id: str,
+    pub root_path: str,
+}
+
 priv fn captain_register_project(
     path: str, owner: str, data: str, home: str, arguments: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
@@ -145,30 +151,33 @@ priv fn captain_register_project(
     let checkout = host_blood.projects.CheckoutResolver.resolve(input.path) ?? return worker_scan_error("invalid_checkout")
     if checkout.root_path != input.path { return worker_scan_error("invalid_checkout") }
     let id = std.Uuid.text(std.Uuid.v4() ?? return worker_scan_error("store_unavailable"))
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? return worker_scan_error("store_unavailable")
-    defer bsqlite.Database.close(move db)
-    let registered = db.transaction_immediate(|mut tx: bsqlite.Database| -> host_blood.toolkits.codemode.ToolReply {
-        let active = tx.query_params("SELECT 1 FROM plan_turns WHERE request_id=?1 AND status='running'",
-            [bsqlite.OwnedVal.text(owner)],
-        )?
-        if active.is_empty() { return worker_scan_error("stale_attempt") }
-        let prior = tx.query_params("SELECT project_id,root_path FROM projects WHERE common_dir=?1",
-            [bsqlite.OwnedVal.text(checkout.common_dir)],
-        )?
-        let project = id.clone()
-        if prior.is_empty() {
-            let _ = tx.exec_params("INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?1,?2,?3,?4)",
-                [bsqlite.OwnedVal.text(id.clone()), bsqlite.OwnedVal.text(checkout.name),
-                 bsqlite.OwnedVal.text(checkout.root_path), bsqlite.OwnedVal.text(checkout.common_dir)],
-            )?
-        } else {
-            let found_root = (prior.cell(0u64, 1u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
-            if found_root != checkout.root_path { return worker_scan_error("checkout_registered_elsewhere") }
-            project = ((prior.cell(0u64, 0u64) ?? return worker_scan_error("store_unavailable")).as_str()
-                ?? return worker_scan_error("store_unavailable")).clone()
+    let registered = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> host_blood.toolkits.codemode.ToolReply {
+                let active = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM plan_turns WHERE request_id=${owner.clone()} AND status='running'",
+                )?
+                if active is .None { return worker_scan_error("stale_attempt") }
+                let prior = tx.query_opt<CaptainRegisteredProject>(
+                    sql"SELECT project_id AS project_id, root_path AS root_path FROM projects WHERE common_dir=${checkout.common_dir.clone()}",
+                )?
+                let project = id.clone()
+                match prior {
+                    .Some(found) => {
+                        if found.root_path != checkout.root_path { return worker_scan_error("checkout_registered_elsewhere") }
+                        project = found.project_id.clone()
+                    },
+                    .None => {
+                        let _ = tx.exec(
+                            sql"INSERT INTO projects(project_id,name,root_path,common_dir)
+                                VALUES(${id.clone()},${checkout.name.clone()},${checkout.root_path.clone()},${checkout.common_dir.clone()})",
+                        )?
+                    },
+                }
+                host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(project) }
+            })?
         }
-        host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(project) }
-    }) catch { _ => return worker_scan_error("store_unavailable") }
+    } catch { _ => return worker_scan_error("store_unavailable") }
     if !registered.ok { return registered }
     let refs = host_blood.toolkits.workspace.project_local_branches(checkout.root_path) ?? host_blood.toolkits.workspace.LocalProjectBranches {
         default_branch: .None, branches: [],

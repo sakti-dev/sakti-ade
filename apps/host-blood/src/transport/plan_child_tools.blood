@@ -85,6 +85,14 @@ priv struct CaptainProjectView {
 @derive(std.Json)
 priv struct CaptainProjectList { pub projects: Vec<CaptainProjectView> }
 
+@derive(sql.Row)
+priv struct CaptainProjectRow {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+    pub ready: i64,
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct CaptainProjectOpen { pub project: str }
@@ -103,15 +111,19 @@ priv fn captain_project_tool(
         let data = std.json.decode<std.json.Value>(call.args_json) ?? return worker_scan_error("invalid_request")
         if std.json.encode(data) != "{}" { return worker_scan_error("invalid_request") }
     }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return worker_scan_error("store_unavailable")
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT p.project_id,p.name,p.root_path,COALESCE(json_extract(o.document,'$.state')='done',0)
-         FROM projects p LEFT JOIN project_onboarding o USING(project_id)
-         WHERE ?1='[]' OR p.project_id IN (SELECT value FROM json_each(?1))
-         ORDER BY p.rowid LIMIT 129",
-        [bsqlite.OwnedVal.text(std.json.encode(project_ids))],
-    ) ?? return worker_scan_error("store_unavailable")
+    if !(std.sys.Fs.exists(path) ?? false) { return worker_scan_error("store_unavailable") }
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<CaptainProjectRow>(
+                "SELECT p.project_id AS project_id,p.name AS name,p.root_path AS root_path,
+                        COALESCE(json_extract(o.document,'$.state')='done',0) AS ready
+                 FROM projects p LEFT JOIN project_onboarding o USING(project_id)
+                 WHERE ?1='[]' OR p.project_id IN (SELECT value FROM json_each(?1))
+                 ORDER BY p.rowid LIMIT 129",
+                [sql.text(std.json.encode(project_ids))],
+            )?
+        }
+    } catch { _ => return worker_scan_error("store_unavailable") }
     if rows.len() > 128u64 { return worker_scan_error("limit_exceeded") }
     let projects: Vec<CaptainProjectView> = []
     let exact: Option<CaptainProjectView> = .None
@@ -119,11 +131,11 @@ priv fn captain_project_tool(
     let start = std.sys.Clock.now()
     for i in 0..rows.len() {
         if std.sys.Clock.now() - start >= 12_000_000_000u64 { return worker_scan_error("timed_out") }
-        let id = (rows.cell(i, 0u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
-        let name = (rows.cell(i, 1u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
+        let id = rows[i].project_id.clone()
+        let name = rows[i].name.clone()
         if key.is_some() && key != .Some(id.clone()) && key != .Some(name.clone()) { continue }
-        let root = (rows.cell(i, 2u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
-        let ready = (rows.cell(i, 3u64) ?? return worker_scan_error("store_unavailable")).as_i64() ?? 0i64
+        let root = rows[i].root_path.clone()
+        let ready = rows[i].ready
         let refs = host_blood.toolkits.workspace.project_local_branches(root) ?? host_blood.toolkits.workspace.LocalProjectBranches {
             default_branch: .None, branches: [],
         }

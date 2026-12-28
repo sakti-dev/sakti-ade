@@ -401,7 +401,7 @@ priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.F
     ])?
 }
 
-priv fn ow_seed_turn(path: str, mission_id: str, attempt_id: str, kind: host_blood.projects.onboarding.TurnKind, text: str, ts_ms: u64) needs { std.sys.Fs } fails { host_blood.projects.onboarding.Error } {
+priv fn ow_seed_turn(path: str, mission_id: str, attempt_id: str, kind: host_blood.projects.onboarding.TurnKind, text: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.projects.onboarding.Error } {
     provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
         let _ = host_blood.projects.onboarding.Store.accept(mission_id, host_blood.projects.onboarding.TurnInput {
             attempt_id: attempt_id.clone(),
@@ -723,7 +723,7 @@ test "session projection keeps running, discussing, and done visible" {
 // ---------------------------------------------------------------------------------------------
 
 test "activity page hands its cursor to onboarding replay without duplicates" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-wire-activity")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -792,7 +792,7 @@ test "activity page hands its cursor to onboarding replay without duplicates" {
 // ---------------------------------------------------------------------------------------------
 
 test "confirm and complete require saved approval and replay the same commit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-wire-approve")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -870,7 +870,7 @@ test "confirm and complete require saved approval and replay the same commit" {
 }
 
 test "a conflicting completion keeps the draft and records no commit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-wire-conflict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

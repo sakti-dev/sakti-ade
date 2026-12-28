@@ -31,6 +31,46 @@ priv struct SavedRevision {
     pub content: host_blood.missions.specify.RevisionContent,
 }
 
+@derive(sql.Row)
+priv struct ReplayRow {
+    pub mission_id: str,
+    pub kind: str,
+    pub payload: str,
+    pub build_id: str,
+}
+
+@derive(sql.Row)
+priv struct AuthorizationRow {
+    pub build_id: str,
+    pub mission_id: str,
+    pub revision: i64,
+    pub deliverable: str,
+    pub base_commit: str,
+}
+
+@derive(sql.Row)
+priv struct GateRow {
+    pub spec_revision: i64,
+    pub approved_revision: Option<i64>,
+    pub build_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct ContentRow {
+    pub content: str,
+}
+
+@derive(sql.Row)
+priv struct ProjectIdRow {
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct SnapshotDigestRow {
+    pub sha256: str,
+    pub content: Vec<u8>,
+}
+
 /// Durable [[Store]] over the Host database.
 /// Retry the Mission's existing failed or interrupted Build preparation.
 ///
@@ -314,36 +354,36 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process,
 
 // --- Admission --------------------------------------------------------------
 
-priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     if !valid_request(request) {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
-    defer bsqlite.Database.close(move db)
-    db.transaction(|mut tx: bsqlite.Database| -> Admission {
-        let payload = std.json.encode(request.clone())
-        let replay = replay_authorization(mut tx, mission_id.clone(), request.request_id.clone(), payload)?
-        if replay is .Some(saved) {
-            return .Replayed(saved)
-        }
-        let project_id = single_project(mut tx, mission_id.clone())?
-        let gate = read_gate(mut tx, mission_id.clone())?
-        let .Some(gate) = gate else { fail Error.UnknownMission }
-        check_gate(gate, request.revision)?
-        let revision = revision_content(mut tx, mission_id.clone(), request.revision)?
-        let .Some(deliverable) = select_deliverable(revision.content, request.deliverable_id.clone()) else {
-            fail Error.InvalidRequest
-        }
-        if deliverable.project_id != project_id {
-            fail Error.InvalidRequest
-        }
-        .Fresh(Prepared {
-            revision: request.revision,
-            project_id: project_id,
-            deliverable: deliverable,
-        })
-    })?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Admission {
+            let payload = std.json.encode(request.clone())
+            let replay = replay_authorization(tx, mission_id.clone(), request.request_id.clone(), payload)?
+            if replay is .Some(saved) {
+                return .Replayed(saved)
+            }
+            let project_id = single_project(tx, mission_id.clone())?
+            let gate = read_gate(tx, mission_id.clone())?
+            let .Some(gate_value) = gate else { fail Error.UnknownMission }
+            check_gate(gate_value, request.revision)?
+            let revision = revision_content(tx, mission_id.clone(), request.revision)?
+            let .Some(deliverable) = select_deliverable(revision.content, request.deliverable_id.clone()) else {
+                fail Error.InvalidRequest
+            }
+            if deliverable.project_id != project_id {
+                fail Error.InvalidRequest
+            }
+            .Fresh(Prepared {
+                revision: request.revision,
+                project_id: project_id,
+                deliverable: deliverable,
+            })
+        })?
+    }
 }
 
 /// Bind the prepared selection to one base.
@@ -354,7 +394,7 @@ priv fn store_admission(path: str, mission_id: str, request: Request) -> Admissi
 /// that keeps one Build per Mission.
 priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, Error } {
+} fails { sql.Error, Error } {
     if !host_blood.missions.specify.valid_uuid(build_id) {
         fail Error.StoreUnavailable
     }
@@ -373,241 +413,256 @@ priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: 
         PreviewError.SingleProjectRequired => fail Error.SingleProjectRequired,
         _ => fail Error.StoreUnavailable,
     }
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Authorization {
-        let payload = std.json.encode(request.clone())
-        let replay = replay_authorization(mut tx, mission_id.clone(), request.request_id.clone(), payload)?
-        if replay is .Some(saved) {
-            return saved
-        }
-        let project_id = single_project(mut tx, mission_id.clone())?
-        if project_id != prepared.project_id {
-            fail Error.InvalidRequest
-        }
-        let gate = read_gate(mut tx, mission_id.clone())?
-        let .Some(gate) = gate else { fail Error.UnknownMission }
-        check_gate(gate, request.revision)?
-        let revision = revision_content(mut tx, mission_id.clone(), request.revision)?
-        let deliverable = std.json.encode(prepared.deliverable.clone())
-        if digest is .Some(expected) {
-            let .Some(check) = revision.content.verification_check.clone() else {
-                fail Error.CheckSnapshotStale
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> Authorization {
+            let payload = std.json.encode(request.clone())
+            let replay = replay_authorization(tx, mission_id.clone(), request.request_id.clone(), payload)?
+            if replay is .Some(saved) {
+                return saved
             }
-            let frozen = check_snapshot_digest_in_db(
-                mut tx, mission_id.clone(), request.revision, project_id.clone(), check,
-            ) catch {
-                PreviewError.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
-                PreviewError.CheckUnavailable => fail Error.CheckUnavailable,
-                _ => fail Error.CheckSnapshotStale,
+            let project_id = single_project(tx, mission_id.clone())?
+            if project_id != prepared.project_id {
+                fail Error.InvalidRequest
             }
-            if frozen != expected {
-                fail Error.CheckSnapshotStale
+            let gate = read_gate(tx, mission_id.clone())?
+            let .Some(gate_value) = gate else { fail Error.UnknownMission }
+            check_gate(gate_value, request.revision)?
+            let revision = revision_content(tx, mission_id.clone(), request.revision)?
+            let deliverable = std.json.encode(prepared.deliverable.clone())
+            if digest is .Some(expected) {
+                let .Some(check) = revision.content.verification_check.clone() else {
+                    fail Error.CheckSnapshotStale
+                }
+                let frozen = store_snapshot_digest_tx(
+                    tx, mission_id.clone(), request.revision, project_id.clone(), check.script.clone(),
+                )?
+                if frozen != expected {
+                    fail Error.CheckSnapshotStale
+                }
             }
-        }
-        let _ = tx.exec_params(
-            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
-             VALUES(?,?,?,?,'preparing',?)",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-                bsqlite.OwnedVal.text(revision.text),
-                owned_optional(digest.clone()),
-            ],
-        )?
-        let _ = tx.exec_params(
-            "INSERT INTO build_admissions(build_id,project_id,deliverable,base_commit) VALUES(?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(project_id),
-                bsqlite.OwnedVal.text(deliverable),
-                bsqlite.OwnedVal.text(base_commit.clone()),
-            ],
-        )?
-        let updated = tx.exec_params(
-            "UPDATE mission_delivery_gate SET build_id=?
-             WHERE mission_id=? AND spec_revision=? AND approved_revision=? AND build_id IS NULL",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-            ],
-        )?
-        if updated != 1 {
-            fail Error.BuildExists
-        }
-        let _ = tx.exec_params(
-            "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve',?)",
-            [
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(payload),
-            ],
-        )?
-        let .Some(build) = read_authorization_by_build(mut tx, build_id.clone())? else {
-            fail Error.StoreUnavailable
-        }
-        build
-    })?
+            let revision_i64 = request.revision.to_i64()
+            let digest_bind = host_blood.db.sql_opt_text(digest.clone())
+            let _ = tx.exec(
+                sql"INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
+                    VALUES(${build_id.clone()},${mission_id.clone()},$revision_i64,${revision.text.clone()},'preparing',$digest_bind)",
+            )?
+            let _ = tx.exec(
+                sql"INSERT INTO build_admissions(build_id,project_id,deliverable,base_commit) VALUES(${build_id.clone()},$project_id,$deliverable,${base_commit.clone()})",
+            )?
+            let updated = tx.exec(
+                sql"UPDATE mission_delivery_gate SET build_id=${build_id.clone()}
+                    WHERE mission_id=${mission_id.clone()} AND spec_revision=$revision_i64 AND approved_revision=$revision_i64 AND build_id IS NULL",
+            )?
+            if updated != 1i64 {
+                fail Error.BuildExists
+            }
+            let _ = tx.exec(
+                sql"INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(${request.request_id.clone()},${build_id.clone()},'approve',$payload)",
+            )?
+            let .Some(build) = read_authorization_by_build(tx, build_id.clone())? else {
+                fail Error.StoreUnavailable
+            }
+            build
+        })?
+    }
 }
 
-priv fn owned_optional(value: Option<str>) -> bsqlite.OwnedVal {
-    match value {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
+priv fn store_snapshot_digest_tx(
+    tx: sql.Tx, mission_id: str, revision: u64, project_id: str, script: str,
+) -> str needs { sql.Db } fails { sql.Error, Error } {
+    if !host_blood.missions.specify.valid_check_script(script.clone()) {
+        fail Error.CheckUnavailable
     }
+    let revision_i64 = revision.to_i64()
+    let row = tx.query_opt<SnapshotDigestRow>(
+        sql"SELECT sha256 AS sha256,content AS content FROM specify_verification_check_snapshots
+            WHERE mission_id=${mission_id.clone()} AND revision=$revision_i64 AND project_id=${project_id.clone()} AND path=${script.clone()}",
+    )?
+    let .Some(snapshot) = row else {
+        fail Error.CheckSnapshotMissing
+    }
+    if snapshot.content.len() == 0u64 || snapshot.content.len() > 16u64 * 1024u64 {
+        fail Error.CheckUnavailable
+    }
+    let sha = snapshot.sha256.clone()
+    if sha.len() != 64u64 { fail Error.CheckUnavailable }
+    for index in 0..64u64 {
+        let byte = sha.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { fail Error.CheckUnavailable }
+    }
+    let text = std.text.from_utf8_slice(snapshot.content.view_of()) ?? fail Error.CheckUnavailable
+    if text.trim().is_empty() { fail Error.CheckUnavailable }
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if (byte < 32u8 || byte == 127u8) && byte != 10u8 && byte != 13u8 && byte != 9u8 {
+            fail Error.CheckUnavailable
+        }
+    }
+    if host_blood.missions.specify.reference_digest(text) != sha {
+        fail Error.CheckUnavailable
+    }
+    sha
 }
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
-    defer bsqlite.Database.close(move db)
-    db.transaction(|mut tx: bsqlite.Database| -> Option<Authorization> {
-        read_authorization(mut tx, mission_id)?
-    })?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<Authorization> {
+            read_authorization(tx, mission_id)?
+        })?
+    }
 }
 
 /// Pick the oldest Blood authorization whose slice can still be claimed.
 /// The admission row distinguishes it from authorizations owned by the Rust runner.
 pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let installed = db.query(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='slice_generations'",
-    ) ?? fail Error.StoreUnavailable
-    let has_generations = match installed.cell(0, 0) {
-        .Some(cell) => (cell.as_i64() ?? 0) > 0,
-        .None => false,
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let installed = sql.scalar<i64>(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='slice_generations'", [],
+            )?
+            let query = if installed > 0i64 {
+                "SELECT a.build_id AS build_id,a.mission_id AS mission_id,a.revision AS revision,d.deliverable AS deliverable,d.base_commit AS base_commit
+                 FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+                 LEFT JOIN work_slices s ON s.build_id=a.build_id
+                 WHERE (s.build_id IS NULL OR s.state='queued')
+                   AND a.state IN ('preparing','ready')
+                   AND NOT EXISTS (SELECT 1 FROM slice_generations g WHERE g.build_id=a.build_id)
+                 ORDER BY a.rowid LIMIT 1"
+            } else {
+                "SELECT a.build_id AS build_id,a.mission_id AS mission_id,a.revision AS revision,d.deliverable AS deliverable,d.base_commit AS base_commit
+                 FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+                 LEFT JOIN work_slices s ON s.build_id=a.build_id
+                 WHERE (s.build_id IS NULL OR s.state='queued')
+                   AND a.state IN ('preparing','ready')
+                 ORDER BY a.rowid LIMIT 1"
+            }
+            let row = sql.query_opt<AuthorizationRow>(query, [])?
+            let .Some(found) = row else { return .None }
+            authorization_row(found)?
+        }
+    } catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.UnknownMission => fail .UnknownMission,
+        Error.UnknownBuild => fail .UnknownBuild,
+        Error.UnapprovedRevision => fail .UnapprovedRevision,
+        Error.StaleRevision => fail .StaleRevision,
+        Error.RequestIdConflict => fail .RequestIdConflict,
+        Error.BuildExists => fail .BuildExists,
+        Error.BaseUnavailable => fail .BaseUnavailable,
+        Error.CheckUnavailable => fail .CheckUnavailable,
+        Error.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        Error.CheckSnapshotStale => fail .CheckSnapshotStale,
+        Error.SingleProjectRequired => fail .SingleProjectRequired,
+        Error.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
     }
-    let sql = if has_generations {
-        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
-         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
-         LEFT JOIN work_slices s ON s.build_id=a.build_id
-         WHERE (s.build_id IS NULL OR s.state='queued')
-           AND a.state IN ('preparing','ready')
-           AND NOT EXISTS (SELECT 1 FROM slice_generations g WHERE g.build_id=a.build_id)
-         ORDER BY a.rowid LIMIT 1"
-    } else {
-        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
-         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
-         LEFT JOIN work_slices s ON s.build_id=a.build_id
-         WHERE (s.build_id IS NULL OR s.state='queued')
-           AND a.state IN ('preparing','ready')
-         ORDER BY a.rowid LIMIT 1"
-    }
-    let rows = db.query(sql) ?? fail Error.StoreUnavailable
-    authorization_row(rows, 0)?
+    result
 }
 
 /// The saved authorization for an exact retry, or a conflict.
 ///
 /// Mirrors the Rust `replay` join: the request id resolves through
 /// `build_operations`, and the stored Mission, kind, and payload must all match.
-priv fn replay_authorization(mut db: bsqlite.Database, mission_id: str, request_id: str, payload: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT b.mission_id,o.kind,o.payload,b.build_id FROM build_operations o
-         JOIN build_authorizations b ON b.build_id=o.build_id WHERE o.request_id=?",
-        [bsqlite.OwnedVal.text(request_id)],
+priv fn replay_authorization(tx: sql.Tx, mission_id: str, request_id: str, payload: str) -> Option<Authorization> needs { sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<ReplayRow>(
+        sql"SELECT b.mission_id AS mission_id,o.kind AS kind,o.payload AS payload,b.build_id AS build_id FROM build_operations o
+            JOIN build_authorizations b ON b.build_id=o.build_id WHERE o.request_id=${request_id.clone()}",
     )?
-    if rows.is_empty() {
+    let .Some(saved) = row else {
         return .None
     }
-    let saved_mission = text_cell(rows, 0, 0)?
-    let kind = text_cell(rows, 0, 1)?
-    let saved_payload = text_cell(rows, 0, 2)?
-    let saved_build = text_cell(rows, 0, 3)?
-    if saved_mission != mission_id || kind != APPROVE_KIND || saved_payload != payload {
+    if saved.mission_id != mission_id || saved.kind != APPROVE_KIND || saved.payload != payload {
         fail Error.RequestIdConflict
     }
-    let .Some(build) = read_authorization_by_build(mut db, saved_build)? else {
+    let .Some(build) = read_authorization_by_build(tx, saved.build_id.clone())? else {
         fail Error.StoreUnavailable
     }
     .Some(build)
 }
 
-priv fn read_authorization(mut db: bsqlite.Database, mission_id: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
-         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
-         WHERE a.mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
+priv fn read_authorization(tx: sql.Tx, mission_id: str) -> Option<Authorization> needs { sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<AuthorizationRow>(
+        sql"SELECT a.build_id AS build_id,a.mission_id AS mission_id,a.revision AS revision,d.deliverable AS deliverable,d.base_commit AS base_commit
+            FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+            WHERE a.mission_id=${mission_id.clone()}",
     )?
-    authorization_row(rows, 0)?
+    let .Some(found) = row else { return .None }
+    authorization_row(found)?
 }
 
-priv fn read_authorization_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
-         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
-         WHERE a.build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
+priv fn read_authorization_by_build(tx: sql.Tx, build_id: str) -> Option<Authorization> needs { sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<AuthorizationRow>(
+        sql"SELECT a.build_id AS build_id,a.mission_id AS mission_id,a.revision AS revision,d.deliverable AS deliverable,d.base_commit AS base_commit
+            FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+            WHERE a.build_id=${build_id.clone()}",
     )?
-    authorization_row(rows, 0)?
+    let .Some(found) = row else { return .None }
+    authorization_row(found)?
 }
 
-priv fn authorization_row(rows: bsqlite.RowSet, ordinal: u64) -> Option<Authorization> fails { Error } {
-    if rows.is_empty() {
-        return .None
-    }
-    let deliverable = text_cell(rows, ordinal, 3)?
-    let decoded = match try std.json.decode<host_blood.missions.specify.Deliverable>(deliverable) {
+priv fn authorization_row(row: AuthorizationRow) -> Option<Authorization> fails { Error } {
+    let decoded = match try std.json.decode<host_blood.missions.specify.Deliverable>(row.deliverable.clone()) {
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
+    if row.revision < 0i64 { fail Error.StoreUnavailable }
     .Some(Authorization {
-        build_id: text_cell(rows, ordinal, 0)?,
-        mission_id: text_cell(rows, ordinal, 1)?,
-        revision: u64_cell(rows, ordinal, 2)?,
+        build_id: row.build_id.clone(),
+        mission_id: row.mission_id.clone(),
+        revision: row.revision.to_u64(),
         deliverable: decoded,
-        base_commit: text_cell(rows, ordinal, 4)?,
+        base_commit: row.base_commit.clone(),
     })
 }
 
-priv fn read_gate(mut db: bsqlite.Database, mission_id: str) -> Option<Gate> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
+priv fn read_gate(tx: sql.Tx, mission_id: str) -> Option<Gate> needs { sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<GateRow>(
+        sql"SELECT spec_revision AS spec_revision,approved_revision AS approved_revision,build_id AS build_id
+            FROM mission_delivery_gate WHERE mission_id=${mission_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
+    let .Some(found) = row else { return .None }
+    if found.spec_revision < 0i64 { fail Error.StoreUnavailable }
+    let approved: Option<u64> = match found.approved_revision {
+        .Some(value) => if value < 0i64 { fail Error.StoreUnavailable } else { .Some(value.to_u64()) },
+        .None => .None,
     }
     .Some(Gate {
-        current: u64_cell(rows, 0, 0)?,
-        approved: optional_u64_cell(rows, 0, 1),
-        build: optional_text_cell(rows, 0, 2),
+        current: found.spec_revision.to_u64(),
+        approved: approved,
+        build: found.build_id.clone(),
     })
 }
 
 /// The single Project the Mission was approved for.
-priv fn single_project(mut db: bsqlite.Database, mission_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
+priv fn single_project(tx: sql.Tx, mission_id: str) -> str needs { sql.Db } fails { sql.Error, Error } {
+    let rows = tx.query_as<ProjectIdRow>(
+        sql"SELECT project_id AS project_id FROM mission_members WHERE mission_id=${mission_id.clone()} ORDER BY ordinal",
     )?
     if rows.is_empty() {
         fail Error.UnknownMission
     }
-    if rows.len() != 1 {
+    if rows.len() != 1u64 {
         fail Error.InvalidRequest
     }
-    text_cell(rows, 0, 0)?
+    rows[0].project_id.clone()
 }
 
 /// The saved Specify revision, both raw and decoded.
-priv fn revision_content(mut db: bsqlite.Database, mission_id: str, revision: u64) -> SavedRevision needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+priv fn revision_content(tx: sql.Tx, mission_id: str, revision: u64) -> SavedRevision needs { sql.Db } fails { sql.Error, Error } {
+    let revision_i64 = revision.to_i64()
+    let row = tx.query_opt<ContentRow>(
+        sql"SELECT content AS content FROM specify_revisions WHERE mission_id=${mission_id.clone()} AND revision=$revision_i64",
     )?
-    if rows.is_empty() {
+    let .Some(saved) = row else {
         fail Error.StaleRevision
     }
-    let text = text_cell(rows, 0, 0)?
+    let text = saved.content.clone()
     let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(text.clone()) {
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
@@ -676,36 +731,4 @@ priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { Error } {
     if !exists {
         fail Error.StoreUnavailable
     }
-}
-
-priv fn text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { Error } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail Error.StoreUnavailable }
-    text.clone()
-}
-
-priv fn optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
-    }
-}
-
-priv fn u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
-    let .Some(value) = cell.as_i64() else { fail Error.StoreUnavailable }
-    if value < 0 {
-        fail Error.StoreUnavailable
-    }
-    value.to_u64()
-}
-
-priv fn optional_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0 {
-        return .None
-    }
-    .Some(value.to_u64())
 }

@@ -240,36 +240,46 @@ priv enum LeaderCandidate {
     Ready(LeaderEvidence),
 }
 
-priv fn leader_open(
-    path: str, writable: bool,
-) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .Store,
+priv fn leader_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
     }
-    db.set_busy_timeout(std.time.millis(500))
-    db
+}
+
+priv fn leader_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn leader_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
 }
 
 priv fn leader_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = leader_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
-    text.clone()
+    text.to_owned()
 }
 
 priv fn leader_optional_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = leader_val_at(rows, row, column) else { fail .Store }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.clone())
+    .Some(text.to_owned())
 }
 
-priv fn leader_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+priv fn leader_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let .Some(cell) = leader_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
 }
@@ -308,12 +318,12 @@ priv fn leader_same_evidence(a: LeaderEvidence, b: LeaderEvidence) -> bool {
 }
 
 priv fn leader_accepted(
-    mut db: bsqlite.Database, id: str,
-) -> (str, Option<LeaderStamp>) needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, id: str,
+) -> (str, Option<LeaderStamp>) needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = leader_rows_tx(tx,
         "SELECT o.payload FROM specify_turns t JOIN specify_operations o USING(mission_id,request_id)
          WHERE t.turn_id=? AND o.kind='turn' AND o.result_key=t.turn_id",
-        [bsqlite.OwnedVal.text(id)],
+        [sql.text(id)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { fail .Store }
     let raw = leader_text_cell(rows, 0u64, 0u64)?
@@ -334,41 +344,41 @@ priv fn leader_accepted(
 }
 
 priv fn leader_bound_grant(
-    mut db: bsqlite.Database, id: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, id: str,
+) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = leader_rows_tx(tx,
         "SELECT EXISTS (SELECT 1 FROM leader_build_recovery WHERE turn_id=?1)
          OR EXISTS (SELECT 1 FROM leader_adjustment_messages WHERE turn_id=?1)",
-        [bsqlite.OwnedVal.text(id)],
+        [sql.text(id)],
     ) catch { _ => fail .Store }
     leader_flag(rows)?
 }
 
 priv fn leader_same_attempt(
-    mut db: bsqlite.Database, mid: str, id: str,
+    tx: sql.Tx, mid: str, id: str,
     seal: LeaderSeal, empty_reply: bool,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
     let encoded_selection = std.json.encode(seal.selection)
-    let rows = db.query_params(
+    let rows = leader_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
          WHERE t.turn_id=?1 AND t.mission_id=?2 AND a.conversation_id=?3 AND t.selection=?4
          AND t.state IN ('failed','interrupted') AND t.cancel_requested=0 AND (?5=0 OR t.reply='')
          AND NOT EXISTS (SELECT 1 FROM mission_attempts m WHERE m.mission_id=a.mission_id AND m.state IN ('queued','running')))",
         [
-            bsqlite.OwnedVal.text(id),
-            bsqlite.OwnedVal.text(mid),
-            bsqlite.OwnedVal.text(seal.position.conversation_id),
-            bsqlite.OwnedVal.text(encoded_selection),
-            bsqlite.OwnedVal.Int(if empty_reply { 1i64 } else { 0i64 }),
+            sql.text(id),
+            sql.text(mid),
+            sql.text(seal.position.conversation_id),
+            sql.text(encoded_selection),
+            sql.int(if empty_reply { 1i64 } else { 0i64 }),
         ],
     ) catch { _ => fail .Store }
     leader_flag(rows)?
 }
 
 priv fn leader_no_effects(
-    mut db: bsqlite.Database, id: str, conversation: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, id: str, conversation: str,
+) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = leader_rows_tx(tx,
         "SELECT NOT EXISTS (SELECT 1 FROM codemode_runs WHERE scope='specify' AND turn_id=?1)
          AND NOT EXISTS (SELECT 1 FROM codemode_pending_approvals
              WHERE scope='specify' AND (turn_id=?1 OR (conversation_id=?2 AND status='pending')))
@@ -376,39 +386,39 @@ priv fn leader_no_effects(
          AND NOT EXISTS (SELECT 1 FROM toolkit_build_requests WHERE turn_id=?1)
          AND NOT EXISTS (SELECT 1 FROM leader_adjustments WHERE turn_id=?1)",
         [
-            bsqlite.OwnedVal.text(id),
-            bsqlite.OwnedVal.text(conversation),
+            sql.text(id),
+            sql.text(conversation),
         ],
     ) catch { _ => fail .Store }
     leader_flag(rows)?
 }
 
 priv fn leader_in_flight(
-    mut db: bsqlite.Database, id: str, conversation: str,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, id: str, conversation: str,
+) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = leader_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM codemode_runs
          WHERE scope='specify' AND turn_id=?1 AND status='running')
          OR EXISTS(SELECT 1 FROM codemode_pending_approvals
          WHERE scope='specify' AND status='pending' AND (turn_id=?1 OR conversation_id=?2))",
         [
-            bsqlite.OwnedVal.text(id),
-            bsqlite.OwnedVal.text(conversation),
+            sql.text(id),
+            sql.text(conversation),
         ],
     ) catch { _ => fail .Store }
     leader_flag(rows)?
 }
 
 priv fn leader_spine(
-    mut db: bsqlite.Database, path: str, mid: str, id: str, e: LeaderEvidence,
+    tx: sql.Tx, path: str, mid: str, id: str, e: LeaderEvidence,
 ) -> Option<str> needs {
-    std.sys.Fs, LeaderRecoveryAuthority,
+    sql.Db, std.sys.Fs, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    let rows = leader_rows_tx(tx,
         "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
         [
-            bsqlite.OwnedVal.text(id),
-            bsqlite.OwnedVal.text(mid),
+            sql.text(id),
+            sql.text(mid),
         ],
     ) catch { _ => fail .Store }
     if rows.is_empty() { fail .Store }
@@ -416,7 +426,7 @@ priv fn leader_spine(
     if host_blood.missions.specify.reference_digest(frozen) != e.seal.prompt {
         return .Some(LEADER_AMBIGUOUS.clone())
     }
-    let (source, accepted) = leader_accepted(mut db, id)?
+    let (source, accepted) = leader_accepted(tx, id)?
     let grant_ok = source == e.seal.source && if source == "human" {
         true
     } else if source == "recovery" {
@@ -424,7 +434,7 @@ priv fn leader_spine(
     } else {
         false
     }
-    if !grant_ok || leader_bound_grant(mut db, id)? {
+    if !grant_ok || leader_bound_grant(tx, id)? {
         return .Some(LEADER_GRANT.clone())
     }
     let stamp_ok = match accepted {
@@ -440,20 +450,20 @@ priv fn leader_spine(
 }
 
 priv fn leader_safe(
-    mut db: bsqlite.Database, path: str, mid: str, id: str, e: LeaderEvidence,
+    tx: sql.Tx, path: str, mid: str, id: str, e: LeaderEvidence,
 ) -> Option<str> needs {
-    std.sys.Fs, LeaderRecoveryAuthority,
+    sql.Db, std.sys.Fs, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     let agent = e.seal.selection.configuration.agent_id.clone()
     let empty_reply = agent == "pi"
-    if !leader_same_attempt(mut db, mid, id, e.seal.clone(), empty_reply)?
+    if !leader_same_attempt(tx, mid, id, e.seal.clone(), empty_reply)?
         || e.seal.mission != mid
         || e.seal.position.role != "leader"
-        || !leader_no_effects(mut db, id, e.seal.position.conversation_id.clone())?
+        || !leader_no_effects(tx, id, e.seal.position.conversation_id.clone())?
     {
         return .Some(LEADER_AMBIGUOUS.clone())
     }
-    let reason = leader_spine(mut db, path, mid, id, e.clone())?
+    let reason = leader_spine(tx, path, mid, id, e.clone())?
     if reason is .Some(_) { return reason }
     if agent == "pi" {
         let .Some(witness_json) = e.witness_json else {
@@ -468,33 +478,33 @@ priv fn leader_safe(
 }
 
 priv fn leader_continuable(
-    mut db: bsqlite.Database, path: str, mid: str, id: str, e: LeaderEvidence,
+    tx: sql.Tx, path: str, mid: str, id: str, e: LeaderEvidence,
 ) -> Option<str> needs {
-    std.sys.Fs, LeaderRecoveryAuthority,
+    sql.Db, std.sys.Fs, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     let agent = e.seal.selection.configuration.agent_id.clone()
     if e.mode != .Offered
         || e.witness is .Some(_)
         || agent != "codex"
-        || !leader_same_attempt(mut db, mid, id, e.seal.clone(), false)?
+        || !leader_same_attempt(tx, mid, id, e.seal.clone(), false)?
         || e.seal.mission != mid
         || e.seal.position.role != "leader"
     {
         return .Some(LEADER_AMBIGUOUS.clone())
     }
-    if leader_in_flight(mut db, id, e.seal.position.conversation_id.clone())? {
+    if leader_in_flight(tx, id, e.seal.position.conversation_id.clone())? {
         return .Some(LEADER_UNSETTLED.clone())
     }
-    leader_spine(mut db, path, mid, id, e)?
+    leader_spine(tx, path, mid, id, e)?
 }
 
 priv fn leader_evidence(
-    mut db: bsqlite.Database, id: str,
-) -> Option<LeaderEvidence> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    tx: sql.Tx, id: str,
+) -> Option<LeaderEvidence> needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = leader_rows_tx(tx,
         "SELECT n.seal,t.selection,n.witness,t.dispatch_evidence
          FROM leader_session_turns n JOIN specify_turns t USING(turn_id) WHERE t.turn_id=?",
-        [bsqlite.OwnedVal.text(id)],
+        [sql.text(id)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
     let seal_json = leader_text_cell(rows, 0u64, 0u64)?
@@ -534,20 +544,20 @@ priv fn leader_evidence(
 }
 
 priv fn leader_candidate(
-    mut db: bsqlite.Database, path: str, mid: str, id: str,
+    tx: sql.Tx, path: str, mid: str, id: str,
 ) -> LeaderCandidate needs {
-    std.sys.Fs, LeaderRecoveryAuthority,
+    sql.Db, std.sys.Fs, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(
+    let rows = leader_rows_tx(tx,
         "SELECT turn_id,state,selection,cancel_requested FROM specify_turns
          WHERE mission_id=? ORDER BY seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(mid)],
+        [sql.text(mid)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .Stale }
     let last = leader_text_cell(rows, 0u64, 0u64)?
     let state = leader_text_cell(rows, 0u64, 1u64)?
     let selection_json = leader_text_cell(rows, 0u64, 2u64)?
-    let .Some(cancel_cell) = rows.cell(0u64, 3u64) else { fail .Store }
+    let .Some(cancel_cell) = leader_val_at(rows, 0u64, 3u64) else { fail .Store }
     let cancel_value = cancel_cell.as_i64() ?? fail .Store
     if last != id || cancel_value != 0i64 || (state != "interrupted" && state != "failed") {
         return .Stale
@@ -557,13 +567,13 @@ priv fn leader_candidate(
     if agent != "pi" && agent != "codex" {
         return .Blocked(LEADER_RUNTIME.clone())
     }
-    let .Some(e) = leader_evidence(mut db, id)? else {
+    let .Some(e) = leader_evidence(tx, id)? else {
         return .Blocked(LEADER_AMBIGUOUS.clone())
     }
     let observed = e.clone()
     let reason = match e.mode {
-        .Unoffered => leader_safe(mut db, path, mid, id, e)?,
-        .Offered => leader_continuable(mut db, path, mid, id, e)?,
+        .Unoffered => leader_safe(tx, path, mid, id, e)?,
+        .Offered => leader_continuable(tx, path, mid, id, e)?,
     }
     match reason {
         .Some(reason) => .Blocked(reason),
@@ -577,94 +587,103 @@ pub fn list_leader_workspace_recovery(path: str) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     let candidates = leader_workspace_recovery_candidates(path.clone())?
-    let db = leader_open(path.clone(), false)?
-    defer bsqlite.Database.close(move db)
-    let out: Vec<str> = []
-    for candidate in candidates {
-        let state = leader_candidate(
-            mut db,
-            path.clone(),
-            candidate.mission_id.clone(),
-            candidate.attempt_id.clone(),
-        )?
-        let reason: Option<str> = match state {
-            .Stale => continue,
-            .Blocked(value) => .Some(value),
-            .Ready(e) => {
-                let selection_json = std.json.encode(e.seal.selection.clone())
-                if e.mode == .Unoffered
-                    && !LeaderRecoveryAuthority.clean_mounts(
-                        path.clone(), e.seal_json.clone(),
-                    )
-                {
-                    .Some(LEADER_SCOPE.clone())
-                } else if !LeaderRecoveryAuthority.selection_available(
-                    path.clone(), selection_json,
-                )? {
-                    .Some(LEADER_RUNTIME.clone())
-                } else if !LeaderRecoveryAuthority.continuation_available() {
-                    .Some(LEADER_BOUNDARY.clone())
-                } else {
-                    .None
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return [] }
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Vec<str> {
+                let out: Vec<str> = []
+                for candidate in candidates {
+                    let state = leader_candidate(
+                        tx,
+                        path.clone(),
+                        candidate.mission_id.clone(),
+                        candidate.attempt_id.clone(),
+                    )?
+                    let reason: Option<str> = match state {
+                        .Stale => continue,
+                        .Blocked(value) => .Some(value),
+                        .Ready(e) => {
+                            let selection_json = std.json.encode(e.seal.selection.clone())
+                            if e.mode == .Unoffered
+                                && !LeaderRecoveryAuthority.clean_mounts(
+                                    path.clone(), e.seal_json.clone(),
+                                )
+                            {
+                                .Some(LEADER_SCOPE.clone())
+                            } else if !LeaderRecoveryAuthority.selection_available(
+                                path.clone(), selection_json,
+                            )? {
+                                .Some(LEADER_RUNTIME.clone())
+                            } else if !LeaderRecoveryAuthority.continuation_available() {
+                                .Some(LEADER_BOUNDARY.clone())
+                            } else {
+                                .None
+                            }
+                        },
+                    }
+                    let state_label = if reason is .Some(_) { "blocked" } else { "resumable" }
+                    out.push(std.json.encode(WorkspaceRecoveryRow {
+                        scope: "leader".clone(),
+                        mission_id: candidate.mission_id.clone(),
+                        attempt_id: candidate.attempt_id.clone(),
+                        title: candidate.title.clone(),
+                        state: state_label.clone(),
+                        reason: reason,
+                    }))
                 }
-            },
+                out
+            })?
         }
-        let state_label = if reason is .Some(_) { "blocked" } else { "resumable" }
-        out.push(std.json.encode(WorkspaceRecoveryRow {
-            scope: "leader".clone(),
-            mission_id: candidate.mission_id.clone(),
-            attempt_id: candidate.attempt_id.clone(),
-            title: candidate.title.clone(),
-            state: state_label.clone(),
-            reason: reason,
-        }))
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
     }
-    out
 }
 
 priv fn leader_launch_successor(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     request_id: str,
     target: WorkspaceRecoveryTarget,
     e: LeaderEvidence,
-) -> () needs { std.sys.Fs, std.sys.Random } fails { WorkspaceRecoveryError } {
+) -> () needs { sql.Db, std.sys.Fs, std.sys.Random } fails { WorkspaceRecoveryError } {
     let next_uuid = std.Uuid.v4() ?? fail .Store
     let next = std.Uuid.text(next_uuid)
     let mid = target.mission_id.clone()
     let id = target.attempt_id.clone()
     let inserted: i64 = if e.mode == .Unoffered {
-        tx.exec_params(
+        leader_exec_tx(tx,
             "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
              SELECT ?,?,mission_id,prompt,selection,revision_at_submit,'queued' FROM specify_turns
              WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
             [
-                bsqlite.OwnedVal.text(next.clone()),
-                bsqlite.OwnedVal.text(next.clone()),
-                bsqlite.OwnedVal.text(id.clone()),
-                bsqlite.OwnedVal.text(mid.clone()),
+                sql.text(next.clone()),
+                sql.text(next.clone()),
+                sql.text(id.clone()),
+                sql.text(mid.clone()),
             ],
         ) catch { _ => fail .Store }
     } else {
-        let rows = tx.query_params(
+        let rows = leader_rows_tx(tx,
             "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
             [
-                bsqlite.OwnedVal.text(id.clone()),
-                bsqlite.OwnedVal.text(mid.clone()),
+                sql.text(id.clone()),
+                sql.text(mid.clone()),
             ],
         ) catch { _ => fail .Store }
         if rows.is_empty() { fail .Store }
         let objective = leader_text_cell(rows, 0u64, 0u64)?
         let prompt = leader_continuation(objective)
-        tx.exec_params(
+        leader_exec_tx(tx,
             "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
              SELECT ?,?,mission_id,?,selection,revision_at_submit,'queued' FROM specify_turns
              WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
             [
-                bsqlite.OwnedVal.text(next.clone()),
-                bsqlite.OwnedVal.text(next.clone()),
-                bsqlite.OwnedVal.text(prompt),
-                bsqlite.OwnedVal.text(id.clone()),
-                bsqlite.OwnedVal.text(mid.clone()),
+                sql.text(next.clone()),
+                sql.text(next.clone()),
+                sql.text(prompt),
+                sql.text(id.clone()),
+                sql.text(mid.clone()),
             ],
         ) catch { _ => fail .Store }
     }
@@ -682,21 +701,21 @@ priv fn leader_launch_successor(
     let source_json = std.json.encode(source)
     let stamp_json = std.json.encode(e.seal.stamp)
     let tagged = "{\"accepted\":${stamp_json},\"leader_request\":${payload_json},\"source\":${source_json}}"
-    let _ = tx.exec_params(
+    let _ = leader_exec_tx(tx,
         "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
          VALUES (?,?,'turn',?,?)",
         [
-            bsqlite.OwnedVal.text(next.clone()),
-            bsqlite.OwnedVal.text(mid),
-            bsqlite.OwnedVal.text(tagged),
-            bsqlite.OwnedVal.text(next.clone()),
+            sql.text(next.clone()),
+            sql.text(mid),
+            sql.text(tagged),
+            sql.text(next.clone()),
         ],
     ) catch { _ => fail .Store }
-    let _ = tx.exec_params(
+    let _ = leader_exec_tx(tx,
         "INSERT INTO leader_recovery_successors(prior,successor) VALUES (?,?)",
         [
-            bsqlite.OwnedVal.text(id),
-            bsqlite.OwnedVal.text(next),
+            sql.text(id),
+            sql.text(next),
         ],
     ) catch { _ => fail .Store }
     ()
@@ -717,100 +736,110 @@ pub fn resume_leader_workspace_recovery(
     {
         fail .Invalid
     }
-    let pre = leader_open(path.clone(), false)?
-    defer bsqlite.Database.close(move pre)
-    let old = workspace_recovery_receipt_in(mut pre, request_id.clone(), target.clone())?
-    if old is .Some(saved) { return saved }
-    let state = leader_candidate(
-        mut pre,
-        path.clone(),
-        target.mission_id.clone(),
-        target.attempt_id.clone(),
+    let old = stored_workspace_recovery_receipt(
+        path.clone(), request_id.clone(), target.clone(),
     )?
-    let external_reason = LEADER_SCOPE.clone()
-    let checked: Option<LeaderEvidence> = .None
-    match state {
-        .Ready(e) => {
-            let clean = if e.mode == .Offered {
-                true
-            } else {
-                LeaderRecoveryAuthority.clean_mounts(path.clone(), e.seal_json.clone())
-            }
-            if e.mode == .Offered || clean {
-                external_reason = LEADER_RUNTIME.clone()
-                let selection_json = std.json.encode(e.seal.selection.clone())
-                if LeaderRecoveryAuthority.selection_available(
-                    path.clone(), selection_json,
-                )? {
-                    checked = .Some(e)
+    if old is .Some(saved) { return saved }
+    let (external_reason, checked): (str, Option<LeaderEvidence>) = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> (str, Option<LeaderEvidence>) {
+                let state = leader_candidate(
+                    tx,
+                    path.clone(),
+                    target.mission_id.clone(),
+                    target.attempt_id.clone(),
+                )?
+                let external_reason = LEADER_SCOPE.clone()
+                let checked: Option<LeaderEvidence> = .None
+                match state {
+                    .Ready(e) => {
+                        let clean = if e.mode == .Offered {
+                            true
+                        } else {
+                            LeaderRecoveryAuthority.clean_mounts(path.clone(), e.seal_json.clone())
+                        }
+                        if e.mode == .Offered || clean {
+                            external_reason = LEADER_RUNTIME.clone()
+                            let selection_json = std.json.encode(e.seal.selection.clone())
+                            if LeaderRecoveryAuthority.selection_available(
+                                path.clone(), selection_json,
+                            )? {
+                                checked = .Some(e)
+                            }
+                        }
+                    },
+                    _ => (),
                 }
-            }
-        },
-        _ => (),
+                (external_reason, checked)
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
     }
-    let db = leader_open(path.clone(), true)?
-    defer bsqlite.Database.close(move db)
-    let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
-            let saved = workspace_recovery_receipt_in(
-                mut tx, request_id.clone(), target.clone(),
-            )?
-            if saved is .Some(existing) { return existing }
-            let current = leader_candidate(
-                mut tx,
-                path.clone(),
-                target.mission_id.clone(),
-                target.attempt_id.clone(),
-            )?
-            let outcome: str = "stale".clone()
-            let reason: Option<str> = .Some(LEADER_STALE.clone())
-            match current {
-                .Stale => (),
-                .Blocked(blocker) => {
-                    outcome = "blocked".clone()
-                    reason = .Some(blocker)
-                },
-                .Ready(e) => {
-                    let matched = match checked {
-                        .Some(observed) => leader_same_evidence(observed, e.clone()),
-                        .None => false,
-                    }
-                    if matched {
-                        if LeaderRecoveryAuthority.continuation_available() {
-                            leader_launch_successor(
-                                mut tx, request_id.clone(), target.clone(), e,
-                            )?
-                            outcome = "resumed".clone()
-                            reason = .None
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> WorkspaceRecoveryResult {
+                let saved = wr_sql_receipt_in(
+                    tx, request_id.clone(), target.clone(),
+                )?
+                if saved is .Some(existing) { return existing }
+                let current = leader_candidate(
+                    tx,
+                    path.clone(),
+                    target.mission_id.clone(),
+                    target.attempt_id.clone(),
+                )?
+                let outcome: str = "stale".clone()
+                let reason: Option<str> = .Some(LEADER_STALE.clone())
+                match current {
+                    .Stale => (),
+                    .Blocked(blocker) => {
+                        outcome = "blocked".clone()
+                        reason = .Some(blocker)
+                    },
+                    .Ready(e) => {
+                        let matched = match checked {
+                            .Some(observed) => leader_same_evidence(observed, e.clone()),
+                            .None => false,
+                        }
+                        if matched {
+                            if LeaderRecoveryAuthority.continuation_available() {
+                                leader_launch_successor(
+                                    tx, request_id.clone(), target.clone(), e,
+                                )?
+                                outcome = "resumed".clone()
+                                reason = .None
+                            } else {
+                                outcome = "blocked".clone()
+                                reason = .Some(LEADER_BOUNDARY.clone())
+                            }
                         } else {
                             outcome = "blocked".clone()
-                            reason = .Some(LEADER_BOUNDARY.clone())
+                            reason = .Some(external_reason.clone())
                         }
-                    } else {
-                        outcome = "blocked".clone()
-                        reason = .Some(external_reason.clone())
-                    }
-                },
-            }
-            let receipt = WorkspaceRecoveryResult {
-                scope: target.scope.clone(),
-                mission_id: target.mission_id.clone(),
-                attempt_id: target.attempt_id.clone(),
-                outcome: outcome,
-                reason: reason,
-            }
-            insert_workspace_recovery_result(
-                mut tx, request_id.clone(), target.clone(), receipt.clone(),
-            )?
-            receipt
-        })?
+                    },
+                }
+                let receipt = WorkspaceRecoveryResult {
+                    scope: target.scope.clone(),
+                    mission_id: target.mission_id.clone(),
+                    attempt_id: target.attempt_id.clone(),
+                    outcome: outcome,
+                    reason: reason,
+                }
+                wr_sql_insert_result(
+                    tx, request_id.clone(), target.clone(), receipt.clone(),
+                )?
+                receipt
+            })?
+        }
     } catch {
         WorkspaceRecoveryError.Invalid => fail .Invalid,
         WorkspaceRecoveryError.Conflict => fail .Conflict,
         WorkspaceRecoveryError.Store => fail .Store,
         _ => fail .Store,
     }
-    result
 }
 
 priv fn ldr_sha256_str(text: str) -> str {
@@ -984,53 +1013,99 @@ priv fn ldr_clean_mounts_at(
     true
 }
 
-priv fn ldr_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
+priv fn ldr_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = leader_val_at(rows, row, column) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.to_owned())
+}
+
+priv fn ldr_opt_i64(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = leader_val_at(rows, row, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn ldr_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } {
+    let rows = leader_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
-        [bsqlite.OwnedVal.text(name)],
-    ) {
-        .Ok(result) => result,
-        .Err(_) => return false,
-    }
+        [sql.text(name)],
+    ) catch { _ => return false }
     !rows.is_empty()
 }
 
 priv fn ldr_bool_query(
-    mut db: bsqlite.Database, sql: str, param: str,
-) -> Option<bool> needs { std.sys.Fs } {
-    let rows = match try db.query_params(sql, [bsqlite.OwnedVal.text(param)]) {
-        .Ok(result) => result,
-        .Err(_) => return .None,
-    }
+    tx: sql.Tx, query: str, param: str,
+) -> Option<bool> needs { sql.Db } {
+    let rows = leader_rows_tx(tx, query, [sql.text(param)]) catch { _ => return .None }
     if rows.is_empty() { return .Some(false) }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(cell) = leader_val_at(rows, 0u64, 0u64) else { return .None }
     .Some((cell.as_i64() ?? return .None) != 0i64)
 }
 
-priv fn ldr_compute_stamp(
-    mut db: bsqlite.Database, mission_id: str,
-) -> Option<LeaderStamp> needs { std.sys.Fs } {
-    if !ldr_table_exists(mut db, "mission_delivery_gate") { return .None }
-    let gate_rows = match try db.query_params(
-        "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission_id.clone())],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return .None,
+priv fn ldr_decode_mode(
+    rows: sql.Rows,
+) -> Option<host_blood.workers.CapabilityMode> fails { WorkspaceRecoveryError } {
+    if rows.is_empty() { return .None }
+    let .Some(cell) = leader_val_at(rows, 0u64, 0u64) else { fail .Store }
+    if cell.is_null() { fail .Store }
+    let .Some(label) = cell.as_str() else { fail .Store }
+    let .Some(mode) = host_blood.missions.approval.permission_mode_from_label(label.to_owned()) else {
+        fail .Store
     }
+    .Some(mode)
+}
+
+priv fn ldr_effective_mode(
+    tx: sql.Tx, mission_id: str,
+) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    if ldr_table_exists(tx, "mission_delivery_gate") && ldr_table_exists(tx, "worker_modes") {
+        let rows = leader_rows_tx(tx,
+            "SELECT w.mode FROM mission_delivery_gate g
+             JOIN worker_modes w USING(build_id) WHERE g.mission_id=?1",
+            [sql.text(mission_id.clone())],
+        ) catch { _ => fail .Store }
+        let saved = ldr_decode_mode(rows)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    if ldr_table_exists(tx, "mission_permission_overrides") {
+        let rows = leader_rows_tx(tx,
+            "SELECT mode FROM mission_permission_overrides WHERE mission_id=?1",
+            [sql.text(mission_id.clone())],
+        ) catch { _ => fail .Store }
+        let saved = ldr_decode_mode(rows)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    if ldr_table_exists(tx, "mission_permission_modes") {
+        let rows = leader_rows_tx(tx,
+            "SELECT mode FROM mission_permission_modes WHERE mission_id=?1",
+            [sql.text(mission_id.clone())],
+        ) catch { _ => fail .Store }
+        let saved = ldr_decode_mode(rows)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    .None
+}
+
+priv fn ldr_compute_stamp(
+    tx: sql.Tx, mission_id: str,
+) -> Option<LeaderStamp> needs { sql.Db, std.sys.Fs } {
+    if !ldr_table_exists(tx, "mission_delivery_gate") { return .None }
+    let gate_rows = leader_rows_tx(tx,
+        "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?1",
+        [sql.text(mission_id.clone())],
+    ) catch { _ => return .None }
     let revision: u64 = if gate_rows.is_empty() {
         0u64
     } else {
-        let .Some(cell) = gate_rows.cell(0u64, 0u64) else { return .None }
-        let raw = cell.as_i64() ?? return .None
+        let raw = ldr_opt_i64(gate_rows, 0u64, 0u64) ?? return .None
         if raw < 0i64 { return .None }
         raw.to_u64()
     }
     let build: Option<str> = if gate_rows.is_empty() {
         .None
     } else {
-        let .Some(cell) = gate_rows.cell(0u64, 1u64) else { return .None }
-        if cell.is_null() { .None } else { .Some((cell.as_str() ?? return .None).clone()) }
+        let .Some(cell) = leader_val_at(gate_rows, 0u64, 1u64) else { return .None }
+        if cell.is_null() { .None } else { .Some((cell.as_str() ?? return .None).to_owned()) }
     }
     let .Some(build_id) = build else {
         return .Some(LeaderStamp {
@@ -1045,38 +1120,24 @@ priv fn ldr_compute_stamp(
             delivery_phase: "specify",
         })
     }
-    let rows = match try db.query_params(
+    let rows = leader_rows_tx(tx,
         "SELECT coalesce(s.phase,'build'),coalesce(s.version,1),s.review_id,coalesce(s.resume_required,0),s.blocker,b.state
          FROM build_authorizations b JOIN mission_delivery_gate g USING(build_id,mission_id)
          JOIN specify_approvals a ON a.mission_id=b.mission_id AND a.revision=b.revision
          LEFT JOIN lifecycle_state s USING(build_id)
          WHERE b.build_id=?1 AND b.mission_id=?2 AND b.revision=g.approved_revision AND b.revision=g.spec_revision",
-        [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id)],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return .None,
-    }
+        [sql.text(build_id.clone()), sql.text(mission_id)],
+    ) catch { _ => return .None }
     if rows.is_empty() { return .None }
-    let raw_phase = (rows.cell(0u64, 0u64)?.as_str() ?? return .None).clone()
-    let raw_version = rows.cell(0u64, 1u64)?.as_i64() ?? return .None
+    let raw_phase = ldr_opt_text(rows, 0u64, 0u64) ?? return .None
+    let raw_version = ldr_opt_i64(rows, 0u64, 1u64) ?? return .None
     if raw_version < 0i64 { return .None }
-    let review_cell = rows.cell(0u64, 2u64) ?? return .None
-    let review: Option<str> = if review_cell.is_null() {
-        .None
-    } else {
-        .Some((review_cell.as_str() ?? return .None).clone())
-    }
-    let parked = (rows.cell(0u64, 3u64)?.as_i64() ?? return .None) != 0i64
-    let blocker_cell = rows.cell(0u64, 4u64) ?? return .None
-    let blocker: Option<str> = if blocker_cell.is_null() {
-        .None
-    } else {
-        .Some((blocker_cell.as_str() ?? return .None).clone())
-    }
-    let prep = (rows.cell(0u64, 5u64)?.as_str() ?? return .None).clone()
-    let conflict = if raw_phase == "build" && ldr_table_exists(mut db, "wi_operations") {
-        ldr_bool_query(
-            mut db,
+    let review = ldr_opt_text(rows, 0u64, 2u64)
+    let parked = (ldr_opt_i64(rows, 0u64, 3u64) ?? return .None) != 0i64
+    let blocker = ldr_opt_text(rows, 0u64, 4u64)
+    let prep = ldr_opt_text(rows, 0u64, 5u64) ?? return .None
+    let conflict = if raw_phase == "build" && ldr_table_exists(tx, "wi_operations") {
+        ldr_bool_query(tx,
             "SELECT EXISTS(SELECT 1 FROM wi_operations o
              JOIN lifecycle_current_workers w USING(build_id,attempt_id,slice_id,project_id)
              WHERE o.build_id=?1 AND o.state='conflict'
@@ -1086,8 +1147,7 @@ priv fn ldr_compute_stamp(
     } else {
         false
     }
-    let merged = ldr_bool_query(
-        mut db,
+    let merged = ldr_bool_query(tx,
         "SELECT EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=?1)",
         build_id.clone(),
     ) ?? return .None
@@ -1095,9 +1155,8 @@ priv fn ldr_compute_stamp(
         .Some(text) => text.starts_with("merge_"),
         .None => false,
     }
-    let merge_in_flight = if ldr_table_exists(mut db, "mission_merge_operations") {
-        ldr_bool_query(
-            mut db,
+    let merge_in_flight = if ldr_table_exists(tx, "mission_merge_operations") {
+        ldr_bool_query(tx,
             "SELECT EXISTS(SELECT 1 FROM mission_merge_operations WHERE build_id=?1 AND state IN ('queued','running','recovering'))
              OR EXISTS(SELECT 1 FROM mission_merge_steps JOIN mission_merge_operations USING(operation_id)
                        WHERE build_id=?1 AND mission_merge_steps.state IN ('merging','repairing','uncertain'))",
@@ -1133,38 +1192,33 @@ priv fn ldr_compute_stamp(
 }
 
 priv fn ldr_registry_digest(
-    mut db: bsqlite.Database, mission_id: str,
-) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let deny_rows = match try db.query(
+    tx: sql.Tx, mission_id: str,
+) -> Option<str> needs { sql.Db, std.sys.Fs, std.os.Libc } {
+    let deny_rows = leader_rows_tx(tx,
         "SELECT project_id,root_path,common_dir FROM projects ORDER BY project_id",
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return .None,
-    }
+        [],
+    ) catch { _ => return .None }
     let deny_json = "["
     for i in 0..deny_rows.len() {
         if i > 0u64 { deny_json.push(",") }
-        let pid = (deny_rows.cell(i, 0u64)?.as_str() ?? return .None).clone()
-        let root_path = (deny_rows.cell(i, 1u64)?.as_str() ?? return .None).clone()
-        let common = (deny_rows.cell(i, 2u64)?.as_str() ?? return .None).clone()
+        let pid = ldr_opt_text(deny_rows, i, 0u64) ?? return .None
+        let root_path = ldr_opt_text(deny_rows, i, 1u64) ?? return .None
+        let common = ldr_opt_text(deny_rows, i, 2u64) ?? return .None
         deny_json.push("[${std.json.encode(pid)},${std.json.encode(root_path)},${std.json.encode(common)}]")
     }
     deny_json.push("]")
-    let mem_rows = match try db.query_params(
+    let mem_rows = leader_rows_tx(tx,
         "SELECT m.project_id,m.project_json,p.root_path,p.common_dir FROM mission_members m
          JOIN projects p USING(project_id) WHERE m.mission_id=?1 ORDER BY m.ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return .None,
-    }
+        [sql.text(mission_id)],
+    ) catch { _ => return .None }
     let owned_json = "["
     for i in 0..mem_rows.len() {
         if i > 0u64 { owned_json.push(",") }
-        let pid = (mem_rows.cell(i, 0u64)?.as_str() ?? return .None).clone()
-        let pjson = (mem_rows.cell(i, 1u64)?.as_str() ?? return .None).clone()
-        let root_path = (mem_rows.cell(i, 2u64)?.as_str() ?? return .None).clone()
-        let common = (mem_rows.cell(i, 3u64)?.as_str() ?? return .None).clone()
+        let pid = ldr_opt_text(mem_rows, i, 0u64) ?? return .None
+        let pjson = ldr_opt_text(mem_rows, i, 1u64) ?? return .None
+        let root_path = ldr_opt_text(mem_rows, i, 2u64) ?? return .None
+        let common = ldr_opt_text(mem_rows, i, 3u64) ?? return .None
         let rstamp = match ldr_git_stamp(root_path) {
             .Some(v) => std.json.encode(v),
             .None => "null",
@@ -1183,80 +1237,77 @@ priv fn ldr_current_authority_at(
     path: str, seal_json: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let seal = std.json.decode<LeaderSeal>(seal_json) ?? return false
-    let db = match try leader_open(path.clone(), false) {
-        .Ok(conn) => conn,
-        .Err(_) => return false,
-    }
-    defer bsqlite.Database.close(move db)
-    let stamp = ldr_compute_stamp(mut db, seal.mission.clone()) ?? return false
-    if stamp != seal.stamp { return false }
-    let current_mode: Option<str> = match seal.stamp.build.clone() {
-        .Some(build_id) => {
-            if ldr_table_exists(mut db, "worker_modes") {
-                let rows = match try db.query_params(
-                    "SELECT mode FROM worker_modes WHERE build_id=?1",
-                    [bsqlite.OwnedVal.text(build_id)],
-                ) {
-                    .Ok(r) => r,
-                    .Err(_) => return false,
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return false }
+    match try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                let stamp = ldr_compute_stamp(tx, seal.mission.clone()) ?? return false
+                if stamp != seal.stamp { return false }
+                let current_mode: Option<str> = match seal.stamp.build.clone() {
+                    .Some(build_id) => {
+                        if ldr_table_exists(tx, "worker_modes") {
+                            let rows = leader_rows_tx(tx,
+                                "SELECT mode FROM worker_modes WHERE build_id=?1",
+                                [sql.text(build_id)],
+                            ) catch { _ => return false }
+                            if !rows.is_empty() {
+                                .Some(ldr_opt_text(rows, 0u64, 0u64) ?? return false)
+                            } else {
+                                let eff: Option<Option<host_blood.workers.CapabilityMode>> = try ldr_effective_mode(tx, seal.mission.clone())
+                                match eff {
+                                    .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
+                                    .Some(.None) => .None,
+                                    .None => return false,
+                                }
+                            }
+                        } else {
+                            let eff: Option<Option<host_blood.workers.CapabilityMode>> = try ldr_effective_mode(tx, seal.mission.clone())
+                            match eff {
+                                .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
+                                .Some(.None) => .None,
+                                .None => return false,
+                            }
+                        }
+                    },
+                    .None => {
+                        let eff: Option<Option<host_blood.workers.CapabilityMode>> = try ldr_effective_mode(tx, seal.mission.clone())
+                        match eff {
+                            .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
+                            .Some(.None) => .None,
+                            .None => return false,
+                        }
+                    },
                 }
-                if !rows.is_empty() {
-                    let row_cell = rows.cell(0u64, 0u64) ?? return false
-                    .Some((row_cell.as_str() ?? return false).clone())
-                } else {
-                    let eff: Option<Option<host_blood.workers.CapabilityMode>> = try host_blood.missions.approval.effective_mode_in_db(mut db, seal.mission.clone())
-                    match eff {
-                        .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
-                        .Some(.None) => .None,
-                        .None => return false,
+                if current_mode != seal.mode { return false }
+                let digest = ldr_registry_digest(tx, seal.mission.clone()) ?? return false
+                if digest != seal.registry { return false }
+                let ids: Vec<str> = []
+                let mem_rows = leader_rows_tx(tx,
+                    "SELECT project_id FROM mission_members WHERE mission_id=?1 ORDER BY ordinal",
+                    [sql.text(seal.mission.clone())],
+                ) catch { _ => return false }
+                for i in 0..mem_rows.len() {
+                    ids.push(ldr_opt_text(mem_rows, i, 0u64) ?? return false)
+                }
+                let skills = if seal.stamp.delivery_phase == "specify" {
+                    match try host_blood.skills.required_prompt(path.clone(), .Specify, ids) {
+                        .Ok(text) => text,
+                        .Err(_) => return false,
                     }
+                } else {
+                    ""
                 }
-            } else {
-                let eff: Option<Option<host_blood.workers.CapabilityMode>> = try host_blood.missions.approval.effective_mode_in_db(mut db, seal.mission.clone())
-                match eff {
-                    .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
-                    .Some(.None) => .None,
-                    .None => return false,
+                if ldr_sha256_str(skills) != seal.workflow { return false }
+                for m in seal.mounts.view_of() {
+                    if !ldr_git_exact(m.path.clone()) { return false }
+                    let actual_inode = ldr_git_stamp(m.path.clone()) ?? return false
+                    if actual_inode != m.inode { return false }
                 }
-            }
-        },
-        .None => {
-            let eff: Option<Option<host_blood.workers.CapabilityMode>> = try host_blood.missions.approval.effective_mode_in_db(mut db, seal.mission.clone())
-            match eff {
-                .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
-                .Some(.None) => .None,
-                .None => return false,
-            }
-        },
-    }
-    if current_mode != seal.mode { return false }
-    let digest = ldr_registry_digest(mut db, seal.mission.clone()) ?? return false
-    if digest != seal.registry { return false }
-    let ids: Vec<str> = []
-    let mem_rows = match try db.query_params(
-        "SELECT project_id FROM mission_members WHERE mission_id=?1 ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(seal.mission.clone())],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return false,
-    }
-    for i in 0..mem_rows.len() {
-        let id_cell = mem_rows.cell(i, 0u64) ?? return false
-        ids.push((id_cell.as_str() ?? return false).clone())
-    }
-    let skills = if seal.stamp.delivery_phase == "specify" {
-        match try host_blood.skills.required_prompt(path, .Specify, ids) {
-            .Ok(text) => text,
-            .Err(_) => return false,
+                true
+            })?
         }
-    } else {
-        ""
+    } {
+        .Ok(value) => value,
+        .Err(_) => false,
     }
-    if ldr_sha256_str(skills) != seal.workflow { return false }
-    for m in seal.mounts.view_of() {
-        if !ldr_git_exact(m.path.clone()) { return false }
-        let actual_inode = ldr_git_stamp(m.path.clone()) ?? return false
-        if actual_inode != m.inode { return false }
-    }
-    true
 }

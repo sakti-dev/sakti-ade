@@ -63,7 +63,7 @@ Copy the verified golden example in [context_capture.blood](../../../../apps/hos
 6. **Errors:**
    - If a public function has external callers matching specific `bsqlite.Error` variants, keep its signature unchanged and map `sql.Error` cleanly at the boundary; otherwise switch `fails { bsqlite.Error }` → `fails { sql.Error }`.
 7. **Worker rules:**
-   - Load the `$blood` skill (`.agents/skills/blood/SKILL.md`) first if you need syntax/ownership reminders.
+   - First load the `$blood` skill (`.agents/skills/blood/SKILL.md`).
    - Follow the verified golden example directly — don't overthink or spend turns searching the filesystem for stdlib docs; write cleanly and hand back.
    - Edit ONLY the assigned domain's production files.
    - Do NOT edit tests, `package.blood`, `package.lock`, `migrations/`, or `src/db/`.

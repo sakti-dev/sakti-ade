@@ -71,106 +71,121 @@ priv fn chat_stream_before_query(query: Option<str>) -> Option<Option<u64>> {
     .Some(.Some(parsed))
 }
 
+@derive(sql.Row)
+priv struct ChatStreamCandidateRow {
+    pub turn: str,
+    pub first: i64,
+}
+
+@derive(sql.Row)
+priv struct ChatStreamEventRow {
+    pub seq: i64,
+    pub envelope: str,
+}
+
+@derive(sql.Row)
+priv struct ChatStreamEnvelopeRow {
+    pub envelope: Option<str>,
+}
+
 priv fn chat_stream_snapshot(
-    mut db: bsqlite.Database, scope: str, id: str, before: Option<u64>,
+    path: str, scope: str, id: str, before: Option<u64>,
 ) -> Option<ChatStreamSnapshot> needs {
-    std.sys.Fs,
+    std.sys.Fs, std.sys.Clock,
 } fails { ChatStreamError } {
-    let head_rows = db.query_params(
-        "SELECT COALESCE((SELECT last_seq FROM chat_stream_events
-          WHERE scope=?1 AND conversation=?2 ORDER BY seq DESC LIMIT 1),0)",
-        [bsqlite.OwnedVal.text(scope.clone()), bsqlite.OwnedVal.text(id.clone())],
-    ) catch { _ => fail .Unavailable }
-    if head_rows.is_empty() { fail .Unavailable }
-    let .Some(head_cell) = head_rows.cell(0u64, 0u64) else { fail .Unavailable }
-    let head_value = head_cell.as_i64() ?? fail .Unavailable
-    if head_value < 0i64 { fail .Unavailable }
-    let cursor = head_value.to_u64()
-    let bound: u64 = match before {
-        .Some(value) => value,
-        .None => if cursor == std.u64.MAX { fail .Unavailable } else { cursor + 1u64 },
-    }
-    if bound > 9223372036854775807u64 { fail .Unavailable }
-    let candidates = db.query_params(
-        "SELECT turn,MIN(seq) AS first FROM chat_stream_events
-         WHERE scope=?1 AND conversation=?2 GROUP BY turn
-         HAVING first < ?3 ORDER BY first DESC LIMIT 17",
-        [
-            bsqlite.OwnedVal.text(scope.clone()),
-            bsqlite.OwnedVal.text(id.clone()),
-            bsqlite.OwnedVal.Int(bound.to_i64()),
-        ],
-    ) catch { _ => fail .Unavailable }
-    let page_turns: u64 = 16u64
-    let page_bytes: u64 = 1024u64 * 1024u64
-    let event_limit = if candidates.len() > page_turns { page_turns } else { candidates.len() }
-    let events: Vec<ChatStreamEvent> = []
-    let size: u64 = 0u64
-    let accepted: u64 = 0u64
-    for index in 0..event_limit {
-        let .Some(turn_cell) = candidates.cell(index, 0u64) else { fail .Unavailable }
-        let .Some(turn_text) = turn_cell.as_str() else { fail .Unavailable }
-        let turn = turn_text.clone()
-        let rows = db.query_params(
-            "SELECT seq,envelope FROM chat_stream_events
-             WHERE scope=?1 AND conversation=?2 AND turn=?3 ORDER BY seq DESC",
-            [
-                bsqlite.OwnedVal.text(scope.clone()),
-                bsqlite.OwnedVal.text(id.clone()),
-                bsqlite.OwnedVal.text(turn),
-            ],
-        ) catch { _ => fail .Unavailable }
-        let turn_events: Vec<ChatStreamEvent> = []
-        let turn_size: u64 = 0u64
-        let truncated = false
-        for r in 0..rows.len() {
-            let .Some(seq_cell) = rows.cell(r, 0u64) else { fail .Unavailable }
-            let seq_value = seq_cell.as_i64() ?? fail .Unavailable
-            if seq_value <= 0i64 { fail .Unavailable }
-            let .Some(envelope_cell) = rows.cell(r, 1u64) else { fail .Unavailable }
-            let .Some(envelope_text) = envelope_cell.as_str() else { fail .Unavailable }
-            let bytes = envelope_text.len() + 1u64
-            if bytes + turn_size + size > page_bytes {
-                truncated = true
-                break
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let head_opt = sql.scalar_opt<i64>(
+                "SELECT COALESCE((SELECT last_seq FROM chat_stream_events
+                  WHERE scope=?1 AND conversation=?2 ORDER BY seq DESC LIMIT 1),0)",
+                [sql.text(scope.clone()), sql.text(id.clone())],
+            )?
+            let .Some(head_value) = head_opt else { fail .Unavailable }
+            if head_value < 0i64 { fail .Unavailable }
+            let cursor = head_value.to_u64()
+            let bound: u64 = match before {
+                .Some(value) => value,
+                .None => if cursor == std.u64.MAX { fail .Unavailable } else { cursor + 1u64 },
             }
-            let body = match try std.json.decode<std.json.Value>(envelope_text.clone()) {
-                .Ok(value) => value,
-                .Err(_) => fail .Unavailable,
+            if bound > 9223372036854775807u64 { fail .Unavailable }
+            let candidates = sql.query_as<ChatStreamCandidateRow>(
+                "SELECT turn AS turn,MIN(seq) AS first FROM chat_stream_events
+                 WHERE scope=?1 AND conversation=?2 GROUP BY turn
+                 HAVING first < ?3 ORDER BY first DESC LIMIT 17",
+                [
+                    sql.text(scope.clone()),
+                    sql.text(id.clone()),
+                    sql.int(bound.to_i64()),
+                ],
+            )?
+            let page_turns: u64 = 16u64
+            let page_bytes: u64 = 1024u64 * 1024u64
+            let event_limit = if candidates.len() > page_turns { page_turns } else { candidates.len() }
+            let events: Vec<ChatStreamEvent> = []
+            let size: u64 = 0u64
+            let accepted: u64 = 0u64
+            for index in 0..event_limit {
+                let turn = candidates[index].turn.clone()
+                let rows = sql.query_as<ChatStreamEventRow>(
+                    "SELECT seq AS seq,envelope AS envelope FROM chat_stream_events
+                     WHERE scope=?1 AND conversation=?2 AND turn=?3 ORDER BY seq DESC",
+                    [
+                        sql.text(scope.clone()),
+                        sql.text(id.clone()),
+                        sql.text(turn),
+                    ],
+                )?
+                let turn_events: Vec<ChatStreamEvent> = []
+                let turn_size: u64 = 0u64
+                let truncated = false
+                for row in rows.view_of() {
+                    let seq_value = row.seq
+                    if seq_value <= 0i64 { fail .Unavailable }
+                    let envelope_text = row.envelope.clone()
+                    let bytes = envelope_text.len() + 1u64
+                    if bytes + turn_size + size > page_bytes {
+                        truncated = true
+                        break
+                    }
+                    let body = match try std.json.decode<std.json.Value>(envelope_text) {
+                        .Ok(value) => value,
+                        .Err(_) => fail .Unavailable,
+                    }
+                    turn_events.push(ChatStreamEvent { seq: seq_value.to_u64(), body: body })
+                    turn_size += bytes
+                }
+                if truncated && accepted != 0u64 { break }
+                size += turn_size
+                accepted += 1u64
+                for item in turn_events.view_of() { events.push(item.clone()) }
+                if truncated { break }
             }
-            turn_events.push(ChatStreamEvent { seq: seq_value.to_u64(), body: body })
-            turn_size += bytes
+            events.sort_by { left, right =>
+                if left.seq < right.seq { .Less }
+                else if left.seq > right.seq { .Greater }
+                else { .Equal }
+            }
+            let out_events: Vec<std.json.Value> = []
+            for item in events.view_of() { out_events.push(item.body.clone()) }
+            let next_before: Option<u64> = if accepted < candidates.len() {
+                if accepted == 0u64 {
+                    .None
+                } else {
+                    let first_value = candidates[accepted - 1u64].first
+                    if first_value < 0i64 { fail .Unavailable }
+                    .Some(first_value.to_u64())
+                }
+            } else {
+                .None
+            }
+            .Some(ChatStreamSnapshot {
+                cursor: cursor,
+                before: next_before,
+                events: out_events,
+            })
         }
-        if truncated && accepted != 0u64 { break }
-        size += turn_size
-        accepted += 1u64
-        for item in turn_events.view_of() { events.push(item.clone()) }
-        if truncated { break }
-    }
-    events.sort_by { left, right =>
-        if left.seq < right.seq { .Less }
-        else if left.seq > right.seq { .Greater }
-        else { .Equal }
-    }
-    let out_events: Vec<std.json.Value> = []
-    for item in events.view_of() { out_events.push(item.body.clone()) }
-    let next_before: Option<u64> = if accepted < candidates.len() {
-        if accepted == 0u64 {
-            .None
-        } else {
-            let .Some(first_cell) = candidates.cell(accepted - 1u64, 1u64) else { fail .Unavailable }
-            let first_value = first_cell.as_i64() ?? fail .Unavailable
-            if first_value < 0i64 { fail .Unavailable }
-            .Some(first_value.to_u64())
-        }
-    } else {
-        .None
-    }
-    .Some(ChatStreamSnapshot {
-        cursor: cursor,
-        before: next_before,
-        events: out_events,
-    })
+    } catch { _ => fail .Unavailable }
 }
 
 // Route the generic chat-stream snapshot endpoint. Returns `.None` for other
@@ -198,9 +213,8 @@ pub fn chat_stream_snapshot_route(
         return .Some(iroh_error(400, "invalid_request"))
     }
     let path_db = chat_stream_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
-    let db = bsqlite.Database.open(path_db) ?? return .Some(iroh_error(503, "store_unavailable"))
-    defer bsqlite.Database.close(move db)
-    match try chat_stream_snapshot(mut db, parts[3].clone(), parts[4].clone(), before) {
+    if !(std.sys.Fs.exists(path_db) ?? false) { return .Some(iroh_error(503, "store_unavailable")) }
+    match try chat_stream_snapshot(path_db, parts[3].clone(), parts[4].clone(), before) {
         .Ok(.Some(value)) => .Some(iroh_reply(200, value)),
         _ => .Some(iroh_error(503, "store_unavailable")),
     }
@@ -216,7 +230,7 @@ pub fn chat_stream_wire(
 // Environment-bound poll helper for parent wiring in `poll_subscription`.
 pub fn chat_stream_poll_env(
     subscription: host_blood.conversations.Subscription, cursor: u64,
-) -> host_blood.conversations.PollResult needs { std.sys.Env, std.sys.Fs } {
+) -> host_blood.conversations.PollResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = chat_stream_db_path() ?? return .Unavailable
     chat_stream_poll(path, subscription, cursor)
 }
@@ -226,49 +240,46 @@ pub fn chat_stream_poll_env(
 // result at the head, or resync when the next contiguous frame is missing.
 pub fn chat_stream_poll(
     path: str, subscription: host_blood.conversations.Subscription, cursor: u64,
-) -> host_blood.conversations.PollResult needs { std.sys.Fs } {
+) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
     if subscription.type != "subscribe"
         || !chat_stream_scope(subscription.scope.clone())
         || !chat_stream_valid_id(subscription.id.clone())
     {
         return .InvalidSubscription
     }
-    let db = match try bsqlite.Database.open(path) {
-        .Ok(value) => value,
-        .Err(_) => return .Unavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let head_rows = db.query_params(
-        "SELECT COALESCE((SELECT last_seq FROM chat_stream_events
-          WHERE scope=?1 AND conversation=?2 ORDER BY seq DESC LIMIT 1),0)",
-        [
-            bsqlite.OwnedVal.text(subscription.scope.clone()),
-            bsqlite.OwnedVal.text(subscription.id.clone()),
-        ],
-    ) catch { _ => return .Unavailable }
-    if head_rows.is_empty() { return .Unavailable }
-    let .Some(head_cell) = head_rows.cell(0u64, 0u64) else { return .Unavailable }
-    let head_value = head_cell.as_i64() ?? return .Unavailable
-    if head_value < 0i64 { return .Unavailable }
-    let head = head_value.to_u64()
-    if cursor > head { return .Resync(head) }
-    if cursor == head { return .Idle }
-    let next_seq = if cursor == std.u64.MAX { return .Resync(head) } else { cursor + 1u64 }
-    let rows = db.query_params(
-        "SELECT envelope FROM chat_stream_events
-         WHERE scope=?1 AND conversation=?2 AND seq=?3",
-        [
-            bsqlite.OwnedVal.text(subscription.scope.clone()),
-            bsqlite.OwnedVal.text(subscription.id.clone()),
-            bsqlite.OwnedVal.Int(next_seq.to_i64()),
-        ],
-    ) catch { _ => return .Unavailable }
-    if rows.is_empty() { return .Resync(head) }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .Unavailable }
-    let .Some(envelope) = cell.as_str() else { return .Unavailable }
-    let activity = match try std.json.decode<host_blood.conversations.Activity>(envelope.clone()) {
-        .Ok(value) => value,
-        .Err(_) => return .Unavailable,
-    }
-    .Event(activity)
+    if !(std.sys.Fs.exists(path) ?? false) { return .Unavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let head_opt = sql.scalar_opt<i64>(
+                "SELECT COALESCE((SELECT last_seq FROM chat_stream_events
+                  WHERE scope=?1 AND conversation=?2 ORDER BY seq DESC LIMIT 1),0)",
+                [
+                    sql.text(subscription.scope.clone()),
+                    sql.text(subscription.id.clone()),
+                ],
+            )?
+            let .Some(head_value) = head_opt else { return .Unavailable }
+            if head_value < 0i64 { return .Unavailable }
+            let head = head_value.to_u64()
+            if cursor > head { return .Resync(head) }
+            if cursor == head { return .Idle }
+            let next_seq = if cursor == std.u64.MAX { return .Resync(head) } else { cursor + 1u64 }
+            let found = sql.query_opt<ChatStreamEnvelopeRow>(
+                "SELECT envelope AS envelope FROM chat_stream_events
+                 WHERE scope=?1 AND conversation=?2 AND seq=?3",
+                [
+                    sql.text(subscription.scope.clone()),
+                    sql.text(subscription.id.clone()),
+                    sql.int(next_seq.to_i64()),
+                ],
+            )?
+            let .Some(row) = found else { return .Resync(head) }
+            let .Some(envelope) = row.envelope else { return .Unavailable }
+            let activity = match try std.json.decode<host_blood.conversations.Activity>(envelope) {
+                .Ok(value) => value,
+                .Err(_) => return .Unavailable,
+            }
+            .Event(activity)
+        }
+    } catch { _ => return .Unavailable }
 }

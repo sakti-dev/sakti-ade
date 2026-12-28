@@ -36,6 +36,7 @@ pub struct AssessmentRecoveryRequest {
 }
 
 /// One active assessment session joined to its current attempt.
+@derive(sql.Row)
 pub struct AssessmentRecoveryCandidate {
     pub session_id: str,
     pub parent_id: str,
@@ -358,6 +359,34 @@ pub fn assessment_attempt_no_effects_in(
     flag != 0i64
 }
 
+@derive(sql.Row)
+priv struct AssessmentRecoveryIdRow {
+    pub session_id: str,
+}
+
+priv fn ar_load_candidate_sql(
+    path: str, session_id: str,
+) -> Option<AssessmentRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { AssessmentRecoveryError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<AssessmentRecoveryCandidate>(
+                "SELECT s.id AS session_id,s.parent AS parent_id,s.mission AS mission_id,
+                        s.kind AS kind,s.seal AS seal,s.selection AS selection_json,
+                        s.cwd_identity AS cwd_identity,a.id AS attempt_id,a.state AS state,
+                        a.previous IS NOT NULL AS successor,a.witness AS witness_json
+                 FROM assessment_sessions s
+                 JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+                 WHERE s.id=?",
+                [sql.text(session_id)],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
+    result
+}
+
 /// Check the Rust `no_effects_sqlx` predicate for one physical attempt: no
 /// partial/submission text and no recorded Code Mode runs, tool calls or
 /// pending approvals for its assessment turn.
@@ -366,9 +395,13 @@ pub fn assessment_recovery_no_effects(
 ) -> bool needs {
     std.sys.Fs, std.sys.Clock,
 } fails { AssessmentRecoveryError } {
-    let db = ar_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    assessment_attempt_no_effects_in(mut db, attempt_id)?
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let flag = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar<i64>(AR_NO_EFFECTS_SQL, [sql.text(attempt_id)])?
+        }
+    } catch { _ => fail .Unavailable }
+    flag != 0i64
 }
 
 /// Durable reason precedence from `recovery.rs`: current owner, one-successor
@@ -515,9 +548,7 @@ pub fn observe_assessment_recovery_candidate(
     std.sys.Fs, std.sys.Clock,
 } fails { AssessmentRecoveryError } {
     if !ar_uuid(session_id.clone()) { return .None }
-    let db = ar_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    ar_load_candidate(mut db, session_id)?
+    ar_load_candidate_sql(path, session_id)?
 }
 
 /// Observe every active assessment attempt visible to recovery, ordered by
@@ -527,12 +558,21 @@ pub fn list_assessment_recovery_candidates(
 ) -> Vec<AssessmentRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { AssessmentRecoveryError } {
-    let db = ar_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let ids = ar_visible_ids(mut db)?
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let ids = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<AssessmentRecoveryIdRow>(
+                "SELECT s.id AS session_id FROM assessment_sessions s
+                 JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+                 WHERE a.state IN ('interrupted','unknown')
+                 ORDER BY s.id",
+                [],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
     let out: Vec<AssessmentRecoveryCandidate> = []
-    for id in ids {
-        let .Some(candidate) = ar_load_candidate(mut db, id.clone())? else { continue }
+    for row in ids {
+        let .Some(candidate) = ar_load_candidate_sql(path.clone(), row.session_id.clone())? else { continue }
         if !assessment_recovery_state_visible(candidate.state.clone()) { continue }
         out.push(candidate)
     }

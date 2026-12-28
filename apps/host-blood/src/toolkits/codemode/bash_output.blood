@@ -12,33 +12,72 @@ priv enum BashSpoolAccess {
     Reap,
 }
 
+@derive(sql.Row)
+priv struct BashOutputRow {
+    pub total_bytes: i64,
+    pub file_identity: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct BashEvictRow {
+    pub id: str,
+    pub total_bytes: i64,
+    pub file_identity: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct BashIdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct BashSettledRow {
+    pub id: str,
+    pub file_identity: Vec<u8>,
+    pub total_bytes: i64,
+}
+
+@derive(sql.Row)
+priv struct BashDescribeRow {
+    pub cwd_path: Vec<u8>,
+    pub command: str,
+    pub state: str,
+    pub exit_code: Option<i64>,
+    pub truncated: i64,
+}
+
 /// Read a settled receipt for a Host-verified owner. The lookup binds both
 /// directory identities and the conversation before opening the spool.
 pub fn read_bash_output(path: str, root: str, owner: BashOutputOwner, id: str) -> Vec<u8> needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { BashOutputError } {
     if !valid_bash_output_id(id) { fail .Invalid }
-    let db = host_blood.missions.integration.open_delivery(path, false) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT total_bytes,file_identity FROM codemode_bash_output
-         WHERE id=? AND scope=? AND conversation_id=? AND turn_id=? AND project_id=?
-           AND root_path=? AND cwd_path=? AND root_identity=? AND cwd_identity=?
-           AND state!='writing'",
-        [
-            bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(approval_scope_key(owner.scope)),
-            bsqlite.OwnedVal.text(owner.conversation_id), bsqlite.OwnedVal.text(owner.turn_id),
-            bsqlite.OwnedVal.text(owner.project_id), bsqlite.OwnedVal.blob(owner.root_path.view_of()),
-            bsqlite.OwnedVal.blob(owner.cwd_path.view_of()), bsqlite.OwnedVal.blob(owner.root_identity.view_of()),
-            bsqlite.OwnedVal.blob(owner.cwd_identity.view_of()),
-        ],
-    ) catch { _ => fail .Unavailable }
-    if rows.is_empty() { fail .NotFound }
-    let count = rows.cell(0, 0) ?? fail .Unavailable
-    let total = count.as_i64() ?? fail .Unavailable
-    if total < 0 || total.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
-    let identity = rows.cell(0, 1) ?? fail .Unavailable
-    let expected = identity.as_blob() ?? fail .Unavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let found = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<BashOutputRow>(
+                "SELECT total_bytes,file_identity FROM codemode_bash_output
+                 WHERE id=? AND scope=? AND conversation_id=? AND turn_id=? AND project_id=?
+                   AND root_path=? AND cwd_path=? AND root_identity=? AND cwd_identity=?
+                   AND state!='writing'",
+                [
+                    sql.text(id),
+                    sql.text(approval_scope_key(owner.scope)),
+                    sql.text(owner.conversation_id),
+                    sql.text(owner.turn_id),
+                    sql.text(owner.project_id),
+                    sql.bytes(owner.root_path.view_of()),
+                    sql.bytes(owner.cwd_path.view_of()),
+                    sql.bytes(owner.root_identity.view_of()),
+                    sql.bytes(owner.cwd_identity.view_of()),
+                ],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
+    let .Some(row) = found else { fail .NotFound }
+    let total = row.total_bytes
+    if total < 0i64 || total.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
+    let expected = row.file_identity.view_of()
 
     let fd = bash_open_spool(root, id, expected, total.to_u64(), .Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -186,12 +225,6 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
     for byte in entropy.view_of() {
         std.text.push_scalar(mut id, alphabet.byte((byte & 31u8).to_u64()).to_u32())
     }
-    let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-    let count = db.query("SELECT count(*) FROM codemode_bash_output") catch { _ => fail .Unavailable }
-    let slots = count.cell(0, 0) ?? fail .Unavailable
-    let full = (slots.as_i64() ?? fail .Unavailable) >= BASH_OUTPUT_MAX_RECEIPTS
     let name = "${id}.bashlog"
     let leaf = std.path.OsPath.from_str(name)
     let fd = std.os.DirFd.open_at_bytes(
@@ -206,40 +239,43 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
     std.os.sync(fd) catch { _ => fail .Unavailable }
     std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
     let now = (std.time.wall_ns() / 1_000_000i64)
-    let inserted = db.exec_params(
-        "INSERT OR IGNORE INTO codemode_bash_output
-           (id,scope,conversation_id,turn_id,script_id,ordinal,project_id,root_path,cwd_path,
-            root_identity,cwd_identity,file_identity,command,state,started_ms)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'writing',?)",
-        [
-            bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(approval_scope_key(owner.scope)),
-            bsqlite.OwnedVal.text(owner.conversation_id), bsqlite.OwnedVal.text(owner.turn_id),
-            bsqlite.OwnedVal.text(owner.script_id), bsqlite.OwnedVal.Int(owner.ordinal.to_i64()),
-            bsqlite.OwnedVal.text(owner.project_id), bsqlite.OwnedVal.blob(owner.root_path.view_of()),
-            bsqlite.OwnedVal.blob(owner.cwd_path.view_of()), bsqlite.OwnedVal.blob(owner.root_identity.view_of()),
-            bsqlite.OwnedVal.blob(owner.cwd_identity.view_of()), bsqlite.OwnedVal.blob(identity.view_of()),
-            bsqlite.OwnedVal.text(command), bsqlite.OwnedVal.Int(now),
-        ],
-    ) catch { _ => fail .Unavailable }
-    if inserted != 1i64 {
-        let _ = try db.exec("ROLLBACK")
-        fail .Conflict
-    }
-    let retired: Option<RetiredBashSpool> = .None
-    if full {
-        match try evict_bash_output(mut db, directory) {
-            .Ok(value) => { retired = .Some(value) },
-            .Err(error) => {
-                let _ = try db.exec("ROLLBACK")
-                fail error
-            },
+    let scope_text = approval_scope_key(owner.scope)
+    let ordinal_i = owner.ordinal.to_i64()
+    let root_path_val = sql.bytes(owner.root_path.view_of())
+    let cwd_path_val = sql.bytes(owner.cwd_path.view_of())
+    let root_identity_val = sql.bytes(owner.root_identity.view_of())
+    let cwd_identity_val = sql.bytes(owner.cwd_identity.view_of())
+    let identity_val = sql.bytes(identity.view_of())
+    let retired = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Option<RetiredBashSpool> {
+                let slots = tx.scalar<i64>(sql"SELECT count(*) FROM codemode_bash_output")?
+                let full = slots >= BASH_OUTPUT_MAX_RECEIPTS
+                let inserted = tx.exec(
+                    sql"INSERT OR IGNORE INTO codemode_bash_output
+                       (id,scope,conversation_id,turn_id,script_id,ordinal,project_id,root_path,cwd_path,
+                        root_identity,cwd_identity,file_identity,command,state,started_ms)
+                       VALUES (${id.clone()},$scope_text,${owner.conversation_id.clone()},
+                               ${owner.turn_id.clone()},${owner.script_id.clone()},$ordinal_i,
+                               ${owner.project_id.clone()},$root_path_val,
+                               $cwd_path_val,$root_identity_val,
+                               $cwd_identity_val,$identity_val,
+                               ${command.clone()},'writing',$now)",
+                )?
+                if inserted != 1i64 { fail BashOutputError.Conflict }
+                if full {
+                    Option.Some(evict_bash_output(tx, directory)?)
+                } else {
+                    fail BashOutputError.Conflict
+                }
+            })?
         }
-    }
-    let _ = db.exec("COMMIT") catch {
-        _ => {
-            let _ = try db.exec("ROLLBACK")
-            fail .Unavailable
-        },
+    } catch {
+        BashOutputError.Conflict => fail .Conflict,
+        BashOutputError.Invalid => fail .Invalid,
+        BashOutputError.Refused => fail .Refused,
+        BashOutputError.NotFound => fail .NotFound,
+        _ => fail .Unavailable,
     }
     committed = true
     match retired {
@@ -260,35 +296,43 @@ pub fn BashOutputWriter.append(w: BashOutputWriter, bytes: [u8]) -> () needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { BashOutputError } {
     if !valid_bash_output_id(w.id) { fail .Invalid }
-    let db = host_blood.missions.integration.open_delivery(w.path, true) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-    let rows = db.query_params(
-        "SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=? AND state='writing'",
-        [bsqlite.OwnedVal.text(w.id)],
-    ) catch { _ => fail .Unavailable }
-    if rows.is_empty() { fail .Conflict }
-    let size = rows.cell(0, 0) ?? fail .Unavailable
-    let count_i = size.as_i64() ?? fail .Unavailable
-    if count_i < 0 || count_i.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
-    let count = count_i.to_u64()
-    let expected = (rows.cell(0, 1) ?? fail .Unavailable).as_blob() ?? fail .Unavailable
-    bash_verify_writer_fd(w.fd, expected, count, false)?
-    let take = std.num.min(bytes.len(), BASH_OUTPUT_CAP - count)
-    let written = 0u64
-    while written < take {
-        let chunk = std.num.min(take - written, 65_536u64)
-        let n = std.os.Fd.pwrite(w.fd, bytes[written..written+chunk], count+written) catch { _ => fail .Unavailable }
-        if n == 0u64 { fail .Unavailable }
-        written += n
+    let _ = try {
+        provide { sql.sqlite.Open(w.path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let found = tx.query_opt<BashOutputRow>(
+                    sql"SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=${w.id.clone()} AND state='writing'",
+                )?
+                let .Some(row) = found else { fail BashOutputError.Conflict }
+                let count_i = row.total_bytes
+                if count_i < 0i64 || count_i.to_u64() > BASH_OUTPUT_CAP { fail BashOutputError.Unavailable }
+                let count = count_i.to_u64()
+                let expected = row.file_identity.view_of()
+                bash_verify_writer_fd(w.fd, expected, count, false)?
+                let take = std.num.min(bytes.len(), BASH_OUTPUT_CAP - count)
+                let written = 0u64
+                while written < take {
+                    let chunk = std.num.min(take - written, 65_536u64)
+                    let n = std.os.Fd.pwrite(w.fd, bytes[written..written+chunk], count+written) catch { _ => fail .Unavailable }
+                    if n == 0u64 { fail .Unavailable }
+                    written += n
+                }
+                bash_truncate_spool(w.fd, count+take)?
+                std.os.sync(w.fd) catch { _ => fail .Unavailable }
+                let total_bytes_i = (count+take).to_i64()
+                let truncated_i = if take < bytes.len() { 1i64 } else { 0i64 }
+                let _ = tx.exec(
+                    sql"UPDATE codemode_bash_output SET total_bytes=$total_bytes_i,truncated=max(truncated,$truncated_i) WHERE id=${w.id.clone()} AND state='writing'",
+                )?
+                ()
+            })?
+        }
+    } catch {
+        BashOutputError.Conflict => fail .Conflict,
+        BashOutputError.Invalid => fail .Invalid,
+        BashOutputError.Refused => fail .Refused,
+        BashOutputError.NotFound => fail .NotFound,
+        _ => fail .Unavailable,
     }
-    bash_truncate_spool(w.fd, count+take)?
-    std.os.sync(w.fd) catch { _ => fail .Unavailable }
-    let _ = db.exec_params(
-        "UPDATE codemode_bash_output SET total_bytes=?,truncated=max(truncated,?) WHERE id=? AND state='writing'",
-        [bsqlite.OwnedVal.Int((count+take).to_i64()), bsqlite.OwnedVal.Int(if take < bytes.len() { 1 } else { 0 }), bsqlite.OwnedVal.text(w.id)],
-    ) catch { _ => fail .Unavailable }
-    let _ = db.exec("COMMIT") catch { _ => fail .Unavailable }
 }
 
 /// Settle through the leased descriptor, then release the lease. A failed
@@ -298,56 +342,47 @@ pub fn BashOutputWriter.finish(w: BashOutputWriter, result: BashOutputEnd) -> ()
 } fails { BashOutputError } {
     defer bash_unlock_spool(w.fd)
     if !valid_bash_output_id(w.id) { fail .Invalid }
-    let db = host_blood.missions.integration.open_delivery(w.path, true) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-    let rows = db.query_params(
-        "SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=? AND state='writing'",
-        [bsqlite.OwnedVal.text(w.id)],
-    ) catch { _ => fail .Unavailable }
-    if rows.is_empty() { fail .Conflict }
-    let size = rows.cell(0, 0) ?? fail .Unavailable
-    let count_i = size.as_i64() ?? fail .Unavailable
-    if count_i < 0 || count_i.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
-    let count = count_i.to_u64()
-    let expected = (rows.cell(0, 1) ?? fail .Unavailable).as_blob() ?? fail .Unavailable
-    bash_verify_writer_fd(w.fd, expected, count, true)?
-    let stat = std.os.Fd.fstat(w.fd) catch { _ => fail .Unavailable }
-    let trim_tail = std.sys.stat_size(stat) != count.to_i64()
-    if trim_tail {
-        bash_truncate_spool(w.fd, count)?
-    }
-    bash_seal_spool(w.fd)?
-    std.os.sync(w.fd) catch { _ => fail .Unavailable }
-    let exit = match result.exit_code {
-        .Some(value) => bsqlite.OwnedVal.Int(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let updated = db.exec_params(
-        "UPDATE codemode_bash_output SET state=?,exit_code=?,total_bytes=?,ended_ms=max(started_ms,?),truncated=max(truncated,?)
-         WHERE id=? AND state='writing'",
-        [
-            bsqlite.OwnedVal.text(host_blood.toolkits.workspace.Status.key(result.status)), exit,
-            bsqlite.OwnedVal.Int(count.to_i64()),
-            bsqlite.OwnedVal.Int(std.time.wall_ns() / 1_000_000i64),
-            bsqlite.OwnedVal.Int(if trim_tail || result.capture_failed || result.status is .Interrupted { 1 } else { 0 }),
-            bsqlite.OwnedVal.text(w.id),
-        ],
-    ) catch {
-        _ => {
-            let _ = try db.exec("ROLLBACK")
-            fail .Unavailable
-        },
-    }
-    if updated != 1i64 {
-        let _ = try db.exec("ROLLBACK")
-        fail .Conflict
-    }
-    let _ = db.exec("COMMIT") catch {
-        _ => {
-            let _ = try db.exec("ROLLBACK")
-            fail .Unavailable
-        },
+    let _ = try {
+        provide { sql.sqlite.Open(w.path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let found = tx.query_opt<BashOutputRow>(
+                    sql"SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=${w.id.clone()} AND state='writing'",
+                )?
+                let .Some(row) = found else { fail BashOutputError.Conflict }
+                let count_i = row.total_bytes
+                if count_i < 0i64 || count_i.to_u64() > BASH_OUTPUT_CAP { fail BashOutputError.Unavailable }
+                let count = count_i.to_u64()
+                let expected = row.file_identity.view_of()
+                bash_verify_writer_fd(w.fd, expected, count, true)?
+                let stat = std.os.Fd.fstat(w.fd) catch { _ => fail .Unavailable }
+                let trim_tail = std.sys.stat_size(stat) != count.to_i64()
+                if trim_tail {
+                    bash_truncate_spool(w.fd, count)?
+                }
+                bash_seal_spool(w.fd)?
+                std.os.sync(w.fd) catch { _ => fail .Unavailable }
+                let exit = match result.exit_code {
+                    .Some(value) => sql.int(value),
+                    .None => sql.Val.Null,
+                }
+                let ended = sql.int(std.time.wall_ns() / 1_000_000i64)
+                let truncated = if trim_tail || result.capture_failed || result.status is .Interrupted { 1i64 } else { 0i64 }
+                let state_label = host_blood.toolkits.workspace.Status.key(result.status)
+                let count_i = count.to_i64()
+                let updated = tx.exec(
+                    sql"UPDATE codemode_bash_output SET state=$state_label,exit_code=$exit,total_bytes=$count_i,ended_ms=max(started_ms,$ended),truncated=max(truncated,$truncated)
+                        WHERE id=${w.id.clone()} AND state='writing'",
+                )?
+                if updated != 1i64 { fail BashOutputError.Conflict }
+                ()
+            })?
+        }
+    } catch {
+        BashOutputError.Conflict => fail .Conflict,
+        BashOutputError.Invalid => fail .Invalid,
+        BashOutputError.Refused => fail .Refused,
+        BashOutputError.NotFound => fail .NotFound,
+        _ => fail .Unavailable,
     }
 }
 
@@ -358,22 +393,19 @@ priv struct RetiredBashSpool {
     has_file: bool,
 }
 
-priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> RetiredBashSpool needs {
-    std.sys.Fs, std.os.Libc,
+priv fn evict_bash_output(tx: sql.Tx, directory: std.os.DirFd) -> RetiredBashSpool needs {
+    sql.Db, std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
-    let rows = db.query(
-        "SELECT id,total_bytes,file_identity FROM codemode_bash_output
-         WHERE state!='writing' ORDER BY ended_ms, id LIMIT 32",
+    let rows = tx.query_as<BashEvictRow>(
+        sql"SELECT id,total_bytes,file_identity FROM codemode_bash_output
+            WHERE state!='writing' ORDER BY ended_ms, id LIMIT 32",
     ) catch { _ => fail .Unavailable }
-    for index in 0..rows.len() {
-        let id_cell = rows.cell(index, 0) ?? fail .Unavailable
-        let id = (id_cell.as_str() ?? fail .Unavailable).clone()
-        if !valid_bash_output_id(id) { continue }
-        let size_cell = rows.cell(index, 1) ?? fail .Unavailable
-        let size = size_cell.as_i64() ?? fail .Unavailable
-        if size < 0 || size.to_u64() > BASH_OUTPUT_CAP { continue }
-        let identity = rows.cell(index, 2) ?? fail .Unavailable
-        let expected = identity.as_blob() ?? fail .Unavailable
+    for row in rows {
+        let id = row.id.clone()
+        if !valid_bash_output_id(id.clone()) { continue }
+        let size = row.total_bytes
+        if size < 0i64 || size.to_u64() > BASH_OUTPUT_CAP { continue }
+        let expected = row.file_identity.view_of()
         let retired = RetiredBashSpool {
             id: id.clone(), identity: Vec.new<u8>(), total_bytes: size.to_u64(), has_file: false,
         }
@@ -388,7 +420,7 @@ priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> 
             .Err(.NotFound) => (),
             .Err(_) => continue,
         }
-        let _ = db.exec_params("DELETE FROM codemode_bash_output WHERE id=?", [bsqlite.OwnedVal.text(id)]) catch {
+        let _ = tx.exec(sql"DELETE FROM codemode_bash_output WHERE id=${id.clone()}") catch {
             _ => fail .Unavailable,
         }
         return retired
@@ -425,19 +457,16 @@ priv fn reap_retired_bash_spool(directory: std.os.DirFd, retired: RetiredBashSpo
     std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
 }
 
-priv fn writing_bash_spool(mut db: bsqlite.Database, root: str, id: str, access: BashSpoolAccess) -> (std.os.Fd, u64) needs {
-    std.sys.Fs, std.os.Libc,
+priv fn writing_bash_spool(tx: sql.Tx, root: str, id: str, access: BashSpoolAccess) -> (std.os.Fd, u64) needs {
+    sql.Db, std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
-    let rows = db.query_params(
-        "SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=? AND state='writing'",
-        [bsqlite.OwnedVal.text(id)],
+    let found = tx.query_opt<BashOutputRow>(
+        sql"SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=${id.clone()} AND state='writing'",
     ) catch { _ => fail .Unavailable }
-    if rows.is_empty() { fail .Conflict }
-    let size = rows.cell(0, 0) ?? fail .Unavailable
-    let count = size.as_i64() ?? fail .Unavailable
-    let identity = rows.cell(0, 1) ?? fail .Unavailable
-    let expected = identity.as_blob() ?? fail .Unavailable
-    if count < 0 || count.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
+    let .Some(row) = found else { fail .Conflict }
+    let count = row.total_bytes
+    if count < 0i64 || count.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
+    let expected = row.file_identity.view_of()
     (bash_open_spool(root, id, expected, count.to_u64(), access)?, count.to_u64())
 }
 
@@ -454,17 +483,25 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
 
     fn describe(call: host_blood.toolkits.workspace.SavedBashCall, mount: host_blood.toolkits.workspace.Mount, id: str) -> SavedBashOutput fails { BashOutputError } {
         if !valid_bash_output_id(id) { fail .Invalid }
-        let db = host_blood.missions.integration.open_delivery(path, false) catch { _ => fail .Unavailable }
-        defer bsqlite.Database.close(move db)
-        let rows = db.query_params(
-            "SELECT cwd_path,command,state,exit_code,truncated FROM codemode_bash_output
-             WHERE id=? AND scope=? AND conversation_id=? AND turn_id=? AND project_id=? AND root_path=? AND state!='writing'",
-            [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(approval_scope_key(call.scope)),
-             bsqlite.OwnedVal.text(call.conversation_id), bsqlite.OwnedVal.text(call.turn_id),
-             bsqlite.OwnedVal.text(mount.project_id), bsqlite.OwnedVal.blob(std.bytes.of_str(mount.worktree_root).view_of())],
-        ) catch { _ => fail .Unavailable }
-        if rows.is_empty() { fail .NotFound }
-        let raw_cwd = (rows.cell(0, 0) ?? fail .Unavailable).as_blob() ?? fail .Unavailable
+        if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+        let found = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.query_opt<BashDescribeRow>(
+                    "SELECT cwd_path,command,state,exit_code,truncated FROM codemode_bash_output
+                     WHERE id=? AND scope=? AND conversation_id=? AND turn_id=? AND project_id=? AND root_path=? AND state!='writing'",
+                    [
+                        sql.text(id),
+                        sql.text(approval_scope_key(call.scope)),
+                        sql.text(call.conversation_id),
+                        sql.text(call.turn_id),
+                        sql.text(mount.project_id),
+                        sql.bytes(std.bytes.of_str(mount.worktree_root).view_of()),
+                    ],
+                )?
+            }
+        } catch { _ => fail .Unavailable }
+        let .Some(row) = found else { fail .NotFound }
+        let raw_cwd = row.cwd_path.view_of()
         let cwd = std.text.from_utf8_slice(raw_cwd) catch { _ => fail .Refused }
         let prefix = "${mount.worktree_root}/"
         let relative = if cwd == mount.worktree_root { "" } else {
@@ -473,10 +510,10 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
         }
         SavedBashOutput {
             cwd: relative,
-            command: ((rows.cell(0, 1) ?? fail .Unavailable).as_str() ?? fail .Unavailable).clone(),
-            status: ((rows.cell(0, 2) ?? fail .Unavailable).as_str() ?? fail .Unavailable).clone(),
-            exit_code: (rows.cell(0, 3) ?? fail .Unavailable).as_i64(),
-            truncated: ((rows.cell(0, 4) ?? fail .Unavailable).as_i64() ?? fail .Unavailable) != 0i64,
+            command: row.command.clone(),
+            status: row.state.clone(),
+            exit_code: row.exit_code,
+            truncated: row.truncated != 0i64,
         }
     }
 
@@ -485,15 +522,27 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
     }
 
     fn recover() -> () fails { BashOutputError } {
-        let db = host_blood.missions.integration.open_delivery(path, false) catch { _ => fail .Unavailable }
-        defer bsqlite.Database.close(move db)
-        let tables = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_bash_output'") catch { _ => fail .Unavailable }
-        if tables.is_empty() { return () }
+        if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+        let tables = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.scalar_opt<i64>(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_bash_output'",
+                    [],
+                )?
+            }
+        } catch { _ => fail .Unavailable }
+        if tables is .None { return () }
         let preserved: Set<str> = Set.new()
-        let writing = db.query("SELECT id FROM codemode_bash_output WHERE state='writing'") catch { _ => fail .Unavailable }
-        for index in 0..writing.len() {
-            let cell = writing.cell(index, 0) ?? fail .Unavailable
-            let id = (cell.as_str() ?? fail .Unavailable).clone()
+        let writing = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.query_as<BashIdRow>(
+                    "SELECT id FROM codemode_bash_output WHERE state='writing'",
+                    [],
+                )?
+            }
+        } catch { _ => fail .Unavailable }
+        for row in writing {
+            let id = row.id.clone()
             match try finish_bash_output(path.clone(), root.clone(), id.clone(), BashOutputEnd { status: .Interrupted, exit_code: .None }) {
                 .Ok(_) => (),
                 .Err(.NotFound) | .Err(.Refused) => {
@@ -506,22 +555,24 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
                 .Err(error) => fail error,
             }
         }
-        let settled = db.query(
-            "SELECT id,file_identity,total_bytes FROM codemode_bash_output
-             WHERE state!='writing' ORDER BY id",
-        ) catch { _ => fail .Unavailable }
-        for index in 0..settled.len() {
-            let cell = settled.cell(index, 0) ?? fail .Unavailable
-            let id = (cell.as_str() ?? fail .Unavailable).clone()
-            if !valid_bash_output_id(id) {
+        let settled = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.query_as<BashSettledRow>(
+                    "SELECT id,file_identity,total_bytes FROM codemode_bash_output
+                     WHERE state!='writing' ORDER BY id",
+                    [],
+                )?
+            }
+        } catch { _ => fail .Unavailable }
+        for row in settled {
+            let id = row.id.clone()
+            if !valid_bash_output_id(id.clone()) {
                 discard_settled_bash_receipt(path.clone(), id.clone())?
                 continue
             }
-            let identity = settled.cell(index, 1) ?? fail .Unavailable
-            let expected = identity.as_blob() ?? fail .Unavailable
-            let size_cell = settled.cell(index, 2) ?? fail .Unavailable
-            let size = size_cell.as_i64() ?? fail .Unavailable
-            if size < 0 || size.to_u64() > BASH_OUTPUT_CAP {
+            let expected = row.file_identity.view_of()
+            let size = row.total_bytes
+            if size < 0i64 || size.to_u64() > BASH_OUTPUT_CAP {
                 discard_settled_bash_receipt(path.clone(), id.clone())?
                 continue
             }
@@ -550,21 +601,19 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
 }
 
 priv fn discard_unusable_bash_receipt(path: str, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { BashOutputError } {
-    let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "DELETE FROM codemode_bash_output WHERE id=? AND state='writing'",
-        [bsqlite.OwnedVal.text(id)],
-    ) catch { _ => fail .Unavailable }
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql"DELETE FROM codemode_bash_output WHERE id=${id.clone()} AND state='writing'".exec()?
+        }
+    } catch { _ => fail .Unavailable }
 }
 
 priv fn discard_settled_bash_receipt(path: str, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { BashOutputError } {
-    let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "DELETE FROM codemode_bash_output WHERE id=? AND state!='writing'",
-        [bsqlite.OwnedVal.text(id)],
-    ) catch { _ => fail .Unavailable }
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql"DELETE FROM codemode_bash_output WHERE id=${id.clone()} AND state!='writing'".exec()?
+        }
+    } catch { _ => fail .Unavailable }
 }
 
 /// A receipt that no longer matches its path may have been replaced by another
@@ -587,13 +636,15 @@ priv fn preserve_replaced_bash_leaf(root: str, id: str) -> bool needs { std.sys.
 priv fn reap_orphan_bash_spools(path: str, root: str, preserved: Set<str>) -> () needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { BashOutputError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT id FROM codemode_bash_output") catch { _ => fail .Unavailable }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<BashIdRow>("SELECT id FROM codemode_bash_output", [])?
+        }
+    } catch { _ => fail .Unavailable }
     let retained: Set<str> = Set.new()
-    for index in 0..rows.len() {
-        let cell = rows.cell(index, 0) ?? fail .Unavailable
-        retained.insert((cell.as_str() ?? fail .Unavailable).clone())
+    for row in rows {
+        retained.insert(row.id.clone())
     }
     let data = std.os.DirFd.open_dir_nofollow(root) catch { _ => fail .Unavailable }
     defer std.os.DirFd.close_quiet(move data)
@@ -754,46 +805,39 @@ priv fn finish_bash_output(path: str, root: str, id: str, result: BashOutputEnd)
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { BashOutputError } {
     if !valid_bash_output_id(id) { fail .Invalid }
-    let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-    let (fd, count) = writing_bash_spool(mut db, root, id, .Settle)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
-    let trim_tail = std.sys.stat_size(stat) != count.to_i64()
-    if trim_tail {
-        std.os.ftruncate(mut fd, count) catch { _ => fail .Unavailable }
-    }
-    bash_seal_spool(fd)?
-    std.os.sync(fd) catch { _ => fail .Unavailable }
-    let exit = match result.exit_code {
-        .Some(value) => bsqlite.OwnedVal.Int(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let updated = db.exec_params(
-        "UPDATE codemode_bash_output SET state=?,exit_code=?,total_bytes=?,ended_ms=max(started_ms,?),truncated=max(truncated,?)
-         WHERE id=? AND state='writing'",
-        [
-            bsqlite.OwnedVal.text(host_blood.toolkits.workspace.Status.key(result.status)), exit,
-            bsqlite.OwnedVal.Int(count.to_i64()),
-            bsqlite.OwnedVal.Int(std.time.wall_ns() / 1_000_000i64),
-            bsqlite.OwnedVal.Int(if trim_tail || result.capture_failed || result.status is .Interrupted { 1 } else { 0 }),
-            bsqlite.OwnedVal.text(id),
-        ],
-    ) catch {
-        _ => {
-            let _ = try db.exec("ROLLBACK")
-            fail .Unavailable
-        },
-    }
-    if updated != 1i64 {
-        let _ = try db.exec("ROLLBACK")
-        fail .Conflict
-    }
-    let _ = db.exec("COMMIT") catch {
-        _ => {
-            let _ = try db.exec("ROLLBACK")
-            fail .Unavailable
-        },
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let (fd, count) = writing_bash_spool(tx, root, id.clone(), .Settle)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+                let trim_tail = std.sys.stat_size(stat) != count.to_i64()
+                if trim_tail {
+                    std.os.ftruncate(mut fd, count) catch { _ => fail .Unavailable }
+                }
+                bash_seal_spool(fd)?
+                std.os.sync(fd) catch { _ => fail .Unavailable }
+                let exit = match result.exit_code {
+                    .Some(value) => sql.int(value),
+                    .None => sql.Val.Null,
+                }
+                let ended = sql.int(std.time.wall_ns() / 1_000_000i64)
+                let truncated = if trim_tail || result.capture_failed || result.status is .Interrupted { 1i64 } else { 0i64 }
+                let state_label = host_blood.toolkits.workspace.Status.key(result.status)
+                let count_i = count.to_i64()
+                let updated = tx.exec(
+                    sql"UPDATE codemode_bash_output SET state=$state_label,exit_code=$exit,total_bytes=$count_i,ended_ms=max(started_ms,$ended),truncated=max(truncated,$truncated)
+                        WHERE id=${id.clone()} AND state='writing'",
+                )?
+                if updated != 1i64 { fail BashOutputError.Conflict }
+                ()
+            })?
+        }
+    } catch {
+        BashOutputError.Conflict => fail .Conflict,
+        BashOutputError.Invalid => fail .Invalid,
+        BashOutputError.Refused => fail .Refused,
+        BashOutputError.NotFound => fail .NotFound,
+        _ => fail .Unavailable,
     }
 }

@@ -100,46 +100,29 @@ priv fn runs_action_label(action: Action) -> str {
     }
 }
 
-priv fn runs_cell_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(index, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+@derive(sql.Row)
+priv struct StoredRunRow {
+    pub script_id: str,
+    pub name: str,
+    pub command: str,
+    pub run_id: str,
+    pub state: str,
+    pub exit_code: Option<i32>,
+    pub output: str,
 }
 
-priv fn runs_cell_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(index, column) else { return .None }
-    cell.as_i64()
-}
-
-priv fn runs_cell_exit_code(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<i32> {
-    let .Some(value) = runs_cell_i64(rows, index, column) else { return .None }
-    .Some(value.to_i32())
-}
-
-priv fn runs_exit_value(code: Option<i32>) -> bsqlite.OwnedVal {
-    match code {
-        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
-        .None => bsqlite.OwnedVal.Null,
+priv fn runs_from_stored(stored: StoredRunRow) -> RunRow fails { ScriptError } {
+    let .Some(state) = runs_state_from_label(stored.state.clone()) else {
+        fail .StoreUnavailable
     }
-}
-
-priv fn runs_row(rows: bsqlite.RowSet, index: u64) -> RunRow fails { ScriptError } {
-    let script_id = runs_cell_text(rows, index, 0) ?? fail .StoreUnavailable
-    let name = runs_cell_text(rows, index, 1) ?? fail .StoreUnavailable
-    let command = runs_cell_text(rows, index, 2) ?? fail .StoreUnavailable
-    let run_id = runs_cell_text(rows, index, 3) ?? fail .StoreUnavailable
-    let label = runs_cell_text(rows, index, 4) ?? fail .StoreUnavailable
-    let .Some(state) = runs_state_from_label(label) else { fail .StoreUnavailable }
-    let exit_code = runs_cell_exit_code(rows, index, 5)
-    let output = runs_cell_text(rows, index, 6) ?? fail .StoreUnavailable
     RunRow {
-        script_id: script_id,
-        name: name,
-        command: command,
-        run_id: run_id,
+        script_id: stored.script_id.clone(),
+        name: stored.name.clone(),
+        command: stored.command.clone(),
+        run_id: stored.run_id.clone(),
         state: state,
-        exit_code: exit_code,
-        output: output,
+        exit_code: stored.exit_code,
+        output: stored.output.clone(),
     }
 }
 
@@ -169,28 +152,10 @@ priv fn runs_cap_output(text: str) -> str {
 
 // --- SQLite plumbing --------------------------------------------------------
 
-priv fn runs_open(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .StoreUnavailable,
-    }
-    if !exists { fail .StoreUnavailable }
-    loop (attempt: u64 = 0) {
-        let opened = try {
-            if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-        }
-        match opened {
-            .Ok(db) => {
-                db.set_busy_timeout(std.time.millis(DB_BUSY_MS))
-                return db
-            },
-            .Err(bsqlite.Error.Busy) => {
-                if attempt >= 100 { fail .StoreUnavailable }
-                std.sys.Clock.sleep(std.time.millis(10))
-            },
-            .Err(_) => fail .StoreUnavailable,
-        }
-        continue(attempt + 1)
+priv fn runs_sql_text(code: Option<i32>) -> sql.Val {
+    match code {
+        .Some(value) => sql.int(value.to_i64()),
+        .None => sql.Val.Null,
     }
 }
 
@@ -199,168 +164,178 @@ priv fn runs_require_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails
 }
 
 priv fn runs_schema_count(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let db = runs_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table'
-         AND name IN ('blood_script_runs','blood_script_run_leases')",
-    ) ?? fail .StoreUnavailable
-    runs_cell_i64(rows, 0, 0) ?? fail .StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let count = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar<i64>(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table'
+                 AND name IN ('blood_script_runs','blood_script_run_leases')",
+                [],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
+    count
 }
 
 /// Hold one lease for `(scope_key, script_id)` until the request finishes.
 priv fn runs_acquire(path: str, scope_key: str, script_id: str, operation: str) needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let db = runs_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    loop (attempt: u64 = 0) {
-        let acquired = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-            let inserted = tx.exec_params(
-                "INSERT OR IGNORE INTO blood_script_run_leases(scope_key,script_id,operation,run_id)
-                 VALUES(?,?,?,NULL)",
-                [
-                    bsqlite.OwnedVal.text(scope_key.clone()),
-                    bsqlite.OwnedVal.text(script_id.clone()),
-                    bsqlite.OwnedVal.text(operation.clone()),
-                ],
-            ) ?? fail .StoreUnavailable
-            inserted == 1
-        }) ?? fail .StoreUnavailable
-        if acquired { return }
-        if attempt >= LEASE_ATTEMPTS { fail .Busy }
-        std.sys.Clock.sleep(std.time.millis(LEASE_SLEEP_MS))
-        continue(attempt + 1)
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let res = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            loop (attempt: u64 = 0) {
+                let acquired = sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    let inserted = tx.exec(
+                        sql"INSERT OR IGNORE INTO blood_script_run_leases(scope_key,script_id,operation,run_id)
+                            VALUES(${scope_key.clone()},${script_id.clone()},${operation.clone()},NULL)",
+                    )?
+                    inserted == 1i64
+                }) ?? fail ScriptError.StoreUnavailable
+                if acquired { return }
+                if attempt >= LEASE_ATTEMPTS { fail ScriptError.Busy }
+                std.sys.Clock.sleep(std.time.millis(LEASE_SLEEP_MS))
+                continue(attempt + 1u64)
+            }
+        }
+    } catch {
+        ScriptError.Busy => fail .Busy,
+        ScriptError.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
     }
+    res
 }
 
 priv fn runs_release(path: str, scope_key: str, script_id: str) needs { std.sys.Fs, std.sys.Clock } {
-    let opened = try runs_open(path, true)
-    match opened {
-        .Ok(db) => {
-            defer bsqlite.Database.close(move db)
-            let _ = try db.exec_params(
-                "DELETE FROM blood_script_run_leases WHERE scope_key=? AND script_id=?",
-                [
-                    bsqlite.OwnedVal.text(scope_key.clone()),
-                    bsqlite.OwnedVal.text(script_id.clone()),
-                ],
-            )
-        },
-        .Err(_) => (),
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql"DELETE FROM blood_script_run_leases WHERE scope_key=${scope_key.clone()} AND script_id=${script_id.clone()}".exec()?
+        }
+    } catch { _ => () }
 }
 
 /// Allocate a fresh public UUID and hold it in this request's lease row.
 priv fn runs_reserve_id(path: str, scope_key: str, script_id: str) -> str needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random,
 } fails { ScriptError } {
-    let db = runs_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let reserved = db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
-        let fresh = std.Uuid.v4() ?? fail .StoreUnavailable
-        let next = std.Uuid.after(fresh)
-        let candidate = std.Uuid.text(fresh)
-        loop (step: u64 = 0) {
-            let counts = tx.query_params(
-                "SELECT (SELECT count(*) FROM blood_script_runs WHERE run_id=?)
-                      + (SELECT count(*) FROM blood_script_run_leases WHERE run_id=?)",
-                [
-                    bsqlite.OwnedVal.text(candidate.clone()),
-                    bsqlite.OwnedVal.text(candidate.clone()),
-                ],
-            ) ?? fail .StoreUnavailable
-            let used = runs_cell_i64(counts, 0, 0) ?? fail .StoreUnavailable
-            if used == 0 {
-                let changed = tx.exec_params(
-                    "UPDATE blood_script_run_leases SET run_id=? WHERE scope_key=? AND script_id=?",
-                    [
-                        bsqlite.OwnedVal.text(candidate.clone()),
-                        bsqlite.OwnedVal.text(scope_key.clone()),
-                        bsqlite.OwnedVal.text(script_id.clone()),
-                    ],
-                ) ?? fail .StoreUnavailable
-                if changed != 1 { fail .Busy }
-                return candidate.clone()
-            }
-            if step >= 256 { fail .StoreUnavailable }
-            candidate = std.Uuid.text(next)
-            next = std.Uuid.after(next)
-            continue(step + 1)
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> str {
+                let fresh = std.Uuid.v4() ?? fail .StoreUnavailable
+                let next = std.Uuid.after(fresh)
+                let candidate = std.Uuid.text(fresh)
+                loop (step: u64 = 0) {
+                    let used = tx.scalar<i64>(
+                        sql"SELECT (SELECT count(*) FROM blood_script_runs WHERE run_id=${candidate.clone()})
+                              + (SELECT count(*) FROM blood_script_run_leases WHERE run_id=${candidate.clone()})",
+                    )?
+                    if used == 0i64 {
+                        let changed = tx.exec(
+                            sql"UPDATE blood_script_run_leases SET run_id=${candidate.clone()}
+                                WHERE scope_key=${scope_key.clone()} AND script_id=${script_id.clone()}",
+                        )?
+                        if changed != 1i64 { fail ScriptError.Busy }
+                        return candidate.clone()
+                    }
+                    if step >= 256u64 { fail ScriptError.StoreUnavailable }
+                    candidate = std.Uuid.text(next)
+                    next = std.Uuid.after(next)
+                    continue(step + 1u64)
+                }
+                fail ScriptError.StoreUnavailable
+            })?
         }
-        fail .StoreUnavailable
-    }) ?? fail .StoreUnavailable
-    reserved
+    } catch {
+        _ => fail .StoreUnavailable,
+    }
 }
 
 priv fn runs_read_row(path: str, scope_key: str, script_id: str) -> Option<RunRow> needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let db = runs_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT script_id,name,command,run_id,state,exit_code,output
-         FROM blood_script_runs WHERE scope_key=? AND script_id=?",
-        [
-            bsqlite.OwnedVal.text(scope_key.clone()),
-            bsqlite.OwnedVal.text(script_id.clone()),
-        ],
-    ) ?? fail .StoreUnavailable
-    if rows.is_empty() { return .None }
-    .Some(runs_row(rows, 0)?)
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let stored = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<StoredRunRow>(
+                "SELECT script_id,name,command,run_id,state,exit_code,output
+                 FROM blood_script_runs WHERE scope_key=? AND script_id=?",
+                [
+                    sql.text(scope_key.clone()),
+                    sql.text(script_id.clone()),
+                ],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
+    let .Some(row) = stored else { return .None }
+    .Some(runs_from_stored(row)?)
 }
 
 priv fn runs_rows_for_scope(path: str, scope_key: str) -> Vec<RunRow> needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let db = runs_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT script_id,name,command,run_id,state,exit_code,output
-         FROM blood_script_runs WHERE scope_key=? ORDER BY script_id",
-        [bsqlite.OwnedVal.text(scope_key.clone())],
-    ) ?? fail .StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<StoredRunRow>(
+                "SELECT script_id,name,command,run_id,state,exit_code,output
+                 FROM blood_script_runs WHERE scope_key=? ORDER BY script_id",
+                [sql.text(scope_key.clone())],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
     let stored: Vec<RunRow> = Vec.with_capacity<RunRow>(rows.len())
-    for index in 0..rows.len() {
-        stored.push(runs_row(rows, index)?)
+    for row in rows {
+        stored.push(runs_from_stored(row)?)
     }
     stored
 }
 
 priv fn runs_write_update(path: str, scope_key: str, row: RunRow) -> RunRow needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let db = runs_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let changed = db.exec_params(
-        "UPDATE blood_script_runs SET state=?,exit_code=?,output=?
-         WHERE scope_key=? AND script_id=? AND run_id=?",
-        [
-            bsqlite.OwnedVal.text(runs_state_label(row.state)),
-            runs_exit_value(row.exit_code),
-            bsqlite.OwnedVal.text(row.output.clone()),
-            bsqlite.OwnedVal.text(scope_key.clone()),
-            bsqlite.OwnedVal.text(row.script_id.clone()),
-            bsqlite.OwnedVal.text(row.run_id.clone()),
-        ],
-    ) ?? fail .StoreUnavailable
-    if changed != 1 { fail .StoreUnavailable }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let state = runs_state_label(row.state)
+    let exit_value = runs_sql_text(row.exit_code)
+    let changed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "UPDATE blood_script_runs SET state=?,exit_code=?,output=?
+                 WHERE scope_key=? AND script_id=? AND run_id=?",
+                [
+                    sql.text(state),
+                    exit_value,
+                    sql.text(row.output.clone()),
+                    sql.text(scope_key.clone()),
+                    sql.text(row.script_id.clone()),
+                    sql.text(row.run_id.clone()),
+                ],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
+    if changed != 1i64 { fail .StoreUnavailable }
     row.clone()
 }
 
 priv fn runs_write_latest(path: str, scope_key: str, row: RunRow) -> RunRow needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
-    let db = runs_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let changed = db.exec_params(
-        "INSERT INTO blood_script_runs(scope_key,script_id,name,command,run_id,state,exit_code,output)
-         VALUES(?,?,?,?,?,?,?,?)
-         ON CONFLICT(scope_key,script_id) DO UPDATE SET
-             name=excluded.name,command=excluded.command,run_id=excluded.run_id,
-             state=excluded.state,exit_code=excluded.exit_code,output=excluded.output",
-        [
-            bsqlite.OwnedVal.text(scope_key.clone()),
-            bsqlite.OwnedVal.text(row.script_id.clone()),
-            bsqlite.OwnedVal.text(row.name.clone()),
-            bsqlite.OwnedVal.text(row.command.clone()),
-            bsqlite.OwnedVal.text(row.run_id.clone()),
-            bsqlite.OwnedVal.text(runs_state_label(row.state)),
-            runs_exit_value(row.exit_code),
-            bsqlite.OwnedVal.text(row.output.clone()),
-        ],
-    ) ?? fail .StoreUnavailable
-    if changed != 1 { fail .StoreUnavailable }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let state = runs_state_label(row.state)
+    let exit_value = runs_sql_text(row.exit_code)
+    let changed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "INSERT INTO blood_script_runs(scope_key,script_id,name,command,run_id,state,exit_code,output)
+                 VALUES(?,?,?,?,?,?,?,?)
+                 ON CONFLICT(scope_key,script_id) DO UPDATE SET
+                     name=excluded.name,command=excluded.command,run_id=excluded.run_id,
+                     state=excluded.state,exit_code=excluded.exit_code,output=excluded.output",
+                [
+                    sql.text(scope_key.clone()),
+                    sql.text(row.script_id.clone()),
+                    sql.text(row.name.clone()),
+                    sql.text(row.command.clone()),
+                    sql.text(row.run_id.clone()),
+                    sql.text(state),
+                    exit_value,
+                    sql.text(row.output.clone()),
+                ],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
+    if changed != 1i64 { fail .StoreUnavailable }
     row.clone()
 }
 
@@ -560,15 +535,17 @@ priv fn runs_recover(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Scri
     let count = runs_schema_count(path)?
     if count == 0 { return }
     if count != 2 { fail .StoreUnavailable }
-    let db = runs_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec(
-            "UPDATE blood_script_runs SET state='interrupted',exit_code=NULL WHERE state='running'",
-        ) ?? fail .StoreUnavailable
-        let _ = tx.exec("DELETE FROM blood_script_run_leases") ?? fail .StoreUnavailable
-        ()
-    }) ?? fail .StoreUnavailable
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(
+                    sql"UPDATE blood_script_runs SET state='interrupted',exit_code=NULL WHERE state='running'",
+                )?
+                let _ = tx.exec(sql"DELETE FROM blood_script_run_leases")?
+                ()
+            })?
+        }
+    } catch { _ => fail .StoreUnavailable }
 }
 
 /// Close only the runs owned by a settled tool turn. Called after its ACP

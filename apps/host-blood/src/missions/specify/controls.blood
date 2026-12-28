@@ -20,10 +20,10 @@ priv struct ControlReceipt {
     pub result_key: str,
 }
 
-priv fn control_receipt(mut db: bsqlite.Database, request_id: str) -> Option<ControlReceipt> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
-    let rows = db.query_params(
+priv fn control_receipt(tx: sql.Tx, request_id: str) -> Option<ControlReceipt> needs { sql.Db, std.sys.Fs } fails { sql.Error, StoreError } {
+    let rows = sql_rows_tx(tx,
         "SELECT mission_id,kind,payload,result_key FROM specify_operations WHERE request_id=?",
-        [bsqlite.OwnedVal.text(request_id)],
+        [sql.text(request_id)],
     )?
     if rows.is_empty() {
         return .None
@@ -53,18 +53,18 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
     }
     let payload = std.json.encode(request.clone())
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? fail StoreError.Unavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let conversation_id = mission_conversation(mut tx, mission_id.clone())?
-        let existing = control_receipt(mut tx, request.request_id.clone())?
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let conversation_id = mission_conversation(tx, mission_id.clone())?
+        let existing = control_receipt(tx, request.request_id.clone())?
         if existing is .Some(receipt) {
             if !control_matches(receipt, mission_id.clone(), "cancel", payload.clone()) {
                 fail StoreError.RequestIdConflict
             }
             return false
         }
-        let .Some(turn) = read_turn(mut tx, mission_id.clone(), request.turn_id.clone())? else {
+        let .Some(turn) = read_turn(tx, mission_id.clone(), request.turn_id.clone())? else {
             fail StoreError.StaleAttempt
         }
         let update = match turn.state {
@@ -72,28 +72,28 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
             .Running => "UPDATE specify_turns SET cancel_requested=1,state='cancelled',error='user_cancelled' WHERE mission_id=? AND turn_id=? AND state='running'",
             _ => fail StoreError.StaleAttempt,
         }
-        discard_pending(mut tx, request.turn_id.clone())?
-        settle_leader_launch(mut tx, request.turn_id, false, false)?
-        settle_leader_rework(mut tx, request.turn_id, false, false, .Some("user_cancelled"), ts_ms)?
-        let updated = tx.exec_params(
+        discard_pending(tx, request.turn_id.clone())?
+        settle_leader_launch(tx, request.turn_id, false, false)?
+        settle_leader_rework(tx, request.turn_id, false, false, .Some("user_cancelled"), ts_ms)?
+        let updated = sql_exec_tx(tx, 
             update,
-            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(request.turn_id.clone())],
+            [sql.text(mission_id.clone()), sql.text(request.turn_id.clone())],
         )?
         if updated != 1 {
             fail StoreError.StaleAttempt
         }
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'cancel',?,?)",
             [
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(payload),
-                bsqlite.OwnedVal.text(request.turn_id.clone()),
+                sql.text(request.request_id.clone()),
+                sql.text(mission_id.clone()),
+                sql.text(payload),
+                sql.text(request.turn_id.clone()),
             ],
         )?
         append_activity(
-            mut tx,
+            tx,
             conversation_id,
             request.turn_id.clone(),
             ts_ms,
@@ -103,7 +103,7 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
             },
         )?
         leader_attempt_sync_terminal(
-            mut tx,
+            tx,
             mission_id.clone(),
             request.turn_id.clone(),
             "cancelled",
@@ -111,7 +111,9 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
             turn.assistant_text.clone(),
         )?
         true
-    }) catch {
+            })?
+        }
+    } catch {
         StoreError.InvalidRequest => fail .InvalidRequest,
         StoreError.UnknownMission => fail .UnknownMission,
         StoreError.WrongPhase => fail .WrongPhase,
@@ -137,19 +139,19 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
     }
     let payload = std.json.encode(request.clone())
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? fail StoreError.Unavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Review {
-        let _ = mission_conversation(mut tx, mission_id.clone())?
-        let existing = control_receipt(mut tx, request.request_id.clone())?
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Review {
+        let _ = mission_conversation(tx, mission_id.clone())?
+        let existing = control_receipt(tx, request.request_id.clone())?
         if existing is .Some(receipt) {
             if !control_matches(receipt, mission_id.clone(), "save", payload.clone()) {
                 fail StoreError.RequestIdConflict
             }
             let number = std.num.parse_u64(receipt.result_key.clone()) ?? fail StoreError.Unavailable
-            return review_at(mut tx, mission_id.clone(), number, .None)?
+            return review_at(tx, mission_id.clone(), number, .None)?
         }
-        let gate = read_gate(mut tx, mission_id.clone())?
+        let gate = read_gate(tx, mission_id.clone())?
         if gate.build is .Some(_) {
             fail StoreError.WrongPhase
         }
@@ -159,7 +161,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
         if request.expected_revision == 4294967295u64 {
             fail StoreError.RevisionExhausted
         }
-        let members = mission_members(mut tx, mission_id.clone())?
+        let members = mission_members(tx, mission_id.clone())?
         let content = validate(request.proposal.clone(), members.clone()) catch {
             error => match error {
                 .InvalidRequest => fail StoreError.InvalidRequest,
@@ -169,7 +171,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
         if content.verification_check is .Some(_) && members.len() != 1 {
             fail StoreError.InvalidRequest
         }
-        let reference_ids = match try inherited_reference_ids(mut tx, mission_id.clone(), gate.current) {
+        let reference_ids = match try inherited_reference_ids(tx, mission_id.clone(), gate.current) {
             .Ok(value) => value,
             .Err(_) => fail StoreError.Unavailable,
         }
@@ -177,22 +179,22 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
             error => fail StoreError.Rejected { error: error },
         }
         let number = gate.current + 1
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
              VALUES(?,?,'user',NULL,?)",
             [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(number.to_i64()),
-                bsqlite.OwnedVal.text(std.json.encode(content)),
+                sql.text(mission_id.clone()),
+                sql.int(number.to_i64()),
+                sql.text(std.json.encode(content)),
             ],
         )?
-        let reference_table = tx.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'")?
+        let reference_table = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
         if gate.current != 0u64 && !reference_table.is_empty() {
-            inherit_reference_rows(mut tx, mission_id.clone(), gate.current, number) catch {
+            inherit_reference_rows(tx, mission_id.clone(), gate.current, number) catch {
                 _ => fail StoreError.Unavailable,
             }
         }
-        inherit_verification_check(mut tx, mission_id.clone(), gate.current, number) catch {
+        inherit_verification_check(tx, mission_id.clone(), gate.current, number) catch {
             error => match error {
                 .CheckSnapshotMissing => fail StoreError.CheckSnapshotMissing,
                 .CheckUnavailable => fail StoreError.CheckUnavailable,
@@ -200,39 +202,41 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
             },
         }
         if gate.current == 0 {
-            let _ = tx.exec_params(
+            let _ = sql_exec_tx(tx, 
                 "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
                 [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.Int(number.to_i64()),
+                    sql.text(mission_id.clone()),
+                    sql.int(number.to_i64()),
                 ],
             )?
         } else {
-            let updated = tx.exec_params(
+            let updated = sql_exec_tx(tx, 
                 "UPDATE mission_delivery_gate SET spec_revision=?
                  WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
                 [
-                    bsqlite.OwnedVal.Int(number.to_i64()),
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.Int(gate.current.to_i64()),
+                    sql.int(number.to_i64()),
+                    sql.text(mission_id.clone()),
+                    sql.int(gate.current.to_i64()),
                 ],
             )?
             if updated != 1 {
                 fail StoreError.StaleRevision
             }
         }
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'save',?,?)",
             [
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(payload),
-                bsqlite.OwnedVal.text("${number}"),
+                sql.text(request.request_id.clone()),
+                sql.text(mission_id.clone()),
+                sql.text(payload),
+                sql.text("${number}"),
             ],
         )?
-        review_at(mut tx, mission_id.clone(), number, .None)?
-    }) catch {
+        review_at(tx, mission_id.clone(), number, .None)?
+            })?
+        }
+    } catch {
         StoreError.InvalidRequest => fail .InvalidRequest,
         StoreError.UnknownMission => fail .UnknownMission,
         StoreError.WrongPhase => fail .WrongPhase,
@@ -272,28 +276,28 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
     }
     let payload = std.json.encode(request.clone())
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? fail StoreError.Unavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptOutcome {
-        let conversation_id = mission_conversation(mut tx, mission_id.clone())?
-        let existing = control_receipt(mut tx, request.request_id.clone())?
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> AcceptOutcome {
+        let conversation_id = mission_conversation(tx, mission_id.clone())?
+        let existing = control_receipt(tx, request.request_id.clone())?
         if existing is .Some(receipt) {
             if !control_matches(receipt, mission_id.clone(), "turn", payload.clone()) {
                 fail StoreError.RequestIdConflict
             }
-            let .Some(turn) = read_turn(mut tx, mission_id.clone(), receipt.result_key.clone())? else {
+            let .Some(turn) = read_turn(tx, mission_id.clone(), receipt.result_key.clone())? else {
                 fail StoreError.Unavailable
             }
             return AcceptOutcome { turn, replayed: true }
         }
-        let busy = tx.query_params(
+        let busy = sql_rows_tx(tx, 
             "SELECT 1 FROM specify_turns WHERE mission_id=? AND state IN ('queued','running') LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
+            [sql.text(mission_id.clone())],
         )?
         if !busy.is_empty() {
             fail StoreError.Busy
         }
-        let build_rows = tx.query_params(
+        let build_rows = sql_rows_tx(tx, 
             "SELECT b.revision,
                     (SELECT count(*) FROM build_operations WHERE build_id=b.build_id), b.state
              FROM build_authorizations b
@@ -304,8 +308,8 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
                AND b.revision=g.spec_revision AND b.revision=g.approved_revision
                AND coalesce(s.phase,'build')='build'",
             [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(request.build_id.clone()),
+                sql.text(mission_id.clone()),
+                sql.text(request.build_id.clone()),
             ],
         )?
         if build_rows.is_empty() {
@@ -315,28 +319,26 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
         let operation_count = u64_cell(build_rows, 0, 1)?
         let state = text_cell(build_rows, 0, 2)?
         if state == "ready" || state == "preparing" {
-            let multi_tables = tx.query(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_reviews'",
-            )?
+            let multi_tables = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_reviews'", [])?
             if multi_tables.is_empty() { fail StoreError.StaleRevision }
-            let blocked = tx.query_params(
+            let blocked = sql_rows_tx(tx, 
                 "SELECT 1 FROM blood_multi_slices s
                  WHERE s.build_id=? AND s.state IN ('failed','interrupted')
                    AND s.error_code IS NOT 'slice_retired'
                    AND NOT EXISTS(SELECT 1 FROM blood_multi_reviews r WHERE r.build_id=s.build_id)
                  LIMIT 1",
-                [bsqlite.OwnedVal.text(request.build_id.clone())],
+                [sql.text(request.build_id.clone())],
             )?
             if blocked.is_empty() { fail StoreError.StaleRevision }
         }
-        let latest_selection = tx.query_params(
+        let latest_selection = sql_rows_tx(tx, 
             "SELECT selection FROM specify_turns WHERE mission_id=? ORDER BY seq DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
+            [sql.text(mission_id.clone())],
         )?
         let selection_json = if latest_selection.is_empty() {
-            let mission_selection = tx.query_params(
+            let mission_selection = sql_rows_tx(tx, 
                 "SELECT selection_json FROM mission_approvals WHERE mission_id=?",
-                [bsqlite.OwnedVal.text(mission_id.clone())],
+                [sql.text(mission_id.clone())],
             )?
             if mission_selection.is_empty() {
                 fail StoreError.UnknownMission
@@ -346,42 +348,40 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
             text_cell(latest_selection, 0, 0)?
         }
         let turn_id = std.Uuid.text(std.Uuid.v4() ?? fail StoreError.Unavailable)
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
              VALUES(?,?,?,?,?,?,'queued')",
             [
-                bsqlite.OwnedVal.text(turn_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(request.text.clone()),
-                bsqlite.OwnedVal.text(selection_json),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
+                sql.text(turn_id.clone()),
+                sql.text(mission_id.clone()),
+                sql.text(request.request_id.clone()),
+                sql.text(request.text.clone()),
+                sql.text(selection_json),
+                sql.int(revision.to_i64()),
             ],
         )?
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO leader_build_recovery(turn_id,build_id,operation_count)
              VALUES(?,?,?)",
             [
-                bsqlite.OwnedVal.text(turn_id.clone()),
-                bsqlite.OwnedVal.text(request.build_id.clone()),
-                bsqlite.OwnedVal.Int(operation_count.to_i64()),
+                sql.text(turn_id.clone()),
+                sql.text(request.build_id.clone()),
+                sql.int(operation_count.to_i64()),
             ],
         )?
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'turn',?,?)",
             [
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(payload),
-                bsqlite.OwnedVal.text(turn_id.clone()),
+                sql.text(request.request_id.clone()),
+                sql.text(mission_id.clone()),
+                sql.text(payload),
+                sql.text(turn_id.clone()),
             ],
         )?
-        let adjustment_table = tx.query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'",
-        )?
+        let adjustment_table = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'", [])?
         if !adjustment_table.is_empty() {
-            let _ = tx.exec_params(
+            let _ = sql_exec_tx(tx, 
                 "INSERT INTO leader_adjustment_messages
                  SELECT ?1,b.mission_id,a.conversation_id,?2,b.build_id,b.revision,
                         l.phase,l.round,l.version,l.review_id
@@ -394,26 +394,28 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
                     AND ((l.phase='build' AND l.review_id IS NULL)
                          OR (l.phase IN ('verify','in_review') AND l.review_id IS NOT NULL))",
                 [
-                    bsqlite.OwnedVal.text(turn_id.clone()),
-                    bsqlite.OwnedVal.text(request.request_id.clone()),
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.text(conversation_id.clone()),
-                    bsqlite.OwnedVal.Int(revision.to_i64()),
+                    sql.text(turn_id.clone()),
+                    sql.text(request.request_id.clone()),
+                    sql.text(mission_id.clone()),
+                    sql.text(conversation_id.clone()),
+                    sql.int(revision.to_i64()),
                 ],
             )?
         }
         append_activity(
-            mut tx,
+            tx,
             conversation_id,
             turn_id.clone(),
             ts_ms,
             host_blood.conversations.Event.TurnStarted,
         )?
-        let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else {
+        let .Some(turn) = read_turn(tx, mission_id.clone(), turn_id.clone())? else {
             fail StoreError.Unavailable
         }
         AcceptOutcome { turn, replayed: false }
-    }) catch {
+            })?
+        }
+    } catch {
         StoreError.InvalidRequest => fail .InvalidRequest,
         StoreError.UnknownMission => fail .UnknownMission,
         StoreError.WrongPhase => fail .WrongPhase,

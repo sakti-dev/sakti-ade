@@ -21,58 +21,77 @@ pub fn next_background_candidate(path: str) -> Option<BackgroundCandidate> needs
     background_candidate_for(path, .None)?
 }
 
+@derive(sql.Row)
+priv struct BackgroundCandidateRow {
+    pub parent_scope: str,
+    pub parent_id: str,
+    pub parent_ordinal: Option<i64>,
+    pub parent_conversation: str,
+    pub id: str,
+    pub current_attempt: str,
+    pub parent_stamp: str,
+    pub policy_stamp: str,
+    pub assignment_stamp: str,
+    pub selection_json: str,
+    pub mounts: str,
+    pub arguments: str,
+    pub started_ms: i64,
+}
+
 pub fn background_candidate_for(path: str, scope_key: Option<str>) -> Option<BackgroundCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { JournalError } {
-    let db = journal_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let scope = match scope_key {
-        .Some(key) => bsqlite.OwnedVal.text(key),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let rows = db.query_params(
-        "SELECT r.parent_scope,r.parent_id,r.parent_ordinal,a.parent_conversation,
-                r.id,a.current_attempt,a.parent_stamp,a.policy_stamp,a.assignment_stamp,
-                a.selection_json,a.mounts,r.arguments,r.started_ms
-         FROM subagent_runs r
-         JOIN subagent_assignments a ON a.child_id=r.id
-         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
-         WHERE r.status='running' AND r.preset='explore'
-           AND r.parent_scope IN ('plan','specify') AND a.cancelled=0 AND t.state='admitted'
-           AND json_extract(r.arguments,'$.background')=1
-           AND (?1 IS NULL OR r.parent_scope=?1)
-         ORDER BY r.started_ms, r.id LIMIT 1",
-        [scope],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return .None }
-    let scope = match journal_text(rows, 0, 0) ?? fail .Unavailable {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let found = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<BackgroundCandidateRow>(
+                "SELECT r.parent_scope AS parent_scope,r.parent_id AS parent_id,r.parent_ordinal AS parent_ordinal,
+                        a.parent_conversation AS parent_conversation,
+                        r.id AS id,a.current_attempt AS current_attempt,a.parent_stamp AS parent_stamp,
+                        a.policy_stamp AS policy_stamp,a.assignment_stamp AS assignment_stamp,
+                        a.selection_json AS selection_json,a.mounts AS mounts,
+                        r.arguments AS arguments,r.started_ms AS started_ms
+                 FROM subagent_runs r
+                 JOIN subagent_assignments a ON a.child_id=r.id
+                 JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
+                 WHERE r.status='running' AND r.preset='explore'
+                   AND r.parent_scope IN ('plan','specify') AND a.cancelled=0 AND t.state='admitted'
+                   AND json_extract(r.arguments,'$.background')=1
+                   AND (?1 IS NULL OR r.parent_scope=?1)
+                 ORDER BY r.started_ms, r.id LIMIT 1",
+                [host_blood.db.sql_opt_text(scope_key)],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
+    let .Some(row) = found else { return .None }
+    let scope = match row.parent_scope.clone() {
         "plan" => host_blood.toolkits.codemode.OverflowScope.Plan,
         "specify" => host_blood.toolkits.codemode.OverflowScope.Specify,
         _ => fail .Unavailable,
     }
-    let ordinal: Option<u64> = match journal_i64(rows, 0, 2) {
+    let ordinal: Option<u64> = match row.parent_ordinal {
         .None => .None,
         .Some(value) => {
             if value < 0i64 { fail .Unavailable }
             .Some(value.to_u64())
         },
     }
-    let started = journal_i64(rows, 0, 12) ?? fail .Unavailable
+    let started = row.started_ms
     if started < 0i64 { fail .Unavailable }
     .Some(BackgroundCandidate {
         parent: Parent {
             scope, ordinal,
-            turn_id: journal_text(rows, 0, 1) ?? fail .Unavailable,
-            conversation_id: journal_text(rows, 0, 3) ?? fail .Unavailable,
+            turn_id: row.parent_id.clone(),
+            conversation_id: row.parent_conversation.clone(),
         },
-        child_id: journal_text(rows, 0, 4) ?? fail .Unavailable,
-        attempt_id: journal_text(rows, 0, 5) ?? fail .Unavailable,
-        parent_stamp: journal_text(rows, 0, 6) ?? fail .Unavailable,
-        policy_stamp: journal_text(rows, 0, 7) ?? fail .Unavailable,
-        assignment_stamp: journal_text(rows, 0, 8) ?? fail .Unavailable,
-        selection_json: journal_text(rows, 0, 9) ?? fail .Unavailable,
-        mounts_json: journal_text(rows, 0, 10) ?? fail .Unavailable,
-        arguments_json: journal_text(rows, 0, 11) ?? fail .Unavailable,
+        child_id: row.id.clone(),
+        attempt_id: row.current_attempt.clone(),
+        parent_stamp: row.parent_stamp.clone(),
+        policy_stamp: row.policy_stamp.clone(),
+        assignment_stamp: row.assignment_stamp.clone(),
+        selection_json: row.selection_json.clone(),
+        mounts_json: row.mounts.clone(),
+        arguments_json: row.arguments.clone(),
         started_ms: started.to_u64(),
     })
 }

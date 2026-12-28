@@ -646,6 +646,34 @@ priv fn approval_insert_session_grant_tx(
     )?
 }
 
+@derive(sql.Row)
+priv struct ApprovalPendingRow {
+    pub approval_id: str,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: str,
+    pub tool_name: str,
+    pub title: str,
+    pub summary: str,
+    pub project: Option<str>,
+    pub command: Option<str>,
+    pub cwd: Option<str>,
+    pub path: Option<str>,
+    pub diff_preview: Option<str>,
+    pub paused_line: Option<i64>,
+    pub current_mode: Option<str>,
+    pub can_switch_mode: i64,
+    pub created_ms: i64,
+    pub can_approve_for_session: i64,
+}
+
+@derive(sql.Row)
+priv struct ApprovalSessionGrantRow {
+    pub project: Option<str>,
+    pub target: Option<str>,
+    pub action_key: str,
+}
+
 /// Whether a still-live session grant covers the exact scoped action.
 pub fn approval_session_granted(
     path: str,
@@ -662,37 +690,40 @@ pub fn approval_session_granted(
     let mode = approval_mode_key(lease.mode)
     let .Some(session) = lease.session_id else { return false }
     let action_key = approval_action_key(canonical.action)
-    let db = approval_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT g.project,g.target,g.action_key FROM blood_codemode_approval_session_grants g
-         JOIN blood_codemode_approval_leases l
-           ON l.scope=g.scope AND l.conversation_id=g.conversation_id AND l.mission_id=g.mission_id
-           AND l.session_id=g.native_session AND l.mode=g.mode
-         JOIN codemode_runs r ON r.script_id=l.script_id
-           AND r.scope=l.scope AND r.conversation_id=l.conversation_id AND r.turn_id=l.turn_id
-         WHERE g.scope=? AND g.conversation_id=? AND g.mission_id=? AND g.native_session=? AND g.mode=?
-           AND l.lease_id=? AND l.script_id=? AND l.turn_id=? AND l.active=1 AND r.status='running'",
-        [
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(lease.conversation_id),
-            bsqlite.OwnedVal.text(lease.mission_id),
-            bsqlite.OwnedVal.text(session),
-            bsqlite.OwnedVal.text(mode),
-            bsqlite.OwnedVal.text(lease.lease_id.clone()),
-            bsqlite.OwnedVal.text(lease.script_id.clone()),
-            bsqlite.OwnedVal.text(lease.turn_id.clone()),
-        ],
-    ) catch {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<ApprovalSessionGrantRow>(
+                "SELECT g.project,g.target,g.action_key FROM blood_codemode_approval_session_grants g
+                 JOIN blood_codemode_approval_leases l
+                   ON l.scope=g.scope AND l.conversation_id=g.conversation_id AND l.mission_id=g.mission_id
+                   AND l.session_id=g.native_session AND l.mode=g.mode
+                 JOIN codemode_runs r ON r.script_id=l.script_id
+                   AND r.scope=l.scope AND r.conversation_id=l.conversation_id AND r.turn_id=l.turn_id
+                 WHERE g.scope=? AND g.conversation_id=? AND g.mission_id=? AND g.native_session=? AND g.mode=?
+                   AND l.lease_id=? AND l.script_id=? AND l.turn_id=? AND l.active=1 AND r.status='running'",
+                [
+                    sql.text(scope),
+                    sql.text(lease.conversation_id.clone()),
+                    sql.text(lease.mission_id.clone()),
+                    sql.text(session),
+                    sql.text(mode),
+                    sql.text(lease.lease_id.clone()),
+                    sql.text(lease.script_id.clone()),
+                    sql.text(lease.turn_id.clone()),
+                ],
+            )?
+        }
+    } catch {
         // A narrow fixture may not have created the additive table yet.
         _ => return false,
     }
-    for index in 0..rows.len() {
-        let project = approval_opt_cell_text(rows, index, 0)
-        let target = approval_opt_cell_text(rows, index, 1)
-        let saved_key = approval_cell_text(rows, index, 2)
-        if approval_opt_equal(project, canonical.action.project)
-            && approval_opt_equal(target, canonical.action.target)
+    for row in rows {
+        let project = row.project.clone()
+        let target = row.target.clone()
+        let saved_key = row.action_key.clone()
+        if approval_opt_equal(project, canonical.action.project.clone())
+            && approval_opt_equal(target, canonical.action.target.clone())
             && saved_key == action_key
         {
             return true
@@ -939,11 +970,71 @@ pub fn pending_turn_approval(
     conversation_id: str,
     turn_id: str,
 ) -> Option<ApprovalCard> needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
-    let db = approval_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    pending_turn_approval_tx(mut db, scope, conversation_id, turn_id) catch {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let pending_table = sql.scalar_opt<i64>(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_pending_approvals'",
+                [],
+            )?
+            if pending_table is .None { return .None }
+            let ticket_table = sql.scalar_opt<i64>(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_codemode_approval_tickets'",
+                [],
+            )?
+            let session_column = if ticket_table is .Some(_) {
+                "EXISTS(SELECT 1 FROM blood_codemode_approval_tickets t WHERE t.approval_id=codemode_pending_approvals.approval_id AND t.can_approve_for_session=1 AND t.decision_claimed=0)"
+            } else {
+                "0"
+            }
+            let found = sql.query_opt<ApprovalPendingRow>(
+                "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
+                        project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
+                        status,created_ms,${sql.frag(session_column)} AS can_approve_for_session
+                 FROM codemode_pending_approvals
+                 WHERE scope=? AND conversation_id=? AND turn_id=? AND status='pending'
+                 ORDER BY created_ms, approval_id
+                 LIMIT 1",
+                [
+                    sql.text(approval_scope_key(scope)),
+                    sql.text(conversation_id),
+                    sql.text(turn_id),
+                ],
+            )?
+            let .Some(row) = found else { return .None }
+            let paused_line: Option<u32> = match row.paused_line {
+                .Some(value) => {
+                    if value < 1i64 || value > 4294967295i64 { .None } else { .Some(value.to_u32()) }
+                },
+                .None => .None,
+            }
+            let created_ms: u64 = if row.created_ms < 0i64 { 0u64 } else { row.created_ms.to_u64() }
+            .Some(ApprovalCard {
+                approval_id: row.approval_id.clone(),
+                scope: scope,
+                conversation_id: row.conversation_id.clone(),
+                turn_id: row.turn_id.clone(),
+                script_id: row.script_id.clone(),
+                tool_name: row.tool_name.clone(),
+                title: row.title.clone(),
+                summary: row.summary.clone(),
+                project: row.project.clone(),
+                command: row.command.clone(),
+                cwd: row.cwd.clone(),
+                path: row.path.clone(),
+                diff_preview: row.diff_preview.clone(),
+                paused_line: paused_line,
+                current_mode: row.current_mode.clone(),
+                can_switch_mode: row.can_switch_mode != 0i64,
+                can_approve_for_session: row.can_approve_for_session != 0i64,
+                status: .Pending,
+                created_ms: created_ms,
+            })
+        }
+    } catch {
         _ => fail .StoreUnavailable,
     }
+    result
 }
 
 /// A lease is live only while its row is open and the shared Rust
@@ -1706,15 +1797,16 @@ pub fn clear_approval_session_grants(
     if !approval_valid_text(mission_id, APPROVAL_ID_LIMIT) {
         fail .InvalidRequest
     }
-    let db = approval_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let cleared = db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
-        let _ = tx.exec(APPROVAL_LEASE_SCHEMA)?
-        tx.exec_params(
-            "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id)],
-        )?
-    }) catch {
+    let cleared = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                tx.exec(
+                    sql"DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=${mission_id.clone()}",
+                )?
+            })?
+        }
+    } catch {
         _ => fail .StoreUnavailable,
     }
     cleared.to_u64()

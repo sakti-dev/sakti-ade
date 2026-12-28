@@ -50,19 +50,32 @@ WHERE id=?2 AND session=?3 AND state='running'
   AND EXISTS (SELECT 1 FROM assessment_sessions WHERE id=?3 AND active=?2)
 """
 
+@derive(sql.Row)
+priv struct AssessmentSubmissionRow {
+    pub submission: Option<str>,
+}
+
 priv fn assessment_append_partial(
     path: str, binding: AssessmentBinding, chunk: str,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if chunk.len() > 32768u64 { return false }
-    let db = bsqlite.Database.open_rw(path) ?? return false
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    let updated = db.exec_params(ASSESSMENT_APPEND_PARTIAL_SQL, [
-        bsqlite.OwnedVal.text(chunk.clone()),
-        bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-        bsqlite.OwnedVal.text(binding.session_id.clone()),
-        bsqlite.OwnedVal.Int(32768i64 - chunk.len().to_i64()),
-    ]) ?? return false
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let updated = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "UPDATE assessment_attempts SET partial=partial || ?1
+                 WHERE id=?2 AND session=?3 AND state='running'
+                   AND length(CAST(partial AS BLOB)) <= ?4
+                   AND EXISTS (SELECT 1 FROM assessment_sessions WHERE id=?3 AND active=?2)",
+                [
+                    sql.text(chunk.clone()),
+                    sql.text(binding.attempt_id.clone()),
+                    sql.text(binding.session_id.clone()),
+                    sql.int(32768i64 - chunk.len().to_i64()),
+                ],
+            )?
+        }
+    } catch { _ => return false }
     updated == 1i64
 }
 
@@ -102,22 +115,21 @@ priv fn assessment_binding_current(
 /// Outer `None` means the result could not be verified from storage.
 priv fn assessment_stored_submission(
     path: str, binding: AssessmentBinding,
-) -> Option<Option<str>> needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) catch { _ => return .None }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        ASSESSMENT_SUBMISSION_SQL,
-        [
-            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-            bsqlite.OwnedVal.text(binding.session_id.clone()),
-        ],
-    ) catch { _ => return .None }
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(.Some(value.clone())),
-        .None => .Some(.None),
-    }
+) -> Option<Option<str>> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let found = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<AssessmentSubmissionRow>(
+                "SELECT submission FROM assessment_attempts WHERE id=? AND session=?",
+                [
+                    sql.text(binding.attempt_id.clone()),
+                    sql.text(binding.session_id.clone()),
+                ],
+            )?
+        }
+    } catch { _ => return .None }
+    let .Some(row) = found else { return .None }
+    .Some(row.submission.clone())
 }
 
 /// Claim the reserved attempt, then drive one Vibe ACP provider turn under the

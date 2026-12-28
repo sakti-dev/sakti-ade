@@ -84,39 +84,55 @@ priv fn prepare_captain_proposal(path: str) -> i32 needs {
     }
 }
 
+@derive(sql.Row)
+priv struct CaptainProposalDecisionRow {
+    pub request_id: str,
+    pub proposal: str,
+    pub proposal_id: Option<str>,
+}
+
 priv fn prepare_captain_decision(path: str) -> i32 needs {
     host_blood.missions.approval.ProposalDrafts, std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? return -1
-    defer bsqlite.Database.close(move db)
-    let installed = db.query("SELECT count(*) FROM sqlite_schema
-        WHERE type='table' AND name IN ('toolkit_plan_decisions','mission_preparations','mission_proposals')") ?? return -1
-    let count = installed.cell(0u64, 0u64) ?? return -1
-    if (count.as_i64() ?? 0i64) != 3i64 { return 0 }
-    let rows = db.query("SELECT d.request_id, d.proposal, p.proposal_id
-        FROM toolkit_plan_decisions d JOIN plan_turns t USING(request_id)
-        LEFT JOIN mission_preparations a USING(request_id)
-        LEFT JOIN mission_proposals p ON p.origin_id=d.request_id
-        WHERE t.status='completed' AND (a.state IS NULL OR a.state='running')
-        ORDER BY t.sequence LIMIT 1") ?? return -1
-    if rows.is_empty() { return 0 }
-    let request = (rows.cell(0u64, 0u64) ?? return -1).as_str() ?? return -1
-    let raw = (rows.cell(0u64, 1u64) ?? return -1).as_str() ?? return -1
-    let prior = rows.cell(0u64, 2u64) ?? return -1
-    let _ = db.exec_params("INSERT OR IGNORE INTO mission_preparations(request_id,state) VALUES(?1,'running')",
-        [bsqlite.OwnedVal.text(request.clone())],
-    ) ?? return -1
-    let completed = if !prior.is_null() { true } else {
-        match try create_captain_draft(request.clone(), raw) {
-            .Ok(_) => true,
-            .Err(host_blood.missions.approval.ProposalWriteError.StoreUnavailable) => return -1,
-            .Err(_) => false,
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let count = sql.scalar<i64>(
+                "SELECT count(*) FROM sqlite_schema
+                 WHERE type='table' AND name IN ('toolkit_plan_decisions','mission_preparations','mission_proposals')",
+                [],
+            )?
+            if count != 3i64 { return 0 }
+            let found = sql.query_opt<CaptainProposalDecisionRow>(
+                "SELECT d.request_id AS request_id, d.proposal AS proposal, p.proposal_id AS proposal_id
+                 FROM toolkit_plan_decisions d JOIN plan_turns t USING(request_id)
+                 LEFT JOIN mission_preparations a USING(request_id)
+                 LEFT JOIN mission_proposals p ON p.origin_id=d.request_id
+                 WHERE t.status='completed' AND (a.state IS NULL OR a.state='running')
+                 ORDER BY t.sequence LIMIT 1",
+                [],
+            )?
+            let .Some(row) = found else { return 0 }
+            let request = row.request_id.clone()
+            let raw = row.proposal.clone()
+            let prior = row.proposal_id.clone()
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO mission_preparations(request_id,state) VALUES(?1,'running')",
+                [sql.text(request.clone())],
+            )?
+            let completed = if prior is .Some(_) { true } else {
+                match try create_captain_draft(request.clone(), raw) {
+                    .Ok(_) => true,
+                    .Err(host_blood.missions.approval.ProposalWriteError.StoreUnavailable) => return -1,
+                    .Err(_) => false,
+                }
+            }
+            let changed = sql.exec(
+                "UPDATE mission_preparations SET state=?2 WHERE request_id=?1 AND state='running'",
+                [sql.text(request.clone()), sql.text(if completed { "done" } else { "failed" })],
+            )?
+            if changed == 1i64 { 1 } else { 0 }
         }
-    }
-    let changed = db.exec_params("UPDATE mission_preparations SET state=?2 WHERE request_id=?1 AND state='running'",
-        [bsqlite.OwnedVal.text(request.clone()), bsqlite.OwnedVal.text(if completed { "done" } else { "failed" })],
-    ) ?? return -1
-    if changed == 1i64 { 1 } else { 0 }
+    } catch { _ => return -1 }
 }
 
 priv fn create_captain_draft(origin: str, raw: str) needs {

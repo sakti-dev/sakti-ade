@@ -92,10 +92,10 @@ pub struct LeaderControlFreezeArgs {
     pub paths: Vec<str>,
 }
 
-priv fn lc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
+priv fn lc_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.Fs } {
+    let rows = match try sql_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+        [sql.text(name)],
     ) {
         .Ok(value) => value,
         .Err(_) => return false,
@@ -103,89 +103,104 @@ priv fn lc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std
     !rows.is_empty()
 }
 
-priv fn lc_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+priv fn lc_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    sql_text_cell(rows, ordinal, column)
 }
 
-priv fn lc_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0i64 { return .None }
-    .Some(value.to_u64())
+priv fn lc_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
+    sql_u64_cell(rows, ordinal, column)
 }
 
 /// True when no terminal tool was already accepted for this turn.
 pub fn leader_terminal_gate_open(path: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return true
-    defer bsqlite.Database.close(move db)
-    if !lc_table_exists(mut db, "blood_leader_tool_gates") { return true }
-    let rows = match try db.query_params(
-        "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
-        [bsqlite.OwnedVal.text(turn_id)],
-    ) {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    rows.is_empty()
+    if !(std.sys.Fs.exists(path) ?? false) { return true }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                if !lc_table_exists(tx, "blood_leader_tool_gates") { return true }
+                let rows = match try sql_rows_tx(tx,
+                    "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
+                    [sql.text(turn_id)],
+                ) {
+                    .Ok(value) => value,
+                    .Err(_) => return false,
+                }
+                rows.is_empty()
+            })?
+        }
+    } catch { _ => return true }
+    result
 }
 
 /// Record one accepted terminal tool for this turn.
 pub fn leader_terminal_gate_mark(path: str, turn_id: str, tool: str, ts_ms: u64) -> bool needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
-    defer bsqlite.Database.close(move db)
-    let changed = db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
-        let _ = tx.exec(LEADER_CONTROL_SCHEMA)?
-        tx.exec_params(
-            "INSERT OR IGNORE INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
-            [
-                bsqlite.OwnedVal.text(turn_id.clone()),
-                bsqlite.OwnedVal.text(tool.clone()),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            ],
-        )?
-    }) catch { _ => return false }
+    let changed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                let _ = sql_exec_script_tx(tx, LEADER_CONTROL_SCHEMA)?
+                sql_exec_tx(tx,
+                    "INSERT OR IGNORE INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
+                    [
+                        sql.text(turn_id.clone()),
+                        sql.text(tool.clone()),
+                        sql.int(ts_ms.to_i64()),
+                    ],
+                )?
+            })?
+        }
+    } catch { _ => return false }
     changed == 1i64
 }
 
+priv fn lc_rework_current_tx(tx: sql.Tx, mission_id: str, turn_id: str) -> bool needs {
+    sql.Db, std.sys.Fs,
+} {
+                if !lc_table_exists(tx, "verify_runs") || !lc_table_exists(tx, "lifecycle_reviews") {
+                    return false
+                }
+                let rows = match try sql_rows_tx(tx,
+                    "SELECT a.selection_json,t.selection FROM specify_turns t
+                      JOIN mission_approvals a USING(mission_id)
+                      JOIN mission_delivery_gate g USING(mission_id)
+                      JOIN build_authorizations b USING(build_id,mission_id)
+                      JOIN lifecycle_state s USING(build_id)
+                      JOIN verify_runs r ON r.run_id=t.turn_id AND r.kind='leader' AND r.state='running'
+                      JOIN lifecycle_reviews v ON v.review_id=r.review_id AND v.build_id=b.build_id
+                      WHERE t.turn_id=?1 AND t.mission_id=?2 AND t.state='running' AND t.cancel_requested=0
+                        AND b.state='ready' AND b.revision=g.spec_revision
+                        AND g.spec_revision=g.approved_revision
+                        AND s.phase='build' AND s.resume_required=0 AND s.blocker='verify_rework'
+                        AND r.review_id=s.review_id AND v.round=s.round
+                        AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=r.review_id)",
+                    [
+                        sql.text(turn_id),
+                        sql.text(mission_id),
+                    ],
+                ) {
+                    .Ok(value) => value,
+                    .Err(_) => return false,
+                }
+                if rows.is_empty() { return false }
+                let .Some(approved_raw) = lc_text(rows, 0, 0) else { return false }
+                let .Some(turn_raw) = lc_text(rows, 0, 1) else { return false }
+                if approved_raw == turn_raw { return true }
+                let .Some(approved) = rw_normalize_selection(approved_raw) else { return false }
+                let .Some(turn_sel) = rw_normalize_selection(turn_raw) else { return false }
+                std.json.encode(approved) == std.json.encode(turn_sel)
+    }
+
 pub fn leader_rework_current(path: str, mission_id: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
-    defer bsqlite.Database.close(move db)
-    if !lc_table_exists(mut db, "verify_runs") || !lc_table_exists(mut db, "lifecycle_reviews") {
-        return false
-    }
-    let rows = match try db.query_params(
-        "SELECT a.selection_json,t.selection FROM specify_turns t
-          JOIN mission_approvals a USING(mission_id)
-          JOIN mission_delivery_gate g USING(mission_id)
-          JOIN build_authorizations b USING(build_id,mission_id)
-          JOIN lifecycle_state s USING(build_id)
-          JOIN verify_runs r ON r.run_id=t.turn_id AND r.kind='leader' AND r.state='running'
-          JOIN lifecycle_reviews v ON v.review_id=r.review_id AND v.build_id=b.build_id
-          WHERE t.turn_id=?1 AND t.mission_id=?2 AND t.state='running' AND t.cancel_requested=0
-            AND b.state='ready' AND b.revision=g.spec_revision
-            AND g.spec_revision=g.approved_revision
-            AND s.phase='build' AND s.resume_required=0 AND s.blocker='verify_rework'
-            AND r.review_id=s.review_id AND v.round=s.round
-            AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=r.review_id)",
-        [
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.text(mission_id),
-        ],
-    ) {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    if rows.is_empty() { return false }
-    let .Some(approved_raw) = lc_text(rows, 0, 0) else { return false }
-    let .Some(turn_raw) = lc_text(rows, 0, 1) else { return false }
-    if approved_raw == turn_raw { return true }
-    let .Some(approved) = rw_normalize_selection(approved_raw) else { return false }
-    let .Some(turn_sel) = rw_normalize_selection(turn_raw) else { return false }
-    std.json.encode(approved) == std.json.encode(turn_sel)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                lc_rework_current_tx(tx, mission_id, turn_id)
+            })?
+        }
+    } catch { _ => return false }
+    result
 }
 
 priv fn lc_valid_uuid(value: str) -> bool {
@@ -451,11 +466,11 @@ priv fn lc_validate_worker_configs(
     true
 }
 
-priv fn lc_mission_projects(mut db: bsqlite.Database, mission_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lc_mission_projects(tx: sql.Tx, mission_id: str) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let out: Vec<str> = []
-    let rows = db.query_params(
+    let rows = sql_rows_tx(tx,
         "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
+        [sql.text(mission_id)],
     )?
     for index in 0..rows.len() {
         if lc_text(rows, index, 0) is .Some(id) { out.push(id) }
@@ -464,16 +479,16 @@ priv fn lc_mission_projects(mut db: bsqlite.Database, mission_id: str) -> Vec<st
 }
 
 priv fn lc_references(
-    mut db: bsqlite.Database, mission_id: str, revision: u64,
-) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    tx: sql.Tx, mission_id: str, revision: u64,
+) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let out: Vec<str> = []
-    if !lc_table_exists(mut db, "specify_revision_references") { return out }
-    let rows = db.query_params(
+    if !lc_table_exists(tx, "specify_revision_references") { return out }
+    let rows = sql_rows_tx(tx,
         "SELECT reference_id FROM specify_revision_references
          WHERE mission_id=? AND revision=? ORDER BY ordinal",
         [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
+            sql.text(mission_id),
+            sql.int(revision.to_i64()),
         ],
     )?
     for index in 0..rows.len() {
@@ -702,11 +717,11 @@ priv fn lc_stage_launch(
     freeze_json: Option<str>,
     ts_ms: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
-    defer bsqlite.Database.close(move db)
-    let inserted = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let _ = tx.exec(LEADER_CONTROL_SCHEMA)?
-        let authorized = tx.query_params(
+    let inserted = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = sql_exec_script_tx(tx, LEADER_CONTROL_SCHEMA)?
+        let authorized = sql_rows_tx(tx, 
             "SELECT 1 FROM slice_generations p
              JOIN build_authorizations b USING(build_id)
              JOIN mission_delivery_gate g USING(build_id,mission_id)
@@ -714,44 +729,46 @@ priv fn lc_stage_launch(
              WHERE p.operation_id=? AND b.mission_id=? AND b.build_id=?
                AND p.state='planning' AND b.state='ready' AND t.state='running' AND t.cancel_requested=0
                AND b.revision=g.spec_revision AND b.revision=g.approved_revision AND b.revision=t.revision_at_submit",
-            [bsqlite.OwnedVal.text(turn_id), bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(build_id)],
+            [sql.text(turn_id), sql.text(mission_id), sql.text(build_id)],
         )?
         if authorized.is_empty() { return false }
-        let gates = tx.query_params(
+        let gates = sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
+            [sql.text(turn_id.clone())],
         )?
         if !gates.is_empty() { return false }
-        let stages = tx.query_params(
+        let stages = sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_launch_stages WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
+            [sql.text(turn_id.clone())],
         )?
         if !stages.is_empty() { return false }
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO blood_leader_launch_stages(turn_id,mission_id,build_id,launch_json,freeze_json,created_ms)
              VALUES(?,?,?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(turn_id.clone()),
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(launch_json),
+                sql.text(turn_id.clone()),
+                sql.text(mission_id),
+                sql.text(build_id),
+                sql.text(launch_json),
                 match freeze_json {
-                    .Some(value) => bsqlite.OwnedVal.text(value),
-                    .None => bsqlite.OwnedVal.Null,
+                    .Some(value) => sql.text(value),
+                    .None => sql.Val.Null,
                 },
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
             [
-                bsqlite.OwnedVal.text(turn_id),
-                bsqlite.OwnedVal.text("orchestration.launch"),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.text(turn_id),
+                sql.text("orchestration.launch"),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
-        true
-    }) catch { _ => false }
+                true
+            })?
+        }
+    } catch { _ => return false }
     inserted
 }
 
@@ -764,127 +781,135 @@ pub fn orchestration_launch(
     args_json: str,
     ts_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
+        return .Err("leader_state_unavailable".clone())
     }
-    defer bsqlite.Database.close(move db)
-    // The turn must own the single planning generation for this Build.
-    let planning = db.query_params(
-        "SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning' LIMIT 1",
-        [
-            bsqlite.OwnedVal.text(build_id.clone()),
-            bsqlite.OwnedVal.text(turn_id.clone()),
-        ],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
-    if planning.is_empty() { return .Err("graph_already_claimed".clone()) }
-    let projects = lc_mission_projects(mut db, mission_id.clone()) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
-    }
-    let approved = if lc_table_exists(mut db, "orchestration_approvals")
-        && lc_table_exists(mut db, "orchestration_submissions")
-    {
-        let rows = db.query_params(
-            "SELECT a.submission_id,a.revision,a.mode,s.payload
-             FROM orchestration_approvals a
-             JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
-             WHERE a.mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
-        !rows.is_empty()
-    } else {
-        false
-    }
-    if approved {
-        let rows = db.query_params(
-            "SELECT a.submission_id,a.revision,a.mode,s.payload
-             FROM orchestration_approvals a
-             JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
-             WHERE a.mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
-        let submission_id = lc_text(rows, 0, 0) ?? return .Err("orchestration_invalid".clone())
-        let revision = lc_u64(rows, 0, 1) ?? return .Err("orchestration_invalid".clone())
-        let mode = lc_text(rows, 0, 2) ?? return .Err("orchestration_invalid".clone())
-        let payload = lc_text(rows, 0, 3) ?? return .Err("orchestration_invalid".clone())
-        let submission = match try std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(payload) {
-            .Ok(value) => value,
-            .Err(_) => return .Err("orchestration_invalid".clone()),
+    let prepared = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<LcPreparedLaunch, str> {
+                let planning = sql_rows_tx(tx,
+                    "SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning' LIMIT 1",
+                    [
+                        sql.text(build_id.clone()),
+                        sql.text(turn_id.clone()),
+                    ],
+                ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+                if planning.is_empty() { return .Err("graph_already_claimed".clone()) }
+                let projects = lc_mission_projects(tx, mission_id.clone()) catch {
+                    _ => return .Err("leader_state_unavailable".clone()),
+                }
+                let approved = if lc_table_exists(tx, "orchestration_approvals")
+                    && lc_table_exists(tx, "orchestration_submissions")
+                {
+                    let rows = sql_rows_tx(tx,
+                        "SELECT a.submission_id,a.revision,a.mode,s.payload
+                         FROM orchestration_approvals a
+                         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+                         WHERE a.mission_id=?",
+                        [sql.text(mission_id.clone())],
+                    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+                    !rows.is_empty()
+                } else {
+                    false
+                }
+                if approved {
+                    let rows = sql_rows_tx(tx,
+                        "SELECT a.submission_id,a.revision,a.mode,s.payload
+                         FROM orchestration_approvals a
+                         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+                         WHERE a.mission_id=?",
+                        [sql.text(mission_id.clone())],
+                    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+                    let submission_id = lc_text(rows, 0, 0) ?? return .Err("orchestration_invalid".clone())
+                    let revision = lc_u64(rows, 0, 1) ?? return .Err("orchestration_invalid".clone())
+                    let mode = lc_text(rows, 0, 2) ?? return .Err("orchestration_invalid".clone())
+                    let payload = lc_text(rows, 0, 3) ?? return .Err("orchestration_invalid".clone())
+                    let submission = match try std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(payload) {
+                        .Ok(value) => value,
+                        .Err(_) => return .Err("orchestration_invalid".clone()),
+                    }
+                    if submission.submission_id != submission_id || submission.revision.to_u64() != revision
+                        || !lc_valid_uuid(submission.source_turn_id.clone())
+                    {
+                        return .Err("orchestration_invalid".clone())
+                    }
+                    let gate = sql_rows_tx(tx,
+                        "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
+                        [sql.text(mission_id.clone())],
+                    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+                    if gate.is_empty() || lc_u64(gate, 0, 0) != .Some(revision)
+                        || lc_u64(gate, 0, 1) != .Some(revision)
+                    {
+                        return .Err("orchestration_selection_stale".clone())
+                    }
+                    if !lc_validate_modes(submission.modes.clone(), projects.clone()) {
+                        return .Err("orchestration_invalid".clone())
+                    }
+                    let launch = match try std.json.decode<LeaderControlLaunch>(args_json.clone()) {
+                        .Ok(value) => value,
+                        .Err(_) => return .Err("invalid_launch".clone()),
+                    };
+                    let references = lc_references(tx, mission_id.clone(), revision) catch {
+                        _ => return .Err("leader_state_unavailable".clone()),
+                    }
+                    if lc_validate_launch(launch.clone(), submission.modes.clone(), mode.clone(), references) is .Some(code) {
+                        return .Err(code)
+                    }
+                    if mode == "seq" {
+                        let handoff = launch.handoffs[0u64].clone()
+                        handoff.todos = match lc_seq_checklist(submission.modes.seq.steps.clone(), handoff.todos.clone()) {
+                            .Ok(todos) => todos,
+                            .Err(code) => return .Err(code),
+                        }
+                        launch.handoffs[0u64] = handoff
+                    }
+                    let launch_json = std.json.encode(launch)
+                    return .Ok(LcPreparedLaunch { launch_json: launch_json, need_freeze: mode == "max" })
+                }
+                // Pre-orchestration launch payload: {mode, slices, frozen_contracts?}.
+                if args_json.len() > 32_768u64 { return .Err("graph_invalid".clone()) }
+                let pre = match try std.json.decode<LeaderControlPreLaunch>(args_json.clone()) {
+                    .Ok(value) => value,
+                    .Err(_) => return .Err("invalid_launch".clone()),
+                }
+                let normalized = match lc_validate_pre_launch(pre, projects.clone()) {
+                    .Ok(value) => value,
+                    .Err(code) => return .Err(code),
+                }
+                let launch_json = std.json.encode(normalized)
+                .Ok(LcPreparedLaunch { launch_json: launch_json, need_freeze: false })
+            })?
         }
-        if submission.submission_id != submission_id || submission.revision.to_u64() != revision
-            || !lc_valid_uuid(submission.source_turn_id.clone())
-        {
-            return .Err("orchestration_invalid".clone())
-        }
-        let gate = db.query_params(
-            "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
-        if gate.is_empty() || lc_u64(gate, 0, 0) != .Some(revision)
-            || lc_u64(gate, 0, 1) != .Some(revision)
-        {
-            return .Err("orchestration_selection_stale".clone())
-        }
-        if !lc_validate_modes(submission.modes.clone(), projects.clone()) {
-            return .Err("orchestration_invalid".clone())
-        }
-        let launch = match try std.json.decode<LeaderControlLaunch>(args_json.clone()) {
-            .Ok(value) => value,
-            .Err(_) => return .Err("invalid_launch".clone()),
-        };
-        let references = lc_references(mut db, mission_id.clone(), revision) catch {
-            _ => return .Err("leader_state_unavailable".clone()),
-        }
-        if lc_validate_launch(launch.clone(), submission.modes.clone(), mode.clone(), references) is .Some(code) {
-            return .Err(code)
-        }
-        if mode == "seq" {
-            let handoff = launch.handoffs[0u64].clone()
-            handoff.todos = match lc_seq_checklist(submission.modes.seq.steps.clone(), handoff.todos.clone()) {
-                .Ok(todos) => todos,
-                .Err(code) => return .Err(code),
-            }
-            launch.handoffs[0u64] = handoff
-        }
-        let freeze_json: Option<str> = .None
-        if mode == "max" {
-            let receipts = match host_blood.missions.build.checked_freeze_receipts(
-                db_path.clone(), mission_id.clone(),
-            ) {
-                .Ok(value) => value,
-                .Err(code) => return .Err(code),
-            }
-            if receipts.is_empty() {
-                return .Err("contract_freeze_invalid".clone())
-            }
-            freeze_json = .Some(std.json.encode(receipts))
-        }
-        let launch_json = std.json.encode(launch)
-        if !lc_stage_launch(
-            db_path.clone(), mission_id, build_id, turn_id,
-            launch_json, freeze_json, ts_ms,
-        ) {
-            return .Err("gate_already_used".clone())
-        }
-        return .Ok("{\"status\":\"staged\",\"launch_after\":\"successful_turn\"}".clone())
-    }
-    // Pre-orchestration launch payload: {mode, slices, frozen_contracts?}.
-    if args_json.len() > 32_768u64 { return .Err("graph_invalid".clone()) }
-    let pre = match try std.json.decode<LeaderControlPreLaunch>(args_json.clone()) {
-        .Ok(value) => value,
-        .Err(_) => return .Err("invalid_launch".clone()),
-    }
-    let normalized = match lc_validate_pre_launch(pre, projects.clone()) {
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
+    let prepared = match prepared {
         .Ok(value) => value,
         .Err(code) => return .Err(code),
     }
-    let launch_json = std.json.encode(normalized)
+    let freeze_json: Option<str> = .None
+    if prepared.need_freeze {
+        let receipts = match host_blood.missions.build.checked_freeze_receipts(
+            db_path.clone(), mission_id.clone(),
+        ) {
+            .Ok(value) => value,
+            .Err(code) => return .Err(code),
+        }
+        if receipts.is_empty() {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        freeze_json = .Some(std.json.encode(receipts))
+    }
     if !lc_stage_launch(
         db_path.clone(), mission_id, build_id, turn_id,
-        launch_json, .None, ts_ms,
+        prepared.launch_json, freeze_json, ts_ms,
     ) {
         return .Err("gate_already_used".clone())
     }
     .Ok("{\"status\":\"staged\",\"launch_after\":\"successful_turn\"}".clone())
+}
+
+priv struct LcPreparedLaunch {
+    pub launch_json: str,
+    pub need_freeze: bool,
 }
 
 /// `orchestration.freeze` for an approved Max Contract Freeze step.
@@ -915,35 +940,45 @@ pub fn build_retry_preparation(
     ts_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
     if !lc_empty_args(args_json) { return .Err("invalid_arguments".clone()) }
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
+        return .Err("leader_state_unavailable".clone())
     }
-    defer bsqlite.Database.close(move db)
-    let recovery = db.query_params(
-        "SELECT build_id FROM leader_build_recovery WHERE turn_id=?",
-        [bsqlite.OwnedVal.text(turn_id.clone())],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
-    if recovery.is_empty() { return .Err("retry_not_authorized".clone()) }
-    let build_id = lc_text(recovery, 0, 0) ?? return .Err("leader_state_unavailable".clone())
-    let current = db.query_params(
-        "SELECT EXISTS(SELECT 1 FROM leader_build_recovery r
-          JOIN specify_turns t USING(turn_id)
-          JOIN build_authorizations b USING(build_id,mission_id)
-          JOIN mission_delivery_gate g USING(build_id,mission_id)
-          LEFT JOIN lifecycle_state s USING(build_id)
-          WHERE r.turn_id=?1 AND b.build_id=?2 AND b.mission_id=?3
-            AND t.state='running' AND t.cancel_requested=0
-            AND t.revision_at_submit=b.revision AND b.revision=g.spec_revision
-            AND b.revision=g.approved_revision AND coalesce(s.phase,'build')='build'
-            AND b.state IN ('failed','interrupted')
-            AND r.operation_count=(SELECT count(*) FROM build_operations WHERE build_id=b.build_id))",
-        [
-            bsqlite.OwnedVal.text(turn_id.clone()),
-            bsqlite.OwnedVal.text(build_id.clone()),
-            bsqlite.OwnedVal.text(mission_id.clone()),
-        ],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
-    if (lc_u64(current, 0, 0) ?? 0u64) == 0u64 { return .Err("stale_retry".clone()) }
+    let checked = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
+                let recovery = sql_rows_tx(tx,
+                    "SELECT build_id FROM leader_build_recovery WHERE turn_id=?",
+                    [sql.text(turn_id.clone())],
+                ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+                if recovery.is_empty() { return .Err("retry_not_authorized".clone()) }
+                let build_id = lc_text(recovery, 0, 0) ?? return .Err("leader_state_unavailable".clone())
+                let current = sql_rows_tx(tx,
+                    "SELECT EXISTS(SELECT 1 FROM leader_build_recovery r
+                      JOIN specify_turns t USING(turn_id)
+                      JOIN build_authorizations b USING(build_id,mission_id)
+                      JOIN mission_delivery_gate g USING(build_id,mission_id)
+                      LEFT JOIN lifecycle_state s USING(build_id)
+                      WHERE r.turn_id=?1 AND b.build_id=?2 AND b.mission_id=?3
+                        AND t.state='running' AND t.cancel_requested=0
+                        AND t.revision_at_submit=b.revision AND b.revision=g.spec_revision
+                        AND b.revision=g.approved_revision AND coalesce(s.phase,'build')='build'
+                        AND b.state IN ('failed','interrupted')
+                        AND r.operation_count=(SELECT count(*) FROM build_operations WHERE build_id=b.build_id))",
+                    [
+                        sql.text(turn_id.clone()),
+                        sql.text(build_id.clone()),
+                        sql.text(mission_id.clone()),
+                    ],
+                ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+                if (lc_u64(current, 0, 0) ?? 0u64) == 0u64 { return .Err("stale_retry".clone()) }
+                .Ok(build_id)
+            })?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
+    let build_id = match checked {
+        .Ok(value) => value,
+        .Err(code) => return .Err(code),
+    }
     // Build retry is terminal for this turn.
     if !leader_terminal_gate_open(db_path.clone(), turn_id.clone()) {
         return .Err("gate_already_used".clone())
@@ -983,11 +1018,13 @@ priv fn lc_validate_rework_graph(
     if slices.is_empty() || slices.len() > 64u64 { return .Err("invalid_rework".clone()) }
     let raw = std.json.encode(slices.clone())
     if raw.len() > 32768u64 { return .Err("invalid_rework".clone()) }
-    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
+        return .Err("leader_state_unavailable".clone())
     }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
+    let outcome = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
+    let rows = sql_rows_tx(tx,
         "SELECT b.build_id,r.review_id
          FROM specify_turns t
          JOIN mission_approvals a USING(mission_id)
@@ -998,21 +1035,21 @@ priv fn lc_validate_rework_graph(
          WHERE t.turn_id=?1 AND t.mission_id=?2 AND r.state='running'
            AND r.review_id=s.review_id",
         [
-            bsqlite.OwnedVal.text(turn_id.clone()),
-            bsqlite.OwnedVal.text(mission_id.clone()),
+            sql.text(turn_id.clone()),
+            sql.text(mission_id.clone()),
         ],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
     if rows.is_empty() { return .Err("no_rework_grant".clone()) }
     let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
     let review_id = lc_text(rows, 0, 1) ?? return .Err("leader_state_unavailable".clone())
-    let projects = lc_mission_projects(mut db, mission_id.clone()) catch {
+    let projects = lc_mission_projects(tx, mission_id.clone()) catch {
         _ => return .Err("leader_state_unavailable".clone()),
     }
     let merged: Vec<str> = []
-    if lc_table_exists(mut db, "lifecycle_merged_projects") {
-        let merged_rows = db.query_params(
+    if lc_table_exists(tx, "lifecycle_merged_projects") {
+        let merged_rows = sql_rows_tx(tx, 
             "SELECT project_id FROM lifecycle_merged_projects WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         ) catch { _ => return .Err("leader_state_unavailable".clone()) }
         for index in 0..merged_rows.len() {
             if lc_text(merged_rows, index, 0) is .Some(id) { merged.push(id) }
@@ -1020,10 +1057,10 @@ priv fn lc_validate_rework_graph(
     }
     let existing_ids: Vec<str> = []
     let deps: Map<str, Vec<str>> = Map.new()
-    if lc_table_exists(mut db, "blood_multi_builds") {
-        let graph_rows = db.query_params(
+    if lc_table_exists(tx, "blood_multi_builds") {
+        let graph_rows = sql_rows_tx(tx, 
             "SELECT graph_json FROM blood_multi_builds WHERE build_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         ) catch { _ => return .Err("leader_state_unavailable".clone()) }
         if !graph_rows.is_empty() {
             if lc_text(graph_rows, 0, 0) is .Some(raw_graph) {
@@ -1039,11 +1076,11 @@ priv fn lc_validate_rework_graph(
             }
         }
     }
-    if existing_ids.is_empty() && lc_table_exists(mut db, "blood_multi_slices") {
-        let slice_rows = db.query_params(
+    if existing_ids.is_empty() && lc_table_exists(tx, "blood_multi_slices") {
+        let slice_rows = sql_rows_tx(tx, 
             "SELECT slice_id,requires_json FROM blood_multi_slices
              WHERE build_id=? AND coalesce(error_code,'')!='slice_retired' ORDER BY ordinal",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         ) catch { _ => return .Err("leader_state_unavailable".clone()) }
         for index in 0..slice_rows.len() {
             let .Some(id) = lc_text(slice_rows, index, 0) else { continue }
@@ -1114,6 +1151,10 @@ priv fn lc_validate_rework_graph(
         let _ = remaining.remove(index) ?? return .Err("invalid_rework")
     }
     .Ok(review_id)
+            })?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
+    outcome
 }
 
 priv fn lc_stage_rework(
@@ -1126,46 +1167,48 @@ priv fn lc_stage_rework(
     payload_json: Option<str>,
     ts_ms: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let _ = tx.exec(LEADER_CONTROL_SCHEMA)?
-        let gates = tx.query_params(
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = sql_exec_script_tx(tx, LEADER_CONTROL_SCHEMA)?
+        let gates = sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
+            [sql.text(turn_id.clone())],
         )?
         if !gates.is_empty() { return false }
-        let existing = tx.query_params(
+        let existing = sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_rework_outcomes WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
+            [sql.text(turn_id.clone())],
         )?
         if !existing.is_empty() { return false }
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO blood_leader_rework_outcomes(turn_id,mission_id,build_id,review_id,outcome,payload_json,created_ms)
              VALUES(?,?,?,?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(turn_id.clone()),
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(review_id),
-                bsqlite.OwnedVal.text(outcome),
+                sql.text(turn_id.clone()),
+                sql.text(mission_id),
+                sql.text(build_id),
+                sql.text(review_id),
+                sql.text(outcome),
                 match payload_json {
-                    .Some(value) => bsqlite.OwnedVal.text(value),
-                    .None => bsqlite.OwnedVal.Null,
+                    .Some(value) => sql.text(value),
+                    .None => sql.Val.Null,
                 },
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
-        let _ = tx.exec_params(
+        let _ = sql_exec_tx(tx, 
             "INSERT INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
             [
-                bsqlite.OwnedVal.text(turn_id),
-                bsqlite.OwnedVal.text("rework"),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.text(turn_id),
+                sql.text("rework"),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
-        true
-    }) catch { _ => false }
+                true
+            })?
+        }
+    } catch { _ => return false }
 }
 
 pub fn work_slice_propose_rework(
@@ -1189,19 +1232,22 @@ pub fn work_slice_propose_rework(
         .Err(code) => return .Err(code),
     }
     // Resolve the build id for the staged row.
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
+        return .Err("leader_state_unavailable".clone())
     }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
+    let rows = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql_rows_auto(
         "SELECT b.build_id FROM specify_turns t
          JOIN build_authorizations b ON b.mission_id=t.mission_id
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
          JOIN lifecycle_state s ON s.build_id=b.build_id
          JOIN verify_runs r ON r.run_id=t.turn_id
          WHERE t.turn_id=?1 AND b.revision=g.approved_revision AND r.review_id=s.review_id",
-        [bsqlite.OwnedVal.text(turn_id.clone())],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        [sql.text(turn_id.clone())],
+            )?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
     let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
     let payload = std.json.encode(args.slices)
     if !lc_stage_rework(
@@ -1224,19 +1270,22 @@ pub fn work_slice_report_scope_hold(
     if !leader_rework_current(db_path.clone(), mission_id.clone(), turn_id.clone()) {
         return .Err("no_rework_grant".clone())
     }
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
+        return .Err("leader_state_unavailable".clone())
     }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
+    let rows = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql_rows_auto(
         "SELECT b.build_id,r.review_id FROM specify_turns t
          JOIN build_authorizations b ON b.mission_id=t.mission_id
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
          JOIN lifecycle_state s ON s.build_id=b.build_id
          JOIN verify_runs r ON r.run_id=t.turn_id
          WHERE t.turn_id=?1 AND b.revision=g.approved_revision AND r.review_id=s.review_id",
-        [bsqlite.OwnedVal.text(turn_id.clone())],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        [sql.text(turn_id.clone())],
+            )?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
     let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
     let review_id = lc_text(rows, 0, 1) ?? return .Err("leader_state_unavailable".clone())
     if !lc_stage_rework(
@@ -1267,19 +1316,22 @@ pub fn verify_request_evidence(
     if !leader_rework_current(db_path.clone(), mission_id.clone(), turn_id.clone()) {
         return .Err("no_rework_grant".clone())
     }
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
-        _ => return .Err("leader_state_unavailable".clone()),
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
+        return .Err("leader_state_unavailable".clone())
     }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
+    let rows = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql_rows_auto(
         "SELECT b.build_id,r.review_id FROM specify_turns t
          JOIN build_authorizations b ON b.mission_id=t.mission_id
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
          JOIN lifecycle_state s ON s.build_id=b.build_id
          JOIN verify_runs r ON r.run_id=t.turn_id
          WHERE t.turn_id=?1 AND b.revision=g.approved_revision AND r.review_id=s.review_id",
-        [bsqlite.OwnedVal.text(turn_id.clone())],
-    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        [sql.text(turn_id.clone())],
+            )?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
     let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
     let review_id = lc_text(rows, 0, 1) ?? return .Err("leader_state_unavailable".clone())
     let payload = std.json.encode(args.summary)
@@ -1296,17 +1348,23 @@ pub fn verify_request_evidence(
 pub fn leader_rework_outcome(
     path: str, turn_id: str,
 ) -> Option<(str, Option<str>, str, str)> needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return .None
-    defer bsqlite.Database.close(move db)
-    if !lc_table_exists(mut db, "blood_leader_rework_outcomes") { return .None }
-    let rows = db.query_params(
-        "SELECT outcome,payload_json,mission_id,build_id FROM blood_leader_rework_outcomes WHERE turn_id=?",
-        [bsqlite.OwnedVal.text(turn_id)],
-    ) catch { _ => return .None }
-    if rows.is_empty() { return .None }
-    let outcome = lc_text(rows, 0, 0) ?? return .None
-    let payload = lc_text(rows, 0, 1)
-    let mission_id = lc_text(rows, 0, 2) ?? return .None
-    let build_id = lc_text(rows, 0, 3) ?? return .None
-    .Some((outcome, payload, mission_id, build_id))
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let found = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<(str, Option<str>, str, str)> {
+                if !lc_table_exists(tx, "blood_leader_rework_outcomes") { return .None }
+                let rows = sql_rows_tx(tx,
+                    "SELECT outcome,payload_json,mission_id,build_id FROM blood_leader_rework_outcomes WHERE turn_id=?",
+                    [sql.text(turn_id)],
+                ) catch { _ => return .None }
+                if rows.is_empty() { return .None }
+                let outcome = lc_text(rows, 0, 0) ?? return .None
+                let payload = lc_text(rows, 0, 1)
+                let mission_id = lc_text(rows, 0, 2) ?? return .None
+                let build_id = lc_text(rows, 0, 3) ?? return .None
+                .Some((outcome, payload, mission_id, build_id))
+            })?
+        }
+    } catch { _ => return .None }
+    found
 }

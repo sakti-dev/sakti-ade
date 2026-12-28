@@ -60,51 +60,44 @@ pub fn LiveLeaderError.code(error: LiveLeaderError) -> str {
     }
 }
 
-priv fn ll_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
+priv fn ll_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.Fs } {
+    let rows = match try sql_rows_tx(tx,
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+        [sql.text(name)],
     ) {
         .Ok(rows) => rows,
         .Err(_) => return false,
     }
     if rows.is_empty() { return false }
-    let .Some(cell) = rows.cell(0, 0) else { return false }
-    let .Some(value) = cell.as_i64() else { return false }
-    value > 0i64
+    (sql_i64_cell(rows, 0, 0) ?? 0i64) > 0i64
 }
 
-priv fn ll_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+priv fn ll_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    sql_text_cell(rows, ordinal, column)
 }
 
-priv fn ll_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0i64 { return .None }
-    .Some(value.to_u64())
+priv fn ll_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
+    sql_u64_cell(rows, ordinal, column)
 }
 
 /// Match the Rust `Stamp` merge fence without treating an in-flight merge as
 /// live Leader authority.
-priv fn ll_merge_fenced(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } {
-    if ll_table_exists(mut db, "lifecycle_merged_projects") {
-        let merged = match try db.query_params(
+priv fn ll_merge_fenced(tx: sql.Tx, build_id: str) -> bool needs { sql.Db, std.sys.Fs } {
+    if ll_table_exists(tx, "lifecycle_merged_projects") {
+        let merged = match try sql_rows_tx(tx,
             "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         ) {
             .Ok(rows) => rows,
             .Err(_) => return true,
         }
         if !merged.is_empty() { return true }
     }
-    if ll_table_exists(mut db, "mission_merge_operations") {
-        let in_flight = match try db.query_params(
+    if ll_table_exists(tx, "mission_merge_operations") {
+        let in_flight = match try sql_rows_tx(tx,
             "SELECT 1 FROM mission_merge_operations
              WHERE build_id=? AND state IN ('queued','running','recovering') LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         ) {
             .Ok(rows) => rows,
             .Err(_) => return true,
@@ -122,11 +115,27 @@ priv fn ll_classify(
     if mission_id.is_empty() || turn_id.is_empty() {
         return .Err(.StaleTurn)
     }
-    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return .Err(.StoreUnavailable)
+    }
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<LeaderTurnAuthority, LiveLeaderError> {
+                ll_classify_tx(tx, mission_id, turn_id)
+            })?
+        }
+    } catch {
         _ => return .Err(.StoreUnavailable),
     }
-    defer bsqlite.Database.close(move db)
-    let turn_rows = match try db.query_params(
+    result
+}
+
+priv fn ll_classify_tx(
+    tx: sql.Tx,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { sql.Db, std.sys.Fs } {
+    let turn_rows = match try sql_rows_tx(tx,
         "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,'')
          FROM specify_turns t
          JOIN mission_approvals a ON a.mission_id=t.mission_id
@@ -134,8 +143,8 @@ priv fn ll_classify(
          LEFT JOIN leader_build_recovery r ON r.turn_id=t.turn_id
          WHERE t.turn_id=? AND t.mission_id=?",
         [
-            bsqlite.OwnedVal.text(turn_id.clone()),
-            bsqlite.OwnedVal.text(mission_id.clone()),
+            sql.text(turn_id.clone()),
+            sql.text(mission_id.clone()),
         ],
     ) {
         .Ok(rows) => rows,
@@ -148,10 +157,10 @@ priv fn ll_classify(
     let .Some(recovery_build) = ll_text(turn_rows, 0, 3) else { return .Err(.StoreUnavailable) }
     if !recovery_build.is_empty() { return .Ok(.Recovery) }
     let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
-    let admitted_build: Option<str> = if ll_table_exists(mut db, "blood_leader_turn_builds") {
-        let admitted = db.query_params(
+    let admitted_build: Option<str> = if ll_table_exists(tx, "blood_leader_turn_builds") {
+        let admitted = sql_rows_tx(tx, 
             "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
+            [sql.text(turn_id.clone())],
         ) ?? return .Err(.StoreUnavailable)
         ll_text(admitted, 0, 0)
     } else {
@@ -162,8 +171,8 @@ priv fn ll_classify(
     }
     if admitted_build != .Some(build_id.clone()) { return .Ok(.Inactive) }
 
-    let stamp = if ll_table_exists(mut db, "specify_approvals") {
-        match try db.query_params(
+    let stamp = if ll_table_exists(tx, "specify_approvals") {
+        match try sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -173,15 +182,15 @@ priv fn ll_classify(
              LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
              WHERE b.build_id=? AND b.mission_id=?",
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
+                sql.text(build_id.clone()),
+                sql.text(mission_id.clone()),
             ],
         ) {
             .Ok(rows) => rows,
             .Err(_) => return .Err(.StoreUnavailable),
         }
     } else {
-        match try db.query_params(
+        match try sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -190,8 +199,8 @@ priv fn ll_classify(
              LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
              WHERE b.build_id=? AND b.mission_id=?",
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
+                sql.text(build_id.clone()),
+                sql.text(mission_id.clone()),
             ],
         ) {
             .Ok(rows) => rows,
@@ -210,12 +219,12 @@ priv fn ll_classify(
     let current_revision = revision == spec_revision && revision == approved_revision
     let completed = if phase == "done" {
         true
-    } else if ll_table_exists(mut db, "blood_multi_merge_operations") {
-        let landed = db.query_params(
+    } else if ll_table_exists(tx, "blood_multi_merge_operations") {
+        let landed = sql_rows_tx(tx, 
             "SELECT 1 FROM blood_multi_merge_operations
              WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(build_id.clone()),
-             bsqlite.OwnedVal.Int(revision.to_i64())],
+            [sql.text(mission_id.clone()), sql.text(build_id.clone()),
+             sql.int(revision.to_i64())],
         ) ?? return .Err(.StoreUnavailable)
         !landed.is_empty()
     } else {
@@ -236,7 +245,7 @@ priv fn ll_classify(
         && review_id.is_empty()
         && blocker.is_empty()
         && current_revision
-        && !ll_merge_fenced(mut db, build_id.clone())
+        && !ll_merge_fenced(tx, build_id.clone())
     if !active { return .Ok(.Inactive) }
     .Ok(.Live {
         grant: LiveLeaderGrant {
@@ -310,15 +319,15 @@ pub struct LeaderTurnCapabilities {
 }
 
 priv fn ll_source(
-    mut db: bsqlite.Database, mission_id: str, turn_id: str,
-) -> str needs { std.sys.Fs } {
-    let rows = match try db.query_params(
+    tx: sql.Tx, mission_id: str, turn_id: str,
+) -> str needs { sql.Db, std.sys.Fs } {
+    let rows = match try sql_rows_tx(tx, 
         "SELECT o.payload FROM specify_turns t
          JOIN specify_operations o ON o.mission_id=t.mission_id AND o.request_id=t.request_id
          WHERE t.turn_id=? AND t.mission_id=? AND o.kind='turn' AND o.result_key=t.turn_id",
         [
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.text(mission_id),
+            sql.text(turn_id),
+            sql.text(mission_id),
         ],
     ) {
         .Ok(value) => value,
@@ -337,19 +346,19 @@ priv fn ll_source(
 }
 
 priv fn ll_freeze_steps(
-    mut db: bsqlite.Database, mission_id: str,
-) -> Vec<str> needs { std.sys.Fs } {
+    tx: sql.Tx, mission_id: str,
+) -> Vec<str> needs { sql.Db, std.sys.Fs } {
     let out: Vec<str> = []
-    if !ll_table_exists(mut db, "orchestration_approvals")
-        || !ll_table_exists(mut db, "orchestration_submissions")
+    if !ll_table_exists(tx, "orchestration_approvals")
+        || !ll_table_exists(tx, "orchestration_submissions")
     {
         return out
     }
-    let rows = match try db.query_params(
+    let rows = match try sql_rows_tx(tx, 
         "SELECT a.mode,s.payload FROM orchestration_approvals a
          JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
          WHERE a.mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
+        [sql.text(mission_id)],
     ) {
         .Ok(value) => value,
         .Err(_) => return out,
@@ -381,11 +390,30 @@ pub fn leader_turn_capabilities(
     if mission_id.is_empty() || turn_id.is_empty() {
         return .Err(.StaleTurn)
     }
-    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return .Err(.StoreUnavailable)
+    }
+    let result = try {
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<LeaderTurnCapabilities, LiveLeaderError> {
+                leader_turn_capabilities_tx(tx, db_path.clone(), mission_id, turn_id)
+            })?
+        }
+    } catch {
         _ => return .Err(.StoreUnavailable),
     }
-    defer bsqlite.Database.close(move db)
-    let turn_rows = match try db.query_params(
+    result
+}
+
+priv fn leader_turn_capabilities_tx(
+    tx: sql.Tx,
+    _db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LeaderTurnCapabilities, LiveLeaderError> needs {
+    sql.Db, std.sys.Fs, std.sys.Clock,
+} {
+    let turn_rows = match try sql_rows_tx(tx, 
         "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,''),t.revision_at_submit
          FROM specify_turns t
          JOIN mission_approvals a ON a.mission_id=t.mission_id
@@ -393,8 +421,8 @@ pub fn leader_turn_capabilities(
          LEFT JOIN leader_build_recovery r ON r.turn_id=t.turn_id
          WHERE t.turn_id=? AND t.mission_id=?",
         [
-            bsqlite.OwnedVal.text(turn_id.clone()),
-            bsqlite.OwnedVal.text(mission_id.clone()),
+            sql.text(turn_id.clone()),
+            sql.text(mission_id.clone()),
         ],
     ) {
         .Ok(value) => value,
@@ -405,16 +433,16 @@ pub fn leader_turn_capabilities(
     let .Some(cancelled) = ll_u64(turn_rows, 0, 1) else { return .Err(.StoreUnavailable) }
     if state != "running" || cancelled != 0u64 { return .Err(.StaleTurn) }
     let .Some(recovery_build) = ll_text(turn_rows, 0, 3) else { return .Err(.StoreUnavailable) }
-    let source = ll_source(mut db, mission_id.clone(), turn_id.clone())
+    let source = ll_source(tx, mission_id.clone(), turn_id.clone())
     let tools: Vec<str> = ["skill.read", "skill.list"]
     if !recovery_build.is_empty() {
         return .Err(.RecoveryReadOnly)
     }
     let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
-    let admitted_build: Option<str> = if ll_table_exists(mut db, "blood_leader_turn_builds") {
-        let admitted = match try db.query_params(
+    let admitted_build: Option<str> = if ll_table_exists(tx, "blood_leader_turn_builds") {
+        let admitted = match try sql_rows_tx(tx, 
             "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
+            [sql.text(turn_id.clone())],
         ) {
             .Ok(value) => value,
             .Err(_) => return .Err(.StoreUnavailable),
@@ -452,8 +480,8 @@ pub fn leader_turn_capabilities(
             active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
         })
     }
-    let stamp = if ll_table_exists(mut db, "specify_approvals") {
-        match try db.query_params(
+    let stamp = if ll_table_exists(tx, "specify_approvals") {
+        match try sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -463,15 +491,15 @@ pub fn leader_turn_capabilities(
              LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
              WHERE b.build_id=? AND b.mission_id=?",
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
+                sql.text(build_id.clone()),
+                sql.text(mission_id.clone()),
             ],
         ) {
             .Ok(value) => value,
             .Err(_) => return .Err(.StoreUnavailable),
         }
     } else {
-        match try db.query_params(
+        match try sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -480,8 +508,8 @@ pub fn leader_turn_capabilities(
              LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
              WHERE b.build_id=? AND b.mission_id=?",
             [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
+                sql.text(build_id.clone()),
+                sql.text(mission_id.clone()),
             ],
         ) {
             .Ok(value) => value,
@@ -504,15 +532,15 @@ pub fn leader_turn_capabilities(
     let .Some(spec_revision) = ll_u64(stamp, 0, 6) else { return .Err(.StoreUnavailable) }
     let .Some(approved_revision) = ll_u64(stamp, 0, 7) else { return .Err(.StoreUnavailable) }
     let current_revision = revision == spec_revision && revision == approved_revision
-    let merge_fenced = ll_merge_fenced(mut db, build_id.clone())
+    let merge_fenced = ll_merge_fenced(tx, build_id.clone())
     let completed = if raw_phase == "done" {
         true
-    } else if ll_table_exists(mut db, "blood_multi_merge_operations") {
-        let landed = db.query_params(
+    } else if ll_table_exists(tx, "blood_multi_merge_operations") {
+        let landed = sql_rows_tx(tx, 
             "SELECT 1 FROM blood_multi_merge_operations
              WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(build_id.clone()),
-             bsqlite.OwnedVal.Int(revision.to_i64())],
+            [sql.text(mission_id.clone()), sql.text(build_id.clone()),
+             sql.int(revision.to_i64())],
         ) ?? return .Err(.StoreUnavailable)
         !landed.is_empty()
     } else {
@@ -530,9 +558,7 @@ pub fn leader_turn_capabilities(
     tools.push("worker.status")
     tools.push("worker.read")
     let rework = source == "rework"
-        && host_blood.missions.specify.leader_rework_current(
-            db_path.clone(), mission_id.clone(), turn_id.clone(),
-        )
+        && lc_rework_current_tx(tx, mission_id.clone(), turn_id.clone())
     if rework {
         tools.push("work_slice.propose_rework")
         tools.push("work_slice.report_scope_hold")
@@ -577,7 +603,7 @@ pub fn leader_turn_capabilities(
         }
     }
     let freeze_step_ids = if source == "graph" {
-        ll_freeze_steps(mut db, mission_id.clone())
+        ll_freeze_steps(tx, mission_id.clone())
     } else {
         []
     }

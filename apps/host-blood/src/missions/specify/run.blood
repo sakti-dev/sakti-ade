@@ -363,7 +363,7 @@ priv struct LeaderWriteProject {
     pub project: Option<str> = .None,
 }
 
-priv fn leader_tool_project(db: str, mission: str, args: str) -> Option<str> needs { std.sys.Fs } {
+priv fn leader_tool_project(db: str, mission: str, args: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let input = std.json.decode<LeaderWriteProject>(args) ?? return .None
     if input.project is .Some(project) { return .Some(project.clone()) }
     let projects = saved_members(db, mission) ?? return .None
@@ -778,34 +778,40 @@ priv fn prepare_mount(db: str, data_dir: str, mission_id: str) -> MountConfig ne
 }
 
 priv fn recovery_context(path: str, job: QueuedJob) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail StoreError.Unavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT r.build_id,b.revision,substr(b.specification,1,12000),b.state,r.operation_count
-         FROM leader_build_recovery r JOIN build_authorizations b USING(build_id)
-         WHERE r.turn_id=? AND b.mission_id=?",
-        [bsqlite.OwnedVal.text(job.turn_id), bsqlite.OwnedVal.text(job.mission_id)],
-    ) ?? fail StoreError.Unavailable
-    if rows.is_empty() { return .None }
-    let build = text_cell(rows, 0, 0)?
-    let revision = u64_cell(rows, 0, 1)?
-    let spec = text_cell(rows, 0, 2)?
-    let state = text_cell(rows, 0, 3)?
-    let count = u64_cell(rows, 0, 4)?
-    let blocked = db.query_params(
-        "SELECT slice_id,state,coalesce(error_code,'') FROM blood_multi_slices
-         WHERE build_id=? AND state IN ('failed','interrupted') AND error_code IS NOT 'slice_retired'
-         ORDER BY ordinal LIMIT 20",
-        [bsqlite.OwnedVal.text(build.clone())],
-    ) ?? fail StoreError.Unavailable
-    let details = ""
-    for index in 0..blocked.len() {
-        let slice = text_cell(blocked, index, 0)?
-        let status = text_cell(blocked, index, 1)?
-        let code = text_cell(blocked, index, 2)?
-        details = "${details}\n${slice}: ${status} ${code}"
-    }
-    .Some("Discuss recovery for Build ${build}, approved revision ${revision}, authorization ${state}, recorded operations ${count}. This is a read-only advisory turn.\nBlocked Work Slices:${details}\nApproved specification excerpt:\n${spec}")
+    if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
+    let outcome = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<str> {
+                let rows = sql_rows_tx(tx,
+                    "SELECT r.build_id,b.revision,substr(b.specification,1,12000),b.state,r.operation_count
+                     FROM leader_build_recovery r JOIN build_authorizations b USING(build_id)
+                     WHERE r.turn_id=? AND b.mission_id=?",
+                    [sql.text(job.turn_id), sql.text(job.mission_id)],
+                )?
+                if rows.is_empty() { return .None }
+                let build = text_cell(rows, 0, 0)?
+                let revision = u64_cell(rows, 0, 1)?
+                let spec = text_cell(rows, 0, 2)?
+                let state = text_cell(rows, 0, 3)?
+                let count = u64_cell(rows, 0, 4)?
+                let blocked = sql_rows_tx(tx,
+                    "SELECT slice_id,state,coalesce(error_code,'') FROM blood_multi_slices
+                     WHERE build_id=? AND state IN ('failed','interrupted') AND error_code IS NOT 'slice_retired'
+                     ORDER BY ordinal LIMIT 20",
+                    [sql.text(build.clone())],
+                )?
+                let details = ""
+                for index in 0..blocked.len() {
+                    let slice = text_cell(blocked, index, 0)?
+                    let status = text_cell(blocked, index, 1)?
+                    let code = text_cell(blocked, index, 2)?
+                    details = "${details}\n${slice}: ${status} ${code}"
+                }
+                .Some("Discuss recovery for Build ${build}, approved revision ${revision}, authorization ${state}, recorded operations ${count}. This is a read-only advisory turn.\nBlocked Work Slices:${details}\nApproved specification excerpt:\n${spec}")
+            })?
+        }
+    } catch { _ => fail StoreError.Unavailable }
+    outcome
 }
 
 priv layer SpecifyCancellation: host_blood.toolkits.codemode.Cancellation needs { Store } {

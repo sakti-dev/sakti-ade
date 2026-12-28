@@ -50,16 +50,98 @@ pub struct WorkerRecoveryClaim {
     pub evidence: WorkerRecoveryEvidence,
 }
 
-priv const WORKER_RECOVERY_PUBLISH_SQL: str =
-    "UPDATE worker_recovery_notices SET state=?1,advice_json=?2
-     WHERE notice_id=?3 AND state='dispatching'"
+@derive(sql.Row)
+priv struct RnScanRow {
+    pub mission_id: str,
+    pub build_id: str,
+    pub revision: i64,
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub worker_version: i64,
+    pub phase_version: i64,
+}
 
-priv const WORKER_RECOVERY_STILL_CLAIMED_SQL: str =
-    "SELECT EXISTS(SELECT 1 FROM worker_recovery_notices
-     WHERE notice_id=?1 AND attempt_id=?2 AND state='dispatching')"
+@derive(sql.Row)
+priv struct RnNoticeIdRow {
+    pub notice_id: str,
+}
 
-priv const WORKER_RECOVERY_OUTPUT_DIGEST_SQL: str =
-    "SELECT CAST(output AS BLOB) FROM worker_runs WHERE operation_id=?1 AND attempt_id=?2"
+@derive(sql.Row)
+priv struct RnCurrentRow {
+    pub mission_id: str,
+    pub build_id: str,
+    pub revision: i64,
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub worker_version: i64,
+    pub phase_version: i64,
+    pub operation_id: str,
+    pub state: str,
+    pub dispatch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: str,
+    pub directory_id: str,
+    pub process_group: Option<i64>,
+    pub permission_mode: str,
+    pub round: i64,
+}
+
+@derive(sql.Row)
+priv struct RnGraphRow {
+    pub build_id: str,
+    pub state: Option<str>,
+    pub graph: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct RnEvidenceRow {
+    pub error_code: str,
+    pub selection_json: str,
+    pub operation_id: str,
+    pub generation: i64,
+    pub output: str,
+}
+
+@derive(sql.Row)
+priv struct RnDigestRow {
+    pub output: Option<Vec<u8>>,
+}
+
+@derive(sql.Row)
+priv struct RnLedgerRow {
+    pub mission_id: str,
+    pub revision: i64,
+    pub specification: str,
+}
+
+@derive(sql.Row)
+priv struct RnMemberRow {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub location: str,
+    pub path: str,
+    pub directory_id: str,
+    pub present: i64,
+}
+
+@derive(sql.Row)
+priv struct RnProjectRow {
+    pub project_json: str,
+    pub root_path: str,
+    pub common_dir: str,
+}
+
+@derive(sql.Row)
+priv struct RnSpecRow {
+    pub origin: str,
+    pub source_turn_id: Option<str>,
+    pub content: str,
+}
 
 /// Bounded keyset page cursor: `after` is compared with the current Worker
 /// attempt id. Returns the last candidate attempt id when a page had rows.
@@ -67,66 +149,61 @@ pub fn worker_recovery_scan(
     db_path: str,
     after: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkerRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
-        _ => fail WorkerRecoveryError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<str> {
-        let rows = tx.query_params(
-            "SELECT b.mission_id,w.build_id,b.revision,w.slice_id,w.project_id,w.attempt_id,
-                    w.version,s.version
-             FROM lifecycle_current_workers x
-             JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
-             JOIN lifecycle_state s USING(build_id)
-             JOIN build_authorizations b USING(build_id)
-             WHERE w.attempt_id>?1 AND w.state IN ('failed','needs_attention')
-               AND w.error_code IN ('dirty_worktree','reply_too_large','protocol_error')
-               AND s.phase='build' AND s.resume_required=0
-               AND NOT EXISTS (SELECT 1 FROM worker_recovery_notices n WHERE n.attempt_id=w.attempt_id)
-             ORDER BY w.attempt_id LIMIT 16",
-            [bsqlite.OwnedVal.text(after.clone())],
-        )?
-        let cursor: Option<str> = .None
-        for ordinal in 0..rows.len() {
-            let mission = rn_text(rows, ordinal, 0u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            let build = rn_text(rows, ordinal, 1u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            let revision_raw = rn_i64(rows, ordinal, 2u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            if revision_raw < 0i64 || revision_raw > 4294967295i64 {
-                fail WorkerRecoveryError.StoreUnavailable
-            }
-            let slice_id = rn_text(rows, ordinal, 3u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            let project_id = rn_text(rows, ordinal, 4u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            let attempt_id = rn_text(rows, ordinal, 5u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            let worker_version = rn_i64(rows, ordinal, 6u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            let phase_version = rn_i64(rows, ordinal, 7u64) ?? fail WorkerRecoveryError.StoreUnavailable
-            cursor = .Some(attempt_id.clone())
-            let evidence = rn_evidence(
-                mut tx,
-                mission,
-                build,
-                revision_raw.to_u32(),
-                slice_id,
-                project_id,
-                attempt_id.clone(),
-            )?
-            if evidence is .Some(value) {
-                let notice_id = std.Uuid.text(std.Uuid.v4() ?? fail WorkerRecoveryError.StoreUnavailable)
-                let _ = tx.exec_params(
-                    "INSERT INTO worker_recovery_notices
-                        (notice_id,attempt_id,worker_version,phase_version,error_code,state)
-                     VALUES(?1,?2,?3,?4,?5,'queued') ON CONFLICT(attempt_id) DO NOTHING",
-                    [
-                        bsqlite.OwnedVal.text(notice_id),
-                        bsqlite.OwnedVal.text(attempt_id),
-                        bsqlite.OwnedVal.Int(worker_version),
-                        bsqlite.OwnedVal.Int(phase_version),
-                        bsqlite.OwnedVal.text(value.error_code),
-                    ],
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
+                let rows = tx.query_as<RnScanRow>(
+                    sql"SELECT b.mission_id AS mission_id, w.build_id AS build_id, b.revision AS revision,
+                            w.slice_id AS slice_id, w.project_id AS project_id, w.attempt_id AS attempt_id,
+                            w.version AS worker_version, s.version AS phase_version
+                     FROM lifecycle_current_workers x
+                     JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+                     JOIN lifecycle_state s USING(build_id)
+                     JOIN build_authorizations b USING(build_id)
+                     WHERE w.attempt_id>${after.clone()} AND w.state IN ('failed','needs_attention')
+                       AND w.error_code IN ('dirty_worktree','reply_too_large','protocol_error')
+                       AND s.phase='build' AND s.resume_required=0
+                       AND NOT EXISTS (SELECT 1 FROM worker_recovery_notices n WHERE n.attempt_id=w.attempt_id)
+                     ORDER BY w.attempt_id LIMIT 16",
                 )?
-            }
+                let cursor: Option<str> = .None
+                for row in rows.view_of() {
+                    let mission = row.mission_id.clone()
+                    let build = row.build_id.clone()
+                    let revision_raw = row.revision
+                    if revision_raw < 0i64 || revision_raw > 4294967295i64 {
+                        fail WorkerRecoveryError.StoreUnavailable
+                    }
+                    let slice_id = row.slice_id.clone()
+                    let project_id = row.project_id.clone()
+                    let attempt_id = row.attempt_id.clone()
+                    let worker_version = row.worker_version
+                    let phase_version = row.phase_version
+                    cursor = .Some(attempt_id.clone())
+                    let evidence_opt = rn_evidence(
+                        tx,
+                        mission,
+                        build,
+                        revision_raw.to_u32(),
+                        slice_id,
+                        project_id,
+                        attempt_id.clone(),
+                    )?
+                    if evidence_opt is .Some(value) {
+                        let notice_id = std.Uuid.text(std.Uuid.v4() ?? fail WorkerRecoveryError.StoreUnavailable)
+                        let error_code = value.error_code.clone()
+                        let _ = tx.exec(
+                            sql"INSERT INTO worker_recovery_notices
+                                (notice_id,attempt_id,worker_version,phase_version,error_code,state)
+                             VALUES($notice_id,${attempt_id.clone()},$worker_version,$phase_version,$error_code,'queued')
+                             ON CONFLICT(attempt_id) DO NOTHING",
+                        )?
+                    }
+                }
+                cursor
+            })?
         }
-        cursor
-    }) catch {
+    } catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
     result
@@ -140,36 +217,29 @@ pub fn worker_recovery_scan(
 pub fn worker_recovery_claim(
     db_path: str,
 ) -> Option<WorkerRecoveryClaim> needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
-        _ => fail WorkerRecoveryError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<WorkerRecoveryClaim> {
-        let rows = tx.query_params(
-            "SELECT n.notice_id FROM worker_recovery_notices n
-             JOIN lifecycle_worker_attempts w USING(attempt_id)
-             LEFT JOIN lifecycle_state s USING(build_id)
-             WHERE n.state='queued' AND coalesce(s.resume_required,0)=0 ORDER BY n.seq LIMIT 1",
-            [],
-        )?
-        if rows.is_empty() {
-            return .None
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Option<WorkerRecoveryClaim> {
+                let notice = tx.query_opt<RnNoticeIdRow>(
+                    sql"SELECT n.notice_id AS notice_id FROM worker_recovery_notices n
+                        JOIN lifecycle_worker_attempts w USING(attempt_id)
+                        LEFT JOIN lifecycle_state s USING(build_id)
+                        WHERE n.state='queued' AND coalesce(s.resume_required,0)=0 ORDER BY n.seq LIMIT 1",
+                )?
+                let .Some(notice_row) = notice else { return .None }
+                let notice_id = notice_row.notice_id.clone()
+                let current = rn_current(tx, notice_id.clone())?
+                let state = if current.is_some() { "dispatching".clone() } else { "stale".clone() }
+                let changed = tx.exec(
+                    sql"UPDATE worker_recovery_notices SET state=$state WHERE notice_id=${notice_id.clone()} AND state='queued'",
+                )?
+                if changed != 1i64 {
+                    fail WorkerRecoveryError.StoreUnavailable
+                }
+                current
+            })?
         }
-        let notice_id = rn_text(rows, 0u64, 0u64) ?? fail WorkerRecoveryError.StoreUnavailable
-        let current = rn_current(mut tx, notice_id.clone())?
-        let state = if current.is_some() { "dispatching".clone() } else { "stale".clone() }
-        let changed = tx.exec_params(
-            "UPDATE worker_recovery_notices SET state=?1 WHERE notice_id=?2 AND state='queued'",
-            [
-                bsqlite.OwnedVal.text(state),
-                bsqlite.OwnedVal.text(notice_id),
-            ],
-        )?
-        if changed != 1i64 {
-            fail WorkerRecoveryError.StoreUnavailable
-        }
-        current
-    }) catch {
+    } catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
     result
@@ -180,11 +250,11 @@ pub fn worker_recovery_claim(
 pub fn worker_recovery_restart(
     db_path: str,
 ) needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
-        _ => fail WorkerRecoveryError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let result = db.exec(WORKER_RECOVERY_PARK_DISPATCHES_SQL) catch {
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec(WORKER_RECOVERY_PARK_DISPATCHES_SQL, [])?
+        }
+    } catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
     let _ = result
@@ -199,23 +269,20 @@ pub fn worker_recovery_still_claimed(
     db_path: str,
     claim: WorkerRecoveryClaim,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
-        _ => fail WorkerRecoveryError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction(|mut tx: bsqlite.Database| -> bool {
-        let claimed = tx.query_params(
-            WORKER_RECOVERY_STILL_CLAIMED_SQL,
-            [
-                bsqlite.OwnedVal.text(claim.notice.clone()),
-                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
-            ],
-        )?
-        if claimed.is_empty() || rn_i64(claimed, 0u64, 0u64) != .Some(1i64) {
-            return false
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                let claimed = tx.scalar_opt<i64>(
+                    sql"SELECT EXISTS(SELECT 1 FROM worker_recovery_notices
+                        WHERE notice_id=${claim.notice.clone()} AND attempt_id=${claim.attempt_id.clone()} AND state='dispatching')",
+                )?
+                if claimed != .Some(1i64) {
+                    return false
+                }
+                rn_current(tx, claim.notice.clone())? == .Some(claim.clone())
+            })?
         }
-        rn_current(mut tx, claim.notice.clone())? == .Some(claim.clone())
-    }) catch {
+    } catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
     result
@@ -233,44 +300,37 @@ pub fn worker_recovery_publish(
     claim: WorkerRecoveryClaim,
     advice: Option<host_blood.toolkits.codemode.WorkerAssessmentAdvice>,
 ) needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
-        _ => fail WorkerRecoveryError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction_immediate(|mut tx: bsqlite.Database| {
-        let current = rn_current(mut tx, claim.notice.clone())?
-        let canonical: Option<str> = .None
-        match advice.clone() {
-            .Some(value) => canonical = rn_canonical_advice(value),
-            .None => (),
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let current = rn_current(tx, claim.notice.clone())?
+                let canonical: Option<str> = .None
+                match advice.clone() {
+                    .Some(value) => canonical = rn_canonical_advice(value),
+                    .None => (),
+                }
+                let state: str = "stale".clone()
+                let raw: Option<str> = .None
+                if current == .Some(claim.clone()) {
+                    match canonical {
+                        .Some(value) => {
+                            state = "ready".clone()
+                            raw = .Some(value)
+                        },
+                        .None => state = "unavailable".clone(),
+                    }
+                }
+                let advice_value = host_blood.db.sql_opt_text(raw)
+                let changed = tx.exec(
+                    sql"UPDATE worker_recovery_notices SET state=$state, advice_json=$advice_value
+                        WHERE notice_id=${claim.notice.clone()} AND state='dispatching'",
+                )?
+                if changed != 1i64 {
+                    fail WorkerRecoveryError.StoreUnavailable
+                }
+            })?
         }
-        let state: str = "stale".clone()
-        let raw: Option<str> = .None
-        if current == .Some(claim.clone()) {
-            match canonical {
-                .Some(value) => {
-                    state = "ready".clone()
-                    raw = .Some(value)
-                },
-                .None => state = "unavailable".clone(),
-            }
-        }
-        let advice_value = match raw {
-            .Some(value) => bsqlite.OwnedVal.text(value),
-            .None => bsqlite.OwnedVal.Null,
-        }
-        let changed = tx.exec_params(
-            WORKER_RECOVERY_PUBLISH_SQL,
-            [
-                bsqlite.OwnedVal.text(state),
-                advice_value,
-                bsqlite.OwnedVal.text(claim.notice.clone()),
-            ],
-        )?
-        if changed != 1i64 {
-            fail WorkerRecoveryError.StoreUnavailable
-        }
-    }) catch {
+    } catch {
         _ => fail WorkerRecoveryError.StoreUnavailable,
     }
     let _ = result
@@ -299,76 +359,73 @@ priv fn rn_canonical_advice(
 /// phase, the owner evidence must still be authorized, and the full run output
 /// is bound through its digest without being retained.
 priv fn rn_current(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     notice: str,
-) -> Option<WorkerRecoveryClaim> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<WorkerRecoveryClaim> needs { sql.Db } fails { sql.Error } {
     if !rn_canonical_uuid(notice.clone()) {
         return .None
     }
-    let rows = tx.query_params(
-        "SELECT b.mission_id,w.build_id,b.revision,w.slice_id,w.project_id,w.attempt_id,
-                n.worker_version,n.phase_version,r.operation_id,w.state,r.dispatch,
-                a.base_commit,a.branch,a.path,a.directory_id,r.process_group,w.permission_mode,s.round
+    let saved = tx.query_opt<RnCurrentRow>(
+        sql"SELECT b.mission_id AS mission_id, w.build_id AS build_id, b.revision AS revision,
+                w.slice_id AS slice_id, w.project_id AS project_id, w.attempt_id AS attempt_id,
+                n.worker_version AS worker_version, n.phase_version AS phase_version,
+                r.operation_id AS operation_id, w.state AS state, r.dispatch AS dispatch,
+                a.base_commit AS base_commit, a.branch AS branch, a.path AS path,
+                a.directory_id AS directory_id, r.process_group AS process_group,
+                w.permission_mode AS permission_mode, s.round AS round
          FROM worker_recovery_notices n
          JOIN lifecycle_worker_attempts w USING(attempt_id)
          JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id)
          JOIN build_authorizations b USING(build_id)
          JOIN lifecycle_state s USING(build_id)
          JOIN worker_runs r USING(attempt_id)
-         WHERE n.notice_id=?1 AND n.worker_version=w.version AND n.phase_version=s.version
+         WHERE n.notice_id=${notice.clone()} AND n.worker_version=w.version AND n.phase_version=s.version
            AND n.error_code=w.error_code AND r.generation=w.version-1",
-        [bsqlite.OwnedVal.text(notice)],
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    let mission_id = rn_text(rows, 0u64, 0u64) ?? return .None
-    let build_id = rn_text(rows, 0u64, 1u64) ?? return .None
-    let revision_raw = rn_i64(rows, 0u64, 2u64) ?? return .None
+    let .Some(row) = saved else { return .None }
+    let mission_id = row.mission_id.clone()
+    let build_id = row.build_id.clone()
+    let revision_raw = row.revision
     if revision_raw < 0i64 || revision_raw > 4294967295i64 {
         return .None
     }
     let spec_revision = revision_raw.to_u32()
-    let slice_id = rn_text(rows, 0u64, 3u64) ?? return .None
-    let project_id = rn_text(rows, 0u64, 4u64) ?? return .None
-    let attempt_id = rn_text(rows, 0u64, 5u64) ?? return .None
-    let worker_version = rn_i64(rows, 0u64, 6u64) ?? return .None
-    let phase_version = rn_i64(rows, 0u64, 7u64) ?? return .None
-    let operation = rn_text(rows, 0u64, 8u64) ?? return .None
-    let state = rn_text(rows, 0u64, 9u64) ?? return .None
-    let dispatch = rn_text(rows, 0u64, 10u64) ?? return .None
-    let base_commit = rn_text(rows, 0u64, 11u64) ?? return .None
-    let branch = rn_text(rows, 0u64, 12u64) ?? return .None
-    let path = rn_text(rows, 0u64, 13u64) ?? return .None
-    let directory_id = rn_text(rows, 0u64, 14u64) ?? return .None
-    let process_group = rn_optional_i64(rows, 0u64, 15u64)
-    let mode = rn_text(rows, 0u64, 16u64) ?? return .None
-    let round_raw = rn_i64(rows, 0u64, 17u64) ?? return .None
+    let slice_id = row.slice_id.clone()
+    let project_id = row.project_id.clone()
+    let attempt_id = row.attempt_id.clone()
+    let worker_version = row.worker_version
+    let phase_version = row.phase_version
+    let operation = row.operation_id.clone()
+    let state = row.state.clone()
+    let dispatch = row.dispatch.clone()
+    let base_commit = row.base_commit.clone()
+    let branch = row.branch.clone()
+    let path = row.path.clone()
+    let directory_id = row.directory_id.clone()
+    let process_group = row.process_group.clone()
+    let mode = row.permission_mode.clone()
+    let round_raw = row.round
     if round_raw < 0i64 || round_raw > 4294967295i64 {
         return .None
     }
-    let .Some(evidence) = rn_evidence(
-        mut tx,
+    let evidence_opt = rn_evidence(
+        tx,
         mission_id.clone(),
         build_id.clone(),
         spec_revision,
         slice_id.clone(),
         project_id.clone(),
         attempt_id.clone(),
-    )? else { return .None }
-    let .Some(selection) = rn_selection(mut tx, mission_id.clone())? else { return .None }
-    let digest_rows = tx.query_params(
-        WORKER_RECOVERY_OUTPUT_DIGEST_SQL,
-        [
-            bsqlite.OwnedVal.text(operation.clone()),
-            bsqlite.OwnedVal.text(attempt_id.clone()),
-        ],
     )?
-    if digest_rows.is_empty() {
-        return .None
-    }
-    let digest_cell = digest_rows.cell(0u64, 0u64) ?? return .None
-    let output = digest_cell.as_blob() ?? return .None
+    let .Some(evidence) = evidence_opt else { return .None }
+    let selection_opt = rn_selection(tx, mission_id.clone())?
+    let .Some(selection) = selection_opt else { return .None }
+    let digest = tx.query_opt<RnDigestRow>(
+        sql"SELECT CAST(output AS BLOB) AS output FROM worker_runs
+            WHERE operation_id=${operation.clone()} AND attempt_id=${attempt_id.clone()}",
+    )?
+    let .Some(digest_row) = digest else { return .None }
+    let .Some(output) = digest_row.output else { return .None }
     .Some(WorkerRecoveryClaim {
         notice: notice.clone(),
         mission_id: mission_id,
@@ -389,24 +446,20 @@ priv fn rn_current(
         process_group: process_group,
         mode: mode,
         round: round_raw.to_u32(),
-        output_digest: rn_sha256_hex(output),
+        output_digest: rn_sha256_hex(output.view_of()),
         selection: selection,
         evidence: evidence,
     })
 }
 
 priv fn rn_selection(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
-) -> Option<host_blood.agents.Selection> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = tx.query_params(
-        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission)],
+) -> Option<host_blood.agents.Selection> needs { sql.Db } fails { sql.Error } {
+    let raw = tx.scalar_opt<str>(
+        sql"SELECT selection_json FROM mission_approvals WHERE mission_id=${mission.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    let raw = rn_text(rows, 0u64, 0u64) ?? return .None
+    let .Some(raw) = raw else { return .None }
     let selection = std.json.decode<host_blood.agents.Selection>(raw) ?? return .None
     .Some(selection)
 }
@@ -443,35 +496,33 @@ priv struct RnLocation {
 }
 
 priv fn rn_evidence(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
     build: str,
     spec_revision: u32,
     slice_id: str,
     project_id: str,
     attempt_id: str,
-) -> Option<WorkerRecoveryEvidence> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<WorkerRecoveryEvidence> needs { sql.Db } fails { sql.Error } {
     if !rn_canonical_uuid(attempt_id.clone()) {
         return .None
     }
-    if !rn_authorized(mut tx, mission.clone(), build.clone(), spec_revision)? {
+    if !rn_authorized(tx, mission.clone(), build.clone(), spec_revision)? {
         return .None
     }
-    let graph_rows = tx.query_params(
-        "SELECT b.build_id,g.state,g.graph FROM mission_approvals a
-         JOIN build_authorizations b USING(mission_id)
-         LEFT JOIN slice_generations g USING(build_id) WHERE a.mission_id=?1",
-        [bsqlite.OwnedVal.text(mission.clone())],
+    let graph_rows = tx.query_as<RnGraphRow>(
+        sql"SELECT b.build_id AS build_id, g.state AS state, g.graph AS graph
+            FROM mission_approvals a
+            JOIN build_authorizations b USING(mission_id)
+            LEFT JOIN slice_generations g USING(build_id) WHERE a.mission_id=${mission.clone()}",
     )?
-    if graph_rows.is_empty() {
-        return .None
-    }
-    let graph_build = rn_text(graph_rows, 0u64, 0u64) ?? return .None
+    let .Some(graph_row) = graph_rows.get_cloned(0u64) else { return .None }
+    let graph_build = graph_row.build_id.clone()
     if graph_build != build {
         return .None
     }
-    let state = rn_text(graph_rows, 0u64, 1u64) ?? return .None
-    let graph_raw = rn_text(graph_rows, 0u64, 2u64) ?? return .None
+    let .Some(state) = graph_row.state.clone() else { return .None }
+    let .Some(graph_raw) = graph_row.graph.clone() else { return .None }
     if state != "ready" {
         return .None
     }
@@ -496,31 +547,29 @@ priv fn rn_evidence(
         if !rn_plain(dependency.clone()) {
             return .None
         }
-        let done = tx.query_params(
-            "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
-             JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
-             JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
-             WHERE build_id=?1 AND slice_id=?2 AND state='completed')",
-            [
-                bsqlite.OwnedVal.text(build.clone()),
-                bsqlite.OwnedVal.text(dependency.clone()),
-            ],
+        let done = tx.scalar_opt<i64>(
+            sql"SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+                JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
+                JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+                WHERE build_id=${build.clone()} AND slice_id=${dependency.clone()} AND state='completed')",
         )?
-        if done.is_empty() || rn_i64(done, 0u64, 0u64) != .Some(1i64) {
+        if done != .Some(1i64) {
             return .None
         }
     }
 
-    let rows = tx.query_params(
-        "SELECT w.error_code,k.selection_json,r.operation_id,r.generation,
-                CASE WHEN r.dispatch='dispatched' THEN r.output ELSE '' END
+    let rows = tx.query_opt<RnEvidenceRow>(
+        sql"SELECT w.error_code AS error_code, k.selection_json AS selection_json,
+                r.operation_id AS operation_id, r.generation AS generation,
+                CASE WHEN r.dispatch='dispatched' THEN r.output ELSE '' END AS output
          FROM lifecycle_worker_attempts w
          JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
          JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
          JOIN lifecycle_state s USING(build_id)
          JOIN worker_control k USING(attempt_id)
          JOIN worker_runs r USING(attempt_id)
-         WHERE w.build_id=?1 AND w.slice_id=?2 AND w.attempt_id=?3 AND w.project_id=?4
+         WHERE w.build_id=${build.clone()} AND w.slice_id=${slice_id.clone()}
+           AND w.attempt_id=${attempt_id.clone()} AND w.project_id=${project_id.clone()}
            AND w.state IN ('failed','needs_attention') AND a.state='prepared'
            AND w.error_code IN ('dirty_worktree','reply_too_large','protocol_error')
            AND r.error_code=w.error_code AND r.generation=w.version-1 AND r.reaped=1
@@ -528,103 +577,72 @@ priv fn rn_evidence(
                 OR (r.dispatch='not_dispatched' AND k.safe=1 AND r.output=''))
            AND s.phase='build' AND s.resume_required=0 AND s.blocker IS NULL AND s.review_id IS NULL
            AND k.intent IS NULL AND k.checkpoint IS NULL AND k.permission_id IS NULL",
-        [
-            bsqlite.OwnedVal.text(build.clone()),
-            bsqlite.OwnedVal.text(slice_id.clone()),
-            bsqlite.OwnedVal.text(attempt_id.clone()),
-            bsqlite.OwnedVal.text(project_id),
-        ],
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    let error_code = rn_text(rows, 0u64, 0u64) ?? return .None
+    let .Some(row) = rows else { return .None }
+    let error_code = row.error_code.clone()
     if !worker_recovery_error_eligible(error_code.clone()) {
         return .None
     }
-    let frozen = rn_text(rows, 0u64, 1u64) ?? return .None
-    let operation = rn_text(rows, 0u64, 2u64) ?? return .None
-    let generation = rn_i64(rows, 0u64, 3u64) ?? return .None
-    let output = rn_text(rows, 0u64, 4u64) ?? return .None
+    let frozen = row.selection_json.clone()
+    let operation = row.operation_id.clone()
+    let generation = row.generation
+    let output = row.output.clone()
     if !rn_canonical_uuid(operation.clone()) {
         return .None
     }
-    let newer = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM worker_runs z WHERE z.attempt_id=?1
-           AND (z.generation>?2 OR z.reaped=0 OR z.dispatch='unknown'))",
-        [
-            bsqlite.OwnedVal.text(attempt_id.clone()),
-            bsqlite.OwnedVal.Int(generation),
-        ],
+    let newer = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM worker_runs z WHERE z.attempt_id=${attempt_id.clone()}
+            AND (z.generation>$generation OR z.reaped=0 OR z.dispatch='unknown'))",
     )?
-    if rn_i64(newer, 0u64, 0u64) != .Some(0i64) {
+    if newer != .Some(0i64) {
         return .None
     }
-    let completed = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_completed_attempts c WHERE c.attempt_id=?1)",
-        [bsqlite.OwnedVal.text(attempt_id.clone())],
+    let completed = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM lifecycle_completed_attempts c WHERE c.attempt_id=${attempt_id.clone()})",
     )?
-    if rn_i64(completed, 0u64, 0u64) != .Some(0i64) {
+    if completed != .Some(0i64) {
         return .None
     }
-    let integrated = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=?1 AND i.slice_id=?2)",
-        [
-            bsqlite.OwnedVal.text(build.clone()),
-            bsqlite.OwnedVal.text(slice_id.clone()),
-        ],
+    let integrated = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=${build.clone()} AND i.slice_id=${slice_id.clone()})",
     )?
-    if rn_i64(integrated, 0u64, 0u64) != .Some(0i64) {
+    if integrated != .Some(0i64) {
         return .None
     }
-    let permission = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM worker_permissions p WHERE p.attempt_id=?1
-           AND (p.decision IS NULL OR p.applied_by IS NULL OR p.applied_by=?2))",
-        [
-            bsqlite.OwnedVal.text(attempt_id.clone()),
-            bsqlite.OwnedVal.text(operation.clone()),
-        ],
+    let permission = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM worker_permissions p WHERE p.attempt_id=${attempt_id.clone()}
+            AND (p.decision IS NULL OR p.applied_by IS NULL OR p.applied_by=${operation.clone()}))",
     )?
-    if rn_i64(permission, 0u64, 0u64) != .Some(0i64) {
+    if permission != .Some(0i64) {
         return .None
     }
-    let unclaimed = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
-           WHERE p.attempt_id=?1 AND p.disposition!='claimed')",
-        [bsqlite.OwnedVal.text(attempt_id.clone())],
+    let unclaimed = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+            WHERE p.attempt_id=${attempt_id.clone()} AND p.disposition!='claimed')",
     )?
-    if rn_i64(unclaimed, 0u64, 0u64) != .Some(0i64) {
+    if unclaimed != .Some(0i64) {
         return .None
     }
-    let missing_receipt = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
-           LEFT JOIN worker_action_receipts t USING(permission_id,attempt_id,operation_id)
-           WHERE p.attempt_id=?1 AND t.decision IS NULL)",
-        [bsqlite.OwnedVal.text(attempt_id.clone())],
+    let missing_receipt = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+            LEFT JOIN worker_action_receipts t USING(permission_id,attempt_id,operation_id)
+            WHERE p.attempt_id=${attempt_id.clone()} AND t.decision IS NULL)",
     )?
-    if rn_i64(missing_receipt, 0u64, 0u64) != .Some(0i64) {
+    if missing_receipt != .Some(0i64) {
         return .None
     }
-    let allowed_receipt = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
-           JOIN worker_action_receipts t USING(permission_id,attempt_id,operation_id)
-           WHERE p.attempt_id=?1 AND p.operation_id=?2 AND t.decision='allow')",
-        [
-            bsqlite.OwnedVal.text(attempt_id.clone()),
-            bsqlite.OwnedVal.text(operation.clone()),
-        ],
+    let allowed_receipt = tx.scalar_opt<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+            JOIN worker_action_receipts t USING(permission_id,attempt_id,operation_id)
+            WHERE p.attempt_id=${attempt_id.clone()} AND p.operation_id=${operation.clone()} AND t.decision='allow')",
     )?
-    if rn_i64(allowed_receipt, 0u64, 0u64) != .Some(0i64) {
+    if allowed_receipt != .Some(0i64) {
         return .None
     }
-    let approved_rows = tx.query_params(
-        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission.clone())],
+    let approved_raw = tx.scalar_opt<str>(
+        sql"SELECT selection_json FROM mission_approvals WHERE mission_id=${mission.clone()}",
     )?
-    if approved_rows.is_empty() {
-        return .None
-    }
-    let approved_raw = rn_text(approved_rows, 0u64, 0u64) ?? return .None
+    let .Some(approved_raw) = approved_raw else { return .None }
     let leader = std.json.decode<host_blood.agents.Selection>(approved_raw.clone()) ?? return .None
     if declaration.worker.is_none() && frozen != approved_raw {
         return .None
@@ -678,58 +696,54 @@ priv fn rn_sha256_hex(bytes: [u8]) -> str {
 }
 
 priv fn rn_authorized(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
     build: str,
     spec_revision: u32,
-) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> bool needs { sql.Db } fails { sql.Error } {
     if !rn_canonical_uuid(mission.clone()) || !rn_canonical_uuid(build.clone()) {
         return false
     }
-    let ledger = tx.query_params(
-        "SELECT b.mission_id,b.revision,b.specification FROM build_authorizations b
-         JOIN mission_delivery_gate d USING(mission_id,build_id)
-         WHERE b.build_id=?1 AND b.state='ready' AND d.approved_revision=b.revision
-           AND d.spec_revision=b.revision
-           AND NOT EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=b.build_id AND m.state!='ready')
-           AND (SELECT count(*) FROM build_members m WHERE m.build_id=b.build_id) =
-               (SELECT count(*) FROM mission_members m WHERE m.mission_id=b.mission_id)",
-        [bsqlite.OwnedVal.text(build.clone())],
+    let ledger = tx.query_opt<RnLedgerRow>(
+        sql"SELECT b.mission_id AS mission_id, b.revision AS revision, b.specification AS specification
+            FROM build_authorizations b
+            JOIN mission_delivery_gate d USING(mission_id,build_id)
+            WHERE b.build_id=${build.clone()} AND b.state='ready' AND d.approved_revision=b.revision
+              AND d.spec_revision=b.revision
+              AND NOT EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=b.build_id AND m.state!='ready')
+              AND (SELECT count(*) FROM build_members m WHERE m.build_id=b.build_id) =
+                  (SELECT count(*) FROM mission_members m WHERE m.mission_id=b.mission_id)",
     )?
-    if ledger.is_empty() {
-        return false
-    }
-    let ledger_mission = rn_text(ledger, 0u64, 0u64) ?? return false
-    let revision_raw = rn_i64(ledger, 0u64, 1u64) ?? return false
+    let .Some(ledger_row) = ledger else { return false }
+    let ledger_mission = ledger_row.mission_id.clone()
+    let revision_raw = ledger_row.revision
     if revision_raw < 0i64 || revision_raw > 4294967295i64 {
         return false
     }
-    let specification = rn_text(ledger, 0u64, 2u64) ?? return false
+    let specification = ledger_row.specification.clone()
     if ledger_mission != mission || revision_raw.to_u32() != spec_revision {
         return false
     }
-    let members = tx.query_params(
-        "SELECT m.project_id,m.base_branch,m.base_commit,m.branch,m.location,m.path,m.directory_id,
-                a.project_id IS NOT NULL
-         FROM build_members m LEFT JOIN mission_members a ON a.mission_id=?1 AND a.project_id=m.project_id
-         WHERE m.build_id=?2 ORDER BY m.project_id",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.text(build.clone()),
-        ],
+    let members = tx.query_as<RnMemberRow>(
+        sql"SELECT m.project_id AS project_id, m.base_branch AS base_branch, m.base_commit AS base_commit,
+                m.branch AS branch, m.location AS location, m.path AS path, m.directory_id AS directory_id,
+                a.project_id IS NOT NULL AS present
+            FROM build_members m
+            LEFT JOIN mission_members a ON a.mission_id=${mission.clone()} AND a.project_id=m.project_id
+            WHERE m.build_id=${build.clone()} ORDER BY m.project_id",
     )?
     if members.is_empty() || members.len() > 8u64 {
         return false
     }
-    for i in 0..members.len() {
-        let id = rn_text(members, i, 0u64) ?? return false
-        let base_branch = rn_text(members, i, 1u64) ?? return false
-        let base_commit = rn_text(members, i, 2u64) ?? return false
-        let branch = rn_text(members, i, 3u64) ?? return false
-        let location = rn_text(members, i, 4u64) ?? return false
-        let path = rn_text(members, i, 5u64) ?? return false
-        let directory = rn_text(members, i, 6u64) ?? return false
-        let present = rn_i64(members, i, 7u64) ?? return false
+    for member in members.view_of() {
+        let id = member.project_id.clone()
+        let base_branch = member.base_branch.clone()
+        let base_commit = member.base_commit.clone()
+        let branch = member.branch.clone()
+        let location = member.location.clone()
+        let path = member.path.clone()
+        let directory = member.directory_id.clone()
+        let present = member.present
         if present == 0i64 {
             return false
         }
@@ -742,20 +756,15 @@ priv fn rn_authorized(
         if location.len() == 0u64 || path.len() == 0u64 || directory.len() == 0u64 {
             return false
         }
-        let project_rows = tx.query_params(
-            "SELECT m.project_json,p.root_path,p.common_dir FROM mission_members m
-             JOIN projects p USING(project_id) WHERE m.mission_id=?1 AND m.project_id=?2",
-            [
-                bsqlite.OwnedVal.text(mission.clone()),
-                bsqlite.OwnedVal.text(id.clone()),
-            ],
+        let project_rows = tx.query_opt<RnProjectRow>(
+            sql"SELECT m.project_json AS project_json, p.root_path AS root_path, p.common_dir AS common_dir
+                FROM mission_members m JOIN projects p USING(project_id)
+                WHERE m.mission_id=${mission.clone()} AND m.project_id=${id.clone()}",
         )?
-        if project_rows.is_empty() {
-            return false
-        }
-        let project_raw = rn_text(project_rows, 0u64, 0u64) ?? return false
-        let root = rn_text(project_rows, 0u64, 1u64) ?? return false
-        let common = rn_text(project_rows, 0u64, 2u64) ?? return false
+        let .Some(project_row) = project_rows else { return false }
+        let project_raw = project_row.project_json.clone()
+        let root = project_row.root_path.clone()
+        let common = project_row.common_dir.clone()
         let project = std.json.decode<RnProjectJson>(project_raw) ?? return false
         let parsed_location = std.json.decode<RnLocation>(location) ?? return false
         if project.project_id != id || project.base_branch != base_branch {
@@ -765,21 +774,17 @@ priv fn rn_authorized(
             return false
         }
     }
-    let spec_rows = tx.query_params(
-        "SELECT r.origin,r.source_turn_id,r.content FROM specify_revisions r
-         JOIN specify_approvals p USING(mission_id,revision)
-         WHERE r.mission_id=?1 AND r.revision=?2",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.Int(spec_revision.to_i64()),
-        ],
+    let revision_i64 = spec_revision.to_i64()
+    let spec_rows = tx.query_opt<RnSpecRow>(
+        sql"SELECT r.origin AS origin, r.source_turn_id AS source_turn_id, r.content AS content
+            FROM specify_revisions r
+            JOIN specify_approvals p USING(mission_id,revision)
+            WHERE r.mission_id=${mission.clone()} AND r.revision=$revision_i64",
     )?
-    if spec_rows.is_empty() {
-        return false
-    }
-    let origin = rn_text(spec_rows, 0u64, 0u64) ?? return false
-    let source_turn = rn_optional_text(spec_rows, 0u64, 1u64)
-    let content_raw = rn_text(spec_rows, 0u64, 2u64) ?? return false
+    let .Some(spec_row) = spec_rows else { return false }
+    let origin = spec_row.origin.clone()
+    let source_turn = spec_row.source_turn_id.clone()
+    let content_raw = spec_row.content.clone()
     let specification_value = std.json.decode<host_blood.missions.specify.ReferenceRevision>(specification) ?? return false
     if specification_value.mission_id != mission {
         return false
@@ -1060,34 +1065,4 @@ priv fn rn_canonical_uuid(value: str) -> bool {
         }
     }
     true
-}
-
-// --- Cells ------------------------------------------------------------------
-
-priv fn rn_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
-}
-
-priv fn rn_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    if cell.is_null() {
-        return .None
-    }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
-}
-
-priv fn rn_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    cell.as_i64()
-}
-
-priv fn rn_optional_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    if cell.is_null() {
-        return .None
-    }
-    cell.as_i64()
 }

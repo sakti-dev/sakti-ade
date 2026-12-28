@@ -100,22 +100,23 @@ priv fn durable_db_error(error: bsqlite.Error) -> DurabilityError {
     if error is .Constraint { .InvalidRequest } else { .Unavailable }
 }
 
-/// Reopen the prepared Host database through the shared WAL retry policy.
-priv fn durable_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { DurabilityError } {
-    host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .Unavailable,
+priv fn durable_sql_error(error: sql.Error) -> DurabilityError {
+    if error is .UniqueViolation || error is .ForeignKeyViolation || error is .Constraint {
+        .InvalidRequest
+    } else {
+        .Unavailable
     }
 }
 
 /// A restarted Host cannot know whether an unsettled Assessment turn ran.
 /// Keep its evidence and reserve resumability for proven interruption.
 pub fn recover_assessment_attempts(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
-    let db = durable_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("UPDATE assessment_attempts SET state='unknown' WHERE state IN ('reserved','running')") catch {
-        error => fail durable_db_error(error),
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql"UPDATE assessment_attempts SET state='unknown' WHERE state IN ('reserved','running')".exec()?
+        }
+    } catch {
+        error => fail durable_sql_error(error),
     }
 }
 
@@ -130,39 +131,29 @@ pub fn admit_durable_run(
     let started = durable_int(started_ms)?
     let line_count = durable_int(code.lines().len())?
     let scope = scope_key(owner.scope)
-    let db = durable_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
-        let rows = tx.query_params(
-            DURABLE_RUN_NEXT_ORDINAL_SQL,
-            [
-                bsqlite.OwnedVal.text(scope),
-                bsqlite.OwnedVal.text(owner.turn_id),
-            ],
-        ) catch { error => fail durable_db_error(error) }
-        if rows.is_empty() { fail .Unavailable }
-        let cell = rows.cell(0u64, 0u64) ?? fail .Unavailable
-        let next = cell.as_i64() ?? fail .Unavailable
-        if next < 1i64 { fail .Unavailable }
-        let _ = tx.exec_params(
-            DURABLE_RUN_INSERT_SQL,
-            [
-                bsqlite.OwnedVal.text(owner.script_id),
-                bsqlite.OwnedVal.text(scope),
-                bsqlite.OwnedVal.text(owner.conversation_id),
-                bsqlite.OwnedVal.text(owner.turn_id),
-                bsqlite.OwnedVal.Int(next),
-                bsqlite.OwnedVal.text(code),
-                bsqlite.OwnedVal.Int(line_count),
-                bsqlite.OwnedVal.Int(started),
-            ],
-        ) catch { error => fail durable_db_error(error) }
-        next.to_u64()
-    }) catch {
+    let next = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> u64 {
+                let next = tx.scalar<i64>(
+                    sql"SELECT COALESCE(MAX(ordinal), 0) + 1
+                        FROM codemode_runs WHERE scope=${scope.clone()} AND turn_id=${owner.turn_id.clone()}",
+                )?
+                if next < 1i64 { fail DurabilityError.Unavailable }
+                let _ = tx.exec(
+                    sql"INSERT INTO codemode_runs
+                        (script_id, scope, conversation_id, turn_id, ordinal, code, line_count, status, started_ms)
+                        VALUES (${owner.script_id.clone()}, ${scope.clone()}, ${owner.conversation_id.clone()},
+                                ${owner.turn_id.clone()}, ${next}, ${code.clone()}, ${line_count}, 'running', ${started})",
+                )?
+                next.to_u64()
+            })?
+        }
+    } catch {
         DurabilityError.InvalidRequest => fail .InvalidRequest,
         DurabilityError.LimitExceeded => fail .LimitExceeded,
         _ => fail .Unavailable,
     }
+    next
 }
 
 /// Settle one running receipt owned by `owner`. Runs inside the caller's
@@ -203,26 +194,34 @@ pub fn interrupt_durable_runs(
     ended_ms: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
     let ended = durable_int(ended_ms)?
-    let db = durable_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
-        let approvals = tx.query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_pending_approvals'",
-        ) catch { _ => fail .Unavailable }
-        let sql = if approvals.is_empty() {
-            DURABLE_RUN_INTERRUPT_SQL
-        } else {
-            DURABLE_RUN_INTERRUPT_WITH_APPROVALS_SQL
+    let changed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                let approvals = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_pending_approvals'",
+                )?
+                if approvals is .None {
+                    tx.exec(
+                        sql"UPDATE codemode_runs
+                            SET status = 'interrupted', ended_ms = MAX(started_ms, ${ended}), paused_line = NULL
+                            WHERE status = 'running'",
+                    )?
+                } else {
+                    tx.exec(
+                        sql"UPDATE codemode_runs
+                            SET status = 'interrupted', ended_ms = MAX(started_ms, ${ended}),
+                                paused_line = CASE WHEN EXISTS(
+                                    SELECT 1 FROM codemode_pending_approvals p
+                                    WHERE p.script_id = codemode_runs.script_id AND p.status = 'pending'
+                                ) THEN paused_line ELSE NULL END
+                            WHERE status = 'running'",
+                    )?
+                }
+            })?
         }
-        let changed = tx.exec_params(
-            sql,
-            [bsqlite.OwnedVal.Int(ended)],
-        ) catch { _ => fail .Unavailable }
-        if changed < 0i64 { fail .Unavailable }
-        changed.to_u64()
-    }) catch {
-        DurabilityError.LimitExceeded => fail .LimitExceeded,
-        DurabilityError.InvalidRequest => fail .InvalidRequest,
+    } catch {
         _ => fail .Unavailable,
     }
+    if changed < 0i64 { fail .Unavailable }
+    changed.to_u64()
 }

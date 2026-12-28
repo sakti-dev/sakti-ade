@@ -1,5 +1,10 @@
 namespace host_blood
 
+@derive(sql.Row)
+priv struct RegisteredRootRow {
+    pub root_path: str,
+}
+
 priv fn worker_scan_tool_names() -> Vec<str> {
     ["read", "ls", "find", "grep"]
 }
@@ -50,14 +55,22 @@ pub fn external_workspace_read(path: str, data_root: str, call: host_blood.toolk
 priv fn registered_external_roots(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails {
     host_blood.missions.delivery.Error,
 } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT root_path FROM projects UNION SELECT common_dir FROM projects")
-        ?? fail .StoreUnavailable
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .StoreUnavailable }
+    let fetched = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<RegisteredRootRow>(
+                "SELECT root_path FROM projects UNION SELECT common_dir FROM projects",
+                [],
+            )?
+        }
+    }
+    let rows = match fetched {
+        .Ok(rows) => rows,
+        .Err(_) => fail .StoreUnavailable,
+    }
     let roots: Vec<str> = []
-    for row in 0u64..rows.len() {
-        let path = (rows.cell(row, 0u64) ?? fail .StoreUnavailable).as_str() ?? fail .StoreUnavailable
-        roots.push(path.clone())
+    for row in rows.view_of() {
+        roots.push(row.root_path.clone())
     }
     roots
 }

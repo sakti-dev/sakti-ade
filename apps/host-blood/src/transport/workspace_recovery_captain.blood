@@ -146,40 +146,59 @@ priv const CAPTAIN_EFFECTS_SQL: str =
        OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='plan'
             AND turn_id IN (?1,(SELECT attempt_id FROM captain_attempts WHERE logical_id=?1)))"
 
-priv fn cp_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { WorkspaceRecoveryError } {
-    let db = try {
-        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-    } catch {
-        _ => fail .Store,
+priv fn cp_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
     }
-    db.set_busy_timeout(std.time.millis(500))
-    db
+}
+
+priv fn cp_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn cp_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
 }
 
 priv fn cp_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = cp_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
-    text.clone()
+    text.to_owned()
 }
 
 priv fn cp_optional_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
+    rows: sql.Rows, row: u64, column: u64,
 ) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(cell) = cp_val_at(rows, row, column) else { fail .Store }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.clone())
+    .Some(text.to_owned())
 }
 
-priv fn cp_flag(rows: bsqlite.RowSet) -> bool fails { WorkspaceRecoveryError } {
+priv fn cp_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let .Some(cell) = cp_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
+}
+
+priv fn cp_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = cp_val_at(rows, row, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.to_owned())
+}
+
+priv fn cp_opt_i64(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = cp_val_at(rows, row, column) else { return .None }
+    cell.as_i64()
 }
 
 /// Canonical lowercase UUIDv4, matching Rust's Captain attempt check.
@@ -192,43 +211,43 @@ priv fn cp_uuid(value: str) -> bool {
     true
 }
 
-priv fn cp_candidate(mut db: bsqlite.Database) -> Option<(str, str)> needs {
-    std.sys.Fs,
+priv fn cp_candidate(tx: sql.Tx) -> Option<(str, str)> needs {
+    sql.Db,
 } fails { WorkspaceRecoveryError } {
-    let rows = db.query(CAPTAIN_CANDIDATE_SQL) catch { _ => fail .Store }
+    let rows = cp_rows_tx(tx, CAPTAIN_CANDIDATE_SQL, []) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
     let logical = cp_text_cell(rows, 0u64, 0u64)?
     let attempt = cp_text_cell(rows, 0u64, 1u64)?
     .Some((logical, attempt))
 }
 
-priv fn cp_mission(mut db: bsqlite.Database) -> str needs {
-    std.sys.Fs,
+priv fn cp_mission(tx: sql.Tx) -> str needs {
+    sql.Db,
 } fails { WorkspaceRecoveryError } {
-    let rows = db.query("SELECT mission_id FROM captain_identity WHERE singleton=1") catch {
+    let rows = cp_rows_tx(tx, "SELECT mission_id FROM captain_identity WHERE singleton=1", []) catch {
         _ => fail .Store,
     }
     if rows.is_empty() { fail .Store }
     cp_text_cell(rows, 0u64, 0u64)?
 }
 
-priv fn cp_effects(mut db: bsqlite.Database, logical: str) -> bool needs {
-    std.sys.Fs,
+priv fn cp_effects(tx: sql.Tx, logical: str) -> bool needs {
+    sql.Db,
 } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(CAPTAIN_EFFECTS_SQL, [
-        bsqlite.OwnedVal.text(logical),
+    let rows = cp_rows_tx(tx, CAPTAIN_EFFECTS_SQL, [
+        sql.text(logical),
     ]) catch { _ => fail .Store }
     cp_flag(rows)?
 }
 
 /// Role-specific blocker evaluation in Rust's exact precedence order.
 priv fn cp_blocker(
-    mut db: bsqlite.Database, path: str, logical: str,
+    tx: sql.Tx, path: str, logical: str,
 ) -> Option<str> needs {
-    std.sys.Fs, CaptainRecoveryAuthority,
+    sql.Db, std.sys.Fs, CaptainRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let rows = db.query_params(CAPTAIN_BLOCKER_SQL, [
-        bsqlite.OwnedVal.text(logical.clone()),
+    let rows = cp_rows_tx(tx, CAPTAIN_BLOCKER_SQL, [
+        sql.text(logical.clone()),
     ]) catch { _ => fail .Store }
     if rows.is_empty() { fail .Store }
     let selection_json = cp_optional_text_cell(rows, 0u64, 0u64)?
@@ -245,7 +264,7 @@ priv fn cp_blocker(
     if error_code == .Some("harness_auth_required".clone()) {
         return .Some(CAPTAIN_AUTH.clone())
     }
-    if proof.is_none() || cp_effects(mut db, logical.clone())? {
+    if proof.is_none() || cp_effects(tx, logical.clone())? {
         return .Some(CAPTAIN_UNKNOWN.clone())
     }
     let available = CaptainRecoveryAuthority.selection_available(
@@ -278,45 +297,59 @@ pub fn list_captain_workspace_recovery(
 ) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, CaptainRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let db = cp_open(path.clone(), false)?
-    defer bsqlite.Database.close(move db)
-    let .Some((logical, attempt)) = cp_candidate(mut db)? else { return [] }
-    if !cp_uuid(attempt.clone()) { return [] }
-    let mission = cp_mission(mut db)?
-    let reason: Option<str> = cp_blocker(mut db, path.clone(), logical.clone())?
-    // Discovery is advisory. Keep authority inspection outside a write lock and
-    // recheck the candidate before publishing a row.
-    let final_reason: Option<str> = if reason is .None {
-        let inputs_ok = match CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone()) {
-            .Some(_) => CaptainRecoveryAuthority.inputs_current(path.clone(), logical.clone()),
-            .None => false,
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return [] }
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Vec<str> {
+                let .Some((logical, attempt)) = cp_candidate(tx)? else { return [] }
+                if !cp_uuid(attempt.clone()) { return [] }
+                let mission = cp_mission(tx)?
+                let reason: Option<str> = cp_blocker(tx, path.clone(), logical.clone())?
+                // Discovery is advisory. Keep authority inspection outside a write lock and
+                // recheck the candidate before publishing a row.
+                let final_reason: Option<str> = if reason is .None {
+                    let inputs_ok = match CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone()) {
+                        .Some(_) => CaptainRecoveryAuthority.inputs_current(path.clone(), logical.clone()),
+                        .None => false,
+                    }
+                    if !inputs_ok {
+                        .Some(CAPTAIN_PINNED.clone())
+                    } else if !CaptainRecoveryAuthority.continuation_available() {
+                        .Some(CAPTAIN_BOUNDARY.clone())
+                    } else {
+                        .None
+                    }
+                } else {
+                    reason
+                }
+                let .Some((again_logical, again_attempt)) = cp_candidate(tx)? else { return [] }
+                if again_logical != logical || again_attempt != attempt { return [] }
+                let state = if final_reason.is_some() { "blocked".clone() } else { "resumable".clone() }
+                let row = WorkspaceRecoveryRow {
+                    scope: "captain".clone(),
+                    mission_id: mission,
+                    attempt_id: attempt,
+                    title: "Captain".clone(),
+                    state: state,
+                    reason: final_reason,
+                }
+                [std.json.encode(row)]
+            })?
         }
-        if !inputs_ok {
-            .Some(CAPTAIN_PINNED.clone())
-        } else if !CaptainRecoveryAuthority.continuation_available() {
-            .Some(CAPTAIN_BOUNDARY.clone())
-        } else {
-            .None
-        }
-    } else {
-        reason
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
     }
-    let .Some((again_logical, again_attempt)) = cp_candidate(mut db)? else { return [] }
-    if again_logical != logical || again_attempt != attempt { return [] }
-    let state = if final_reason.is_some() { "blocked".clone() } else { "resumable".clone() }
-    let row = WorkspaceRecoveryRow {
-        scope: "captain".clone(),
-        mission_id: mission,
-        attempt_id: attempt,
-        title: "Captain".clone(),
-        state: state,
-        reason: final_reason,
-    }
-    [std.json.encode(row)]
 }
 
-priv fn cp_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
-    if error is .Constraint { .Conflict } else { .Store }
+priv fn cp_db_error(error: sql.Error) -> WorkspaceRecoveryError {
+    if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {
+        .Conflict
+    } else {
+        .Store
+    }
 }
 
 /// Claim and resume one Captain target. Authority and proof are rechecked
@@ -328,122 +361,119 @@ pub fn resume_captain_workspace_recovery(
 ) -> WorkspaceRecoveryResult needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, CaptainRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let db = cp_open(path.clone(), true)?
-    defer bsqlite.Database.close(move db)
-    // Observe the pre-transaction pinned revision before taking the writer
-    // lock, matching Rust's inspect-before-claim ordering.
-    let pinned: Option<(str, str)> = match cp_candidate(mut db)? {
-        .Some((logical, attempt)) => if attempt == target.attempt_id {
-            match CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone()) {
-                .Some(revision) => if CaptainRecoveryAuthority.inputs_current(path.clone(), logical.clone()) {
-                    .Some((logical, revision))
-                } else {
-                    .None
-                },
-                .None => .None,
-            }
-        } else {
-            .None
-        },
-        .None => .None,
-    }
-    let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
-            let member = workspace_recovery_request_member(
-                mut tx, request_id.clone(), target.clone(),
-            ) catch { _ => fail .Store }
-            if !member || target.scope != "captain" { fail .Store }
-            let saved = workspace_recovery_receipt_in(
-                mut tx, request_id.clone(), target.clone(),
-            )?
-            if saved is .Some(existing) { return existing }
-            let mission = cp_mission(mut tx)?
-            let outcome: str = "stale".clone()
-            let reason: Option<str> = .Some(CAPTAIN_STALE.clone())
-            if mission == target.mission_id {
-                let candidate = cp_candidate(mut tx)?
-                if candidate is .Some((logical, attempt)) && attempt == target.attempt_id {
-                    let blocked_reason: Option<str> = cp_blocker(mut tx, path.clone(), logical.clone())?
-                    outcome = "blocked".clone()
-                    let pinned_matches = match pinned {
-                        .Some((id, revision)) => {
-                            if id == logical {
-                                match CaptainRecoveryAuthority.registry_revision(
-                                    path.clone(), logical.clone(),
-                                ) {
-                                    .Some(now) => now == revision,
-                                    .None => false,
-                                }
+    try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            // Observe the pre-transaction pinned revision before taking the writer
+            // lock, matching Rust's inspect-before-claim ordering.
+            let pinned: Option<(str, str)> = sql.tx(|mut tx: sql.Tx| -> Option<(str, str)> {
+                match cp_candidate(tx)? {
+                    .Some((logical, attempt)) => if attempt == target.attempt_id {
+                        match CaptainRecoveryAuthority.registry_revision(path.clone(), logical.clone()) {
+                            .Some(revision) => if CaptainRecoveryAuthority.inputs_current(path.clone(), logical.clone()) {
+                                .Some((logical, revision))
                             } else {
-                                false
-                            }
-                        },
-                        .None => false,
-                    }
-                    let final_reason: Option<str> = if blocked_reason is .None && !pinned_matches {
-                        .Some(CAPTAIN_PINNED.clone())
-                    } else {
-                        blocked_reason
-                    }
-                    if final_reason is .None {
-                        if CaptainRecoveryAuthority.continuation_available() {
-                            let next_uuid = std.Uuid.v4() ?? fail .Store
-                            let next = std.Uuid.text(next_uuid)
-                            let updated = tx.exec_params(
-                                "UPDATE captain_attempts SET attempt_id=?1,prior_proof=proof,proof=NULL
-                                 WHERE logical_id=?2 AND attempt_id=?3 AND proof IS NOT NULL",
-                                [
-                                    bsqlite.OwnedVal.text(next),
-                                    bsqlite.OwnedVal.text(logical.clone()),
-                                    bsqlite.OwnedVal.text(attempt.clone()),
-                                ],
-                            ) catch { _ => fail .Store }
-                            if updated != 1i64 { fail .Store }
-                            let updated_turn = tx.exec_params(
-                                "UPDATE plan_turns SET status='running',error_code=NULL,error_project_id=NULL
-                                 WHERE request_id=?1 AND status IN ('interrupted','failed')
-                                   AND assistant_text=''",
-                                [bsqlite.OwnedVal.text(logical.clone())],
-                            ) catch { _ => fail .Store }
-                            if updated_turn != 1i64 { fail .Store }
-                            let _ = tx.exec_params(
-                                "UPDATE explorations SET status='running',error_code=NULL,error_project_id=NULL
-                                 WHERE request_id=?1 AND status IN ('interrupted','failed')",
-                                [bsqlite.OwnedVal.text(logical.clone())],
-                            ) catch { _ => fail .Store }
-                            outcome = "resumed".clone()
-                            reason = .None
-                        } else {
-                            reason = .Some(CAPTAIN_BOUNDARY.clone())
+                                .None
+                            },
+                            .None => .None,
                         }
                     } else {
-                        reason = final_reason
+                        .None
+                    },
+                    .None => .None,
+                }
+            })?
+            sql.tx_write(|mut tx: sql.Tx| -> WorkspaceRecoveryResult {
+                let member = wr_sql_request_member(
+                    tx, request_id.clone(), target.clone(),
+                ) catch { _ => fail .Store }
+                if !member || target.scope != "captain" { fail .Store }
+                let saved = wr_sql_receipt_in(
+                    tx, request_id.clone(), target.clone(),
+                )?
+                if saved is .Some(existing) { return existing }
+                let mission = cp_mission(tx)?
+                let outcome: str = "stale".clone()
+                let reason: Option<str> = .Some(CAPTAIN_STALE.clone())
+                if mission == target.mission_id {
+                    let candidate = cp_candidate(tx)?
+                    if candidate is .Some((logical, attempt)) && attempt == target.attempt_id {
+                        let blocked_reason: Option<str> = cp_blocker(tx, path.clone(), logical.clone())?
+                        outcome = "blocked".clone()
+                        let pinned_matches = match pinned {
+                            .Some((id, revision)) => {
+                                if id == logical {
+                                    match CaptainRecoveryAuthority.registry_revision(
+                                        path.clone(), logical.clone(),
+                                    ) {
+                                        .Some(now) => now == revision,
+                                        .None => false,
+                                    }
+                                } else {
+                                    false
+                                }
+                            },
+                            .None => false,
+                        }
+                        let final_reason: Option<str> = if blocked_reason is .None && !pinned_matches {
+                            .Some(CAPTAIN_PINNED.clone())
+                        } else {
+                            blocked_reason
+                        }
+                        if final_reason is .None {
+                            if CaptainRecoveryAuthority.continuation_available() {
+                                let next_uuid = std.Uuid.v4() ?? fail .Store
+                                let next = std.Uuid.text(next_uuid)
+                                let updated = cp_exec_tx(tx,
+                                    "UPDATE captain_attempts SET attempt_id=?1,prior_proof=proof,proof=NULL
+                                     WHERE logical_id=?2 AND attempt_id=?3 AND proof IS NOT NULL",
+                                    [
+                                        sql.text(next),
+                                        sql.text(logical.clone()),
+                                        sql.text(attempt.clone()),
+                                    ],
+                                ) catch { _ => fail .Store }
+                                if updated != 1i64 { fail .Store }
+                                let updated_turn = cp_exec_tx(tx,
+                                    "UPDATE plan_turns SET status='running',error_code=NULL,error_project_id=NULL
+                                     WHERE request_id=?1 AND status IN ('interrupted','failed')
+                                       AND assistant_text=''",
+                                    [sql.text(logical.clone())],
+                                ) catch { _ => fail .Store }
+                                if updated_turn != 1i64 { fail .Store }
+                                let _ = cp_exec_tx(tx,
+                                    "UPDATE explorations SET status='running',error_code=NULL,error_project_id=NULL
+                                     WHERE request_id=?1 AND status IN ('interrupted','failed')",
+                                    [sql.text(logical.clone())],
+                                ) catch { _ => fail .Store }
+                                outcome = "resumed".clone()
+                                reason = .None
+                            } else {
+                                reason = .Some(CAPTAIN_BOUNDARY.clone())
+                            }
+                        } else {
+                            reason = final_reason
+                        }
                     }
                 }
-            }
-            let receipt = WorkspaceRecoveryResult {
-                scope: target.scope.clone(),
-                mission_id: target.mission_id.clone(),
-                attempt_id: target.attempt_id.clone(),
-                outcome: outcome,
-                reason: reason,
-            }
-            insert_workspace_recovery_result(
-                mut tx, request_id.clone(), target.clone(), receipt.clone(),
-            ) catch { _ => fail .Store }
-            receipt
-        }) catch {
-            WorkspaceRecoveryError.Invalid => fail .Invalid,
-            WorkspaceRecoveryError.Conflict => fail .Conflict,
-            WorkspaceRecoveryError.Store => fail .Store,
-            error => fail cp_db_error(error),
+                let receipt = WorkspaceRecoveryResult {
+                    scope: target.scope.clone(),
+                    mission_id: target.mission_id.clone(),
+                    attempt_id: target.attempt_id.clone(),
+                    outcome: outcome,
+                    reason: reason,
+                }
+                wr_sql_insert_result(
+                    tx, request_id.clone(), target.clone(), receipt.clone(),
+                ) catch { _ => fail .Store }
+                receipt
+            })?
         }
     } catch {
         WorkspaceRecoveryError.Invalid => fail .Invalid,
         WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
         _ => fail .Store,
     }
-    result
 }
 
 priv const CPT_REGISTRY_SQL: str =
@@ -506,69 +536,69 @@ priv fn cpt_dotgit_stamp(root_path: str) -> Option<(u64, u64, Option<str>)> need
 priv fn cpt_build_registry(
     path: str, logical_id: str,
 ) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
-    let db = match try cp_open(path, false) {
-        .Ok(conn) => conn,
-        .Err(_) => return .None,
-    }
-    defer bsqlite.Database.close(move db)
-    let rows = match try db.query_params(
-        CPT_REGISTRY_SQL,
-        [bsqlite.OwnedVal.text(logical_id.clone())],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return .None,
-    }
-    if rows.len() > 128u64 { return .None }
-    let kind_rows = match try db.query_params(
-        "SELECT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1)",
-        [bsqlite.OwnedVal.text(logical_id)],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return .None,
-    }
-    let kind = if kind_rows.is_empty() {
-        false
-    } else {
-        (kind_rows.cell(0u64, 0u64)?.as_i64() ?? return .None) != 0i64
-    }
-    let ids: Vec<str> = []
-    let stamp_json = "["
-    for i in 0..rows.len() {
-        if i > 0u64 { stamp_json.push(",") }
-        let pid = (rows.cell(i, 0u64)?.as_str() ?? return .None).clone()
-        let name = (rows.cell(i, 1u64)?.as_str() ?? return .None).clone()
-        let root_path = (rows.cell(i, 2u64)?.as_str() ?? return .None).clone()
-        let common = (rows.cell(i, 3u64)?.as_str() ?? return .None).clone()
-        let pin_cell = rows.cell(i, 4u64) ?? return .None
-        let pin_json = if pin_cell.is_null() {
-            "null"
-        } else {
-            std.json.encode((pin_cell.as_str() ?? return .None).clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return .None }
+    match try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<(str, Vec<str>)> {
+                let rows = cp_rows_tx(
+                    tx, CPT_REGISTRY_SQL,
+                    [sql.text(logical_id.clone())],
+                ) catch { _ => return .None }
+                if rows.len() > 128u64 { return .None }
+                let kind_rows = cp_rows_tx(
+                    tx,
+                    "SELECT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1)",
+                    [sql.text(logical_id)],
+                ) catch { _ => return .None }
+                let kind = if kind_rows.is_empty() {
+                    false
+                } else {
+                    (cp_opt_i64(kind_rows, 0u64, 0u64) ?? return .None) != 0i64
+                }
+                let ids: Vec<str> = []
+                let stamp_json = "["
+                for i in 0..rows.len() {
+                    if i > 0u64 { stamp_json.push(",") }
+                    let pid = cp_opt_text(rows, i, 0u64) ?? return .None
+                    let name = cp_opt_text(rows, i, 1u64) ?? return .None
+                    let root_path = cp_opt_text(rows, i, 2u64) ?? return .None
+                    let common = cp_opt_text(rows, i, 3u64) ?? return .None
+                    let pin_cell = cp_val_at(rows, i, 4u64) ?? return .None
+                    let pin_json = if pin_cell.is_null() {
+                        "null"
+                    } else {
+                        std.json.encode(cp_opt_text(rows, i, 4u64) ?? return .None)
+                    }
+                    let active = (cp_opt_i64(rows, i, 5u64) ?? return .None) != 0i64
+                    if active {
+                        ids.push(pid.clone())
+                        let (rdev, rino) = cpt_fsid(root_path.clone()) ?? return .None
+                        let (cdev, cino) = cpt_fsid(common.clone()) ?? return .None
+                        let (gdev, gino, glink) = cpt_dotgit_stamp(root_path.clone()) ?? return .None
+                        let link_json = match glink {
+                            .Some(hex) => std.json.encode(hex),
+                            .None => "null",
+                        }
+                        let proj_json = "{\"project_id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"root_path\":${std.json.encode(root_path)}}"
+                        stamp_json.push("[${proj_json},${std.json.encode(common)},[${rdev},${rino}],[${cdev},${cino}],[${gdev},${gino},${link_json}],${pin_json}]")
+                    } else {
+                        stamp_json.push("[\"excluded\",${std.json.encode(pid)},${std.json.encode(root_path)}]")
+                    }
+                }
+                stamp_json.push("]")
+                let home_json = match std.sys.Env.var("HOME") {
+                    .Some(h) => std.json.encode(cpt_sha256_str(h)),
+                    .None => "null",
+                }
+                let kind_json = if kind { "true" } else { "false" }
+                let encoded = "[\"captain-mounts-v1\",${kind_json},${home_json},${stamp_json}]"
+                .Some((cpt_sha256_str(encoded), ids))
+            })?
         }
-        let active = (rows.cell(i, 5u64)?.as_i64() ?? return .None) != 0i64
-        if active {
-            ids.push(pid.clone())
-            let (rdev, rino) = cpt_fsid(root_path.clone()) ?? return .None
-            let (cdev, cino) = cpt_fsid(common.clone()) ?? return .None
-            let (gdev, gino, glink) = cpt_dotgit_stamp(root_path.clone()) ?? return .None
-            let link_json = match glink {
-                .Some(hex) => std.json.encode(hex),
-                .None => "null",
-            }
-            let proj_json = "{\"project_id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"root_path\":${std.json.encode(root_path)}}"
-            stamp_json.push("[${proj_json},${std.json.encode(common)},[${rdev},${rino}],[${cdev},${cino}],[${gdev},${gino},${link_json}],${pin_json}]")
-        } else {
-            stamp_json.push("[\"excluded\",${std.json.encode(pid)},${std.json.encode(root_path)}]")
-        }
+    } {
+        .Ok(value) => value,
+        .Err(_) => .None,
     }
-    stamp_json.push("]")
-    let home_json = match std.sys.Env.var("HOME") {
-        .Some(h) => std.json.encode(cpt_sha256_str(h)),
-        .None => "null",
-    }
-    let kind_json = if kind { "true" } else { "false" }
-    let encoded = "[\"captain-mounts-v1\",${kind_json},${home_json},${stamp_json}]"
-    .Some((cpt_sha256_str(encoded), ids))
 }
 
 priv fn cpt_git_text(
@@ -603,62 +633,60 @@ priv fn cpt_inputs_current(
     path: str, logical_id: str,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
     let (revision, ids) = cpt_build_registry(path.clone(), logical_id.clone()) ?? return false
-    let db = match try cp_open(path.clone(), false) {
-        .Ok(conn) => conn,
-        .Err(_) => return false,
-    }
-    defer bsqlite.Database.close(move db)
-    let saved_rows = match try db.query_params(
-        "SELECT inputs_revision FROM captain_attempts WHERE logical_id=?1",
-        [bsqlite.OwnedVal.text(logical_id.clone())],
-    ) {
-        .Ok(r) => r,
-        .Err(_) => return false,
-    }
-    if saved_rows.is_empty() { return false }
-    let saved_cell = saved_rows.cell(0u64, 0u64) ?? return false
-    if saved_cell.is_null() { return false }
-    let saved = (saved_cell.as_str() ?? return false).clone()
-    let checked_json = "["
-    let scoped: Vec<str> = []
-    for i in 0..ids.len() {
-        let id = ids[i].clone()
-        let p_rows = match try db.query_params(
-            "SELECT root_path FROM projects WHERE project_id=?1",
-            [bsqlite.OwnedVal.text(id.clone())],
-        ) {
-            .Ok(r) => r,
-            .Err(_) => return false,
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return false }
+    match try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                let saved_rows = cp_rows_tx(
+                    tx,
+                    "SELECT inputs_revision FROM captain_attempts WHERE logical_id=?1",
+                    [sql.text(logical_id.clone())],
+                ) catch { _ => return false }
+                if saved_rows.is_empty() { return false }
+                let saved_cell = cp_val_at(saved_rows, 0u64, 0u64) ?? return false
+                if saved_cell.is_null() { return false }
+                let saved = (saved_cell.as_str() ?? return false).to_owned()
+                let checked_json = "["
+                let scoped: Vec<str> = []
+                for i in 0..ids.len() {
+                    let id = ids[i].clone()
+                    let p_rows = cp_rows_tx(
+                        tx,
+                        "SELECT root_path FROM projects WHERE project_id=?1",
+                        [sql.text(id.clone())],
+                    ) catch { _ => return false }
+                    if p_rows.is_empty() { return false }
+                    let root_path = cp_opt_text(p_rows, 0u64, 0u64) ?? return false
+                    let head = cpt_git_text(root_path.clone(), ["rev-parse", "--verify", "HEAD^{commit}"]) ?? return false
+                    let branch = cpt_git_text(root_path, ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? return false
+                    let pin_rows = cp_rows_tx(
+                        tx,
+                        "SELECT x.commit_id FROM exploration_projects x JOIN explorations e USING(exploration_id)
+                         WHERE e.request_id=?1 AND x.project_id=?2",
+                        [sql.text(logical_id.clone()), sql.text(id.clone())],
+                    ) catch { _ => return false }
+                    if !pin_rows.is_empty() {
+                        let pin_cell = cp_val_at(pin_rows, 0u64, 0u64) ?? return false
+                        if !pin_cell.is_null() {
+                            let pin = (pin_cell.as_str() ?? return false).to_owned()
+                            if pin != head { return false }
+                            scoped.push(id.clone())
+                        }
+                    }
+                    if i > 0u64 { checked_json.push(",") }
+                    checked_json.push("{\"project_id\":${std.json.encode(id)},\"branch\":${std.json.encode(branch)},\"commit\":${std.json.encode(head)}}")
+                }
+                checked_json.push("]")
+                let rules = match try host_blood.skills.required_prompt(path.clone(), .Plan, scoped) {
+                    .Ok(text) => text,
+                    .Err(_) => return false,
+                }
+                let fingerprint = cpt_sha256_str("[${checked_json},${std.json.encode(rules)},null,${std.json.encode(revision)}]")
+                fingerprint == saved
+            })?
         }
-        if p_rows.is_empty() { return false }
-        let root_path_cell = p_rows.cell(0u64, 0u64) ?? return false
-        let root_path = (root_path_cell.as_str() ?? return false).clone()
-        let head = cpt_git_text(root_path.clone(), ["rev-parse", "--verify", "HEAD^{commit}"]) ?? return false
-        let branch = cpt_git_text(root_path, ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? return false
-        let pin_rows = match try db.query_params(
-            "SELECT x.commit_id FROM exploration_projects x JOIN explorations e USING(exploration_id)
-             WHERE e.request_id=?1 AND x.project_id=?2",
-            [bsqlite.OwnedVal.text(logical_id.clone()), bsqlite.OwnedVal.text(id.clone())],
-        ) {
-            .Ok(r) => r,
-            .Err(_) => return false,
-        }
-        if !pin_rows.is_empty() {
-            let pin_cell = pin_rows.cell(0u64, 0u64) ?? return false
-            if !pin_cell.is_null() {
-                let pin = (pin_cell.as_str() ?? return false).clone()
-                if pin != head { return false }
-                scoped.push(id.clone())
-            }
-        }
-        if i > 0u64 { checked_json.push(",") }
-        checked_json.push("{\"project_id\":${std.json.encode(id)},\"branch\":${std.json.encode(branch)},\"commit\":${std.json.encode(head)}}")
+    } {
+        .Ok(value) => value,
+        .Err(_) => false,
     }
-    checked_json.push("]")
-    let rules = match try host_blood.skills.required_prompt(path, .Plan, scoped) {
-        .Ok(text) => text,
-        .Err(_) => return false,
-    }
-    let fingerprint = cpt_sha256_str("[${checked_json},${std.json.encode(rules)},null,${std.json.encode(revision)}]")
-    fingerprint == saved
 }

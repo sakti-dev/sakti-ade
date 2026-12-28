@@ -33,6 +33,67 @@ CREATE TABLE IF NOT EXISTS blood_graph_chat_parked (
 );
 """
 
+@derive(sql.Row)
+priv struct GraphChatOwnerRow {
+    pub build_id: str,
+    pub generation: i64,
+}
+
+@derive(sql.Row)
+priv struct GraphChatMessageRow {
+    pub seq: i64,
+    pub request_id: str,
+    pub text: str,
+    pub status: str,
+    pub reply_generation: Option<i64>,
+    pub error_code: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct GraphChatStateRow {
+    pub state: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct GraphChatHistoryRow {
+    pub history_json: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct GraphChatParkedRow {
+    pub closing: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct GraphChatSliceRow {
+    pub state: str,
+    pub error_code: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct GraphChatControlRow {
+    pub generation: i64,
+    pub intent: Option<str>,
+    pub requeued: i64,
+}
+
+@derive(sql.Row)
+priv struct GraphChatTakeRow {
+    pub seq: i64,
+    pub text: str,
+    pub status: str,
+}
+
+@derive(std.Json)
+priv struct GraphChatEnvelope {
+    pub seq: u64,
+    pub scope: str,
+    pub id: str,
+    pub turn_id: str,
+    pub ts_ms: u64,
+    pub event: host_blood.conversations.Event,
+}
+
 pub struct GraphChatOwner {
     pub mission: str,
     pub build: str,
@@ -77,31 +138,57 @@ pub fn graph_chat_owner(claim: host_blood.missions.work_slices.Claim) -> GraphCh
     }
 }
 
-priv fn graph_chat_live(mut db: bsqlite.Database, owner: GraphChatOwner) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT 1 FROM blood_multi_slices s
-         JOIN blood_multi_builds b ON b.build_id=s.build_id
-         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
-         JOIN blood_multi_attempts a ON a.attempt_id=s.attempt_id AND a.build_id=s.build_id AND a.slice_id=s.slice_id
-         LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
-         WHERE b.mission_id=?1 AND s.build_id=?2 AND s.slice_id=?3 AND s.attempt_id=?4
-           AND s.state='running' AND a.state='active' AND coalesce(c.generation,0)=?5 AND c.intent IS NULL",
-        graph_chat_owner_args(owner),
+priv fn graph_chat_append_activity(
+    tx: sql.Tx,
+    build_id: str,
+    attempt_id: str,
+    ts_ms: u64,
+    event: host_blood.conversations.Event,
+) needs { sql.Db } fails { sql.Error } {
+    let head = tx.scalar<i64>(
+        sql"SELECT COALESCE(max(last_seq),0) FROM chat_stream_events
+            WHERE scope='worker' AND conversation=${build_id.clone()}",
     )?
-    if rows.is_empty() { return false }
-    if wc_table_exists(mut db, "blood_worker_reports") {
-        let finished = db.query_params(
-            "SELECT 1 FROM blood_worker_reports WHERE build_id=?2 AND slice_id=?3 AND attempt_id=?4 AND generation=?5 AND ?1 IS NOT NULL",
-            graph_chat_owner_args(owner),
-        )?
-        if !finished.is_empty() { return false }
+    if head < 0i64 { fail sql.Error.Internal }
+    let seq = head.to_u64() + 1u64
+    let seq_i64 = seq.to_i64()
+    let envelope = GraphChatEnvelope {
+        seq: seq,
+        scope: "worker",
+        id: build_id.clone(),
+        turn_id: attempt_id.clone(),
+        ts_ms: ts_ms,
+        event: event.clone(),
     }
-    true
+    let encoded = std.json.encode(envelope)
+    let _ = tx.exec(
+        sql"INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
+            VALUES('worker',${build_id.clone()},${attempt_id.clone()},$seq_i64,$seq_i64,$encoded)",
+    )?
 }
 
-priv fn graph_chat_owner_args(owner: GraphChatOwner) -> Vec<bsqlite.OwnedVal> {
-    [bsqlite.OwnedVal.text(owner.mission), bsqlite.OwnedVal.text(owner.build),
-     bsqlite.OwnedVal.text(owner.slice), bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())]
+priv fn graph_chat_live(tx: sql.Tx, owner: GraphChatOwner) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_multi_slices s
+            JOIN blood_multi_builds b ON b.build_id=s.build_id
+            JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+            JOIN blood_multi_attempts a ON a.attempt_id=s.attempt_id AND a.build_id=s.build_id AND a.slice_id=s.slice_id
+            LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
+            WHERE b.mission_id=${owner.mission.clone()} AND s.build_id=${owner.build.clone()}
+              AND s.slice_id=${owner.slice.clone()} AND s.attempt_id=${owner.attempt.clone()}
+              AND s.state='running' AND a.state='active'
+              AND coalesce(c.generation,0)=${owner.generation.to_i64()} AND c.intent IS NULL",
+    )?
+    if found is .None { return false }
+    if wc_table_exists(tx, "blood_worker_reports") {
+        let finished = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM blood_worker_reports
+                WHERE build_id=${owner.build.clone()} AND slice_id=${owner.slice.clone()}
+                  AND attempt_id=${owner.attempt.clone()} AND generation=${owner.generation.to_i64()}",
+        )?
+        if finished is .Some(_) { return false }
+    }
+    true
 }
 
 pub struct GraphChatAdmission {
@@ -112,38 +199,53 @@ pub struct GraphChatAdmission {
 pub fn open_graph_chat(path: str, owner: GraphChatOwner) -> Option<GraphChatAdmission> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { ChatError } {
-    let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Store }
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<GraphChatAdmission> {
-        if !graph_chat_live(mut tx, owner)? { return .None }
-        let _ = tx.exec(GRAPH_CHAT_SCHEMA)?
-        let _ = tx.exec_params("UPDATE blood_graph_chat_messages SET status=CASE status
-              WHEN 'queued' THEN 'undelivered' ELSE 'uncertain' END,error_code='stale_attempt'
-            WHERE attempt_id=?1 AND generation<?2 AND status IN ('queued','dispatching')",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())])?
-        let state = if graph_chat_parked_row(mut tx, owner.attempt)? == .Some(true) { "closing" } else { "open" }
-        let changed = tx.exec_params("INSERT INTO blood_graph_chat VALUES(?1,?2,?3)
-            ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state,generation=excluded.generation
-            WHERE blood_graph_chat.generation<excluded.generation",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64()), bsqlite.OwnedVal.text(state)])?
-        if changed != 1i64 { return .None }
-        .Some(GraphChatAdmission { parked: take_parked_graph_chat(mut tx, owner)? })
-    }) catch { _ => fail .Store }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(GRAPH_CHAT_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> Option<GraphChatAdmission> {
+                if !graph_chat_live(tx, owner.clone())? { return .None }
+                let generation = owner.generation.to_i64()
+                let _ = tx.exec(
+                    sql"UPDATE blood_graph_chat_messages SET status=CASE status
+                            WHEN 'queued' THEN 'undelivered' ELSE 'uncertain' END,error_code='stale_attempt'
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation<$generation
+                          AND status IN ('queued','dispatching')",
+                )?
+                let parked = graph_chat_parked_row(tx, owner.attempt.clone())?
+                let state = if parked == .Some(true) { "closing".clone() } else { "open".clone() }
+                let changed = tx.exec(
+                    sql"INSERT INTO blood_graph_chat VALUES(${owner.attempt.clone()},$generation,$state)
+                        ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state,generation=excluded.generation
+                        WHERE blood_graph_chat.generation<excluded.generation",
+                )?
+                if changed != 1i64 { return .None }
+                .Some(GraphChatAdmission { parked: take_parked_graph_chat(tx, owner)? })
+            })?
+        }
+    } catch { _ => fail .Store }
+    result
 }
 
-priv fn graph_chat_state(mut db: bsqlite.Database, owner: GraphChatOwner) -> str needs { std.sys.Fs } fails { bsqlite.Error, ChatError } {
-    if !graph_chat_live(mut db, owner)? { return "sealed" }
-    let rows = db.query_params("SELECT state FROM blood_graph_chat WHERE attempt_id=?1 AND generation=?2",
-        [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())])?
-    if rows.is_empty() { "sealed" } else { wc_text(rows, 0u64, 0u64)? }
+priv fn graph_chat_state(tx: sql.Tx, owner: GraphChatOwner) -> str needs { sql.Db } fails { sql.Error, ChatError } {
+    if !graph_chat_live(tx, owner.clone())? { return "sealed" }
+    let row = tx.query_opt<GraphChatStateRow>(
+        sql"SELECT state AS state FROM blood_graph_chat
+            WHERE attempt_id=${owner.attempt.clone()} AND generation=${owner.generation.to_i64()}",
+    )?
+    let .Some(saved) = row else { return "sealed" }
+    let .Some(state) = saved.state else { fail ChatError.Store }
+    state
 }
 
-priv fn graph_chat_message(rows: bsqlite.RowSet, row: u64, attempt: str) -> ChatMessage fails { ChatError } {
-    let sequence = wc_i64(rows, row, 0u64)?.to_u64()
+priv fn graph_chat_message(row: GraphChatMessageRow, attempt: str) -> ChatMessage {
+    let sequence = row.seq.to_u64()
     ChatMessage {
-        sequence, attempt_id: attempt.clone(), request_id: wc_text(rows, row, 1u64)?,
-        text: wc_text(rows, row, 2u64)?, status: wc_text(rows, row, 3u64)?,
-        reply_generation: match wc_opt_i64(rows, row, 4u64)? {
+        sequence,
+        attempt_id: attempt.clone(),
+        request_id: row.request_id.clone(),
+        text: row.text.clone(),
+        status: row.status.clone(),
+        reply_generation: match row.reply_generation {
             .Some(value) => .Some(value.to_u64()),
             .None => .None,
         },
@@ -157,45 +259,63 @@ priv struct GraphChatInbox {
 }
 
 priv fn wc_graph_inbox(
-    mut db: bsqlite.Database, mission: str, build: str, slice: str, attempt: str, page: ChatPage,
-) -> GraphChatInbox needs { std.sys.Fs } fails { ChatError } {
+    tx: sql.Tx,
+    mission: str,
+    build: str,
+    slice: str,
+    attempt: str,
+    page: ChatPage,
+) -> GraphChatInbox needs { sql.Db } fails { sql.Error, ChatError } {
     let empty = GraphChatInbox {}
-    if !wc_table_exists(mut db, "blood_graph_chat") {
+    if !wc_table_exists(tx, "blood_graph_chat") {
         if page.after_message != 0u64 { fail .Invalid }
         return empty
     }
-    let owners = db.query_params("SELECT generation FROM blood_graph_chat WHERE attempt_id=?1",
-        [bsqlite.OwnedVal.text(attempt)]) catch { _ => fail .Store }
-    if owners.is_empty() {
+    let generation_raw = tx.scalar_opt<i64>(
+        sql"SELECT generation FROM blood_graph_chat WHERE attempt_id=${attempt.clone()}",
+    )?
+    let .Some(generation_value) = generation_raw else {
         if page.after_message != 0u64 { fail .Invalid }
         return empty
     }
-    let generation = wc_i64(owners, 0u64, 0u64)?.to_u64()
-    let state = graph_chat_state(mut db, GraphChatOwner {
-        mission: mission.clone(), build: build.clone(), slice: slice.clone(), attempt: attempt.clone(), generation,
-    }) catch { _ => fail .Store }
+    let generation = generation_value.to_u64()
+    let state = graph_chat_state(tx, GraphChatOwner {
+        mission: mission.clone(), build: build.clone(), slice: slice.clone(),
+        attempt: attempt.clone(), generation,
+    })?
     let display = if state == "sealed" {
-        match graph_chat_parked_row(mut db, attempt) catch { _ => fail .Store } {
+        match graph_chat_parked_row(tx, attempt.clone())? {
             .Some(true) => "closing",
             .Some(false) => "open",
             .None => "closed",
         }
     } else if state == "sealing" { "closing" } else { state }
     if page.after_message != 0u64 {
-        let cursor = db.query_params("SELECT 1 FROM blood_graph_chat_messages WHERE attempt_id=?1 AND seq=?2",
-            [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.Int(page.after_message.to_i64())]) catch { _ => fail .Store }
-        if cursor.is_empty() { fail .Invalid }
+        let cursor = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM blood_graph_chat_messages
+                WHERE attempt_id=${attempt.clone()} AND seq=${page.after_message.to_i64()}",
+        )?
+        if cursor is .None { fail .Invalid }
     }
-    let rows = db.query_params("SELECT seq,request_id,text,status,reply_generation FROM blood_graph_chat_messages
-        WHERE attempt_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
-        [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.Int(page.after_message.to_i64()),
-         bsqlite.OwnedVal.Int((page.limit + 1u64).to_i64())]) catch { _ => fail .Store }
+    let limit = page.limit + 1u64
+    let limit_i64 = limit.to_i64()
+    let after = page.after_message.to_i64()
+    let rows = tx.query_as<GraphChatMessageRow>(
+        sql"SELECT seq AS seq, request_id AS request_id, text AS text, status AS status,
+                reply_generation AS reply_generation, error_code AS error_code
+            FROM blood_graph_chat_messages
+            WHERE attempt_id=${attempt.clone()} AND seq>$after ORDER BY seq LIMIT $limit_i64",
+    )?
     let count = std.num.min(rows.len(), page.limit)
     let messages: Vec<ChatMessage> = []
-    for i in 0..count { messages.push(graph_chat_message(rows, i, attempt)?) }
+    for i in 0..count {
+        let .Some(row) = rows.get_cloned(i) else { continue }
+        messages.push(graph_chat_message(row, attempt.clone()))
+    }
+    let cursor: Option<u64> = if rows.len() > count { .Some(messages[count - 1u64].sequence) } else { .None }
     GraphChatInbox {
         state: .Some(display),
-        cursor: if rows.len() > count { .Some(messages[count - 1u64].sequence) } else { .None },
+        cursor: cursor,
         messages,
     }
 }
@@ -205,14 +325,18 @@ priv struct GraphChatReply {
     pub error: Option<str>,
 }
 
-priv fn wc_graph_reply_message(mut db: bsqlite.Database, attempt: str, generation: u64) -> Option<GraphChatReply> needs {
-    std.sys.Fs,
-} fails { ChatError } {
-    let rows = db.query_params("SELECT seq,request_id,text,status,reply_generation,error_code FROM blood_graph_chat_messages
-        WHERE attempt_id=?1 AND reply_generation=?2",
-        [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.Int(generation.to_i64())]) catch { _ => fail .Store }
-    if rows.is_empty() { return .None }
-    .Some(GraphChatReply { message: graph_chat_message(rows, 0u64, attempt)?, error: wc_opt_text(rows, 0u64, 5u64)? })
+priv fn wc_graph_reply_message(tx: sql.Tx, attempt: str, generation: u64) -> Option<GraphChatReply> needs {
+    sql.Db,
+} fails { sql.Error, ChatError } {
+    let rows = tx.query_as<GraphChatMessageRow>(
+        sql"SELECT seq AS seq, request_id AS request_id, text AS text, status AS status,
+                reply_generation AS reply_generation, error_code AS error_code
+            FROM blood_graph_chat_messages
+            WHERE attempt_id=${attempt.clone()} AND reply_generation=${generation.to_i64()}",
+    )?
+    let .Some(row) = rows.get_cloned(0u64) else { return .None }
+    let error = row.error_code.clone()
+    .Some(GraphChatReply { message: graph_chat_message(row, attempt), error: error })
 }
 
 /// Enqueue only for the active registered graph inbox. Existing request IDs
@@ -223,58 +347,80 @@ pub fn send_graph_chat(
 ) -> Option<ChatSendResult> needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
     if !wc_canonical(mission) || !host_blood.workers.attempt_details.valid_slice_id(slice)
         || !wc_canonical(attempt) || !wc_canonical(request_id) || !wc_valid_text(text) { fail .Invalid }
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    if !wc_table_exists(mut db, "blood_graph_chat") { return .None }
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<ChatSendResult> {
-        let owners = tx.query_params("SELECT a.build_id,c.generation FROM blood_graph_chat c
-            JOIN blood_multi_attempts a ON a.attempt_id=c.attempt_id
-            JOIN blood_multi_builds b ON b.build_id=a.build_id
-            WHERE c.attempt_id=?1 AND b.mission_id=?2 AND a.slice_id=?3",
-            [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(slice)])?
-        if owners.is_empty() { return .None }
-        if selection.is_some() { fail ChatError.UnsupportedModel }
-        let owner = GraphChatOwner {
-            mission: mission.clone(), build: wc_text(owners, 0u64, 0u64)?, slice: slice.clone(),
-            attempt: attempt.clone(), generation: wc_i64(owners, 0u64, 1u64)?.to_u64(),
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Option<ChatSendResult> {
+                if !wc_table_exists(tx, "blood_graph_chat") { return .None }
+                let owners = tx.query_opt<GraphChatOwnerRow>(
+                    sql"SELECT a.build_id AS build_id, c.generation AS generation FROM blood_graph_chat c
+                        JOIN blood_multi_attempts a ON a.attempt_id=c.attempt_id
+                        JOIN blood_multi_builds b ON b.build_id=a.build_id
+                        WHERE c.attempt_id=${attempt.clone()} AND b.mission_id=${mission.clone()}
+                          AND a.slice_id=${slice.clone()}",
+                )?
+                let .Some(owner_row) = owners else { return .None }
+                if selection.is_some() { fail ChatError.UnsupportedModel }
+                let owner = GraphChatOwner {
+                    mission: mission.clone(),
+                    build: owner_row.build_id.clone(),
+                    slice: slice.clone(),
+                    attempt: attempt.clone(),
+                    generation: owner_row.generation.to_u64(),
+                }
+                let previous = tx.query_opt<GraphChatMessageRow>(
+                    sql"SELECT seq AS seq, request_id AS request_id, text AS text, status AS status,
+                            reply_generation AS reply_generation, error_code AS error_code
+                        FROM blood_graph_chat_messages
+                        WHERE attempt_id=${attempt.clone()} AND request_id=${request_id.clone()}",
+                )?
+                if previous is .Some(prev_row) {
+                    let message = graph_chat_message(prev_row, attempt.clone())
+                    if message.text != text { fail ChatError.Conflict }
+                    return .Some(ChatSendResult { created: false, message })
+                }
+                let state = graph_chat_state(tx, owner.clone())?
+                let parked = graph_chat_parked_row(tx, attempt.clone())?
+                let message_generation = owner.generation
+                match parked {
+                    .Some(closing) => {
+                        if closing { fail ChatError.Closed }
+                        let woke = wake_parked_graph_chat(
+                            tx, owner.clone(), host_blood.plan.now_ms(),
+                        )?
+                        let .Some(next) = woke else { fail ChatError.Closed }
+                        message_generation = next
+                    },
+                    .None => if state != "open" { fail ChatError.Closed },
+                }
+                let pending = tx.scalar<i64>(
+                    sql"SELECT count(*) FROM blood_graph_chat_messages
+                        WHERE attempt_id=${attempt.clone()} AND generation=${message_generation.to_i64()}
+                          AND status IN ('queued','dispatching')",
+                )?
+                if pending >= 8i64 { fail ChatError.Full }
+                let message_generation_i64 = message_generation.to_i64()
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_graph_chat_messages(attempt_id,request_id,generation,text,status)
+                        VALUES(${attempt.clone()},${request_id.clone()},$message_generation_i64,${text.clone()},'queued')",
+                )?
+                let saved = tx.query_opt<GraphChatMessageRow>(
+                    sql"SELECT seq AS seq, request_id AS request_id, text AS text, status AS status,
+                            reply_generation AS reply_generation, error_code AS error_code
+                        FROM blood_graph_chat_messages
+                        WHERE attempt_id=${attempt.clone()} AND request_id=${request_id.clone()}",
+                )?
+                let .Some(saved_row) = saved else { fail ChatError.Store }
+                .Some(ChatSendResult { created: true, message: graph_chat_message(saved_row, attempt) })
+            })?
         }
-        let keys = [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.text(request_id)]
-        let query = "SELECT seq,request_id,text,status,reply_generation FROM blood_graph_chat_messages WHERE attempt_id=?1 AND request_id=?2"
-        let previous = tx.query_params(query, keys)?
-        if !previous.is_empty() {
-            let message = graph_chat_message(previous, 0u64, attempt)?
-            if message.text != text { fail ChatError.Conflict }
-            return .Some(ChatSendResult { created: false, message })
-        }
-        let state = graph_chat_state(mut tx, owner)?
-        let parked = graph_chat_parked_row(mut tx, attempt.clone())?
-        let message_generation = owner.generation
-        match parked {
-            .Some(closing) => {
-                if closing { fail ChatError.Closed }
-                let .Some(next) = wake_parked_graph_chat(
-                    mut tx, owner.clone(), host_blood.plan.now_ms(),
-                )? else { fail ChatError.Closed }
-                message_generation = next
-            },
-            .None => if state != "open" { fail ChatError.Closed },
-        }
-        let pending = tx.query_params("SELECT count(*) FROM blood_graph_chat_messages
-            WHERE attempt_id=?1 AND generation=?2 AND status IN ('queued','dispatching')",
-            [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.Int(message_generation.to_i64())])?
-        if wc_i64(pending, 0u64, 0u64)? >= 8i64 { fail ChatError.Full }
-        let _ = tx.exec_params("INSERT INTO blood_graph_chat_messages(attempt_id,request_id,generation,text,status)
-            VALUES(?1,?2,?3,?4,'queued')",
-            [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.text(request_id), bsqlite.OwnedVal.Int(message_generation.to_i64()), bsqlite.OwnedVal.text(text)])?
-        let saved = tx.query_params(query, keys)?
-        .Some(ChatSendResult { created: true, message: graph_chat_message(saved, 0u64, attempt)? })
-    }) catch {
+    } catch {
         ChatError.Closed => fail .Closed,
         ChatError.Conflict => fail .Conflict,
         ChatError.Full => fail .Full,
         ChatError.UnsupportedModel => fail .UnsupportedModel,
         _ => fail .Store,
     }
+    result
 }
 
 pub fn finish_graph_chat(path: str, mission: str, slice: str, attempt: str, request_id: str) -> Option<ChatFinishResult> needs {
@@ -282,97 +428,125 @@ pub fn finish_graph_chat(path: str, mission: str, slice: str, attempt: str, requ
 } fails { ChatError } {
     if !wc_canonical(mission) || !host_blood.workers.attempt_details.valid_slice_id(slice)
         || !wc_canonical(attempt) || !wc_canonical(request_id) { fail .Invalid }
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    if !wc_table_exists(mut db, "blood_graph_chat") { return .None }
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<ChatFinishResult> {
-        let owners = tx.query_params("SELECT a.build_id,c.generation FROM blood_graph_chat c
-            JOIN blood_multi_attempts a ON a.attempt_id=c.attempt_id
-            JOIN blood_multi_builds b ON b.build_id=a.build_id
-            WHERE c.attempt_id=?1 AND b.mission_id=?2 AND a.slice_id=?3",
-            [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(slice)])?
-        if owners.is_empty() { return .None }
-        let receipt = ChatFinishReceipt { attempt_id: attempt.clone(), request_id: request_id.clone() }
-        let binds = [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.text(request_id)]
-        let prior = tx.query_params("SELECT 1 FROM blood_graph_chat_finish WHERE attempt_id=?1 AND request_id=?2", binds)?
-        if !prior.is_empty() { return .Some(ChatFinishResult { created: false, request: receipt }) }
-        let owner = GraphChatOwner {
-            mission: mission.clone(), build: wc_text(owners, 0u64, 0u64)?, slice: slice.clone(),
-            attempt: attempt.clone(), generation: wc_i64(owners, 0u64, 1u64)?.to_u64(),
-        }
-        let state = graph_chat_state(mut tx, owner)?
-        let parked = graph_chat_parked_row(mut tx, attempt.clone())?
-        match parked {
-            .Some(closing) => {
-                if closing { fail ChatError.Closed }
-                let _ = tx.exec_params(
-                    "UPDATE blood_graph_chat_parked SET closing=1 WHERE attempt_id=?1",
-                    [bsqlite.OwnedVal.text(attempt)],
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Option<ChatFinishResult> {
+                if !wc_table_exists(tx, "blood_graph_chat") { return .None }
+                let owners = tx.query_opt<GraphChatOwnerRow>(
+                    sql"SELECT a.build_id AS build_id, c.generation AS generation FROM blood_graph_chat c
+                        JOIN blood_multi_attempts a ON a.attempt_id=c.attempt_id
+                        JOIN blood_multi_builds b ON b.build_id=a.build_id
+                        WHERE c.attempt_id=${attempt.clone()} AND b.mission_id=${mission.clone()}
+                          AND a.slice_id=${slice.clone()}",
                 )?
-                let .Some(next) = wake_parked_graph_chat(
-                    mut tx, owner.clone(), host_blood.plan.now_ms(),
-                )? else { fail ChatError.Closed }
-                let _ = next
-            },
-            .None => {
-                if state != "open" { fail ChatError.Closed }
-                let _ = tx.exec_params("UPDATE blood_graph_chat SET state='closing' WHERE attempt_id=?1",
-                    [bsqlite.OwnedVal.text(attempt)])?
-            },
+                let .Some(owner_row) = owners else { return .None }
+                let receipt = ChatFinishReceipt { attempt_id: attempt.clone(), request_id: request_id.clone() }
+                let prior = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_graph_chat_finish
+                        WHERE attempt_id=${attempt.clone()} AND request_id=${request_id.clone()}",
+                )?
+                if prior is .Some(_) { return .Some(ChatFinishResult { created: false, request: receipt }) }
+                let owner = GraphChatOwner {
+                    mission: mission.clone(),
+                    build: owner_row.build_id.clone(),
+                    slice: slice.clone(),
+                    attempt: attempt.clone(),
+                    generation: owner_row.generation.to_u64(),
+                }
+                let state = graph_chat_state(tx, owner.clone())?
+                let parked = graph_chat_parked_row(tx, attempt.clone())?
+                match parked {
+                    .Some(closing) => {
+                        if closing { fail ChatError.Closed }
+                        let _ = tx.exec(
+                            sql"UPDATE blood_graph_chat_parked SET closing=1 WHERE attempt_id=${attempt.clone()}",
+                        )?
+                        let woke = wake_parked_graph_chat(
+                            tx, owner.clone(), host_blood.plan.now_ms(),
+                        )?
+                        let .Some(next) = woke else { fail ChatError.Closed }
+                        let _ = next
+                    },
+                    .None => {
+                        if state != "open" { fail ChatError.Closed }
+                        let _ = tx.exec(
+                            sql"UPDATE blood_graph_chat SET state='closing' WHERE attempt_id=${attempt.clone()}",
+                        )?
+                    },
+                }
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_graph_chat_finish VALUES(${attempt.clone()},${request_id.clone()})",
+                )?
+                .Some(ChatFinishResult { created: true, request: receipt })
+            })?
         }
-        let _ = tx.exec_params("INSERT INTO blood_graph_chat_finish VALUES(?1,?2)", binds)?
-        .Some(ChatFinishResult { created: true, request: receipt })
-    }) catch {
+    } catch {
         ChatError.Closed => fail .Closed,
         _ => fail .Store,
     }
+    result
 }
 
 /// Completion closes the enqueue boundary before it touches the Git
 /// checkpoint. Existing or already-offered messages win that boundary.
-priv fn graph_chat_reserve_completion(mut db: bsqlite.Database, run: CoordinationRun) -> Option<str> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error, CoordinationError } {
-    if !wc_table_exists(mut db, "blood_graph_chat") { return .None }
-    let keys = [bsqlite.OwnedVal.text(run.attempt_id), bsqlite.OwnedVal.Int(run.generation.to_i64())]
-    let rows = db.query_params("SELECT state FROM blood_graph_chat WHERE attempt_id=?1 AND generation=?2", keys)?
-    if rows.is_empty() { return .None }
-    let .Some(state) = coord_text_cell(rows, 0u64, 0u64) else { fail .StoreUnavailable }
+priv fn graph_chat_reserve_completion(tx: sql.Tx, run: CoordinationRun) -> Option<str> needs {
+    sql.Db,
+} fails { sql.Error, CoordinationError } {
+    if !wc_table_exists(tx, "blood_graph_chat") { return .None }
+    let row = tx.query_opt<GraphChatStateRow>(
+        sql"SELECT state AS state FROM blood_graph_chat
+            WHERE attempt_id=${run.attempt_id.clone()} AND generation=${run.generation.to_i64()}",
+    )?
+    let .Some(state_row) = row else { return .None }
+    let .Some(state) = state_row.state else { fail CoordinationError.StoreUnavailable }
     if state == "sealed" { return .None }
-    if state == "sealing" { fail .Conflict }
-    let pending = db.query_params("SELECT 1 FROM blood_graph_chat_messages
-        WHERE attempt_id=?1 AND generation=?2 AND status IN ('queued','dispatching') LIMIT 1", keys)?
-    if !pending.is_empty() { return .Some("pending") }
-    let changed = db.exec_params("UPDATE blood_graph_chat SET state='sealing' WHERE attempt_id=?1 AND generation=?2", keys)?
-    if changed != 1i64 { fail .Conflict }
+    if state == "sealing" { fail CoordinationError.Conflict }
+    let pending = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_graph_chat_messages
+            WHERE attempt_id=${run.attempt_id.clone()} AND generation=${run.generation.to_i64()}
+              AND status IN ('queued','dispatching') LIMIT 1",
+    )?
+    if pending is .Some(_) { return .Some("pending") }
+    let changed = tx.exec(
+        sql"UPDATE blood_graph_chat SET state='sealing'
+            WHERE attempt_id=${run.attempt_id.clone()} AND generation=${run.generation.to_i64()}",
+    )?
+    if changed != 1i64 { fail CoordinationError.Conflict }
     .Some(state)
 }
 
 priv fn graph_chat_release_completion(path: str, run: CoordinationRun, state: str) needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    let db = wc_open(path, true) ?? return
-    defer bsqlite.Database.close(move db)
-    let _ = try db.exec_params("UPDATE blood_graph_chat SET state=?3
-        WHERE attempt_id=?1 AND generation=?2 AND state='sealing'",
-        [bsqlite.OwnedVal.text(run.attempt_id), bsqlite.OwnedVal.Int(run.generation.to_i64()), bsqlite.OwnedVal.text(state)])
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "UPDATE blood_graph_chat SET state=?3
+                 WHERE attempt_id=?1 AND generation=?2 AND state='sealing'",
+                [
+                    sql.text(run.attempt_id.clone()),
+                    sql.int(run.generation.to_i64()),
+                    sql.text(state.clone()),
+                ],
+            )?
+        }
+    } catch { _ => () }
 }
 
-priv fn graph_chat_event(mut db: bsqlite.Database, owner: GraphChatOwner, event: host_blood.conversations.Event) needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { ChatError } {
-    host_blood.missions.delivery.append_activity(mut db, owner.build, owner.attempt, host_blood.plan.now_ms(), event) catch {
-        _ => fail .Store,
-    }
+priv fn graph_chat_event(tx: sql.Tx, owner: GraphChatOwner, event: host_blood.conversations.Event) needs {
+    sql.Db, std.sys.Clock,
+} fails { sql.Error } {
+    graph_chat_append_activity(tx, owner.build.clone(), owner.attempt.clone(), host_blood.plan.now_ms(), event)?
 }
 
-priv fn graph_chat_reply_generation(mut db: bsqlite.Database, owner: GraphChatOwner) -> i64 needs {
-    std.sys.Fs,
-} fails { ChatError, bsqlite.Error } {
-    let rows = db.query_params("SELECT count(*) FROM chat_stream_events WHERE scope='worker'
-        AND conversation=?1 AND turn=?2 AND json_extract(envelope,'$.event.type')='turn_started'",
-        [bsqlite.OwnedVal.text(owner.build), bsqlite.OwnedVal.text(owner.attempt)])?
-    wc_i64(rows, 0u64, 0u64)?
+priv fn graph_chat_reply_generation(tx: sql.Tx, owner: GraphChatOwner) -> i64 needs {
+    sql.Db,
+} fails { sql.Error, ChatError } {
+    tx.scalar<i64>(
+        sql"SELECT count(*) FROM chat_stream_events WHERE scope='worker'
+            AND conversation=${owner.build.clone()} AND turn=${owner.attempt.clone()}
+            AND json_extract(envelope,'$.event.type')='turn_started'",
+    )?
 }
 
 /// Poll after a clean provider turn. The writer either claims one FIFO
@@ -380,66 +554,92 @@ priv fn graph_chat_reply_generation(mut db: bsqlite.Database, owner: GraphChatOw
 pub fn take_graph_chat(path: str, owner: GraphChatOwner) -> GraphChatStep needs {
     std.sys.Fs, std.sys.Clock,
 } fails { ChatError } {
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> GraphChatStep {
-        let state = graph_chat_state(mut tx, owner)?
-        if state == "sealed" || state == "sealing" { fail ChatError.Stale }
-        let rows = tx.query_params(
-            "SELECT seq,text,status FROM blood_graph_chat_messages WHERE attempt_id=?1 AND generation=?2
-             AND status IN ('queued','dispatching') ORDER BY seq LIMIT 1",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())])?
-        if rows.is_empty() {
-            if state == "open" {
-                let delivered = tx.query_params("SELECT 1 FROM blood_graph_chat_messages
-                    WHERE attempt_id=?1 AND generation=?2 AND status='replied' LIMIT 1",
-                    [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())])?
-                if !delivered.is_empty() { return .Wait }
-            }
-            let _ = tx.exec_params("UPDATE blood_graph_chat SET state='sealed' WHERE attempt_id=?1 AND generation=?2",
-                [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())])?
-            return .Sealed
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> GraphChatStep {
+                let state = graph_chat_state(tx, owner.clone())?
+                if state == "sealed" || state == "sealing" { fail ChatError.Stale }
+                let generation = owner.generation.to_i64()
+                let rows = tx.query_opt<GraphChatTakeRow>(
+                    sql"SELECT seq AS seq, text AS text, status AS status FROM blood_graph_chat_messages
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation
+                          AND status IN ('queued','dispatching') ORDER BY seq LIMIT 1",
+                )?
+                let .Some(row) = rows else {
+                    if state == "open" {
+                        let delivered = tx.scalar_opt<i64>(
+                            sql"SELECT 1 FROM blood_graph_chat_messages
+                                WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation
+                                  AND status='replied' LIMIT 1",
+                        )?
+                        if delivered is .Some(_) { return .Wait }
+                    }
+                    let _ = tx.exec(
+                        sql"UPDATE blood_graph_chat SET state='sealed'
+                            WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation",
+                    )?
+                    return .Sealed
+                }
+                if row.status != "queued" { fail ChatError.Stale }
+                let seq = row.seq
+                let previous = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_graph_chat_messages
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation
+                          AND reply_generation IS NOT NULL LIMIT 1",
+                )?
+                if previous is .None {
+                    graph_chat_event(tx, owner.clone(), .TurnFinished { status: "completed" })?
+                }
+                graph_chat_event(tx, owner.clone(), .TurnStarted)?
+                let reply_generation = graph_chat_reply_generation(tx, owner.clone())?
+                let _ = tx.exec(
+                    sql"UPDATE blood_graph_chat_messages SET status='dispatching',reply_generation=$reply_generation
+                        WHERE seq=$seq",
+                )?
+                let operation = graph_chat_operation(owner.attempt.clone(), seq.to_u64())
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_graph_chat_operations VALUES($operation,$seq)",
+                )?
+                .Prompt(GraphChatPrompt { sequence: seq.to_u64(), text: row.text.clone() })
+            })?
         }
-        if wc_text(rows, 0u64, 2u64)? != "queued" { fail ChatError.Stale }
-        let seq = wc_i64(rows, 0u64, 0u64)?
-        let previous = tx.query_params("SELECT 1 FROM blood_graph_chat_messages
-            WHERE attempt_id=?1 AND generation=?2 AND reply_generation IS NOT NULL LIMIT 1",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())])?
-        if previous.is_empty() {
-            graph_chat_event(mut tx, owner, .TurnFinished { status: "completed" })?
-        }
-        graph_chat_event(mut tx, owner, .TurnStarted)?
-        let generation = graph_chat_reply_generation(mut tx, owner)?
-        let _ = tx.exec_params("UPDATE blood_graph_chat_messages SET status='dispatching',reply_generation=?2 WHERE seq=?1",
-            [bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(generation)])?
-        let _ = tx.exec_params("INSERT INTO blood_graph_chat_operations VALUES(?1,?2)",
-            [bsqlite.OwnedVal.text(graph_chat_operation(owner.attempt, seq.to_u64())), bsqlite.OwnedVal.Int(seq)])?
-        .Prompt(GraphChatPrompt { sequence: seq.to_u64(), text: wc_text(rows, 0u64, 1u64)? })
-    }) catch {
+    } catch {
         ChatError.Stale => fail .Stale,
         _ => fail .Store,
     }
+    result
 }
 
 /// Only the exact live dispatch can append data or mark a reply complete.
 pub fn update_graph_chat(path: str, owner: GraphChatOwner, sequence: u64, delta: str, complete: bool) -> bool needs {
     std.sys.Fs, std.sys.Clock,
 } fails { ChatError } {
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        if graph_chat_state(mut tx, owner)? == "sealed" { return false }
-        let changed = tx.exec_params("UPDATE blood_graph_chat_messages SET reply=reply || ?4,status=?5
-            WHERE attempt_id=?1 AND generation=?2 AND seq=?3 AND status='dispatching'
-              AND length(CAST(reply AS BLOB)) + ?6 <= 32768",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64()), bsqlite.OwnedVal.Int(sequence.to_i64()),
-             bsqlite.OwnedVal.text(delta), bsqlite.OwnedVal.text(if complete { "replied" } else { "dispatching" }),
-             bsqlite.OwnedVal.Int(delta.len().to_i64())])?
-        if changed != 1i64 { return false }
-        if !delta.is_empty() { graph_chat_event(mut tx, owner, .TextDelta { delta: delta.clone() })? }
-        if complete { graph_chat_event(mut tx, owner, .TurnFinished { status: "completed" })? }
-        true
-    }) catch { _ => fail .Store }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                if graph_chat_state(tx, owner.clone())? == "sealed" { return false }
+                let status = if complete { "replied" } else { "dispatching" }
+                let delta_len = delta.len().to_i64()
+                let generation = owner.generation.to_i64()
+                let sequence_i64 = sequence.to_i64()
+                let changed = tx.exec(
+                    sql"UPDATE blood_graph_chat_messages SET reply=reply || ${delta.clone()},status=$status
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation AND seq=$sequence_i64
+                          AND status='dispatching'
+                          AND length(CAST(reply AS BLOB)) + $delta_len <= 32768",
+                )?
+                if changed != 1i64 { return false }
+                if !delta.is_empty() {
+                    graph_chat_event(tx, owner.clone(), .TextDelta { delta: delta.clone() })?
+                }
+                if complete {
+                    graph_chat_event(tx, owner.clone(), .TurnFinished { status: "completed" })?
+                }
+                true
+            })?
+        }
+    } catch { _ => fail .Store }
+    result
 }
 
 /// Interrupt this generation without reviving an offer that may have reached
@@ -447,16 +647,24 @@ pub fn update_graph_chat(path: str, owner: GraphChatOwner, sequence: u64, delta:
 pub fn retire_graph_chat(path: str, owner: GraphChatOwner, code: str) -> () needs {
     std.sys.Fs, std.sys.Clock,
 } fails { ChatError } {
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let binds = [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())]
-        let _ = tx.exec_params("UPDATE blood_graph_chat SET state='sealed' WHERE attempt_id=?1 AND generation=?2", binds)?
-        let _ = tx.exec_params("UPDATE blood_graph_chat_messages SET status=CASE status
-              WHEN 'queued' THEN 'undelivered' ELSE 'uncertain' END,error_code=?3
-            WHERE attempt_id=?1 AND generation=?2 AND status IN ('queued','dispatching')",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64()), bsqlite.OwnedVal.text(code)])?
-    }) catch { _ => fail .Store }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let generation = owner.generation.to_i64()
+                let _ = tx.exec(
+                    sql"UPDATE blood_graph_chat SET state='sealed'
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation",
+                )?
+                let _ = tx.exec(
+                    sql"UPDATE blood_graph_chat_messages SET status=CASE status
+                            WHEN 'queued' THEN 'undelivered' ELSE 'uncertain' END,error_code=${code.clone()}
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation
+                          AND status IN ('queued','dispatching')",
+                )?
+            })?
+        }
+    } catch { _ => fail .Store }
+    let _ = result
 }
 
 /// Persist the completed exchange history beside an idle Worker and release
@@ -465,8 +673,6 @@ pub fn park_graph_chat(
     path: str, owner: GraphChatOwner,
     original: host_blood.agents.Exchange, recent: Vec<host_blood.agents.Exchange>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let saved_recent: Vec<GraphChatExchange> = []
     for item in recent.view_of() {
         saved_recent.push(GraphChatExchange {
@@ -481,123 +687,119 @@ pub fn park_graph_chat(
         },
         recent: saved_recent,
     })
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let state = graph_chat_state(mut tx, owner)?
-        if state == "sealed" || state == "sealing" { fail ChatError.Stale }
-        if state != "open" { return false }
-        let pending = tx.query_params(
-            "SELECT 1 FROM blood_graph_chat_messages WHERE attempt_id=?1 AND generation=?2
-             AND status IN ('queued','dispatching') LIMIT 1",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.Int(owner.generation.to_i64())],
-        )?
-        if !pending.is_empty() { return false }
-        let _ = tx.exec(GRAPH_CHAT_SCHEMA)?
-        let _ = tx.exec_params(
-            "INSERT INTO blood_graph_chat_parked(
-                attempt_id,build_id,slice_id,mission_id,history_json,closing,created_ms)
-             VALUES(?1,?2,?3,?4,?5,0,?6)
-             ON CONFLICT(attempt_id) DO UPDATE SET
-               build_id=excluded.build_id,slice_id=excluded.slice_id,mission_id=excluded.mission_id,
-               history_json=excluded.history_json,closing=0,created_ms=excluded.created_ms",
-            [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.text(owner.build),
-             bsqlite.OwnedVal.text(owner.slice), bsqlite.OwnedVal.text(owner.mission),
-             bsqlite.OwnedVal.text(history), bsqlite.OwnedVal.Int(host_blood.plan.now_ms().to_i64())],
-        )?
-        true
-    }) catch {
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(GRAPH_CHAT_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let state = graph_chat_state(tx, owner.clone())?
+                if state == "sealed" || state == "sealing" { fail ChatError.Stale }
+                if state != "open" { return false }
+                let generation = owner.generation.to_i64()
+                let pending = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_graph_chat_messages
+                        WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation
+                          AND status IN ('queued','dispatching') LIMIT 1",
+                )?
+                if pending is .Some(_) { return false }
+                let now = host_blood.plan.now_ms().to_i64()
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_graph_chat_parked(
+                            attempt_id,build_id,slice_id,mission_id,history_json,closing,created_ms)
+                        VALUES(${owner.attempt.clone()},${owner.build.clone()},${owner.slice.clone()},
+                               ${owner.mission.clone()},$history,0,$now)
+                        ON CONFLICT(attempt_id) DO UPDATE SET
+                            build_id=excluded.build_id,slice_id=excluded.slice_id,mission_id=excluded.mission_id,
+                            history_json=excluded.history_json,closing=0,created_ms=excluded.created_ms",
+                )?
+                true
+            })?
+        }
+    } catch {
         ChatError.Stale => fail .Stale,
         _ => fail .Store,
     }
+    result
 }
 
-priv fn take_parked_graph_chat(mut tx: bsqlite.Database, owner: GraphChatOwner) -> Option<GraphChatParked> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error, ChatError } {
-    let rows = tx.query_params(
-        "SELECT history_json FROM blood_graph_chat_parked
-         WHERE attempt_id=?1 AND build_id=?2 AND slice_id=?3 AND mission_id=?4",
-        [bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.text(owner.build),
-         bsqlite.OwnedVal.text(owner.slice), bsqlite.OwnedVal.text(owner.mission)],
+priv fn take_parked_graph_chat(tx: sql.Tx, owner: GraphChatOwner) -> Option<GraphChatParked> needs {
+    sql.Db,
+} fails { sql.Error, ChatError } {
+    let rows = tx.query_opt<GraphChatHistoryRow>(
+        sql"SELECT history_json AS history_json FROM blood_graph_chat_parked
+            WHERE attempt_id=${owner.attempt.clone()} AND build_id=${owner.build.clone()}
+              AND slice_id=${owner.slice.clone()} AND mission_id=${owner.mission.clone()}",
     )?
-    if rows.is_empty() { return .None }
-    let raw = wc_text(rows, 0u64, 0u64)?
+    let .Some(row) = rows else { return .None }
+    let .Some(raw) = row.history_json else { fail ChatError.Store }
     let history = std.json.decode<GraphChatHistory>(raw) catch { _ => fail ChatError.Store }
-    let _ = tx.exec_params(
-        "DELETE FROM blood_graph_chat_parked WHERE attempt_id=?1",
-        [bsqlite.OwnedVal.text(owner.attempt)],
+    let _ = tx.exec(
+        sql"DELETE FROM blood_graph_chat_parked WHERE attempt_id=${owner.attempt.clone()}",
     )?
     .Some(GraphChatParked { original: history.original, recent: history.recent })
 }
 
-priv fn graph_chat_parked_row(mut db: bsqlite.Database, attempt: str) -> Option<bool> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    if !wc_table_exists(mut db, "blood_graph_chat_parked") { return .None }
-    let rows = db.query_params(
-        "SELECT closing FROM blood_graph_chat_parked WHERE attempt_id=?1",
-        [bsqlite.OwnedVal.text(attempt)],
+priv fn graph_chat_parked_row(tx: sql.Tx, attempt: str) -> Option<bool> needs {
+    sql.Db,
+} fails { sql.Error } {
+    if !wc_table_exists(tx, "blood_graph_chat_parked") { return .None }
+    let rows = tx.query_opt<GraphChatParkedRow>(
+        sql"SELECT closing AS closing FROM blood_graph_chat_parked WHERE attempt_id=${attempt.clone()}",
     )?
-    if rows.is_empty() { return .None }
-    let cell = rows.cell(0u64, 0u64) ?? return .None
-    .Some((cell.as_i64() ?? 0i64) != 0i64)
+    let .Some(row) = rows else { return .None }
+    let closing = row.closing ?? 0i64
+    .Some(closing != 0i64)
 }
 
 /// Requeue the same physical parked attempt after a chat message or Finish.
 /// The caller already owns the immediate writer transaction.
 priv fn wake_parked_graph_chat(
-    mut tx: bsqlite.Database, owner: GraphChatOwner, ts_ms: u64,
-) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, ChatError } {
-    let slice = tx.query_params(
-        "SELECT s.state,s.error_code FROM blood_multi_slices s
-         JOIN mission_delivery_gate g ON g.build_id=s.build_id AND g.mission_id=?4
-         WHERE s.build_id=?1 AND s.slice_id=?2 AND s.attempt_id=?3",
-        [bsqlite.OwnedVal.text(owner.build), bsqlite.OwnedVal.text(owner.slice),
-         bsqlite.OwnedVal.text(owner.attempt), bsqlite.OwnedVal.text(owner.mission)],
+    tx: sql.Tx, owner: GraphChatOwner, ts_ms: u64,
+) -> Option<u64> needs { sql.Db } fails { sql.Error, ChatError } {
+    let slice = tx.query_opt<GraphChatSliceRow>(
+        sql"SELECT s.state AS state, s.error_code AS error_code FROM blood_multi_slices s
+            JOIN mission_delivery_gate g ON g.build_id=s.build_id AND g.mission_id=${owner.mission.clone()}
+            WHERE s.build_id=${owner.build.clone()} AND s.slice_id=${owner.slice.clone()}
+              AND s.attempt_id=${owner.attempt.clone()}",
     )?
-    if slice.is_empty() { return .None }
-    let slice_state = wc_text(slice, 0u64, 0u64)?
-    let slice_error = wc_opt_text(slice, 0u64, 1u64)?
-    let attempt = tx.query_params(
-        "SELECT state FROM blood_multi_attempts WHERE attempt_id=?1",
-        [bsqlite.OwnedVal.text(owner.attempt)],
+    let .Some(slice_row) = slice else { return .None }
+    let slice_state = slice_row.state.clone()
+    let slice_error = slice_row.error_code.clone()
+    let attempt_state = tx.scalar_opt<str>(
+        sql"SELECT state FROM blood_multi_attempts WHERE attempt_id=${owner.attempt.clone()}",
     )?
-    if attempt.is_empty() || wc_text(attempt, 0u64, 0u64)? != "interrupted" {
+    if attempt_state != .Some("interrupted".clone()) {
         return .None
     }
-    let control = tx.query_params(
-        "SELECT generation,intent,requeued FROM blood_multi_worker_control WHERE attempt_id=?1",
-        [bsqlite.OwnedVal.text(owner.attempt)],
+    let control = tx.query_opt<GraphChatControlRow>(
+        sql"SELECT generation AS generation, intent AS intent, requeued AS requeued
+            FROM blood_multi_worker_control WHERE attempt_id=${owner.attempt.clone()}",
     )?
-    if control.is_empty() { return .None }
-    let generation = wc_i64(control, 0u64, 0u64)?
-    let intent = wc_opt_text(control, 0u64, 1u64)?
+    let .Some(control_row) = control else { return .None }
+    let generation = control_row.generation
+    let intent = control_row.intent.clone()
     if intent is .Some(_) { return .None }
-    let .Some(next_generation) = host_blood.workers.next_persisted_generation(generation.to_u64()) else {
-        return .None
-    }
-    if slice_state == "queued" && wc_i64(control, 0u64, 2u64)? == 1i64
+    let next = host_blood.workers.next_persisted_generation(generation.to_u64())
+    let .Some(next_generation) = next else { return .None }
+    if slice_state == "queued" && control_row.requeued == 1i64
         && generation.to_u64() == owner.generation + 1u64 {
         return .Some(generation.to_u64())
     }
-    if slice_state != "interrupted" || slice_error != .Some("host_interrupted") || generation.to_u64() != owner.generation {
+    if slice_state != "interrupted" || slice_error != .Some("host_interrupted".clone())
+        || generation.to_u64() != owner.generation {
         return .None
     }
-    let bumped = tx.exec_params(
-        "UPDATE blood_multi_worker_control
-         SET intent=NULL,requeued=1,generation=?,updated_ms=?
-         WHERE attempt_id=? AND generation=?",
-        [bsqlite.OwnedVal.Int(next_generation.to_i64()),
-         bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-         bsqlite.OwnedVal.text(owner.attempt),
-         bsqlite.OwnedVal.Int(generation)],
+    let ts = ts_ms.to_i64()
+    let next_i64 = next_generation.to_i64()
+    let bumped = tx.exec(
+        sql"UPDATE blood_multi_worker_control
+            SET intent=NULL,requeued=1,generation=$next_i64,updated_ms=$ts
+            WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation",
     )?
     if bumped != 1i64 { return .None }
-    let queued = tx.exec_params(
-        "UPDATE blood_multi_slices SET state='queued',error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=?
-         WHERE build_id=? AND slice_id=? AND attempt_id=? AND state='interrupted' AND error_code='host_interrupted'",
-        [bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-         bsqlite.OwnedVal.text(owner.build), bsqlite.OwnedVal.text(owner.slice),
-         bsqlite.OwnedVal.text(owner.attempt)],
+    let queued = tx.exec(
+        sql"UPDATE blood_multi_slices SET state='queued',error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=$ts
+            WHERE build_id=${owner.build.clone()} AND slice_id=${owner.slice.clone()}
+              AND attempt_id=${owner.attempt.clone()} AND state='interrupted' AND error_code='host_interrupted'",
     )?
     if queued != 1i64 { fail ChatError.Stale }
     .Some(next_generation)
@@ -606,13 +808,20 @@ priv fn wake_parked_graph_chat(
 /// Startup retires every prior process's inbox before any new provider is
 /// launched. A message already offered stays ambiguous across a restart.
 pub fn recover_graph_chat(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
-    let db = wc_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    if !wc_table_exists(mut db, "blood_graph_chat") { return }
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let _ = tx.exec("UPDATE blood_graph_chat SET state='sealed' WHERE state!='sealed'")?
-        let _ = tx.exec("UPDATE blood_graph_chat_messages SET status=CASE status
-            WHEN 'queued' THEN 'undelivered' ELSE 'uncertain' END,error_code='host_interrupted'
-            WHERE status IN ('queued','dispatching')")?
-    }) catch { _ => fail .Store }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                if !wc_table_exists(tx, "blood_graph_chat") { return () }
+                let _ = tx.exec(
+                    sql"UPDATE blood_graph_chat SET state='sealed' WHERE state!='sealed'",
+                )?
+                let _ = tx.exec(
+                    sql"UPDATE blood_graph_chat_messages SET status=CASE status
+                            WHEN 'queued' THEN 'undelivered' ELSE 'uncertain' END,error_code='host_interrupted'
+                        WHERE status IN ('queued','dispatching')",
+                )?
+            })?
+        }
+    } catch { _ => fail .Store }
+    let _ = result
 }

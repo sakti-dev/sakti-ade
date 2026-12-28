@@ -26,49 +26,45 @@ pub enum ArtifactReconcileError {
 /// shared Host database, so a live publisher holding its receipt transaction
 /// excludes the scan and the scan excludes new publishers. The artifact
 /// directory is additionally pinned and validated private before any unlink.
+@derive(sql.Row)
+priv struct ArtifactReceiptRow {
+    pub artifact_id: str,
+    pub relative_path: str,
+}
+
 pub fn reconcile_overflow_artifacts(
     path: str,
     root: str,
 ) -> ArtifactReconcileResult needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { ArtifactReconcileError } {
-    let db = host_blood.missions.integration.open_delivery(path, true) catch {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> ArtifactReconcileResult {
+                let tables = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_overflow_artifacts'",
+                )?
+                if tables is .None {
+                    return ArtifactReconcileResult { removed_artifacts: 0u64, removed_temps: 0u64 }
+                }
+                let rows = tx.query_as<ArtifactReceiptRow>(
+                    sql"SELECT artifact_id, relative_path FROM codemode_overflow_artifacts",
+                )?
+                let retained_names: Set<str> = Set.new()
+                for row in rows {
+                    let id = row.artifact_id.clone()
+                    if artifact_name(id.clone()) is .Some(expected) {
+                        retained_names.insert(expected)
+                    }
+                    // Preserve any receipt-named leaf even if the row is malformed.
+                    retained_names.insert(row.relative_path.clone())
+                }
+                reconcile_artifact_directory(root.clone(), retained_names)?
+            })?
+        }
+    } catch {
         _ => fail .Unavailable,
     }
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> ArtifactReconcileResult {
-        let tables = tx.query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_overflow_artifacts'",
-        ) catch { _ => fail ArtifactReconcileError.Unavailable }
-        if tables.is_empty() {
-            return ArtifactReconcileResult { removed_artifacts: 0u64, removed_temps: 0u64 }
-        }
-        let rows = tx.query(
-            "SELECT artifact_id, relative_path FROM codemode_overflow_artifacts",
-        ) catch { _ => fail ArtifactReconcileError.Unavailable }
-        let retained_names: Set<str> = Set.new()
-        for index in 0..rows.len() {
-            let .Some(id_cell) = rows.cell(index, 0u64) else {
-                fail ArtifactReconcileError.Unavailable
-            }
-            let .Some(id_value) = id_cell.as_str() else {
-                fail ArtifactReconcileError.Unavailable
-            }
-            let id = id_value.clone()
-            if artifact_name(id.clone()) is .Some(expected) {
-                retained_names.insert(expected)
-            }
-            let .Some(path_cell) = rows.cell(index, 1u64) else {
-                fail ArtifactReconcileError.Unavailable
-            }
-            let .Some(path_value) = path_cell.as_str() else {
-                fail ArtifactReconcileError.Unavailable
-            }
-            // Preserve any receipt-named leaf even if the row is malformed.
-            retained_names.insert(path_value.clone())
-        }
-        reconcile_artifact_directory(root.clone(), retained_names)?
-    }) catch { _ => fail .Unavailable }
 }
 
 priv fn reconcile_artifact_directory(

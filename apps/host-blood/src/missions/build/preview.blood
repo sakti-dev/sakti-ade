@@ -154,6 +154,61 @@ priv struct CheckSnapshot {
     pub text: str,
 }
 
+@derive(sql.Row)
+priv struct PreviewGateRow {
+    pub spec_revision: Option<i64>,
+    pub approved_revision: Option<i64>,
+    pub build_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PreviewMissionProjectRow {
+    pub project_id: Option<str>,
+    pub project_json: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PreviewProjectRow {
+    pub name: str,
+    pub root_path: str,
+}
+
+@derive(sql.Row)
+priv struct PreviewSpecificationRow {
+    pub origin: Option<str>,
+    pub source_turn_id: Option<str>,
+    pub content: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PreviewCheckSnapshotRow {
+    pub sha256: str,
+    pub content: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct PreviewDigestRow {
+    pub verification_check_sha256: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PreviewApprovedRevisionRow {
+    pub approved_revision: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct PreviewReferenceRow {
+    pub project: Option<str>,
+    pub doc_path: Option<str>,
+    pub sha256: str,
+    pub content: str,
+}
+
+@derive(sql.Row)
+priv struct PreviewContentRow {
+    pub content: str,
+}
+
 priv struct GitAnswer {
     pub code: i64,
     pub out: Vec<u8>,
@@ -168,63 +223,111 @@ const CHECK_LIMIT: u64 = 16 * 1024
 pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { bsqlite.Error, PreviewError } {
-    if !host_blood.missions.specify.valid_uuid(mission_id) {
-        fail PreviewError.InvalidRequest
+    let result = try {
+        if !host_blood.missions.specify.valid_uuid(mission_id) {
+            fail PreviewError.InvalidRequest
+        }
+        store_exists(db_path)?
+        let projects = read_mission_projects(db_path.clone(), mission_id.clone())?
+        let gate = pv_read_gate(db_path.clone(), mission_id.clone())? ?? fail PreviewError.UnapprovedRevision
+        let revision = gate.current
+        let pending = orchestration_pending(db_path.clone(), mission_id.clone(), revision)?
+        if gate.approved != .Some(revision) && !pending {
+            fail PreviewError.UnapprovedRevision
+        }
+        if gate.build.is_some() || build_started(db_path.clone(), mission_id.clone())? {
+            fail PreviewError.BuildInProgress
+        }
+        let specification = read_specification(db_path.clone(), mission_id.clone(), revision, projects.clone())?
+        let locations = resolve_locations(db_path.clone(), projects.clone())?
+        let digest = reviewed_check_digest(db_path.clone(), data_dir.clone(), mission_id.clone(), specification.clone(), projects.clone(), locations.clone())?
+        let _ = digest
+        let (pins, _changes) = reviewed_changes(db_path, data_dir, mission_id.clone(), projects.clone(), .Some(revision)) catch {
+            PreviewError.StoreUnavailable => fail PreviewError.StoreUnavailable,
+            PreviewError.ProjectUnavailable => fail PreviewError.WorktreeConflict,
+            PreviewError.WorktreeConflict => fail PreviewError.WorktreeConflict,
+            PreviewError.CheckUnavailable => fail PreviewError.CheckUnavailable,
+            PreviewError.CheckSnapshotMissing => fail PreviewError.CheckSnapshotMissing,
+            PreviewError.CheckSnapshotStale => fail PreviewError.CheckSnapshotStale,
+            _ => fail PreviewError.WorktreeConflict,
+        }
+        let commits: Option<Map<str, str>> = if pins.len() == 0 { .None } else { .Some(pins) }
+        BuildPreview {
+            mission_id: mission_id.clone(),
+            specification: specification,
+            projects: projects,
+            specify_commits: commits,
+        }
+    } catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
+        sql.Error.NotFound => fail bsqlite.Error.NotFound,
+        sql.Error.Decode => fail bsqlite.Error.Mismatch,
+        sql.Error.Transaction => fail bsqlite.Error.Transaction,
+        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
+        sql.Error.Connection => fail bsqlite.Error.Io,
+        _ => fail bsqlite.Error.Corrupt,
     }
-    store_exists(db_path)?
-    let projects = read_mission_projects(db_path, mission_id)?
-    let gate = pv_read_gate(db_path, mission_id)? ?? fail PreviewError.UnapprovedRevision
-    let revision = gate.current
-    let pending = orchestration_pending(db_path, mission_id, revision)?
-    if gate.approved != .Some(revision) && !pending {
-        fail PreviewError.UnapprovedRevision
-    }
-    if gate.build.is_some() || build_started(db_path, mission_id)? {
-        fail PreviewError.BuildInProgress
-    }
-    let specification = read_specification(db_path, mission_id, revision, projects)?
-    let locations = resolve_locations(db_path, projects.clone())?
-    let digest = reviewed_check_digest(db_path, data_dir, mission_id, specification.clone(), projects, locations.clone())?
-    let _ = digest
-    let (pins, _changes) = reviewed_changes(db_path, data_dir, mission_id, projects, .Some(revision)) catch {
-        PreviewError.StoreUnavailable => fail PreviewError.StoreUnavailable,
-        PreviewError.ProjectUnavailable => fail PreviewError.WorktreeConflict,
-        PreviewError.WorktreeConflict => fail PreviewError.WorktreeConflict,
-        PreviewError.CheckUnavailable => fail PreviewError.CheckUnavailable,
-        PreviewError.CheckSnapshotMissing => fail PreviewError.CheckSnapshotMissing,
-        PreviewError.CheckSnapshotStale => fail PreviewError.CheckSnapshotStale,
-        _ => fail PreviewError.WorktreeConflict,
-    }
-    let commits: Option<Map<str, str>> = if pins.len() == 0 { .None } else { .Some(pins) }
-    BuildPreview {
-        mission_id: mission_id.clone(),
-        specification: specification,
-        projects: projects,
-        specify_commits: commits,
-    }
+    result
 }
 
 pub fn specification_changes_inner(db_path: str, data_dir: str, mission_id: str) -> SpecificationChanges needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { bsqlite.Error, PreviewError } {
-    if !host_blood.missions.specify.valid_uuid(mission_id) {
-        fail PreviewError.InvalidRequest
+    let result = try {
+        if !host_blood.missions.specify.valid_uuid(mission_id) {
+            fail PreviewError.InvalidRequest
+        }
+        store_exists(db_path)?
+        if build_started(db_path.clone(), mission_id.clone())? {
+            fail PreviewError.BuildInProgress
+        }
+        let projects = read_mission_projects(db_path.clone(), mission_id.clone())?
+        let (pins, changes) = reviewed_changes(db_path, data_dir, mission_id, projects, .None) catch {
+            PreviewError.StoreUnavailable => fail PreviewError.StoreUnavailable,
+            PreviewError.ProjectUnavailable => fail PreviewError.WorktreeConflict,
+            PreviewError.WorktreeConflict => fail PreviewError.WorktreeConflict,
+            PreviewError.CheckUnavailable => fail PreviewError.CheckUnavailable,
+            PreviewError.CheckSnapshotMissing => fail PreviewError.CheckSnapshotMissing,
+            PreviewError.CheckSnapshotStale => fail PreviewError.CheckSnapshotStale,
+            _ => fail PreviewError.WorktreeConflict,
+        }
+        SpecificationChanges { changes: changes, specify_commits: pins }
+    } catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
+        sql.Error.NotFound => fail bsqlite.Error.NotFound,
+        sql.Error.Decode => fail bsqlite.Error.Mismatch,
+        sql.Error.Transaction => fail bsqlite.Error.Transaction,
+        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
+        sql.Error.Connection => fail bsqlite.Error.Io,
+        _ => fail bsqlite.Error.Corrupt,
     }
-    store_exists(db_path)?
-    if build_started(db_path, mission_id)? {
-        fail PreviewError.BuildInProgress
-    }
-    let projects = read_mission_projects(db_path, mission_id)?
-    let (pins, changes) = reviewed_changes(db_path, data_dir, mission_id, projects, .None) catch {
-        PreviewError.StoreUnavailable => fail PreviewError.StoreUnavailable,
-        PreviewError.ProjectUnavailable => fail PreviewError.WorktreeConflict,
-        PreviewError.WorktreeConflict => fail PreviewError.WorktreeConflict,
-        PreviewError.CheckUnavailable => fail PreviewError.CheckUnavailable,
-        PreviewError.CheckSnapshotMissing => fail PreviewError.CheckSnapshotMissing,
-        PreviewError.CheckSnapshotStale => fail PreviewError.CheckSnapshotStale,
-        _ => fail PreviewError.WorktreeConflict,
-    }
-    SpecificationChanges { changes: changes, specify_commits: pins }
+    result
 }
 
 // --- Storage reads ----------------------------------------------------------
@@ -267,81 +370,102 @@ priv fn optional_pv_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) ->
     .Some(value.to_u64())
 }
 
-priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
+priv fn table_exists_sql(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let count = sql.scalar<i64>(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+        [sql.text(name)],
     )?
-    !rows.is_empty() && (optional_pv_u64_cell(rows, 0, 0) ?? 0) > 0
+    count > 0i64
 }
 
-priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
-    if rows.is_empty() { return .None }
-    .Some(PreviewGate {
-        current: pv_u64_cell(rows, 0, 0)?,
-        approved: optional_pv_u64_cell(rows, 0, 1),
-        build: optional_pv_text_cell(rows, 0, 2),
-    })
-}
-
-priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let gate = db.query_params(
-        "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id.clone())],
-    )?
-    if !gate.is_empty() && optional_pv_text_cell(gate, 0, 0).is_some() {
-        return true
+priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let row = sql.query_opt<PreviewGateRow>(
+            "SELECT spec_revision AS spec_revision,approved_revision AS approved_revision,build_id AS build_id
+             FROM mission_delivery_gate WHERE mission_id=?",
+            [sql.text(mission_id)],
+        )?
+        let .Some(found) = row else { return .None }
+        let .Some(current_raw) = found.spec_revision else { fail PreviewError.StoreUnavailable }
+        if current_raw < 0i64 { fail PreviewError.StoreUnavailable }
+        let approved: Option<u64> = match found.approved_revision {
+            .Some(value) => if value < 0i64 { .None } else { .Some(value.to_u64()) },
+            .None => .None,
+        }
+        .Some(PreviewGate {
+            current: current_raw.to_u64(),
+            approved: approved,
+            build: found.build_id.clone(),
+        })
     }
-    if !table_exists(mut db, "build_authorizations")? {
-        return false
-    }
-    let rows = db.query_params(
-        "SELECT 1 FROM build_authorizations WHERE mission_id=? LIMIT 1",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
-    !rows.is_empty()
 }
 
-priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    if !table_exists(mut db, "orchestration_submissions")? { return false }
-    let rows = db.query_params(
-        "SELECT 1 FROM orchestration_submissions WHERE mission_id=? AND revision=? LIMIT 1",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
-    )?
-    !rows.is_empty()
+priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let gate_build = sql.scalar_opt<str>(
+            "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
+            [sql.text(mission_id.clone())],
+        )?
+        if gate_build is .Some(_) {
+            return true
+        }
+        if !table_exists_sql("build_authorizations")? {
+            return false
+        }
+        let found = sql.scalar_opt<i64>(
+            "SELECT 1 FROM build_authorizations WHERE mission_id=? LIMIT 1",
+            [sql.text(mission_id.clone())],
+        )?
+        found is .Some(_)
+    }
+}
+
+priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        if !table_exists_sql("orchestration_submissions")? { return false }
+        let found = sql.scalar_opt<i64>(
+            "SELECT 1 FROM orchestration_submissions WHERE mission_id=? AND revision=? LIMIT 1",
+            [sql.text(mission_id), sql.int(revision.to_i64())],
+        )?
+        found is .Some(_)
+    }
 }
 
 priv fn read_mission_projects(path: str, mission_id: str) -> Vec<PreviewProject> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let mission = db.query_params(
-        "SELECT 1 FROM mission_approvals WHERE mission_id=? LIMIT 1",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
-    if mission.is_empty() { fail PreviewError.UnknownMission }
-    let rows = db.query_params(
-        "SELECT project_id,project_json FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
-    if rows.is_empty() || rows.len() > 8 { fail PreviewError.StoreUnavailable }
+} fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    let loaded: Option<Vec<PreviewMissionProjectRow>> = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let mission = sql.scalar_opt<i64>(
+                "SELECT 1 FROM mission_approvals WHERE mission_id=? LIMIT 1",
+                [sql.text(mission_id.clone())],
+            )?
+            if mission is .None { fail PreviewError.UnknownMission }
+            let rows = sql.query_as<PreviewMissionProjectRow>(
+                "SELECT project_id AS project_id,project_json AS project_json FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+                [sql.text(mission_id.clone())],
+            )?
+            if rows.is_empty() || rows.len() > 8u64 {
+                fail PreviewError.StoreUnavailable
+            }
+            Option.Some(rows)
+        }
+    } catch {
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail PreviewError.StoreUnavailable,
+    }
+    let .Some(rows) = loaded else { return [] }
     let projects: Vec<PreviewProject> = []
     let seen = Set.new<str>()
     let seen_common = Set.new<str>()
-    for ordinal in 0..rows.len() {
-        let pid = pv_text_cell(rows, ordinal, 0)?
-        let raw = pv_text_cell(rows, ordinal, 1)?
+    for row in rows.view_of() {
+        let .Some(pid) = row.project_id.clone() else { fail PreviewError.StoreUnavailable }
+        let .Some(raw) = row.project_json.clone() else { fail PreviewError.StoreUnavailable }
         if !host_blood.missions.specify.valid_uuid(pid.clone()) || !seen.insert(pid.clone()) {
             fail PreviewError.StoreUnavailable
         }
@@ -350,13 +474,17 @@ priv fn read_mission_projects(path: str, mission_id: str) -> Vec<PreviewProject>
             .Err(_) => fail PreviewError.StoreUnavailable,
         }
         if saved.project_id != pid { fail PreviewError.StoreUnavailable }
-        let project_rows = db.query_params(
-            "SELECT name,root_path FROM projects WHERE project_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(pid.clone())],
-        )?
-        if project_rows.is_empty() { fail PreviewError.ProjectUnavailable }
-        let table_name = pv_text_cell(project_rows, 0, 0)?
-        let root_path = pv_text_cell(project_rows, 0, 1)?
+        let project_row = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.query_opt<PreviewProjectRow>(
+                    "SELECT name AS name,root_path AS root_path FROM projects WHERE project_id=? LIMIT 1",
+                    [sql.text(pid.clone())],
+                )?
+            }
+        } catch { _ => fail PreviewError.StoreUnavailable }
+        let .Some(project_row_value) = project_row else { fail PreviewError.ProjectUnavailable }
+        let table_name = project_row_value.name.clone()
+        let root_path = project_row_value.root_path.clone()
         let name = if !saved.name.is_empty() { saved.name.clone() } else { table_name }
         let branch = ""
         let commit = ""
@@ -394,7 +522,7 @@ priv fn read_mission_projects(path: str, mission_id: str) -> Vec<PreviewProject>
 
 priv fn resolve_locations(db_path: str, projects: Vec<PreviewProject>) -> Vec<Location> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let locations: Vec<Location> = []
     for project in projects.view_of() {
         let loc = location_of_for_project(db_path, project.project_id.clone())?
@@ -421,17 +549,18 @@ priv fn read_specification(
     mission_id: str,
     revision: u64,
     projects: Vec<PreviewProject>,
- ) -> PreviewSpecification needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT origin,source_turn_id,content FROM specify_revisions WHERE mission_id=? AND revision=?",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
-    )?
-    if rows.is_empty() { fail PreviewError.UnapprovedRevision }
-    let origin = pv_text_cell(rows, 0, 0)?
-    let source_turn = optional_pv_text_cell(rows, 0, 1)
-    let raw = pv_text_cell(rows, 0, 2)?
+ ) -> PreviewSpecification needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    let row = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.query_opt<PreviewSpecificationRow>(
+            "SELECT origin AS origin,source_turn_id AS source_turn_id,content AS content FROM specify_revisions WHERE mission_id=? AND revision=?",
+            [sql.text(mission_id.clone()), sql.int(revision.to_i64())],
+        )?
+    }
+    let .Some(found) = row else { fail PreviewError.UnapprovedRevision }
+    let .Some(origin) = found.origin.clone() else { fail PreviewError.StoreUnavailable }
+    let source_turn = found.source_turn_id.clone()
+    let .Some(raw) = found.content.clone() else { fail PreviewError.StoreUnavailable }
     let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
         .Ok(value) => value,
         .Err(_) => fail PreviewError.StoreUnavailable,
@@ -791,16 +920,75 @@ priv fn check_snapshot_on(
     }
 }
 
+priv fn check_snapshot_query(
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    check: host_blood.missions.specify.VerificationCheck,
+) -> CheckSnapshot needs { sql.Db } fails { sql.Error, PreviewError } {
+    if !valid_check_path(check.script.clone()) { fail PreviewError.CheckUnavailable }
+    let found = sql.query_opt<PreviewCheckSnapshotRow>(
+        "SELECT sha256 AS sha256,content AS content FROM specify_verification_check_snapshots
+         WHERE mission_id=? AND revision=? AND project_id=? AND path=?",
+        [
+            sql.text(mission_id), sql.int(revision.to_i64()),
+            sql.text(project_id.clone()), sql.text(check.script.clone()),
+        ],
+    )?
+    let .Some(snapshot) = found else { fail PreviewError.CheckSnapshotMissing }
+    let sha = snapshot.sha256.clone()
+    let bytes = snapshot.content.clone()
+    if bytes.len() == 0u64 || bytes.len() > 16u64 * 1024u64 { fail PreviewError.CheckUnavailable }
+    if sha.len() != 64u64 || !valid_sha(sha.clone()) { fail PreviewError.CheckUnavailable }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail PreviewError.CheckUnavailable
+    if !valid_check_text(text.clone()) { fail PreviewError.CheckUnavailable }
+    let actual = sha256_of_text(text.clone()) ?? fail PreviewError.CheckUnavailable
+    if actual != sha { fail PreviewError.CheckUnavailable }
+    CheckSnapshot {
+        project_id: project_id.clone(),
+        path: check.script.clone(),
+        sha256: sha,
+        text: text,
+    }
+}
+
 priv fn reviewed_check_snapshot(
     path: str,
     mission_id: str,
     revision: u64,
     project_id: str,
     check: host_blood.missions.specify.VerificationCheck,
-) -> CheckSnapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    check_snapshot_on(mut db, mission_id, revision, project_id, check)?
+) -> CheckSnapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        check_snapshot_query(mission_id, revision, project_id, check)?
+    }
+}
+
+/// Re-read the frozen snapshot digest inside a `sql.Tx` approval write transaction.
+pub fn check_snapshot_digest_in_tx(
+    tx: sql.Tx,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    check: host_blood.missions.specify.VerificationCheck,
+) -> str needs { sql.Db } fails { sql.Error, PreviewError } {
+    if !valid_check_path(check.script.clone()) { fail PreviewError.CheckUnavailable }
+    let found = tx.query_opt<PreviewCheckSnapshotRow>(
+        sql"SELECT sha256 AS sha256,content AS content FROM specify_verification_check_snapshots
+            WHERE mission_id=${mission_id.clone()} AND revision=${revision.to_i64()}
+              AND project_id=${project_id.clone()} AND path=${check.script.clone()}",
+    )?
+    let .Some(snapshot) = found else { fail PreviewError.CheckSnapshotMissing }
+    let sha = snapshot.sha256.clone()
+    let bytes = snapshot.content.clone()
+    if bytes.len() == 0u64 || bytes.len() > 16u64 * 1024u64 { fail PreviewError.CheckUnavailable }
+    if sha.len() != 64u64 || !valid_sha(sha.clone()) { fail PreviewError.CheckUnavailable }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail PreviewError.CheckUnavailable
+    if !valid_check_text(text.clone()) { fail PreviewError.CheckUnavailable }
+    let actual = sha256_of_text(text.clone()) ?? fail PreviewError.CheckUnavailable
+    if actual != sha { fail PreviewError.CheckUnavailable }
+    sha
 }
 
 /// Re-read the frozen snapshot digest inside the approval write transaction.
@@ -861,15 +1049,15 @@ pub fn check_data_dir(db_path: str) -> str needs { std.sys.Env } {
 
 priv fn approval_revision_raw(db_path: str, mission_id: str, revision: u64) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
-    )?
-    if rows.is_empty() { return "" }
-    pv_text_cell(rows, 0, 0)?
+} fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { fail PreviewError.StoreUnavailable }
+    let raw = provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+            [sql.text(mission_id), sql.int(revision.to_i64())],
+        )?
+    }
+    raw ?? ""
 }
 
 /// Validate the reviewed Mission-worktree check before Build approval and
@@ -884,32 +1072,56 @@ pub fn approval_check_digest(
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { bsqlite.Error, PreviewError } {
-    let raw = approval_revision_raw(db_path.clone(), mission_id.clone(), revision)?
-    if raw.is_empty() { fail PreviewError.StoreUnavailable }
-    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
-        .Ok(value) => value,
-        .Err(_) => fail PreviewError.StoreUnavailable,
+    let result = try {
+        let raw = approval_revision_raw(db_path.clone(), mission_id.clone(), revision)?
+        if raw.is_empty() { fail PreviewError.StoreUnavailable }
+        let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
+            .Ok(value) => value,
+            .Err(_) => fail PreviewError.StoreUnavailable,
+        }
+        let .Some(check) = content.verification_check else { return .None }
+        if check.source == "pinned_base" || check.source.is_empty() {
+            return .None
+        }
+        let projects = read_mission_projects(db_path.clone(), mission_id.clone())?
+        if projects.len() != 1 { fail PreviewError.SingleProjectRequired }
+        let project = projects[0].clone()
+        if project.project_id != project_id { fail PreviewError.CheckSnapshotStale }
+        if !expected_base.is_empty() && project.base_commit != expected_base {
+            fail PreviewError.CheckSnapshotStale
+        }
+        let snapshot = reviewed_check_snapshot(
+            db_path.clone(), mission_id.clone(), revision, project_id.clone(), check.clone(),
+        )?
+        let locations = resolve_locations(db_path, [project.clone()])?
+        let .Some(loc) = locations.get_view(0) else { fail PreviewError.CheckSnapshotStale }
+        confirm_verification_worktree(
+            data_dir, mission_id, project, loc.clone(), check, snapshot.sha256.clone(),
+        )?
+        .Some(snapshot.sha256)
+    } catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
+        sql.Error.NotFound => fail bsqlite.Error.NotFound,
+        sql.Error.Decode => fail bsqlite.Error.Mismatch,
+        sql.Error.Transaction => fail bsqlite.Error.Transaction,
+        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
+        sql.Error.Connection => fail bsqlite.Error.Io,
+        _ => fail bsqlite.Error.Corrupt,
     }
-    let .Some(check) = content.verification_check else { return .None }
-    if check.source == "pinned_base" || check.source.is_empty() {
-        return .None
-    }
-    let projects = read_mission_projects(db_path.clone(), mission_id.clone())?
-    if projects.len() != 1 { fail PreviewError.SingleProjectRequired }
-    let project = projects[0].clone()
-    if project.project_id != project_id { fail PreviewError.CheckSnapshotStale }
-    if !expected_base.is_empty() && project.base_commit != expected_base {
-        fail PreviewError.CheckSnapshotStale
-    }
-    let snapshot = reviewed_check_snapshot(
-        db_path.clone(), mission_id.clone(), revision, project_id.clone(), check.clone(),
-    )?
-    let locations = resolve_locations(db_path, [project.clone()])?
-    let .Some(loc) = locations.get_view(0) else { fail PreviewError.CheckSnapshotStale }
-    confirm_verification_worktree(
-        data_dir, mission_id, project, loc.clone(), check, snapshot.sha256.clone(),
-    )?
-    .Some(snapshot.sha256)
+    result
 }
 
 /// Report why the saved revision cannot run Contract Freeze. A blocker affects
@@ -919,41 +1131,65 @@ pub fn max_preview_blocker(
     check: Option<host_blood.missions.specify.VerificationCheck>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
 fails { bsqlite.Error, PreviewError } {
-    if project_ids.len() != 1u64 { return .Some("contract_freeze_single_project_required") }
-    let .Some(check) = check else { return .Some("contract_freeze_check_required") }
-    let projects = read_mission_projects(db_path, mission_id)?
-    let project_id = project_ids[0u64].clone()
-    if projects.len() != 1u64 || projects[0u64].project_id != project_id {
-        fail PreviewError.StoreUnavailable
-    }
-    let project = projects[0u64].clone()
-    if check.source != "pinned_base" {
-        let snapshot = reviewed_check_snapshot(db_path, mission_id, revision, project_id.clone(), check.clone()) catch {
-            PreviewError.CheckSnapshotMissing => return .Some("contract_freeze_check_snapshot_missing"),
-            PreviewError.CheckUnavailable => return .Some("contract_freeze_check_unavailable"),
+    let result = try {
+        if project_ids.len() != 1u64 { return .Some("contract_freeze_single_project_required") }
+        let .Some(check) = check else { return .Some("contract_freeze_check_required") }
+        let projects = read_mission_projects(db_path.clone(), mission_id.clone())?
+        let project_id = project_ids[0u64].clone()
+        if projects.len() != 1u64 || projects[0u64].project_id != project_id {
+            fail PreviewError.StoreUnavailable
+        }
+        let project = projects[0u64].clone()
+        if check.source != "pinned_base" {
+            let snapshot = reviewed_check_snapshot(db_path.clone(), mission_id.clone(), revision, project_id.clone(), check.clone()) catch {
+                PreviewError.CheckSnapshotMissing => return .Some("contract_freeze_check_snapshot_missing"),
+                PreviewError.CheckUnavailable => return .Some("contract_freeze_check_unavailable"),
+                _ => ?,
+            }
+            let loc = location_of_for_project(db_path.clone(), project_id) catch {
+                PreviewError.ProjectUnavailable => return .Some("contract_freeze_check_snapshot_stale"),
+                _ => ?,
+            }
+            confirm_verification_worktree(
+                check_data_dir(db_path.clone()), mission_id, project, loc, check, snapshot.sha256,
+            ) catch {
+                PreviewError.CheckSnapshotStale => return .Some("contract_freeze_check_snapshot_stale"),
+                PreviewError.WorktreeConflict => return .Some("contract_freeze_check_snapshot_stale"),
+                _ => ?,
+            }
+            return .None
+        }
+        let loc = location_of_for_project(db_path.clone(), project_id) catch {
+            PreviewError.ProjectUnavailable => return .Some("contract_freeze_check_unavailable"),
             _ => ?,
         }
-        let loc = location_of_for_project(db_path, project_id) catch {
-            PreviewError.ProjectUnavailable => return .Some("contract_freeze_check_snapshot_stale"),
-            _ => ?,
+        if !host_blood.missions.specify.pinned_check_available(loc.root, loc.common, project.base_commit, check) {
+            return .Some("contract_freeze_check_unavailable")
         }
-        confirm_verification_worktree(
-            check_data_dir(db_path), mission_id, project, loc, check, snapshot.sha256,
-        ) catch {
-            PreviewError.CheckSnapshotStale => return .Some("contract_freeze_check_snapshot_stale"),
-            PreviewError.WorktreeConflict => return .Some("contract_freeze_check_snapshot_stale"),
-            _ => ?,
-        }
-        return .None
+        .None
+    } catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
+        sql.Error.NotFound => fail bsqlite.Error.NotFound,
+        sql.Error.Decode => fail bsqlite.Error.Mismatch,
+        sql.Error.Transaction => fail bsqlite.Error.Transaction,
+        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
+        sql.Error.Connection => fail bsqlite.Error.Io,
+        _ => fail bsqlite.Error.Corrupt,
     }
-    let loc = location_of_for_project(db_path, project_id) catch {
-        PreviewError.ProjectUnavailable => return .Some("contract_freeze_check_unavailable"),
-        _ => ?,
-    }
-    if !host_blood.missions.specify.pinned_check_available(loc.root, loc.common, project.base_commit, check) {
-        return .Some("contract_freeze_check_unavailable")
-    }
-    .None
+    result
 }
 
 /// Load the frozen Mission-worktree check snapshot after approval or restart.
@@ -971,57 +1207,65 @@ pub fn approved_check_snapshot(
         return .None
     }
     if !valid_check_path(check.script.clone()) { return .None }
-    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? return .None
-    defer bsqlite.Database.close(move db)
-    let member = build_has_project(mut db, build_id.clone(), project_id.clone())
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .None }
+    let member = build_has_project_at(db_path.clone(), build_id.clone(), project_id.clone())
     if !member { return .None }
-    let rows = db.query_params(
-        "SELECT a.verification_check_sha256 FROM build_authorizations a
-         WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
-         LIMIT 1",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-        ],
-    ) ?? return .None
-    if rows.is_empty() { return .None }
-    let .Some(digest) = optional_pv_text_cell(rows, 0, 0) else { return .None }
-    let snapshot = check_snapshot_on(mut db, mission_id, revision, project_id, check) catch {
-        _ => return .None,
-    }
-    if snapshot.sha256 != digest { return .None }
-    .Some(host_blood.missions.specify.VerificationCheckSnapshot {
-        project_id: snapshot.project_id,
-        path: snapshot.path,
-        sha256: snapshot.sha256,
-        text: snapshot.text,
-    })
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            let digest = sql.scalar_opt<str>(
+                "SELECT a.verification_check_sha256 FROM build_authorizations a
+                 WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
+                 LIMIT 1",
+                [
+                    sql.text(build_id), sql.text(mission_id.clone()), sql.int(revision.to_i64()),
+                ],
+            )?
+            let .Some(saved_digest) = digest else { return .None }
+            let snapshot = check_snapshot_query(mission_id, revision, project_id, check)?
+            if snapshot.sha256 != saved_digest { return .None }
+            .Some(host_blood.missions.specify.VerificationCheckSnapshot {
+                project_id: snapshot.project_id,
+                path: snapshot.path,
+                sha256: snapshot.sha256,
+                text: snapshot.text,
+            })
+        }
+    } catch { _ => .None }
+    result
+}
+
+priv fn build_has_project_at(db_path: str, build_id: str, project_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { return false }
+    try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            build_has_project(build_id.clone(), project_id.clone())?
+        }
+    } catch { _ => false }
 }
 
 /// True when the Build authorized this Project through Single-Project
 /// admission, a Rust `build_members` row, or a Multi-Project graph pin.
-priv fn build_has_project(mut db: bsqlite.Database, build_id: str, project_id: str) -> bool needs { std.sys.Fs } {
-    if table_exists(mut db, "build_admissions") catch { _ => false } {
-        let rows = db.query_params(
+priv fn build_has_project(build_id: str, project_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if table_exists_sql("build_admissions")? {
+        let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM build_admissions WHERE build_id=? AND project_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
-        ) ?? return false
-        if !rows.is_empty() { return true }
+            [sql.text(build_id.clone()), sql.text(project_id.clone())],
+        )?
+        if found is .Some(_) { return true }
     }
-    if table_exists(mut db, "build_members") catch { _ => false } {
-        let rows = db.query_params(
+    if table_exists_sql("build_members")? {
+        let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM build_members WHERE build_id=? AND project_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
-        ) ?? return false
-        if !rows.is_empty() { return true }
+            [sql.text(build_id.clone()), sql.text(project_id.clone())],
+        )?
+        if found is .Some(_) { return true }
     }
-    if table_exists(mut db, "blood_multi_pins") catch { _ => false } {
-        let rows = db.query_params(
+    if table_exists_sql("blood_multi_pins")? {
+        let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM blood_multi_pins WHERE build_id=? AND project_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
-        ) ?? return false
-        if !rows.is_empty() { return true }
+            [sql.text(build_id.clone()), sql.text(project_id.clone())],
+        )?
+        if found is .Some(_) { return true }
     }
     false
 }
@@ -1036,18 +1280,42 @@ pub fn reviewed_check_digest(
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { bsqlite.Error, PreviewError } {
-    let .Some(check) = spec.content.verification_check.clone() else { return .None }
-    if check.source == "pinned_base" || check.source.is_empty() {
-        return .None
+    let result = try {
+        let .Some(check) = spec.content.verification_check.clone() else { return .None }
+        if check.source == "pinned_base" || check.source.is_empty() {
+            return .None
+        }
+        if projects.len() != 1 {
+            fail PreviewError.SingleProjectRequired
+        }
+        let project = projects[0].clone()
+        let snapshot = reviewed_check_snapshot(db_path, mission_id, spec.revision, project.project_id.clone(), check.clone())?
+        let .Some(loc) = locations.get_view(0) else { fail PreviewError.CheckSnapshotStale }
+        confirm_verification_worktree(data_dir, mission_id, project, loc.clone(), check, snapshot.sha256.clone())?
+        .Some(snapshot.sha256)
+    } catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
+        sql.Error.NotFound => fail bsqlite.Error.NotFound,
+        sql.Error.Decode => fail bsqlite.Error.Mismatch,
+        sql.Error.Transaction => fail bsqlite.Error.Transaction,
+        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
+        sql.Error.Connection => fail bsqlite.Error.Io,
+        _ => fail bsqlite.Error.Corrupt,
     }
-    if projects.len() != 1 {
-        fail PreviewError.SingleProjectRequired
-    }
-    let project = projects[0].clone()
-    let snapshot = reviewed_check_snapshot(db_path, mission_id, spec.revision, project.project_id.clone(), check.clone())?
-    let .Some(loc) = locations.get_view(0) else { fail PreviewError.CheckSnapshotStale }
-    confirm_verification_worktree(data_dir, mission_id, project, loc.clone(), check, snapshot.sha256.clone())?
-    .Some(snapshot.sha256)
+    result
 }
 
 priv fn confirm_native_verification_worktree(
@@ -1160,7 +1428,7 @@ priv fn reviewed_changes(
     reviewed_revision: Option<u64>,
 ) -> (Map<str, str>, Vec<SpecificationChange>) needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let pins: Map<str, str> = Map.new()
     let changes: Vec<SpecificationChange> = []
     let revision: Option<u64> = match reviewed_revision {
@@ -1224,52 +1492,67 @@ priv fn reviewed_changes(
 
 priv fn location_of_for_project(db_path: str, project_id: str) -> Location needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT root_path FROM projects WHERE project_id=? LIMIT 1",
-        [bsqlite.OwnedVal.text(project_id)],
-    )?
-    if rows.is_empty() { fail PreviewError.ProjectUnavailable }
-    let root_path = pv_text_cell(rows, 0, 0)?
+} fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(db_path) ?? false) { fail PreviewError.StoreUnavailable }
+    let root_opt = provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT root_path FROM projects WHERE project_id=? LIMIT 1",
+            [sql.text(project_id)],
+        )?
+    }
+    let .Some(root_path) = root_opt else { fail PreviewError.ProjectUnavailable }
     location_of(root_path)?
 }
 
-priv fn approved_revision(path: str, mission_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
-    if rows.is_empty() { return .None }
-    optional_pv_u64_cell(rows, 0, 0)
+priv fn approved_revision(path: str, mission_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    let row = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.query_opt<PreviewApprovedRevisionRow>(
+            "SELECT approved_revision AS approved_revision FROM mission_delivery_gate WHERE mission_id=?",
+            [sql.text(mission_id)],
+        )?
+    }
+    let .Some(found) = row else { return .None }
+    match found.approved_revision {
+        .Some(value) => if value < 0i64 { .None } else { .Some(value.to_u64()) },
+        .None => .None,
+    }
 }
 
 priv fn approved_documents(path: str, mission_id: str, revision: u64) -> Map<str, Vec<Document>> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let projects = Map.new<str, Vec<Document>>()
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    if !table_exists(mut db, "specify_revision_references")? { return projects }
-    let rows = db.query_params(
-        "SELECT json_extract(metadata_json,'$.source.project_id'),
-                json_extract(metadata_json,'$.source.path'),
-                sha256, content
-           FROM specify_revision_references
-          WHERE mission_id=? AND revision=?
-            AND json_extract(metadata_json,'$.source.kind')='project'
-            AND json_extract(metadata_json,'$.version.kind')='snapshot'
-          ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
-    )?
-    for ordinal in 0..rows.len() {
-        let project = optional_pv_text_cell(rows, ordinal, 0) ?? fail PreviewError.StoreUnavailable
-        let doc_path = optional_pv_text_cell(rows, ordinal, 1) ?? fail PreviewError.StoreUnavailable
-        let sha = pv_text_cell(rows, ordinal, 2)?
-        let content = pv_text_cell(rows, ordinal, 3)?
+    if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
+    let loaded: Option<Vec<PreviewReferenceRow>> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            if !table_exists_sql("specify_revision_references")? {
+                Option.None
+            } else {
+                let rows = sql.query_as<PreviewReferenceRow>(
+                    "SELECT json_extract(metadata_json,'$.source.project_id') AS project,
+                            json_extract(metadata_json,'$.source.path') AS doc_path,
+                            sha256 AS sha256, content AS content
+                       FROM specify_revision_references
+                      WHERE mission_id=? AND revision=?
+                        AND json_extract(metadata_json,'$.source.kind')='project'
+                        AND json_extract(metadata_json,'$.version.kind')='snapshot'
+                      ORDER BY ordinal",
+                    [sql.text(mission_id), sql.int(revision.to_i64())],
+                )?
+                if rows.is_empty() || rows.len() > 8u64 {
+                fail PreviewError.StoreUnavailable
+            }
+            Option.Some(rows)
+            }
+        }
+    } catch { _ => fail PreviewError.StoreUnavailable }
+    let .Some(rows) = loaded else { return projects }
+    for row in rows.view_of() {
+        let .Some(project) = row.project.clone() else { fail PreviewError.StoreUnavailable }
+        let .Some(doc_path) = row.doc_path.clone() else { fail PreviewError.StoreUnavailable }
+        let sha = row.sha256.clone()
+        let content = row.content.clone()
         let document = Document {
             path: doc_path,
             sha256: sha,
@@ -1350,16 +1633,17 @@ priv fn include_verification_check(
     mut documents: Vec<Document>,
 ) -> () needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     if documents.is_empty() { return () }
-    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
-        [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.Int(revision.to_i64())],
-    )?
-    if rows.is_empty() { fail PreviewError.WorktreeConflict }
-    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(pv_text_cell(rows, 0, 0)?) {
+    if !(std.sys.Fs.exists(db_path) ?? false) { fail PreviewError.StoreUnavailable }
+    let content_opt = provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+            [sql.text(mission_id.clone()), sql.int(revision.to_i64())],
+        )?
+    }
+    let .Some(raw) = content_opt else { fail PreviewError.WorktreeConflict }
+    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
         .Ok(value) => value,
         .Err(_) => fail PreviewError.WorktreeConflict,
     }

@@ -80,19 +80,37 @@ priv const JOURNAL_RECOVER_SQL: str =
            AND l.state='completed' AND l.cancel_requested=0
      )"
 
+@derive(sql.Row)
+priv struct JournalDedupRow {
+    pub id: str,
+    pub status: str,
+    pub result_json: Option<str>,
+    pub parent_ordinal: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct JournalSettleRow {
+    pub parent_scope: str,
+    pub parent_id: str,
+    pub parent_conversation: str,
+    pub current_attempt: str,
+    pub cancelled: i64,
+    pub status: str,
+    pub state: str,
+}
+
 /// Fence running Captain background providers during graceful shutdown.
 pub fn interrupt_plan_background(path: str, ended_ms: u64) -> () needs {
     std.sys.Fs, std.sys.Clock,
 } fails { JournalError } {
-    let db = journal_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let ended = journal_int(ended_ms)?
-    let _ = db.exec_params(
-        "UPDATE subagent_runs SET status='interrupted', ended_ms=MAX(started_ms, ?)
-         WHERE status='running' AND parent_scope='plan' AND preset='explore'
-           AND json_extract(arguments,'$.background')=1",
-        [bsqlite.OwnedVal.Int(ended)],
-    ) catch { error => fail journal_db_error(error) }
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql"UPDATE subagent_runs SET status='interrupted', ended_ms=MAX(started_ms, $ended)
+                WHERE status='running' AND parent_scope='plan' AND preset='explore'
+                  AND json_extract(arguments,'$.background')=1".exec()?
+        }
+    } catch { error => fail journal_sql_error(error) }
 }
 
 @derive(std.Json)
@@ -115,41 +133,12 @@ priv fn journal_optional_int(value: Option<u64>) -> Option<i64> fails { JournalE
     }
 }
 
-priv fn journal_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { JournalError } {
-    host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .Unavailable,
+priv fn journal_sql_error(error: sql.Error) -> JournalError {
+    if error is .UniqueViolation || error is .ForeignKeyViolation || error is .Constraint {
+        .InvalidRequest
+    } else {
+        .Unavailable
     }
-}
-
-priv fn journal_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
-}
-
-priv fn journal_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
-}
-
-priv fn journal_i64(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    cell.as_i64()
-}
-
-priv fn journal_optional_i64_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    if cell.is_null() { return .None }
-    cell.as_i64()
-}
-
-priv fn journal_count(rows: bsqlite.RowSet) -> Option<i64> {
-    if rows.is_empty() { return .None }
-    journal_i64(rows, 0u64, 0u64)
 }
 
 priv fn journal_preset_valid(value: str) -> bool {
@@ -246,146 +235,110 @@ pub fn admit_child(
         .Some(value) => "${task}\n\nContext from parent:\n${value}",
         .None => task.clone(),
     }
-    let ordinal_bind = match ordinal {
-        .Some(value) => bsqlite.OwnedVal.Int(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
 
-    let db = journal_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> Admission {
-            let saved_rows = tx.query_params(JOURNAL_DEDUP_SQL, [
-                bsqlite.OwnedVal.text(parent_scope.clone()),
-                bsqlite.OwnedVal.text(parent_id.clone()),
-                bsqlite.OwnedVal.text(preset.clone()),
-                bsqlite.OwnedVal.text(arguments_json.clone()),
-            ])?
-            if !saved_rows.is_empty() {
-                let .Some(saved_id) = journal_text(saved_rows, 0u64, 0u64) else {
-                    fail JournalError.Unavailable
-                }
-                let .Some(saved_status) = journal_text(saved_rows, 0u64, 1u64) else {
-                    fail JournalError.Unavailable
-                }
-                let saved_result = journal_optional_text(saved_rows, 0u64, 2u64)
-                let saved_ordinal = journal_optional_i64_cell(saved_rows, 0u64, 3u64)
-
-                let same_ordinal = match (saved_ordinal, ordinal) {
-                    (.Some(left), .Some(right)) => left == right,
-                    (.None, .None) => true,
-                    _ => false,
-                }
-                if !same_ordinal && !background {
-                    fail JournalError.Stale
-                }
-                let owns_rows = tx.query_params(JOURNAL_OWNER_SQL, [
-                    bsqlite.OwnedVal.text(saved_id.clone()),
-                    bsqlite.OwnedVal.text(selection_json.clone()),
-                    bsqlite.OwnedVal.text(parent_stamp.clone()),
-                    bsqlite.OwnedVal.text(policy_stamp.clone()),
-                    bsqlite.OwnedVal.text(assignment_stamp.clone()),
-                    bsqlite.OwnedVal.text(parent_conversation.clone()),
-                    bsqlite.OwnedVal.text(mounts_json.clone()),
-                ]) catch { error => fail journal_db_error(error) }
-                let owns = journal_count(owns_rows) ?? 0i64
-                if owns != 1i64 {
-                    fail JournalError.Stale
-                }
-                if background {
-                    return Admission.Replay {
-                        result_json: journal_background_receipt(saved_id, saved_status),
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Admission {
+                let saved_rows = tx.query_as<JournalDedupRow>(
+                    sql"SELECT id,status,result_json,parent_ordinal FROM subagent_runs
+                        WHERE parent_scope=${parent_scope.clone()} AND parent_id=${parent_id.clone()}
+                          AND preset=${preset.clone()} AND arguments=${arguments_json.clone()}",
+                )?
+                if saved_rows.len() > 0u64 {
+                    let .Some(saved) = saved_rows.get_cloned(0u64) else {
+                        fail JournalError.Unavailable
                     }
+                    let saved_id = saved.id.clone()
+                    let saved_status = saved.status.clone()
+                    let saved_result = saved.result_json.clone()
+                    let saved_ordinal = saved.parent_ordinal
+                    let same_ordinal = match (saved_ordinal, ordinal) {
+                        (.Some(left), .Some(right)) => left == right,
+                        (.None, .None) => true,
+                        _ => false,
+                    }
+                    if !same_ordinal && !background {
+                        fail JournalError.Stale
+                    }
+                    let owns = tx.scalar<i64>(
+                        sql"SELECT EXISTS(SELECT 1 FROM subagent_assignments
+                            WHERE child_id=${saved_id.clone()} AND selection_json=${selection_json.clone()}
+                              AND parent_stamp=${parent_stamp.clone()} AND policy_stamp=${policy_stamp.clone()}
+                              AND assignment_stamp=${assignment_stamp.clone()} AND parent_conversation=${parent_conversation.clone()}
+                              AND mounts=${mounts_json.clone()} AND cancelled=0)",
+                    )?
+                    if owns != 1i64 {
+                        fail JournalError.Stale
+                    }
+                    if background {
+                        return Admission.Replay {
+                            result_json: journal_background_receipt(saved_id, saved_status),
+                        }
+                    }
+                    if saved_status != "completed" {
+                        fail JournalError.Stale
+                    }
+                    let .Some(stored) = saved_result else { fail JournalError.Stale }
+                    if stored.is_empty() {
+                        fail JournalError.Stale
+                    }
+                    return Admission.Replay { result_json: stored }
                 }
-                if saved_status != "completed" {
-                    fail JournalError.Stale
-                }
-                let .Some(stored) = saved_result else { fail JournalError.Stale }
-                if stored.is_empty() {
-                    fail JournalError.Stale
-                }
-                return Admission.Replay { result_json: stored }
-            }
 
-            let count_rows = tx.query_params(JOURNAL_COUNT_SQL, [
-                bsqlite.OwnedVal.text(parent_scope.clone()),
-                bsqlite.OwnedVal.text(parent_id.clone()),
-            ]) catch { error => fail journal_db_error(error) }
-            let count = journal_count(count_rows) ?? 0i64
-            if count < 0i64 || count.to_u64() >= JOURNAL_MAX_CHILDREN {
-                fail JournalError.InvalidRequest
-            }
-            if background {
-                let open_rows = tx.query_params(JOURNAL_OPEN_BACKGROUND_SQL, [
-                    bsqlite.OwnedVal.text(parent_scope.clone()),
-                    bsqlite.OwnedVal.text(parent_conversation.clone()),
-                ]) catch { error => fail journal_db_error(error) }
-                let open = journal_count(open_rows) ?? 0i64
-                if open < 0i64 || open.to_u64() >= JOURNAL_MAX_CHILDREN {
+                let count = tx.scalar<i64>(
+                    sql"SELECT count(*) FROM subagent_runs
+                        WHERE parent_scope=${parent_scope.clone()} AND parent_id=${parent_id.clone()}",
+                )?
+                if count < 0i64 || count.to_u64() >= JOURNAL_MAX_CHILDREN {
                     fail JournalError.InvalidRequest
                 }
-            }
+                if background {
+                    let open = tx.scalar<i64>(
+                        sql"SELECT count(*) FROM subagent_runs s JOIN subagent_assignments a ON a.child_id=s.id
+                            WHERE s.parent_scope=${parent_scope.clone()} AND a.parent_conversation=${parent_conversation.clone()}
+                              AND s.status='running' AND a.cancelled=0 AND json_extract(s.arguments,'$.background')=1",
+                    )?
+                    if open < 0i64 || open.to_u64() >= JOURNAL_MAX_CHILDREN {
+                        fail JournalError.InvalidRequest
+                    }
+                }
 
-            let child_uuid = std.Uuid.v4() ?? fail JournalError.Unavailable
-            let child_id = std.Uuid.text(child_uuid)
-            let attempt_uuid = std.Uuid.v4() ?? fail JournalError.Unavailable
-            let attempt_id = std.Uuid.text(attempt_uuid)
+                let child_uuid = std.Uuid.v4() ?? fail JournalError.Unavailable
+                let child_id = std.Uuid.text(child_uuid)
+                let attempt_uuid = std.Uuid.v4() ?? fail JournalError.Unavailable
+                let attempt_id = std.Uuid.text(attempt_uuid)
 
-            let inserted_run = tx.exec_params(
-                "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
-                 VALUES(?,?,?,?,?,?,?,?,'running',?)",
-                [
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                    bsqlite.OwnedVal.text(parent_scope.clone()),
-                    bsqlite.OwnedVal.text(parent_id.clone()),
-                    ordinal_bind,
-                    bsqlite.OwnedVal.text(preset.clone()),
-                    bsqlite.OwnedVal.text(arguments_json.clone()),
-                    bsqlite.OwnedVal.text(title.clone()),
-                    bsqlite.OwnedVal.text(prompt.clone()),
-                    bsqlite.OwnedVal.Int(started_ms),
-                ],
-            ) catch { error => fail journal_db_error(error) }
-            if inserted_run != 1i64 {
-                fail JournalError.Unavailable
-            }
-            let inserted_assignment = tx.exec_params(
-                "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                [
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                    bsqlite.OwnedVal.text(attempt_id.clone()),
-                    bsqlite.OwnedVal.text(parent_conversation.clone()),
-                    bsqlite.OwnedVal.text(parent_stamp.clone()),
-                    bsqlite.OwnedVal.text(assignment_stamp.clone()),
-                    bsqlite.OwnedVal.text(policy_stamp.clone()),
-                    bsqlite.OwnedVal.text(selection_json.clone()),
-                    bsqlite.OwnedVal.text(mounts_json.clone()),
-                ],
-            ) catch { error => fail journal_db_error(error) }
-            if inserted_assignment != 1i64 {
-                fail JournalError.Unavailable
-            }
-            let inserted_attempt = tx.exec_params(
-                "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,'admitted')",
-                [
-                    bsqlite.OwnedVal.text(attempt_id.clone()),
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                ],
-            ) catch { error => fail journal_db_error(error) }
-            if inserted_attempt != 1i64 {
-                fail JournalError.Unavailable
-            }
-            Admission.Fresh { child_id: child_id, attempt_id: attempt_id }
-        }) catch {
-            JournalError.InvalidRequest => fail .InvalidRequest,
-            JournalError.Stale => fail .Stale,
-            JournalError.Unavailable => fail .Unavailable,
-            error => fail journal_db_error(error),
+                let inserted_run = tx.exec(
+                    sql"INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
+                        VALUES(${child_id.clone()},${parent_scope.clone()},${parent_id.clone()},${ordinal},
+                               ${preset.clone()},${arguments_json.clone()},${title.clone()},${prompt.clone()},'running',${started_ms})",
+                )?
+                if inserted_run != 1i64 {
+                    fail JournalError.Unavailable
+                }
+                let inserted_assignment = tx.exec(
+                    sql"INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+                        VALUES(${child_id.clone()},${attempt_id.clone()},${parent_conversation.clone()},${parent_stamp.clone()},
+                               ${assignment_stamp.clone()},${policy_stamp.clone()},${selection_json.clone()},${mounts_json.clone()})",
+                )?
+                if inserted_assignment != 1i64 {
+                    fail JournalError.Unavailable
+                }
+                let inserted_attempt = tx.exec(
+                    sql"INSERT INTO subagent_attempts(attempt_id,child_id,state)
+                        VALUES(${attempt_id.clone()},${child_id.clone()},'admitted')",
+                )?
+                if inserted_attempt != 1i64 {
+                    fail JournalError.Unavailable
+                }
+                Admission.Fresh { child_id: child_id, attempt_id: attempt_id }
+            })?
         }
     } catch {
-        JournalError.InvalidRequest => fail .InvalidRequest,
-        JournalError.Stale => fail .Stale,
+        JournalError.Unavailable => fail .Unavailable,
+        sql.Error.UniqueViolation => fail .InvalidRequest,
+        sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+        sql.Error.Constraint => fail .InvalidRequest,
         _ => fail .Unavailable,
     }
     result
@@ -400,15 +353,25 @@ pub fn claim_child(
     std.sys.Fs, std.sys.Clock,
 } fails { JournalError } {
     let scope = host_blood.toolkits.codemode.scope_key(parent.scope)
-    let db = journal_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    let changed = db.exec_params(JOURNAL_CLAIM_SQL, [
-        bsqlite.OwnedVal.text(attempt_id),
-        bsqlite.OwnedVal.text(child_id),
-        bsqlite.OwnedVal.text(scope),
-        bsqlite.OwnedVal.text(parent.turn_id),
-        bsqlite.OwnedVal.text(parent.conversation_id),
-    ]) catch { error => fail journal_db_error(error) }
+    let changed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "UPDATE subagent_attempts SET state='executing'
+                 WHERE attempt_id=?1 AND child_id=?2 AND state='admitted'
+                   AND EXISTS(SELECT 1 FROM subagent_assignments a JOIN subagent_runs s ON s.id=a.child_id
+                     WHERE a.child_id=?2 AND a.current_attempt=?1 AND a.cancelled=0
+                       AND s.status='running' AND s.parent_scope=?3 AND s.parent_id=?4
+                       AND a.parent_conversation=?5)",
+                [
+                    sql.text(attempt_id),
+                    sql.text(child_id),
+                    sql.text(scope),
+                    sql.text(parent.turn_id),
+                    sql.text(parent.conversation_id),
+                ],
+            )?
+        }
+    } catch { error => fail journal_sql_error(error) }
     changed == 1i64
 }
 
@@ -442,104 +405,71 @@ pub fn settle_child(
     if completed && result_json.trim().is_empty() {
         fail .InvalidRequest
     }
-    let result_bind = if completed {
-        bsqlite.OwnedVal.text(result_json)
+    let result_value = if completed {
+        sql.text(result_json)
     } else {
-        bsqlite.OwnedVal.Null
+        sql.Val.Null
     }
     let now_ns = std.time.wall_ns()
     let now_ms = if now_ns < 0i64 { 0i64 } else { now_ns / 1_000_000i64 }
 
-    let db = journal_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-            let rows = tx.query_params(JOURNAL_SETTLE_ROW_SQL, [
-                bsqlite.OwnedVal.text(attempt_id.clone()),
-                bsqlite.OwnedVal.text(child_id.clone()),
-            ]) catch { error => fail journal_db_error(error) }
-            if rows.is_empty() {
-                return false
-            }
-            let .Some(row_scope) = journal_text(rows, 0u64, 0u64) else {
-                fail JournalError.Unavailable
-            }
-            let .Some(row_parent) = journal_text(rows, 0u64, 1u64) else {
-                fail JournalError.Unavailable
-            }
-            let .Some(row_conversation) = journal_text(rows, 0u64, 2u64) else {
-                fail JournalError.Unavailable
-            }
-            let .Some(current_attempt) = journal_text(rows, 0u64, 3u64) else {
-                fail JournalError.Unavailable
-            }
-            let cancelled_flag = journal_i64(rows, 0u64, 4u64) ?? fail JournalError.Unavailable
-            let .Some(run_status_saved) = journal_text(rows, 0u64, 5u64) else {
-                fail JournalError.Unavailable
-            }
-            let .Some(attempt_state_saved) = journal_text(rows, 0u64, 6u64) else {
-                fail JournalError.Unavailable
-            }
-            if row_scope != scope || row_parent != parent.turn_id || row_conversation != parent.conversation_id {
-                return false
-            }
-            if current_attempt != attempt_id || cancelled_flag != 0i64 || run_status_saved != "running" {
-                return false
-            }
-            let allowed_state = if cancelled {
-                attempt_state_saved == "admitted" || attempt_state_saved == "executing"
-            } else {
-                attempt_state_saved == "executing"
-            }
-            if !allowed_state {
-                return false
-            }
-
-            let changed_attempt = tx.exec_params(
-                "UPDATE subagent_attempts SET state=? WHERE attempt_id=? AND child_id=? AND state=?",
-                [
-                    bsqlite.OwnedVal.text(attempt_state),
-                    bsqlite.OwnedVal.text(attempt_id.clone()),
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                    bsqlite.OwnedVal.text(attempt_state_saved),
-                ],
-            ) catch { error => fail journal_db_error(error) }
-            if changed_attempt != 1i64 {
-                return false
-            }
-            if cancelled {
-                let changed_assignment = tx.exec_params(
-                    "UPDATE subagent_assignments SET cancelled=1
-                     WHERE child_id=? AND current_attempt=? AND cancelled=0",
-                    [
-                        bsqlite.OwnedVal.text(child_id.clone()),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                    ],
-                ) catch { error => fail journal_db_error(error) }
-                if changed_assignment != 1i64 {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let rows = tx.query_as<JournalSettleRow>(
+                    sql"SELECT s.parent_scope,s.parent_id,a.parent_conversation,a.current_attempt,
+                               a.cancelled,s.status,x.state
+                        FROM subagent_attempts x
+                        JOIN subagent_assignments a ON a.child_id=x.child_id
+                        JOIN subagent_runs s ON s.id=a.child_id
+                        WHERE x.attempt_id=${attempt_id.clone()} AND x.child_id=${child_id.clone()}",
+                )?
+                let .Some(row) = rows.get_cloned(0u64) else {
                     return false
                 }
-            }
-            let changed_run = tx.exec_params(
-                "UPDATE subagent_runs SET status=?, result_json=?, ended_ms=MAX(started_ms, ?)
-                 WHERE id=? AND status='running'",
-                [
-                    bsqlite.OwnedVal.text(run_status),
-                    result_bind,
-                    bsqlite.OwnedVal.Int(now_ms),
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                ],
-            ) catch { error => fail journal_db_error(error) }
-            changed_run == 1i64
-        }) catch {
-            JournalError.InvalidRequest => fail .InvalidRequest,
-            JournalError.Stale => fail .Stale,
-            JournalError.Unavailable => fail .Unavailable,
-            error => fail journal_db_error(error),
+                if row.parent_scope != scope || row.parent_id != parent.turn_id
+                    || row.parent_conversation != parent.conversation_id {
+                    return false
+                }
+                if row.current_attempt != attempt_id || row.cancelled != 0i64 || row.status != "running" {
+                    return false
+                }
+                let allowed_state = if cancelled {
+                    row.state == "admitted" || row.state == "executing"
+                } else {
+                    row.state == "executing"
+                }
+                if !allowed_state {
+                    return false
+                }
+
+                let changed_attempt = tx.exec(
+                    sql"UPDATE subagent_attempts SET state=${attempt_state.clone()}
+                        WHERE attempt_id=${attempt_id.clone()} AND child_id=${child_id.clone()} AND state=${row.state.clone()}",
+                )?
+                if changed_attempt != 1i64 {
+                    return false
+                }
+                if cancelled {
+                    let changed_assignment = tx.exec(
+                        sql"UPDATE subagent_assignments SET cancelled=1
+                            WHERE child_id=${child_id.clone()} AND current_attempt=${attempt_id.clone()} AND cancelled=0",
+                    )?
+                    if changed_assignment != 1i64 {
+                        return false
+                    }
+                }
+                let changed_run = tx.exec(
+                    sql"UPDATE subagent_runs SET status=${run_status.clone()}, result_json=$result_value, ended_ms=MAX(started_ms, $now_ms)
+                        WHERE id=${child_id.clone()} AND status='running'",
+                )?
+                changed_run == 1i64
+            })?
         }
     } catch {
-        JournalError.InvalidRequest => fail .InvalidRequest,
-        JournalError.Stale => fail .Stale,
+        sql.Error.UniqueViolation => fail .InvalidRequest,
+        sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+        sql.Error.Constraint => fail .InvalidRequest,
         _ => fail .Unavailable,
     }
     result
@@ -554,26 +484,42 @@ pub fn recover_children(
     std.sys.Fs, std.sys.Clock,
 } fails { JournalError } {
     let ended = journal_int(ended_ms)?
-    let db = journal_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
-            let changed = tx.exec_params(JOURNAL_RECOVER_SQL, [
-                bsqlite.OwnedVal.Int(ended),
-            ]) catch { error => fail journal_db_error(error) }
-            if changed < 0i64 {
-                fail JournalError.Unavailable
-            }
-            changed.to_u64()
-        }) catch {
-            JournalError.InvalidRequest => fail .InvalidRequest,
-            JournalError.Stale => fail .Stale,
-            JournalError.Unavailable => fail .Unavailable,
-            error => fail journal_db_error(error),
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> u64 {
+                let changed = tx.exec(
+                    sql"UPDATE subagent_runs
+                        SET status='interrupted', ended_ms=MAX(started_ms, $ended)
+                        WHERE status='running' AND id NOT IN (
+                            SELECT a.child_id FROM subagent_assignments a
+                            JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=a.child_id
+                            JOIN subagent_runs r ON r.id=a.child_id
+                            JOIN plan_turns p ON p.request_id=r.parent_id
+                            WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='plan'
+                              AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
+                              AND p.status='completed'
+                        )
+                        AND id NOT IN (
+                            SELECT a.child_id FROM subagent_assignments a
+                            JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=a.child_id
+                            JOIN subagent_runs r ON r.id=a.child_id
+                            JOIN specify_turns l ON l.turn_id=r.parent_id
+                            WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='specify'
+                              AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
+                              AND l.state='completed' AND l.cancel_requested=0
+                        )",
+                )?
+                if changed < 0i64 {
+                    fail JournalError.Unavailable
+                }
+                changed.to_u64()
+            })?
         }
     } catch {
-        JournalError.InvalidRequest => fail .InvalidRequest,
-        JournalError.Stale => fail .Stale,
+        JournalError.Unavailable => fail .Unavailable,
+        sql.Error.UniqueViolation => fail .InvalidRequest,
+        sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+        sql.Error.Constraint => fail .InvalidRequest,
         _ => fail .Unavailable,
     }
     result

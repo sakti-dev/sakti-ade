@@ -182,7 +182,7 @@ pub fn merge_assessment_pins(
     root: str,
     operation_id: str,
     parked: bool,
-) -> bool needs { std.sys.Fs, MergeAssessmentEvidence } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, MergeAssessmentEvidence } {
     if ma_graph_operation_path(path.clone(), operation_id.clone()) {
         return ma_graph_merge_pins(path, root, operation_id, parked)
     }
@@ -840,18 +840,22 @@ pub fn ma_graph_operation_tx(mut tx: bsqlite.Database, operation_id: str) -> boo
     !rows.is_empty()
 }
 
-pub fn ma_graph_operation_path(path: str, operation_id: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) ?? return false
-    defer bsqlite.Database.close(move db)
-    let installed = db.query(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_merge_repairs'",
-    ) ?? return false
-    if installed.is_empty() { return false }
-    let rows = db.query_params(
-        "SELECT 1 FROM blood_multi_merge_repairs WHERE operation_id=?1 LIMIT 1",
-        [bsqlite.OwnedVal.text(operation_id)],
-    ) ?? return false
-    !rows.is_empty()
+pub fn ma_graph_operation_path(path: str, operation_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let installed = sql.scalar_opt<i64>(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_merge_repairs'",
+                [],
+            )?
+            if installed is .None { return false }
+            let found = sql.scalar_opt<i64>(
+                "SELECT 1 FROM blood_multi_merge_repairs WHERE operation_id=?1 LIMIT 1",
+                [sql.text(operation_id)],
+            )?
+            found is .Some(_)
+        }
+    } catch { _ => false }
 }
 
 /// Rebuild the Graph delivery Merge authority from the saved multi-Project
@@ -1159,6 +1163,635 @@ priv fn ma_graph_merge_current(
     }
     let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
     let receipts = merge_assessment_receipts(mut tx, current.authority.clone()) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return false,
+        MergeAssessmentError.InvalidEvidence => return false,
+    }
+    let .Some(done) = receipts else { return false }
+    ma_receipt_for(done, project).is_none()
+}
+
+// --- sql.Tx mirrors for migrated merge callers -----------------------------
+
+@derive(sql.Row)
+priv struct MaAuthorityRow {
+    pub build_id: str,
+    pub revision: i64,
+    pub round: i64,
+    pub version: i64,
+    pub input_json: str,
+    pub verdict_json: str,
+    pub selection_json: str,
+}
+
+@derive(sql.Row)
+priv struct MaCountsRow {
+    pub mission_count: i64,
+    pub build_count: i64,
+}
+
+@derive(sql.Row)
+priv struct MaMemberRow {
+    pub project_id: str,
+    pub location: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: str,
+    pub directory_id: str,
+    pub base_branch: str,
+}
+
+@derive(sql.Row)
+priv struct MaReceiptRow {
+    pub project_id: str,
+    pub review_id: str,
+    pub target_branch: str,
+    pub reviewed_mission_commit: str,
+    pub merged_commit: str,
+}
+
+@derive(sql.Row)
+priv struct MaInputRow {
+    pub mission_id: str,
+    pub review_id: str,
+    pub authority: str,
+    pub claimed_version: i64,
+    pub repair_project: str,
+    pub evidence_json: str,
+}
+
+@derive(sql.Row)
+priv struct MaGraphAuthRow {
+    pub build_id: str,
+    pub revision: i64,
+    pub review_json: str,
+    pub selection_json: str,
+}
+
+@derive(sql.Row)
+priv struct MaGraphPinRow {
+    pub project_id: str,
+    pub target_branch: str,
+    pub base_commit: str,
+    pub tip_commit: str,
+    pub root_path: str,
+}
+
+@derive(sql.Row)
+priv struct MaGraphVersionRow {
+    pub claimed_version: i64,
+    pub state: str,
+}
+
+pub fn ma_table_exists_sql(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { MergeAssessmentError } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view') AND name=${name.clone()}",
+    ) catch { _ => fail .Unavailable }
+    count > 0i64
+}
+
+pub fn ma_graph_operation_sql_tx(tx: sql.Tx, operation_id: str) -> bool needs { sql.Db } fails { MergeAssessmentError } {
+    if !ma_table_exists_sql(tx, "blood_multi_merge_repairs")? { return false }
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_multi_merge_repairs WHERE operation_id=${operation_id.clone()} LIMIT 1",
+    ) catch { _ => fail .Unavailable }
+    found is .Some(_)
+}
+
+priv fn ma_graph_authority_version_sql(tx: sql.Tx, build_id: str) -> i64 needs { sql.Db } fails { MergeAssessmentError } {
+    if !ma_table_exists_sql(tx, "blood_multi_merge_repairs")? { return 0i64 }
+    let row = tx.query_opt<MaGraphVersionRow>(
+        sql"SELECT claimed_version AS claimed_version, state AS state FROM blood_multi_merge_repairs
+            WHERE build_id=${build_id.clone()} ORDER BY seq DESC LIMIT 1",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else { return 0i64 }
+    if row.claimed_version == 9223372036854775807i64 { return row.claimed_version }
+    if row.state == "awaiting_approval" || row.state == "needs_attention" {
+        row.claimed_version + 1i64
+    } else {
+        row.claimed_version
+    }
+}
+
+pub fn ma_graph_merge_authority_sql(
+    tx: sql.Tx,
+    mission: str,
+    review_id: str,
+) -> Option<MergeAuthorityCurrent> needs { sql.Db } fails { MergeAssessmentError } {
+    if !ma_table_exists_sql(tx, "blood_multi_reviews")? { return .None }
+    if !ma_table_exists_sql(tx, "blood_multi_pins")? { return .None }
+    let row = tx.query_opt<MaGraphAuthRow>(
+        sql"SELECT r.build_id AS build_id,b.revision AS revision,r.review_json AS review_json,a.selection_json AS selection_json
+            FROM blood_multi_reviews r
+            JOIN blood_multi_builds b ON b.build_id=r.build_id
+            JOIN build_authorizations a ON a.build_id=b.build_id
+            JOIN mission_delivery_gate g ON g.mission_id=a.mission_id AND g.build_id=b.build_id
+            JOIN mission_approvals ma ON ma.mission_id=a.mission_id
+            WHERE ma.mission_id=${mission.clone()} AND json_extract(r.review_json,'$.review_id')=${review_id.clone()}
+              AND a.revision=g.approved_revision AND a.revision=g.spec_revision
+              AND a.state='ready' AND r.phase='in_review'",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else { return .None }
+    let build_id = row.build_id.clone()
+    let spec_rev_raw = row.revision
+    if spec_rev_raw < 0 || spec_rev_raw > 4294967295i64 { fail .Unavailable }
+    let review = std.json.decode<host_blood.missions.delivery.Review>(row.review_json.clone()) ?? fail .Unavailable
+    if !(review.verdict is .Passed) { return .None }
+    if !ma_valid_uuid(build_id.clone())
+        || review.build_id != build_id
+        || review.review_id != review_id
+        || review.revision != spec_rev_raw.to_u64()
+        || review.projects.len() == 0u64
+        || review.projects.len() > 8u64
+    {
+        return .None
+    }
+    let projects: Vec<MergeReviewedProject> = []
+    let seen: Vec<str> = []
+    for pin in review.projects.view_of() {
+        let project_id = pin.project.project_id.clone()
+        if !ma_valid_uuid(project_id.clone()) || seen.contains(project_id.clone())
+            || !ma_branch(pin.project.target_branch.clone())
+            || pin.project.target_branch.starts_with("refs/heads/sakti/")
+            || !ma_oid(pin.project.base_commit.clone())
+            || !ma_oid(pin.mission_commit.clone())
+            || !ma_oid(pin.target_commit.clone())
+            || !ma_oid(pin.candidate.clone())
+        {
+            return .None
+        }
+        match pin.merged_commit.clone() {
+            .Some(commit) => if !ma_oid(commit) { return .None },
+            .None => (),
+        }
+        let merge_candidate: Option<str> = if pin.conflict {
+            .None
+        } else {
+            .Some(pin.candidate.clone())
+        }
+        if pin.conflict && pin.candidate != pin.mission_commit { return .None }
+        seen.push(project_id.clone())
+        projects.push(MergeReviewedProject {
+            project_id: project_id,
+            mission_commit: pin.mission_commit.clone(),
+            target_branch: pin.project.target_branch.clone(),
+            target_commit: pin.target_commit.clone(),
+            merged_commit: pin.merged_commit.clone(),
+            merge_candidate: merge_candidate,
+        })
+    }
+    let has_projects = ma_table_exists_sql(tx, "projects")?
+    let p: Vec<MaGraphPinRow> = if has_projects {
+        tx.query_as<MaGraphPinRow>(
+            sql"SELECT p.project_id AS project_id,p.target_branch AS target_branch,p.base_commit AS base_commit,
+                       p.tip_commit AS tip_commit,coalesce(pr.root_path,'') AS root_path
+                FROM blood_multi_pins p LEFT JOIN projects pr ON pr.project_id=p.project_id
+                WHERE p.build_id=${build_id.clone()} ORDER BY p.ordinal",
+        ) catch { _ => fail .Unavailable }
+    } else {
+        tx.query_as<MaGraphPinRow>(
+            sql"SELECT p.project_id AS project_id,p.target_branch AS target_branch,p.base_commit AS base_commit,
+                       p.tip_commit AS tip_commit,'' AS root_path
+                FROM blood_multi_pins p WHERE p.build_id=${build_id.clone()} ORDER BY p.ordinal",
+        ) catch { _ => fail .Unavailable }
+    }
+    if p.len() != projects.len() { return .None }
+    let members: Vec<MergeMember> = []
+    let mission_ref = "refs/heads/sakti/blood-missions/${build_id}"
+    for i in 0..p.len() {
+        let project = projects[i].clone()
+        let prow = p[i]
+        let pid = prow.project_id.clone()
+        let target_branch = prow.target_branch.clone()
+        let base_commit = prow.base_commit.clone()
+        let tip_commit = prow.tip_commit.clone()
+        let root = prow.root_path.clone()
+        if pid != project.project_id
+            || target_branch != project.target_branch
+            || base_commit != review.projects[i].project.base_commit
+            || tip_commit != project.mission_commit
+        {
+            return .None
+        }
+        members.push(MergeMember {
+            project: pid,
+            location: MergeLocation { root: root, common: "", root_id: "", common_id: "" },
+            base: base_commit,
+            branch: mission_ref.clone(),
+            tree: "",
+            directory: "",
+        })
+    }
+    let leader = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) ?? fail .Unavailable
+    let input = MergeReviewInput {
+        build: MergeAssessmentBuildKey {
+            mission_id: mission.clone(),
+            build_id: build_id.clone(),
+            spec_revision: spec_rev_raw.to_u32(),
+        },
+        review_id: review_id.clone(),
+        round: 1u32,
+        projects: projects,
+    }
+    let verdict = MergeReviewVerdict.Passed { summary: "Multi-Project Verify passed".clone() }
+    let version = ma_graph_authority_version_sql(tx, build_id.clone())?
+    .Some(MergeAuthorityCurrent {
+        authority: MergeAuthority { input: input, verdict: verdict, members: members, leader: leader },
+        version: version,
+    })
+}
+
+pub fn merge_assessment_authority_sql(
+    tx: sql.Tx,
+    mission: str,
+    review_id: str,
+    active: bool,
+) -> Option<MergeAuthorityCurrent> needs { sql.Db } fails { MergeAssessmentError } {
+    let blocker = if active { sql.text("merge_active") } else { sql.Val.Null }
+    let legacy_ready = ma_table_exists_sql(tx, "lifecycle_state")?
+        && ma_table_exists_sql(tx, "lifecycle_reviews")?
+        && ma_table_exists_sql(tx, "build_members")?
+    if !legacy_ready {
+        return ma_graph_merge_authority_sql(tx, mission, review_id)?
+    }
+    let row = tx.query_opt<MaAuthorityRow>(
+        sql"SELECT b.build_id AS build_id,b.revision AS revision,s.round AS round,s.version AS version,
+                   r.input_json AS input_json,r.verdict_json AS verdict_json,a.selection_json AS selection_json
+            FROM mission_approvals a JOIN mission_delivery_gate g USING(mission_id)
+            JOIN build_authorizations b ON b.mission_id=a.mission_id AND b.build_id=g.build_id
+            JOIN lifecycle_state s ON s.build_id=b.build_id
+            JOIN lifecycle_reviews r ON r.build_id=s.build_id AND r.round=s.round AND r.review_id=s.review_id
+            WHERE a.mission_id=${mission.clone()} AND r.review_id=${review_id.clone()} AND b.revision=g.approved_revision
+              AND b.revision=g.spec_revision AND b.state='ready' AND s.phase='in_review'
+              AND s.resume_required=0 AND s.blocker IS ${blocker} AND r.verdict_json IS NOT NULL",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else {
+        return ma_graph_merge_authority_sql(tx, mission, review_id)?
+    }
+    let build_id = row.build_id.clone()
+    let spec_rev_raw = row.revision
+    if spec_rev_raw < 0 || spec_rev_raw > 4294967295i64 { fail .Unavailable }
+    let spec_revision = spec_rev_raw.to_u32()
+    let round_raw = row.round
+    if round_raw < 0 || round_raw > 4294967295i64 { fail .Unavailable }
+    let round = round_raw.to_u32()
+    let version = row.version
+    let input = std.json.decode<MergeReviewInput>(row.input_json.clone()) ?? fail .Unavailable
+    let verdict = std.json.decode<MergeReviewVerdict>(row.verdict_json.clone()) ?? fail .Unavailable
+    let .Passed { summary } = verdict else { return .None }
+    if !ma_valid_uuid(build_id.clone())
+        || input.build.mission_id != mission
+        || input.build.build_id != build_id
+        || input.build.spec_revision != spec_revision
+        || input.review_id != review_id
+        || input.round != round
+        || input.projects.len() == 0u64
+        || input.projects.len() > 8u64
+        || summary.trim().is_empty() {
+        return .None
+    }
+    let counts = tx.query_opt<MaCountsRow>(
+        sql"SELECT (SELECT count(*) FROM mission_members WHERE mission_id=${mission.clone()}) AS mission_count,
+                   (SELECT count(*) FROM build_members WHERE build_id=${build_id.clone()}) AS build_count",
+    ) catch { _ => fail .Unavailable }
+    let .Some(counts) = counts else { fail .Unavailable }
+    if counts.mission_count != input.projects.len().to_i64() || counts.build_count != input.projects.len().to_i64() {
+        return .None
+    }
+    let member_rows = tx.query_as<MaMemberRow>(
+        sql"SELECT m.project_id AS project_id,m.location AS location,m.base_commit AS base_commit,
+                   m.branch AS branch,m.path AS path,m.directory_id AS directory_id,m.base_branch AS base_branch
+            FROM build_members m JOIN mission_members mm ON mm.project_id=m.project_id
+            WHERE mm.mission_id=${mission.clone()} AND m.build_id=${build_id.clone()} AND m.state='ready'
+            ORDER BY m.project_id",
+    ) catch { _ => fail .Unavailable }
+    if member_rows.len() != input.projects.len() { return .None }
+    let members: Vec<MergeMember> = []
+    let seen_common: Vec<str> = []
+    for i in 0..member_rows.len() {
+        let mr = member_rows[i]
+        let location = std.json.decode<MergeLocation>(mr.location.clone()) ?? fail .Unavailable
+        let member = MergeMember {
+            project: mr.project_id.clone(),
+            location: location,
+            base: mr.base_commit.clone(),
+            branch: mr.branch.clone(),
+            tree: mr.path.clone(),
+            directory: mr.directory_id.clone(),
+        }
+        let project = match input.projects.get_cloned(i) { .Some(value) => value, .None => return .None }
+        if !ma_validate_member(mission, project, member, mr.base_branch.clone(), seen_common) {
+            return .None
+        }
+        seen_common.push(member.location.common.clone())
+        members.push(member)
+    }
+    let leader = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) ?? fail .Unavailable
+    .Some(MergeAuthorityCurrent {
+        authority: MergeAuthority { input: input, verdict: .Passed { summary: summary }, members: members, leader: leader },
+        version: version,
+    })
+}
+
+pub fn ma_graph_merge_receipts_sql(
+    tx: sql.Tx,
+    authority: MergeAuthority,
+) -> Option<Vec<MergeReceipt>> needs { sql.Db } fails { MergeAssessmentError } {
+    if !ma_table_exists_sql(tx, "blood_multi_merge_receipts")? {
+        let empty: Vec<MergeReceipt> = []
+        return .Some(empty)
+    }
+    let rows = tx.query_as<MaReceiptRow>(
+        sql"SELECT project_id AS project_id,review_id AS review_id,target_branch AS target_branch,
+                   mission_commit AS reviewed_mission_commit,merged_commit AS merged_commit
+            FROM blood_multi_merge_receipts WHERE build_id=${authority.input.build.build_id.clone()}",
+    ) catch { _ => fail .Unavailable }
+    let receipts: Vec<MergeReceipt> = []
+    for i in 0..rows.len() {
+        let rr = rows[i]
+        let pid = rr.project_id.clone()
+        let oid = rr.merged_commit.clone()
+        let project = match ma_project_by_id(authority.input.projects, pid.clone()) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if project.target_branch != rr.target_branch
+            || project.mission_commit != rr.reviewed_mission_commit
+            || !ma_oid(oid.clone()) {
+            return .None
+        }
+        if rr.review_id != authority.input.review_id {
+            match project.merged_commit.clone() {
+                .Some(expected) => { if expected != oid { return .None } },
+                .None => return .None,
+            }
+        } else {
+            match project.merged_commit.clone() {
+                .Some(_) => return .None,
+                .None => (),
+            }
+        }
+        receipts.push(MergeReceipt { project_id: pid, merged_commit: oid })
+    }
+    for project in authority.input.projects.view_of() {
+        match project.merged_commit.clone() {
+            .Some(expected) => {
+                match ma_receipt_for(receipts, project.project_id.clone()) {
+                    .Some(actual) => { if actual != expected { return .None } },
+                    .None => return .None,
+                }
+            },
+            .None => (),
+        }
+    }
+    .Some(receipts)
+}
+
+pub fn merge_assessment_receipts_sql(
+    tx: sql.Tx,
+    authority: MergeAuthority,
+) -> Option<Vec<MergeReceipt>> needs { sql.Db } fails { MergeAssessmentError } {
+    if authority.members.len() > 0u64
+        && authority.members[0].branch.starts_with("refs/heads/sakti/blood-missions/")
+    {
+        return ma_graph_merge_receipts_sql(tx, authority)?
+    }
+    let rows = tx.query_as<MaReceiptRow>(
+        sql"SELECT project_id AS project_id,review_id AS review_id,target_branch AS target_branch,
+                   reviewed_mission_commit AS reviewed_mission_commit,merged_commit AS merged_commit
+            FROM lifecycle_merged_projects WHERE build_id=${authority.input.build.build_id.clone()}",
+    ) catch { _ => fail .Unavailable }
+    let receipts: Vec<MergeReceipt> = []
+    for i in 0..rows.len() {
+        let rr = rows[i]
+        let pid = rr.project_id.clone()
+        let oid = rr.merged_commit.clone()
+        let project = match ma_project_by_id(authority.input.projects, pid.clone()) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if project.target_branch != rr.target_branch
+            || project.mission_commit != rr.reviewed_mission_commit
+            || !ma_oid(oid.clone()) {
+            return .None
+        }
+        if rr.review_id != authority.input.review_id {
+            match project.merged_commit.clone() {
+                .Some(expected) => { if expected != oid { return .None } },
+                .None => return .None,
+            }
+        } else {
+            match project.merged_commit.clone() {
+                .Some(_) => return .None,
+                .None => (),
+            }
+        }
+        receipts.push(MergeReceipt { project_id: pid, merged_commit: oid })
+    }
+    for project in authority.input.projects.view_of() {
+        match project.merged_commit.clone() {
+            .Some(expected) => {
+                match ma_receipt_for(receipts, project.project_id.clone()) {
+                    .Some(actual) => { if actual != expected { return .None } },
+                    .None => return .None,
+                }
+            },
+            .None => (),
+        }
+    }
+    .Some(receipts)
+}
+
+priv fn ma_graph_merge_input_sql(
+    tx: sql.Tx,
+    operation_id: str,
+    parked: bool,
+) -> Option<MergeAssessmentInput> needs { sql.Db } fails { MergeAssessmentError } {
+    let parked_value = if parked { 1i64 } else { 0i64 }
+    let row = tx.query_opt<MaInputRow>(
+        sql"SELECT o.mission_id AS mission_id,o.review_id AS review_id,o.authority AS authority,
+                   o.claimed_version AS claimed_version,o.project_id AS repair_project,s.evidence_json AS evidence_json
+            FROM blood_multi_merge_repairs o
+            JOIN blood_multi_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.project_id
+            WHERE o.operation_id=${operation_id.clone()} AND ((${parked_value}=0 AND o.state='running' AND s.state='repairing')
+                OR (${parked_value}=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+            AND o.seq=(SELECT max(newer.seq) FROM blood_multi_merge_repairs newer WHERE newer.build_id=o.build_id)",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else { return .None }
+    let mission = row.mission_id.clone()
+    let review = row.review_id.clone()
+    let raw = row.authority.clone()
+    let claimed = row.claimed_version
+    let project = row.repair_project.clone()
+    let evidence_raw = row.evidence_json.clone()
+    let current = merge_assessment_authority_sql(tx, mission.clone(), review.clone(), !parked) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return .None,
+        MergeAssessmentError.InvalidEvidence => return .None,
+    }
+    let .Some(current) = current else { return .None }
+    let saved = std.json.decode<MergeAuthority>(raw.clone()) ?? fail .InvalidAuthority
+    if saved != current.authority
+        || !merge_assessment_version_current(current.version, claimed, parked) {
+        return .None
+    }
+    let evidence = std.json.decode<MergeConflict>(evidence_raw) ?? fail .InvalidEvidence
+    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return .None,
+        MergeAssessmentError.InvalidEvidence => return .None,
+    }
+    let .Some(done) = receipts else { return .None }
+    if ma_receipt_for(done.clone(), project.clone()).is_some() { return .None }
+    let operation_authority = ma_operation_authority(claimed, raw, done)
+    .Some(MergeAssessmentInput {
+        repair: MergeRepairRequest {
+            operation_id: operation_id.clone(),
+            input: current.authority.input,
+            project_id: project,
+            evidence: evidence,
+            leader: current.authority.leader,
+        },
+        authority: operation_authority,
+    })
+}
+
+pub fn merge_assessment_input_sql(
+    tx: sql.Tx,
+    operation_id: str,
+    parked: bool,
+) -> Option<MergeAssessmentInput> needs { sql.Db } fails { MergeAssessmentError } {
+    if ma_graph_operation_sql_tx(tx, operation_id.clone())? {
+        return ma_graph_merge_input_sql(tx, operation_id, parked)?
+    }
+    let parked_value = if parked { 1i64 } else { 0i64 }
+    let row = tx.query_opt<MaInputRow>(
+        sql"SELECT o.mission_id AS mission_id,o.review_id AS review_id,o.authority AS authority,
+                   o.claimed_version AS claimed_version,o.repair_project AS repair_project,s.evidence_json AS evidence_json
+            FROM mission_merge_operations o JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
+            WHERE o.operation_id=${operation_id.clone()} AND ((${parked_value}=0 AND o.state='running' AND s.state='repairing')
+                OR (${parked_value}=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+            AND o.seq=(SELECT max(newer.seq) FROM mission_merge_operations newer WHERE newer.build_id=o.build_id)",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else { return .None }
+    let mission = row.mission_id.clone()
+    let review = row.review_id.clone()
+    let raw = row.authority.clone()
+    let claimed = row.claimed_version
+    let project = row.repair_project.clone()
+    let evidence_raw = row.evidence_json.clone()
+    let current = merge_assessment_authority_sql(tx, mission.clone(), review.clone(), !parked) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return .None,
+        MergeAssessmentError.InvalidEvidence => return .None,
+    }
+    let .Some(current) = current else { return .None }
+    let saved = std.json.decode<MergeAuthority>(raw.clone()) ?? fail .InvalidAuthority
+    if saved != current.authority
+        || !merge_assessment_version_current(current.version, claimed, parked) {
+        return .None
+    }
+    let evidence = std.json.decode<MergeConflict>(evidence_raw) ?? fail .InvalidEvidence
+    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return .None,
+        MergeAssessmentError.InvalidEvidence => return .None,
+    }
+    let .Some(done) = receipts else { return .None }
+    if ma_receipt_for(done.clone(), project.clone()).is_some() { return .None }
+    let operation_authority = ma_operation_authority(claimed, raw, done)
+    .Some(MergeAssessmentInput {
+        repair: MergeRepairRequest {
+            operation_id: operation_id.clone(),
+            input: current.authority.input,
+            project_id: project,
+            evidence: evidence,
+            leader: current.authority.leader,
+        },
+        authority: operation_authority,
+    })
+}
+
+priv fn ma_graph_merge_current_sql(
+    tx: sql.Tx,
+    operation_id: str,
+    parked: bool,
+) -> bool needs { sql.Db } fails { MergeAssessmentError } {
+    let parked_value = if parked { 1i64 } else { 0i64 }
+    let row = tx.query_opt<MaInputRow>(
+        sql"SELECT o.mission_id AS mission_id,o.review_id AS review_id,o.authority AS authority,
+                   o.claimed_version AS claimed_version,o.project_id AS repair_project,s.evidence_json AS evidence_json
+            FROM blood_multi_merge_repairs o
+            JOIN blood_multi_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.project_id
+            WHERE o.operation_id=${operation_id.clone()} AND ((${parked_value}=0 AND o.state='running' AND s.state='repairing')
+                OR (${parked_value}=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+            AND o.seq=(SELECT max(newer.seq) FROM blood_multi_merge_repairs newer WHERE newer.build_id=o.build_id)",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else { return false }
+    let mission = row.mission_id.clone()
+    let review = row.review_id.clone()
+    let raw = row.authority.clone()
+    let claimed = row.claimed_version
+    let project = row.repair_project.clone()
+    let evidence_raw = row.evidence_json.clone()
+    let current = merge_assessment_authority_sql(tx, mission, review, !parked) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return false,
+        MergeAssessmentError.InvalidEvidence => return false,
+    }
+    let .Some(current) = current else { return false }
+    let saved = std.json.decode<MergeAuthority>(raw) ?? fail .Unavailable
+    if saved != current.authority
+        || !merge_assessment_version_current(current.version, claimed, parked) {
+        return false
+    }
+    let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
+    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return false,
+        MergeAssessmentError.InvalidEvidence => return false,
+    }
+    let .Some(done) = receipts else { return false }
+    ma_receipt_for(done, project).is_none()
+}
+
+pub fn merge_assessment_current_sql(
+    tx: sql.Tx,
+    operation_id: str,
+    parked: bool,
+) -> bool needs { sql.Db } fails { MergeAssessmentError } {
+    if ma_graph_operation_sql_tx(tx, operation_id.clone())? {
+        return ma_graph_merge_current_sql(tx, operation_id, parked)?
+    }
+    let parked_value = if parked { 1i64 } else { 0i64 }
+    let row = tx.query_opt<MaInputRow>(
+        sql"SELECT o.mission_id AS mission_id,o.review_id AS review_id,o.authority AS authority,
+                   o.claimed_version AS claimed_version,o.repair_project AS repair_project,s.evidence_json AS evidence_json
+            FROM mission_merge_operations o JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
+            WHERE o.operation_id=${operation_id.clone()} AND ((${parked_value}=0 AND o.state='running' AND s.state='repairing')
+                OR (${parked_value}=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+            AND o.seq=(SELECT max(newer.seq) FROM mission_merge_operations newer WHERE newer.build_id=o.build_id)",
+    ) catch { _ => fail .Unavailable }
+    let .Some(row) = row else { return false }
+    let mission = row.mission_id.clone()
+    let review = row.review_id.clone()
+    let raw = row.authority.clone()
+    let claimed = row.claimed_version
+    let project = row.repair_project.clone()
+    let evidence_raw = row.evidence_json.clone()
+    let current = merge_assessment_authority_sql(tx, mission, review, !parked) catch {
+        MergeAssessmentError.Unavailable => fail .Unavailable,
+        MergeAssessmentError.InvalidAuthority => return false,
+        MergeAssessmentError.InvalidEvidence => return false,
+    }
+    let .Some(current) = current else { return false }
+    let saved = std.json.decode<MergeAuthority>(raw) ?? fail .Unavailable
+    if saved != current.authority
+        || !merge_assessment_version_current(current.version, claimed, parked) {
+        return false
+    }
+    let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
+    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return false,
         MergeAssessmentError.InvalidEvidence => return false,

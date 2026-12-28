@@ -22,7 +22,7 @@ priv fn plan_permission_pick(text: str) -> Option<host_blood.plan.PermissionPick
 /// GET and PUT `/v1/plan/permission-mode` over the shared Plan database.
 /// Parent wiring adds this matcher to Iroh dispatch.
 priv fn plan_permission_route(route: IrohRoute, text: str) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs,
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
 } {
     if route.path != "/v1/plan/permission-mode" {
         return .None

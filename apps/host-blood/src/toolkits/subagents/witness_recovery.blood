@@ -21,6 +21,7 @@ pub enum WitnessRecoveryError {
 
 /// One durable candidate from `WITNESS_CANDIDATE_SQL`. A result is only a
 /// candidate for proof; it does not authorize a replacement by itself.
+@derive(sql.Row)
 pub struct WitnessCandidate {
     pub child_id: str,
     pub parent_scope: str,
@@ -110,32 +111,41 @@ priv const WITNESS_REQUEST_MEMBERSHIP_SQL: str =
        AND json_extract(t.value,'$.mission_id')=?2
        AND json_extract(t.value,'$.attempt_id')=?3)"
 
+@derive(sql.Row)
+priv struct WitnessReceiptRow {
+    pub attempt_id: str,
+    pub outcome: str,
+    pub reason: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct WitnessIdRow {
+    pub id: str,
+}
+
 priv fn witness_request_member(
-    mut db: bsqlite.Database, request: WitnessRecoveryRequest,
-) -> bool needs { std.sys.Fs } fails { WitnessRecoveryError } {
-    let rows = db.query_params(WITNESS_REQUEST_MEMBERSHIP_SQL, [
-        bsqlite.OwnedVal.text(request.request_id),
-        bsqlite.OwnedVal.text(request.child_id),
-        bsqlite.OwnedVal.text(request.attempt_id),
-    ]) ?? fail .Unavailable
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Unavailable }
-    let value = cell.as_i64() ?? fail .Unavailable
+    tx: sql.Tx, request: WitnessRecoveryRequest,
+) -> bool needs { sql.Db } fails { WitnessRecoveryError } {
+    let value = tx.scalar<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests q,json_each(q.targets) t
+            WHERE q.request_id=${request.request_id.clone()} AND json_extract(t.value,'$.scope')='subagent'
+              AND json_extract(t.value,'$.mission_id')=${request.child_id.clone()}
+              AND json_extract(t.value,'$.attempt_id')=${request.attempt_id.clone()})",
+    ) catch { _ => fail .Unavailable }
     value != 0i64
 }
 
 priv fn wr_cached_receipt(
-    mut db: bsqlite.Database, request: WitnessRecoveryRequest,
-) -> Option<WitnessRecoveryReceipt> needs {
-    std.sys.Fs,
-} fails { WitnessRecoveryError } {
-    let rows = db.query_params(WITNESS_CACHED_RECEIPT_SQL, [
-        bsqlite.OwnedVal.text(request.request_id.clone()),
-        bsqlite.OwnedVal.text(request.child_id.clone()),
-    ]) catch { error => fail wr_db_error(error) }
-    if rows.is_empty() { return .None }
-    let attempt_id = wr_required_text(rows, 0u64, 0u64)?
-    let outcome = wr_required_text(rows, 0u64, 1u64)?
-    let reason = wr_optional_text(rows, 0u64, 2u64)
+    tx: sql.Tx, request: WitnessRecoveryRequest,
+) -> Option<WitnessRecoveryReceipt> needs { sql.Db } fails { WitnessRecoveryError } {
+    let found = tx.query_opt<WitnessReceiptRow>(
+        sql"SELECT attempt_id,outcome,reason FROM workspace_recovery_results
+            WHERE request_id=${request.request_id.clone()} AND mission_id=${request.child_id.clone()}",
+    ) catch { error => fail wr_sql_error(error) }
+    let .Some(row) = found else { return .None }
+    let attempt_id = row.attempt_id.clone()
+    let outcome = row.outcome.clone()
+    let reason = row.reason.clone()
     if attempt_id != request.attempt_id {
         fail .Unavailable
     }
@@ -162,28 +172,17 @@ priv fn wr_cached_receipt(
 }
 
 priv fn wr_store_receipt(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     request: WitnessRecoveryRequest,
     outcome: str,
     reason: Option<str>,
-) -> WitnessRecoveryReceipt needs {
-    std.sys.Fs,
-} fails { WitnessRecoveryError } {
-    let reason_bind = match reason.clone() {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let _ = db.exec_params(
-        "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
-         VALUES(?1,?2,?3,?4,?5)",
-        [
-            bsqlite.OwnedVal.text(request.request_id.clone()),
-            bsqlite.OwnedVal.text(request.child_id.clone()),
-            bsqlite.OwnedVal.text(request.attempt_id.clone()),
-            bsqlite.OwnedVal.text(outcome.clone()),
-            reason_bind,
-        ],
-    ) catch { error => fail wr_db_error(error) }
+) -> WitnessRecoveryReceipt needs { sql.Db } fails { WitnessRecoveryError } {
+    let reason_bind = host_blood.db.sql_opt_text(reason.clone())
+    let _ = tx.exec(
+        sql"INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
+            VALUES(${request.request_id.clone()},${request.child_id.clone()},
+                   ${request.attempt_id.clone()},${outcome.clone()},$reason_bind)",
+    ) catch { error => fail wr_sql_error(error) }
     WitnessRecoveryReceipt {
         scope: "subagent".clone(),
         mission_id: request.child_id.clone(),
@@ -203,24 +202,38 @@ priv fn wr_preflight(
 ) -> WitnessPreflight needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WitnessRecoveryError } {
-    let db = wr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    if !witness_request_member(mut db, request.clone())? {
-        fail .InvalidRequest
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> WitnessPreflight {
+                if !witness_request_member(tx, request.clone())? {
+                    fail .InvalidRequest
+                }
+                if wr_cached_receipt(tx, request.clone())? is .Some(_) {
+                    return WitnessPreflight { cached: true, candidate: .None }
+                }
+                let candidate = wr_candidate_query(tx, request.child_id.clone())?
+                WitnessPreflight { cached: false, candidate: candidate }
+            })?
+        }
+    } catch {
+        WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
+        WitnessRecoveryError.Stale => fail .Stale,
+        WitnessRecoveryError.Unavailable => fail .Unavailable,
+        error => fail wr_sql_error(error),
     }
-    if wr_cached_receipt(mut db, request.clone())?.is_some() {
-        return WitnessPreflight { cached: true, candidate: .None }
-    }
-    let candidate = wr_candidate_query(mut db, request.child_id.clone())?
-    WitnessPreflight { cached: false, candidate: candidate }
+    result
 }
 
 /// Start with the existing child, its current attempt, and its durable witness.
 /// A result from this query is a candidate for validation, never resume authority.
 priv const WITNESS_CANDIDATE_SQL: str =
-    "SELECT r.id,r.parent_scope,r.parent_id,a.current_attempt,
-            a.parent_conversation,a.parent_stamp,a.assignment_stamp,a.policy_stamp,
-            a.selection_json,a.mounts,x.witness,x.blocker
+    "SELECT r.id AS child_id,r.parent_scope AS parent_scope,r.parent_id AS parent_id,
+            a.current_attempt AS attempt_id,
+            a.parent_conversation AS parent_conversation,a.parent_stamp AS parent_stamp,
+            a.assignment_stamp AS assignment_stamp,a.policy_stamp AS policy_stamp,
+            a.selection_json AS selection_json,a.mounts AS mounts,
+            x.witness AS witness,x.blocker AS blocker
      FROM subagent_runs r
      JOIN subagent_assignments a ON a.child_id=r.id
      JOIN subagent_attempts x ON x.child_id=r.id AND x.attempt_id=a.current_attempt
@@ -242,66 +255,47 @@ priv const WITNESS_NO_EFFECTS_SQL: str =
      AND NOT EXISTS(SELECT 1 FROM subagent_attempts x JOIN subagent_runs s ON s.id=x.child_id
          WHERE x.attempt_id=?1 AND (length(x.reply)>0 OR length(s.reply)>0 OR s.result_json IS NOT NULL))"
 
-priv fn wr_db_error(error: bsqlite.Error) -> WitnessRecoveryError {
-    if error is .Constraint { .InvalidRequest } else { .Unavailable }
-}
-
-priv fn wr_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { WitnessRecoveryError } {
-    host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .Unavailable,
+priv fn wr_sql_error(error: sql.Error) -> WitnessRecoveryError {
+    if error is .UniqueViolation || error is .ForeignKeyViolation || error is .Constraint {
+        .InvalidRequest
+    } else {
+        .Unavailable
     }
 }
 
-priv fn wr_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
-}
-
-priv fn wr_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
-}
-
-priv fn wr_required_text(
-    rows: bsqlite.RowSet, row: u64, column: u64,
-) -> str fails { WitnessRecoveryError } {
-    wr_text(rows, row, column) ?? fail .Unavailable
-}
-
-priv fn wr_candidate(rows: bsqlite.RowSet) -> Option<WitnessCandidate> fails {
-    WitnessRecoveryError,
-} {
-    if rows.is_empty() { return .None }
-    .Some(WitnessCandidate {
-        child_id: wr_required_text(rows, 0u64, 0u64)?,
-        parent_scope: wr_required_text(rows, 0u64, 1u64)?,
-        parent_id: wr_required_text(rows, 0u64, 2u64)?,
-        attempt_id: wr_required_text(rows, 0u64, 3u64)?,
-        parent_conversation: wr_required_text(rows, 0u64, 4u64)?,
-        parent_stamp: wr_required_text(rows, 0u64, 5u64)?,
-        assignment_stamp: wr_required_text(rows, 0u64, 6u64)?,
-        policy_stamp: wr_required_text(rows, 0u64, 7u64)?,
-        selection_json: wr_required_text(rows, 0u64, 8u64)?,
-        mounts: wr_required_text(rows, 0u64, 9u64)?,
-        witness: wr_required_text(rows, 0u64, 10u64)?,
-        blocker: wr_optional_text(rows, 0u64, 11u64),
-    })
-}
-
-priv fn wr_candidate_query(mut db: bsqlite.Database, child_id: str) -> Option<WitnessCandidate> needs {
-    std.sys.Fs,
+priv fn wr_candidate_query(tx: sql.Tx, child_id: str) -> Option<WitnessCandidate> needs {
+    sql.Db,
 } fails {
     WitnessRecoveryError,
 } {
-    let rows = db.query_params(WITNESS_CANDIDATE_SQL, [
-        bsqlite.OwnedVal.text(child_id),
-    ]) catch { error => fail wr_db_error(error) }
-    wr_candidate(rows)?
+    let found = tx.query_opt<WitnessCandidate>(
+        sql"SELECT r.id AS child_id,r.parent_scope AS parent_scope,r.parent_id AS parent_id,
+                   a.current_attempt AS attempt_id,
+                   a.parent_conversation AS parent_conversation,a.parent_stamp AS parent_stamp,
+                   a.assignment_stamp AS assignment_stamp,a.policy_stamp AS policy_stamp,
+                   a.selection_json AS selection_json,a.mounts AS mounts,
+                   x.witness AS witness,x.blocker AS blocker
+            FROM subagent_runs r
+            JOIN subagent_assignments a ON a.child_id=r.id
+            JOIN subagent_attempts x ON x.child_id=r.id AND x.attempt_id=a.current_attempt
+            WHERE r.id=${child_id.clone()} AND a.cancelled=0 AND r.status IN ('interrupted','failed')
+              AND r.result_json IS NULL AND x.state='pre_offer' AND x.witness IS NOT NULL",
+    ) catch { error => fail wr_sql_error(error) }
+    found
+}
+
+priv fn wr_no_effects_flag(tx: sql.Tx, attempt_id: str) -> bool needs {
+    sql.Db,
+} fails {
+    WitnessRecoveryError,
+} {
+    let flag = tx.scalar<i64>(
+        sql"SELECT NOT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='subagent' AND turn_id=${attempt_id.clone()})
+            AND NOT EXISTS(SELECT 1 FROM conversation_tool_calls WHERE scope='subagent' AND turn_id=${attempt_id.clone()})
+            AND NOT EXISTS(SELECT 1 FROM subagent_attempts x JOIN subagent_runs s ON s.id=x.child_id
+                WHERE x.attempt_id=${attempt_id.clone()} AND (length(x.reply)>0 OR length(s.reply)>0 OR s.result_json IS NOT NULL))",
+    ) catch { error => fail wr_sql_error(error) }
+    flag != 0i64
 }
 
 priv fn wr_uuid(value: str) -> bool {
@@ -341,9 +335,20 @@ pub fn observe_witness_candidate(
 ) -> Option<WitnessCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WitnessRecoveryError } {
-    let db = wr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    wr_candidate_query(mut db, child_id)?
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<WitnessCandidate> {
+                wr_candidate_query(tx, child_id.clone())?
+            })?
+        }
+    } catch {
+        WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
+        WitnessRecoveryError.Stale => fail .Stale,
+        WitnessRecoveryError.Unavailable => fail .Unavailable,
+        error => fail wr_sql_error(error),
+    }
+    result
 }
 
 /// Observe every durable replacement candidate in canonical child-id order.
@@ -352,19 +357,23 @@ pub fn list_witness_candidates(
 ) -> Vec<WitnessCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WitnessRecoveryError } {
-    let db = wr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(WITNESS_CANDIDATE_IDS_SQL) catch {
-        error => fail wr_db_error(error),
-    }
-    let ids: Vec<str> = []
-    for index in 0..rows.len() {
-        let .Some(id) = wr_text(rows, index, 0u64) else { fail .Unavailable }
-        ids.push(id)
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let ids = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<WitnessIdRow>(
+                "SELECT r.id FROM subagent_runs r
+                 JOIN subagent_assignments a ON a.child_id=r.id
+                 JOIN subagent_attempts x ON x.child_id=r.id AND x.attempt_id=a.current_attempt
+                 WHERE a.cancelled=0 AND r.status IN ('interrupted','failed')
+                   AND r.result_json IS NULL AND x.state='pre_offer' AND x.witness IS NOT NULL
+                 ORDER BY r.id",
+                [],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
     let out: Vec<WitnessCandidate> = []
-    for id in ids {
-        let .Some(candidate) = wr_candidate_query(mut db, id)? else { continue }
+    for row in ids {
+        let .Some(candidate) = observe_witness_candidate(path.clone(), row.id.clone())? else { continue }
         out.push(candidate)
     }
     out
@@ -378,15 +387,20 @@ pub fn old_attempt_has_no_effects(
 ) -> bool needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WitnessRecoveryError } {
-    let db = wr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(WITNESS_NO_EFFECTS_SQL, [
-        bsqlite.OwnedVal.text(attempt_id),
-    ]) catch { error => fail wr_db_error(error) }
-    if rows.is_empty() { fail .Unavailable }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Unavailable }
-    let flag = cell.as_i64() ?? fail .Unavailable
-    flag != 0i64
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                wr_no_effects_flag(tx, attempt_id.clone())?
+            })?
+        }
+    } catch {
+        WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
+        WitnessRecoveryError.Stale => fail .Stale,
+        WitnessRecoveryError.Unavailable => fail .Unavailable,
+        error => fail wr_sql_error(error),
+    }
+    result
 }
 
 /// Install a replacement attempt after durable validation.
@@ -422,79 +436,58 @@ pub fn replace_witness_attempt(
             reason: "The pinned evidence or original Pi runtime, account, or model cannot be verified.",
         }
     }
-    let db = wr_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> WitnessReplacement {
-            let latest = wr_candidate_query(mut tx, child_id.clone())? ?? return .Stale
-            if !wr_current(latest.clone()) || latest.attempt_id != attempt_id {
-                return .Stale
-            }
-            if !wr_same_observation(candidate.clone(), latest.clone())
-                || latest.witness != proof.witness_json
-            {
-                return .Stale
-            }
-            let effects_rows = tx.query_params(WITNESS_NO_EFFECTS_SQL, [
-                bsqlite.OwnedVal.text(attempt_id.clone()),
-            ]) catch { error => fail wr_db_error(error) }
-            if effects_rows.is_empty() { fail .Unavailable }
-            let .Some(effects_cell) = effects_rows.cell(0u64, 0u64) else { fail .Unavailable }
-            let effects_flag = effects_cell.as_i64() ?? fail .Unavailable
-            if effects_flag == 0i64 {
-                let reason = match latest.blocker {
-                    .Some(text) => text,
-                    .None => "The child may have received its prompt or called a tool. It cannot be replayed.",
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> WitnessReplacement {
+                let latest = wr_candidate_query(tx, child_id.clone())? ?? return .Stale
+                if !wr_current(latest.clone()) || latest.attempt_id != attempt_id {
+                    return .Stale
                 }
-                return .Blocked { reason: reason }
-            }
-            let next_uuid = std.Uuid.v4() ?? fail .Unavailable
-            let next = std.Uuid.text(next_uuid)
-            let changed = tx.exec_params(
-                "UPDATE subagent_assignments SET current_attempt=?1
-                 WHERE child_id=?2 AND current_attempt=?3 AND cancelled=0",
-                [
-                    bsqlite.OwnedVal.text(next.clone()),
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                    bsqlite.OwnedVal.text(attempt_id.clone()),
-                ],
-            ) catch { error => fail wr_db_error(error) }
-            if changed != 1i64 { fail .Stale }
-            let inserted = tx.exec_params(
-                "INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
-                 VALUES(?1,?2,?3,'admitted')",
-                [
-                    bsqlite.OwnedVal.text(next.clone()),
-                    bsqlite.OwnedVal.text(child_id.clone()),
-                    bsqlite.OwnedVal.text(attempt_id.clone()),
-                ],
-            ) catch { error => fail wr_db_error(error) }
-            if inserted != 1i64 { fail .Stale }
-            let updated = tx.exec_params(
-                "UPDATE subagent_runs SET status='running',ended_ms=NULL
-                 WHERE id=?1 AND status='interrupted' AND result_json IS NULL",
-                [bsqlite.OwnedVal.text(child_id.clone())],
-            ) catch { error => fail wr_db_error(error) }
-            if updated != 1i64 { fail .Stale }
-            .Resumed {
-                child_id: child_id.clone(),
-                prior_attempt: attempt_id.clone(),
-                attempt_id: next,
-                proof: WitnessProof {
-                    witness_json: proof.witness_json.clone(),
-                    selection_json: proof.selection_json.clone(),
-                },
-            }
-        }) catch {
-            WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
-            WitnessRecoveryError.Stale => fail .Stale,
-            WitnessRecoveryError.Unavailable => fail .Unavailable,
-            error => fail wr_db_error(error),
+                if !wr_same_observation(candidate.clone(), latest.clone())
+                    || latest.witness != proof.witness_json
+                {
+                    return .Stale
+                }
+                if !wr_no_effects_flag(tx, attempt_id.clone())? {
+                    let reason = match latest.blocker {
+                        .Some(text) => text,
+                        .None => "The child may have received its prompt or called a tool. It cannot be replayed.",
+                    }
+                    return .Blocked { reason: reason }
+                }
+                let next_uuid = std.Uuid.v4() ?? fail .Unavailable
+                let next = std.Uuid.text(next_uuid)
+                let changed = tx.exec(
+                    sql"UPDATE subagent_assignments SET current_attempt=${next.clone()}
+                        WHERE child_id=${child_id.clone()} AND current_attempt=${attempt_id.clone()} AND cancelled=0",
+                )?
+                if changed != 1i64 { fail .Stale }
+                let inserted = tx.exec(
+                    sql"INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
+                        VALUES(${next.clone()},${child_id.clone()},${attempt_id.clone()},'admitted')",
+                )?
+                if inserted != 1i64 { fail .Stale }
+                let updated = tx.exec(
+                    sql"UPDATE subagent_runs SET status='running',ended_ms=NULL
+                        WHERE id=${child_id.clone()} AND status='interrupted' AND result_json IS NULL",
+                )?
+                if updated != 1i64 { fail .Stale }
+                .Resumed {
+                    child_id: child_id.clone(),
+                    prior_attempt: attempt_id.clone(),
+                    attempt_id: next,
+                    proof: WitnessProof {
+                        witness_json: proof.witness_json.clone(),
+                        selection_json: proof.selection_json.clone(),
+                    },
+                }
+            })?
         }
     } catch {
         WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
         WitnessRecoveryError.Stale => fail .Stale,
-        _ => fail .Unavailable,
+        WitnessRecoveryError.Unavailable => fail .Unavailable,
+        error => fail wr_sql_error(error),
     }
     result
 }
@@ -546,116 +539,95 @@ pub fn resume_witness_recovery(
             .None => (.None, .None),
         }
     }
-    let db = wr_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> WitnessRecoveryResult {
-            if !witness_request_member(mut tx, request.clone())? {
-                fail .InvalidRequest
-            }
-            let saved = wr_cached_receipt(mut tx, request.clone())?
-            if saved is .Some(cached) {
-                return WitnessRecoveryResult { receipt: cached, launch: .None }
-            }
-            let latest = wr_candidate_query(mut tx, request.child_id.clone())?
-            let .Some(current) = latest else {
-                let receipt = wr_store_receipt(
-                    mut tx, request.clone(), "stale", .Some(WITNESS_STALE_REASON.clone()),
-                )?
-                return WitnessRecoveryResult { receipt: receipt, launch: .None }
-            }
-            if !wr_current(current.clone()) || current.attempt_id != request.attempt_id {
-                let receipt = wr_store_receipt(
-                    mut tx, request.clone(), "stale", .Some(WITNESS_STALE_REASON.clone()),
-                )?
-                return WitnessRecoveryResult { receipt: receipt, launch: .None }
-            }
-            if observed.clone() is .Some(old) {
-                if !wr_same_observation(old, current.clone()) {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> WitnessRecoveryResult {
+                if !witness_request_member(tx, request.clone())? {
+                    fail .InvalidRequest
+                }
+                let saved = wr_cached_receipt(tx, request.clone())?
+                if saved is .Some(cached) {
+                    return WitnessRecoveryResult { receipt: cached, launch: .None }
+                }
+                let latest = wr_candidate_query(tx, request.child_id.clone())?
+                let .Some(current) = latest else {
                     let receipt = wr_store_receipt(
-                        mut tx, request.clone(), "stale", .Some(WITNESS_STALE_REASON.clone()),
+                        tx, request.clone(), "stale", .Some(WITNESS_STALE_REASON.clone()),
                     )?
                     return WitnessRecoveryResult { receipt: receipt, launch: .None }
                 }
-            }
-            let effects_rows = tx.query_params(WITNESS_NO_EFFECTS_SQL, [
-                bsqlite.OwnedVal.text(request.attempt_id.clone()),
-            ]) catch { error => fail wr_db_error(error) }
-            if effects_rows.is_empty() { fail .Unavailable }
-            let .Some(effects_cell) = effects_rows.cell(0u64, 0u64) else { fail .Unavailable }
-            let effects_flag = effects_cell.as_i64() ?? fail .Unavailable
-            if effects_flag == 0i64 {
-                let reason = match current.blocker.clone() {
-                    .Some(text) => text,
-                    .None => WITNESS_EFFECT_REASON.clone(),
+                if !wr_current(current.clone()) || current.attempt_id != request.attempt_id {
+                    let receipt = wr_store_receipt(
+                        tx, request.clone(), "stale", .Some(WITNESS_STALE_REASON.clone()),
+                    )?
+                    return WitnessRecoveryResult { receipt: receipt, launch: .None }
                 }
-                let receipt = wr_store_receipt(
-                    mut tx, request.clone(), "blocked", .Some(reason),
+                if observed.clone() is .Some(old) {
+                    if !wr_same_observation(old, current.clone()) {
+                        let receipt = wr_store_receipt(
+                            tx, request.clone(), "stale", .Some(WITNESS_STALE_REASON.clone()),
+                        )?
+                        return WitnessRecoveryResult { receipt: receipt, launch: .None }
+                    }
+                }
+                if !wr_no_effects_flag(tx, request.attempt_id.clone())? {
+                    let reason = match current.blocker.clone() {
+                        .Some(text) => text,
+                        .None => WITNESS_EFFECT_REASON.clone(),
+                    }
+                    let receipt = wr_store_receipt(
+                        tx, request.clone(), "blocked", .Some(reason),
+                    )?
+                    return WitnessRecoveryResult { receipt: receipt, launch: .None }
+                }
+                let .Some(authorization) = proof.clone() else {
+                    let receipt = wr_store_receipt(
+                        tx, request.clone(), "blocked", .Some(WITNESS_PROOF_REASON.clone()),
+                    )?
+                    return WitnessRecoveryResult { receipt: receipt, launch: .None }
+                }
+                if authorization.witness_json != current.witness
+                    || authorization.selection_json != current.selection_json
+                {
+                    let receipt = wr_store_receipt(
+                        tx, request.clone(), "blocked", .Some(WITNESS_PROOF_REASON.clone()),
+                    )?
+                    return WitnessRecoveryResult { receipt: receipt, launch: .None }
+                }
+                let next_uuid = std.Uuid.v4() ?? fail .Unavailable
+                let next = std.Uuid.text(next_uuid)
+                let changed = tx.exec(
+                    sql"UPDATE subagent_assignments SET current_attempt=${next.clone()}
+                        WHERE child_id=${request.child_id.clone()} AND current_attempt=${request.attempt_id.clone()} AND cancelled=0",
                 )?
-                return WitnessRecoveryResult { receipt: receipt, launch: .None }
-            }
-            let .Some(authorization) = proof.clone() else {
-                let receipt = wr_store_receipt(
-                    mut tx, request.clone(), "blocked", .Some(WITNESS_PROOF_REASON.clone()),
+                if changed != 1i64 { fail .Stale }
+                let inserted = tx.exec(
+                    sql"INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
+                        VALUES(${next.clone()},${request.child_id.clone()},${request.attempt_id.clone()},'admitted')",
                 )?
-                return WitnessRecoveryResult { receipt: receipt, launch: .None }
-            }
-            if authorization.witness_json != current.witness
-                || authorization.selection_json != current.selection_json
-            {
-                let receipt = wr_store_receipt(
-                    mut tx, request.clone(), "blocked", .Some(WITNESS_PROOF_REASON.clone()),
+                if inserted != 1i64 { fail .Stale }
+                let updated = tx.exec(
+                    sql"UPDATE subagent_runs SET status='running',ended_ms=NULL
+                        WHERE id=${request.child_id.clone()} AND status='interrupted' AND result_json IS NULL",
                 )?
-                return WitnessRecoveryResult { receipt: receipt, launch: .None }
-            }
-            let next_uuid = std.Uuid.v4() ?? fail .Unavailable
-            let next = std.Uuid.text(next_uuid)
-            let changed = tx.exec_params(
-                "UPDATE subagent_assignments SET current_attempt=?1
-                 WHERE child_id=?2 AND current_attempt=?3 AND cancelled=0",
-                [
-                    bsqlite.OwnedVal.text(next.clone()),
-                    bsqlite.OwnedVal.text(request.child_id.clone()),
-                    bsqlite.OwnedVal.text(request.attempt_id.clone()),
-                ],
-            ) catch { error => fail wr_db_error(error) }
-            if changed != 1i64 { fail .Stale }
-            let inserted = tx.exec_params(
-                "INSERT INTO subagent_attempts(attempt_id,child_id,prior,state)
-                 VALUES(?1,?2,?3,'admitted')",
-                [
-                    bsqlite.OwnedVal.text(next.clone()),
-                    bsqlite.OwnedVal.text(request.child_id.clone()),
-                    bsqlite.OwnedVal.text(request.attempt_id.clone()),
-                ],
-            ) catch { error => fail wr_db_error(error) }
-            if inserted != 1i64 { fail .Stale }
-            let updated = tx.exec_params(
-                "UPDATE subagent_runs SET status='running',ended_ms=NULL
-                 WHERE id=?1 AND status='interrupted' AND result_json IS NULL",
-                [bsqlite.OwnedVal.text(request.child_id.clone())],
-            ) catch { error => fail wr_db_error(error) }
-            if updated != 1i64 { fail .Stale }
-            let receipt = wr_store_receipt(mut tx, request.clone(), "resumed", .None)?
-            WitnessRecoveryResult {
-                receipt: receipt,
-                launch: .Some(WitnessLaunch {
-                    child_id: request.child_id.clone(),
-                    prior_attempt: request.attempt_id.clone(),
-                    attempt_id: next,
-                    proof: authorization,
-                }),
-            }
-        }) catch {
-            WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
-            WitnessRecoveryError.Stale => fail .Stale,
-            WitnessRecoveryError.Unavailable => fail .Unavailable,
-            error => fail wr_db_error(error),
+                if updated != 1i64 { fail .Stale }
+                let receipt = wr_store_receipt(tx, request.clone(), "resumed", .None)?
+                WitnessRecoveryResult {
+                    receipt: receipt,
+                    launch: .Some(WitnessLaunch {
+                        child_id: request.child_id.clone(),
+                        prior_attempt: request.attempt_id.clone(),
+                        attempt_id: next,
+                        proof: authorization,
+                    }),
+                }
+            })?
         }
     } catch {
         WitnessRecoveryError.InvalidRequest => fail .InvalidRequest,
         WitnessRecoveryError.Stale => fail .Stale,
-        _ => fail .Unavailable,
+        WitnessRecoveryError.Unavailable => fail .Unavailable,
+        error => fail wr_sql_error(error),
     }
     result
 }

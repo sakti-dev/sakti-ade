@@ -115,6 +115,60 @@ pub fn effective_mode_in_db(
     .None
 }
 
+@derive(sql.Row)
+priv struct PpModeRow {
+    pub mode: Option<str>,
+}
+
+priv fn pp_sql_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
+    )?
+    count > 0i64
+}
+
+priv fn pp_decode_mode_row(row: Option<PpModeRow>) -> Result<Option<host_blood.workers.CapabilityMode>, PermissionPreferenceError> {
+    let .Some(saved) = row else { return .Ok(.None) }
+    let .Some(label) = saved.mode else { return .Err(.StoreUnavailable) }
+    let .Some(mode) = permission_mode_from_label(label) else {
+        return .Err(.StoreUnavailable)
+    }
+    .Ok(.Some(mode))
+}
+
+priv fn pp_sql_effective_mode(
+    tx: sql.Tx,
+    mission_id: str,
+) -> Option<host_blood.workers.CapabilityMode> needs {
+    sql.Db,
+} fails { sql.Error, PermissionPreferenceError } {
+    if pp_sql_table_exists(tx, "mission_delivery_gate")?
+        && pp_sql_table_exists(tx, "worker_modes")?
+    {
+        let row = tx.query_opt<PpModeRow>(
+            sql"SELECT w.mode AS mode FROM mission_delivery_gate g
+                JOIN worker_modes w USING(build_id) WHERE g.mission_id=${mission_id.clone()}",
+        )?
+        let saved = pp_decode_mode_row(row)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    if pp_sql_table_exists(tx, "mission_permission_overrides")? {
+        let row = tx.query_opt<PpModeRow>(
+            sql"SELECT mode AS mode FROM mission_permission_overrides WHERE mission_id=${mission_id.clone()}",
+        )?
+        let saved = pp_decode_mode_row(row)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    if pp_sql_table_exists(tx, "mission_permission_modes")? {
+        let row = tx.query_opt<PpModeRow>(
+            sql"SELECT mode AS mode FROM mission_permission_modes WHERE mission_id=${mission_id.clone()}",
+        )?
+        let saved = pp_decode_mode_row(row)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    .None
+}
+
 /// Effective mode for one Mission, or `.None` when no canonical preference
 /// or initial approval mode exists. Existing Records keep their initial mode.
 pub fn effective_permission_mode(
@@ -132,10 +186,13 @@ pub fn effective_permission_mode(
         .Err(_) => fail .StoreUnavailable,
     }
     if !exists { fail .StoreUnavailable }
-    let db = host_blood.missions.integration.open_delivery(path, false)
-        ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let saved = effective_mode_in_db(mut db, mission_id) catch {
+    let saved = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.workers.CapabilityMode> {
+                pp_sql_effective_mode(tx, mission_id.clone())?
+            })?
+        }
+    } catch {
         PermissionPreferenceError.InvalidRequest => fail .InvalidRequest,
         PermissionPreferenceError.UnknownMission => fail .UnknownMission,
         PermissionPreferenceError.StoreUnavailable => fail .StoreUnavailable,
@@ -164,45 +221,41 @@ pub fn set_permission_mode(
     }
     if !exists { fail .StoreUnavailable }
     let label = permission_mode_label(mode)
-    let db = host_blood.missions.integration.open_delivery(path, true)
-        ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let changed = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let mission = tx.query_params(
-            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        )?
-        if mission.is_empty() {
-            fail PermissionPreferenceError.UnknownMission
+    let changed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let mission = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM mission_approvals WHERE mission_id=${mission_id.clone()}",
+                )?
+                if mission is .None {
+                    fail PermissionPreferenceError.UnknownMission
+                }
+                let _ = tx.exec(
+                    sql"INSERT INTO mission_permission_overrides(mission_id,mode)
+                        VALUES (${mission_id.clone()},${label.clone()})
+                        ON CONFLICT(mission_id) DO UPDATE SET mode=excluded.mode",
+                )?
+                if pp_sql_table_exists(tx, "mission_delivery_gate")?
+                    && pp_sql_table_exists(tx, "lifecycle_state")?
+                    && pp_sql_table_exists(tx, "worker_modes")?
+                {
+                    let _ = tx.exec(
+                        sql"INSERT INTO worker_modes (build_id,mode)
+                            SELECT build_id,${label.clone()} FROM mission_delivery_gate
+                            JOIN lifecycle_state USING(build_id)
+                            WHERE mission_id=${mission_id.clone()}
+                            ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
+                    )?
+                }
+                if pp_sql_table_exists(tx, "blood_codemode_approval_session_grants")? {
+                    let _ = tx.exec(
+                        sql"DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=${mission_id.clone()}",
+                    )?
+                }
+                true
+            })?
         }
-        let _ = tx.exec_params(MISSION_PERMISSION_OVERRIDE_SQL, [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.text(label.clone()),
-        ])?
-        if table_exists(mut tx, "mission_delivery_gate")?
-            && table_exists(mut tx, "lifecycle_state")?
-            && table_exists(mut tx, "worker_modes")?
-        {
-            let _ = tx.exec_params(
-                "INSERT INTO worker_modes (build_id,mode)
-                 SELECT build_id,?2 FROM mission_delivery_gate
-                 JOIN lifecycle_state USING(build_id)
-                 WHERE mission_id=?1
-                 ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
-                [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.text(label.clone()),
-                ],
-            )?
-        }
-        if table_exists(mut tx, "blood_codemode_approval_session_grants")? {
-            let _ = tx.exec_params(
-                "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
-                [bsqlite.OwnedVal.text(mission_id.clone())],
-            )?
-        }
-        true
-    }) catch {
+    } catch {
         PermissionPreferenceError.InvalidRequest => fail .InvalidRequest,
         PermissionPreferenceError.UnknownMission => fail .UnknownMission,
         PermissionPreferenceError.StoreUnavailable => fail .StoreUnavailable,

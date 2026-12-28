@@ -255,16 +255,57 @@ priv const WR_INSERT_RESULT_SQL: str =
     "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
      VALUES(?1,?2,?3,?4,?5)"
 
-priv fn wr_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { WorkspaceRecoveryError } {
-    let db = try {
-        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-    } catch {
-        _ => fail .Store,
+priv fn wr_rows_auto(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
     }
-    db.set_busy_timeout(std.time.millis(500))
-    db
+}
+
+priv fn wr_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn wr_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn wr_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
+}
+
+priv fn wr_sql_text_cell(
+    rows: sql.Rows, row: u64, column: u64,
+) -> str fails { WorkspaceRecoveryError } {
+    let .Some(cell) = wr_val_at(rows, row, column) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.to_owned()
+}
+
+priv fn wr_sql_optional_text_cell(
+    rows: sql.Rows, row: u64, column: u64,
+) -> Option<str> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = wr_val_at(rows, row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.to_owned())
+}
+
+priv fn wr_sql_flag(
+    rows: sql.Rows,
+) -> bool fails { WorkspaceRecoveryError } {
+    if rows.is_empty() { fail .Store }
+    let .Some(cell) = wr_val_at(rows, 0u64, 0u64) else { fail .Store }
+    let value = cell.as_i64() ?? fail .Store
+    value != 0i64
 }
 
 priv fn wr_text_cell(
@@ -313,21 +354,97 @@ priv fn wr_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
     if error is .Constraint { .Conflict } else { .Store }
 }
 
+priv fn wr_sql_db_error(error: sql.Error) -> WorkspaceRecoveryError {
+    if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {
+        .Conflict
+    } else {
+        .Store
+    }
+}
+
+priv fn wr_sql_request_member(
+    tx: sql.Tx, request_id: str, target: WorkspaceRecoveryTarget,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    let rows = wr_rows_tx(tx, WR_MEMBER_SQL, [
+        sql.text(request_id),
+        sql.text(target.scope),
+        sql.text(target.mission_id),
+        sql.text(target.attempt_id),
+    ]) catch { error => fail wr_sql_db_error(error) }
+    wr_sql_flag(rows)?
+}
+
+priv fn wr_sql_receipt_in(
+    tx: sql.Tx, request_id: str, target: WorkspaceRecoveryTarget,
+) -> Option<WorkspaceRecoveryResult> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    if !wr_sql_request_member(tx, request_id.clone(), target.clone())? { fail .Store }
+    let rows = wr_rows_tx(tx, WR_SELECT_RESULT_SQL, [
+        sql.text(request_id),
+        sql.text(target.mission_id.clone()),
+    ]) catch { error => fail wr_sql_db_error(error) }
+    if rows.is_empty() { return .None }
+    let attempt = wr_sql_text_cell(rows, 0u64, 0u64)?
+    let outcome = wr_sql_text_cell(rows, 0u64, 1u64)?
+    let reason = wr_sql_optional_text_cell(rows, 0u64, 2u64)?
+    if attempt != target.attempt_id { fail .Store }
+    let result = WorkspaceRecoveryResult {
+        scope: target.scope.clone(),
+        mission_id: target.mission_id.clone(),
+        attempt_id: attempt,
+        outcome: outcome,
+        reason: reason,
+    }
+    if !wr_result_valid(result.clone()) { fail .Store }
+    .Some(result)
+}
+
+priv fn wr_sql_insert_result(
+    tx: sql.Tx,
+    request_id: str,
+    target: WorkspaceRecoveryTarget,
+    result: WorkspaceRecoveryResult,
+) needs { sql.Db } fails { WorkspaceRecoveryError } {
+    if result.scope != target.scope
+        || result.mission_id != target.mission_id
+        || result.attempt_id != target.attempt_id { fail .Store }
+    if !wr_result_valid(result.clone()) { fail .Store }
+    if !wr_sql_request_member(tx, request_id.clone(), target.clone())? {
+        fail .Store
+    }
+    let outcome = result.outcome.clone()
+    let reason = host_blood.db.sql_opt_text(result.reason.clone())
+    let _ = wr_exec_tx(tx, WR_INSERT_RESULT_SQL, [
+        sql.text(request_id),
+        sql.text(target.mission_id),
+        sql.text(target.attempt_id),
+        sql.text(outcome),
+        reason,
+    ]) catch { error => fail wr_sql_db_error(error) }
+    ()
+}
+
 /// Read the public identity columns from a role's candidate query. Provider
 /// evidence, decision precedence and transactional rechecks belong to the role.
 pub fn workspace_recovery_candidate_rows(path: str, query: str) -> Vec<WorkspaceRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { WorkspaceRecoveryError } {
-    let db = wr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(query) ?? fail .Store
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
+    let fetched = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            wr_rows_auto(query, [])?
+        }
+    }
+    let rows = match fetched {
+        .Ok(rows) => rows,
+        .Err(_) => fail .Store,
+    }
     let out: Vec<WorkspaceRecoveryCandidate> = []
     for i in 0..rows.len() {
-        let mission_id = wr_text_cell(rows, i, 0)?
-        let attempt_id = wr_text_cell(rows, i, 1)?
+        let mission_id = wr_sql_text_cell(rows, i, 0)?
+        let attempt_id = wr_sql_text_cell(rows, i, 1)?
         if recovery_wire_uuid(mission_id.clone()) && recovery_wire_uuid(attempt_id.clone()) {
             out.push(WorkspaceRecoveryCandidate {
-                mission_id, attempt_id, title: wr_text_cell(rows, i, 2)?,
+                mission_id, attempt_id, title: wr_sql_text_cell(rows, i, 2)?,
             })
         }
     }
@@ -380,9 +497,19 @@ pub fn workspace_recovery_receipt_in(
 pub fn stored_workspace_recovery_receipt(
     path: str, request_id: str, target: WorkspaceRecoveryTarget,
 ) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
-    let db = wr_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    workspace_recovery_receipt_in(mut db, request_id, target)?
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<WorkspaceRecoveryResult> {
+                wr_sql_receipt_in(tx, request_id, target)?
+            })?
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
+        _ => fail .Store,
+    }
 }
 
 /// Atomically claim one request ID and compare its canonical target set. An
@@ -394,29 +521,25 @@ pub fn claim_workspace_recovery_request(
     let .Some(items) = canonical_workspace_recovery_items(submission.clone()) else { fail .Invalid }
     let request_id = submission.request_id.clone()
     let canonical = std.json.encode(items.clone())
-    let db = wr_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let _ = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-            let _ = tx.exec_params(WR_INSERT_REQUEST_SQL, [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(canonical.clone()),
-            ]) catch { error => fail wr_db_error(error) }
-            let rows = tx.query_params(WR_SELECT_REQUEST_SQL, [
-                bsqlite.OwnedVal.text(request_id.clone()),
-            ]) catch { error => fail wr_db_error(error) }
-            let saved = wr_text_cell(rows, 0u64, 0u64)?
-            if saved != canonical { fail .Conflict }
-            ()
-        }) catch {
-            WorkspaceRecoveryError.Invalid => fail .Invalid,
-            WorkspaceRecoveryError.Conflict => fail .Conflict,
-            WorkspaceRecoveryError.Store => fail .Store,
-            error => fail wr_db_error(error),
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = wr_exec_tx(tx, WR_INSERT_REQUEST_SQL, [
+                    sql.text(request_id.clone()),
+                    sql.text(canonical.clone()),
+                ]) catch { error => fail wr_sql_db_error(error) }
+                let rows = wr_rows_tx(tx, WR_SELECT_REQUEST_SQL, [
+                    sql.text(request_id.clone()),
+                ]) catch { error => fail wr_sql_db_error(error) }
+                let saved = wr_sql_text_cell(rows, 0u64, 0u64)?
+                if saved != canonical { fail .Conflict }
+                ()
+            })?
         }
     } catch {
         WorkspaceRecoveryError.Invalid => fail .Invalid,
         WorkspaceRecoveryError.Conflict => fail .Conflict,
+        WorkspaceRecoveryError.Store => fail .Store,
         _ => fail .Store,
     }
     items

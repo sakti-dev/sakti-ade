@@ -142,7 +142,7 @@ pub layer BuildBases.Projects: host_blood.missions.build.Bases needs {
 /// carries the attempt as its turn (`turn_id`), matching the landed journal
 /// and the head cursor [[work_slice_read_wire]] reports. A Build with no slice
 /// row, or an unknown Build, is not a subscription this stream can serve.
-pub fn poll_worker(path: str, subscription: host_blood.conversations.Subscription, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs } {
+pub fn poll_worker(path: str, subscription: host_blood.conversations.Subscription, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
     if subscription.type != "subscribe" || subscription.scope != "worker" || subscription.id.is_empty() {
         return .InvalidSubscription
     }

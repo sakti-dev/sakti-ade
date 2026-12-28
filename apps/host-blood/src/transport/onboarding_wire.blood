@@ -471,7 +471,7 @@ priv fn mission_git_request(route: IrohRoute) -> str needs { std.sys.Env, std.sy
     }
 }
 
-priv fn activity_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn activity_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
         onboarding_activity(route)

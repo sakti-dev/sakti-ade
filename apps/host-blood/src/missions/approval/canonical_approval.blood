@@ -121,35 +121,28 @@ priv fn ca_require_existing(path: str) needs { std.sys.Fs } fails { CanonicalApp
     }
 }
 
-priv fn ca_initial_mode_tx(mut db: bsqlite.Database, mission_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let table = db.query_params(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_permission_modes'",
-        [],
+priv fn ca_initial_mode_tx(tx: sql.Tx, mission_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let installed = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_permission_modes'",
     )?
-    if table.is_empty() {
+    if installed is .None {
         return .None
     }
-    let rows = db.query_params(
-        "SELECT mode FROM mission_permission_modes WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
+    tx.scalar_opt<str>(
+        sql"SELECT mode FROM mission_permission_modes WHERE mission_id=${mission_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
 }
 
 priv fn ca_approval_state_tx(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
+    path: str,
     proposal_id: str,
     request: CanonicalApprovalRequest,
-) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs } fails {
-    bsqlite.Error,
+) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock, sql.Db } fails {
+    sql.Error,
     CanonicalApprovalError,
 } {
-    let loaded = pf_load_tx(mut db, proposal_id.clone()) catch {
+    let loaded = pf_load_tx(tx, proposal_id.clone()) catch {
         _ => fail .StoreUnavailable,
     }
     let .Some(entry) = loaded else {
@@ -158,14 +151,14 @@ priv fn ca_approval_state_tx(
     let proposal = entry.0
 
     if proposal.mission_id is .Some(mission_id) {
-        let mission = inv_mission_tx(mut db, mission_id.clone()) catch {
+        let mission = inv_mission_tx(tx, mission_id.clone(), path.clone()) catch {
             _ => fail .StoreUnavailable,
         }
         if mission.leader_selection != request.leader_selection {
             fail .RequestIdConflict
         }
         if request.permission_mode is .Some(mode) {
-            let initial = ca_initial_mode_tx(mut db, mission_id.clone())?
+            let initial = ca_initial_mode_tx(tx, mission_id.clone())?
             if initial != .Some(permission_mode_label(mode)) {
                 fail .RequestIdConflict
             }
@@ -208,15 +201,15 @@ priv fn ca_approval_state_at(
     proposal_id: str,
     request: CanonicalApprovalRequest,
 ) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock } fails {
-    bsqlite.Error,
+    sql.Error,
     CanonicalApprovalError,
 } {
     ca_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction(|mut tx: bsqlite.Database| -> (MissionProposal, Option<DeliveryMission>) {
-        ca_approval_state_tx(mut tx, proposal_id.clone(), request.clone())?
-    })?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> (MissionProposal, Option<DeliveryMission>) {
+            ca_approval_state_tx(tx, path.clone(), proposal_id.clone(), request.clone())?
+        })?
+    }
 }
 
 priv fn ca_preflight(
@@ -311,7 +304,7 @@ priv fn ca_approve(
     std.sys.Clock,
     std.sys.Random,
     std.sys.Process,
-} fails { bsqlite.Error, CanonicalApprovalError } {
+} fails { sql.Error, CanonicalApprovalError } {
     if !canonical_uuid(proposal_id.clone())
         || request.revision == 0
         || request.revision > 4294967295 {
@@ -330,10 +323,9 @@ priv fn ca_approve(
 
     let preflight = try ca_preflight(path, proposal.clone(), request.clone())
     ca_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedCanonicalApproval {
-        let current_state = ca_approval_state_tx(mut tx, proposal_id.clone(), request.clone())?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    sql.tx_write(|mut tx: sql.Tx| -> AcceptedCanonicalApproval {
+        let current_state = ca_approval_state_tx(tx, path.clone(), proposal_id.clone(), request.clone())?
         let current = current_state.0
         let existing_mission = current_state.1
         if existing_mission is .Some(mission) {
@@ -365,16 +357,9 @@ priv fn ca_approve(
         let brief_json = std.json.encode(current.brief.clone())
         let selection_json = std.json.encode(request.leader_selection.clone())
 
-        let _ = tx.exec_params(
-            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(current.proposal_id.clone()),
-                bsqlite.OwnedVal.Int(current.revision.to_i64()),
-                bsqlite.OwnedVal.text(conversation_id.clone()),
-                bsqlite.OwnedVal.text(brief_json.clone()),
-                bsqlite.OwnedVal.text(selection_json.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+                VALUES(${mission_id.clone()},${current.proposal_id.clone()},${current.revision.to_i64()},${conversation_id.clone()},${brief_json.clone()},${selection_json.clone()})",
         )?
 
         for index in 0..current.projects.len() {
@@ -382,63 +367,47 @@ priv fn ca_approve(
                 fail .StoreUnavailable
             }
             let project_json = std.json.encode(project.clone())
-            let _ = tx.exec_params(
-                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.Int(index.to_i64()),
-                    bsqlite.OwnedVal.text(project.project_id.clone()),
-                    bsqlite.OwnedVal.text(project_json),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO mission_members(mission_id,ordinal,project_id,project_json)
+                    VALUES(${mission_id.clone()},${index.to_i64()},${project.project_id.clone()},${project_json.clone()})",
             )?
         }
 
         if request.permission_mode is .Some(mode) {
-            let _ = tx.exec_params(
-                "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
-                [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.text(permission_mode_label(mode)),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO mission_permission_modes(mission_id,mode)
+                    VALUES(${mission_id.clone()},${permission_mode_label(mode).clone()})",
             )?
         }
 
         if !current.brief.explore_worker_ids.is_empty() {
-            let linked = tx.exec_params(
-                "INSERT INTO mission_explore_reports(mission_id,worker_id,attempt_id)
-                 SELECT ?,worker_id,attempt_id FROM proposal_explore_reports
-                 WHERE proposal_id=? AND revision=?",
-                [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.text(current.proposal_id.clone()),
-                    bsqlite.OwnedVal.Int(current.revision.to_i64()),
-                ],
+            let linked = tx.exec(
+                sql"INSERT INTO mission_explore_reports(mission_id,worker_id,attempt_id)
+                 SELECT ${mission_id.clone()},worker_id,attempt_id FROM proposal_explore_reports
+                 WHERE proposal_id=${current.proposal_id.clone()} AND revision=${current.revision.to_i64()}",
             )?
             if linked != current.brief.explore_worker_ids.len().to_i64() {
                 fail .ExploreReportUnavailable
             }
         }
 
-        let _ = tx.exec_params(
-            "INSERT INTO mission_attempts(attempt_id,mission_id,state) VALUES(?,?,'queued')",
-            [
-                bsqlite.OwnedVal.text(attempt_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_attempts(attempt_id,mission_id,state)
+                VALUES(${attempt_id.clone()},${mission_id.clone()},'queued')",
         )?
 
-        queue_leader_kickoff_in_db(mut tx, mission_id.clone(), attempt_id, brief_json, selection_json) catch {
+        queue_leader_kickoff_in_db(tx, mission_id.clone(), attempt_id, brief_json, selection_json) catch {
             _ => fail .StoreUnavailable,
         }
 
-        let loaded = pf_load_tx(mut tx, proposal_id.clone()) catch {
+        let loaded = pf_load_tx(tx, proposal_id.clone()) catch {
             _ => fail .StoreUnavailable,
         }
         let .Some(entry) = loaded else {
             fail .StoreUnavailable
         }
         let approved = entry.0
-        let mission = inv_mission_tx(mut tx, mission_id.clone()) catch {
+        let mission = inv_mission_tx(tx, mission_id.clone(), path.clone()) catch {
             _ => fail .StoreUnavailable,
         }
         AcceptedCanonicalApproval {
@@ -446,4 +415,5 @@ priv fn ca_approve(
             created: true,
         }
     })?
+    }
 }

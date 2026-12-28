@@ -87,6 +87,74 @@ priv struct MergeOp {
     pub error_code: Option<str>,
 }
 
+@derive(sql.Row)
+priv struct MmExistingRow {
+    pub mission_id: str,
+    pub review_id: str,
+    pub build_id: str,
+}
+
+@derive(sql.Row)
+priv struct MmBuildRow {
+    pub mission_id: str,
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct MmConflictRow {
+    pub project_id: str,
+    pub seq: i64,
+}
+
+@derive(sql.Row)
+priv struct MmReplayRow {
+    pub mission_id: str,
+    pub review_id: str,
+}
+
+@derive(sql.Row)
+priv struct MmCurrentRow {
+    pub request_id: str,
+    pub review_id: str,
+    pub phase: str,
+    pub merged_json: str,
+    pub blocked_project: Option<str>,
+    pub error_code: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MmReceiptRow {
+    pub project_id: str,
+    pub review_id: str,
+    pub target_branch: str,
+    pub mission_commit: str,
+    pub merged_commit: str,
+}
+
+@derive(sql.Row)
+priv struct MmSelectionRow {
+    pub selection_json: str,
+}
+
+@derive(sql.Row)
+priv struct MmEvidenceRow {
+    pub evidence_json: str,
+}
+
+@derive(sql.Row)
+priv struct MmOperationRow {
+    pub request_id: str,
+    pub mission_id: str,
+    pub build_id: str,
+    pub review_id: str,
+    pub revision: i64,
+    pub phase: str,
+    pub pins_json: str,
+    pub merged_json: str,
+    pub blocked_project: Option<str>,
+    pub error_code: Option<str>,
+}
+
 @derive(Copy, Eq)
 priv enum MmPinCheck {
     Current,
@@ -162,106 +230,87 @@ priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.deli
     let pins = review.projects.clone()
     let pins_json = std.json.encode(pins.clone())
     let now = (std.sys.Clock.now() / 1000000).to_i64()
-    let db = mm_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let _ = tx.exec(host_blood.missions.merge.MERGE_REPAIR_SQLITE_SCHEMA)?
-        let existing = tx.query_params(
-            "SELECT mission_id,review_id,build_id FROM blood_multi_merge_operations WHERE request_id=?",
-            [bsqlite.OwnedVal.text(request_id.clone())],
-        )?
-        if !existing.is_empty() {
-            if mm_text(existing, 0, 0)? != mission_id
-                || mm_text(existing, 0, 1)? != review_id
-                || mm_text(existing, 0, 2)? != build_id {
-                fail host_blood.missions.delivery.Error.RequestIdConflict
-            }
-            return false
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(MERGE_REPAIR_SQLITE_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let existing = tx.query_opt<MmExistingRow>(
+                    sql"SELECT mission_id AS mission_id,review_id AS review_id,build_id AS build_id
+                     FROM blood_multi_merge_operations WHERE request_id=${request_id.clone()}",
+                )?
+                if existing is .Some(row) {
+                    if row.mission_id != mission_id
+                        || row.review_id != review_id
+                        || row.build_id != build_id {
+                        fail host_blood.missions.delivery.Error.RequestIdConflict
+                    }
+                    return false
+                }
+                let builds = tx.query_opt<MmBuildRow>(
+                    sql"SELECT mission_id AS mission_id,revision AS revision FROM build_authorizations WHERE build_id=${build_id.clone()}",
+                )?
+                let .Some(build_row) = builds else { fail host_blood.missions.delivery.Error.UnknownMission }
+                if build_row.mission_id != mission_id {
+                    fail host_blood.missions.delivery.Error.UnknownMission
+                }
+                if build_row.revision != revision.to_i64() {
+                    fail host_blood.missions.delivery.Error.StaleRevision
+                }
+                let active = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_multi_merge_operations
+                     WHERE build_id=${build_id.clone()} AND phase IN ('queued','running')",
+                )?
+                if active is .Some(_) {
+                    fail host_blood.missions.delivery.Error.Busy
+                }
+                // An unresolved Project conflict blocks fresh approval until its
+                // repair Assessment accepts proof or a fresh Verify replaces it.
+                let conflict_rows = tx.query_as<MmConflictRow>(
+                    sql"SELECT project_id AS project_id,seq AS seq FROM blood_multi_merge_steps
+                     WHERE review_id=${review_id.clone()} AND state='conflict' ORDER BY seq DESC",
+                )?
+                for row in conflict_rows.view_of() {
+                    let conflict_project = row.project_id.clone()
+                    let conflict_seq = row.seq
+                    let resolved = tx.scalar<i64>(
+                        sql"SELECT EXISTS(SELECT 1 FROM blood_multi_merge_steps t
+                         WHERE t.review_id=${review_id.clone()} AND t.project_id=${conflict_project.clone()} AND t.seq>${conflict_seq}
+                           AND t.state IN ('accepted','merged'))",
+                    )?
+                    if resolved == 0i64 {
+                        fail host_blood.missions.delivery.Error.StaleRevision
+                    }
+                }
+                // Repair and Verify retry clear the current review in their write
+                // transactions. Fence approval against that change in this one.
+                if require_saved_review {
+                    let ready = tx.scalar_opt<i64>(
+                        sql"SELECT 1 FROM blood_multi_reviews r
+                         WHERE r.build_id=${build_id.clone()} AND r.phase='in_review'
+                           AND json_extract(r.review_json,'$.review_id')=${review_id.clone()}
+                           AND NOT EXISTS (
+                             SELECT 1 FROM blood_multi_merge_operations m
+                             WHERE m.build_id=r.build_id
+                               AND (m.phase='done' OR (m.review_id=${review_id.clone()} AND m.phase='stale'))
+                           )",
+                    )?
+                    if ready is .None { fail host_blood.missions.delivery.Error.StaleRevision }
+                }
+                let _ = mm_receipts_in(tx, build_id.clone(), review_id.clone(), pins.clone())?
+                let empty_merged: Vec<host_blood.missions.delivery.MergedProject> = []
+                let merged_json = std.json.encode(empty_merged)
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_merge_operations(
+                        request_id,mission_id,build_id,review_id,revision,phase,
+                        pins_json,merged_json,blocked_project,error_code,created_ms,updated_ms)
+                     VALUES(${request_id.clone()},${mission_id.clone()},${build_id.clone()},${review_id.clone()},
+                        ${revision.to_i64()},'queued',${pins_json.clone()},${merged_json.clone()},NULL,NULL,${now},${now})",
+                )?
+                true
+            })?
         }
-        let builds = tx.query_params(
-            "SELECT mission_id,revision FROM build_authorizations WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        )?
-        if builds.is_empty() {
-            fail host_blood.missions.delivery.Error.UnknownMission
-        }
-        if mm_text(builds, 0, 0)? != mission_id {
-            fail host_blood.missions.delivery.Error.UnknownMission
-        }
-        if mm_int(builds, 0, 1)? != revision.to_i64() {
-            fail host_blood.missions.delivery.Error.StaleRevision
-        }
-        let active = tx.query_params(
-            "SELECT request_id FROM blood_multi_merge_operations
-             WHERE build_id=? AND phase IN ('queued','running')",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        )?
-        if !active.is_empty() {
-            fail host_blood.missions.delivery.Error.Busy
-        }
-        // An unresolved Project conflict blocks fresh approval until its
-        // repair Assessment accepts proof or a fresh Verify replaces it.
-        let conflict_rows = tx.query_params(
-            "SELECT project_id,seq FROM blood_multi_merge_steps
-             WHERE review_id=?1 AND state='conflict' ORDER BY seq DESC",
-            [bsqlite.OwnedVal.text(review_id.clone())],
-        )?
-        for index in 0..conflict_rows.len() {
-            let conflict_project = mm_text(conflict_rows, index, 0u64)?
-            let conflict_seq = mm_int(conflict_rows, index, 1u64)?
-            let resolved = tx.query_params(
-                "SELECT EXISTS(SELECT 1 FROM blood_multi_merge_steps t
-                 WHERE t.review_id=?1 AND t.project_id=?2 AND t.seq>?3
-                   AND t.state IN ('accepted','merged'))",
-                [
-                    bsqlite.OwnedVal.text(review_id.clone()),
-                    bsqlite.OwnedVal.text(conflict_project),
-                    bsqlite.OwnedVal.Int(conflict_seq),
-                ],
-            )?
-            if mm_int(resolved, 0u64, 0u64)? == 0i64 {
-                fail host_blood.missions.delivery.Error.StaleRevision
-            }
-        }
-        // Repair and Verify retry clear the current review in their write
-        // transactions. Fence approval against that change in this one.
-        if require_saved_review {
-            let ready = tx.query_params(
-                "SELECT 1 FROM blood_multi_reviews r
-                 WHERE r.build_id=? AND r.phase='in_review'
-                   AND json_extract(r.review_json,'$.review_id')=?
-                   AND NOT EXISTS (
-                     SELECT 1 FROM blood_multi_merge_operations m
-                     WHERE m.build_id=r.build_id
-                       AND (m.phase='done' OR (m.review_id=? AND m.phase='stale'))
-                   )",
-                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(review_id.clone()),
-                 bsqlite.OwnedVal.text(review_id.clone())],
-            )?
-            if ready.is_empty() { fail host_blood.missions.delivery.Error.StaleRevision }
-        }
-        let _ = mm_receipts_in(mut tx, build_id.clone(), review_id.clone(), pins.clone())?
-        let empty_merged: Vec<host_blood.missions.delivery.MergedProject> = []
-        let merged_json = std.json.encode(empty_merged)
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_merge_operations(
-                request_id,mission_id,build_id,review_id,revision,phase,
-                pins_json,merged_json,blocked_project,error_code,created_ms,updated_ms)
-             VALUES(?,?,?,?,?,'queued',?,?,NULL,NULL,?,?)",
-            [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(review_id),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-                bsqlite.OwnedVal.text(pins_json),
-                bsqlite.OwnedVal.text(merged_json),
-                bsqlite.OwnedVal.Int(now),
-                bsqlite.OwnedVal.Int(now),
-            ],
-        )?
-        true
-    }) catch {
+    } catch {
         host_blood.missions.delivery.Error.RequestIdConflict => fail .RequestIdConflict,
         host_blood.missions.delivery.Error.UnknownMission => fail .UnknownMission,
         host_blood.missions.delivery.Error.StaleRevision => fail .StaleRevision,
@@ -277,48 +326,49 @@ priv fn mm_replay(path: str, mission_id: str, request: host_blood.missions.deliv
     {
         fail .InvalidRequest
     }
-    let db = mm_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT mission_id,review_id FROM blood_multi_merge_operations WHERE request_id=?",
-        [bsqlite.OwnedVal.text(request.request_id)],
-    ) catch {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let row = sql.query_opt<MmReplayRow>(
+                "SELECT mission_id,review_id FROM blood_multi_merge_operations WHERE request_id=?",
+                [sql.text(request.request_id)],
+            )?
+            let .Some(row) = row else { return false }
+            if row.mission_id != mission_id || row.review_id != request.review_id {
+                fail .RequestIdConflict
+            }
+            true
+        }
+    } catch {
+        host_blood.missions.delivery.Error.RequestIdConflict => fail .RequestIdConflict,
         _ => fail .StoreUnavailable,
     }
-    if rows.is_empty() {
-        return false
-    }
-    if mm_text(rows, 0, 0)? != mission_id || mm_text(rows, 0, 1)? != request.review_id {
-        fail .RequestIdConflict
-    }
-    true
 }
 
 priv fn mm_current(path: str, build_id: str) -> Option<host_blood.missions.delivery.MergeReceipt> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(build_id) {
         fail .InvalidRequest
     }
-    let db = mm_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT request_id,review_id,phase,merged_json,blocked_project,error_code
-         FROM blood_multi_merge_operations WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(build_id)],
-    ) catch {
-        _ => fail .StoreUnavailable,
-    }
-    if rows.is_empty() {
-        return .None
-    }
-    let merged = mm_decode_merged(mm_text(rows, 0, 3)?)?
-    .Some(host_blood.missions.delivery.MergeReceipt {
-        request_id: mm_text(rows, 0, 0)?,
-        review_id: mm_text(rows, 0, 1)?,
-        phase: mm_text(rows, 0, 2)?,
-        merged: merged,
-        blocked_project: mm_optional(rows, 0, 4),
-        error_code: mm_optional(rows, 0, 5),
-    })
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let row = sql.query_opt<MmCurrentRow>(
+                "SELECT request_id,review_id,phase,merged_json,blocked_project,error_code
+                 FROM blood_multi_merge_operations WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
+                [sql.text(build_id)],
+            )?
+            let .Some(row) = row else { return .None }
+            let merged = mm_decode_merged(row.merged_json)?
+            .Some(host_blood.missions.delivery.MergeReceipt {
+                request_id: row.request_id,
+                review_id: row.review_id,
+                phase: row.phase,
+                merged: merged,
+                blocked_project: row.blocked_project,
+                error_code: row.error_code,
+            })
+        }
+    } catch { _ => fail .StoreUnavailable }
 }
 
 // --- Runner ----------------------------------------------------------------
@@ -495,86 +545,60 @@ priv fn mm_tick(path: str, strict_pins: bool) -> bool needs {
 priv fn mm_record_applied(path: str, op: MergeOp, pin: host_blood.missions.delivery.ProjectPin, oid: str, merged: Vec<host_blood.missions.delivery.MergedProject>) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
     let now = (std.sys.Clock.now() / 1000000).to_i64()
     let merged_json = std.json.encode(merged)
-    let db = mm_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| {
-        let _ = tx.exec(host_blood.missions.merge.MERGE_REPAIR_SQLITE_SCHEMA)?
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_merge_receipts(
-                build_id,project_id,request_id,review_id,target_branch,target_commit,mission_commit,merged_commit,created_ms)
-             VALUES(?,?,?,?,?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(op.build_id),
-                bsqlite.OwnedVal.text(pin.project.project_id.clone()),
-                bsqlite.OwnedVal.text(op.request_id),
-                bsqlite.OwnedVal.text(op.review_id),
-                bsqlite.OwnedVal.text(pin.project.target_branch.clone()),
-                bsqlite.OwnedVal.text(pin.target_commit.clone()),
-                bsqlite.OwnedVal.text(pin.mission_commit.clone()),
-                bsqlite.OwnedVal.text(oid.clone()),
-                bsqlite.OwnedVal.Int(now),
-            ],
-        )?
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_merge_steps(
-                operation_id,review_id,build_id,mission_id,project_id,state,candidate,evidence_json,error_code)
-             VALUES(?1,?2,?3,?4,?5,'merged',?6,NULL,NULL)
-             ON CONFLICT(operation_id,project_id) DO UPDATE SET
-               state='merged',candidate=excluded.candidate,error_code=NULL",
-            [
-                bsqlite.OwnedVal.text(op.request_id.clone()),
-                bsqlite.OwnedVal.text(op.review_id.clone()),
-                bsqlite.OwnedVal.text(op.build_id.clone()),
-                bsqlite.OwnedVal.text(op.mission_id.clone()),
-                bsqlite.OwnedVal.text(pin.project.project_id.clone()),
-                bsqlite.OwnedVal.text(oid.clone()),
-            ],
-        )?
-        let changed = tx.exec_params(
-            "UPDATE blood_multi_merge_operations
-             SET phase='running',merged_json=?,blocked_project=NULL,error_code=NULL,updated_ms=?
-             WHERE request_id=? AND phase IN ('queued','running')",
-            [
-                bsqlite.OwnedVal.text(merged_json.clone()),
-                bsqlite.OwnedVal.Int(now),
-                bsqlite.OwnedVal.text(op.request_id),
-            ],
-        )?
-        if changed != 1 {
-            fail host_blood.missions.delivery.Error.StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(MERGE_REPAIR_SQLITE_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_merge_receipts(
+                        build_id,project_id,request_id,review_id,target_branch,target_commit,mission_commit,merged_commit,created_ms)
+                     VALUES(${op.build_id.clone()},${pin.project.project_id.clone()},${op.request_id.clone()},${op.review_id.clone()},
+                        ${pin.project.target_branch.clone()},${pin.target_commit.clone()},${pin.mission_commit.clone()},
+                        ${oid.clone()},${now})",
+                )?
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_merge_steps(
+                        operation_id,review_id,build_id,mission_id,project_id,state,candidate,evidence_json,error_code)
+                     VALUES(${op.request_id.clone()},${op.review_id.clone()},${op.build_id.clone()},${op.mission_id.clone()},
+                        ${pin.project.project_id.clone()},'merged',${oid.clone()},NULL,NULL)
+                     ON CONFLICT(operation_id,project_id) DO UPDATE SET
+                       state='merged',candidate=excluded.candidate,error_code=NULL",
+                )?
+                let changed = tx.exec(
+                    sql"UPDATE blood_multi_merge_operations
+                     SET phase='running',merged_json=${merged_json.clone()},blocked_project=NULL,error_code=NULL,updated_ms=${now}
+                     WHERE request_id=${op.request_id.clone()} AND phase IN ('queued','running')",
+                )?
+                if changed != 1i64 {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+            })?
         }
-    }) catch {
-        host_blood.missions.delivery.Error.StoreUnavailable => fail .StoreUnavailable,
-        _ => fail .StoreUnavailable,
-    }
+    } catch { _ => fail .StoreUnavailable }
 }
 
 priv fn mm_mark_terminal(path: str, request_id: str, phase: str, merged: Vec<host_blood.missions.delivery.MergedProject>, blocked_project: Option<str>, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
     let now = (std.sys.Clock.now() / 1000000).to_i64()
     let merged_json = std.json.encode(merged)
-    let db = mm_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| {
-        let changed = tx.exec_params(
-            "UPDATE blood_multi_merge_operations
-             SET phase=?,merged_json=?,blocked_project=?,error_code=?,updated_ms=?
-             WHERE request_id=? AND phase IN ('queued','running')",
-            [
-                bsqlite.OwnedVal.text(phase.clone()),
-                bsqlite.OwnedVal.text(merged_json.clone()),
-                mm_owned_optional(blocked_project.clone()),
-                mm_owned_optional(error_code.clone()),
-                bsqlite.OwnedVal.Int(now),
-                bsqlite.OwnedVal.text(request_id.clone()),
-            ],
-        )?
-        if changed != 1 {
-            fail host_blood.missions.delivery.Error.StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let blocked_bind = host_blood.db.sql_opt_text(blocked_project)
+    let error_bind = host_blood.db.sql_opt_text(error_code)
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let changed = tx.exec(
+                    sql"UPDATE blood_multi_merge_operations
+                     SET phase=${phase.clone()},merged_json=${merged_json.clone()},blocked_project=${blocked_bind.clone()},
+                        error_code=${error_bind.clone()},updated_ms=${now}
+                     WHERE request_id=${request_id.clone()} AND phase IN ('queued','running')",
+                )?
+                if changed != 1i64 {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+            })?
         }
-    }) catch {
-        host_blood.missions.delivery.Error.StoreUnavailable => fail .StoreUnavailable,
-        _ => fail .StoreUnavailable,
-    }
+    } catch { _ => fail .StoreUnavailable }
 }
 
 priv fn mm_record_conflict(
@@ -585,43 +609,31 @@ priv fn mm_record_conflict(
     let now = (std.sys.Clock.now() / 1000000).to_i64()
     let merged_json = std.json.encode(merged)
     let evidence_json = std.json.encode(evidence)
-    let db = mm_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| {
-        let _ = tx.exec(host_blood.missions.merge.MERGE_REPAIR_SQLITE_SCHEMA)?
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_merge_steps(
-                operation_id,review_id,build_id,mission_id,project_id,state,candidate,evidence_json,error_code)
-             VALUES(?1,?2,?3,?4,?5,'conflict',NULL,?6,'merge_conflict')
-             ON CONFLICT(operation_id,project_id) DO UPDATE SET
-               state='conflict',evidence_json=excluded.evidence_json,error_code='merge_conflict'",
-            [
-                bsqlite.OwnedVal.text(op.request_id.clone()),
-                bsqlite.OwnedVal.text(op.review_id.clone()),
-                bsqlite.OwnedVal.text(op.build_id.clone()),
-                bsqlite.OwnedVal.text(op.mission_id.clone()),
-                bsqlite.OwnedVal.text(pin.project.project_id.clone()),
-                bsqlite.OwnedVal.text(evidence_json),
-            ],
-        )?
-        let changed = tx.exec_params(
-            "UPDATE blood_multi_merge_operations
-             SET phase='blocked',merged_json=?,blocked_project=?,error_code='merge_conflict',updated_ms=?
-             WHERE request_id=? AND phase IN ('queued','running')",
-            [
-                bsqlite.OwnedVal.text(merged_json),
-                bsqlite.OwnedVal.text(pin.project.project_id.clone()),
-                bsqlite.OwnedVal.Int(now),
-                bsqlite.OwnedVal.text(op.request_id.clone()),
-            ],
-        )?
-        if changed != 1 {
-            fail host_blood.missions.delivery.Error.StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(MERGE_REPAIR_SQLITE_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_merge_steps(
+                        operation_id,review_id,build_id,mission_id,project_id,state,candidate,evidence_json,error_code)
+                     VALUES(${op.request_id.clone()},${op.review_id.clone()},${op.build_id.clone()},${op.mission_id.clone()},
+                        ${pin.project.project_id.clone()},'conflict',NULL,${evidence_json.clone()},'merge_conflict')
+                     ON CONFLICT(operation_id,project_id) DO UPDATE SET
+                       state='conflict',evidence_json=excluded.evidence_json,error_code='merge_conflict'",
+                )?
+                let changed = tx.exec(
+                    sql"UPDATE blood_multi_merge_operations
+                     SET phase='blocked',merged_json=${merged_json.clone()},blocked_project=${pin.project.project_id.clone()},
+                        error_code='merge_conflict',updated_ms=${now}
+                     WHERE request_id=${op.request_id.clone()} AND phase IN ('queued','running')",
+                )?
+                if changed != 1i64 {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+            })?
         }
-    }) catch {
-        host_blood.missions.delivery.Error.StoreUnavailable => fail .StoreUnavailable,
-        _ => fail .StoreUnavailable,
-    }
+    } catch { _ => fail .StoreUnavailable }
 }
 
 priv fn mm_reviewed_project(
@@ -666,19 +678,17 @@ priv fn mm_project_root(project_id: str) -> Option<str> needs {
 priv fn mm_leader(path: str, mission_id: str) -> Option<host_blood.agents.Selection> needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    let db = mm_open(path, false) catch { _ => return .None }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission_id)],
-    ) catch { _ => return .None }
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let raw = match cell.as_str() {
-        .Some(value) => value.clone(),
-        .None => return .None,
-    }
-    match try std.json.decode<host_blood.agents.Selection>(raw) {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let row = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<MmSelectionRow>(
+                "SELECT selection_json FROM mission_approvals WHERE mission_id=?",
+                [sql.text(mission_id)],
+            )?
+        }
+    } catch { _ => return .None }
+    let .Some(row) = row else { return .None }
+    match try std.json.decode<host_blood.agents.Selection>(row.selection_json) {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
     }
@@ -689,30 +699,36 @@ priv fn mm_accepted_proof(
 ) -> Option<host_blood.missions.MergeRepairProof> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { host_blood.missions.delivery.Error } {
-    let db = mm_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT evidence_json FROM blood_multi_merge_steps
-         WHERE review_id=?1 AND project_id=?2 AND state='accepted' ORDER BY seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(review_id), bsqlite.OwnedVal.text(project_id)],
-    ) catch { _ => return .None }
-    if rows.is_empty() { return .None }
-    let raw = mm_text(rows, 0u64, 0u64)?
-    match try std.json.decode<host_blood.missions.MergeRepairProof>(raw) {
-        .Ok(value) => .Some(value),
-        .Err(_) => .None,
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let row = sql.query_opt<MmEvidenceRow>(
+                "SELECT evidence_json FROM blood_multi_merge_steps
+                 WHERE review_id=?1 AND project_id=?2 AND state='accepted' ORDER BY seq DESC LIMIT 1",
+                [sql.text(review_id), sql.text(project_id)],
+            )?
+            let .Some(row) = row else { return .None }
+            match try std.json.decode<host_blood.missions.MergeRepairProof>(row.evidence_json) {
+                .Ok(value) => .Some(value),
+                .Err(_) => .None,
+            }
+        }
+    } catch { _ => .None }
 }
 
 // --- Receipts and pins ------------------------------------------------------
 
 priv fn mm_receipts(path: str, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
-    let db = mm_open(path, false)?
-    defer bsqlite.Database.close(move db)
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     try {
-        mm_receipts_in(mut db, build_id, review_id, pins)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Map<str, str> {
+                mm_receipts_in(tx, build_id.clone(), review_id.clone(), pins.clone())?
+            })?
+        }
     } catch {
-        error => fail error,
+        host_blood.missions.delivery.Error.StaleRevision => fail .StaleRevision,
+        _ => fail .StoreUnavailable,
     }
 }
 
@@ -722,22 +738,22 @@ priv fn mm_receipts(path: str, build_id: str, review_id: str, pins: Vec<host_blo
 /// from an earlier Review must be carried forward as `merged_commit`. This is
 /// what makes an approval renewal honor prior successes and refuses a moved pin
 /// without a fresh Review.
-priv fn mm_receipts_in(mut db: bsqlite.Database, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs } fails { host_blood.missions.delivery.Error } {
-    let rows = db.query_params(
-        "SELECT project_id,review_id,target_branch,mission_commit,merged_commit
-         FROM blood_multi_merge_receipts WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
+priv fn mm_receipts_in(tx: sql.Tx, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs, sql.Db } fails { host_blood.missions.delivery.Error } {
+    let rows = tx.query_as<MmReceiptRow>(
+        sql"SELECT project_id AS project_id,review_id AS review_id,target_branch AS target_branch,
+            mission_commit AS mission_commit,merged_commit AS merged_commit
+         FROM blood_multi_merge_receipts WHERE build_id=${build_id.clone()}",
     ) catch {
         _ => fail .StoreUnavailable,
     }
     let result: Map<str, str> = Map.new()
-    for ordinal in 0..rows.len() {
-        let pid = mm_text(rows, ordinal, 0)?
-        let saved_review = mm_text(rows, ordinal, 1)?
-        let branch = mm_text(rows, ordinal, 2)?
-        let mission = mm_text(rows, ordinal, 3)?
-        let oid = mm_text(rows, ordinal, 4)?
-        if !mg_full_oid(oid) {
+    for row in rows.view_of() {
+        let pid = row.project_id.clone()
+        let saved_review = row.review_id.clone()
+        let branch = row.target_branch.clone()
+        let mission = row.mission_commit.clone()
+        let oid = row.merged_commit.clone()
+        if !mg_full_oid(oid.clone()) {
             fail .StaleRevision
         }
         let matched = false
@@ -887,68 +903,61 @@ priv fn mm_review_valid(review: host_blood.missions.delivery.Review) -> bool {
 
 // --- Rows and small helpers -------------------------------------------------
 
-priv fn mm_open(path: str, writer: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
-    host_blood.missions.integration.open_delivery(path, writer) catch {
-        _ => fail .StoreUnavailable,
-    }
-}
-
 priv fn mm_active(path: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
-    let db = mm_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(
-        "SELECT request_id,mission_id,build_id,review_id,revision,phase,
-                pins_json,merged_json,blocked_project,error_code
-         FROM blood_multi_merge_operations
-         WHERE phase IN ('queued','running') ORDER BY rowid LIMIT 1",
-    ) catch {
-        _ => fail .StoreUnavailable,
-    }
-    if rows.is_empty() {
-        return .None
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let row = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<MmOperationRow>(
+                "SELECT request_id,mission_id,build_id,review_id,revision,phase,
+                        pins_json,merged_json,blocked_project,error_code
+                 FROM blood_multi_merge_operations
+                 WHERE phase IN ('queued','running') ORDER BY rowid LIMIT 1",
+                [],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
+    let .Some(row) = row else { return .None }
     try {
-        mm_row_op(rows, 0)?
+        mm_decode_op(row)?
     } catch {
         error => fail error,
     }
 }
 
 priv fn mm_load(path: str, request_id: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
-    let db = mm_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT request_id,mission_id,build_id,review_id,revision,phase,
-                pins_json,merged_json,blocked_project,error_code
-         FROM blood_multi_merge_operations WHERE request_id=?",
-        [bsqlite.OwnedVal.text(request_id)],
-    ) catch {
-        _ => fail .StoreUnavailable,
-    }
-    if rows.is_empty() {
-        return .None
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let row = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<MmOperationRow>(
+                "SELECT request_id,mission_id,build_id,review_id,revision,phase,
+                        pins_json,merged_json,blocked_project,error_code
+                 FROM blood_multi_merge_operations WHERE request_id=?",
+                [sql.text(request_id)],
+            )?
+        }
+    } catch { _ => fail .StoreUnavailable }
+    let .Some(row) = row else { return .None }
     try {
-        mm_row_op(rows, 0)?
+        mm_decode_op(row)?
     } catch {
         error => fail error,
     }
 }
 
-priv fn mm_row_op(rows: bsqlite.RowSet, ordinal: u64) -> Option<MergeOp> fails { host_blood.missions.delivery.Error } {
-    let pins = std.json.decode<Vec<host_blood.missions.delivery.ProjectPin>>(mm_text(rows, ordinal, 6)?) ?? fail .StoreUnavailable
-    let merged = mm_decode_merged(mm_text(rows, ordinal, 7)?)?
+priv fn mm_decode_op(row: MmOperationRow) -> Option<MergeOp> fails { host_blood.missions.delivery.Error } {
+    let pins = std.json.decode<Vec<host_blood.missions.delivery.ProjectPin>>(row.pins_json.clone()) ?? fail .StoreUnavailable
+    let merged = mm_decode_merged(row.merged_json.clone())?
     .Some(MergeOp {
-        request_id: mm_text(rows, ordinal, 0)?,
-        mission_id: mm_text(rows, ordinal, 1)?,
-        build_id: mm_text(rows, ordinal, 2)?,
-        review_id: mm_text(rows, ordinal, 3)?,
-        revision: mm_int(rows, ordinal, 4)?.to_u64(),
-        phase: mm_text(rows, ordinal, 5)?,
+        request_id: row.request_id.clone(),
+        mission_id: row.mission_id.clone(),
+        build_id: row.build_id.clone(),
+        review_id: row.review_id.clone(),
+        revision: row.revision.to_u64(),
+        phase: row.phase.clone(),
         pins: pins,
         merged: merged,
-        blocked_project: mm_optional(rows, ordinal, 8),
-        error_code: mm_optional(rows, ordinal, 9),
+        blocked_project: row.blocked_project.clone(),
+        error_code: row.error_code.clone(),
     })
 }
 
@@ -985,24 +994,4 @@ priv fn mm_git_code(error: host_blood.missions.merge.Error) -> str {
     }
 }
 
-priv fn mm_owned_optional(value: Option<str>) -> bsqlite.OwnedVal {
-    match value {
-        .None => bsqlite.OwnedVal.Null,
-        .Some(text) => bsqlite.OwnedVal.text(text),
-    }
-}
 
-priv fn mm_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { host_blood.missions.delivery.Error } {
-    mm_optional(rows, ordinal, column) ?? fail .StoreUnavailable
-}
-
-priv fn mm_optional(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let cell = rows.cell(ordinal, column) ?? return .None
-    let text = cell.as_str() ?? return .None
-    .Some(text.clone())
-}
-
-priv fn mm_int(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 fails { host_blood.missions.delivery.Error } {
-    let cell = rows.cell(ordinal, column) ?? fail .StoreUnavailable
-    cell.as_i64() ?? fail .StoreUnavailable
-}

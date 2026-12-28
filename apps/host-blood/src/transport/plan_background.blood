@@ -6,15 +6,39 @@ priv fn captain_parent_live(request: str, background: bool) -> bool needs { host
     turn.terminal.is_none() || (background && turn.terminal is .Some(.Completed))
 }
 
+@derive(sql.Row)
+priv struct CaptainCurrentAttemptRow {
+    pub child_status: str,
+    pub attempt_id: str,
+    pub cancelled: i64,
+    pub attempt_state: str,
+}
+
 priv fn captain_background_live(
     path: str, parent: host_blood.toolkits.subagents.Parent, child: str, attempt: str,
 ) -> bool needs { host_blood.plan.Store, std.sys.Fs, std.sys.Clock } {
     if !captain_parent_live(parent.turn_id, true) { return false }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
-    defer bsqlite.Database.close(move db)
-    let found = host_blood.toolkits.subagents.current_attempt(mut db, parent, child) ?? return false
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let found = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<CaptainCurrentAttemptRow>(
+                "SELECT r.status AS child_status, a.current_attempt AS attempt_id,
+                        a.cancelled AS cancelled, t.state AS attempt_state
+                 FROM subagent_runs r
+                 JOIN subagent_assignments a ON a.child_id=r.id
+                 JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
+                 WHERE r.parent_scope=? AND r.parent_id=? AND r.id=?",
+                [
+                    sql.text(host_blood.toolkits.codemode.scope_key(parent.scope)),
+                    sql.text(parent.turn_id),
+                    sql.text(child),
+                ],
+            )?
+        }
+    } catch { _ => return false }
     let .Some(row) = found else { return false }
-    !row.cancelled && row.child_status == "running" && row.attempt_state == "executing" && row.attempt_id == attempt
+    row.cancelled == 0i64 && row.child_status == "running"
+        && row.attempt_state == "executing" && row.attempt_id == attempt
 }
 
 priv layer CaptainBackgroundCancellation(

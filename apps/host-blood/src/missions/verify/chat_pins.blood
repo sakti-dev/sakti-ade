@@ -10,51 +10,73 @@ priv struct VerifyChatPins {
     pub verdict: Option<str>,
 }
 
+@derive(sql.Row)
+priv struct VerifyPinRow {
+    pub input_json: str,
+    pub seal: str,
+    pub version: i64,
+    pub project_id: str,
+    pub location: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: str,
+    pub directory_id: str,
+    pub base_branch: str,
+    pub build_id: str,
+    pub revision: i64,
+    pub round: i64,
+    pub selection_json: str,
+    pub verdict_json: Option<str>,
+}
+
 /// Capture the saved review and all its worktree identities in one
 /// SQLite read. The caller verifies Git outside the writer transaction,
 /// then compares this snapshot before inserting a fresh request.
 priv fn vc_pins(
-    mut db: bsqlite.Database, mission: str, review: str,
-) -> Option<VerifyChatPins> needs { std.sys.Fs } fails { VerifyChatError } {
-    let rows = db.query_params(
-        "SELECT r.input_json,i.seal,s.version,m.project_id,m.location,m.base_commit,
-                m.branch,m.path,m.directory_id,m.base_branch,b.build_id,b.revision,r.round,a.selection_json,r.verdict_json
+    tx: sql.Tx, mission: str, review: str,
+) -> Option<VerifyChatPins> needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
+    let rows = tx.query_as<VerifyPinRow>(
+        sql"SELECT r.input_json AS input_json,i.seal AS seal,s.version AS version,
+                m.project_id AS project_id,m.location AS location,m.base_commit AS base_commit,
+                m.branch AS branch,m.path AS path,m.directory_id AS directory_id,
+                m.base_branch AS base_branch,b.build_id AS build_id,b.revision AS revision,
+                r.round AS round,a.selection_json AS selection_json,r.verdict_json AS verdict_json
          FROM lifecycle_reviews r JOIN verify_inputs i USING(review_id)
          JOIN build_authorizations b USING(build_id) JOIN lifecycle_state s USING(build_id)
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
          JOIN mission_approvals a ON a.mission_id=b.mission_id
          JOIN build_members m ON m.build_id=b.build_id AND m.state='ready'
-         WHERE b.mission_id=?1 AND r.review_id=?2 AND s.review_id=r.review_id
+         WHERE b.mission_id=${mission.clone()} AND r.review_id=${review.clone()} AND s.review_id=r.review_id
            AND s.round=r.round AND b.revision=g.spec_revision AND b.revision=g.approved_revision
          ORDER BY m.project_id LIMIT 9",
-        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(review)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
-    let raw = vc_text(rows, 0u64, 0u64)?
-    let input = std.json.decode<host_blood.missions.MergeReviewInput>(raw) ?? fail .Store
+    let first = rows[0u64]
+    let input = std.json.decode<host_blood.missions.MergeReviewInput>(first.input_json.clone()) ?? fail .Store
     if input.build.mission_id != mission || input.review_id != review
-        || input.build.build_id != vc_text(rows, 0u64, 10u64)?
-        || input.build.spec_revision.to_i64() != vc_i64(rows, 0u64, 11u64)?
-        || input.round.to_i64() != vc_i64(rows, 0u64, 12u64)?
+        || input.build.build_id != first.build_id
+        || input.build.spec_revision.to_i64() != first.revision
+        || input.round.to_i64() != first.round
         || input.projects.len() != rows.len() || rows.len() > 8u64 { return .None }
     let members: Vec<host_blood.missions.MergeMember> = []
     for index in 0..rows.len() {
         let pin = input.projects[index]
-        let location = std.json.decode<host_blood.missions.MergeLocation>(vc_text(rows, index, 4u64)?) ?? fail .Store
-        let project = vc_text(rows, index, 3u64)?
-        let branch = vc_text(rows, index, 6u64)?
+        let row = rows[index]
+        let location = std.json.decode<host_blood.missions.MergeLocation>(row.location.clone()) ?? fail .Store
+        let project = row.project_id.clone()
+        let branch = row.branch.clone()
         if project != pin.project_id || branch != "sakti/m/$mission/$project"
-            || vc_text(rows, index, 9u64)? != pin.target_branch { return .None }
+            || row.base_branch != pin.target_branch { return .None }
         members.push(host_blood.missions.MergeMember {
             project, location, branch,
-            base: vc_text(rows, index, 5u64)?,
-            tree: vc_text(rows, index, 7u64)?,
-            directory: vc_text(rows, index, 8u64)?,
+            base: row.base_commit.clone(),
+            tree: row.path.clone(),
+            directory: row.directory_id.clone(),
         })
     }
     .Some(VerifyChatPins {
-        input, members, seal: vc_text(rows, 0u64, 1u64)?, version: vc_i64(rows, 0u64, 2u64)?,
-        selection: vc_text(rows, 0u64, 13u64)?, verdict: vc_opt_text(rows, 0u64, 14u64)?,
+        input, members, seal: first.seal.clone(), version: first.version,
+        selection: first.selection_json.clone(), verdict: first.verdict_json.clone(),
     })
 }
 

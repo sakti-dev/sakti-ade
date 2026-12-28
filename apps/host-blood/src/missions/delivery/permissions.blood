@@ -39,6 +39,11 @@ priv fn permission_mode_from_label(label: str) -> Option<PermissionMode> {
     }
 }
 
+@derive(sql.Row)
+priv struct PermissionModeRow {
+    pub mode: str,
+}
+
 priv fn permission_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
     let cell = rows.cell(row, column) ?? return ""
     let value = cell.as_str() ?? return ""
@@ -59,73 +64,66 @@ pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRe
     }
     let mode = permission_mode_label(request.permission_mode)
     let now = (std.sys.Clock.now() / 1000000).to_i64()
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let _ = tx.exec(MULTI_PERMISSION_SCHEMA)?
-        let replay = tx.query_params(
-            "SELECT mode FROM blood_multi_permission_modes WHERE mission_id=? AND request_id=?",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-            ],
-        )?
-        if !replay.is_empty() {
-            if permission_text(replay, 0, 0) != mode {
-                fail Error.RequestIdConflict
-            }
-            return false
-        }
-        let mission = tx.query_params(
-            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        )?
-        if mission.is_empty() {
-            fail Error.UnknownMission
-        }
-        let running = tx.query_params(
-            "SELECT 1 FROM blood_multi_slices s
-             JOIN blood_multi_builds b ON b.build_id=s.build_id
-             WHERE b.mission_id=? AND s.state='running' LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        )?
-        if !running.is_empty() {
-            fail Error.Busy
-        }
-        let previous = tx.query_params(
-            "SELECT mode FROM blood_multi_permission_modes WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        )?
-        let previous_mode = if previous.is_empty() { "full_access" } else { permission_text(previous, 0, 0) }
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
-             VALUES(?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(mode),
-                bsqlite.OwnedVal.Int(now),
-            ],
-        )?
-        if previous_mode != mode {
-            let installed = tx.query(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_codemode_approval_session_grants'",
-            )?
-            if !installed.is_empty() {
-                let _ = tx.exec_params(
-                    "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
-                    [bsqlite.OwnedVal.text(mission_id.clone())],
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    let accepted = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(MULTI_PERMISSION_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let replay = tx.query_opt<PermissionModeRow>(
+                    sql"SELECT mode FROM blood_multi_permission_modes WHERE mission_id=${mission_id.clone()} AND request_id=${request.request_id.clone()}",
                 )?
-            }
+                if replay is .Some(saved) {
+                    if saved.mode != mode {
+                        fail Error.RequestIdConflict
+                    }
+                    return false
+                }
+                let mission = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM mission_approvals WHERE mission_id=${mission_id.clone()}",
+                )?
+                if mission is .None {
+                    fail Error.UnknownMission
+                }
+                let running = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_multi_slices s
+                        JOIN blood_multi_builds b ON b.build_id=s.build_id
+                        WHERE b.mission_id=${mission_id.clone()} AND s.state='running' LIMIT 1",
+                )?
+                if running is .Some(_) {
+                    fail Error.Busy
+                }
+                let previous = tx.query_opt<PermissionModeRow>(
+                    sql"SELECT mode FROM blood_multi_permission_modes WHERE mission_id=${mission_id.clone()} ORDER BY sequence DESC LIMIT 1",
+                )?
+                let previous_mode = match previous {
+                    .Some(row) => row.mode.clone(),
+                    .None => "full_access".clone(),
+                }
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
+                        VALUES(${mission_id.clone()},${request.request_id.clone()},${mode.clone()},$now)",
+                )?
+                if previous_mode != mode {
+                    let installed = tx.scalar_opt<i64>(
+                        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_codemode_approval_session_grants'",
+                    )?
+                    if installed is .Some(_) {
+                        let _ = tx.exec(
+                            sql"DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=${mission_id.clone()}",
+                        )?
+                    }
+                }
+                true
+            })?
         }
-        true
-    }) catch {
+    } catch {
         Error.InvalidRequest => fail .InvalidRequest,
         Error.RequestIdConflict => fail .RequestIdConflict,
         Error.UnknownMission => fail .UnknownMission,
         Error.Busy => fail .Busy,
         _ => fail .StoreUnavailable,
     }
+    accepted
 }
 
 /// Effective permission mode for a Mission.

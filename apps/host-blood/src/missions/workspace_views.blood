@@ -16,11 +16,13 @@ priv struct ProjectKey {
     pub project_id: str,
 }
 
+@derive(sql.Row)
 priv struct MemberInfo {
     pub project_id: str,
     pub name: str,
 }
 
+@derive(sql.Row)
 priv struct PinInfo {
     pub project_id: str,
     pub base_commit: str,
@@ -99,6 +101,7 @@ pub layer host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path: str, data_
     std.sys.Process,
     std.sys.Fs,
     std.sys.Env,
+    std.sys.Clock,
 } {
     fn members(mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> fails { host_blood.toolkits.workspace.ViewError } {
         ws_members_at(path, data_dir, mission_id) catch {
@@ -144,27 +147,37 @@ pub layer host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path: str, data_
 
 priv fn ws_members_at(path: str, data_dir: str, mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> needs {
     host_blood.toolkits.workspace.RegisteredWorkspace,
-    std.sys.Process, std.sys.Fs, std.sys.Env,
-} fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail host_blood.toolkits.workspace.ViewError.InvalidRequest
     }
-    let db = bsqlite.Database.open(path) ?? fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let record = ws_load(mut db, mission_id, data_dir)?
-    ws_record_members(record, data_dir)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let record = sql.tx(|mut tx: sql.Tx| -> MissionRecord {
+            ws_load(tx, mission_id.clone(), data_dir.clone())?
+        })?
+        ws_record_members(record, data_dir)
+    }
 }
 
 priv fn ws_project_at(path: str, data_dir: str, key: ProjectKey) -> host_blood.toolkits.workspace.WorkspaceMember needs {
     host_blood.toolkits.workspace.RegisteredWorkspace,
-    std.sys.Process, std.sys.Fs, std.sys.Env,
-} fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
     if !host_blood.missions.specify.valid_uuid(key.mission_id) || !host_blood.missions.specify.valid_uuid(key.project_id) {
         fail host_blood.toolkits.workspace.ViewError.InvalidRequest
     }
-    let db = bsqlite.Database.open(path) ?? fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let record = ws_load(mut db, key.mission_id, data_dir)?
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    }
+    let record = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> MissionRecord {
+            ws_load(tx, key.mission_id.clone(), data_dir.clone())?
+        })?
+    }
     if record.onboarding {
         let .Some(project) = record.onboarding_project else {
             fail host_blood.toolkits.workspace.ViewError.UnknownMission
@@ -234,14 +247,19 @@ priv fn ws_project_at(path: str, data_dir: str, key: ProjectKey) -> host_blood.t
 priv fn ws_changes_at(path: str, data_dir: str, mission_id: str) -> host_blood.toolkits.workspace.MissionGitView needs {
     host_blood.toolkits.workspace.WorkspaceRead,
     host_blood.toolkits.workspace.RegisteredWorkspace,
-    std.sys.Process, std.sys.Fs, std.sys.Env,
-} fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail host_blood.toolkits.workspace.ViewError.InvalidRequest
     }
-    let db = bsqlite.Database.open(path) ?? fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let record = ws_load(mut db, mission_id, data_dir)?
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    }
+    let record = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> MissionRecord {
+            ws_load(tx, mission_id.clone(), data_dir.clone())?
+        })?
+    }
     let incomplete = record.workers_incomplete
     if record.onboarding {
         let member = ws_onboarding_member(record, data_dir)
@@ -420,10 +438,25 @@ priv fn ws_legacy_onboarding_state(mission_id: str, document: LegacyDraftDocumen
 
 // --- Store reads ------------------------------------------------------------
 
-priv fn ws_load(mut db: bsqlite.Database, mission_id: str, data_dir: str) -> MissionRecord needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    let onboarding_project = ws_onboarding_project(mut db, mission_id)?
+@derive(sql.Row)
+priv struct WsWorkerReceiptRow {
+    pub slice_id: str,
+    pub attempt_id: str,
+}
+
+@derive(sql.Row)
+priv struct WsActiveWorkerRow {
+    pub attempt_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub slice_id: str,
+    pub base_commit: Option<str>,
+}
+
+priv fn ws_load(tx: sql.Tx, mission_id: str, data_dir: str) -> MissionRecord needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    let onboarding_project = ws_onboarding_project(tx, mission_id.clone())?
     if onboarding_project is .Some(project) {
-        let draft = ws_onboarding_draft(mut db, mission_id, project.project_id)?
+        let draft = ws_onboarding_draft(tx, mission_id.clone(), project.project_id.clone())?
         let members: Vec<MemberInfo> = [project.clone()]
         return MissionRecord {
             mission_id: mission_id.clone(),
@@ -437,17 +470,17 @@ priv fn ws_load(mut db: bsqlite.Database, mission_id: str, data_dir: str) -> Mis
             workers_incomplete: false,
         }
     }
-    let members = ws_members(mut db, mission_id)?
-    if members.is_empty() && !ws_mission_exists(mut db, mission_id)? {
+    let members = ws_members(tx, mission_id.clone())?
+    if members.is_empty() && !ws_mission_exists(tx, mission_id.clone())? {
         fail host_blood.toolkits.workspace.ViewError.UnknownMission
     }
-    let build_id = ws_current_build(mut db, mission_id)?
+    let build_id = ws_current_build(tx, mission_id.clone())?
     let pins: Vec<PinInfo> = match build_id {
-        .Some(id) => ws_pins(mut db, id)?,
+        .Some(id) => ws_pins(tx, id.clone())?,
         .None => [],
     }
     let (workers, incomplete): (Vec<WorkerInfo>, bool) = match build_id {
-        .Some(id) => ws_workers(mut db, id)?,
+        .Some(id) => ws_workers(tx, id)?,
         .None => ([], false),
     }
     let _ = data_dir
@@ -464,51 +497,55 @@ priv fn ws_load(mut db: bsqlite.Database, mission_id: str, data_dir: str) -> Mis
     }
 }
 
-priv fn ws_onboarding_project(mut db: bsqlite.Database, mission_id: str) -> Option<MemberInfo> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    if !ws_table_exists(mut db, "onboarding_missions")? {
+priv fn ws_onboarding_project(tx: sql.Tx, mission_id: str) -> Option<MemberInfo> needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(tx, "onboarding_missions")? {
         return .None
     }
-    let rows = db.query_params("SELECT project_id FROM onboarding_missions WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
-    if rows.is_empty() {
+    let project_id = tx.scalar_opt<str>(
+        sql"SELECT project_id FROM onboarding_missions WHERE mission_id=${mission_id.clone()}",
+    )?
+    let .Some(project_id) = project_id else {
         return .None
     }
-    let project_id = ws_text(rows, 0, 0)?
-    let name = ws_project_name(mut db, project_id)?
+    let name = ws_project_name(tx, project_id.clone())?
     .Some(MemberInfo { project_id: project_id, name: name })
 }
 
-priv fn ws_project_name(mut db: bsqlite.Database, project_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    if !ws_table_exists(mut db, "projects")? {
+priv fn ws_project_name(tx: sql.Tx, project_id: str) -> str needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(tx, "projects")? {
         return project_id.clone()
     }
-    let rows = db.query_params("SELECT name FROM projects WHERE project_id=?", [bsqlite.OwnedVal.text(project_id)])?
-    if rows.is_empty() {
-        return project_id.clone()
+    let name = tx.scalar_opt<str>(
+        sql"SELECT name FROM projects WHERE project_id=${project_id.clone()}",
+    )?
+    match name {
+        .Some(value) => value,
+        .None => project_id.clone(),
     }
-    ws_text(rows, 0, 0)?
 }
 
-priv fn ws_onboarding_draft(mut db: bsqlite.Database, mission_id: str, project_id: str) -> OnboardingDraftSource needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    if ws_table_exists(mut db, "blood_onboarding_managed")? {
-        let rows = db.query_params("SELECT draft_json FROM blood_onboarding_managed WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
-        if !rows.is_empty() {
-            if ws_optional_text(rows, 0, 0) is .Some(raw) {
-                let draft = match try std.json.decode<SavedManagedDraft>(raw) {
-                    .Ok(value) => value,
-                    .Err(_) => return .Invalid,
-                }
-                if draft.mission_id != mission_id {
-                    return .Invalid
-                }
-                return .Managed(draft)
+priv fn ws_onboarding_draft(tx: sql.Tx, mission_id: str, project_id: str) -> OnboardingDraftSource needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    if ws_table_exists(tx, "blood_onboarding_managed")? {
+        let raw = tx.scalar_opt<str>(
+            sql"SELECT draft_json FROM blood_onboarding_managed WHERE mission_id=${mission_id.clone()}",
+        )?
+        if raw is .Some(value) {
+            let draft = match try std.json.decode<SavedManagedDraft>(value) {
+                .Ok(value) => value,
+                .Err(_) => return .Invalid,
             }
+            if draft.mission_id != mission_id {
+                return .Invalid
+            }
+            return .Managed(draft)
         }
     }
-    if ws_table_exists(mut db, "project_onboarding")? {
-        let rows = db.query_params("SELECT document FROM project_onboarding WHERE project_id=?", [bsqlite.OwnedVal.text(project_id)])?
-        if !rows.is_empty() {
-            let raw = ws_text(rows, 0, 0)?
-            let document = match try std.json.decode<LegacyDraftDocument>(raw) {
+    if ws_table_exists(tx, "project_onboarding")? {
+        let raw = tx.scalar_opt<str>(
+            sql"SELECT document FROM project_onboarding WHERE project_id=${project_id.clone()}",
+        )?
+        if raw is .Some(value) {
+            let document = match try std.json.decode<LegacyDraftDocument>(value) {
                 .Ok(value) => value,
                 .Err(_) => return .Invalid,
             }
@@ -518,101 +555,84 @@ priv fn ws_onboarding_draft(mut db: bsqlite.Database, mission_id: str, project_i
     .Missing
 }
 
-priv fn ws_members(mut db: bsqlite.Database, mission_id: str) -> Vec<MemberInfo> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    let rows = db.query_params(
-        "SELECT project_id, CAST(coalesce(json_extract(project_json,'$.name'),project_id) AS TEXT)
-         FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
+priv fn ws_members(tx: sql.Tx, mission_id: str) -> Vec<MemberInfo> needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    tx.query_as<MemberInfo>(
+        sql"SELECT project_id AS project_id, CAST(coalesce(json_extract(project_json,'$.name'),project_id) AS TEXT) AS name
+            FROM mission_members WHERE mission_id=${mission_id.clone()} ORDER BY ordinal",
     )?
-    let members: Vec<MemberInfo> = []
-    for index in 0..rows.len() {
-        members.push(MemberInfo {
-            project_id: ws_text(rows, index, 0)?,
-            name: ws_text(rows, index, 1)?,
-        })
-    }
-    members
 }
 
-priv fn ws_mission_exists(mut db: bsqlite.Database, mission_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if ws_table_exists(mut db, "mission_approvals")? {
-        let rows = db.query_params("SELECT 1 FROM mission_approvals WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
-        if !rows.is_empty() {
+priv fn ws_mission_exists(tx: sql.Tx, mission_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if ws_table_exists(tx, "mission_approvals")? {
+        let found = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM mission_approvals WHERE mission_id=${mission_id.clone()}",
+        )?
+        if found is .Some(_) {
             return true
         }
     }
     false
 }
 
-priv fn ws_current_build(mut db: bsqlite.Database, mission_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !ws_table_exists(mut db, "mission_delivery_gate")? || !ws_table_exists(mut db, "blood_multi_builds")? {
+priv fn ws_current_build(tx: sql.Tx, mission_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !ws_table_exists(tx, "mission_delivery_gate")? || !ws_table_exists(tx, "blood_multi_builds")? {
         return .None
     }
-    let rows = db.query_params("SELECT build_id FROM mission_delivery_gate WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(build_id) = ws_optional_text(rows, 0, 0) else {
-        return .None
-    }
-    let exists = db.query_params(
-        "SELECT 1 FROM blood_multi_builds WHERE build_id=? AND mission_id=?",
-        [bsqlite.OwnedVal.text(build_id), bsqlite.OwnedVal.text(mission_id)],
+    let build_id = tx.scalar_opt<str>(
+        sql"SELECT build_id FROM mission_delivery_gate WHERE mission_id=${mission_id.clone()}",
     )?
-    if exists.is_empty() {
+    let .Some(build_id) = build_id else {
+        return .None
+    }
+    let exists = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_multi_builds WHERE build_id=${build_id.clone()} AND mission_id=${mission_id.clone()}",
+    )?
+    if exists is .None {
         return .None
     }
     .Some(build_id)
 }
 
-priv fn ws_pins(mut db: bsqlite.Database, build_id: str) -> Vec<PinInfo> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    if !ws_table_exists(mut db, "blood_multi_pins")? {
+priv fn ws_pins(tx: sql.Tx, build_id: str) -> Vec<PinInfo> needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(tx, "blood_multi_pins")? {
         return []
     }
-    let rows = db.query_params(
-        "SELECT project_id,base_commit,tip_commit FROM blood_multi_pins WHERE build_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(build_id)],
+    tx.query_as<PinInfo>(
+        sql"SELECT project_id AS project_id,base_commit AS base_commit,tip_commit AS tip_commit
+            FROM blood_multi_pins WHERE build_id=${build_id.clone()} ORDER BY ordinal",
     )?
-    let pins: Vec<PinInfo> = []
-    for index in 0..rows.len() {
-        pins.push(PinInfo {
-            project_id: ws_text(rows, index, 0)?,
-            base_commit: ws_text(rows, index, 1)?,
-            tip_commit: ws_text(rows, index, 2)?,
-        })
-    }
-    pins
 }
 
-priv fn ws_workers(mut db: bsqlite.Database, build_id: str) -> (Vec<WorkerInfo>, bool) needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
-    if !ws_table_exists(mut db, "blood_multi_slices")? {
+priv fn ws_workers(tx: sql.Tx, build_id: str) -> (Vec<WorkerInfo>, bool) needs { sql.Db } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(tx, "blood_multi_slices")? {
         return ([], false)
     }
     let integrated_slices = Set.new<str>()
     let integrated_attempts = Set.new<str>()
-    if ws_table_exists(mut db, "blood_multi_integrations")? {
-        let receipts = db.query_params(
-            "SELECT slice_id,attempt_id FROM blood_multi_integrations WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id)],
+    if ws_table_exists(tx, "blood_multi_integrations")? {
+        let receipts = tx.query_as<WsWorkerReceiptRow>(
+            sql"SELECT slice_id AS slice_id,attempt_id AS attempt_id FROM blood_multi_integrations WHERE build_id=${build_id.clone()}",
         )?
-        for index in 0..receipts.len() {
-            let _ = integrated_slices.insert(ws_text(receipts, index, 0)?)
-            let _ = integrated_attempts.insert(ws_text(receipts, index, 1)?)
+        for row in receipts.view_of() {
+            let _ = integrated_slices.insert(row.slice_id.clone())
+            let _ = integrated_attempts.insert(row.attempt_id.clone())
         }
     }
-    let rows = db.query_params(
-        "SELECT s.attempt_id,s.project_id,s.title,s.slice_id,s.base_commit
-         FROM blood_multi_slices s
-         WHERE s.build_id=? AND s.attempt_id IS NOT NULL
-           AND s.state != 'integrated'
-           AND (s.error_code IS NULL OR s.error_code != 'slice_retired')
-         ORDER BY s.project_id,s.slice_id,s.ordinal",
-        [bsqlite.OwnedVal.text(build_id)],
+    let rows = tx.query_as<WsActiveWorkerRow>(
+        sql"SELECT s.attempt_id AS attempt_id,s.project_id AS project_id,s.title AS title,s.slice_id AS slice_id,s.base_commit AS base_commit
+            FROM blood_multi_slices s
+            WHERE s.build_id=${build_id.clone()} AND s.attempt_id IS NOT NULL
+              AND s.state != 'integrated'
+              AND (s.error_code IS NULL OR s.error_code != 'slice_retired')
+            ORDER BY s.project_id,s.slice_id,s.ordinal",
     )?
     let workers: Vec<WorkerInfo> = []
     let incomplete = for index in 0..rows.len() {
-        let slice_id = ws_text(rows, index, 3)?
-        let attempt_id = ws_text(rows, index, 0)?
+        let .Some(row) = rows.get_view(index) else {
+            fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+        }
+        let slice_id = row.slice_id.clone()
+        let attempt_id = row.attempt_id.clone()
         if integrated_slices.contains(slice_id.clone()) || integrated_attempts.contains(attempt_id.clone()) {
             continue
         }
@@ -621,9 +641,9 @@ priv fn ws_workers(mut db: bsqlite.Database, build_id: str) -> (Vec<WorkerInfo>,
         }
         workers.push(WorkerInfo {
             attempt_id: attempt_id,
-            project_id: ws_text(rows, index, 1)?,
-            title: ws_text(rows, index, 2)?,
-            base_commit: ws_optional_text(rows, index, 4),
+            project_id: row.project_id.clone(),
+            title: row.title.clone(),
+            base_commit: row.base_commit.clone(),
         })
     } else { false }
     (workers, incomplete)
@@ -872,31 +892,9 @@ priv fn ws_safe_component(value: str) -> bool {
     true
 }
 
-priv fn ws_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+priv fn ws_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
     )?
-    if rows.is_empty() { return false }
-    let .Some(cell) = rows.cell(0, 0) else { return false }
-    let .Some(value) = cell.as_i64() else { return false }
-    value > 0
-}
-
-priv fn ws_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { host_blood.toolkits.workspace.ViewError } {
-    let .Some(cell) = rows.cell(index, column) else {
-        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
-    }
-    let .Some(text) = cell.as_str() else {
-        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
-    }
-    text.clone()
-}
-
-priv fn ws_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(index, column) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
-    }
+    count > 0i64
 }

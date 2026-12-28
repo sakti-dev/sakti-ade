@@ -28,18 +28,18 @@ priv const GRAPH_KICKOFF_CANDIDATES: str = "
            (p.state='planning' AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.turn_id=p.operation_id)))"
 
 priv fn begin_graph_kickoff(
-    mut tx: bsqlite.Database, mission: str, build: str, turn: str,
-) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
-    let rows = tx.query_params("${GRAPH_KICKOFF_CANDIDATES} AND b.mission_id=? AND b.build_id=?",
-        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(build)])?
+    tx: sql.Tx, mission: str, build: str, turn: str,
+) needs { sql.Db, std.sys.Fs } fails { sql.Error, StoreError } {
+    let rows = sql_rows_tx(tx, "${GRAPH_KICKOFF_CANDIDATES} AND b.mission_id=? AND b.build_id=?",
+        [sql.text(mission), sql.text(build)])?
     if rows.is_empty() { fail StoreError.StaleAttempt }
     let prior = lc_text(rows, 0u64, 4u64)
     if prior is .Some(saved) {
         if saved != turn { fail StoreError.StaleAttempt }
         return
     }
-    let _ = tx.exec_params("INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",
-        [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(turn)])?
+    let _ = sql_exec_tx(tx, "INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",
+        [sql.text(build), sql.text(turn)])?
 }
 
 /// Reuse any undispatched Rust reservation. The newly queued turn, its grant,
@@ -47,9 +47,12 @@ priv fn begin_graph_kickoff(
 pub fn queue_graph_kickoff(path: str, ts_ms: u64) -> bool needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("${GRAPH_KICKOFF_CANDIDATES} ORDER BY b.rowid") ?? return false
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql_rows_auto("${GRAPH_KICKOFF_CANDIDATES} ORDER BY b.rowid", [])?
+        }
+    } catch { _ => return false }
     for index in 0..rows.len() {
         let mission = lc_text(rows, index, 0u64) ?? continue
         let build = lc_text(rows, index, 1u64) ?? continue
@@ -77,38 +80,38 @@ pub fn queue_graph_kickoff(path: str, ts_ms: u64) -> bool needs {
 }
 
 priv fn graph_kickoff_status(
-    mut tx: bsqlite.Database, mission: str, build: str,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !lc_table_exists(mut tx, "slice_generations") { return .None }
-    let rows = tx.query_params(
+    tx: sql.Tx, mission: str, build: str,
+) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !lc_table_exists(tx, "slice_generations") { return .None }
+    let rows = sql_rows_tx(tx, 
         "SELECT b.specification,b.revision,g.operation_id FROM build_authorizations b
          JOIN mission_delivery_gate d USING(build_id,mission_id)
          JOIN slice_generations g USING(build_id)
          WHERE b.mission_id=? AND b.build_id=? AND b.state='ready' AND g.state='planning'
            AND d.spec_revision=b.revision AND d.approved_revision=b.revision",
-        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(build)],
+        [sql.text(mission), sql.text(build)],
     )?
     if rows.is_empty() { return .None }
-    let spec = lc_text(rows, 0u64, 0u64) ?? fail bsqlite.Error.Usage
-    let revision = lc_u64(rows, 0u64, 1u64) ?? fail bsqlite.Error.Usage
-    let operation = lc_text(rows, 0u64, 2u64) ?? fail bsqlite.Error.Usage
-    let projects = lc_mission_projects(mut tx, mission)?
+    let spec = lc_text(rows, 0u64, 0u64) ?? fail sql.Error.Usage
+    let revision = lc_u64(rows, 0u64, 1u64) ?? fail sql.Error.Usage
+    let operation = lc_text(rows, 0u64, 2u64) ?? fail sql.Error.Usage
+    let projects = lc_mission_projects(tx, mission)?
     let selection = "null"
-    if lc_table_exists(mut tx, "orchestration_approvals") && lc_table_exists(mut tx, "orchestration_submissions") {
-        let plans = tx.query_params(
+    if lc_table_exists(tx, "orchestration_approvals") && lc_table_exists(tx, "orchestration_submissions") {
+        let plans = sql_rows_tx(tx, 
             "SELECT a.mode,s.payload FROM orchestration_approvals a
              JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
              WHERE a.mission_id=? AND a.revision=?",
-            [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.Int(revision.to_i64())],
+            [sql.text(mission), sql.int(revision.to_i64())],
         )?
         if !plans.is_empty() {
-            let mode = lc_text(plans, 0u64, 0u64) ?? fail bsqlite.Error.Usage
-            let payload = lc_text(plans, 0u64, 1u64) ?? fail bsqlite.Error.Usage
-            let submission = std.json.decode<OrchestrationSubmission>(payload) ?? fail bsqlite.Error.Usage
+            let mode = lc_text(plans, 0u64, 0u64) ?? fail sql.Error.Usage
+            let payload = lc_text(plans, 0u64, 1u64) ?? fail sql.Error.Usage
+            let submission = std.json.decode<OrchestrationSubmission>(payload) ?? fail sql.Error.Usage
             let steps = lc_mode_steps(submission.modes, mode)
             selection = "{\"mode\":${std.json.encode(mode)},\"steps\":${std.json.encode(steps)}}"
         }
     }
-    let checked = std.json.decode<std.json.Value>(spec) ?? fail bsqlite.Error.Usage
+    let checked = std.json.decode<std.json.Value>(spec) ?? fail sql.Error.Usage
     .Some("{\"build_id\":${std.json.encode(build)},\"operation_id\":${std.json.encode(operation)},\"graph_state\":\"planning\",\"revision\":${revision},\"projects\":${std.json.encode(projects)},\"specification\":${std.json.encode(checked)},\"orchestration\":${selection},\"slices\":[]}")
 }

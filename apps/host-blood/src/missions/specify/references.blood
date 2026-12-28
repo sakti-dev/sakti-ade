@@ -532,97 +532,52 @@ fn ref_from_proposal(error: ProposalError) -> ReferenceError {
 
 // --- SQLite helpers ---------------------------------------------------------
 
-priv fn ref_open_read(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ReferenceError } {
-    let exists = std.sys.Fs.lstat(path) ?? fail ReferenceError.Database
-    if exists.kind != .File {
-        fail .Database
-    }
-    let db = bsqlite.Database.open(path) ?? fail ReferenceError.Database
-    db
+priv fn ref_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { ReferenceError } {
+    sql_text_cell(rows, ordinal, column) ?? fail .Database
 }
 
-priv fn ref_open_write(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ReferenceError } {
-    let exists = std.sys.Fs.lstat(path) ?? fail ReferenceError.Database
-    if exists.kind != .File {
-        fail .Database
-    }
-    let db = bsqlite.Database.open_rw(path) ?? fail ReferenceError.Database
-    db
+priv fn ref_optional_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    sql_text_cell(rows, ordinal, column)
 }
 
-priv fn ref_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { ReferenceError } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail .Database }
-    let .Some(text) = cell.as_str() else { fail .Database }
-    text.clone()
+priv fn ref_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> u64 fails { ReferenceError } {
+    sql_u64_cell(rows, ordinal, column) ?? fail .Database
 }
 
-priv fn ref_optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
-    }
+priv fn ref_optional_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
+    sql_u64_cell(rows, ordinal, column)
 }
 
-priv fn ref_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { ReferenceError } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail .Database }
-    let .Some(value) = cell.as_i64() else { fail .Database }
-    if value < 0 {
-        fail .Database
-    }
-    value.to_u64()
+priv fn ref_optional_blob_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<Vec<u8>> {
+    sql_blob_cell(rows, ordinal, column)
 }
 
-priv fn ref_optional_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0 { return .None }
-    .Some(value.to_u64())
+priv fn ref_optional_param(value: Option<str>) -> sql.Val {
+    host_blood.db.sql_opt_text(value)
 }
 
-priv fn ref_optional_blob_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<Vec<u8>> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_blob() {
-        .Some(bytes) => {
-            let out: Vec<u8> = []
-            for byte in bytes {
-                out.push(byte)
-            }
-            .Some(out)
-        },
-        .None => .None,
-    }
-}
-
-priv fn ref_optional_param(value: Option<str>) -> bsqlite.OwnedVal {
-    match value {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
-    }
-}
-
-priv fn ref_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { ReferenceError } {
-    db.query_params(sql, params) catch {
+priv fn ref_query(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    sql_rows_tx(tx, s, params) catch {
         _ => fail ReferenceError.Database,
     }
 }
 
-priv fn ref_exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { ReferenceError } {
-    db.exec_params(sql, params) catch {
+priv fn ref_exec(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    sql_exec_tx(tx, s, params) catch {
         _ => fail ReferenceError.Database,
     }
 }
 
-priv fn ref_mission_exists(mut db: bsqlite.Database, mission_id: str) -> bool needs { std.sys.Fs } fails { ReferenceError } {
-    let rows = ref_query(mut db, "SELECT 1 FROM mission_approvals WHERE mission_id=? LIMIT 1", [
-        bsqlite.OwnedVal.text(mission_id),
+priv fn ref_mission_exists(tx: sql.Tx, mission_id: str) -> bool needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(tx, "SELECT 1 FROM mission_approvals WHERE mission_id=? LIMIT 1", [
+        sql.text(mission_id),
     ])?
     !rows.is_empty()
 }
 
-priv fn ref_mission_members(mut db: bsqlite.Database, mission_id: str) -> Vec<str> needs { std.sys.Fs } fails { ReferenceError } {
-    let rows = ref_query(mut db, "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal LIMIT 9", [
-        bsqlite.OwnedVal.text(mission_id),
+priv fn ref_mission_members(tx: sql.Tx, mission_id: str) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(tx, "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal LIMIT 9", [
+        sql.text(mission_id),
     ])?
     let members: Vec<str> = []
     for ordinal in 0..rows.len() {
@@ -638,9 +593,9 @@ priv struct RefGate {
     pub build: Option<str>,
 }
 
-priv fn ref_gate(mut db: bsqlite.Database, mission_id: str) -> RefGate needs { std.sys.Fs } fails { ReferenceError } {
-    let rows = ref_query(mut db, "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?", [
-        bsqlite.OwnedVal.text(mission_id),
+priv fn ref_gate(tx: sql.Tx, mission_id: str) -> RefGate needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(tx, "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?", [
+        sql.text(mission_id),
     ])?
     if rows.is_empty() {
         return RefGate { present: false, current: 0, approved: .None, build: .None }
@@ -653,11 +608,11 @@ priv fn ref_gate(mut db: bsqlite.Database, mission_id: str) -> RefGate needs { s
     }
 }
 
-priv fn ref_revision_tx(mut db: bsqlite.Database, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs } fails { ReferenceError } {
-    let rows = ref_query(mut db,
+priv fn ref_revision_tx(tx: sql.Tx, mission_id: str, number: u64) -> ReferenceRevision needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(tx,
         "SELECT origin,source_turn_id,content FROM specify_revisions WHERE mission_id=? AND revision=?", [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.Int(number.to_i64()),
+            sql.text(mission_id.clone()),
+            sql.int(number.to_i64()),
         ])?
     if rows.is_empty() {
         fail .SpecificationNotFound
@@ -678,10 +633,10 @@ priv fn ref_revision_tx(mut db: bsqlite.Database, mission_id: str, number: u64) 
     }
 }
 
-priv fn ref_specification_tx(mut db: bsqlite.Database, mission_id: str) -> ReferenceSpecification needs { std.sys.Fs } fails { ReferenceError } {
-    let gate = ref_gate(mut db, mission_id.clone())?
+priv fn ref_specification_tx(tx: sql.Tx, mission_id: str) -> ReferenceSpecification needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let gate = ref_gate(tx, mission_id.clone())?
     let current: Option<ReferenceRevision> = if gate.present && gate.current != 0 {
-        .Some(ref_revision_tx(mut db, mission_id.clone(), gate.current)?)
+        .Some(ref_revision_tx(tx, mission_id.clone(), gate.current)?)
     } else {
         .None
     }
@@ -694,15 +649,15 @@ priv fn ref_specification_tx(mut db: bsqlite.Database, mission_id: str) -> Refer
 }
 
 priv fn ref_replay_receipt(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     request_id: str,
     kind: str,
     payload: str,
-) -> Option<str> needs { std.sys.Fs } fails { ReferenceError } {
-    let rows = ref_query(mut db,
+) -> Option<str> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(tx,
         "SELECT mission_id,kind,payload,result_key FROM specify_operations WHERE request_id=?", [
-            bsqlite.OwnedVal.text(request_id),
+            sql.text(request_id),
         ])?
     if rows.is_empty() {
         return .None
@@ -716,27 +671,27 @@ priv fn ref_replay_receipt(
     .Some(ref_text_cell(rows, 0, 3)?)
 }
 
-priv fn ref_check_expected(mut db: bsqlite.Database, mission_id: str, expected: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
-    let gate = ref_gate(mut db, mission_id.clone())?
+priv fn ref_check_expected(tx: sql.Tx, mission_id: str, expected: u64) -> () needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let gate = ref_gate(tx, mission_id.clone())?
     if gate.present && gate.build is .Some(_) {
         fail .MissionNotInSpecify
     }
     let current = if gate.present { gate.current } else { 0 }
     if current != expected {
-        let specification = ref_specification_tx(mut db, mission_id)?
+        let specification = ref_specification_tx(tx, mission_id)?
         fail ReferenceError.Stale { specification: specification }
     }
 }
 
-priv fn ref_writable_hint(mut db: bsqlite.Database, mission_id: str) -> () needs { std.sys.Fs } fails { ReferenceError } {
-    let gate = ref_gate(mut db, mission_id)?
+priv fn ref_writable_hint(tx: sql.Tx, mission_id: str) -> () needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let gate = ref_gate(tx, mission_id)?
     if gate.present && gate.build is .Some(_) {
         fail .MissionNotInSpecify
     }
 }
 
-priv fn ref_load_references_tx(mut db: bsqlite.Database, mission_id: str, revision: u64) -> Vec<ResolvedReference> needs { std.sys.Fs } fails { ReferenceError } {
-    let rows = ref_query(mut db,
+priv fn ref_load_references_tx(tx: sql.Tx, mission_id: str, revision: u64) -> Vec<ResolvedReference> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(tx,
         "SELECT ordinal,
                 CASE WHEN typeof(reference_id)='text' AND length(CAST(reference_id AS BLOB))<=64 THEN reference_id END,
                 CASE WHEN typeof(metadata_json)='text' AND length(CAST(metadata_json AS BLOB))<=?3 THEN metadata_json END,
@@ -744,15 +699,15 @@ priv fn ref_load_references_tx(mut db: bsqlite.Database, mission_id: str, revisi
                 CASE WHEN typeof(sha256)='text' AND length(CAST(sha256 AS BLOB))<=64 THEN sha256 END
          FROM specify_revision_references WHERE mission_id=?1 AND revision=?2
          ORDER BY ordinal LIMIT 9", [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-            bsqlite.OwnedVal.Int(REFERENCE_ARRAY_BYTES.to_i64()),
-            bsqlite.OwnedVal.Int(REFERENCE_TEXT_BYTES.to_i64()),
+            sql.text(mission_id.clone()),
+            sql.int(revision.to_i64()),
+            sql.int(REFERENCE_ARRAY_BYTES.to_i64()),
+            sql.int(REFERENCE_TEXT_BYTES.to_i64()),
         ])?
     if rows.is_empty() {
         return []
     }
-    let approved = ref_mission_members(mut db, mission_id)?
+    let approved = ref_mission_members(tx, mission_id)?
     if !ref_valid_members(approved.clone()) {
         fail .Database
     }
@@ -819,7 +774,7 @@ priv fn ref_load_references_tx(mut db: bsqlite.Database, mission_id: str, revisi
     references
 }
 
-priv fn ref_load_check_tx(mut db: bsqlite.Database, revision: ReferenceRevision) -> Option<VerificationCheckSnapshot> needs { std.sys.Fs } fails { ReferenceError } {
+priv fn ref_load_check_tx(tx: sql.Tx, revision: ReferenceRevision) -> Option<VerificationCheckSnapshot> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
     let .Some(check) = revision.content.verification_check else {
         return .None
     }
@@ -829,17 +784,17 @@ priv fn ref_load_check_tx(mut db: bsqlite.Database, revision: ReferenceRevision)
     if !valid_reference_check(check.clone()) {
         fail .CheckUnavailable
     }
-    let member_rows = ref_query(mut db, "SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 1", [
-        bsqlite.OwnedVal.text(revision.mission_id.clone()),
+    let member_rows = ref_query(tx, "SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 1", [
+        sql.text(revision.mission_id.clone()),
     ])?
     let project = if member_rows.is_empty() { "" } else { ref_text_cell(member_rows, 0, 0)? }
-    let rows = ref_query(mut db,
+    let rows = ref_query(tx,
         "SELECT sha256,content FROM specify_verification_check_snapshots
          WHERE mission_id=? AND revision=? AND project_id=? AND path=?", [
-            bsqlite.OwnedVal.text(revision.mission_id.clone()),
-            bsqlite.OwnedVal.Int(revision.revision.to_i64()),
-            bsqlite.OwnedVal.text(project.clone()),
-            bsqlite.OwnedVal.text(check.script.clone()),
+            sql.text(revision.mission_id.clone()),
+            sql.int(revision.revision.to_i64()),
+            sql.text(project.clone()),
+            sql.text(check.script.clone()),
         ])?
     if rows.is_empty() {
         fail .CheckSnapshotMissing
@@ -875,20 +830,21 @@ pub fn reference_digest_bytes(bytes: Vec<u8>) -> str {
 // --- Public reads -----------------------------------------------------------
 
 /// `GET /v1/missions/{id}/specification/revisions/{n}`: one immutable revision.
-pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs } fails { ReferenceError } {
+pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs, std.sys.Clock } fails { ReferenceError } {
     if number == 0 {
         fail .InvalidRequest
     }
-    let db = ref_open_read(path) catch {
-        error => fail error,
-    }
-    defer bsqlite.Database.close(move db)
-    let value = db.transaction(|mut tx: bsqlite.Database| -> ReferenceRevision {
-        if !ref_mission_exists(mut tx, mission_id.clone())? {
-            fail ReferenceError.MissionNotFound
+    if !(std.sys.Fs.exists(path) ?? false) { fail ReferenceError.Database }
+    let value = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> ReferenceRevision {
+                if !ref_mission_exists(tx, mission_id.clone())? {
+                    fail ReferenceError.MissionNotFound
+                }
+                ref_revision_tx(tx, mission_id.clone(), number)?
+            })?
         }
-        ref_revision_tx(mut tx, mission_id.clone(), number)?
-    }) catch {
+    } catch {
         ReferenceError.MissionNotFound => fail ReferenceError.MissionNotFound,
         ReferenceError.SpecificationNotFound => fail ReferenceError.SpecificationNotFound,
         ReferenceError.InvalidRequest => fail ReferenceError.InvalidRequest,
@@ -898,26 +854,27 @@ pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceR
 }
 
 /// `GET /v1/missions/{id}/specification/revisions/{n}/references`: pinned evidence.
-pub fn reference_preview(path: str, mission_id: str, number: u64) -> ReferencePreview needs { std.sys.Fs } fails { ReferenceError } {
+pub fn reference_preview(path: str, mission_id: str, number: u64) -> ReferencePreview needs { std.sys.Fs, std.sys.Clock } fails { ReferenceError } {
     if number == 0 {
         fail .InvalidRequest
     }
-    let db = ref_open_read(path) catch {
-        _ => fail ReferenceError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let value = db.transaction(|mut tx: bsqlite.Database| -> ReferencePreview {
-        if !ref_mission_exists(mut tx, mission_id.clone())? {
-            fail ReferenceError.MissionNotFound
+    if !(std.sys.Fs.exists(path) ?? false) { fail ReferenceError.StoreUnavailable }
+    let value = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> ReferencePreview {
+                if !ref_mission_exists(tx, mission_id.clone())? {
+                    fail ReferenceError.MissionNotFound
+                }
+                let revision = ref_revision_tx(tx, mission_id.clone(), number)?
+                let references = ref_load_references_tx(tx, mission_id.clone(), number)?
+                let snapshot = ref_load_check_tx(tx, revision)?
+                ReferencePreview {
+                    references: references,
+                    verification_check_snapshot: snapshot,
+                }
+            })?
         }
-        let revision = ref_revision_tx(mut tx, mission_id.clone(), number)?
-        let references = ref_load_references_tx(mut tx, mission_id.clone(), number)?
-        let snapshot = ref_load_check_tx(mut tx, revision)?
-        ReferencePreview {
-            references: references,
-            verification_check_snapshot: snapshot,
-        }
-    }) catch {
+    } catch {
         ReferenceError.MissionNotFound => fail ReferenceError.MissionNotFound,
         ReferenceError.SpecificationNotFound => fail ReferenceError.SpecificationNotFound,
         ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
@@ -1464,13 +1421,13 @@ pub fn capture_mission_worktree_check(
 }
 
 priv fn ref_preflight(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     expected: u64,
     references: Option<Vec<ReferenceSelection>>,
-) -> Map<str, RefRegistration> needs { std.sys.Fs } fails { ReferenceError } {
-    ref_check_expected(mut db, mission_id.clone(), expected)?
-    let members = ref_mission_members(mut db, mission_id.clone())?
+) -> Map<str, RefRegistration> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    ref_check_expected(tx, mission_id.clone(), expected)?
+    let members = ref_mission_members(tx, mission_id.clone())?
     if !ref_valid_members(members.clone()) {
         fail .ReferenceCaptureUnavailable
     }
@@ -1490,8 +1447,8 @@ priv fn ref_preflight(
                 if locations.contains(project_id.clone()) {
                     continue
                 }
-                let rows = ref_query(mut db, "SELECT root_path,common_dir FROM projects WHERE project_id=?", [
-                    bsqlite.OwnedVal.text(project_id.clone()),
+                let rows = ref_query(tx, "SELECT root_path,common_dir FROM projects WHERE project_id=?", [
+                    sql.text(project_id.clone()),
                 ])?
                 if rows.is_empty() {
                     fail .ReferenceInvalid
@@ -1595,11 +1552,11 @@ priv fn ref_capture(
 // --- Save -------------------------------------------------------------------
 
 priv fn ref_persist_check(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     specification: ReferenceRevision,
     prior: u64,
     snapshot: Option<VerificationCheckSnapshot>,
-) -> () needs { std.sys.Fs } fails { ReferenceError } {
+) -> () needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
     let .Some(check) = specification.content.verification_check else {
         return ()
     }
@@ -1612,7 +1569,7 @@ priv fn ref_persist_check(
             if prior == 0 {
                 fail .CheckSnapshotMissing
             }
-            let previous = ref_revision_tx(mut db, specification.mission_id.clone(), prior)?
+            let previous = ref_revision_tx(tx, specification.mission_id.clone(), prior)?
             let same = match previous.content.verification_check {
                 .Some(value) => value.script == check.script && value.source == check.source,
                 .None => false,
@@ -1620,7 +1577,7 @@ priv fn ref_persist_check(
             if !same {
                 fail .CheckSnapshotMissing
             }
-            let loaded = ref_load_check_tx(mut db, previous)?
+            let loaded = ref_load_check_tx(tx, previous)?
             let .Some(value) = loaded else {
                 fail .CheckSnapshotMissing
             }
@@ -1628,14 +1585,14 @@ priv fn ref_persist_check(
         },
     }
     let content_bytes = std.bytes.of_str(selected.text.clone())
-    let _ = ref_exec(mut db,
+    let _ = ref_exec(tx,
         "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content) VALUES(?,?,?,?,?,?)", [
-            bsqlite.OwnedVal.text(specification.mission_id.clone()),
-            bsqlite.OwnedVal.Int(specification.revision.to_i64()),
-            bsqlite.OwnedVal.text(selected.project_id.clone()),
-            bsqlite.OwnedVal.text(selected.path.clone()),
-            bsqlite.OwnedVal.text(selected.sha256.clone()),
-            bsqlite.OwnedVal.blob(content_bytes.view_of()),
+            sql.text(specification.mission_id.clone()),
+            sql.int(specification.revision.to_i64()),
+            sql.text(selected.project_id.clone()),
+            sql.text(selected.path.clone()),
+            sql.text(selected.sha256.clone()),
+            sql.bytes(content_bytes.view_of()),
         ])?
     ()
 }
@@ -1643,65 +1600,65 @@ priv fn ref_persist_check(
 /// Copy a captured verification script only when the check configuration is
 /// identical to the immediate prior revision. A Markdown-only save has no new
 /// bytes to capture, so a new or retargeted worktree check fails closed.
-pub fn inherit_verification_check(mut db: bsqlite.Database, mission_id: str, prior: u64, next: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
-    let specification = ref_revision_tx(mut db, mission_id, next)?
-    ref_persist_check(mut db, specification, prior, .None)?
+pub fn inherit_verification_check(tx: sql.Tx, mission_id: str, prior: u64, next: u64) -> () needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let specification = ref_revision_tx(tx, mission_id, next)?
+    ref_persist_check(tx, specification, prior, .None)?
     ()
 }
 
 /// Persist one revision's check, using captured bytes when the caller captured
 /// an explicit Mission-worktree check and inheriting saved bytes otherwise.
 pub fn persist_verification_check(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     prior: u64,
     next: u64,
     snapshot: Option<VerificationCheckSnapshot>,
-) -> () needs { std.sys.Fs } fails { ReferenceError } {
-    let specification = ref_revision_tx(mut db, mission_id, next)?
-    ref_persist_check(mut db, specification, prior, snapshot)?
+) -> () needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let specification = ref_revision_tx(tx, mission_id, next)?
+    ref_persist_check(tx, specification, prior, snapshot)?
     ()
 }
 
 /// The verification check configuration saved on one revision.
-pub fn inherited_verification_check(mut db: bsqlite.Database, mission_id: str, prior: u64) -> Option<VerificationCheck> needs { std.sys.Fs } fails { ReferenceError } {
+pub fn inherited_verification_check(tx: sql.Tx, mission_id: str, prior: u64) -> Option<VerificationCheck> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
     if prior == 0u64 { return .None }
-    let revision = ref_revision_tx(mut db, mission_id, prior)?
+    let revision = ref_revision_tx(tx, mission_id, prior)?
     revision.content.verification_check.clone()
 }
 
 /// The exact saved content of one revision, including its optional deliverables.
-pub fn reference_content_at(mut db: bsqlite.Database, mission_id: str, number: u64) -> ReferenceContent needs { std.sys.Fs } fails { ReferenceError } {
-    let revision = ref_revision_tx(mut db, mission_id, number)?
+pub fn reference_content_at(tx: sql.Tx, mission_id: str, number: u64) -> ReferenceContent needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let revision = ref_revision_tx(tx, mission_id, number)?
     revision.content.clone()
 }
 
 /// Resolve the evidence IDs from the same validated snapshot used by inheritance.
-pub fn inherited_reference_ids(mut db: bsqlite.Database, mission_id: str, prior: u64) -> Set<str> needs { std.sys.Fs } fails { ReferenceError } {
+pub fn inherited_reference_ids(tx: sql.Tx, mission_id: str, prior: u64) -> Set<str> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
     let ids = Set.new<str>()
     if prior == 0u64 { return ids }
-    let table = ref_query(mut db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
+    let table = ref_query(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
     if table.is_empty() { return ids }
-    let references = ref_load_references_tx(mut db, mission_id.clone(), prior)?
+    let references = ref_load_references_tx(tx, mission_id.clone(), prior)?
     for reference in references.view_of() {
         let _ = ids.insert(reference.id.clone())
     }
     ids
 }
 
-pub fn inherit_reference_rows(mut db: bsqlite.Database, mission_id: str, prior: u64, next: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
-    let references = ref_load_references_tx(mut db, mission_id.clone(), prior)?
+pub fn inherit_reference_rows(tx: sql.Tx, mission_id: str, prior: u64, next: u64) -> () needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let references = ref_load_references_tx(tx, mission_id.clone(), prior)?
     if references.len() == 0 {
         return ()
     }
-    let changed = ref_exec(mut db,
+    let changed = ref_exec(tx,
         "INSERT INTO specify_revision_references
          (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
          SELECT mission_id,?3,ordinal,reference_id,metadata_json,content,sha256
          FROM specify_revision_references WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal", [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.Int(prior.to_i64()),
-            bsqlite.OwnedVal.Int(next.to_i64()),
+            sql.text(mission_id),
+            sql.int(prior.to_i64()),
+            sql.int(next.to_i64()),
         ])?
     if changed != references.len().to_i64() {
         fail .ReferenceStoreUnavailable
@@ -1710,21 +1667,21 @@ pub fn inherit_reference_rows(mut db: bsqlite.Database, mission_id: str, prior: 
 }
 
 priv fn ref_replay_preview(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     request_id: str,
     payload: str,
-) -> Option<ReferencedSave> needs { std.sys.Fs } fails { ReferenceError } {
-    let key = ref_replay_receipt(mut db, mission_id.clone(), request_id, "save", payload)?
+) -> Option<ReferencedSave> needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
+    let key = ref_replay_receipt(tx, mission_id.clone(), request_id, "save", payload)?
     let .Some(result_key) = key else {
         return .None
     }
     let number = std.text.parse_u64(result_key) catch {
         _ => fail ReferenceError.Database,
     }
-    let specification = ref_revision_tx(mut db, mission_id.clone(), number)?
-    let references = ref_load_references_tx(mut db, mission_id.clone(), number)?
-    let snapshot = ref_load_check_tx(mut db, specification.clone())?
+    let specification = ref_revision_tx(tx, mission_id.clone(), number)?
+    let references = ref_load_references_tx(tx, mission_id.clone(), number)?
+    let snapshot = ref_load_check_tx(tx, specification.clone())?
     .Some(ReferencedSave {
         specification: specification,
         references: references,
@@ -1734,7 +1691,7 @@ priv fn ref_replay_preview(
 
 /// `PUT /v1/missions/{id}/specification/referenced-revision`: capture, persist and replay.
 pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> ReferenceSaveOutcome needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
 } fails { ReferenceError } {
     if !valid_uuid(draft.request_id.clone()) || draft.expected_revision > 4294967295u64 {
         fail .InvalidRequest
@@ -1752,34 +1709,32 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
     let expected = draft.expected_revision
 
     // Replay, mission ownership, scope, strict gate and reference preflight.
-    let preflight: RefPreflight = {
-        let db = ref_open_read(path.clone()) catch {
-            _ => fail ReferenceError.ReferenceStoreUnavailable,
-        }
-        defer bsqlite.Database.close(move db)
-        let outcome = db.transaction(|mut tx: bsqlite.Database| -> RefPreflight {
-            let replay = ref_replay_preview(mut tx, mission_id.clone(), request_id.clone(), payload.clone()) catch {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail ReferenceError.ReferenceStoreUnavailable }
+    let preflight: RefPreflight = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> RefPreflight {
+            let replay = ref_replay_preview(tx, mission_id.clone(), request_id.clone(), payload.clone()) catch {
                 ReferenceError.Database => fail ReferenceError.ReferenceStoreUnavailable,
                 error => fail error,
             }
             if replay is .Some(saved) {
                 return RefPreflight { replay: .Some(saved), content: validated.clone(), locations: Map.new() }
             }
-            if !ref_mission_exists(mut tx, mission_id.clone())? {
+            if !ref_mission_exists(tx, mission_id.clone())? {
                 fail ReferenceError.MissionNotFound
             }
-            let members = ref_mission_members(mut tx, mission_id.clone())?
+            let members = ref_mission_members(tx, mission_id.clone())?
             if !ref_valid_members(members.clone()) {
                 fail .ReferenceCaptureUnavailable
             }
             let _ = ref_scope(validated.clone(), members.clone()) catch {
                 error => fail error,
             }
-            ref_writable_hint(mut tx, mission_id.clone())?
-            let locations = ref_preflight(mut tx, mission_id.clone(), expected, .Some(draft.references.clone()))?
+            ref_writable_hint(tx, mission_id.clone())?
+            let locations = ref_preflight(tx, mission_id.clone(), expected, .Some(draft.references.clone()))?
             let content = validated.clone()
             if expected != 0 && content.deliverables is .None {
-                let prior = ref_revision_tx(mut tx, mission_id.clone(), expected)?
+                let prior = ref_revision_tx(tx, mission_id.clone(), expected)?
                 content.deliverables = prior.content.deliverables
             }
             if content.deliverables is .Some(deliverables) {
@@ -1795,8 +1750,10 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
                     .Err(error) => fail ref_from_proposal(error),
                 }
             }
-            RefPreflight { replay: .None, content: content, locations: locations }
-        }) catch {
+                RefPreflight { replay: .None, content: content, locations: locations }
+            })?
+        }
+    } catch {
             ReferenceError.Database => fail ReferenceError.ReferenceCaptureUnavailable,
             ReferenceError.MissionNotFound => fail ReferenceError.MissionNotFound,
             ReferenceError.ReferenceCaptureUnavailable => fail ReferenceError.ReferenceCaptureUnavailable,
@@ -1821,8 +1778,6 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
             ReferenceError.DeliverableCycle => fail ReferenceError.DeliverableCycle,
             ReferenceError.Stale { specification } => fail ReferenceError.Stale { specification: specification },
             _ => fail ReferenceError.ReferenceCaptureUnavailable,
-        }
-        outcome
     }
     if preflight.replay is .Some(saved) {
         return ReferenceSaveOutcome { saved: saved, replayed: true }
@@ -1835,60 +1790,59 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
     ) catch {
         error => fail error,
     }
-    let db = ref_open_write(path.clone()) catch {
-        _ => fail ReferenceError.ReferenceStoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let created = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let again = ref_replay_preview(mut tx, mission_id.clone(), request_id.clone(), payload.clone()) catch {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { fail ReferenceError.ReferenceStoreUnavailable }
+    let created = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let again = ref_replay_preview(tx, mission_id.clone(), request_id.clone(), payload.clone()) catch {
             ReferenceError.Database => fail ReferenceError.ReferenceStoreUnavailable,
             error => fail error,
         }
         if again is .Some(_) {
             return false
         }
-        ref_check_expected(mut tx, mission_id.clone(), expected) catch {
+        ref_check_expected(tx, mission_id.clone(), expected) catch {
             error => fail error,
         }
         let number = expected + 1
-        let _ = ref_exec(mut tx,
+        let _ = ref_exec(tx,
             "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,?,'user',NULL,?)", [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(number.to_i64()),
-                bsqlite.OwnedVal.text(std.json.encode(captured.content.clone())),
+                sql.text(mission_id.clone()),
+                sql.int(number.to_i64()),
+                sql.text(std.json.encode(captured.content.clone())),
             ])?
         if expected == 0 {
-            let _ = ref_exec(mut tx,
+            let _ = ref_exec(tx,
                 "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)", [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.Int(number.to_i64()),
+                    sql.text(mission_id.clone()),
+                    sql.int(number.to_i64()),
                 ])?
         } else {
-            let changed = ref_exec(mut tx,
+            let changed = ref_exec(tx,
                 "UPDATE mission_delivery_gate SET spec_revision=?
                  WHERE mission_id=? AND spec_revision=? AND build_id IS NULL", [
-                    bsqlite.OwnedVal.Int(number.to_i64()),
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.Int(expected.to_i64()),
+                    sql.int(number.to_i64()),
+                    sql.text(mission_id.clone()),
+                    sql.int(expected.to_i64()),
                 ])?
             if changed != 1 {
                 fail .ReferenceStoreUnavailable
             }
         }
-        let _ = ref_exec(mut tx,
+        let _ = ref_exec(tx,
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key) VALUES(?,?,'save',?,?)", [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(payload.clone()),
-                bsqlite.OwnedVal.text("${number}"),
+                sql.text(request_id.clone()),
+                sql.text(mission_id.clone()),
+                sql.text(payload.clone()),
+                sql.text("${number}"),
             ])?
         let location_ids = captured.locations.keys()
         for project_id in location_ids.view_of() {
             let .Some(location) = captured.locations.lookup(project_id.clone()) else {
                 fail ReferenceError.ReferenceStoreUnavailable
             }
-            let rows = ref_query(mut tx, "SELECT root_path,common_dir FROM projects WHERE project_id=?", [
-                bsqlite.OwnedVal.text(project_id.clone()),
+            let rows = ref_query(tx, "SELECT root_path,common_dir FROM projects WHERE project_id=?", [
+                sql.text(project_id.clone()),
             ])?
             if rows.is_empty() {
                 fail .ReferenceStoreUnavailable
@@ -1901,16 +1855,16 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
             .Some(items) => {
                 for ordinal in 0..items.len() {
                     let item = items[ordinal].clone()
-                    let changed = ref_exec(mut tx,
+                    let changed = ref_exec(tx,
                         "INSERT INTO specify_revision_references
                          (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,?,?,?,?,?,?)", [
-                            bsqlite.OwnedVal.text(mission_id.clone()),
-                            bsqlite.OwnedVal.Int(number.to_i64()),
-                            bsqlite.OwnedVal.Int(ordinal.to_i64()),
-                            bsqlite.OwnedVal.text(item.id.clone()),
-                            bsqlite.OwnedVal.text(std.json.encode(ReferenceMetadata { id: item.id.clone(), source: item.source.clone(), purpose: item.purpose.clone(), audience_project_ids: item.audience_project_ids.clone(), version: item.version.clone() })),
-                            bsqlite.OwnedVal.text(item.text.clone()),
-                            bsqlite.OwnedVal.text(reference_digest(item.text.clone())),
+                            sql.text(mission_id.clone()),
+                            sql.int(number.to_i64()),
+                            sql.int(ordinal.to_i64()),
+                            sql.text(item.id.clone()),
+                            sql.text(std.json.encode(ReferenceMetadata { id: item.id.clone(), source: item.source.clone(), purpose: item.purpose.clone(), audience_project_ids: item.audience_project_ids.clone(), version: item.version.clone() })),
+                            sql.text(item.text.clone()),
+                            sql.text(reference_digest(item.text.clone())),
                         ])?
                     if changed != 1 {
                         fail .ReferenceStoreUnavailable
@@ -1919,24 +1873,26 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
             },
             .None => {
                 if expected != 0 {
-                    inherit_reference_rows(mut tx, mission_id.clone(), expected, number) catch {
+                    inherit_reference_rows(tx, mission_id.clone(), expected, number) catch {
                         error => fail error,
                     }
                 }
             },
         }
-        let specification = ref_revision_tx(mut tx, mission_id.clone(), number)?
-        ref_persist_check(mut tx, specification.clone(), expected, captured.check_snapshot.clone()) catch {
+        let specification = ref_revision_tx(tx, mission_id.clone(), number)?
+        ref_persist_check(tx, specification.clone(), expected, captured.check_snapshot.clone()) catch {
             error => fail error,
         }
-        let loaded = ref_load_references_tx(mut tx, mission_id.clone(), number)?
+        let loaded = ref_load_references_tx(tx, mission_id.clone(), number)?
         if captured.references is .Some(items) {
             if std.json.encode(items) != std.json.encode(loaded) {
                 fail .ReferenceStoreUnavailable
             }
         }
-        true
-    }) catch {
+                true
+            })?
+        }
+    } catch {
         ReferenceError.Database => fail ReferenceError.ReferenceStoreUnavailable,
         ReferenceError.Stale { specification } => fail ReferenceError.Stale { specification: specification },
         ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
@@ -1958,20 +1914,21 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
         _ => fail ReferenceError.ReferenceStoreUnavailable,
     }
     // Reload the committed preview from SQLite so the reply matches replay byte for byte.
-    let db2 = ref_open_read(path) catch {
-        _ => fail ReferenceError.ReferenceStoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db2)
-    let saved = db2.transaction(|mut tx: bsqlite.Database| -> ReferencedSave {
-        let specification = ref_revision_tx(mut tx, mission_id.clone(), expected + 1)?
-        let references = ref_load_references_tx(mut tx, mission_id.clone(), expected + 1)?
-        let snapshot = ref_load_check_tx(mut tx, specification.clone())?
-        ReferencedSave {
-            specification: specification,
-            references: references,
-            verification_check_snapshot: snapshot,
+    if !(std.sys.Fs.exists(path) ?? false) { fail ReferenceError.ReferenceStoreUnavailable }
+    let saved = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> ReferencedSave {
+                let specification = ref_revision_tx(tx, mission_id.clone(), expected + 1)?
+                let references = ref_load_references_tx(tx, mission_id.clone(), expected + 1)?
+                let snapshot = ref_load_check_tx(tx, specification.clone())?
+                ReferencedSave {
+                    specification: specification,
+                    references: references,
+                    verification_check_snapshot: snapshot,
+                }
+            })?
         }
-    }) catch {
+    } catch {
         ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
         ReferenceError.CheckUnavailable => fail ReferenceError.CheckUnavailable,
         _ => fail ReferenceError.ReferenceStoreUnavailable,

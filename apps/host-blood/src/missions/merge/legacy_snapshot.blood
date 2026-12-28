@@ -28,73 +28,119 @@ pub struct LegacyMergeAttempt {
     pub text: str,
 }
 
+@derive(sql.Row)
+priv struct LegacySnapshotRow {
+    pub phase: str,
+    pub review_id: Option<str>,
+    pub build_id: str,
+    pub operation_id: str,
+    pub state: str,
+    pub operation_review_id: str,
+    pub input_json: str,
+}
+
+@derive(sql.Row)
+priv struct LegacyAttemptRow {
+    pub attempt_id: str,
+    pub previous_attempt_id: Option<str>,
+    pub state: str,
+    pub text: str,
+}
+
+@derive(sql.Row)
+priv struct AdvisoryRow {
+    pub result: str,
+}
+
+@derive(sql.Row)
+priv struct LegacyReceiptRow {
+    pub merged_commit: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LegacyStepRow {
+    pub state: str,
+    pub error_code: Option<str>,
+}
+
 /// Read the inherited Merge journal through one stored snapshot. Native
 /// Blood merge state remains the route's source until a legacy operation
 /// exists for the active Build and review.
 pub fn read_legacy_merge_snapshot(
     path: str, mission: str,
 ) -> Option<LegacyMergeSnapshot> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
-    let db = maj_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    db.transaction(|mut tx: bsqlite.Database| -> Option<LegacyMergeSnapshot> {
-        legacy_merge_snapshot(mut tx, mission)?
-    }) catch { _ => fail .Unavailable }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<LegacyMergeSnapshot> {
+                legacy_merge_snapshot(tx, mission.clone())?
+            })?
+        }
+    } catch { _ => fail .Unavailable }
 }
 
 priv fn legacy_merge_snapshot(
-    mut tx: bsqlite.Database, mission: str,
-) -> Option<LegacyMergeSnapshot> needs { std.sys.Fs } fails { bsqlite.Error, MergeAssessmentJournalError } {
-    let installed = tx.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_merge_operations'")?
-    if installed.is_empty() { return .None }
-    let rows = tx.query_params(
-        "SELECT s.phase,s.review_id,s.build_id,o.operation_id,o.state,o.review_id,r.input_json
+    tx: sql.Tx, mission: str,
+) -> Option<LegacyMergeSnapshot> needs { std.sys.Fs, sql.Db } fails { sql.Error, MergeAssessmentJournalError } {
+    let installed = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_merge_operations'",
+    )?
+    if installed is .None { return .None }
+    let rows = tx.query_as<LegacySnapshotRow>(
+        sql"SELECT s.phase AS phase,s.review_id AS review_id,s.build_id AS build_id,
+                o.operation_id AS operation_id,o.state AS state,o.review_id AS operation_review_id,
+                r.input_json AS input_json
          FROM mission_delivery_gate g JOIN lifecycle_state s USING(build_id)
          JOIN mission_merge_operations o ON o.build_id=s.build_id
          JOIN lifecycle_reviews r ON r.review_id=o.review_id AND r.build_id=s.build_id
-         WHERE g.mission_id=?1 AND (s.review_id IS NULL OR s.review_id=o.review_id)
+         WHERE g.mission_id=${mission.clone()} AND (s.review_id IS NULL OR s.review_id=o.review_id)
          ORDER BY o.seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(mission)],
     )?
     if rows.is_empty() { return .None }
-    let phase = maj_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let current = maj_optional_text(rows, 0u64, 1u64)
-    let build = maj_text(rows, 0u64, 2u64) ?? fail .Unavailable
-    let operation = maj_text(rows, 0u64, 3u64) ?? fail .Unavailable
-    let state = maj_text(rows, 0u64, 4u64) ?? fail .Unavailable
-    let review = maj_text(rows, 0u64, 5u64) ?? fail .Unavailable
-    let raw = maj_text(rows, 0u64, 6u64) ?? fail .Unavailable
+    let row = rows[0u64]
+    let phase = row.phase.clone()
+    let current = row.review_id.clone()
+    let build = row.build_id.clone()
+    let operation = row.operation_id.clone()
+    let state = row.state.clone()
+    let review = row.operation_review_id.clone()
+    let raw = row.input_json.clone()
     let input = std.json.decode<host_blood.missions.MergeReviewInput>(raw) ?? fail .Unavailable
     let projects: Vec<LegacyMergeProject> = []
     for pin in input.projects.view_of() {
-        projects.push(legacy_merge_project(mut tx, build, review, pin.project_id)?)
+        projects.push(legacy_merge_project(tx, build.clone(), review.clone(), pin.project_id.clone())?)
     }
     let body = LegacyMergeSnapshot {
         state: if phase == "done" { "done" } else if phase != "in_review" { "waiting" }
             else if state == "recovering" { "running" } else { state.clone() },
         review_id: current, operation_id: operation.clone(), projects,
     }
-    let assessment = tx.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assessment_advisories'")?
-    if assessment.is_empty() { return .Some(body) }
-    let attempts = tx.query_params(
-        "SELECT a.id,a.previous,a.state,a.partial FROM assessment_attempts a
-         JOIN assessment_sessions s ON s.id=a.session WHERE s.parent=?1 AND s.kind='merge' ORDER BY a.rowid",
-        [bsqlite.OwnedVal.text(operation)],
+    let assessment = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assessment_advisories'",
     )?
-    for i in 0..attempts.len() {
+    if assessment is .None { return .Some(body) }
+    let attempts = tx.query_as<LegacyAttemptRow>(
+        sql"SELECT a.id AS attempt_id,a.previous AS previous_attempt_id,a.state AS state,a.partial AS text
+         FROM assessment_attempts a
+         JOIN assessment_sessions s ON s.id=a.session WHERE s.parent=${operation.clone()} AND s.kind='merge' ORDER BY a.rowid",
+    )?
+    for row in attempts.view_of() {
         body.assessment_attempts.push(LegacyMergeAttempt {
-            attempt_id: maj_text(attempts, i, 0u64) ?? fail .Unavailable,
-            previous_attempt_id: maj_optional_text(attempts, i, 1u64),
-            state: maj_text(attempts, i, 2u64) ?? fail .Unavailable,
-            text: maj_text(attempts, i, 3u64) ?? fail .Unavailable,
+            attempt_id: row.attempt_id.clone(),
+            previous_attempt_id: row.previous_attempt_id.clone(),
+            state: row.state.clone(),
+            text: row.text.clone(),
         })
     }
-    let current_park = host_blood.missions.merge_assessment_current(mut tx, operation, true) catch {
+    let current_park = host_blood.missions.merge_assessment_current_sql(tx, operation.clone(), true) catch {
         error => fail maj_owner_error(error),
     }
     if current_park {
-        let advisory = tx.query_params("SELECT result FROM assessment_advisories WHERE parent=?1", [bsqlite.OwnedVal.text(operation)])?
-        if !advisory.is_empty() {
-            let raw_advice = maj_text(advisory, 0u64, 0u64) ?? fail .Unavailable
+        let advisory = tx.query_opt<AdvisoryRow>(
+            sql"SELECT result AS result FROM assessment_advisories WHERE parent=${operation.clone()}",
+        )?
+        if advisory is .Some(value) {
+            let raw_advice = value.result
             body.assessment_advice = .Some(std.json.decode<std.json.Value>(raw_advice) ?? fail .Unavailable)
         }
     }
@@ -102,24 +148,34 @@ priv fn legacy_merge_snapshot(
 }
 
 priv fn legacy_merge_project(
-    mut tx: bsqlite.Database, build: str, review: str, project: str,
-) -> LegacyMergeProject needs { std.sys.Fs } fails { bsqlite.Error, MergeAssessmentJournalError } {
-    let receipts = tx.query_params(
-        "SELECT merged_commit FROM lifecycle_merged_projects WHERE build_id=?1 AND project_id=?2",
-        [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(project)],
+    tx: sql.Tx, build: str, review: str, project: str,
+) -> LegacyMergeProject needs { std.sys.Fs, sql.Db } fails { sql.Error, MergeAssessmentJournalError } {
+    let receipts = tx.query_opt<LegacyReceiptRow>(
+        sql"SELECT merged_commit AS merged_commit FROM lifecycle_merged_projects
+         WHERE build_id=${build.clone()} AND project_id=${project.clone()}",
     )?
-    let merged = maj_optional_text(receipts, 0u64, 0u64)
-    let step = tx.query_params(
-        "SELECT s.state,s.error_code FROM mission_merge_steps s JOIN mission_merge_operations o USING(operation_id)
-         WHERE o.review_id=?1 AND s.project_id=?2 ORDER BY s.seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(review), bsqlite.OwnedVal.text(project)],
+    let merged: Option<str> = match receipts {
+        .Some(value) => value.merged_commit,
+        .None => Option.None,
+    }
+    let step = tx.query_opt<LegacyStepRow>(
+        sql"SELECT s.state AS state,s.error_code AS error_code
+         FROM mission_merge_steps s JOIN mission_merge_operations o USING(operation_id)
+         WHERE o.review_id=${review.clone()} AND s.project_id=${project.clone()} ORDER BY s.seq DESC LIMIT 1",
     )?
-    let state = maj_text(step, 0u64, 0u64) ?? ""
+    let state = match step {
+        .Some(value) => value.state,
+        .None => "".clone(),
+    }
+    let error_code: Option<str> = match step {
+        .Some(value) => value.error_code,
+        .None => .None,
+    }
     let (project_state, error): (str, Option<str>) = if merged.is_some() { ("merged", .None) } else {
         match state {
             "merging" | "repairing" => ("merging", .None),
-            "conflict" => ("conflict", maj_optional_text(step, 0u64, 1u64)),
-            "failed" | "uncertain" => ("needs_attention", maj_optional_text(step, 0u64, 1u64)),
+            "conflict" => ("conflict", error_code.clone()),
+            "failed" | "uncertain" => ("needs_attention", error_code.clone()),
             _ => ("pending", .None),
         }
     }

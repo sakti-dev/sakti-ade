@@ -407,8 +407,14 @@ priv fn multi_finish_worker(claim: host_blood.missions.work_slices.Claim, outcom
 }
 
 priv fn multi_worker_ready(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
-    defer bsqlite.Database.close(move db)
-    let queued = db.query("SELECT 1 FROM blood_multi_slices WHERE state='queued' LIMIT 1") ?? return false
-    !queued.is_empty()
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let queued = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<i64>(
+                "SELECT 1 FROM blood_multi_slices WHERE state='queued' LIMIT 1",
+                [],
+            )?
+        }
+    } catch { _ => return false }
+    queued is .Some(_)
 }

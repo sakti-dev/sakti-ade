@@ -273,40 +273,35 @@ priv fn ck_valid_run(run: CoordinationRun) -> bool {
         && run.generation <= std.i64.MAX.to_u64()
 }
 
-priv fn ck_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+@derive(sql.Row)
+priv struct CkLiveRow {
+    pub base_commit: Option<str>,
 }
 
-priv fn ck_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0i64 { return .None }
-    .Some(value.to_u64())
+@derive(sql.Row)
+priv struct CkControlRow {
+    pub build_id: Option<str>,
+    pub slice_id: Option<str>,
+    pub mission_id: Option<str>,
+    pub intent: Option<str>,
+    pub generation: Option<i64>,
 }
 
-priv fn ck_optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
-    }
+@derive(sql.Row)
+priv struct CkTakeoverRow {
+    pub base_commit: Option<str>,
 }
 
-priv fn ck_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return false,
+priv fn ck_table_exists(name: str) -> bool needs { sql.Db } {
+    let count = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+            [sql.text(name)],
+        )?
+    } catch {
+        _ => return false,
     }
-    if rows.is_empty() { return false }
-    match ck_u64_cell(rows, 0, 0) {
-        .Some(count) => count > 0u64,
-        .None => false,
-    }
+    count > 0i64
 }
 
 /// Read the exact live Worker claim. The canonical tables are the authority:
@@ -317,65 +312,66 @@ priv fn ck_live_authority(db_path: str, run: CoordinationRun) -> Result<ck_Autho
     std.sys.Fs, std.sys.Clock,
 } {
     if !ck_valid_run(run.clone()) { return .Err(.StaleAttempt) }
-    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
-        _ => return .Err(.Failed),
-    }
-    defer bsqlite.Database.close(move db)
-    let rows = match try db.query_params(
-        "SELECT s.base_commit FROM blood_multi_builds b
-         JOIN blood_multi_slices s ON s.build_id=b.build_id
-         JOIN blood_multi_attempts a ON a.attempt_id=?
-           AND a.build_id=b.build_id AND a.slice_id=s.slice_id
-         WHERE b.build_id=? AND b.mission_id=?
-           AND s.slice_id=? AND s.project_id=?
-           AND s.attempt_id=? AND s.state='running'
-           AND coalesce(s.error_code,'')!='slice_retired'
-           AND a.state='active'",
-        [
-            bsqlite.OwnedVal.text(run.attempt_id.clone()),
-            bsqlite.OwnedVal.text(run.build_id.clone()),
-            bsqlite.OwnedVal.text(run.mission_id.clone()),
-            bsqlite.OwnedVal.text(run.slice_id.clone()),
-            bsqlite.OwnedVal.text(run.project_id.clone()),
-            bsqlite.OwnedVal.text(run.attempt_id.clone()),
-        ],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return .Err(.Failed),
-    }
-    if rows.is_empty() { return .Err(.StaleAttempt) }
-    let .Some(base) = ck_text_cell(rows, 0, 0) else { return .Err(.StaleAttempt) }
-    if !ck_full_oid(base) { return .Err(.Failed) }
-    if ck_table_exists(mut db, "blood_multi_worker_control") {
-        let controls = match try db.query_params(
-            "SELECT build_id,slice_id,mission_id,intent,generation
-             FROM blood_multi_worker_control WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(run.attempt_id.clone())],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.Failed),
-        }
-        if controls.is_empty() {
-            if run.generation != 0u64 { return .Err(.StaleAttempt) }
-        } else {
-            let .Some(cbuild) = ck_text_cell(controls, 0, 0) else { return .Err(.StaleAttempt) }
-            let .Some(cslice) = ck_text_cell(controls, 0, 1) else { return .Err(.StaleAttempt) }
-            let .Some(cmission) = ck_text_cell(controls, 0, 2) else { return .Err(.StaleAttempt) }
-            let .Some(generation) = ck_u64_cell(controls, 0, 4) else { return .Err(.StaleAttempt) }
-            if cbuild != run.build_id || cslice != run.slice_id
-                || cmission != run.mission_id || generation != run.generation
-            {
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Failed) }
+    let opened = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            let found = sql.query_opt<CkLiveRow>(
+                "SELECT s.base_commit AS base_commit FROM blood_multi_builds b
+                 JOIN blood_multi_slices s ON s.build_id=b.build_id
+                 JOIN blood_multi_attempts a ON a.attempt_id=?
+                   AND a.build_id=b.build_id AND a.slice_id=s.slice_id
+                 WHERE b.build_id=? AND b.mission_id=?
+                   AND s.slice_id=? AND s.project_id=?
+                   AND s.attempt_id=? AND s.state='running'
+                   AND coalesce(s.error_code,'')!='slice_retired'
+                   AND a.state='active'",
+                [
+                    sql.text(run.attempt_id.clone()),
+                    sql.text(run.build_id.clone()),
+                    sql.text(run.mission_id.clone()),
+                    sql.text(run.slice_id.clone()),
+                    sql.text(run.project_id.clone()),
+                    sql.text(run.attempt_id.clone()),
+                ],
+            )?
+            let .Some(row) = found else { return .Err(.StaleAttempt) }
+            let .Some(base) = row.base_commit else { return .Err(.StaleAttempt) }
+            if !ck_full_oid(base.clone()) { return .Err(.Failed) }
+            if ck_table_exists("blood_multi_worker_control") {
+                let controls = sql.query_opt<CkControlRow>(
+                    "SELECT build_id AS build_id, slice_id AS slice_id, mission_id AS mission_id,
+                            intent AS intent, generation AS generation
+                     FROM blood_multi_worker_control WHERE attempt_id=?",
+                    [sql.text(run.attempt_id.clone())],
+                )?
+                match controls {
+                    .None => if run.generation != 0u64 { return .Err(.StaleAttempt) },
+                    .Some(control) => {
+                        let .Some(cbuild) = control.build_id.clone() else { return .Err(.StaleAttempt) }
+                        let .Some(cslice) = control.slice_id.clone() else { return .Err(.StaleAttempt) }
+                        let .Some(cmission) = control.mission_id.clone() else { return .Err(.StaleAttempt) }
+                        let .Some(generation_raw) = control.generation else { return .Err(.StaleAttempt) }
+                        if generation_raw < 0i64 { return .Err(.StaleAttempt) }
+                        let generation = generation_raw.to_u64()
+                        if cbuild != run.build_id || cslice != run.slice_id
+                            || cmission != run.mission_id || generation != run.generation
+                        {
+                            return .Err(.StaleAttempt)
+                        }
+                        if control.intent is .Some(_) {
+                            return .Err(.StaleAttempt)
+                        }
+                    },
+                }
+            } else if run.generation != 0u64 {
                 return .Err(.StaleAttempt)
             }
-            match ck_optional_text_cell(controls, 0, 3) {
-                .Some(_) => return .Err(.StaleAttempt),
-                .None => (),
-            }
+            .Ok(ck_Authority { base: base })
         }
-    } else if run.generation != 0u64 {
-        return .Err(.StaleAttempt)
+    } catch {
+        _ => return .Err(.Failed),
     }
-    .Ok(ck_Authority { base: base })
+    opened
 }
 
 priv struct ck_CheckoutView {
@@ -397,30 +393,41 @@ priv fn ck_takeover_authority(
         .Err(_) => return .Err(.StaleAttempt),
     }
     if grant.build_id != run.build_id { return .Err(.StaleAttempt) }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return .Err(.Failed)
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT s.base_commit FROM blood_work_slice_takeovers t
-         JOIN blood_multi_builds b ON b.build_id=t.build_id
-         JOIN blood_multi_slices s ON s.build_id=t.build_id AND s.slice_id=t.slice_id
-         JOIN blood_multi_attempts a ON a.attempt_id=t.attempt_id AND a.build_id=t.build_id AND a.slice_id=t.slice_id
-         JOIN blood_multi_worker_control c ON c.attempt_id=t.attempt_id
-           AND c.build_id=t.build_id AND c.slice_id=t.slice_id AND c.mission_id=b.mission_id
-         WHERE b.mission_id=? AND t.build_id=? AND t.slice_id=? AND t.project_id=? AND t.attempt_id=?
-           AND t.owner_kind='leader' AND t.state='active' AND t.fenced_version=?
-           AND t.fenced_version=t.prior_version+1 AND c.generation=t.fenced_version AND c.intent IS NULL
-           AND s.attempt_id=t.attempt_id AND s.project_id=t.project_id
-           AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
-           AND a.state!='active'",
-        [
-            bsqlite.OwnedVal.text(run.mission_id), bsqlite.OwnedVal.text(run.build_id),
-            bsqlite.OwnedVal.text(run.slice_id), bsqlite.OwnedVal.text(run.project_id),
-            bsqlite.OwnedVal.text(run.attempt_id), bsqlite.OwnedVal.Int(run.generation.to_i64()),
-        ],
-    ) ?? return .Err(.Failed)
-    let .Some(base) = ck_text_cell(rows, 0, 0) else { return .Err(.StaleAttempt) }
-    if !ck_full_oid(base) { return .Err(.Failed) }
-    .Ok(ck_Authority { base })
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err(.Failed) }
+    let revision = run.generation.to_i64()
+    let opened = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let row = sql.query_opt<CkTakeoverRow>(
+                "SELECT s.base_commit AS base_commit FROM blood_work_slice_takeovers t
+                 JOIN blood_multi_builds b ON b.build_id=t.build_id
+                 JOIN blood_multi_slices s ON s.build_id=t.build_id AND s.slice_id=t.slice_id
+                 JOIN blood_multi_attempts a ON a.attempt_id=t.attempt_id AND a.build_id=t.build_id AND a.slice_id=t.slice_id
+                 JOIN blood_multi_worker_control c ON c.attempt_id=t.attempt_id
+                   AND c.build_id=t.build_id AND c.slice_id=t.slice_id AND c.mission_id=b.mission_id
+                 WHERE b.mission_id=? AND t.build_id=? AND t.slice_id=? AND t.project_id=? AND t.attempt_id=?
+                   AND t.owner_kind='leader' AND t.state='active' AND t.fenced_version=?
+                   AND t.fenced_version=t.prior_version+1 AND c.generation=t.fenced_version AND c.intent IS NULL
+                   AND s.attempt_id=t.attempt_id AND s.project_id=t.project_id
+                   AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
+                   AND a.state!='active'",
+                [
+                    sql.text(run.mission_id.clone()),
+                    sql.text(run.build_id.clone()),
+                    sql.text(run.slice_id.clone()),
+                    sql.text(run.project_id.clone()),
+                    sql.text(run.attempt_id.clone()),
+                    sql.int(revision),
+                ],
+            )?
+            let .Some(found) = row else { return .Err(.StaleAttempt) }
+            let .Some(base) = found.base_commit else { return .Err(.StaleAttempt) }
+            if !ck_full_oid(base.clone()) { return .Err(.Failed) }
+            .Ok(ck_Authority { base: base })
+        }
+    } catch {
+        _ => return .Err(.Failed),
+    }
+    opened
 }
 
 priv fn ck_lstat_id(path: str) -> Option<(str, bool)> needs { std.sys.Fs } {

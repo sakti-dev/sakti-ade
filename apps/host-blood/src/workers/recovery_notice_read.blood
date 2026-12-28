@@ -28,28 +28,51 @@ pub struct WorkerRecoveryResult {
     pub assessment_attempts: Vec<WorkerRecoveryAssessmentAttempt> = [],
 }
 
-priv const WRR_GRAPH_STATE_SQL: str =
-    "SELECT b.build_id,g.graph
-     FROM mission_approvals a LEFT JOIN build_authorizations b USING(mission_id)
-     LEFT JOIN slice_generations g USING(build_id) WHERE a.mission_id=?1"
+@derive(sql.Row)
+priv struct WrrAttemptRow {
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub base_commit: str,
+    pub branch: str,
+}
 
-priv const WRR_ATTEMPTS_SQL: str =
-    "SELECT slice_id,project_id,state,attempt_id,base_commit,branch,error_code,directory_id
-     FROM slice_attempts WHERE build_id=?1"
+@derive(sql.Row)
+priv struct WrrRoundRow {
+    pub round: i64,
+}
 
-priv const WRR_ATTEMPT_EXISTS_SQL: str =
-    "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts
-     WHERE build_id=?1 AND slice_id=?2 AND project_id=?3 AND attempt_id=?4)"
+@derive(sql.Row)
+priv struct WrrReworkRow {
+    pub round: i64,
+    pub graph_json: str,
+}
 
-priv const WRR_NOTICE_ROW_SQL: str =
-    "SELECT notice_id,state,
-            CASE WHEN length(CAST(advice_json AS BLOB))<=32768 THEN advice_json END
-     FROM worker_recovery_notices WHERE attempt_id=?1"
+@derive(sql.Row)
+priv struct WrrMemberRow {
+    pub project_id: str,
+}
 
-priv const WRR_HISTORY_ROWS_SQL: str =
-    "SELECT a.id,a.previous,a.state,a.partial FROM assessment_attempts a
-     JOIN assessment_sessions s ON s.id=a.session
-     WHERE s.parent=?1 ORDER BY a.rowid"
+@derive(sql.Row)
+priv struct WrrHistoryRow {
+    pub id: str,
+    pub previous: Option<str>,
+    pub state: str,
+    pub partial: str,
+}
+
+@derive(sql.Row)
+priv struct WrrGateRow {
+    pub build_id: Option<str>,
+    pub graph: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct WrrNoticeRow {
+    pub notice_id: str,
+    pub state: str,
+    pub advice_raw: Option<str>,
+}
 
 priv struct WrrAttempt {
     pub project_id: str,
@@ -67,41 +90,38 @@ priv enum WrrLookup {
     Found(WrrTarget),
 }
 
-priv fn wrr_table_exists(mut db: bsqlite.Database, name: str) -> bool needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view') AND name=?1",
-        [bsqlite.OwnedVal.text(name.clone())],
+priv fn wrr_table_exists(tx: sql.Tx, name: str) -> bool needs {
+    sql.Db,
+} fails { sql.Error } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view') AND name=${name.clone()}",
     )?
-    !rows.is_empty() && rn_i64(rows, 0u64, 0u64) != .Some(0i64)
-}
-
-priv fn wrr_flag(rows: bsqlite.RowSet) -> bool {
-    rn_i64(rows, 0u64, 0u64) == .Some(1i64)
+    count != 0i64
 }
 
 /// Rebuild only the accepted Work Slice declarations needed by the read
 /// fence. The graph and every persisted attempt reservation must match the
 /// Rust `lookup_sqlx` validation before a slice or attempt is trusted.
 priv fn wrr_lookup(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
     build: str,
     graph_raw: Option<str>,
     slice_id: str,
-) -> WrrLookup needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = tx.query_params(
-        WRR_ATTEMPTS_SQL,
-        [bsqlite.OwnedVal.text(build.clone())],
+) -> WrrLookup needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<WrrAttemptRow>(
+        sql"SELECT slice_id AS slice_id, project_id AS project_id, state AS state,
+                attempt_id AS attempt_id, base_commit AS base_commit, branch AS branch,
+                error_code AS error_code, directory_id AS directory_id
+            FROM slice_attempts WHERE build_id=${build.clone()}",
     )?
     let attempts = Map.new<str, WrrAttempt>()
-    for ordinal in 0..rows.len() {
-        let sid = rn_text(rows, ordinal, 0u64) ?? return .Invalid
-        let pid = rn_text(rows, ordinal, 1u64) ?? return .Invalid
-        let aid = rn_text(rows, ordinal, 3u64) ?? return .Invalid
-        let base = rn_text(rows, ordinal, 4u64) ?? return .Invalid
-        let branch = rn_text(rows, ordinal, 5u64) ?? return .Invalid
+    for row in rows.view_of() {
+        let sid = row.slice_id.clone()
+        let pid = row.project_id.clone()
+        let aid = row.attempt_id.clone()
+        let base = row.base_commit.clone()
+        let branch = row.branch.clone()
         if !rn_canonical_uuid(aid.clone()) || !rn_oid(base.clone()) {
             return .Invalid
         }
@@ -129,28 +149,27 @@ priv fn wrr_lookup(
             for item in graph.slices.view_of() {
                 slices.push(item.clone())
             }
-            if wrr_table_exists(mut tx, "lifecycle_state")? {
-                let last_rows = tx.query_params(
-                    "SELECT round FROM lifecycle_state WHERE build_id=?1",
-                    [bsqlite.OwnedVal.text(build.clone())],
+            if wrr_table_exists(tx, "lifecycle_state")? {
+                let last_row = tx.query_opt<WrrRoundRow>(
+                    sql"SELECT round AS round FROM lifecycle_state WHERE build_id=${build.clone()}",
                 )?
                 let last: u64 = 1u64
-                if !last_rows.is_empty() {
-                    let value = rn_i64(last_rows, 0u64, 0u64) ?? return .Invalid
+                if last_row is .Some(row) {
+                    let value = row.round
                     if value < 0i64 || value > 4294967295i64 {
                         return .Invalid
                     }
                     last = value.to_u64()
                 }
                 let round: u64 = 1u64
-                if wrr_table_exists(mut tx, "lifecycle_rework")? {
-                    let patches = tx.query_params(
-                        "SELECT round,graph_json FROM lifecycle_rework WHERE build_id=?1 ORDER BY round",
-                        [bsqlite.OwnedVal.text(build.clone())],
+                if wrr_table_exists(tx, "lifecycle_rework")? {
+                    let patches = tx.query_as<WrrReworkRow>(
+                        sql"SELECT round AS round, graph_json AS graph_json FROM lifecycle_rework
+                            WHERE build_id=${build.clone()} ORDER BY round",
                     )?
-                    for ordinal in 0..patches.len() {
-                        let recorded = rn_i64(patches, ordinal, 0u64) ?? return .Invalid
-                        let raw_patch = rn_text(patches, ordinal, 1u64) ?? return .Invalid
+                    for patch in patches.view_of() {
+                        let recorded = patch.round
+                        let raw_patch = patch.graph_json.clone()
                         if recorded < 0i64 {
                             return .Invalid
                         }
@@ -181,13 +200,12 @@ priv fn wrr_lookup(
                     return .Invalid
                 }
                 let members = Set.new<str>()
-                if wrr_table_exists(mut tx, "build_members")? {
-                    let member_rows = tx.query_params(
-                        "SELECT project_id FROM build_members WHERE build_id=?1",
-                        [bsqlite.OwnedVal.text(build.clone())],
+                if wrr_table_exists(tx, "build_members")? {
+                    let member_rows = tx.query_as<WrrMemberRow>(
+                        sql"SELECT project_id AS project_id FROM build_members WHERE build_id=${build.clone()}",
                     )?
-                    for ordinal in 0..member_rows.len() {
-                        let pid = rn_text(member_rows, ordinal, 0u64) ?? return .Invalid
+                    for member in member_rows.view_of() {
+                        let pid = member.project_id.clone()
                         let _ = members.insert(pid)
                     }
                 }
@@ -237,24 +255,26 @@ priv fn wrr_lookup(
 }
 
 priv fn wrr_history(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     parent: str,
 ) -> Option<Vec<WorkerRecoveryAssessmentAttempt>> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    if !wrr_table_exists(mut tx, "assessment_attempts")? {
+    sql.Db,
+} fails { sql.Error } {
+    if !wrr_table_exists(tx, "assessment_attempts")? {
         return .Some([])
     }
-    let rows = tx.query_params(
-        WRR_HISTORY_ROWS_SQL,
-        [bsqlite.OwnedVal.text(parent)],
+    let rows = tx.query_as<WrrHistoryRow>(
+        sql"SELECT a.id AS id, a.previous AS previous, a.state AS state, a.partial AS partial
+            FROM assessment_attempts a
+            JOIN assessment_sessions s ON s.id=a.session
+            WHERE s.parent=${parent.clone()} ORDER BY a.rowid",
     )?
     let out: Vec<WorkerRecoveryAssessmentAttempt> = []
-    for ordinal in 0..rows.len() {
-        let attempt_id = rn_text(rows, ordinal, 0u64) ?? return .None
-        let previous_attempt_id = rn_optional_text(rows, ordinal, 1u64)
-        let state = rn_text(rows, ordinal, 2u64) ?? return .None
-        let text = rn_text(rows, ordinal, 3u64) ?? return .None
+    for row in rows.view_of() {
+        let attempt_id = row.id.clone()
+        let previous_attempt_id = row.previous.clone()
+        let state = row.state.clone()
+        let text = row.partial.clone()
         out.push(WorkerRecoveryAssessmentAttempt {
             attempt_id: attempt_id,
             previous_attempt_id: previous_attempt_id,
@@ -286,99 +306,99 @@ pub fn worker_recovery_read(
     if stat.kind != .File {
         fail WorkerRecoveryReadError.StoreUnavailable
     }
-    let db = host_blood.missions.integration.open_delivery(path, false) catch {
-        _ => fail WorkerRecoveryReadError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction(|mut tx: bsqlite.Database| -> WorkerRecoveryResult {
-        let gate = tx.query_params(
-            WRR_GRAPH_STATE_SQL,
-            [bsqlite.OwnedVal.text(mission.clone())],
-        )?
-        if gate.is_empty() {
-            fail WorkerRecoveryReadError.Mission
-        }
-        let .Some(build) = rn_optional_text(gate, 0u64, 0u64) else {
-            fail WorkerRecoveryReadError.Slice
-        }
-        let graph_raw = rn_optional_text(gate, 0u64, 1u64)
-        let lookup = wrr_lookup(
-            mut tx,
-            mission.clone(),
-            build.clone(),
-            graph_raw,
-            slice_id.clone(),
-        )?
-        let target = match lookup {
-            .Invalid => fail WorkerRecoveryReadError.StoreUnavailable,
-            .MissingSlice => fail WorkerRecoveryReadError.Slice,
-            .Found(target) => target,
-        }
-        let is_current = match target.attempt_id.clone() {
-            .Some(value) => value == attempt_id,
-            .None => false,
-        }
-        if !is_current {
-            let exists = tx.query_params(
-                WRR_ATTEMPT_EXISTS_SQL,
-                [
-                    bsqlite.OwnedVal.text(build.clone()),
-                    bsqlite.OwnedVal.text(slice_id.clone()),
-                    bsqlite.OwnedVal.text(target.project_id.clone()),
-                    bsqlite.OwnedVal.text(attempt_id.clone()),
-                ],
-            )?
-            if !wrr_flag(exists) {
-                fail WorkerRecoveryReadError.Attempt
-            }
-        }
-        let rows = tx.query_params(
-            WRR_NOTICE_ROW_SQL,
-            [bsqlite.OwnedVal.text(attempt_id.clone())],
-        )?
-        let result = WorkerRecoveryResult {
-            attempt_id: attempt_id.clone(),
-            state: "none".clone(),
-            advice: .None,
-            assessment_attempts: [],
-        }
-        if rows.is_empty() {
-            return result
-        }
-        let notice_id = rn_text(rows, 0u64, 0u64) ?? fail WorkerRecoveryReadError.StoreUnavailable
-        let stored_state = rn_text(rows, 0u64, 1u64) ?? fail WorkerRecoveryReadError.StoreUnavailable
-        let raw_advice = rn_optional_text(rows, 0u64, 2u64)
-        let .Some(history) = wrr_history(mut tx, notice_id.clone())? else {
-            fail WorkerRecoveryReadError.StoreUnavailable
-        }
-        result.assessment_attempts = history
-        if stored_state == "unavailable" {
-            result.state = "unavailable".clone()
-        } else if stored_state == "stale" {
-            result.state = "stale".clone()
-        } else {
-            let current = rn_current(mut tx, notice_id.clone())?
-            if current.is_none() {
-                result.state = "stale".clone()
-            } else if stored_state == "queued" {
-                result.state = "queued".clone()
-            } else if stored_state == "dispatching" {
-                result.state = "dispatching".clone()
-            } else if stored_state == "ready" {
-                let .Some(raw) = raw_advice else {
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> WorkerRecoveryResult {
+                let gate_rows = tx.query_as<WrrGateRow>(
+                    sql"SELECT b.build_id AS build_id, g.graph AS graph
+                        FROM mission_approvals a LEFT JOIN build_authorizations b USING(mission_id)
+                        LEFT JOIN slice_generations g USING(build_id)
+                        WHERE a.mission_id=${mission.clone()}",
+                )?
+                let .Some(gate_row) = gate_rows.get_cloned(0u64) else {
+                    fail WorkerRecoveryReadError.Mission
+                }
+                let .Some(build) = gate_row.build_id.clone() else {
+                    fail WorkerRecoveryReadError.Slice
+                }
+                let graph_raw = gate_row.graph.clone()
+                let lookup = wrr_lookup(
+                    tx,
+                    mission.clone(),
+                    build.clone(),
+                    graph_raw,
+                    slice_id.clone(),
+                )?
+                let target = match lookup {
+                    .Invalid => fail WorkerRecoveryReadError.StoreUnavailable,
+                    .MissingSlice => fail WorkerRecoveryReadError.Slice,
+                    .Found(target) => target,
+                }
+                let is_current = match target.attempt_id.clone() {
+                    .Some(value) => value == attempt_id,
+                    .None => false,
+                }
+                if !is_current {
+                    let exists = tx.scalar_opt<i64>(
+                        sql"SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts
+                            WHERE build_id=${build.clone()} AND slice_id=${slice_id.clone()}
+                              AND project_id=${target.project_id.clone()} AND attempt_id=${attempt_id.clone()})",
+                    )?
+                    if exists != .Some(1i64) {
+                        fail WorkerRecoveryReadError.Attempt
+                    }
+                }
+                let row = tx.query_opt<WrrNoticeRow>(
+                    sql"SELECT notice_id AS notice_id, state AS state,
+                            CASE WHEN length(CAST(advice_json AS BLOB))<=32768 THEN advice_json END AS advice_raw
+                        FROM worker_recovery_notices WHERE attempt_id=${attempt_id.clone()}",
+                )?
+                let result = WorkerRecoveryResult {
+                    attempt_id: attempt_id.clone(),
+                    state: "none".clone(),
+                    advice: .None,
+                    assessment_attempts: [],
+                }
+                let .Some(notice_row) = row else {
+                    return result
+                }
+                let notice_id = notice_row.notice_id.clone()
+                let stored_state = notice_row.state.clone()
+                let raw_advice = notice_row.advice_raw.clone()
+                let history_opt = wrr_history(tx, notice_id.clone())?
+                let .Some(history) = history_opt else {
                     fail WorkerRecoveryReadError.StoreUnavailable
                 }
-                let .Some(advice) = host_blood.toolkits.codemode.parse_worker_assessment_advice(raw) else {
-                    fail WorkerRecoveryReadError.StoreUnavailable
+                result.assessment_attempts = history
+                if stored_state == "unavailable" {
+                    result.state = "unavailable".clone()
+                } else if stored_state == "stale" {
+                    result.state = "stale".clone()
+                } else {
+                    let current = rn_current(tx, notice_id.clone())?
+                    if current.is_none() {
+                        result.state = "stale".clone()
+                    } else if stored_state == "queued" {
+                        result.state = "queued".clone()
+                    } else if stored_state == "dispatching" {
+                        result.state = "dispatching".clone()
+                    } else if stored_state == "ready" {
+                        let .Some(raw) = raw_advice else {
+                            fail WorkerRecoveryReadError.StoreUnavailable
+                        }
+                        let .Some(advice) = host_blood.toolkits.codemode.parse_worker_assessment_advice(raw) else {
+                            fail WorkerRecoveryReadError.StoreUnavailable
+                        }
+                        result.advice = .Some(advice)
+                        result.state = "ready".clone()
+                    } else {
+                        fail WorkerRecoveryReadError.StoreUnavailable
+                    }
                 }
-                result.advice = .Some(advice)
-                result.state = "ready".clone()
-            } else {
-                fail WorkerRecoveryReadError.StoreUnavailable
-            }
+                result
+            })?
         }
-        result
-    }) catch {
+    } catch {
         WorkerRecoveryReadError.InvalidRequest => fail .InvalidRequest,
         WorkerRecoveryReadError.Mission => fail .Mission,
         WorkerRecoveryReadError.Slice => fail .Slice,

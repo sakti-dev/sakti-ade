@@ -77,6 +77,45 @@ priv struct PrepAnswer {
     pub out: Vec<u8>,
 }
 
+@derive(sql.Row)
+priv struct PrepBuildRow {
+    pub build_id: str,
+    pub revision: i64,
+    pub specification: str,
+}
+
+@derive(sql.Row)
+priv struct PrepMemberRow {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub location: str,
+    pub directory_id: Option<str>,
+    pub path: Option<str>,
+    pub state: str,
+}
+
+@derive(sql.Row)
+priv struct PrepAggregateRow {
+    pub state: str,
+    pub error_code: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PrepReferenceRow {
+    pub project: Option<str>,
+    pub doc_path: Option<str>,
+    pub sha256: str,
+    pub content: str,
+}
+
+@derive(sql.Row)
+priv struct PrepCheckRow {
+    pub sha256: str,
+    pub content: Vec<u8>,
+}
+
 @derive(Copy, Eq)
 priv enum PrepFailure {
     ProjectUnavailable,
@@ -104,36 +143,34 @@ priv const PREP_CHECK_LIMIT: u64 = 16u64 * 1024u64
 /// Mark inherited Builds that started a member before the crash as
 /// interrupted. An untouched authorization may still be prepared once.
 pub fn interrupt_started_preparing(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) catch { _ => return false }
-    defer bsqlite.Database.close(move db)
-    let changed = db.exec_params(
-        "UPDATE build_authorizations SET state='interrupted',error='host_interrupted'
-         WHERE state='preparing' AND EXISTS (
-             SELECT 1 FROM build_members m
-             WHERE m.build_id=build_authorizations.build_id AND m.state!='pending'
-         )",
-        [],
-    ) catch { _ => return false }
-    changed > 0i64
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let changed = sql"UPDATE build_authorizations SET state='interrupted',error='host_interrupted'
+                WHERE state='preparing' AND EXISTS (
+                    SELECT 1 FROM build_members m
+                    WHERE m.build_id=build_authorizations.build_id AND m.state!='pending'
+                )".exec()?
+            changed > 0i64
+        }
+    } catch { _ => false }
 }
 
 /// Return the oldest inherited Rust Build authorization with Build members
 /// still in `preparing`.
 pub fn next_inherited_preparing(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) catch { _ => return .None }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(
-        "SELECT a.mission_id FROM build_authorizations a
-         WHERE a.state='preparing'
-           AND EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=a.build_id)
-         ORDER BY a.rowid LIMIT 1",
-    ) catch { _ => return .None }
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>(
+                "SELECT a.mission_id FROM build_authorizations a
+                 WHERE a.state='preparing'
+                   AND EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=a.build_id)
+                 ORDER BY a.rowid LIMIT 1",
+                [],
+            )?
+        }
+    } catch { _ => .None }
 }
 
 /// Prepare one inherited Rust Build. Returns 0 when no matching authorization
@@ -143,25 +180,34 @@ pub fn prepare_inherited(path: str, data_dir: str, mission_id: str) -> i32 needs
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } {
     if !host_blood.missions.specify.valid_uuid(mission_id.clone()) { return -1 }
-    let db = host_blood.missions.integration.open_bsqlite_retry(path.clone(), false) catch { _ => return -1 }
-    defer bsqlite.Database.close(move db)
-    let build_row = db.query_params(
-        "SELECT build_id,revision,specification,state FROM build_authorizations
-         WHERE mission_id=?1 AND state='preparing'",
-        [bsqlite.OwnedVal.text(mission_id.clone())],
-    ) catch { _ => return -1 }
-    if build_row.is_empty() { return 0 }
-    let .Some(build_id) = prep_opt_text(build_row, 0u64, 0u64) else { return -1 }
-    let .Some(revision_raw) = prep_opt_i64(build_row, 0u64, 1u64) else { return -1 }
-    let .Some(specification) = prep_opt_text(build_row, 0u64, 2u64) else { return -1 }
-    if revision_raw <= 0i64 { return -1 }
-    let revision = revision_raw.to_u64()
+    if !(std.sys.Fs.exists(path) ?? false) { return -1 }
+    let loaded: Option<(PrepBuildRow, Vec<PrepMemberRow>)> = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let build = sql.query_opt<PrepBuildRow>(
+                "SELECT build_id AS build_id,revision AS revision,specification AS specification
+                 FROM build_authorizations WHERE mission_id=?1 AND state='preparing'",
+                [sql.text(mission_id.clone())],
+            )?
+            match build {
+                .None => Option.None,
+                .Some(build_row) => {
+                    let members = sql.query_as<PrepMemberRow>(
+                        "SELECT project_id AS project_id,base_branch AS base_branch,base_commit AS base_commit,branch AS branch,
+                                location AS location,directory_id AS directory_id,path AS path,state AS state
+                         FROM build_members WHERE build_id=?1 ORDER BY project_id",
+                        [sql.text(build_row.build_id.clone())],
+                    )?
+                    Option.Some((build_row, members))
+                },
+            }
+        }
+    } catch { _ => return -1 }
+    let .Some((build_row, member_rows)) = loaded else { return 0 }
+    let build_id = build_row.build_id.clone()
+    if build_row.revision <= 0i64 { return -1 }
+    let revision = build_row.revision.to_u64()
+    let specification = build_row.specification.clone()
     if !host_blood.missions.specify.valid_uuid(build_id.clone()) { return -1 }
-    let member_rows = db.query_params(
-        "SELECT project_id,base_branch,base_commit,branch,location,directory_id,path,state
-         FROM build_members WHERE build_id=?1 ORDER BY project_id",
-        [bsqlite.OwnedVal.text(build_id.clone())],
-    ) catch { _ => return -1 }
     if member_rows.is_empty() || member_rows.len() > 8u64 { return -1 }
     let spec = match try std.json.decode<PrepSpecification>(specification) {
         .Ok(value) => value,
@@ -171,14 +217,15 @@ pub fn prepare_inherited(path: str, data_dir: str, mission_id: str) -> i32 needs
 
     let members: Vec<PrepMember> = []
     for index in 0..member_rows.len() {
-        let .Some(project_id) = prep_opt_text(member_rows, index, 0u64) else { return -1 }
-        let .Some(base_branch) = prep_opt_text(member_rows, index, 1u64) else { return -1 }
-        let .Some(base_commit) = prep_opt_text(member_rows, index, 2u64) else { return -1 }
-        let .Some(branch) = prep_opt_text(member_rows, index, 3u64) else { return -1 }
-        let .Some(location_raw) = prep_opt_text(member_rows, index, 4u64) else { return -1 }
-        let directory_id = prep_opt_text(member_rows, index, 5u64)
-        let path_value = prep_opt_text(member_rows, index, 6u64)
-        let .Some(status) = prep_opt_text(member_rows, index, 7u64) else { return -1 }
+        let row = member_rows[index].clone()
+        let project_id = row.project_id.clone()
+        let base_branch = row.base_branch.clone()
+        let base_commit = row.base_commit.clone()
+        let branch = row.branch.clone()
+        let location_raw = row.location.clone()
+        let directory_id = row.directory_id.clone()
+        let path_value = row.path.clone()
+        let status = row.state.clone()
         let location = std.json.decode<PrepLocation>(location_raw.clone()) ?? return -1
         if !host_blood.missions.specify.valid_uuid(project_id.clone())
             || !prep_branch(base_branch.clone())
@@ -417,12 +464,7 @@ priv fn prep_member(
     prep_verify(expected.clone(), tree.clone(), observed.clone(), stamp.clone())?
     let answer = prep_db_exec(
         path.clone(),
-        "UPDATE build_members SET path=?1 WHERE build_id=?2 AND project_id=?3",
-        [
-            bsqlite.OwnedVal.text(tree.clone()),
-            bsqlite.OwnedVal.text(build_id.clone()),
-            bsqlite.OwnedVal.text(member.project_id.clone()),
-        ],
+        sql"UPDATE build_members SET path=${tree.clone()} WHERE build_id=${build_id.clone()} AND project_id=${member.project_id.clone()}",
     )
     if !answer { fail .GitFailed }
     prep_verify(expected, tree, observed, stamp)?
@@ -430,37 +472,32 @@ priv fn prep_member(
 }
 
 priv fn prep_aggregate(path: str, build_id: str) -> i32 needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path.clone(), false) catch { _ => return -1 }
-    let rows = db.query_params(
-        "SELECT state,error FROM build_members WHERE build_id=?1 ORDER BY project_id",
-        [bsqlite.OwnedVal.text(build_id.clone())],
-    ) catch { _ => { bsqlite.Database.close(move db); return -1 } }
+    if !(std.sys.Fs.exists(path) ?? false) { return -1 }
+    let rows = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.query_as<PrepAggregateRow>(
+                "SELECT state AS state,error AS error_code FROM build_members WHERE build_id=?1 ORDER BY project_id",
+                [sql.text(build_id.clone())],
+            )?
+        }
+    } catch { _ => return -1 }
     let first_error: Option<str> = .None
     let all_ready = true
-    for index in 0..rows.len() {
-        let state = prep_opt_text(rows, index, 0u64) ?? ""
-        let error = prep_opt_text(rows, index, 1u64)
+    for row in rows.view_of() {
+        let state = row.state.clone()
+        let error = row.error_code.clone()
         if state != "ready" { all_ready = false }
         if first_error.is_none() && error is .Some(_) {
             first_error = error
         }
     }
-    bsqlite.Database.close(move db)
     if first_error is .None && !all_ready { return -1 }
     let new_state = if first_error is .Some(_) { "failed" } else { "ready" }
-    let error_value = match first_error {
-        .Some(code) => bsqlite.OwnedVal.text(code),
-        .None => bsqlite.OwnedVal.Null,
-    }
+    let error_value = host_blood.db.sql_opt_text(first_error.clone())
     let changed = prep_db_exec(
         path,
-        "UPDATE build_authorizations SET state=?1,error=?2
-         WHERE build_id=?3 AND state='preparing'",
-        [
-            bsqlite.OwnedVal.text(new_state),
-            error_value,
-            bsqlite.OwnedVal.text(build_id),
-        ],
+        sql"UPDATE build_authorizations SET state=${new_state.clone()},error=$error_value
+            WHERE build_id=${build_id.clone()} AND state='preparing'",
     )
     if !changed { return -1 }
     1i32
@@ -474,19 +511,13 @@ priv fn prep_mark_member(
     error_code: str,
 ) -> i32 needs { std.sys.Fs, std.sys.Clock } {
     let error_value = if error_code.is_empty() {
-        bsqlite.OwnedVal.Null
+        sql.Val.Null
     } else {
-        bsqlite.OwnedVal.text(error_code)
+        sql.text(error_code)
     }
     let changed = prep_db_exec(
         path,
-        "UPDATE build_members SET state=?1,error=?2 WHERE build_id=?3 AND project_id=?4",
-        [
-            bsqlite.OwnedVal.text(state),
-            error_value,
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(project_id),
-        ],
+        sql"UPDATE build_members SET state=${state.clone()},error=$error_value WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()}",
     )
     if changed { 1 } else { -1 }
 }
@@ -496,33 +527,33 @@ priv fn prep_save_directory(
 ) -> () needs { std.sys.Fs, std.sys.Clock } fails { PrepFailure } {
     let changed = prep_db_exec(
         path,
-        "UPDATE build_members SET directory_id=?1
-         WHERE build_id=?2 AND project_id=?3 AND directory_id IS NULL",
-        [
-            bsqlite.OwnedVal.text(stamp),
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(project_id),
-        ],
+        sql"UPDATE build_members SET directory_id=${stamp.clone()}
+            WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()} AND directory_id IS NULL",
     )
     if !changed { fail .GitFailed }
 }
 
-priv fn prep_db_exec(path: str, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) catch { _ => return false }
-    defer bsqlite.Database.close(move db)
-    let changed = db.exec_params(sql, params) catch { _ => return false }
-    changed > 0i64
+priv fn prep_db_exec(path: str, query: sql.Query) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let changed = query.exec()?
+            changed > 0i64
+        }
+    } catch { _ => false }
 }
 
 priv fn prep_approval(path: str, build_id: str) -> PrepApproval needs { std.sys.Fs, std.sys.Clock } fails { PrepFailure } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) catch { _ => fail .GitFailed }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT payload FROM build_operations WHERE build_id=?1 AND kind='approve' ORDER BY rowid LIMIT 1",
-        [bsqlite.OwnedVal.text(build_id)],
-    ) catch { _ => fail .GitFailed }
-    if rows.is_empty() { fail .GitFailed }
-    let raw = prep_opt_text(rows, 0u64, 0u64) ?? fail .GitFailed
+    if !(std.sys.Fs.exists(path) ?? false) { fail .GitFailed }
+    let raw_opt = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>(
+                "SELECT payload FROM build_operations WHERE build_id=?1 AND kind='approve' ORDER BY rowid LIMIT 1",
+                [sql.text(build_id)],
+            )?
+        }
+    } catch { _ => fail .GitFailed }
+    let .Some(raw) = raw_opt else { fail .GitFailed }
     std.json.decode<PrepApproval>(raw) ?? fail .WorktreeChanged
 }
 
@@ -698,29 +729,38 @@ priv fn prep_approved_documents(
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { PrepFailure } {
     let projects: Map<str, Vec<PrepDocument>> = Map.new()
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) catch { _ => fail .GitFailed }
-    defer bsqlite.Database.close(move db)
-    let installed = db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'",
-        [],
-    ) catch { _ => fail .GitFailed }
-    if prep_opt_i64(installed, 0u64, 0u64) == .Some(0i64) { return projects }
-    let rows = db.query_params(
-        "SELECT json_extract(metadata_json,'$.source.project_id'),
-                json_extract(metadata_json,'$.source.path'),
-                sha256, content
-           FROM specify_revision_references
-          WHERE mission_id=?1 AND revision=?2
-            AND json_extract(metadata_json,'$.source.kind')='project'
-            AND json_extract(metadata_json,'$.version.kind')='snapshot'
-          ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
-    ) catch { _ => fail .GitFailed }
-    for index in 0..rows.len() {
-        let project = prep_opt_text(rows, index, 0u64) ?? fail .GitFailed
-        let doc_path = prep_opt_text(rows, index, 1u64) ?? fail .GitFailed
-        let sha = prep_opt_text(rows, index, 2u64) ?? fail .GitFailed
-        let content = prep_opt_text(rows, index, 3u64) ?? fail .GitFailed
+    if !(std.sys.Fs.exists(path) ?? false) { fail .GitFailed }
+    let revision_i64 = revision.to_i64()
+    let loaded: Option<Vec<PrepReferenceRow>> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let installed = sql.scalar<i64>(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'",
+                [],
+            )?
+            if installed == 0i64 {
+                Option.None
+            } else {
+                let rows = sql.query_as<PrepReferenceRow>(
+                    "SELECT json_extract(metadata_json,'$.source.project_id') AS project,
+                            json_extract(metadata_json,'$.source.path') AS doc_path,
+                            sha256 AS sha256, content AS content
+                       FROM specify_revision_references
+                      WHERE mission_id=?1 AND revision=?2
+                        AND json_extract(metadata_json,'$.source.kind')='project'
+                        AND json_extract(metadata_json,'$.version.kind')='snapshot'
+                      ORDER BY ordinal",
+                    [sql.text(mission_id), sql.int(revision_i64)],
+                )?
+                Option.Some(rows)
+            }
+        }
+    } catch { _ => fail .GitFailed }
+    let .Some(rows) = loaded else { return projects }
+    for row in rows.view_of() {
+        let project = row.project.clone() ?? fail .GitFailed
+        let doc_path = row.doc_path.clone() ?? fail .GitFailed
+        let sha = row.sha256.clone()
+        let content = row.content.clone()
         let document = PrepDocument {
             path: doc_path,
             sha256: sha,
@@ -825,24 +865,27 @@ priv fn prep_include_check(
 } fails { PrepFailure } {
     if documents.is_empty() { return () }
     if !host_blood.missions.specify.valid_check_script(check.script.clone()) { fail .WorktreeChanged }
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) catch { _ => fail .GitFailed }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT sha256,content FROM specify_verification_check_snapshots
-         WHERE mission_id=?1 AND revision=?2 AND project_id=?3 AND path=?4",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(check.script.clone()),
-        ],
-    ) catch { _ => fail .WorktreeChanged }
-    if rows.is_empty() { fail .WorktreeChanged }
-    let sha = prep_opt_text(rows, 0u64, 0u64) ?? fail .WorktreeChanged
-    let .Some(cell) = rows.cell(0u64, 1u64) else { fail .WorktreeChanged }
-    let .Some(bytes) = cell.as_blob() else { fail .WorktreeChanged }
+    if !(std.sys.Fs.exists(path) ?? false) { fail .GitFailed }
+    let revision_i64 = revision.to_i64()
+    let loaded = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<PrepCheckRow>(
+                "SELECT sha256 AS sha256,content AS content FROM specify_verification_check_snapshots
+                 WHERE mission_id=?1 AND revision=?2 AND project_id=?3 AND path=?4",
+                [
+                    sql.text(mission_id),
+                    sql.int(revision_i64),
+                    sql.text(project_id),
+                    sql.text(check.script.clone()),
+                ],
+            )?
+        }
+    } catch { _ => fail .WorktreeChanged }
+    let .Some(snapshot) = loaded else { fail .WorktreeChanged }
+    let sha = snapshot.sha256.clone()
+    let bytes = snapshot.content.clone()
     if bytes.len() == 0u64 || bytes.len() > PREP_CHECK_LIMIT { fail .WorktreeChanged }
-    let text = std.text.from_utf8_slice(bytes) ?? fail .WorktreeChanged
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail .WorktreeChanged
     if host_blood.missions.specify.reference_digest(text.clone()) != sha { fail .WorktreeChanged }
     let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail .WorktreeChanged }
     if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != directory { fail .WorktreeChanged }
@@ -1207,17 +1250,4 @@ priv fn prep_lstat_beneath(root: str, path: str) -> Option<std.sys.Stat> needs {
         if index + 1u64 == parts.len() { return .Some(stat) }
     }
     .None
-}
-
-priv fn prep_opt_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
-    }
-}
-
-priv fn prep_opt_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    cell.as_i64()
 }

@@ -28,7 +28,13 @@ test "Graph Worker context uses the offered operation for transcript and tool re
         let input = host_blood.conversations.start_context_tool(path, "operation", "read", r#"{"path":"README.md"}"#)
         let .Some(tool) = input else { assert false; return }
         host_blood.conversations.finish_context_tool(path, tool, true, r#"{"content":"contents"}"#)
-        let .Some(context) = ctx_read_context(mut db, "operation", 0i64)? else { assert false; return }
+        let (context_opt, index_opt, after_opt) = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let c = ctx_read_context("operation", 0i64)?
+            let idx = ctx_read_worker_operations("attempt", 1u32)?
+            let aft = ctx_read_worker_operations("attempt", 2u32)?
+            (c, idx, aft)
+        }
+        let .Some(context) = context_opt else { assert false; return }
         let transcript = std.json.encode(context.transcript)
         assert transcript.contains(r#""user":"Follow up""#) && transcript.contains(r#""assistant":"Done""#)
         let .Some(input) = context.prepared_input else { assert false; return }
@@ -36,9 +42,9 @@ test "Graph Worker context uses the offered operation for transcript and tool re
         assert input.session_transition == .Some("started")
         assert input.effective_model == .Some("confirmed-model")
         assert input.instruction_refresh_reason.is_none() && context.sakti_tool_calls.len() == 1u64
-        let .Some(index) = ctx_read_worker_operations(mut db, "attempt", 1u32)? else { assert false; return }
+        let .Some(index) = index_opt else { assert false; return }
         assert index.operations.len() == 1u64 && index.operations[0].operation_id == "operation"
-        let .Some(after) = ctx_read_worker_operations(mut db, "attempt", 2u32)? else { assert false; return }
+        let .Some(after) = after_opt else { assert false; return }
         assert after.operations.is_empty()
     }
 }

@@ -65,26 +65,34 @@ priv layer WorkerToolkitAuthority(
         if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
             fail .WrongScope
         }
-        let db = host_blood.missions.integration.open_delivery(path, false) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
-        defer bsqlite.Database.close(move db)
-        let current = db.query_params(
-            "SELECT 1 FROM blood_multi_slices s
-             JOIN blood_multi_builds b USING(build_id)
-             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
-             LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
-             WHERE b.mission_id=? AND s.build_id=? AND s.slice_id=? AND s.project_id=?
-               AND s.state='running' AND s.attempt_id=? AND coalesce(c.generation,0)=?
-               AND c.intent IS NULL",
-            [
-                bsqlite.OwnedVal.text(scope.mission_id),
-                bsqlite.OwnedVal.text(claim.build.build_id),
-                bsqlite.OwnedVal.text(claim.slice.slice_id),
-                bsqlite.OwnedVal.text(claim.slice.project_id),
-                bsqlite.OwnedVal.text(scope.attempt_id),
-                bsqlite.OwnedVal.Int(claim.generation.to_i64()),
-            ],
-        ) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
-        if current.is_empty() { fail .StaleAttempt }
+        if !(std.sys.Fs.exists(path.clone()) ?? false) {
+            fail host_blood.toolkits.codemode.ToolkitError.Unavailable
+        }
+        let current = match try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.scalar_opt<i64>(
+                    "SELECT 1 FROM blood_multi_slices s
+                     JOIN blood_multi_builds b USING(build_id)
+                     JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+                     LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
+                     WHERE b.mission_id=? AND s.build_id=? AND s.slice_id=? AND s.project_id=?
+                       AND s.state='running' AND s.attempt_id=? AND coalesce(c.generation,0)=?
+                       AND c.intent IS NULL",
+                    [
+                        sql.text(scope.mission_id),
+                        sql.text(claim.build.build_id),
+                        sql.text(claim.slice.slice_id),
+                        sql.text(claim.slice.project_id),
+                        sql.text(scope.attempt_id),
+                        sql.int(claim.generation.to_i64()),
+                    ],
+                )?
+            }
+        } {
+            .Ok(value) => value,
+            .Err(_) => fail host_blood.toolkits.codemode.ToolkitError.Unavailable,
+        }
+        if current is .None { fail .StaleAttempt }
         let mode = host_blood.missions.delivery.permission_mode(path, scope.mission_id) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
         if mode != expected_mode { fail .Forbidden }
         host_blood.toolkits.codemode.ToolkitBinding {

@@ -54,12 +54,13 @@ priv fn ir_dir_id(path: str) -> str needs { std.sys.Fs } {
     "${stat.dev}:${stat.inode}"
 }
 
-priv fn ir_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { VerifyChatError } {
-    let db = vc_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql) catch { _ => fail .Store }
-    if rows.is_empty() { return .None }
-    vc_opt_text(rows, 0u64, 0u64)?
+priv fn ir_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { VerifyChatError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>(query, [])?
+        }
+    } catch { _ => fail .Store }
 }
 
 test "drive_initial_verify dispatches Vibe review, short-circuits failed checks, queues rework, and recovers restarts" {

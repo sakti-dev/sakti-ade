@@ -75,6 +75,7 @@ priv struct PlanSource {
 }
 
 /// One stored request receipt from `mission_operations`.
+@derive(sql.Row)
 priv struct Receipt {
     pub operation: str,
     pub target: str,
@@ -140,7 +141,7 @@ priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
-} fails { bsqlite.Error, Error } {
+} fails { sql.Error, Error } {
     if !valid_propose_shape(request) {
         fail Error.InvalidRequest
     }
@@ -219,71 +220,49 @@ priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal
     let proposal_id = std.Uuid.text(proposal_uuid)
 
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedProposal {
-        let again = approval_receipt_tx(mut tx, request_id.clone())?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> AcceptedProposal {
+        let again = approval_receipt_tx(tx, request_id.clone())?
         if again is .Some(receipt) {
             if receipt.operation != PROPOSE_KIND
                 || receipt.target != plan_request_id
                 || receipt.payload != payload {
                 fail Error.RequestIdConflict
             }
-            let .Some(proposal) = approval_proposal_tx(mut tx, receipt.result_id)? else {
+            let .Some(proposal) = approval_proposal_tx(tx, receipt.result_id)? else {
                 fail Error.StoreUnavailable
             }
             return AcceptedProposal { proposal: proposal, replayed: true }
         }
 
-        let origin = tx.query_params(
-            "SELECT proposal_id FROM mission_proposals WHERE origin_id=?",
-            [bsqlite.OwnedVal.text(plan_request_id.clone())],
+        let origin = tx.scalar_opt<str>(
+            sql"SELECT proposal_id FROM mission_proposals WHERE origin_id=${plan_request_id.clone()}",
         )?
-        if !origin.is_empty() {
-            let existing_id = approval_text_cell(origin, 0, 0)?
-            let .Some(existing) = approval_proposal_tx(mut tx, existing_id)? else {
+        if origin is .Some(existing_id) {
+            let .Some(existing) = approval_proposal_tx(tx, existing_id.clone())? else {
                 fail Error.StoreUnavailable
             }
             if std.json.encode(existing.draft.clone()) != encoded_draft {
                 fail Error.RequestIdConflict
             }
-            let _ = tx.exec_params(
-                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                    bsqlite.OwnedVal.text(PROPOSE_KIND),
-                    bsqlite.OwnedVal.text(plan_request_id.clone()),
-                    bsqlite.OwnedVal.text(payload.clone()),
-                    bsqlite.OwnedVal.text(existing_id),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                    VALUES(${request_id.clone()},${PROPOSE_KIND.clone()},${plan_request_id.clone()},${payload.clone()},${existing_id.clone()})",
             )?
             return AcceptedProposal { proposal: existing, replayed: true }
         }
 
-        let _ = tx.exec_params(
-            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-            [
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-                bsqlite.OwnedVal.text(plan_request_id.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_proposals(proposal_id,origin_id,current_revision)
+                VALUES(${proposal_id.clone()},${plan_request_id.clone()},1)",
         )?
-        let _ = tx.exec_params(
-            "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,?)",
-            [
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-                bsqlite.OwnedVal.text(encoded_draft.clone()),
-                bsqlite.OwnedVal.text(encoded_source.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json)
+                VALUES(${proposal_id.clone()},1,${encoded_draft.clone()},${encoded_source.clone()})",
         )?
-        let _ = tx.exec_params(
-            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(PROPOSE_KIND),
-                bsqlite.OwnedVal.text(plan_request_id.clone()),
-                bsqlite.OwnedVal.text(payload.clone()),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                VALUES(${request_id.clone()},${PROPOSE_KIND.clone()},${plan_request_id.clone()},${payload.clone()},${proposal_id.clone()})",
         )?
         AcceptedProposal {
             proposal: Proposal {
@@ -293,10 +272,11 @@ priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal
             },
             replayed: false,
         }
-    })?
+        })?
+    }
 }
 
-priv fn approval_read_proposal(path: str, proposal_id: str) -> Proposal needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn approval_read_proposal(path: str, proposal_id: str) -> Proposal needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     let .Some(proposal) = approval_proposal_at(path, proposal_id)? else {
         fail Error.UnknownProposal
     }
@@ -310,7 +290,7 @@ priv fn approval_approve(path: str, proposal_id: str, request: ApproveRequest) -
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
-} fails { bsqlite.Error, Error } {
+} fails { sql.Error, Error } {
     if !canonical_uuid(proposal_id)
         || !canonical_uuid(request.request_id)
         || request.revision == 0 {
@@ -360,87 +340,62 @@ priv fn approval_approve(path: str, proposal_id: str, request: ApproveRequest) -
     let conversation_id = std.Uuid.text(conversation_uuid)
 
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedMission {
-        let again = approval_receipt_tx(mut tx, request_id.clone())?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> AcceptedMission {
+        let again = approval_receipt_tx(tx, request_id.clone())?
         if again is .Some(receipt) {
             if receipt.operation != APPROVE_KIND
                 || receipt.target != proposal_id
                 || receipt.payload != payload {
                 fail Error.RequestIdConflict
             }
-            let mission = approval_mission_tx(mut tx, receipt.result_id)?
+            let mission = approval_mission_tx(tx, receipt.result_id)?
             return AcceptedMission { mission: mission, replayed: true }
         }
 
-        let .Some(current) = approval_proposal_tx(mut tx, proposal_id.clone())? else {
+        let .Some(current) = approval_proposal_tx(tx, proposal_id.clone())? else {
             fail Error.UnknownProposal
         }
-        let approved = tx.query_params(
-            "SELECT mission_id,revision FROM mission_approvals WHERE proposal_id=?",
-            [bsqlite.OwnedVal.text(proposal_id.clone())],
+        let approved = tx.query_opt<ApprovalApprovedRow>(
+            sql"SELECT mission_id AS mission_id,revision AS revision FROM mission_approvals WHERE proposal_id=${proposal_id.clone()}",
         )?
-        if !approved.is_empty() {
-            let saved_mission_id = approval_text_cell(approved, 0, 0)?
-            let saved_revision = approval_u64_cell(approved, 0, 1)?
-            if saved_revision != revision {
+        if approved is .Some(saved) {
+            if saved.revision < 0i64 {
+                fail Error.StoreUnavailable
+            }
+            if saved.revision.to_u64() != revision {
                 fail Error.StaleRevision
             }
-            let _ = tx.exec_params(
-                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                    bsqlite.OwnedVal.text(APPROVE_KIND),
-                    bsqlite.OwnedVal.text(proposal_id.clone()),
-                    bsqlite.OwnedVal.text(payload.clone()),
-                    bsqlite.OwnedVal.text(saved_mission_id),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                    VALUES(${request_id.clone()},${APPROVE_KIND.clone()},${proposal_id.clone()},${payload.clone()},${saved.mission_id.clone()})",
             )?
-            let mission = approval_mission_tx(mut tx, saved_mission_id)?
+            let mission = approval_mission_tx(tx, saved.mission_id.clone())?
             return AcceptedMission { mission: mission, replayed: true }
         }
         if current.revision != revision {
             fail Error.StaleRevision
         }
-        let _ = tx.exec_params(
-            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-                bsqlite.OwnedVal.text(conversation_id.clone()),
-                bsqlite.OwnedVal.text(brief_json.clone()),
-                bsqlite.OwnedVal.text(selection_json.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+                VALUES(${mission_id.clone()},${proposal_id.clone()},${revision.to_i64()},${conversation_id.clone()},${brief_json.clone()},${selection_json.clone()})",
         )?
         let project_ids = current.draft.project_ids.clone()
         for index in 0..project_ids.len() {
-            let .Some(project_id) = project_ids.get_view(index) else {
+            let .Some(project_id) = project_ids.get_cloned(index) else {
                 fail Error.StoreUnavailable
             }
-            let .Some(saved_project) = project_json.get_view(index) else {
+            let .Some(saved_project) = project_json.get_cloned(index) else {
                 fail Error.StoreUnavailable
             }
-            let _ = tx.exec_params(
-                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                    bsqlite.OwnedVal.Int(index.to_i64()),
-                    bsqlite.OwnedVal.text(project_id.clone()),
-                    bsqlite.OwnedVal.text(saved_project.clone()),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO mission_members(mission_id,ordinal,project_id,project_json)
+                    VALUES(${mission_id.clone()},${index.to_i64()},${project_id.clone()},${saved_project.clone()})",
             )?
         }
-        let _ = tx.exec_params(
-            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(APPROVE_KIND),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-                bsqlite.OwnedVal.text(payload.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                VALUES(${request_id.clone()},${APPROVE_KIND.clone()},${proposal_id.clone()},${payload.clone()},${mission_id.clone()})",
         )?
         AcceptedMission {
             mission: Mission {
@@ -451,7 +406,8 @@ priv fn approval_approve(path: str, proposal_id: str, request: ApproveRequest) -
             },
             replayed: false,
         }
-    })?
+        })?
+    }
 }
 
 // --- Validation -------------------------------------------------------------
@@ -524,112 +480,114 @@ priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-priv fn approval_receipt_at(path: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
-    store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    approval_receipt_tx(mut db, request_id)?
+@derive(sql.Row)
+priv struct ApprovalProposalRow {
+    pub proposal_id: str,
+    pub current_revision: i64,
+    pub draft_json: str,
 }
 
-priv fn approval_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<Receipt> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?",
-        [bsqlite.OwnedVal.text(request_id)],
-    )?
-    if rows.is_empty() {
-        return .None
+@derive(sql.Row)
+priv struct ApprovalMissionRow {
+    pub mission_id: str,
+    pub proposal_id: str,
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct ApprovalApprovedRow {
+    pub mission_id: str,
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct ApprovalProjectIdRow {
+    pub project_id: str,
+}
+
+priv fn approval_receipt_at(path: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+    store_require_existing(path)?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.query_opt<Receipt>(
+            "SELECT operation AS operation,target AS target,payload AS payload,result_id AS result_id
+             FROM mission_operations WHERE request_id=?",
+            [sql.text(request_id)],
+        )?
     }
-    .Some(Receipt {
-        operation: approval_text_cell(rows, 0, 0)?,
-        target: approval_text_cell(rows, 0, 1)?,
-        payload: approval_text_cell(rows, 0, 2)?,
-        result_id: approval_text_cell(rows, 0, 3)?,
-    })
 }
 
-priv fn approval_proposal_at(path: str, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn approval_receipt_tx(tx: sql.Tx, request_id: str) -> Option<Receipt> needs { sql.Db } fails { sql.Error, Error } {
+    tx.query_opt<Receipt>(
+        sql"SELECT operation AS operation,target AS target,payload AS payload,result_id AS result_id
+            FROM mission_operations WHERE request_id=${request_id.clone()}",
+    )?
+}
+
+priv fn approval_proposal_at(path: str, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    approval_proposal_tx(mut db, proposal_id)?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<Proposal> {
+            approval_proposal_tx(tx, proposal_id.clone())?
+        })?
+    }
 }
 
-priv fn approval_proposal_tx(mut db: bsqlite.Database, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT p.proposal_id,p.current_revision,r.draft_json
+priv fn approval_proposal_tx(tx: sql.Tx, proposal_id: str) -> Option<Proposal> needs { sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<ApprovalProposalRow>(
+        sql"SELECT p.proposal_id AS proposal_id,p.current_revision AS current_revision,r.draft_json AS draft_json
          FROM mission_proposals p
          JOIN mission_revisions r ON r.proposal_id=p.proposal_id AND r.revision=p.current_revision
-         WHERE p.proposal_id=?",
-        [bsqlite.OwnedVal.text(proposal_id)],
+         WHERE p.proposal_id=${proposal_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
+    let .Some(row) = row else { return .None }
+    if row.current_revision < 0i64 {
+        fail Error.StoreUnavailable
     }
-    let saved_id = approval_text_cell(rows, 0, 0)?
-    let revision = approval_u64_cell(rows, 0, 1)?
-    let draft_text = approval_text_cell(rows, 0, 2)?
-    let draft = match try std.json.decode<ProposeRequest>(draft_text) {
+    let draft = match try std.json.decode<ProposeRequest>(row.draft_json.clone()) {
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
-    .Some(Proposal { proposal_id: saved_id, revision: revision, draft: draft })
+    .Some(Proposal {
+        proposal_id: row.proposal_id.clone(),
+        revision: row.current_revision.to_u64(),
+        draft: draft,
+    })
 }
 
-priv fn approval_mission_at(path: str, mission_id: str) -> Mission needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn approval_mission_at(path: str, mission_id: str) -> Mission needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    approval_mission_tx(mut db, mission_id)?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Mission {
+            approval_mission_tx(tx, mission_id.clone())?
+        })?
+    }
 }
 
-priv fn approval_mission_tx(mut db: bsqlite.Database, mission_id: str) -> Mission needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT mission_id,proposal_id,revision FROM mission_approvals WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
+priv fn approval_mission_tx(tx: sql.Tx, mission_id: str) -> Mission needs { sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<ApprovalMissionRow>(
+        sql"SELECT mission_id AS mission_id,proposal_id AS proposal_id,revision AS revision
+            FROM mission_approvals WHERE mission_id=${mission_id.clone()}",
     )?
-    if rows.is_empty() {
+    let .Some(row) = row else {
         fail Error.StoreUnavailable
     }
-    let saved_mission = approval_text_cell(rows, 0, 0)?
-    let proposal_id = approval_text_cell(rows, 0, 1)?
-    let revision = approval_u64_cell(rows, 0, 2)?
-    let member_rows = db.query_params(
-        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
+    if row.revision < 0i64 {
+        fail Error.StoreUnavailable
+    }
+    let member_rows = tx.query_as<ApprovalProjectIdRow>(
+        sql"SELECT project_id AS project_id FROM mission_members
+            WHERE mission_id=${mission_id.clone()} ORDER BY ordinal",
     )?
     let project_ids: Vec<str> = []
-    for index in 0..member_rows.len() {
-        project_ids.push(approval_text_cell(member_rows, index, 0)?)
+    for member in member_rows.view_of() {
+        project_ids.push(member.project_id.clone())
     }
     Mission {
-        mission_id: saved_mission,
-        proposal_id: proposal_id,
-        revision: revision,
+        mission_id: row.mission_id.clone(),
+        proposal_id: row.proposal_id.clone(),
+        revision: row.revision.to_u64(),
         project_ids: project_ids,
     }
-}
-
-priv fn approval_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { Error } {
-    let .Some(cell) = rows.cell(ordinal, column) else {
-        fail Error.StoreUnavailable
-    }
-    let .Some(text) = cell.as_str() else {
-        fail Error.StoreUnavailable
-    }
-    text.clone()
-}
-
-priv fn approval_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
-    let .Some(cell) = rows.cell(ordinal, column) else {
-        fail Error.StoreUnavailable
-    }
-    let .Some(value) = cell.as_i64() else {
-        fail Error.StoreUnavailable
-    }
-    if value < 0 {
-        fail Error.StoreUnavailable
-    }
-    value.to_u64()
 }
 
 // --- Full proposal create and revision -------------------------------------
@@ -756,7 +714,7 @@ priv fn pf_create(path: str, request: CreateMissionProposal) -> AcceptedFullProp
     std.sys.Clock,
     std.sys.Random,
     std.sys.Process,
-} fails { bsqlite.Error, ProposalWriteError } {
+} fails { sql.Error, ProposalWriteError } {
     if !canonical_uuid(request.request_id.clone()) || !canonical_uuid(request.origin_request_id.clone()) {
         fail ProposalWriteError.InvalidRequest
     }
@@ -777,55 +735,40 @@ priv fn pf_create(path: str, request: CreateMissionProposal) -> AcceptedFullProp
     let request_id = request.request_id.clone()
     let origin_request_id = request.origin_request_id.clone()
     pf_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail ProposalWriteError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedFullProposal {
-        let saved = pf_receipt_tx(mut tx, request_id.clone())?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> AcceptedFullProposal {
+        let saved = pf_receipt_tx(tx, request_id.clone())?
         if saved is .Some(receipt) {
             if receipt.operation != PF_CREATE_KIND
                 || receipt.target != origin_request_id
                 || receipt.payload != payload {
                 fail ProposalWriteError.RequestIdConflict
             }
-            let .Some(loaded) = pf_load_tx(mut tx, receipt.result_id)? else {
+            let .Some(loaded) = pf_load_tx(tx, receipt.result_id.clone())? else {
                 fail ProposalWriteError.StoreUnavailable
             }
             return AcceptedFullProposal { proposal: loaded.0, created: false }
         }
-        let existing = pf_by_origin_tx(mut tx, origin_request_id.clone())?
+        let existing = pf_by_origin_tx(tx, origin_request_id.clone())?
         if existing is .Some(current) {
-            let _ = tx.exec_params(
-                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                    bsqlite.OwnedVal.text(PF_CREATE_KIND.clone()),
-                    bsqlite.OwnedVal.text(origin_request_id.clone()),
-                    bsqlite.OwnedVal.text(payload.clone()),
-                    bsqlite.OwnedVal.text(current.proposal_id.clone()),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                    VALUES(${request_id.clone()},${PF_CREATE_KIND.clone()},${origin_request_id.clone()},${payload.clone()},${current.proposal_id.clone()})",
             )?
             return AcceptedFullProposal { proposal: current, created: false }
         }
-        let _ = tx.exec_params(
-            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-            [
-                bsqlite.OwnedVal.text(draft.proposal_id.clone()),
-                bsqlite.OwnedVal.text(origin_request_id.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_proposals(proposal_id,origin_id,current_revision)
+                VALUES(${draft.proposal_id.clone()},${origin_request_id.clone()},1)",
         )?
-        pf_snapshot_tx(mut tx, draft.clone(), evidence.clone())?
-        let _ = tx.exec_params(
-            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(PF_CREATE_KIND.clone()),
-                bsqlite.OwnedVal.text(origin_request_id.clone()),
-                bsqlite.OwnedVal.text(payload.clone()),
-                bsqlite.OwnedVal.text(draft.proposal_id.clone()),
-            ],
+        pf_snapshot_tx(tx, draft.clone(), evidence.clone())?
+        let _ = tx.exec(
+            sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                VALUES(${request_id.clone()},${PF_CREATE_KIND.clone()},${origin_request_id.clone()},${payload.clone()},${draft.proposal_id.clone()})",
         )?
         AcceptedFullProposal { proposal: draft.clone(), created: true }
-    })?
+        })?
+    }
 }
 
 priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -> MissionProposal needs {
@@ -838,7 +781,7 @@ priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -
     std.sys.Clock,
     std.sys.Random,
     std.sys.Process,
-} fails { bsqlite.Error, ProposalWriteError } {
+} fails { sql.Error, ProposalWriteError } {
     if !canonical_uuid(proposal_id.clone())
         || !canonical_uuid(request.request_id.clone())
         || request.expected_revision == 0
@@ -870,22 +813,21 @@ priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -
     let request_id = request.request_id.clone()
     let expected_revision = request.expected_revision
     pf_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail ProposalWriteError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> MissionProposal {
-        let saved = pf_receipt_tx(mut tx, request_id.clone())?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> MissionProposal {
+        let saved = pf_receipt_tx(tx, request_id.clone())?
         if saved is .Some(receipt) {
             if receipt.operation != PF_REVISE_KIND
                 || receipt.target != proposal_id
                 || receipt.payload != payload {
                 fail ProposalWriteError.RequestIdConflict
             }
-            let .Some(loaded) = pf_load_tx(mut tx, receipt.result_id)? else {
+            let .Some(loaded) = pf_load_tx(tx, receipt.result_id.clone())? else {
                 fail ProposalWriteError.StoreUnavailable
             }
             return loaded.0
         }
-        let .Some(latest) = pf_load_tx(mut tx, proposal_id.clone())? else {
+        let .Some(latest) = pf_load_tx(tx, proposal_id.clone())? else {
             fail ProposalWriteError.ProposalNotFound
         }
         pf_editable(latest.0.clone(), expected_revision)?
@@ -902,32 +844,23 @@ priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -
             leader_selection: replacement.leader_selection.clone(),
             mission_id: .None,
         }
-        pf_snapshot_tx(mut tx, revised.clone(), evidence.clone())?
-        let updated = tx.exec_params(
-            "UPDATE mission_proposals SET current_revision=? WHERE proposal_id=?",
-            [
-                bsqlite.OwnedVal.Int(revised.revision.to_i64()),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-            ],
+        pf_snapshot_tx(tx, revised.clone(), evidence.clone())?
+        let updated = tx.exec(
+            sql"UPDATE mission_proposals SET current_revision=${revised.revision.to_i64()} WHERE proposal_id=${proposal_id.clone()}",
         )?
-        if updated != 1 {
+        if updated != 1i64 {
             fail ProposalWriteError.StoreUnavailable
         }
-        let _ = tx.exec_params(
-            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(request_id.clone()),
-                bsqlite.OwnedVal.text(PF_REVISE_KIND.clone()),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-                bsqlite.OwnedVal.text(payload.clone()),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-            ],
+        let _ = tx.exec(
+            sql"INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                VALUES(${request_id.clone()},${PF_REVISE_KIND.clone()},${proposal_id.clone()},${payload.clone()},${proposal_id.clone()})",
         )?
         revised
-    })?
+        })?
+    }
 }
 
-priv fn pf_read_full(path: str, proposal_id: str) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProposalWriteError } {
+priv fn pf_read_full(path: str, proposal_id: str) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProposalWriteError } {
     if !canonical_uuid(proposal_id.clone()) {
         fail ProposalWriteError.InvalidRequest
     }
@@ -949,7 +882,7 @@ priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionPropos
     std.sys.Clock,
     std.sys.Random,
     std.sys.Process,
-} fails { bsqlite.Error, ProposalWriteError } {
+} fails { sql.Error, ProposalWriteError } {
     pf_input(input.clone())?
     let found_turn = host_blood.plan.Store.find(origin.clone()) catch {
         _ => fail ProposalWriteError.StoreUnavailable,
@@ -1023,17 +956,12 @@ priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionPropos
     (draft, evidence)
 }
 
-priv fn pf_snapshot_tx(mut tx: bsqlite.Database, proposal: MissionProposal, evidence: Vec<host_blood.plan.Exploration>) -> () needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
+priv fn pf_snapshot_tx(tx: sql.Tx, proposal: MissionProposal, evidence: Vec<host_blood.plan.Exploration>) -> () needs { sql.Db } fails { sql.Error, ProposalWriteError } {
     let draft_text = std.json.encode(proposal.clone())
     let evidence_text = std.json.encode(evidence)
-    let _ = tx.exec_params(
-        "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(proposal.proposal_id.clone()),
-            bsqlite.OwnedVal.Int(proposal.revision.to_i64()),
-            bsqlite.OwnedVal.text(draft_text),
-            bsqlite.OwnedVal.text(evidence_text),
-        ],
+    let _ = tx.exec(
+        sql"INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json)
+            VALUES(${proposal.proposal_id.clone()},${proposal.revision.to_i64()},${draft_text.clone()},${evidence_text.clone()})",
     )?
     if !proposal.brief.explore_worker_ids.is_empty() {
         let project_ids: Vec<str> = []
@@ -1047,20 +975,15 @@ priv fn pf_snapshot_tx(mut tx: bsqlite.Database, proposal: MissionProposal, evid
             let .Some(worker) = proposal.brief.explore_worker_ids.get_cloned(index) else {
                 fail ProposalWriteError.StoreUnavailable
             }
-            let attempt = completed_attempt_in_db(mut tx, worker, project_ids) catch {
+            let attempt = er_completed_attempt_tx(tx, worker.clone(), project_ids.clone()) catch {
                 _ => fail ProposalWriteError.StoreUnavailable,
             }
             let .Some(attempt_id) = attempt else {
                 fail ProposalWriteError.ExploreReportUnavailable
             }
-            let _ = tx.exec_params(
-                "INSERT INTO proposal_explore_reports(proposal_id,revision,worker_id,attempt_id) VALUES(?,?,?,?)",
-                [
-                    pf_owned_text(proposal.proposal_id),
-                    bsqlite.OwnedVal.Int(proposal.revision.to_i64()),
-                    pf_owned_text(worker),
-                    bsqlite.OwnedVal.text(attempt_id),
-                ],
+            let _ = tx.exec(
+                sql"INSERT INTO proposal_explore_reports(proposal_id,revision,worker_id,attempt_id)
+                    VALUES(${proposal.proposal_id.clone()},${proposal.revision.to_i64()},${worker.clone()},${attempt_id.clone()})",
             )?
         }
     }
@@ -1156,7 +1079,7 @@ priv fn pf_selection_shape(selection: host_blood.agents.Selection) fails { Propo
 pub fn validate_captain_proposal(path: str, input: ProposalInput) needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
-} fails { bsqlite.Error, ProposalWriteError } {
+} fails { sql.Error, ProposalWriteError } {
     pf_input(input)?
     let project_ids: Vec<str> = []
     for project in input.projects.view_of() {
@@ -1165,13 +1088,16 @@ pub fn validate_captain_proposal(path: str, input: ProposalInput) needs {
         project_ids.push(project.project_id.clone())
     }
     if input.brief.explore_worker_ids.is_empty() { return }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    for worker in input.brief.explore_worker_ids.view_of() {
-        let attempt = completed_attempt_in_db(mut db, worker, project_ids) catch {
-            _ => fail ProposalWriteError.StoreUnavailable,
-        }
-        if attempt.is_none() { fail ProposalWriteError.ExploreReportUnavailable }
+    if !(std.sys.Fs.exists(path) ?? false) { fail ProposalWriteError.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> () {
+            for worker in input.brief.explore_worker_ids.view_of() {
+                let attempt = er_completed_attempt_tx(tx, worker.clone(), project_ids.clone()) catch {
+                    _ => fail ProposalWriteError.StoreUnavailable,
+                }
+                if attempt.is_none() { fail ProposalWriteError.ExploreReportUnavailable }
+            }
+        })?
     }
 }
 
@@ -1309,53 +1235,26 @@ priv fn pf_require_existing(path: str) needs { std.sys.Fs } fails { ProposalWrit
     }
 }
 
-priv fn pf_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { ProposalWriteError } {
-    let .Some(cell) = rows.cell(ordinal, column) else {
-        fail ProposalWriteError.StoreUnavailable
-    }
-    let .Some(value) = cell.as_str() else {
-        fail ProposalWriteError.StoreUnavailable
-    }
-    value.clone()
+@derive(sql.Row)
+priv struct PfProposalRow {
+    pub proposal_id: str,
+    pub origin_id: str,
+    pub current_revision: i64,
+    pub draft_json: str,
+    pub mission_id: Option<str>,
 }
 
-priv fn pf_owned_text(value: str) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.text(value.clone())
+@derive(sql.Row)
+priv struct PfProjectRootRow {
+    pub root_path: str,
+    pub common_dir: str,
 }
 
-priv fn pf_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let value = cell.as_str() ?? return .None
-    .Some(value.clone())
-}
-
-priv fn pf_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { ProposalWriteError } {
-    let .Some(cell) = rows.cell(ordinal, column) else {
-        fail ProposalWriteError.StoreUnavailable
-    }
-    let .Some(value) = cell.as_i64() else {
-        fail ProposalWriteError.StoreUnavailable
-    }
-    if value < 0 {
-        fail ProposalWriteError.StoreUnavailable
-    }
-    value.to_u64()
-}
-
-priv fn pf_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<Receipt> needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
-    let rows = db.query_params(
-        "SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?",
-        [bsqlite.OwnedVal.text(request_id)],
+priv fn pf_receipt_tx(tx: sql.Tx, request_id: str) -> Option<Receipt> needs { sql.Db } fails { sql.Error, ProposalWriteError } {
+    tx.query_opt<Receipt>(
+        sql"SELECT operation AS operation,target AS target,payload AS payload,result_id AS result_id
+            FROM mission_operations WHERE request_id=${request_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    .Some(Receipt {
-        operation: pf_text_cell(rows, 0, 0)?,
-        target: pf_text_cell(rows, 0, 1)?,
-        payload: pf_text_cell(rows, 0, 2)?,
-        result_id: pf_text_cell(rows, 0, 3)?,
-    })
 }
 
 priv struct PfReplayKey {
@@ -1368,63 +1267,64 @@ priv struct PfReplayKey {
 priv fn pf_replay_at(
     path: str,
     key: PfReplayKey,
-) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProposalWriteError } {
+) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProposalWriteError } {
     pf_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let saved = pf_receipt_tx(mut db, key.request_id.clone())?
-    let .Some(receipt) = saved else { return .None }
-    if receipt.operation != key.kind || receipt.target != key.target || receipt.payload != key.payload {
-        fail ProposalWriteError.RequestIdConflict
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<MissionProposal> {
+            let saved = pf_receipt_tx(tx, key.request_id.clone())?
+            let .Some(receipt) = saved else { return .None }
+            if receipt.operation != key.kind || receipt.target != key.target || receipt.payload != key.payload {
+                fail ProposalWriteError.RequestIdConflict
+            }
+            let .Some(loaded) = pf_load_tx(tx, receipt.result_id.clone())? else {
+                fail ProposalWriteError.StoreUnavailable
+            }
+            .Some(loaded.0)
+        })?
     }
-    let .Some(loaded) = pf_load_tx(mut db, receipt.result_id)? else {
-        fail ProposalWriteError.StoreUnavailable
-    }
-    .Some(loaded.0)
 }
 
-priv fn pf_by_origin_tx(mut db: bsqlite.Database, origin_id: str) -> Option<MissionProposal> needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
-    let rows = db.query_params(
-        "SELECT proposal_id FROM mission_proposals WHERE origin_id=?",
-        [bsqlite.OwnedVal.text(origin_id)],
+priv fn pf_by_origin_tx(tx: sql.Tx, origin_id: str) -> Option<MissionProposal> needs { sql.Db } fails { sql.Error, ProposalWriteError } {
+    let proposal_id = tx.scalar_opt<str>(
+        sql"SELECT proposal_id FROM mission_proposals WHERE origin_id=${origin_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    let proposal_id = pf_text_cell(rows, 0, 0)?
-    let loaded = pf_load_tx(mut db, proposal_id)?
+    let .Some(proposal_id) = proposal_id else { return .None }
+    let loaded = pf_load_tx(tx, proposal_id)?
     let .Some(entry) = loaded else { return .None }
     .Some(entry.0)
 }
 
-priv fn pf_load_at(path: str, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProposalWriteError } {
+priv fn pf_load_at(path: str, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProposalWriteError } {
     pf_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    pf_load_tx(mut db, proposal_id)?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<(MissionProposal, bool)> {
+            pf_load_tx(tx, proposal_id.clone())?
+        })?
+    }
 }
 
-priv fn pf_load_tx(mut db: bsqlite.Database, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
-    let rows = db.query_params(
-        "SELECT p.proposal_id,p.origin_id,p.current_revision,r.draft_json,a.mission_id
+priv fn pf_load_tx(tx: sql.Tx, proposal_id: str) -> Option<(MissionProposal, bool)> needs { sql.Db } fails { sql.Error, ProposalWriteError } {
+    let row = tx.query_opt<PfProposalRow>(
+        sql"SELECT p.proposal_id AS proposal_id,p.origin_id AS origin_id,p.current_revision AS current_revision,
+                r.draft_json AS draft_json,a.mission_id AS mission_id
          FROM mission_proposals p
          JOIN mission_revisions r
            ON r.proposal_id=p.proposal_id AND r.revision=p.current_revision
          LEFT JOIN mission_approvals a ON a.proposal_id=p.proposal_id
-         WHERE p.proposal_id=?",
-        [bsqlite.OwnedVal.text(proposal_id)],
+         WHERE p.proposal_id=${proposal_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
+    let .Some(row) = row else { return .None }
+    if row.current_revision < 0i64 {
+        fail ProposalWriteError.StoreUnavailable
     }
-    let row_id = pf_text_cell(rows, 0, 0)?
-    let origin_id = pf_text_cell(rows, 0, 1)?
-    let revision = pf_u64_cell(rows, 0, 2)?
-    let draft_text = pf_text_cell(rows, 0, 3)?
-    let mission_id = pf_optional_text(rows, 0, 4)
+    let row_id = row.proposal_id.clone()
+    let origin_id = row.origin_id.clone()
+    let revision = row.current_revision.to_u64()
+    let draft_text = row.draft_json.clone()
+    let mission_id = row.mission_id.clone()
     match try std.json.decode<PfFullDraft>(draft_text.clone()) {
         .Ok(draft) => {
-            let status = if mission_id.is_some() { "approved" } else { draft.status.clone() }
+            let status = if mission_id.is_some() { "approved".clone() } else { draft.status.clone() }
             let saved_mission = if mission_id.is_some() { mission_id.clone() } else { draft.mission_id.clone() }
             .Some((
                 MissionProposal {
@@ -1442,7 +1342,7 @@ priv fn pf_load_tx(mut db: bsqlite.Database, proposal_id: str) -> Option<(Missio
         },
         .Err(_) => match try std.json.decode<PfNarrowDraft>(draft_text) {
             .Ok(draft) => {
-                let status = if mission_id.is_some() { "approved" } else { "draft" }
+                let status = if mission_id.is_some() { "approved".clone() } else { "draft".clone() }
                 let projects: Vec<ProposalProject> = []
                 for index in 0..draft.project_ids.len() {
                     let .Some(project_id) = draft.project_ids.get_cloned(index) else {
@@ -1485,19 +1385,19 @@ priv fn pf_project_root(path: str, project_id: str) -> str needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Fs,
     std.sys.Clock,
-} fails { bsqlite.Error, ProposalWriteError } {
+} fails { sql.Error, ProposalWriteError } {
     pf_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT root_path,common_dir FROM projects WHERE project_id=?",
-        [bsqlite.OwnedVal.text(project_id)],
-    )?
-    if rows.is_empty() {
+    let row = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.query_opt<PfProjectRootRow>(
+            "SELECT root_path AS root_path,common_dir AS common_dir FROM projects WHERE project_id=?",
+            [sql.text(project_id)],
+        )?
+    }
+    let .Some(row) = row else {
         fail ProposalWriteError.UnknownProject
     }
-    let root_path = pf_text_cell(rows, 0, 0)?
-    let common_dir = pf_text_cell(rows, 0, 1)?
+    let root_path = row.root_path.clone()
+    let common_dir = row.common_dir.clone()
     let checkout = host_blood.projects.CheckoutResolver.resolve(root_path.clone()) catch {
         _ => fail ProposalWriteError.ProjectUnavailable,
     }

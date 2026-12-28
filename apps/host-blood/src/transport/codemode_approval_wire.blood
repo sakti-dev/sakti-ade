@@ -94,14 +94,13 @@ priv fn codemode_approval_db_path() -> Option<str> needs {
     .Some(std.path.join(root, "host.sqlite3"))
 }
 
-priv fn codemode_approval_leader_text(
-    rows: bsqlite.RowSet,
-    ordinal: u64,
-    column: u64,
-) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+@derive(sql.Row)
+priv struct CodemodeApprovalLeaseRow {
+    pub scope: str,
+    pub mission_id: str,
+    pub turn_id: str,
+    pub mode: str,
+    pub session_target: str,
 }
 
 /// Whether the persisted approval ticket belongs to a Build Leader lease.
@@ -111,36 +110,28 @@ priv fn codemode_approval_leader_text(
 priv fn codemode_approval_is_leader_ticket(
     path: str,
     approval_id: str,
-) -> bool needs { std.sys.Fs } {
-    let db = match try bsqlite.Database.open(path) {
-        .Ok(db) => db,
-        .Err(_) => return false,
-    }
-    defer bsqlite.Database.close(move db)
-    let rows = match try db.query_params(
-        "SELECT l.scope,l.mission_id,l.turn_id,l.mode,l.session_target
-         FROM blood_codemode_approval_tickets t
-         JOIN blood_codemode_approval_leases l ON l.lease_id=t.lease_id
-         WHERE t.approval_id=?",
-        [bsqlite.OwnedVal.text(approval_id)],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return false,
-    }
-    if rows.is_empty() { return false }
-    let .Some(scope) = codemode_approval_leader_text(rows, 0u64, 0u64) else { return false }
-    if scope != "specify" { return false }
-    let .Some(mission_id) = codemode_approval_leader_text(rows, 0u64, 1u64) else { return false }
-    let .Some(turn_id) = codemode_approval_leader_text(rows, 0u64, 2u64) else { return false }
-    let .Some(mode_label) = codemode_approval_leader_text(rows, 0u64, 3u64) else { return false }
-    let .Some(target) = codemode_approval_leader_text(rows, 0u64, 4u64) else { return false }
-    let .Some(bound) = host_blood.missions.specify.leader_approval_binding_from_key(target) else {
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let found = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<CodemodeApprovalLeaseRow>(
+                "SELECT l.scope AS scope,l.mission_id AS mission_id,l.turn_id AS turn_id,l.mode AS mode,l.session_target AS session_target
+                 FROM blood_codemode_approval_tickets t
+                 JOIN blood_codemode_approval_leases l ON l.lease_id=t.lease_id
+                 WHERE t.approval_id=?1",
+                [sql.text(approval_id)],
+            )?
+        }
+    } catch { _ => return false }
+    let .Some(row) = found else { return false }
+    if row.scope != "specify" { return false }
+    let .Some(bound) = host_blood.missions.specify.leader_approval_binding_from_key(row.session_target.clone()) else {
         return false
     }
-    if bound.mission_id != mission_id || bound.turn_id != turn_id {
+    if bound.mission_id != row.mission_id || bound.turn_id != row.turn_id {
         return false
     }
-    let .Some(mode) = host_blood.toolkits.codemode.parse_approval_mode(mode_label) else {
+    let .Some(mode) = host_blood.toolkits.codemode.parse_approval_mode(row.mode.clone()) else {
         return false
     }
     bound.mode == mode

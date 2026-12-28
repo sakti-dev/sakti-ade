@@ -185,6 +185,165 @@ priv struct FinishPlan {
     pub diff: Option<host_blood.missions.work_slices.ResultDiff>,
 }
 
+@derive(sql.Row)
+priv struct MsRootPathRow {
+    pub root_path: str,
+}
+
+@derive(sql.Row)
+priv struct MsReplayBuildRow {
+    pub mission_id: str,
+    pub kind: str,
+    pub payload: str,
+    pub build_id: str,
+}
+
+@derive(sql.Row)
+priv struct MsBuildGateRow {
+    pub spec_revision: i64,
+    pub approved_revision: Option<i64>,
+    pub build_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MsProjectIdRow {
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct MsContentRow {
+    pub content: str,
+}
+
+@derive(sql.Row)
+priv struct MsMemberProjectRow {
+    pub project_id: str,
+    pub project_json: str,
+}
+
+@derive(sql.Row)
+priv struct MsProjectPathRow {
+    pub common_dir: str,
+    pub root_path: str,
+}
+
+@derive(sql.Row)
+priv struct MsGraphTextRow {
+    pub graph_json: str,
+}
+
+@derive(sql.Row)
+priv struct MsGraphSpecRow {
+    pub graph_json: str,
+    pub specification: str,
+}
+
+@derive(sql.Row)
+priv struct MsSliceRow {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub requires_json: str,
+    pub reference_ids_json: str,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub base_commit: Option<str>,
+    pub error_code: Option<str>,
+    pub diff_paths: Option<str>,
+    pub diff_patch: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MsCommitRow {
+    pub commit_oid: str,
+}
+
+@derive(sql.Row)
+priv struct MsAttemptRow {
+    pub build_id: str,
+    pub slice_id: str,
+    pub state: str,
+}
+
+@derive(sql.Row)
+priv struct MsSliceIdRow {
+    pub slice_id: str,
+}
+
+@derive(sql.Row)
+priv struct MsBuildAuthRow {
+    pub mission_id: str,
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct MsPinTipRow {
+    pub target_branch: str,
+    pub base_commit: str,
+    pub tip_commit: str,
+}
+
+@derive(sql.Row)
+priv struct MsPinRow {
+    pub base_commit: str,
+    pub tip_commit: str,
+}
+
+@derive(sql.Row)
+priv struct MsIntegrationRow {
+    pub attempt_id: str,
+    pub project_id: str,
+    pub previous_tip: str,
+    pub commit_oid: str,
+}
+
+@derive(sql.Row)
+priv struct MsRecoverRow {
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MsCommandReplayRow {
+    pub attempt_id: str,
+    pub command: str,
+}
+
+@derive(sql.Row)
+priv struct MsAttemptInfoRow {
+    pub build_id: str,
+    pub slice_id: str,
+    pub state: str,
+    pub mission_id: str,
+}
+
+@derive(sql.Row)
+priv struct MsStopControlRow {
+    pub intent: Option<str>,
+    pub generation: i64,
+    pub build_id: str,
+    pub slice_id: str,
+}
+
+@derive(sql.Row)
+priv struct MsTipRow {
+    pub tip_commit: str,
+}
+
+@derive(sql.Row)
+priv struct MsMissionRow {
+    pub mission_id: str,
+}
+
+@derive(sql.Row)
+priv struct MsControlRow {
+    pub intent: Option<str>,
+    pub generation: i64,
+    pub requeued: i64,
+}
+
 /// Durable [[Scheduler]] over the Host database.
 pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env } {
     fn approve(mission_id: str, request: BuildRequest) -> Accepted fails { Error } {
@@ -283,15 +442,15 @@ pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.
 /// Mission-worktree check requires one single Project, a matching frozen row,
 /// and a live worktree whose bytes still match that digest.
 priv fn graph_check_digest(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     data_dir: str,
     mission_id: str,
     revision: u64,
     projects: Vec<ProjectBase>,
     content: host_blood.missions.specify.RevisionContent,
 ) -> Option<str> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, Error } {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, sql.Db,
+} fails { sql.Error, Error } {
     let .Some(check) = content.verification_check.clone() else { return .None }
     if !host_blood.missions.specify.valid_verification_check(check.clone()) {
         fail Error.CheckUnavailable
@@ -301,23 +460,19 @@ priv fn graph_check_digest(
     }
     if projects.len() != 1 { fail Error.SingleProjectRequired }
     let project = projects[0].clone()
-    let frozen = host_blood.missions.build.check_snapshot_digest_in_db(
-        mut tx, mission_id.clone(), revision, project.project_id.clone(), check.clone(),
+    let frozen = host_blood.missions.build.check_snapshot_digest_in_tx(
+        tx, mission_id.clone(), revision, project.project_id.clone(), check.clone(),
     ) catch {
         host_blood.missions.build.PreviewError.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
         host_blood.missions.build.PreviewError.CheckUnavailable => fail Error.CheckUnavailable,
         host_blood.missions.build.PreviewError.SingleProjectRequired => fail Error.SingleProjectRequired,
         _ => fail Error.CheckSnapshotStale,
     }
-    let root_rows = tx.query_params(
-        "SELECT root_path FROM projects WHERE project_id=?",
-        [bsqlite.OwnedVal.text(project.project_id.clone())],
+    let root_row = tx.query_opt<MsRootPathRow>(
+        sql"SELECT root_path AS root_path FROM projects WHERE project_id=${project.project_id.clone()}",
     )?
-    if root_rows.is_empty() { fail Error.CheckSnapshotStale }
-    let root_path = text_cell(root_rows, 0, 0) catch {
-        Error.StoreUnavailable => fail Error.CheckSnapshotStale,
-        _ => ?,
-    }
+    let .Some(root_row) = root_row else { fail Error.CheckSnapshotStale }
+    let root_path = root_row.root_path
     let preview_project = host_blood.missions.build.PreviewProject {
         project_id: project.project_id.clone(),
         name: "",
@@ -330,7 +485,7 @@ priv fn graph_check_digest(
     .Some(frozen)
 }
 
-priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplied: Option<Vec<ProjectBase>>, selections: Option<BuildSelections>) -> Accepted needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
+priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplied: Option<Vec<ProjectBase>>, selections: Option<BuildSelections>) -> Accepted needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if mission_id.is_empty() || !host_blood.missions.specify.valid_uuid(request.request_id) || request.revision == 0 {
         fail Error.InvalidRequest
     }
@@ -338,191 +493,139 @@ priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplie
     let candidate_id = std.Uuid.text(std.Uuid.v4() ?? fail Error.StoreUnavailable)
     let data_dir = host_blood.missions.build.check_data_dir(path.clone())
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Accepted {
-        let replay = tx.query_params(
-            "SELECT b.mission_id,o.kind,o.payload,o.build_id
-             FROM build_operations o JOIN build_authorizations b ON b.build_id=o.build_id
-             WHERE o.request_id=?",
-            [bsqlite.OwnedVal.text(request.request_id.clone())],
-        )?
-        if !replay.is_empty() {
-            let saved_mission = text_cell(replay, 0, 0)?
-            let kind = text_cell(replay, 0, 1)?
-            let saved_payload = text_cell(replay, 0, 2)?
-            let saved_build = text_cell(replay, 0, 3)?
-            if saved_mission != mission_id || kind != APPROVE_MULTI_KIND || saved_payload != payload {
-                fail Error.RequestIdConflict
-            }
-            let .Some(graph) = graph_by_build(mut tx, saved_build)? else {
-                fail Error.StoreUnavailable
-            }
-            return Accepted { graph: graph, replayed: true }
-        }
-        let gate_rows = tx.query_params(
-            "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        )?
-        if gate_rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        let current = u64_cell(gate_rows, 0, 0)?
-        let approved = optional_u64_cell(gate_rows, 0, 1)
-        let existing_build = optional_text_cell(gate_rows, 0, 2)
-        if current != request.revision {
-            fail Error.StaleRevision
-        }
-        if approved != .Some(request.revision) {
-            fail Error.InvalidRequest
-        }
-        if existing_build is .Some(_) {
-            fail Error.BuildExists
-        }
-        let projects = match supplied {
-            .None => mission_project_pins(mut tx, mission_id.clone())?,
-            .Some(pins) => {
-                if pins.is_empty() { fail Error.PinChanged }
-                let members = tx.query_params(
-                    "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-                    [bsqlite.OwnedVal.text(mission_id)],
-                )?
-                if members.len() != pins.len() { fail Error.PinChanged }
-                for index in 0..pins.len() {
-                    if text_cell(members, index, 0)? != pins[index].project_id { fail Error.PinChanged }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> Accepted {
+            let replay = tx.query_opt<MsReplayBuildRow>(
+                sql"SELECT b.mission_id AS mission_id,o.kind AS kind,o.payload AS payload,o.build_id AS build_id
+                 FROM build_operations o JOIN build_authorizations b ON b.build_id=o.build_id
+                 WHERE o.request_id=${request.request_id.clone()}",
+            )?
+            if replay is .Some(row) {
+                if row.mission_id != mission_id || row.kind != APPROVE_MULTI_KIND || row.payload != payload {
+                    fail Error.RequestIdConflict
                 }
-                pins.clone()
-            },
-        }
-        let rev_rows = tx.query_params(
-            "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-            ],
-        )?
-        if rev_rows.is_empty() {
-            fail Error.StaleRevision
-        }
-        let content_text = text_cell(rev_rows, 0, 0)?
-        let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(content_text.clone()) {
-            .Ok(value) => value,
-            .Err(_) => fail Error.StoreUnavailable,
-        }
-        validate_graph(content.clone(), projects.clone())?
-
-        let check_digest = graph_check_digest(
-            mut tx, data_dir, mission_id.clone(), request.revision, projects.clone(), content.clone(),
-        )?
-
-        let graph = Graph {
-            mission_id: mission_id.clone(),
-            build_id: candidate_id.clone(),
-            revision: request.revision,
-            projects: projects.clone(),
-            slices: content.deliverables.clone(),
-        }
-        let _ = tx.exec_params(
-            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
-             VALUES(?,?,?,?,'ready',?)",
-            [
-                bsqlite.OwnedVal.text(candidate_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-                bsqlite.OwnedVal.text(content_text),
-                match check_digest {
-                    .Some(digest) => bsqlite.OwnedVal.text(digest),
-                    .None => bsqlite.OwnedVal.Null,
+                let .Some(graph) = graph_by_build(tx, row.build_id.clone())? else {
+                    fail Error.StoreUnavailable
+                }
+                return Accepted { graph: graph, replayed: true }
+            }
+            let gate_rows = tx.query_opt<MsBuildGateRow>(
+                sql"SELECT spec_revision AS spec_revision,approved_revision AS approved_revision,build_id AS build_id
+                 FROM mission_delivery_gate WHERE mission_id=${mission_id.clone()}",
+            )?
+            let .Some(gate_row) = gate_rows else { fail Error.UnknownMission }
+            if gate_row.spec_revision < 0i64 { fail Error.StoreUnavailable }
+            let current = gate_row.spec_revision.to_u64()
+            let approved: Option<u64> = match gate_row.approved_revision {
+                .Some(value) => if value < 0i64 { .None } else { .Some(value.to_u64()) },
+                .None => .None,
+            }
+            let existing_build = gate_row.build_id.clone()
+            if current != request.revision {
+                fail Error.StaleRevision
+            }
+            if approved != .Some(request.revision) {
+                fail Error.InvalidRequest
+            }
+            if existing_build is .Some(_) {
+                fail Error.BuildExists
+            }
+            let projects = match supplied {
+                .None => mission_project_pins(tx, mission_id.clone())?,
+                .Some(pins) => {
+                    if pins.is_empty() { fail Error.PinChanged }
+                    let members = tx.query_as<MsProjectIdRow>(
+                        sql"SELECT project_id AS project_id FROM mission_members WHERE mission_id=${mission_id.clone()} ORDER BY ordinal",
+                    )?
+                    if members.len() != pins.len() { fail Error.PinChanged }
+                    for index in 0..pins.len() {
+                        if members[index].project_id != pins[index].project_id { fail Error.PinChanged }
+                    }
+                    pins.clone()
                 },
-            ],
-        )?
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-             VALUES(?,?,?,?,?,0)",
-            [
-                bsqlite.OwnedVal.text(candidate_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(std.json.encode(graph.clone())),
-            ],
-        )?
-        let ordinal: u64 = 0
-        for project in projects.view_of() {
-            let _ = tx.exec_params(
-                "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-                 VALUES(?,?,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(candidate_id.clone()),
-                    bsqlite.OwnedVal.Int(ordinal.to_i64()),
-                    bsqlite.OwnedVal.text(project.project_id),
-                    bsqlite.OwnedVal.text(project.target_branch),
-                    bsqlite.OwnedVal.text(project.base_commit),
-                    bsqlite.OwnedVal.text(project.base_commit),
-                ],
+            }
+            let rev_rows = tx.query_opt<MsContentRow>(
+                sql"SELECT content AS content FROM specify_revisions WHERE mission_id=${mission_id.clone()} AND revision=${request.revision.to_i64()}",
             )?
-            ordinal += 1
-        }
-        let slice_ordinal: u64 = 0
-        for deliverable in content.deliverables.view_of() {
-            let _ = tx.exec_params(
-                "INSERT INTO blood_multi_slices(
-                    build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-                 VALUES(?,?,?,?,?,?,?,'queued',NULL,NULL,NULL,NULL,NULL,0,0)",
-                [
-                    bsqlite.OwnedVal.text(candidate_id.clone()),
-                    bsqlite.OwnedVal.Int(slice_ordinal.to_i64()),
-                    bsqlite.OwnedVal.text(deliverable.id.clone()),
-                    bsqlite.OwnedVal.text(deliverable.project_id.clone()),
-                    bsqlite.OwnedVal.text(deliverable.title.clone()),
-                    bsqlite.OwnedVal.text(std.json.encode(deliverable.r#requires.clone())),
-                    bsqlite.OwnedVal.text(std.json.encode(deliverable.reference_ids.clone())),
-                ],
+            let .Some(rev_row) = rev_rows else { fail Error.StaleRevision }
+            let content_text = rev_row.content
+            let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(content_text.clone()) {
+                .Ok(value) => value,
+                .Err(_) => fail Error.StoreUnavailable,
+            }
+            validate_graph(content.clone(), projects.clone())?
+
+            let check_digest = graph_check_digest(
+                tx, data_dir.clone(), mission_id.clone(), request.revision, projects.clone(), content.clone(),
             )?
-            slice_ordinal += 1
-        }
-        let updated = tx.exec_params(
-            "UPDATE mission_delivery_gate SET build_id=?
-             WHERE mission_id=? AND spec_revision=? AND approved_revision=? AND build_id IS NULL",
-            [
-                bsqlite.OwnedVal.text(candidate_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-                bsqlite.OwnedVal.Int(request.revision.to_i64()),
-            ],
-        )?
-        if updated != 1 {
-            fail Error.BuildExists
-        }
-        let _ = tx.exec_params(
-            "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(candidate_id.clone()),
-                bsqlite.OwnedVal.text(APPROVE_MULTI_KIND),
-                bsqlite.OwnedVal.text(payload),
-            ],
-        )?
-        if selections is .Some(binding) {
-            let _ = tx.exec_params(
-                "INSERT INTO blood_build_agent_selections(build_id,worker_selection,verify_selection)
-                 VALUES(?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(candidate_id.clone()),
-                    bsqlite.OwnedVal.text(std.json.encode(binding.worker)),
-                    bsqlite.OwnedVal.text(std.json.encode(binding.verify)),
-                ],
+
+            let graph = Graph {
+                mission_id: mission_id.clone(),
+                build_id: candidate_id.clone(),
+                revision: request.revision,
+                projects: projects.clone(),
+                slices: content.deliverables.clone(),
+            }
+            let digest_bind = match check_digest {
+                .Some(digest) => sql.text(digest),
+                .None => sql.Val.Null,
+            }
+            let _ = tx.exec(
+                sql"INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
+                 VALUES(${candidate_id.clone()},${mission_id.clone()},${request.revision.to_i64()},${content_text.clone()},'ready',${digest_bind})",
             )?
-        }
-        Accepted { graph: graph, replayed: false }
-    })?
+            let _ = tx.exec(
+                sql"INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+                 VALUES(${candidate_id.clone()},${mission_id.clone()},${request.revision.to_i64()},${request.request_id.clone()},${std.json.encode(graph.clone())},0)",
+            )?
+            let ordinal: u64 = 0
+            for project in projects.view_of() {
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+                     VALUES(${candidate_id.clone()},${ordinal.to_i64()},${project.project_id.clone()},${project.target_branch.clone()},
+                        ${project.base_commit.clone()},${project.base_commit.clone()})",
+                )?
+                ordinal += 1u64
+            }
+            let slice_ordinal: u64 = 0
+            for deliverable in content.deliverables.view_of() {
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_slices(
+                        build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                        state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                     VALUES(${candidate_id.clone()},${slice_ordinal.to_i64()},${deliverable.id.clone()},${deliverable.project_id.clone()},
+                        ${deliverable.title.clone()},${std.json.encode(deliverable.r#requires.clone())},
+                        ${std.json.encode(deliverable.reference_ids.clone())},'queued',NULL,NULL,NULL,NULL,NULL,0,0)",
+                )?
+                slice_ordinal += 1u64
+            }
+            let updated = tx.exec(
+                sql"UPDATE mission_delivery_gate SET build_id=${candidate_id.clone()}
+                 WHERE mission_id=${mission_id.clone()} AND spec_revision=${request.revision.to_i64()}
+                   AND approved_revision=${request.revision.to_i64()} AND build_id IS NULL",
+            )?
+            if updated != 1i64 {
+                fail Error.BuildExists
+            }
+            let _ = tx.exec(
+                sql"INSERT INTO build_operations(request_id,build_id,kind,payload)
+                 VALUES(${request.request_id.clone()},${candidate_id.clone()},${APPROVE_MULTI_KIND},${payload.clone()})",
+            )?
+            if selections is .Some(binding) {
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_build_agent_selections(build_id,worker_selection,verify_selection)
+                     VALUES(${candidate_id.clone()},${std.json.encode(binding.worker)},${std.json.encode(binding.verify)})",
+                )?
+            }
+            Accepted { graph: graph, replayed: false }
+        })?
+    }
 }
 
-priv fn mission_project_pins(mut db: bsqlite.Database, mission_id: str) -> Vec<ProjectBase> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT project_id,project_json FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
+priv fn mission_project_pins(tx: sql.Tx, mission_id: str) -> Vec<ProjectBase> needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let rows = tx.query_as<MsMemberProjectRow>(
+        sql"SELECT project_id AS project_id,project_json AS project_json
+         FROM mission_members WHERE mission_id=${mission_id.clone()} ORDER BY ordinal",
     )?
     if rows.is_empty() {
         fail Error.UnknownMission
@@ -530,13 +633,13 @@ priv fn mission_project_pins(mut db: bsqlite.Database, mission_id: str) -> Vec<P
     if rows.len() > 8 {
         fail Error.InvalidRequest
     }
-    let has_projects_table = table_exists(mut db, "projects")?
+    let has_projects_table = table_exists(tx, "projects")?
     let seen_common = Set.new<str>()
     let seen_root = Set.new<str>()
     let pins: Vec<ProjectBase> = []
-    for ordinal in 0..rows.len() {
-        let project_id = text_cell(rows, ordinal, 0)?
-        let project_text = text_cell(rows, ordinal, 1)?
+    for row in rows.view_of() {
+        let project_id = row.project_id.clone()
+        let project_text = row.project_json.clone()
         let saved = match try std.json.decode<SavedProject>(project_text) {
             .Ok(value) => value,
             .Err(_) => fail Error.InvalidRequest,
@@ -548,14 +651,11 @@ priv fn mission_project_pins(mut db: bsqlite.Database, mission_id: str) -> Vec<P
             fail Error.InvalidRequest
         }
         if has_projects_table {
-            let project_rows = db.query_params(
-                "SELECT common_dir,root_path FROM projects WHERE project_id=?",
-                [bsqlite.OwnedVal.text(project_id)],
+            let project_row = tx.query_opt<MsProjectPathRow>(
+                sql"SELECT common_dir AS common_dir,root_path AS root_path FROM projects WHERE project_id=${project_id.clone()}",
             )?
-            if !project_rows.is_empty() {
-                let common_dir = text_cell(project_rows, 0, 0)?
-                let root_path = text_cell(project_rows, 0, 1)?
-                if !seen_common.insert(common_dir) || !seen_root.insert(root_path) {
+            if project_row is .Some(paths) {
+                if !seen_common.insert(paths.common_dir.clone()) || !seen_root.insert(paths.root_path.clone()) {
                     fail Error.InvalidRequest
                 }
             }
@@ -569,7 +669,6 @@ priv fn mission_project_pins(mut db: bsqlite.Database, mission_id: str) -> Vec<P
     pins
 }
 
-/// Validate the approved revision as a nonempty DAG over exact Mission members.
 pub fn validate_graph(content: host_blood.missions.specify.RevisionContent, projects: Vec<ProjectBase>) -> () fails { Error } {
     if content.deliverables.is_empty() || content.deliverables.len() > 64 {
         fail Error.InvalidRequest
@@ -677,44 +776,37 @@ priv fn member_contains(values: Vec<str>, value: str) -> bool {
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     if mission_id.is_empty() {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    let rows = db.query_params(
-        "SELECT graph_json FROM blood_multi_builds WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
-    if rows.is_empty() {
-        return .None
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let row = sql.query_opt<MsGraphTextRow>(
+            "SELECT graph_json FROM blood_multi_builds WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+            [sql.text(mission_id)],
+        )?
+        let .Some(row) = row else { return .None }
+        let graph = match try std.json.decode<Graph>(row.graph_json) {
+            .Ok(value) => value,
+            .Err(_) => fail Error.StoreUnavailable,
+        }
+        .Some(graph)
     }
-    let text = text_cell(rows, 0, 0)?
-    let graph = match try std.json.decode<Graph>(text) {
-        .Ok(value) => value,
-        .Err(_) => fail Error.StoreUnavailable,
-    }
-    .Some(graph)
 }
 
-priv fn graph_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Graph> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT b.graph_json,a.specification FROM blood_multi_builds b
-         JOIN build_authorizations a USING(build_id) WHERE b.build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
+priv fn graph_by_build(tx: sql.Tx, build_id: str) -> Option<Graph> needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<MsGraphSpecRow>(
+        sql"SELECT b.graph_json AS graph_json,a.specification AS specification FROM blood_multi_builds b
+         JOIN build_authorizations a USING(build_id) WHERE b.build_id=${build_id.clone()}",
     )?
-    if rows.is_empty() {
-        return .None
-    }
-    let text = text_cell(rows, 0, 0)?
-    let graph = match try std.json.decode<Graph>(text) {
+    let .Some(row) = row else { return .None }
+    let graph = match try std.json.decode<Graph>(row.graph_json.clone()) {
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
-    let specification = text_cell(rows, 0, 1)?
+    let specification = row.specification.clone()
     let original: Vec<host_blood.missions.specify.Deliverable> = match try std.json.decode<host_blood.missions.specify.RevisionContent>(specification.clone()) {
         .Ok(value) => value.deliverables,
         .Err(_) => match try std.json.decode<InheritedSpecification>(specification.clone()) {
@@ -732,304 +824,262 @@ priv fn graph_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Graph>
     })
 }
 
-priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     if build_id.is_empty() {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    db.transaction(|mut tx: bsqlite.Database| -> Vec<SliceView> {
-        let exists = tx.query_params(
-            "SELECT 1 FROM blood_multi_builds WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        )?
-        if exists.is_empty() {
-            return []
-        }
-        let rows = tx.query_params(
-            "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-             FROM blood_multi_slices WHERE build_id=? AND error_code IS NOT 'slice_retired' ORDER BY ordinal",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        )?
-        let views: Vec<SliceView> = []
-        for ordinal in 0..rows.len() {
-            let record = slice_record(rows, ordinal)?
-            let projected = project_slice(record)
-            let receipt_rows = tx.query_params(
-                "SELECT commit_oid FROM blood_multi_integrations WHERE build_id=? AND slice_id=?",
-                [
-                    bsqlite.OwnedVal.text(build_id.clone()),
-                    bsqlite.OwnedVal.text(record.slice_id),
-                ],
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Vec<SliceView> {
+            let exists = tx.scalar_opt<i64>(
+                sql"SELECT 1 FROM blood_multi_builds WHERE build_id=${build_id.clone()}",
             )?
-            let integrated: Option<str> = if receipt_rows.is_empty() {
-                .None
-            } else {
-                .Some(text_cell(receipt_rows, 0, 0)?)
+            if exists is .None {
+                return []
             }
-            views.push(SliceView {
-                slice: projected,
-                base_commit: record.base_commit.clone(),
-                diff: record.diff.clone(),
-                integrated_commit: integrated,
-            })
-        }
-        views
-    })?
+            let rows = tx.query_as<MsSliceRow>(
+                sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                        requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                        state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                        diff_paths AS diff_paths,diff_patch AS diff_patch
+                 FROM blood_multi_slices WHERE build_id=${build_id.clone()} AND error_code IS NOT 'slice_retired' ORDER BY ordinal",
+            )?
+            let views: Vec<SliceView> = []
+            for row in rows.view_of() {
+                let record = slice_record(row.clone())?
+                let projected = project_slice(record.clone())
+                let receipt = tx.query_opt<MsCommitRow>(
+                    sql"SELECT commit_oid AS commit_oid FROM blood_multi_integrations
+                     WHERE build_id=${build_id.clone()} AND slice_id=${record.slice_id.clone()}",
+                )?
+                let integrated: Option<str> = match receipt {
+                    .Some(value) => .Some(value.commit_oid),
+                    .None => .None,
+                }
+                views.push(SliceView {
+                    slice: projected,
+                    base_commit: record.base_commit.clone(),
+                    diff: record.diff.clone(),
+                    integrated_commit: integrated,
+                })
+            }
+            views
+        })?
+    }
 }
 
 // --- Claims -----------------------------------------------------------------
 
-priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn held_slice(tx: sql.Tx, build_id: str, slice_id: str) -> bool needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    if !table_exists(tx, "leader_adjustment_fences")? { return false }
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM leader_adjustment_fences f
+         JOIN leader_adjustments j USING(turn_id)
+         WHERE j.build_id=${build_id.clone()} AND j.state IN ('holding','stale')
+           AND f.slice_id=${slice_id.clone()} LIMIT 1",
+    )?
+    found is .Some(_)
+}
+
+priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     if attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<host_blood.missions.work_slices.Claim> {
-        control_install(mut tx)?
-        let existing = tx.query_params(
-            "SELECT build_id,slice_id,state FROM blood_multi_attempts WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(attempt_id.clone())],
-        )?
-        if !existing.is_empty() {
-            let build_id = text_cell(existing, 0, 0)?
-            let slice_id = text_cell(existing, 0, 1)?
-            let attempt_state = text_cell(existing, 0, 2)?
-            let rows = tx.query_params(
-                "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                        state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-                 FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-                [
-                    bsqlite.OwnedVal.text(build_id),
-                    bsqlite.OwnedVal.text(slice_id),
-                ],
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> Option<host_blood.missions.work_slices.Claim> {
+            control_install(tx)?
+            let existing = tx.query_opt<MsAttemptRow>(
+                sql"SELECT build_id AS build_id,slice_id AS slice_id,state AS state
+                 FROM blood_multi_attempts WHERE attempt_id=${attempt_id.clone()}",
             )?
-            if rows.is_empty() {
-                fail Error.StoreUnavailable
-            }
-            let record = slice_record(rows, 0)?
-            if record.attempt_id != .Some(attempt_id.clone()) || record.error_code == .Some("slice_retired") {
+            if existing is .Some(att) {
+                let build_id = att.build_id.clone()
+                let slice_id = att.slice_id.clone()
+                let attempt_state = att.state.clone()
+                let row = tx.query_opt<MsSliceRow>(
+                    sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                            requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                            state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                            diff_paths AS diff_paths,diff_patch AS diff_patch
+                     FROM blood_multi_slices WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}",
+                )?
+                let .Some(row) = row else { fail Error.StoreUnavailable }
+                let record = slice_record(row.clone())?
+                if record.attempt_id != .Some(attempt_id.clone()) || record.error_code == .Some("slice_retired") {
+                    return .None
+                }
+                if attempt_state == "active" {
+                    if record.state != "running" {
+                        return .None
+                    }
+                    let tip = project_tip(tx, build_id.clone(), record.project_id.clone())?
+                    let generation = match load_control(tx, attempt_id.clone())? {
+                        .Some(control) => control.generation,
+                        .None => 0u64,
+                    }
+                    let base = match record.base_commit.clone() {
+                        .Some(saved) => saved,
+                        .None => tip,
+                    }
+                    return .Some(make_claim(tx, record, attempt_id.clone(), base, generation)?)
+                }
                 return .None
             }
-            if attempt_state == "active" {
-                if record.state != "running" {
-                    return .None
-                }
-                let tip = project_tip(mut tx, build_id, record.project_id)?
-                let generation = match load_control(mut tx, attempt_id.clone())? {
-                    .Some(control) => control.generation,
-                    .None => 0,
-                }
-                let base = match record.base_commit.clone() {
-                    .Some(saved) => saved,
-                    .None => tip,
-                }
-                return .Some(make_claim(mut tx, record, attempt_id.clone(), base, generation)?)
-            }
-            return .None
-        }
-        let running = tx.query(
-            "SELECT count(*) FROM blood_multi_slices WHERE state='running'",
-        )?
-        if running.len() == 0 || u64_cell(running, 0, 0)? >= CAPACITY {
-            return .None
-        }
-        let rows = tx.query(
-            "SELECT s.build_id,s.slice_id,s.project_id,s.title,s.requires_json,s.reference_ids_json,
-                    s.state,s.attempt_id,s.base_commit,s.error_code,s.diff_paths,s.diff_patch
-             FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
-             WHERE s.state='queued'
-             ORDER BY CASE WHEN s.attempt_id IS NULL THEN 1 ELSE 0 END, b.sequence, s.ordinal",
-        )?
-        let chosen: Option<SliceRecord> = .None
-        for ordinal in 0..rows.len() {
-            let record = slice_record(rows, ordinal)?
-            if leader_adjustment_held(mut tx, record.build_id).contains(record.slice_id) {
-                continue
-            }
-            let deliverable = deliverable_from(record)
-            let integrated_rows = tx.query_params(
-                "SELECT slice_id FROM blood_multi_integrations WHERE build_id=?",
-                [bsqlite.OwnedVal.text(record.build_id)],
+            let running = tx.scalar<i64>(
+                sql"SELECT count(*) AS running FROM blood_multi_slices WHERE state='running'",
             )?
-            let integrated: Vec<str> = []
-            for index in 0..integrated_rows.len() {
-                integrated.push(text_cell(integrated_rows, index, 0)?)
+            if running >= CAPACITY.to_i64() {
+                return .None
             }
-            if !prerequisites_integrated(deliverable, integrated) {
-                continue
-            }
-            let busy = tx.query_params(
-                "SELECT count(*) FROM blood_multi_slices
-                 WHERE project_id=? AND state IN ('running','awaiting_integration')",
-                [bsqlite.OwnedVal.text(record.project_id)],
+            let rows = tx.query_as<MsSliceRow>(
+                sql"SELECT s.build_id AS build_id,s.slice_id AS slice_id,s.project_id AS project_id,s.title AS title,
+                        s.requires_json AS requires_json,s.reference_ids_json AS reference_ids_json,
+                        s.state AS state,s.attempt_id AS attempt_id,s.base_commit AS base_commit,s.error_code AS error_code,
+                        s.diff_paths AS diff_paths,s.diff_patch AS diff_patch
+                 FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
+                 WHERE s.state='queued'
+                 ORDER BY CASE WHEN s.attempt_id IS NULL THEN 1 ELSE 0 END, b.sequence, s.ordinal",
             )?
-            if !busy.is_empty() && u64_cell(busy, 0, 0)? > 0 {
-                continue
+            let chosen: Option<SliceRecord> = .None
+            for row in rows.view_of() {
+                let record = slice_record(row.clone())?
+                if held_slice(tx, record.build_id.clone(), record.slice_id.clone())? {
+                    continue
+                }
+                let deliverable = deliverable_from(record.clone())
+                let integrated_rows = tx.query_as<MsSliceIdRow>(
+                    sql"SELECT slice_id AS slice_id FROM blood_multi_integrations WHERE build_id=${record.build_id.clone()}",
+                )?
+                let integrated: Vec<str> = []
+                for value in integrated_rows.view_of() {
+                    integrated.push(value.slice_id.clone())
+                }
+                if !prerequisites_integrated(deliverable, integrated) {
+                    continue
+                }
+                let busy = tx.scalar<i64>(
+                    sql"SELECT count(*) AS busy FROM blood_multi_slices
+                     WHERE project_id=${record.project_id.clone()} AND state IN ('running','awaiting_integration')",
+                )?
+                if busy > 0i64 {
+                    continue
+                }
+                chosen = .Some(record)
+                break
             }
-            chosen = .Some(record)
-            break
-        }
-        let .Some(record) = chosen else { return .None }
-        match record.attempt_id.clone() {
-            .Some(existing_attempt) => {
-                let .Some(control) = load_control(mut tx, existing_attempt)? else {
-                    return .None
-                }
-                if !control.requeued || control.intent.is_some() {
-                    return .None
-                }
-                let .Some(base) = record.base_commit.clone() else {
-                    return .None
-                }
-                let tip = project_tip(mut tx, record.build_id, record.project_id)?
-                if tip != base {
-                    fail Error.PinChanged
-                }
-                let updated = tx.exec_params(
-                    "UPDATE blood_multi_slices
-                     SET state='running',base_commit=?,error_code=NULL,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id=?",
-                    [
-                        bsqlite.OwnedVal.text(base),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(record.build_id),
-                        bsqlite.OwnedVal.text(record.slice_id),
-                        bsqlite.OwnedVal.text(existing_attempt),
-                    ],
-                )?
-                if updated != 1 {
-                    fail Error.StoreUnavailable
-                }
-                let resumed = tx.exec_params(
-                    "UPDATE blood_multi_attempts SET state='active',ended_ms=NULL,started_ms=?
-                     WHERE attempt_id=? AND state='interrupted'",
-                    [
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(existing_attempt),
-                    ],
-                )?
-                if resumed != 1 {
-                    fail Error.StaleAttempt
-                }
-                let _ = tx.exec_params(
-                    "UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=? WHERE attempt_id=?",
-                    [
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(existing_attempt),
-                    ],
-                )?
-                append_activity(
-                    mut tx,
-                    record.build_id,
-                    existing_attempt,
-                    ts_ms,
-                    host_blood.conversations.Event.TurnStarted,
-                )?
-                let claimed = tx.query_params(
-                    "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                            state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-                     FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-                    [
-                        bsqlite.OwnedVal.text(record.build_id),
-                        bsqlite.OwnedVal.text(record.slice_id),
-                    ],
-                )?
-                if claimed.is_empty() {
-                    fail Error.StoreUnavailable
-                }
-                let saved = slice_record(claimed, 0)?
-                .Some(make_claim(mut tx, saved, existing_attempt, base, control.generation)?)
-            },
-            .None => {
-                let tip = project_tip(mut tx, record.build_id, record.project_id)?
-                let updated = tx.exec_params(
-                    "UPDATE blood_multi_slices
-                     SET state='running',attempt_id=?,base_commit=?,error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id IS NULL",
-                    [
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                        bsqlite.OwnedVal.text(tip),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(record.build_id),
-                        bsqlite.OwnedVal.text(record.slice_id),
-                    ],
-                )?
-                if updated != 1 {
-                    fail Error.StoreUnavailable
-                }
-                let _ = tx.exec_params(
-                    "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-                     VALUES(?,?,?,'active',?)",
-                    [
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                        bsqlite.OwnedVal.text(record.build_id),
-                        bsqlite.OwnedVal.text(record.slice_id),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                    ],
-                )?
-                let build_rows = tx.query_params(
-                    "SELECT mission_id FROM blood_multi_builds WHERE build_id=?",
-                    [bsqlite.OwnedVal.text(record.build_id)],
-                )?
-                if build_rows.is_empty() {
-                    fail Error.UnknownMission
-                }
-                let mission_id = text_cell(build_rows, 0, 0)?
-                let _ = tx.exec_params(
-                    "INSERT INTO blood_multi_worker_control(
-                        attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-                     VALUES(?,?,?,?,NULL,0,0,?)",
-                    [
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                        bsqlite.OwnedVal.text(record.build_id),
-                        bsqlite.OwnedVal.text(record.slice_id),
-                        bsqlite.OwnedVal.text(mission_id),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                    ],
-                )?
-                append_activity(
-                    mut tx,
-                    record.build_id,
-                    attempt_id.clone(),
-                    ts_ms,
-                    host_blood.conversations.Event.TurnStarted,
-                )?
-                let claimed = tx.query_params(
-                    "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                            state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-                     FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-                    [
-                        bsqlite.OwnedVal.text(record.build_id),
-                        bsqlite.OwnedVal.text(record.slice_id),
-                    ],
-                )?
-                if claimed.is_empty() {
-                    fail Error.StoreUnavailable
-                }
-                let saved = slice_record(claimed, 0)?
-                .Some(make_claim(mut tx, saved, attempt_id.clone(), tip, 0)?)
-            },
-        }
-    })?
+            let .Some(record) = chosen else { return .None }
+            match record.attempt_id.clone() {
+                .Some(existing_attempt) => {
+                    let .Some(control) = load_control(tx, existing_attempt.clone())? else {
+                        return .None
+                    }
+                    if !control.requeued || control.intent.is_some() {
+                        return .None
+                    }
+                    let .Some(base) = record.base_commit.clone() else {
+                        return .None
+                    }
+                    let tip = project_tip(tx, record.build_id.clone(), record.project_id.clone())?
+                    if tip != base {
+                        fail Error.PinChanged
+                    }
+                    let updated = tx.exec(
+                        sql"UPDATE blood_multi_slices
+                         SET state='running',base_commit=${base.clone()},error_code=NULL,updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${record.build_id.clone()} AND slice_id=${record.slice_id.clone()}
+                           AND state='queued' AND attempt_id=${existing_attempt.clone()}",
+                    )?
+                    if updated != 1i64 {
+                        fail Error.StoreUnavailable
+                    }
+                    let resumed = tx.exec(
+                        sql"UPDATE blood_multi_attempts SET state='active',ended_ms=NULL,started_ms=${ts_ms.to_i64()}
+                         WHERE attempt_id=${existing_attempt.clone()} AND state='interrupted'",
+                    )?
+                    if resumed != 1i64 {
+                        fail Error.StaleAttempt
+                    }
+                    let _ = tx.exec(
+                        sql"UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=${ts_ms.to_i64()}
+                         WHERE attempt_id=${existing_attempt.clone()}",
+                    )?
+                    append_activity_tx(
+                        tx, record.build_id.clone(), existing_attempt.clone(), ts_ms,
+                        host_blood.conversations.Event.TurnStarted,
+                    )?
+                    let claimed = tx.query_opt<MsSliceRow>(
+                        sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                                requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                                state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                                diff_paths AS diff_paths,diff_patch AS diff_patch
+                         FROM blood_multi_slices WHERE build_id=${record.build_id.clone()} AND slice_id=${record.slice_id.clone()}",
+                    )?
+                    let .Some(claimed) = claimed else { fail Error.StoreUnavailable }
+                    let saved = slice_record(claimed)?
+                    .Some(make_claim(tx, saved, existing_attempt, base, control.generation)?)
+                },
+                .None => {
+                    let tip = project_tip(tx, record.build_id.clone(), record.project_id.clone())?
+                    let updated = tx.exec(
+                        sql"UPDATE blood_multi_slices
+                         SET state='running',attempt_id=${attempt_id.clone()},base_commit=${tip.clone()},
+                             error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${record.build_id.clone()} AND slice_id=${record.slice_id.clone()}
+                           AND state='queued' AND attempt_id IS NULL",
+                    )?
+                    if updated != 1i64 {
+                        fail Error.StoreUnavailable
+                    }
+                    let _ = tx.exec(
+                        sql"INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+                         VALUES(${attempt_id.clone()},${record.build_id.clone()},${record.slice_id.clone()},'active',${ts_ms.to_i64()})",
+                    )?
+                    let build_row = tx.query_opt<MsBuildAuthRow>(
+                        sql"SELECT mission_id AS mission_id,revision AS revision FROM blood_multi_builds
+                         WHERE build_id=${record.build_id.clone()}",
+                    )?
+                    let .Some(build_row) = build_row else { fail Error.UnknownMission }
+                    let mission_id = build_row.mission_id.clone()
+                    let _ = tx.exec(
+                        sql"INSERT INTO blood_multi_worker_control(
+                            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+                         VALUES(${attempt_id.clone()},${record.build_id.clone()},${record.slice_id.clone()},
+                            ${mission_id.clone()},NULL,0,0,${ts_ms.to_i64()})",
+                    )?
+                    append_activity_tx(
+                        tx, record.build_id.clone(), attempt_id.clone(), ts_ms,
+                        host_blood.conversations.Event.TurnStarted,
+                    )?
+                    let claimed = tx.query_opt<MsSliceRow>(
+                        sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                                requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                                state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                                diff_paths AS diff_paths,diff_patch AS diff_patch
+                         FROM blood_multi_slices WHERE build_id=${record.build_id.clone()} AND slice_id=${record.slice_id.clone()}",
+                    )?
+                    let .Some(claimed) = claimed else { fail Error.StoreUnavailable }
+                    let saved = slice_record(claimed)?
+                    .Some(make_claim(tx, saved, attempt_id.clone(), tip, 0u64)?)
+                },
+            }
+        })?
+    }
 }
 
-priv fn make_claim(mut db: bsqlite.Database, record: SliceRecord, attempt_id: str, base_commit: str, generation: u64) -> host_blood.missions.work_slices.Claim needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT mission_id,revision FROM blood_multi_builds WHERE build_id=?",
-        [bsqlite.OwnedVal.text(record.build_id)],
+priv fn make_claim(tx: sql.Tx, record: SliceRecord, attempt_id: str, base_commit: str, generation: u64) -> host_blood.missions.work_slices.Claim needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<MsBuildAuthRow>(
+        sql"SELECT mission_id AS mission_id,revision AS revision FROM blood_multi_builds WHERE build_id=${record.build_id.clone()}",
     )?
-    if rows.is_empty() {
+    let .Some(row) = row else {
         fail Error.UnknownMission
     }
-    let mission_id = text_cell(rows, 0, 0)?
-    let revision = u64_cell(rows, 0, 1)?
-    let deliverable = deliverable_from(record)
+    if row.revision < 0i64 { fail Error.StoreUnavailable }
+    let mission_id = row.mission_id.clone()
+    let revision = row.revision.to_u64()
+    let deliverable = deliverable_from(record.clone())
     host_blood.missions.work_slices.Claim {
         build: host_blood.missions.build.Authorization {
             mission_id: mission_id,
@@ -1046,7 +1096,7 @@ priv fn make_claim(mut db: bsqlite.Database, record: SliceRecord, attempt_id: st
 
 // --- Worker outcomes --------------------------------------------------------
 
-priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     let build_id = claim.build.build_id.clone()
     let slice_id = claim.build.deliverable.id.clone()
     if build_id.is_empty() || slice_id.is_empty() || claim.attempt_id.is_empty() || claim.attempt_id.len() > ATTEMPT_LIMIT {
@@ -1060,142 +1110,110 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
     }
     let plan = finish_plan(outcome)
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        control_install(mut tx)?
-        let build_rows = tx.query_params(
-            "SELECT mission_id FROM blood_multi_builds WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        )?
-        if build_rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        if text_cell(build_rows, 0, 0)? != claim.build.mission_id {
-            fail Error.InvalidRequest
-        }
-        let (intent, generation): (Option<str>, u64) = match load_control(mut tx, claim.attempt_id.clone())? {
-            .Some(control) => (control.intent.clone(), control.generation),
-            .None => (.None, 0),
-        }
-        if generation != claim.generation {
-            fail Error.StaleAttempt
-        }
-        let rows = tx.query_params(
-            "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-             FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-            ],
-        )?
-        if rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        let saved = slice_record(rows, 0)?
-        if saved.attempt_id != .Some(claim.attempt_id.clone()) || saved.error_code == .Some("slice_retired") {
-            fail Error.StaleAttempt
-        }
-        if saved.state == "running" {
-            let pending = match intent {
-                .Some(value) => value,
-                .None => "",
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            control_install(tx)?
+            let build_row = tx.query_opt<MsMissionRow>(
+                sql"SELECT mission_id AS mission_id FROM blood_multi_builds WHERE build_id=${build_id.clone()}",
+            )?
+            let .Some(build_row) = build_row else {
+                fail Error.UnknownMission
             }
-            if pending == "pause" || pending == "cancel" {
-                let code = if pending == "cancel" { "user_cancelled" } else { "user_paused" }
-                let updated = tx.exec_params(
-                    "UPDATE blood_multi_slices
-                     SET state='interrupted',error_code=?,diff_paths=NULL,diff_patch=NULL,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND state='running' AND attempt_id=?",
-                    [
-                        bsqlite.OwnedVal.text(code),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(build_id.clone()),
-                        bsqlite.OwnedVal.text(slice_id.clone()),
-                        bsqlite.OwnedVal.text(claim.attempt_id.clone()),
-                    ],
-                )?
-                if updated != 1 {
-                    fail Error.StaleAttempt
+            if build_row.mission_id != claim.build.mission_id {
+                fail Error.InvalidRequest
+            }
+            let (intent, generation): (Option<str>, u64) = match load_control(tx, claim.attempt_id.clone())? {
+                .Some(control) => (control.intent.clone(), control.generation),
+                .None => (.None, 0u64),
+            }
+            if generation != claim.generation {
+                fail Error.StaleAttempt
+            }
+            let row = tx.query_opt<MsSliceRow>(
+                sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                        requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                        state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                        diff_paths AS diff_paths,diff_patch AS diff_patch
+                 FROM blood_multi_slices WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}",
+            )?
+            let .Some(row) = row else {
+                fail Error.UnknownMission
+            }
+            let saved = slice_record(row)?
+            if saved.attempt_id != .Some(claim.attempt_id.clone()) || saved.error_code == .Some("slice_retired") {
+                fail Error.StaleAttempt
+            }
+            if saved.state == "running" {
+                let pending = match intent {
+                    .Some(value) => value,
+                    .None => "",
                 }
-                let ended = tx.exec_params(
-                    "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=?
-                     WHERE attempt_id=? AND build_id=? AND slice_id=? AND state='active'",
-                    [
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(claim.attempt_id.clone()),
-                        bsqlite.OwnedVal.text(build_id.clone()),
-                        bsqlite.OwnedVal.text(slice_id.clone()),
-                    ],
-                )?
-                if ended != 1 {
-                    fail Error.StaleAttempt
+                if pending == "pause" || pending == "cancel" {
+                    let code = if pending == "cancel" { "user_cancelled" } else { "user_paused" }
+                    let updated = tx.exec(
+                        sql"UPDATE blood_multi_slices
+                         SET state='interrupted',error_code=${code.clone()},diff_paths=NULL,diff_patch=NULL,updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                           AND state='running' AND attempt_id=${claim.attempt_id.clone()}",
+                    )?
+                    if updated != 1i64 {
+                        fail Error.StaleAttempt
+                    }
+                    let ended = tx.exec(
+                        sql"UPDATE blood_multi_attempts SET state='interrupted',ended_ms=${ts_ms.to_i64()}
+                         WHERE attempt_id=${claim.attempt_id.clone()} AND build_id=${build_id.clone()}
+                           AND slice_id=${slice_id.clone()} AND state='active'",
+                    )?
+                    if ended != 1i64 {
+                        fail Error.StaleAttempt
+                    }
+                    clear_control_intent(tx, claim.attempt_id.clone(), ts_ms)?
+                    append_activity_tx(
+                        tx, build_id.clone(), claim.attempt_id.clone(), ts_ms,
+                        host_blood.conversations.Event.TurnFinished {
+                            status: "interrupted",
+                            error: .Some(code.clone()),
+                        },
+                    )?
+                    return ()
                 }
-                clear_control_intent(mut tx, claim.attempt_id.clone(), ts_ms)?
-                append_activity(
-                    mut tx,
-                    build_id.clone(),
-                    claim.attempt_id.clone(),
-                    ts_ms,
-                    host_blood.conversations.Event.TurnFinished {
-                        status: "interrupted",
-                        error: .Some(code.clone()),
-                    },
-                )?
-                return ()
+            } else {
+                if worker_outcome_matches(saved.clone(), plan.clone()) {
+                    return ()
+                }
+                fail Error.StaleAttempt
             }
-        } else {
-            if worker_outcome_matches(saved, plan.clone()) {
-                return ()
+            let (diff_paths, diff_patch) = diff_columns(plan.clone())
+            let updated = tx.exec(
+                sql"UPDATE blood_multi_slices
+                 SET state=${plan.state.clone()},error_code=${host_blood.db.sql_opt_text(plan.error_code.clone())},
+                    diff_paths=${host_blood.db.sql_opt_text(diff_paths)},diff_patch=${host_blood.db.sql_opt_text(diff_patch)},
+                    updated_ms=${ts_ms.to_i64()}
+                 WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                   AND state='running' AND attempt_id=${claim.attempt_id.clone()}",
+            )?
+            if updated != 1i64 {
+                fail Error.StaleAttempt
             }
-            fail Error.StaleAttempt
-        }
-        let (diff_paths, diff_patch) = diff_columns(plan.clone())
-        let updated = tx.exec_params(
-            "UPDATE blood_multi_slices
-             SET state=?,error_code=?,diff_paths=?,diff_patch=?,updated_ms=?
-             WHERE build_id=? AND slice_id=? AND state='running' AND attempt_id=?",
-            [
-                bsqlite.OwnedVal.text(plan.state.clone()),
-                optional_param(plan.error_code.clone()),
-                optional_param(diff_paths),
-                optional_param(diff_patch),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
-            ],
-        )?
-        if updated != 1 {
-            fail Error.StaleAttempt
-        }
-        let ended = tx.exec_params(
-            "UPDATE blood_multi_attempts SET state=?,ended_ms=?
-             WHERE attempt_id=? AND build_id=? AND slice_id=? AND state='active'",
-            [
-                bsqlite.OwnedVal.text(plan.attempt_state.clone()),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-            ],
-        )?
-        if ended != 1 {
-            fail Error.StaleAttempt
-        }
-        append_activity(
-            mut tx,
-            build_id.clone(),
-            claim.attempt_id.clone(),
-            ts_ms,
-            host_blood.conversations.Event.TurnFinished {
-                status: plan.event_status.clone(),
-                error: plan.event_error.clone(),
-            },
-        )?
-        ()
-    })?
+            let ended = tx.exec(
+                sql"UPDATE blood_multi_attempts SET state=${plan.attempt_state.clone()},ended_ms=${ts_ms.to_i64()}
+                 WHERE attempt_id=${claim.attempt_id.clone()} AND build_id=${build_id.clone()}
+                   AND slice_id=${slice_id.clone()} AND state='active'",
+            )?
+            if ended != 1i64 {
+                fail Error.StaleAttempt
+            }
+            append_activity_tx(
+                tx, build_id.clone(), claim.attempt_id.clone(), ts_ms,
+                host_blood.conversations.Event.TurnFinished {
+                    status: plan.event_status.clone(),
+                    error: plan.event_error.clone(),
+                },
+            )?
+            ()
+        })?
+    }
 }
 
 priv fn finish_plan(outcome: host_blood.missions.work_slices.Outcome) -> FinishPlan {
@@ -1261,80 +1279,80 @@ priv fn diff_columns(plan: FinishPlan) -> (Option<str>, Option<str>) {
 
 // --- Integration ------------------------------------------------------------
 
-priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
-    defer bsqlite.Database.close(move db)
-    db.transaction(|mut tx: bsqlite.Database| -> Option<IntegrationJob> {
-        let rows = tx.query(
-            "SELECT s.build_id,s.slice_id,s.project_id,s.title,s.requires_json,s.reference_ids_json,
-                    s.state,s.attempt_id,s.base_commit,s.error_code,s.diff_paths,s.diff_patch
-             FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
-             LEFT JOIN blood_multi_integrations i ON i.build_id=s.build_id AND i.slice_id=s.slice_id
-             WHERE s.state='awaiting_integration' AND s.error_code IS NULL AND i.build_id IS NULL
-             ORDER BY b.sequence, s.ordinal LIMIT 1",
-        )?
-        if rows.is_empty() {
-            return .None
-        }
-        let record = slice_record(rows, 0)?
-        let .Some(attempt_id) = record.attempt_id.clone() else {
-            fail Error.StoreUnavailable
-        }
-        let .Some(diff) = record.diff.clone() else {
-            fail Error.StoreUnavailable
-        }
-        let build_rows = tx.query_params(
-            "SELECT mission_id,revision FROM blood_multi_builds WHERE build_id=?",
-            [bsqlite.OwnedVal.text(record.build_id)],
-        )?
-        if build_rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        let mission_id = text_cell(build_rows, 0, 0)?
-        let revision = u64_cell(build_rows, 0, 1)?
-        let pin_rows = tx.query_params(
-            "SELECT target_branch,base_commit,tip_commit FROM blood_multi_pins
-             WHERE build_id=? AND project_id=?",
-            [
-                bsqlite.OwnedVal.text(record.build_id),
-                bsqlite.OwnedVal.text(record.project_id),
-            ],
-        )?
-        if pin_rows.is_empty() {
-            fail Error.StoreUnavailable
-        }
-        let target_branch = text_cell(pin_rows, 0, 0)?
-        let base_commit = text_cell(pin_rows, 0, 1)?
-        let tip = text_cell(pin_rows, 0, 2)?
-        let .Some(attempt_base) = record.base_commit else { fail Error.StoreUnavailable }
-        if attempt_base != tip { fail Error.PinChanged }
-        let deliverable = deliverable_from(record)
-        let claim = host_blood.missions.work_slices.Claim {
-            build: host_blood.missions.build.Authorization {
-                mission_id: mission_id,
-                build_id: record.build_id.clone(),
-                revision: revision,
-                deliverable: deliverable,
-                base_commit: attempt_base.clone(),
-            },
-            slice: project_slice(record),
-            attempt_id: attempt_id.clone(),
-        }
-        .Some(IntegrationJob {
-            claim: claim,
-            project: ProjectBase {
-                project_id: record.project_id.clone(),
-                target_branch: target_branch,
-                base_commit: base_commit,
-            },
-            expected_tip: tip,
-            diff: diff,
-        })
-    })?
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<IntegrationJob> {
+            let row = tx.query_opt<MsSliceRow>(
+                sql"SELECT s.build_id AS build_id,s.slice_id AS slice_id,s.project_id AS project_id,s.title AS title,
+                        s.requires_json AS requires_json,s.reference_ids_json AS reference_ids_json,
+                        s.state AS state,s.attempt_id AS attempt_id,s.base_commit AS base_commit,s.error_code AS error_code,
+                        s.diff_paths AS diff_paths,s.diff_patch AS diff_patch
+                 FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
+                 LEFT JOIN blood_multi_integrations i ON i.build_id=s.build_id AND i.slice_id=s.slice_id
+                 WHERE s.state='awaiting_integration' AND s.error_code IS NULL AND i.build_id IS NULL
+                 ORDER BY b.sequence, s.ordinal LIMIT 1",
+            )?
+            let .Some(row) = row else {
+                return .None
+            }
+            let record = slice_record(row.clone())?
+            let .Some(attempt_id) = record.attempt_id.clone() else {
+                fail Error.StoreUnavailable
+            }
+            let .Some(diff) = record.diff.clone() else {
+                fail Error.StoreUnavailable
+            }
+            let build_row = tx.query_opt<MsBuildAuthRow>(
+                sql"SELECT mission_id AS mission_id,revision AS revision FROM blood_multi_builds
+                 WHERE build_id=${record.build_id.clone()}",
+            )?
+            let .Some(build_row) = build_row else {
+                fail Error.UnknownMission
+            }
+            if build_row.revision < 0i64 { fail Error.StoreUnavailable }
+            let mission_id = build_row.mission_id.clone()
+            let revision = build_row.revision.to_u64()
+            let pin_row = tx.query_opt<MsPinTipRow>(
+                sql"SELECT target_branch AS target_branch,base_commit AS base_commit,tip_commit AS tip_commit
+                 FROM blood_multi_pins WHERE build_id=${record.build_id.clone()} AND project_id=${record.project_id.clone()}",
+            )?
+            let .Some(pin_row) = pin_row else {
+                fail Error.StoreUnavailable
+            }
+            let target_branch = pin_row.target_branch.clone()
+            let base_commit = pin_row.base_commit.clone()
+            let tip = pin_row.tip_commit.clone()
+            let .Some(attempt_base) = record.base_commit.clone() else { fail Error.StoreUnavailable }
+            if attempt_base != tip { fail Error.PinChanged }
+            let deliverable = deliverable_from(record.clone())
+            let claim = host_blood.missions.work_slices.Claim {
+                build: host_blood.missions.build.Authorization {
+                    mission_id: mission_id,
+                    build_id: record.build_id.clone(),
+                    revision: revision,
+                    deliverable: deliverable,
+                    base_commit: attempt_base.clone(),
+                },
+                slice: project_slice(record.clone()),
+                attempt_id: attempt_id.clone(),
+            }
+            .Some(IntegrationJob {
+                claim: claim,
+                project: ProjectBase {
+                    project_id: record.project_id.clone(),
+                    target_branch: target_branch,
+                    base_commit: base_commit,
+                },
+                expected_tip: tip,
+                diff: diff,
+            })
+        })?
+    }
 }
 
-priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     let build_id = job.claim.build.build_id.clone()
     let slice_id = job.claim.build.deliverable.id.clone()
     let attempt_id = job.claim.attempt_id.clone()
@@ -1350,233 +1368,187 @@ priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: Integr
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let rows = tx.query_params(
-            "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-             FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-            ],
-        )?
-        if rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        let saved = slice_record(rows, 0)?
-        if saved.attempt_id != .Some(attempt_id.clone()) {
-            fail Error.StaleAttempt
-        }
-        if saved.project_id != project_id {
-            fail Error.InvalidRequest
-        }
-        let .Some(stored_diff) = saved.diff.clone() else {
-            fail Error.StaleAttempt
-        }
-        if !same_diff(stored_diff, job.diff.clone()) {
-            fail Error.InvalidRequest
-        }
-        let pin_rows = tx.query_params(
-            "SELECT base_commit,tip_commit FROM blood_multi_pins WHERE build_id=? AND project_id=?",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(project_id.clone()),
-            ],
-        )?
-        if pin_rows.is_empty() {
-            fail Error.StoreUnavailable
-        }
-        let pin_base = text_cell(pin_rows, 0, 0)?
-        let pin_tip = text_cell(pin_rows, 0, 1)?
-        match outcome {
-            .Applied(receipt) => {
-                if receipt.build_id != build_id || receipt.slice_id != slice_id
-                    || receipt.attempt_id != attempt_id || receipt.project_id != project_id {
-                    fail Error.InvalidRequest
-                }
-                if receipt.previous_tip != job.expected_tip {
-                    fail Error.InvalidRequest
-                }
-                if !valid_oid(receipt.commit) {
-                    fail Error.InvalidRequest
-                }
-                if saved.state == "integrated" {
-                    let existing = tx.query_params(
-                        "SELECT attempt_id,project_id,previous_tip,commit_oid
-                         FROM blood_multi_integrations WHERE build_id=? AND slice_id=?",
-                        [
-                            bsqlite.OwnedVal.text(build_id.clone()),
-                            bsqlite.OwnedVal.text(slice_id.clone()),
-                        ],
-                    )?
-                    if existing.is_empty() {
-                        fail Error.StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let row = tx.query_opt<MsSliceRow>(
+                sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                        requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                        state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                        diff_paths AS diff_paths,diff_patch AS diff_patch
+                 FROM blood_multi_slices WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}",
+            )?
+            let .Some(row) = row else {
+                fail Error.UnknownMission
+            }
+            let saved = slice_record(row)?
+            if saved.attempt_id != .Some(attempt_id.clone()) {
+                fail Error.StaleAttempt
+            }
+            if saved.project_id != project_id {
+                fail Error.InvalidRequest
+            }
+            let .Some(stored_diff) = saved.diff.clone() else {
+                fail Error.StaleAttempt
+            }
+            if !same_diff(stored_diff, job.diff.clone()) {
+                fail Error.InvalidRequest
+            }
+            let pin_row = tx.query_opt<MsPinRow>(
+                sql"SELECT base_commit AS base_commit,tip_commit AS tip_commit FROM blood_multi_pins
+                 WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()}",
+            )?
+            let .Some(pin_row) = pin_row else {
+                fail Error.StoreUnavailable
+            }
+            let pin_base = pin_row.base_commit.clone()
+            let pin_tip = pin_row.tip_commit.clone()
+            match outcome {
+                .Applied(receipt) => {
+                    if receipt.build_id != build_id || receipt.slice_id != slice_id
+                        || receipt.attempt_id != attempt_id || receipt.project_id != project_id {
+                        fail Error.InvalidRequest
                     }
-                    if text_cell(existing, 0, 0)? == attempt_id
-                        && text_cell(existing, 0, 1)? == project_id
-                        && text_cell(existing, 0, 2)? == receipt.previous_tip
-                        && text_cell(existing, 0, 3)? == receipt.commit {
+                    if receipt.previous_tip != job.expected_tip {
+                        fail Error.InvalidRequest
+                    }
+                    if !valid_oid(receipt.commit) {
+                        fail Error.InvalidRequest
+                    }
+                    if saved.state == "integrated" {
+                        let existing = tx.query_opt<MsIntegrationRow>(
+                            sql"SELECT attempt_id AS attempt_id,project_id AS project_id,previous_tip AS previous_tip,commit_oid AS commit_oid
+                             FROM blood_multi_integrations WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}",
+                        )?
+                        let .Some(existing) = existing else {
+                            fail Error.StoreUnavailable
+                        }
+                        if existing.attempt_id == attempt_id
+                            && existing.project_id == project_id
+                            && existing.previous_tip == receipt.previous_tip
+                            && existing.commit_oid == receipt.commit {
+                            return ()
+                        }
+                        fail Error.Conflict
+                    }
+                    if saved.state != "awaiting_integration" {
+                        fail Error.StaleAttempt
+                    }
+                    if pin_tip != job.expected_tip {
+                        fail Error.PinChanged
+                    }
+                    if pin_base != job.project.base_commit {
+                        fail Error.PinChanged
+                    }
+                    let _ = tx.exec(
+                        sql"INSERT INTO blood_multi_integrations(
+                            build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms)
+                         VALUES(${build_id.clone()},${slice_id.clone()},${attempt_id.clone()},${project_id.clone()},
+                            ${receipt.previous_tip.clone()},${receipt.commit.clone()},${ts_ms.to_i64()})",
+                    )?
+                    let updated = tx.exec(
+                        sql"UPDATE blood_multi_slices
+                         SET state='integrated',error_code=NULL,updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                           AND attempt_id=${attempt_id.clone()} AND state='awaiting_integration'",
+                    )?
+                    if updated != 1i64 {
+                        fail Error.StaleAttempt
+                    }
+                    let moved = tx.exec(
+                        sql"UPDATE blood_multi_pins SET tip_commit=${receipt.commit.clone()}
+                         WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()}
+                           AND tip_commit=${job.expected_tip.clone()}",
+                    )?
+                    if moved != 1i64 {
+                        fail Error.PinChanged
+                    }
+                    ()
+                },
+                .Blocked { code } => {
+                    if code.is_empty() {
+                        fail Error.InvalidRequest
+                    }
+                    if saved.state == "integrated" {
+                        fail Error.Conflict
+                    }
+                    if saved.state != "awaiting_integration" {
+                        fail Error.StaleAttempt
+                    }
+                    if saved.error_code == .Some(code.clone()) {
                         return ()
                     }
-                    fail Error.Conflict
-                }
-                if saved.state != "awaiting_integration" {
-                    fail Error.StaleAttempt
-                }
-                if pin_tip != job.expected_tip {
-                    fail Error.PinChanged
-                }
-                if pin_base != job.project.base_commit {
-                    fail Error.PinChanged
-                }
-                let _ = tx.exec_params(
-                    "INSERT INTO blood_multi_integrations(
-                        build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms)
-                     VALUES(?,?,?,?,?,?,?)",
-                    [
-                        bsqlite.OwnedVal.text(build_id.clone()),
-                        bsqlite.OwnedVal.text(slice_id.clone()),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                        bsqlite.OwnedVal.text(project_id.clone()),
-                        bsqlite.OwnedVal.text(receipt.previous_tip.clone()),
-                        bsqlite.OwnedVal.text(receipt.commit.clone()),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                    ],
-                )?
-                let updated = tx.exec_params(
-                    "UPDATE blood_multi_slices
-                     SET state='integrated',error_code=NULL,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND attempt_id=? AND state='awaiting_integration'",
-                    [
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(build_id.clone()),
-                        bsqlite.OwnedVal.text(slice_id.clone()),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                    ],
-                )?
-                if updated != 1 {
-                    fail Error.StaleAttempt
-                }
-                let moved = tx.exec_params(
-                    "UPDATE blood_multi_pins SET tip_commit=?
-                     WHERE build_id=? AND project_id=? AND tip_commit=?",
-                    [
-                        bsqlite.OwnedVal.text(receipt.commit.clone()),
-                        bsqlite.OwnedVal.text(build_id.clone()),
-                        bsqlite.OwnedVal.text(project_id.clone()),
-                        bsqlite.OwnedVal.text(job.expected_tip.clone()),
-                    ],
-                )?
-                if moved != 1 {
-                    fail Error.PinChanged
-                }
-                ()
-            },
-            .Blocked { code } => {
-                if code.is_empty() {
-                    fail Error.InvalidRequest
-                }
-                if saved.state == "integrated" {
-                    fail Error.Conflict
-                }
-                if saved.state != "awaiting_integration" {
-                    fail Error.StaleAttempt
-                }
-                if saved.error_code == .Some(code.clone()) {
-                    return ()
-                }
-                let blocked = tx.exec_params(
-                    "UPDATE blood_multi_slices SET error_code=?,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND attempt_id=? AND state='awaiting_integration'",
-                    [
-                        bsqlite.OwnedVal.text(code.clone()),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(build_id.clone()),
-                        bsqlite.OwnedVal.text(slice_id.clone()),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                    ],
-                )?
-                if blocked != 1 {
-                    fail Error.StaleAttempt
-                }
-                ()
-            },
-        }
-    })?
+                    let blocked = tx.exec(
+                        sql"UPDATE blood_multi_slices SET error_code=${code.clone()},updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                           AND attempt_id=${attempt_id.clone()} AND state='awaiting_integration'",
+                    )?
+                    if blocked != 1i64 {
+                        fail Error.StaleAttempt
+                    }
+                    ()
+                },
+            }
+        })?
+    }
 }
 
-// --- Restart recovery -------------------------------------------------------
-
-priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
-        control_install(mut tx)?
-        let rows = tx.query(
-            "SELECT s.build_id,s.slice_id,s.attempt_id
-             FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
-             WHERE s.state='running' ORDER BY b.sequence, s.ordinal",
-        )?
-        let count: u64 = 0
-        for ordinal in 0..rows.len() {
-            let build_id = text_cell(rows, ordinal, 0)?
-            let slice_id = text_cell(rows, ordinal, 1)?
-            let .Some(attempt_id) = optional_text_cell(rows, ordinal, 2) else { continue }
-            let intent = match load_control(mut tx, attempt_id)? {
-                .Some(control) => match control.intent {
-                    .Some(value) => value,
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> u64 {
+            control_install(tx)?
+            let rows = tx.query_as<MsRecoverRow>(
+                sql"SELECT s.build_id AS build_id,s.slice_id AS slice_id,s.attempt_id AS attempt_id
+                 FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
+                 WHERE s.state='running' ORDER BY b.sequence, s.ordinal",
+            )?
+            let count: u64 = 0
+            for row in rows.view_of() {
+                let build_id = row.build_id.clone()
+                let slice_id = row.slice_id.clone()
+                let .Some(attempt_id) = row.attempt_id.clone() else { continue }
+                let intent = match load_control(tx, attempt_id.clone())? {
+                    .Some(control) => match control.intent {
+                        .Some(value) => value,
+                        .None => "",
+                    },
                     .None => "",
-                },
-                .None => "",
+                }
+                let code = if intent == "cancel" {
+                    "user_cancelled"
+                } else if intent == "pause" {
+                    "user_paused"
+                } else {
+                    "host_interrupted"
+                }
+                let updated = tx.exec(
+                    sql"UPDATE blood_multi_slices
+                     SET state='interrupted',error_code=${code.clone()},updated_ms=${ts_ms.to_i64()}
+                     WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                       AND state='running' AND attempt_id=${attempt_id.clone()}",
+                )?
+                if updated != 1i64 {
+                    continue
+                }
+                let _ = tx.exec(
+                    sql"UPDATE blood_multi_attempts SET state='interrupted',ended_ms=${ts_ms.to_i64()}
+                     WHERE attempt_id=${attempt_id.clone()} AND state='active'",
+                )?
+                clear_control_intent(tx, attempt_id.clone(), ts_ms)?
+                append_activity_tx(
+                    tx, build_id, attempt_id, ts_ms,
+                    host_blood.conversations.Event.TurnFinished {
+                        status: "interrupted",
+                        error: .Some(code.clone()),
+                    },
+                )?
+                count += 1u64
             }
-            let code = if intent == "cancel" {
-                "user_cancelled"
-            } else if intent == "pause" {
-                "user_paused"
-            } else {
-                "host_interrupted"
-            }
-            let updated = tx.exec_params(
-                "UPDATE blood_multi_slices
-                 SET state='interrupted',error_code=?,updated_ms=?
-                 WHERE build_id=? AND slice_id=? AND state='running' AND attempt_id=?",
-                [
-                    bsqlite.OwnedVal.text(code),
-                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                    bsqlite.OwnedVal.text(build_id),
-                    bsqlite.OwnedVal.text(slice_id),
-                    bsqlite.OwnedVal.text(attempt_id),
-                ],
-            )?
-            if updated != 1 {
-                continue
-            }
-            let _ = tx.exec_params(
-                "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=?
-                 WHERE attempt_id=? AND state='active'",
-                [
-                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                    bsqlite.OwnedVal.text(attempt_id),
-                ],
-            )?
-            clear_control_intent(mut tx, attempt_id, ts_ms)?
-            append_activity(
-                mut tx,
-                build_id,
-                attempt_id,
-                ts_ms,
-                host_blood.conversations.Event.TurnFinished {
-                    status: "interrupted",
-                    error: .Some(code.clone()),
-                },
-            )?
-            count += 1
-        }
-        count
-    })?
+            count
+        })?
+    }
 }
 
 // --- Durable Worker commands ------------------------------------------------
@@ -1600,265 +1572,209 @@ pub fn control_worker(
         fail .InvalidRequest
     }
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let label = worker_command_label(command)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        control_install(mut tx)?
-        let replay = tx.query_params(
-            "SELECT attempt_id,command FROM blood_multi_worker_commands
-             WHERE mission_id=? AND request_id=?",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-            ],
-        )?
-        if !replay.is_empty() {
-            let saved_attempt = text_cell(replay, 0, 0)?
-            let saved_command = text_cell(replay, 0, 1)?
-            if saved_attempt != attempt_id || saved_command != label {
-                fail Error.RequestIdConflict
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                control_install(tx)?
+            let replay = tx.query_opt<MsCommandReplayRow>(
+                sql"SELECT attempt_id AS attempt_id,command AS command FROM blood_multi_worker_commands
+                 WHERE mission_id=${mission_id.clone()} AND request_id=${request.request_id.clone()}",
+            )?
+            if replay is .Some(row) {
+                if row.attempt_id != attempt_id || row.command != label {
+                    fail Error.RequestIdConflict
+                }
+                return false
             }
-            return false
-        }
-        let attempt_rows = tx.query_params(
-            "SELECT a.build_id,a.slice_id,a.state,b.mission_id
-             FROM blood_multi_attempts a JOIN blood_multi_builds b ON b.build_id=a.build_id
-             WHERE a.attempt_id=?",
-            [bsqlite.OwnedVal.text(attempt_id.clone())],
-        )?
-        if attempt_rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        let build_id = text_cell(attempt_rows, 0, 0)?
-        let slice_id = text_cell(attempt_rows, 0, 1)?
-        let attempt_state = text_cell(attempt_rows, 0, 2)?
-        let saved_mission = text_cell(attempt_rows, 0, 3)?
-        if saved_mission != mission_id {
-            fail Error.UnknownMission
-        }
-        let mission_rows = tx.query_params(
-            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id.clone())],
-        )?
-        if mission_rows.is_empty() {
-            fail Error.UnknownMission
-        }
-        let slice_rows = tx.query_params(
-            "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-             FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(slice_id),
-            ],
-        )?
-        if slice_rows.is_empty() {
-            fail Error.StoreUnavailable
-        }
-        let record = slice_record(slice_rows, 0)?
-        if record.attempt_id != .Some(attempt_id.clone()) || record.error_code == .Some("slice_retired") {
-            fail Error.StaleAttempt
-        }
-        ensure_control(
-            mut tx,
-            attempt_id.clone(),
-            record,
-            mission_id.clone(),
-            ts_ms,
-        )?
-        let .Some(control) = load_control(mut tx, attempt_id.clone())? else {
-            fail Error.StoreUnavailable
-        }
-        match command {
-            .Pause => {
-                if record.state == "running" {
-                    if control.intent.is_some() {
+            let attempt_row = tx.query_opt<MsAttemptInfoRow>(
+                sql"SELECT a.build_id AS build_id,a.slice_id AS slice_id,a.state AS state,b.mission_id AS mission_id
+                 FROM blood_multi_attempts a JOIN blood_multi_builds b ON b.build_id=a.build_id
+                 WHERE a.attempt_id=${attempt_id.clone()}",
+            )?
+            let .Some(attempt_row) = attempt_row else {
+                fail Error.UnknownMission
+            }
+            let build_id = attempt_row.build_id.clone()
+            let slice_id = attempt_row.slice_id.clone()
+            let attempt_state = attempt_row.state.clone()
+            let saved_mission = attempt_row.mission_id.clone()
+            if saved_mission != mission_id {
+                fail Error.UnknownMission
+            }
+            let mission_rows = tx.scalar_opt<i64>(
+                sql"SELECT 1 FROM mission_approvals WHERE mission_id=${mission_id.clone()}",
+            )?
+            if mission_rows is .None {
+                fail Error.UnknownMission
+            }
+            let slice_row = tx.query_opt<MsSliceRow>(
+                sql"SELECT build_id AS build_id,slice_id AS slice_id,project_id AS project_id,title AS title,
+                        requires_json AS requires_json,reference_ids_json AS reference_ids_json,
+                        state AS state,attempt_id AS attempt_id,base_commit AS base_commit,error_code AS error_code,
+                        diff_paths AS diff_paths,diff_patch AS diff_patch
+                 FROM blood_multi_slices WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}",
+            )?
+            let .Some(slice_row) = slice_row else {
+                fail Error.StoreUnavailable
+            }
+            let record = slice_record(slice_row)?
+            if record.attempt_id != .Some(attempt_id.clone()) || record.error_code == .Some("slice_retired") {
+                fail Error.StaleAttempt
+            }
+            ensure_control(tx, attempt_id.clone(), record.clone(), mission_id.clone(), ts_ms)?
+            let .Some(control) = load_control(tx, attempt_id.clone())? else {
+                fail Error.StoreUnavailable
+            }
+            match command {
+                .Pause => {
+                    if record.state == "running" {
+                        if control.intent.is_some() {
+                            fail Error.StaleAttempt
+                        }
+                        let _ = tx.exec(
+                            sql"UPDATE blood_multi_worker_control SET intent='pause',updated_ms=${ts_ms.to_i64()}
+                             WHERE attempt_id=${attempt_id.clone()}",
+                        )?
+                    } else if record.state == "queued" {
+                        if control.intent.is_some() {
+                            fail Error.StaleAttempt
+                        }
+                        let updated = tx.exec(
+                            sql"UPDATE blood_multi_slices SET state='interrupted',error_code='user_paused',updated_ms=${ts_ms.to_i64()}
+                             WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                               AND state='queued' AND attempt_id=${attempt_id.clone()}",
+                        )?
+                        if updated != 1i64 {
+                            fail Error.StaleAttempt
+                        }
+                        clear_control_intent(tx, attempt_id.clone(), ts_ms)?
+                    } else {
                         fail Error.StaleAttempt
                     }
-                    let _ = tx.exec_params(
-                        "UPDATE blood_multi_worker_control SET intent='pause',updated_ms=? WHERE attempt_id=?",
-                        [bsqlite.OwnedVal.Int(ts_ms.to_i64()), bsqlite.OwnedVal.text(attempt_id.clone())],
+                },
+                .Cancel => {
+                    if record.state == "running" {
+                        if control.intent == .Some("cancel") {
+                            fail Error.StaleAttempt
+                        }
+                        let _ = tx.exec(
+                            sql"UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=${ts_ms.to_i64()}
+                             WHERE attempt_id=${attempt_id.clone()}",
+                        )?
+                    } else if record.state == "interrupted"
+                        && (record.error_code == .Some("user_paused") || record.error_code == .Some("host_interrupted"))
+                    {
+                        if control.intent.is_some() {
+                            fail Error.StaleAttempt
+                        }
+                        let updated = tx.exec(
+                            sql"UPDATE blood_multi_slices SET error_code='user_cancelled',updated_ms=${ts_ms.to_i64()}
+                             WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                               AND state='interrupted' AND attempt_id=${attempt_id.clone()}
+                               AND error_code IN ('user_paused','host_interrupted')",
+                        )?
+                        if updated != 1i64 {
+                            fail Error.StaleAttempt
+                        }
+                        let _ = tx.exec(
+                            sql"UPDATE blood_multi_attempts SET state='interrupted',ended_ms=COALESCE(ended_ms,${ts_ms.to_i64()})
+                             WHERE attempt_id=${attempt_id.clone()} AND state='active'",
+                        )?
+                        clear_control_intent(tx, attempt_id.clone(), ts_ms)?
+                    } else if record.state == "queued" {
+                        if control.intent.is_some() {
+                            fail Error.StaleAttempt
+                        }
+                        let updated = tx.exec(
+                            sql"UPDATE blood_multi_slices SET state='interrupted',error_code='user_cancelled',updated_ms=${ts_ms.to_i64()}
+                             WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                               AND state='queued' AND attempt_id=${attempt_id.clone()}",
+                        )?
+                        if updated != 1i64 {
+                            fail Error.StaleAttempt
+                        }
+                        clear_control_intent(tx, attempt_id.clone(), ts_ms)?
+                    } else {
+                        fail Error.StaleAttempt
+                    }
+                },
+                .Resume => {
+                    let paused = record.state == "interrupted" && record.error_code == .Some("user_paused")
+                    let interrupted = record.state == "interrupted" && record.error_code == .Some("host_interrupted")
+                    if !can_resume(paused, interrupted, control.intent.is_some())
+                        || attempt_state != "interrupted"
+                    {
+                        fail Error.StaleAttempt
+                    }
+                    let busy = tx.scalar_opt<i64>(
+                        sql"SELECT 1 FROM blood_multi_slices
+                         WHERE project_id=${record.project_id.clone()} AND (state IN ('running','awaiting_integration')
+                            OR (state='queued' AND attempt_id IS NOT NULL)) LIMIT 1",
                     )?
-                } else if record.state == "queued" {
-                    if control.intent.is_some() {
-                        fail Error.StaleAttempt
+                    if busy is .Some(_) {
+                        fail Error.Busy
                     }
-                    let updated = tx.exec_params(
-                        "UPDATE blood_multi_slices SET state='interrupted',error_code='user_paused',updated_ms=?
-                         WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id=?",
-                        [
-                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                            bsqlite.OwnedVal.text(build_id),
-                            bsqlite.OwnedVal.text(slice_id),
-                            bsqlite.OwnedVal.text(attempt_id.clone()),
-                        ],
+                    let .Some(base) = record.base_commit.clone() else {
+                        fail Error.StoreUnavailable
+                    }
+                    let tip = project_tip(tx, build_id.clone(), record.project_id.clone())?
+                    if tip != base {
+                        fail Error.PinChanged
+                    }
+                    let error_bind = host_blood.db.sql_opt_text(record.error_code.clone())
+                    let updated = tx.exec(
+                        sql"UPDATE blood_multi_slices
+                         SET state='queued',error_code=NULL,updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                           AND state='interrupted' AND attempt_id=${attempt_id.clone()} AND error_code=${error_bind.clone()}",
                     )?
-                    if updated != 1 {
+                    if updated != 1i64 {
                         fail Error.StaleAttempt
                     }
-                    clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
-                } else {
-                    fail Error.StaleAttempt
-                }
-            },
-            .Cancel => {
-                if record.state == "running" {
-                    if control.intent == .Some("cancel") {
+                    let .Some(next_generation) = host_blood.workers.next_persisted_generation(control.generation) else {
                         fail Error.StaleAttempt
                     }
-                    let _ = tx.exec_params(
-                        "UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=? WHERE attempt_id=?",
-                        [bsqlite.OwnedVal.Int(ts_ms.to_i64()), bsqlite.OwnedVal.text(attempt_id.clone())],
+                    let bumped = tx.exec(
+                        sql"UPDATE blood_multi_worker_control
+                         SET intent=NULL,requeued=1,generation=${next_generation.to_i64()},updated_ms=${ts_ms.to_i64()}
+                         WHERE attempt_id=${attempt_id.clone()} AND generation=${control.generation.to_i64()}",
                     )?
-                } else if record.state == "interrupted"
-                    && (record.error_code == .Some("user_paused") || record.error_code == .Some("host_interrupted"))
-                {
-                    if control.intent.is_some() {
+                    if bumped != 1i64 {
                         fail Error.StaleAttempt
                     }
-                    let updated = tx.exec_params(
-                        "UPDATE blood_multi_slices SET error_code='user_cancelled',updated_ms=?
-                         WHERE build_id=? AND slice_id=? AND state='interrupted' AND attempt_id=?
-                           AND error_code IN ('user_paused','host_interrupted')",
-                        [
-                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                            bsqlite.OwnedVal.text(build_id),
-                            bsqlite.OwnedVal.text(slice_id),
-                            bsqlite.OwnedVal.text(attempt_id.clone()),
-                        ],
+                },
+                .Retry => {
+                    let cancelled = record.state == "interrupted" && record.error_code == .Some("user_cancelled")
+                    let failed = record.state == "failed"
+                    if !can_retry(cancelled, failed, false, control.intent.is_some())
+                        || record.state == "awaiting_integration"
+                        || record.state == "integrated"
+                    {
+                        fail Error.StaleAttempt
+                    }
+                    let updated = tx.exec(
+                        sql"UPDATE blood_multi_slices
+                         SET state='queued',attempt_id=NULL,base_commit=NULL,error_code=NULL,
+                             diff_paths=NULL,diff_patch=NULL,updated_ms=${ts_ms.to_i64()}
+                         WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                           AND attempt_id=${attempt_id.clone()} AND state IN ('failed','interrupted')",
                     )?
-                    if updated != 1 {
+                    if updated != 1i64 {
                         fail Error.StaleAttempt
                     }
-                    let _ = tx.exec_params(
-                        "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=COALESCE(ended_ms,?)
-                         WHERE attempt_id=? AND state='active'",
-                        [
-                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                            bsqlite.OwnedVal.text(attempt_id.clone()),
-                        ],
-                    )?
-                    clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
-                } else if record.state == "queued" {
-                    if control.intent.is_some() {
-                        fail Error.StaleAttempt
-                    }
-                    let updated = tx.exec_params(
-                        "UPDATE blood_multi_slices SET state='interrupted',error_code='user_cancelled',updated_ms=?
-                         WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id=?",
-                        [
-                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                            bsqlite.OwnedVal.text(build_id),
-                            bsqlite.OwnedVal.text(slice_id),
-                            bsqlite.OwnedVal.text(attempt_id.clone()),
-                        ],
-                    )?
-                    if updated != 1 {
-                        fail Error.StaleAttempt
-                    }
-                    clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
-                } else {
-                    fail Error.StaleAttempt
-                }
-            },
-            .Resume => {
-                let paused = record.state == "interrupted" && record.error_code == .Some("user_paused")
-                let interrupted = record.state == "interrupted" && record.error_code == .Some("host_interrupted")
-                if !can_resume(paused, interrupted, control.intent.is_some())
-                    || attempt_state != "interrupted"
-                {
-                    fail Error.StaleAttempt
-                }
-                let busy = tx.query_params(
-                    "SELECT 1 FROM blood_multi_slices
-                     WHERE project_id=? AND (state IN ('running','awaiting_integration')
-                        OR (state='queued' AND attempt_id IS NOT NULL)) LIMIT 1",
-                    [bsqlite.OwnedVal.text(record.project_id)],
-                )?
-                if !busy.is_empty() {
-                    fail Error.Busy
-                }
-                let .Some(base) = record.base_commit.clone() else {
-                    fail Error.StoreUnavailable
-                }
-                let tip = project_tip(mut tx, build_id, record.project_id)?
-                if tip != base {
-                    fail Error.PinChanged
-                }
-                let updated = tx.exec_params(
-                    "UPDATE blood_multi_slices
-                     SET state='queued',error_code=NULL,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND state='interrupted' AND attempt_id=? AND error_code=?",
-                    [
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(build_id),
-                        bsqlite.OwnedVal.text(slice_id),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                        optional_param(record.error_code),
-                    ],
-                )?
-                if updated != 1 {
-                    fail Error.StaleAttempt
-                }
-                let .Some(next_generation) = host_blood.workers.next_persisted_generation(control.generation) else {
-                    fail Error.StaleAttempt
-                }
-                let bumped = tx.exec_params(
-                    "UPDATE blood_multi_worker_control
-                     SET intent=NULL,requeued=1,generation=?,updated_ms=?
-                     WHERE attempt_id=? AND generation=?",
-                    [
-                        bsqlite.OwnedVal.Int(next_generation.to_i64()),
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                        bsqlite.OwnedVal.Int(control.generation.to_i64()),
-                    ],
-                )?
-                if bumped != 1 {
-                    fail Error.StaleAttempt
-                }
-            },
-            .Retry => {
-                let cancelled = record.state == "interrupted" && record.error_code == .Some("user_cancelled")
-                let failed = record.state == "failed"
-                if !can_retry(cancelled, failed, false, control.intent.is_some())
-                    || record.state == "awaiting_integration"
-                    || record.state == "integrated"
-                {
-                    fail Error.StaleAttempt
-                }
-                let updated = tx.exec_params(
-                    "UPDATE blood_multi_slices
-                     SET state='queued',attempt_id=NULL,base_commit=NULL,error_code=NULL,
-                         diff_paths=NULL,diff_patch=NULL,updated_ms=?
-                     WHERE build_id=? AND slice_id=? AND attempt_id=? AND state IN ('failed','interrupted')",
-                    [
-                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                        bsqlite.OwnedVal.text(build_id),
-                        bsqlite.OwnedVal.text(slice_id),
-                        bsqlite.OwnedVal.text(attempt_id.clone()),
-                    ],
-                )?
-                if updated != 1 {
-                    fail Error.StaleAttempt
-                }
-                clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
-            },
+                    clear_control_intent(tx, attempt_id.clone(), ts_ms)?
+                },
+            }
+            let _ = tx.exec(
+                sql"INSERT INTO blood_multi_worker_commands(mission_id,request_id,attempt_id,command,created_ms)
+                 VALUES(${mission_id.clone()},${request.request_id.clone()},${attempt_id.clone()},${label.clone()},${ts_ms.to_i64()})",
+            )?
+            true
+            })?
         }
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_worker_commands(mission_id,request_id,attempt_id,command,created_ms)
-             VALUES(?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(request.request_id.clone()),
-                bsqlite.OwnedVal.text(attempt_id.clone()),
-                bsqlite.OwnedVal.text(label.clone()),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            ],
-        )?
-        true
-    }) catch {
+    } catch {
         Error.InvalidRequest => fail .InvalidRequest,
         Error.UnknownMission => fail .UnknownMission,
         Error.RequestIdConflict => fail .RequestIdConflict,
@@ -1880,34 +1796,39 @@ pub fn worker_stop_requested(
     if claim.attempt_id.is_empty() {
         fail .InvalidRequest
     }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let installed = db.query(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_worker_control'",
-    ) ?? fail Error.StoreUnavailable
-    if installed.is_empty() {
-        return claim.generation != 0
-    }
-    let rows = db.query_params(
-        "SELECT intent,generation,build_id,slice_id FROM blood_multi_worker_control WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(claim.attempt_id)],
-    ) ?? fail Error.StoreUnavailable
-    if rows.is_empty() {
-        return claim.generation != 0
-    }
-    let generation = u64_cell(rows, 0, 1)?
-    if generation != claim.generation {
-        return true
-    }
-    if text_cell(rows, 0, 2)? != claim.build.build_id
-        || text_cell(rows, 0, 3)? != claim.slice.slice_id
-    {
-        return true
-    }
-    match optional_text_cell(rows, 0, 0) {
-        .Some(value) => value == "pause" || value == "cancel",
-        .None => false,
-    }
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let installed = sql.scalar_opt<i64>(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_worker_control'",
+                [],
+            )?
+            if installed is .None {
+                return claim.generation != 0
+            }
+            let row = sql.query_opt<MsStopControlRow>(
+                "SELECT intent,generation,build_id,slice_id FROM blood_multi_worker_control WHERE attempt_id=?",
+                [sql.text(claim.attempt_id)],
+            )?
+            let .Some(row) = row else {
+                return claim.generation != 0
+            }
+            if row.generation < 0i64 { fail Error.StoreUnavailable }
+            let generation = row.generation.to_u64()
+            if generation != claim.generation {
+                return true
+            }
+            if row.build_id != claim.build.build_id
+                || row.slice_id != claim.slice.slice_id
+            {
+                return true
+            }
+            match row.intent {
+                .Some(value) => value == "pause" || value == "cancel",
+                .None => false,
+            }
+        }
+    } catch { _ => fail Error.StoreUnavailable }
 }
 
 // --- Projections and rows ---------------------------------------------------
@@ -1941,20 +1862,18 @@ priv fn project_slice(record: SliceRecord) -> host_blood.missions.work_slices.Sl
     }
 }
 
-priv fn slice_record(rows: bsqlite.RowSet, ordinal: u64) -> SliceRecord fails { Error } {
-    let requires_text = text_cell(rows, ordinal, 4)?
-    let needed = match try std.json.decode<Vec<str>>(requires_text) {
+priv fn slice_record(row: MsSliceRow) -> SliceRecord fails { Error } {
+    let needed = match try std.json.decode<Vec<str>>(row.requires_json.clone()) {
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
-    let references_text = text_cell(rows, ordinal, 5)?
-    let references = match try std.json.decode<Vec<str>>(references_text) {
+    let references = match try std.json.decode<Vec<str>>(row.reference_ids_json.clone()) {
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
-    let diff: Option<host_blood.missions.work_slices.ResultDiff> = match optional_text_cell(rows, ordinal, 11) {
+    let diff: Option<host_blood.missions.work_slices.ResultDiff> = match row.diff_patch.clone() {
         .Some(patch) => {
-            let paths: Vec<str> = match optional_text_cell(rows, ordinal, 10) {
+            let paths: Vec<str> = match row.diff_paths.clone() {
                 .Some(encoded) => match try std.json.decode<Vec<str>>(encoded) {
                     .Ok(value) => value,
                     .Err(_) => fail Error.StoreUnavailable,
@@ -1966,45 +1885,36 @@ priv fn slice_record(rows: bsqlite.RowSet, ordinal: u64) -> SliceRecord fails { 
         .None => .None,
     }
     SliceRecord {
-        build_id: text_cell(rows, ordinal, 0)?,
-        slice_id: text_cell(rows, ordinal, 1)?,
-        project_id: text_cell(rows, ordinal, 2)?,
-        title: text_cell(rows, ordinal, 3)?,
+        build_id: row.build_id.clone(),
+        slice_id: row.slice_id.clone(),
+        project_id: row.project_id.clone(),
+        title: row.title.clone(),
         r#requires: needed,
         reference_ids: references,
-        state: text_cell(rows, ordinal, 6)?,
-        attempt_id: optional_text_cell(rows, ordinal, 7),
-        base_commit: optional_text_cell(rows, ordinal, 8),
-        error_code: optional_text_cell(rows, ordinal, 9),
+        state: row.state.clone(),
+        attempt_id: row.attempt_id.clone(),
+        base_commit: row.base_commit.clone(),
+        error_code: row.error_code.clone(),
         diff: diff,
     }
 }
 
-priv fn project_tip(mut db: bsqlite.Database, build_id: str, project_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT tip_commit FROM blood_multi_pins WHERE build_id=? AND project_id=?",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(project_id),
-        ],
+priv fn project_tip(tx: sql.Tx, build_id: str, project_id: str) -> str needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<MsTipRow>(
+        sql"SELECT tip_commit AS tip_commit FROM blood_multi_pins
+         WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()}",
     )?
-    if rows.is_empty() {
+    let .Some(row) = row else {
         fail Error.StoreUnavailable
     }
-    text_cell(rows, 0, 0)?
+    row.tip_commit
 }
 
-priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+priv fn table_exists(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) AS count FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
     )?
-    if rows.is_empty() {
-        return false
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return false }
-    let .Some(value) = cell.as_i64() else { return false }
-    value > 0
+    count > 0i64
 }
 
 // --- Worker control ---------------------------------------------------------
@@ -2018,59 +1928,71 @@ priv fn worker_command_label(command: WorkerCommand) -> str {
     }
 }
 
-priv fn control_install(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !table_exists(mut db, "blood_multi_worker_control")? {
-        let _ = db.exec(MULTI_CONTROL_SCHEMA)?
+priv fn control_install(tx: sql.Tx) needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    if !table_exists(tx, "blood_multi_worker_control")? {
+        let _ = tx.exec(
+            sql"CREATE TABLE IF NOT EXISTS blood_multi_worker_control (
+                attempt_id TEXT PRIMARY KEY NOT NULL,
+                build_id TEXT NOT NULL,
+                slice_id TEXT NOT NULL,
+                mission_id TEXT NOT NULL,
+                intent TEXT CHECK(intent IN ('pause','cancel','resume','retry')),
+                generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0),
+                requeued INTEGER NOT NULL DEFAULT 0 CHECK(requeued IN (0,1)),
+                updated_ms INTEGER NOT NULL
+            )",
+        )?
     }
+    let _ = tx.exec(
+        sql"CREATE TABLE IF NOT EXISTS blood_multi_worker_commands (
+            mission_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            attempt_id TEXT NOT NULL,
+            command TEXT NOT NULL CHECK(command IN ('pause','resume','cancel','retry')),
+            created_ms INTEGER NOT NULL,
+            PRIMARY KEY(mission_id, request_id)
+        )",
+    )?
     ()
 }
 
-priv fn load_control(mut db: bsqlite.Database, attempt_id: str) -> Option<WorkerControl> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT intent,generation,requeued FROM blood_multi_worker_control WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(attempt_id)],
+priv fn load_control(tx: sql.Tx, attempt_id: str) -> Option<WorkerControl> needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let row = tx.query_opt<MsControlRow>(
+        sql"SELECT intent AS intent,generation AS generation,requeued AS requeued
+         FROM blood_multi_worker_control WHERE attempt_id=${attempt_id.clone()}",
     )?
-    if rows.is_empty() {
+    let .Some(row) = row else {
         return .None
     }
-    let generation = u64_cell(rows, 0, 1)?
-    let requeued = u64_cell(rows, 0, 2)? != 0
+    if row.generation < 0i64 || row.requeued < 0i64 {
+        fail Error.StoreUnavailable
+    }
     .Some(WorkerControl {
-        intent: optional_text_cell(rows, 0, 0),
-        generation: generation,
-        requeued: requeued,
+        intent: row.intent,
+        generation: row.generation.to_u64(),
+        requeued: row.requeued != 0i64,
     })
 }
 
-priv fn ensure_control(mut db: bsqlite.Database, attempt_id: str, record: SliceRecord, mission_id: str, ts_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT 1 FROM blood_multi_worker_control WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(attempt_id)],
+priv fn ensure_control(tx: sql.Tx, attempt_id: str, record: SliceRecord, mission_id: str, ts_ms: u64) needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let rows = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_multi_worker_control WHERE attempt_id=${attempt_id.clone()}",
     )?
-    if rows.is_empty() {
-        let _ = db.exec_params(
-            "INSERT INTO blood_multi_worker_control(
+    if rows is .None {
+        let _ = tx.exec(
+            sql"INSERT INTO blood_multi_worker_control(
                 attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-             VALUES(?,?,?,?,NULL,0,0,?)",
-            [
-                bsqlite.OwnedVal.text(attempt_id),
-                bsqlite.OwnedVal.text(record.build_id),
-                bsqlite.OwnedVal.text(record.slice_id),
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            ],
+             VALUES(${attempt_id.clone()},${record.build_id.clone()},${record.slice_id.clone()},
+                ${mission_id.clone()},NULL,0,0,${ts_ms.to_i64()})",
         )?
     }
     ()
 }
 
-priv fn clear_control_intent(mut db: bsqlite.Database, attempt_id: str, ts_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params(
-        "UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=? WHERE attempt_id=?",
-        [
-            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            bsqlite.OwnedVal.text(attempt_id),
-        ],
+priv fn clear_control_intent(tx: sql.Tx, attempt_id: str, ts_ms: u64) needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let _ = tx.exec(
+        sql"UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=${ts_ms.to_i64()}
+         WHERE attempt_id=${attempt_id.clone()}",
     )?
     ()
 }
@@ -2082,35 +2004,29 @@ priv fn clear_control_intent(mut db: bsqlite.Database, attempt_id: str, ts_ms: u
 /// and terminal publication.
 pub fn append_worker_text(
     path: str, claim: host_blood.missions.work_slices.Claim, delta: str, ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let rows = tx.query_params(
-            "SELECT 1 FROM blood_multi_slices s
-             JOIN blood_multi_builds b USING(build_id)
-             JOIN blood_multi_attempts a USING(build_id,slice_id,attempt_id)
-             JOIN blood_multi_worker_control c USING(build_id,slice_id,attempt_id)
-             WHERE s.build_id=? AND s.slice_id=? AND s.attempt_id=?
-               AND s.project_id=? AND b.mission_id=?
-               AND s.state='running' AND a.state='active' AND c.generation=?
-               AND c.intent IS NULL AND c.requeued=0",
-            [
-                bsqlite.OwnedVal.text(claim.build.build_id.clone()),
-                bsqlite.OwnedVal.text(claim.slice.slice_id.clone()),
-                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
-                bsqlite.OwnedVal.text(claim.slice.project_id.clone()),
-                bsqlite.OwnedVal.text(claim.build.mission_id.clone()),
-                bsqlite.OwnedVal.Int(claim.generation.to_i64()),
-            ],
-        )?
-        if rows.is_empty() { return false }
-        append_activity(
-            mut tx, claim.build.build_id.clone(), claim.attempt_id.clone(), ts_ms,
-            host_blood.conversations.Event.TextDelta { delta: delta.clone() },
-        )?
-        true
-    })?
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let rows = tx.scalar_opt<i64>(
+                sql"SELECT 1 FROM blood_multi_slices s
+                 JOIN blood_multi_builds b USING(build_id)
+                 JOIN blood_multi_attempts a USING(build_id,slice_id,attempt_id)
+                 JOIN blood_multi_worker_control c USING(build_id,slice_id,attempt_id)
+                 WHERE s.build_id=${claim.build.build_id.clone()} AND s.slice_id=${claim.slice.slice_id.clone()}
+                   AND s.attempt_id=${claim.attempt_id.clone()} AND s.project_id=${claim.slice.project_id.clone()}
+                   AND b.mission_id=${claim.build.mission_id.clone()}
+                   AND s.state='running' AND a.state='active' AND c.generation=${claim.generation.to_i64()}
+                   AND c.intent IS NULL AND c.requeued=0",
+            )?
+            if rows is .None { return false }
+            append_activity_tx(
+                tx, claim.build.build_id.clone(), claim.attempt_id.clone(), ts_ms,
+                host_blood.conversations.Event.TextDelta { delta: delta.clone() },
+            )?
+            true
+        })?
+    }
 }
 
 pub fn append_activity(mut db: bsqlite.Database, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
@@ -2151,6 +2067,31 @@ priv fn journal_head(mut db: bsqlite.Database, build_id: str) -> u64 needs { std
     u64_cell(rows, 0, 0)?
 }
 
+priv fn append_activity_tx(tx: sql.Tx, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let seq = journal_head_tx(tx, build_id.clone())? + 1u64
+    let envelope = MultiEnvelope {
+        seq: seq,
+        scope: WORKER_SCOPE,
+        id: build_id.clone(),
+        turn_id: attempt_id.clone(),
+        ts_ms: ts_ms,
+        event: event.clone(),
+    }
+    let _ = tx.exec(
+        sql"INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
+         VALUES(${WORKER_SCOPE},${build_id.clone()},${attempt_id.clone()},${seq.to_i64()},${seq.to_i64()},${std.json.encode(envelope)})",
+    )?
+}
+
+priv fn journal_head_tx(tx: sql.Tx, build_id: str) -> u64 needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    let head = tx.scalar<i64>(
+        sql"SELECT COALESCE(max(last_seq),0) AS head FROM chat_stream_events
+         WHERE scope=${WORKER_SCOPE} AND conversation=${build_id.clone()}",
+    )?
+    if head < 0i64 { fail Error.StoreUnavailable }
+    head.to_u64()
+}
+
 // --- Cells ------------------------------------------------------------------
 
 priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { Error } {
@@ -2180,20 +2121,6 @@ priv fn valid_oid(value: str) -> bool {
     true
 }
 
-priv fn text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { Error } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail Error.StoreUnavailable }
-    text.clone()
-}
-
-priv fn optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
-    }
-}
-
 priv fn u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
     let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
     let .Some(value) = cell.as_i64() else { fail Error.StoreUnavailable }
@@ -2203,21 +2130,6 @@ priv fn u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails {
     value.to_u64()
 }
 
-priv fn optional_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0 {
-        return .None
-    }
-    .Some(value.to_u64())
-}
-
-priv fn optional_param(value: Option<str>) -> bsqlite.OwnedVal {
-    match value {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
-    }
-}
 
 /// Admit production Builds using registered Git state, with replay before Git I/O.
 pub fn replay_registered(path: str, mission_id: str, request: BuildRequest) -> Option<Accepted> needs {
@@ -2282,18 +2194,21 @@ pub fn approve_registered_with_selections(path: str, mission_id: str, request: B
 priv fn registered_pins(path: str, mission_id: str) -> Vec<ProjectBase> needs {
     std.sys.Fs, std.sys.Clock, host_blood.projects.Store, host_blood.projects.onboarding.Review,
 } fails { Error } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let members = db.query_params(
-        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
-    ) ?? fail Error.StoreUnavailable
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let members = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<MsProjectIdRow>(
+                "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+                [sql.text(mission_id)],
+            )?
+        }
+    } catch { _ => fail Error.StoreUnavailable }
     if members.is_empty() || members.len() > 8 { fail .InvalidRequest }
     let snapshot = host_blood.projects.Store.list() ?? fail Error.StoreUnavailable
     let commons = Set.new<str>()
     let pins: Vec<ProjectBase> = []
-    for index in 0..members.len() {
-        let id = text_cell(members, index, 0)?
+    for row in members.view_of() {
+        let id = row.project_id.clone()
         let root: Option<str> = .None
         for project in snapshot.projects {
             if project.project_id == id { root = .Some(project.root_path.clone()) }

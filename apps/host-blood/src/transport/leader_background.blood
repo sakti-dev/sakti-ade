@@ -16,17 +16,21 @@ priv const LEADER_CHILD_PARENT_SQL: str =
 priv fn leader_child_parent_material(
     path: str, turn: str, selection_json: str, allow_completed: bool,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.toolkits.subagents.DispatchError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(LEADER_CHILD_PARENT_SQL, [
-        bsqlite.OwnedVal.text(turn),
-        bsqlite.OwnedVal.text(selection_json),
-        bsqlite.OwnedVal.Int(if allow_completed { 1i64 } else { 0i64 }),
-    ]) ?? fail .JournalUnavailable
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .JournalUnavailable }
-    let material = cell.as_str() ?? fail .JournalUnavailable
-    .Some(material.clone())
+    if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
+    let material = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>(
+                LEADER_CHILD_PARENT_SQL,
+                [
+                    sql.text(turn),
+                    sql.text(selection_json),
+                    sql.int(if allow_completed { 1i64 } else { 0i64 }),
+                ],
+            )?
+        }
+    } catch { _ => fail .JournalUnavailable }
+    let .Some(value) = material else { return .None }
+    .Some(value)
 }
 
 /// One Host-selected Project pin plus the registered checkout identity that
@@ -135,6 +139,7 @@ priv struct LeaderSavedMount {
     pub root_identity: Option<Vec<i64>> = .None,
 }
 
+@derive(sql.Row)
 priv struct LeaderParentRow {
     pub mission_id: str,
     pub conversation_id: str,
@@ -145,20 +150,45 @@ priv struct LeaderParentRow {
     pub cancel_requested: i64,
 }
 
+@derive(sql.Row)
+priv struct LeaderMemberProjectRow {
+    pub project_id: Option<str>,
+    pub project_json: Option<str>,
+    pub name: Option<str>,
+    pub root_path: Option<str>,
+    pub common_dir: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeaderRootRow {
+    pub root_path: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeaderTextRow {
+    pub value: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeaderCandidateRow {
+    pub parent_scope: str,
+    pub parent_id: str,
+    pub parent_ordinal: Option<i64>,
+    pub parent_conversation: str,
+    pub id: str,
+    pub current_attempt: str,
+    pub parent_stamp: str,
+    pub policy_stamp: str,
+    pub assignment_stamp: str,
+    pub selection_json: str,
+    pub mounts: str,
+    pub arguments: str,
+    pub started_ms: i64,
+}
+
 priv struct LeaderProjects {
     pub pins: Vec<host_blood.plan.EvidencePin>,
     pub others: Vec<str>,
-}
-
-priv fn leader_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
-}
-
-priv fn leader_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    cell.as_i64()
 }
 
 priv fn leader_data_dir(path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
@@ -174,27 +204,32 @@ priv fn leader_data_dir(path: str) -> Option<str> needs { std.sys.Env, std.sys.F
 priv fn leader_parent_row(
     path: str, turn_id: str,
 ) -> Option<LeaderParentRow> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.toolkits.subagents.DispatchError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT t.mission_id,a.conversation_id,t.selection,coalesce(g.build_id,''),
-                coalesce(s.phase,''),t.state,coalesce(t.cancel_requested,0)
-         FROM specify_turns t JOIN mission_approvals a USING(mission_id)
-         LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
-         LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
-         WHERE t.turn_id=?1 LIMIT 1",
-        [bsqlite.OwnedVal.text(turn_id)],
-    ) ?? fail .JournalUnavailable
-    if rows.is_empty() { return .None }
-    .Some(LeaderParentRow {
-        mission_id: leader_text(rows, 0u64, 0u64) ?? fail .JournalUnavailable,
-        conversation_id: leader_text(rows, 0u64, 1u64) ?? fail .JournalUnavailable,
-        selection_json: leader_text(rows, 0u64, 2u64) ?? fail .JournalUnavailable,
-        build_id: leader_text(rows, 0u64, 3u64) ?? fail .JournalUnavailable,
-        phase: leader_text(rows, 0u64, 4u64) ?? fail .JournalUnavailable,
-        state: leader_text(rows, 0u64, 5u64) ?? fail .JournalUnavailable,
-        cancel_requested: leader_i64(rows, 0u64, 6u64) ?? fail .JournalUnavailable,
-    })
+    if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_opt<LeaderParentRow>(
+                "SELECT t.mission_id AS mission_id,a.conversation_id AS conversation_id,t.selection AS selection_json,
+                        coalesce(g.build_id,'') AS build_id, coalesce(s.phase,'') AS phase,t.state AS state,
+                        coalesce(t.cancel_requested,0) AS cancel_requested
+                 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+                 LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
+                 LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
+                 WHERE t.turn_id=?1 LIMIT 1",
+                [sql.text(turn_id)],
+            )?
+        }
+    } catch { _ => fail .JournalUnavailable }
+}
+
+/// Require one decoded text column, mapping missing/NULL values to the Leader
+/// parent revalidation failure.
+priv fn leader_required_text(
+    value: Option<str>,
+) -> str fails { host_blood.toolkits.subagents.DispatchError } {
+    match value {
+        .Some(text) => text.clone(),
+        .None => fail .ParentRevalidationFailed,
+    }
 }
 
 /// The saved Mission Project pins are the only Project authority. A pin whose
@@ -204,69 +239,92 @@ priv fn leader_projects_build(
 ) -> LeaderProjects needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT m.project_id,m.project_json,p.name,p.root_path,p.common_dir
-         FROM mission_members m JOIN projects p ON p.project_id=m.project_id
-         WHERE m.mission_id=? ORDER BY m.ordinal",
-        [bsqlite.OwnedVal.text(mission_id)],
-    ) ?? fail .JournalUnavailable
-    if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
-    let pins: Vec<host_blood.plan.EvidencePin> = []
-    let seen = Set.new<str>()
-    for index in 0..rows.len() {
-        let project_id = leader_text(rows, index, 0u64) ?? fail .ParentRevalidationFailed
-        let raw = leader_text(rows, index, 1u64) ?? fail .ParentRevalidationFailed
-        let project_name = leader_text(rows, index, 2u64) ?? fail .ParentRevalidationFailed
-        let root = leader_text(rows, index, 3u64) ?? fail .ParentRevalidationFailed
-        let common = leader_text(rows, index, 4u64) ?? fail .ParentRevalidationFailed
-        if !host_blood.missions.specify.valid_uuid(project_id.clone())
-            || !seen.insert(project_id.clone()) {
-            fail .ParentRevalidationFailed
+    if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let rows = sql.query_as<LeaderMemberProjectRow>(
+                "SELECT m.project_id AS project_id,m.project_json AS project_json,p.name AS name,
+                        p.root_path AS root_path,p.common_dir AS common_dir
+                 FROM mission_members m JOIN projects p ON p.project_id=m.project_id
+                 WHERE m.mission_id=?1 ORDER BY m.ordinal",
+                [sql.text(mission_id)],
+            )?
+            if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
+            let pins: Vec<host_blood.plan.EvidencePin> = []
+            let seen = Set.new<str>()
+            for index in 0..rows.len() {
+                let project_id = leader_required_text(rows[index].project_id.clone())?
+                let raw = leader_required_text(rows[index].project_json.clone())?
+                let project_name = leader_required_text(rows[index].name.clone())?
+                let root = leader_required_text(rows[index].root_path.clone())?
+                let common = leader_required_text(rows[index].common_dir.clone())?
+                if !host_blood.missions.specify.valid_uuid(project_id.clone())
+                    || !seen.insert(project_id.clone()) {
+                    fail .ParentRevalidationFailed
+                }
+                let saved = std.json.decode<LeaderMemberProject>(raw) ?? fail .ParentRevalidationFailed
+                if !saved.project_id.is_empty() && saved.project_id != project_id {
+                    fail .ParentRevalidationFailed
+                }
+                let commit = if saved.base_commit.is_empty() && !build_id.is_empty() {
+                    let build_pin = sql.query_opt<LeaderTextRow>(
+                        "SELECT json_extract(p.value,'$.base_commit') AS value
+                         FROM blood_multi_builds b,json_each(b.graph_json,'$.projects') p
+                         WHERE b.build_id=?1 AND b.mission_id=?2 AND json_extract(p.value,'$.project_id')=?3",
+                        [sql.text(build_id.clone()), sql.text(mission_id.clone()), sql.text(project_id.clone())],
+                    )?
+                    let .Some(pin_row) = build_pin else { fail .ParentRevalidationFailed }
+                    let .Some(pin_commit) = pin_row.value else { fail .ParentRevalidationFailed }
+                    pin_commit
+                } else {
+                    saved.base_commit.clone()
+                }
+                if !host_blood.missions.specify.valid_reference_commit(commit.clone()) {
+                    fail .ParentRevalidationFailed
+                }
+                let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
+                let pin = host_blood.plan.EvidencePin {
+                    project_id: project_id.clone(),
+                    name: name,
+                    root: root,
+                    common_dir: common,
+                    commit,
+                }
+                if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
+                    fail .ParentRevalidationFailed
+                }
+                pins.push(pin)
+            }
+            let others: Vec<str> = []
+            let roots = sql.query_as<LeaderRootRow>(
+                "SELECT root_path AS root_path FROM projects ORDER BY project_id",
+                [],
+            )?
+            for row in roots.view_of() {
+                let root = match row.root_path.clone() {
+                    .Some(value) => value,
+                    .None => fail .JournalUnavailable,
+                }
+                others.push(root)
+            }
+            LeaderProjects { pins: pins, others: others }
         }
-        let saved = std.json.decode<LeaderMemberProject>(raw) ?? fail .ParentRevalidationFailed
-        if !saved.project_id.is_empty() && saved.project_id != project_id {
-            fail .ParentRevalidationFailed
-        }
-        let commit = if saved.base_commit.is_empty() && !build_id.is_empty() {
-            let build_pin = db.query_params(
-                "SELECT json_extract(p.value,'$.base_commit')
-                 FROM blood_multi_builds b,json_each(b.graph_json,'$.projects') p
-                 WHERE b.build_id=? AND b.mission_id=? AND json_extract(p.value,'$.project_id')=?",
-                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id.clone()),
-                 bsqlite.OwnedVal.text(project_id.clone())],
-            ) ?? fail .JournalUnavailable
-            leader_text(build_pin, 0u64, 0u64) ?? fail .ParentRevalidationFailed
-        } else {
-            saved.base_commit.clone()
-        }
-        if !host_blood.missions.specify.valid_reference_commit(commit.clone()) {
-            fail .ParentRevalidationFailed
-        }
-        let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
-        let pin = host_blood.plan.EvidencePin {
-            project_id: project_id.clone(),
-            name: name,
-            root: root,
-            common_dir: common,
-            commit,
-        }
-        if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
-            fail .ParentRevalidationFailed
-        }
-        pins.push(pin)
+    } catch {
+        sql.Error.Connection
+        | sql.Error.Busy
+        | sql.Error.Timeout
+        | sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint
+        | sql.Error.Syntax { .. }
+        | sql.Error.NotFound
+        | sql.Error.Decode
+        | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. }
+        | sql.Error.Usage
+        | sql.Error.Internal => fail .JournalUnavailable,
+        _ => ?,
     }
-    let others: Vec<str> = []
-    let roots = db.query_params(
-        "SELECT root_path FROM projects ORDER BY project_id",
-        [],
-    ) ?? fail .JournalUnavailable
-    for index in 0..roots.len() {
-        let root = leader_text(roots, index, 0u64) ?? fail .JournalUnavailable
-        others.push(root)
-    }
-    LeaderProjects { pins: pins, others: others }
 }
 
 priv fn leader_saved_mount_commit(
@@ -303,120 +361,141 @@ priv fn leader_projects_specify(
     host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT m.project_id,m.project_json,p.name,p.root_path,p.common_dir
-         FROM mission_members m LEFT JOIN projects p ON p.project_id=m.project_id
-         WHERE m.mission_id=? ORDER BY m.ordinal",
-        [bsqlite.OwnedVal.text(mission_id.clone())],
-    ) ?? fail .JournalUnavailable
-    if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
-    let multiple = rows.len() > 1u64
-    let restoring = candidate is .Some(_)
-    let saved_mounts: Vec<LeaderSavedMount> = match candidate {
-        .Some(value) => std.json.decode<Vec<LeaderSavedMount>>(value.mounts_json.clone()) ?? [],
-        .None => [],
-    }
-    let data_dir = leader_data_dir(path.clone())
-    let pins: Vec<host_blood.plan.EvidencePin> = []
-    let seen = Set.new<str>()
-    for index in 0..rows.len() {
-        let project_id = leader_text(rows, index, 0u64) ?? fail .ParentRevalidationFailed
-        let raw = leader_text(rows, index, 1u64) ?? fail .ParentRevalidationFailed
-        let project_name = leader_text(rows, index, 2u64) ?? fail .ParentRevalidationFailed
-        let _root = leader_text(rows, index, 3u64) ?? fail .ParentRevalidationFailed
-        let _common = leader_text(rows, index, 4u64) ?? fail .ParentRevalidationFailed
-        if !host_blood.missions.specify.valid_uuid(project_id.clone())
-            || !seen.insert(project_id.clone()) {
-            fail .ParentRevalidationFailed
+    if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let rows = sql.query_as<LeaderMemberProjectRow>(
+                "SELECT m.project_id AS project_id,m.project_json AS project_json,p.name AS name,
+                        p.root_path AS root_path,p.common_dir AS common_dir
+                 FROM mission_members m LEFT JOIN projects p ON p.project_id=m.project_id
+                 WHERE m.mission_id=?1 ORDER BY m.ordinal",
+                [sql.text(mission_id.clone())],
+            )?
+        if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
+        let multiple = rows.len() > 1u64
+        let restoring = candidate is .Some(_)
+        let saved_mounts: Vec<LeaderSavedMount> = match candidate {
+            .Some(value) => std.json.decode<Vec<LeaderSavedMount>>(value.mounts_json.clone()) ?? [],
+            .None => [],
         }
-        let saved = std.json.decode<LeaderMemberProject>(raw) ?? fail .ParentRevalidationFailed
-        if !saved.project_id.is_empty() && saved.project_id != project_id {
-            fail .ParentRevalidationFailed
-        }
-        let saved_commit: Option<str> = .None
-        if !saved.base_commit.is_empty() {
-            if !host_blood.missions.specify.valid_reference_commit(saved.base_commit.clone()) {
+        let data_dir = leader_data_dir(path.clone())
+        let pins: Vec<host_blood.plan.EvidencePin> = []
+        let seen = Set.new<str>()
+        for index in 0..rows.len() {
+            let project_id = leader_required_text(rows[index].project_id.clone())?
+            let raw = leader_required_text(rows[index].project_json.clone())?
+            let project_name = leader_required_text(rows[index].name.clone())?
+            let _root = leader_required_text(rows[index].root_path.clone())?
+            let _common = leader_required_text(rows[index].common_dir.clone())?
+            if !host_blood.missions.specify.valid_uuid(project_id.clone())
+                || !seen.insert(project_id.clone()) {
                 fail .ParentRevalidationFailed
             }
-            saved_commit = .Some(saved.base_commit.clone())
-        } else if !build_id.is_empty() {
-            let build_pin = db.query_params(
-                "SELECT json_extract(p.value,'$.base_commit')
-                 FROM blood_multi_builds b,json_each(b.graph_json,'$.projects') p
-                 WHERE b.build_id=? AND b.mission_id=? AND json_extract(p.value,'$.project_id')=?",
-                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id.clone()),
-                 bsqlite.OwnedVal.text(project_id.clone())],
-            ) ?? fail .JournalUnavailable
-            if !build_pin.is_empty() {
-                let commit = leader_text(build_pin, 0u64, 0u64) ?? fail .ParentRevalidationFailed
-                if !host_blood.missions.specify.valid_reference_commit(commit.clone()) {
+            let saved = std.json.decode<LeaderMemberProject>(raw) ?? fail .ParentRevalidationFailed
+            if !saved.project_id.is_empty() && saved.project_id != project_id {
+                fail .ParentRevalidationFailed
+            }
+            let saved_commit: Option<str> = .None
+            if !saved.base_commit.is_empty() {
+                if !host_blood.missions.specify.valid_reference_commit(saved.base_commit.clone()) {
                     fail .ParentRevalidationFailed
                 }
-                saved_commit = .Some(commit)
-            }
-        }
-        let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
-        let pin = if restoring {
-            let commit = match saved_commit.clone() {
-                .Some(value) => value,
-                .None => match leader_saved_mount_commit(saved_mounts.clone(), project_id.clone()) {
-                    .Some(value) if host_blood.missions.specify.valid_reference_commit(value.clone()) => value,
-                    _ => fail .ParentRevalidationFailed,
-                },
-            }
-            let reopened = reopen_specify_subagent_pin(
-                path.clone(), data_dir.clone(), mission_id.clone(), project_id.clone(),
-                name.clone(), commit, multiple,
-            )?
-            match leader_saved_mount_identity(saved_mounts.clone(), project_id.clone()) {
-                .Some(saved_identity) => {
-                    let stat = std.sys.Fs.lstat(reopened.root.clone()) ?? fail .ParentRevalidationFailed
-                    if saved_identity.len() != 2u64
-                        || saved_identity[0u64] != stat.dev.to_i64()
-                        || saved_identity[1u64] != stat.inode.to_i64() {
+                saved_commit = .Some(saved.base_commit.clone())
+            } else if !build_id.is_empty() {
+                let build_pin = sql.query_opt<LeaderTextRow>(
+                    "SELECT json_extract(p.value,'$.base_commit') AS value
+                     FROM blood_multi_builds b,json_each(b.graph_json,'$.projects') p
+                     WHERE b.build_id=?1 AND b.mission_id=?2 AND json_extract(p.value,'$.project_id')=?3",
+                    [sql.text(build_id.clone()), sql.text(mission_id.clone()), sql.text(project_id.clone())],
+                )?
+                if build_pin is .Some(pin_row) {
+                    let .Some(commit) = pin_row.value else { fail .ParentRevalidationFailed }
+                    if !host_blood.missions.specify.valid_reference_commit(commit.clone()) {
                         fail .ParentRevalidationFailed
                     }
-                },
-                .None => (),
+                    saved_commit = .Some(commit)
+                }
             }
-            reopened
-        } else {
-            // Verify the live registered checkout identity even when the
-            // selected commit comes from the saved Mission row.
-            let captured = capture_specify_subagent_pin(
-                path.clone(), project_id.clone(), name.clone(),
-            )?
-            let selected = match saved_commit {
-                .Some(commit) => reopen_specify_subagent_pin(
+            let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
+            let pin = if restoring {
+                let commit = match saved_commit.clone() {
+                    .Some(value) => value,
+                    .None => match leader_saved_mount_commit(saved_mounts.clone(), project_id.clone()) {
+                        .Some(value) if host_blood.missions.specify.valid_reference_commit(value.clone()) => value,
+                        _ => fail .ParentRevalidationFailed,
+                    },
+                }
+                let reopened = reopen_specify_subagent_pin(
                     path.clone(), data_dir.clone(), mission_id.clone(), project_id.clone(),
                     name.clone(), commit, multiple,
-                )?,
-                .None => prefer_specify_subagent_pin(
-                    captured, data_dir.clone(), mission_id.clone(), project_id.clone(), multiple,
-                ),
+                )?
+                match leader_saved_mount_identity(saved_mounts.clone(), project_id.clone()) {
+                    .Some(saved_identity) => {
+                        let stat = std.sys.Fs.lstat(reopened.root.clone()) ?? fail .ParentRevalidationFailed
+                        if saved_identity.len() != 2u64
+                            || saved_identity[0u64] != stat.dev.to_i64()
+                            || saved_identity[1u64] != stat.inode.to_i64() {
+                            fail .ParentRevalidationFailed
+                        }
+                    },
+                    .None => (),
+                }
+                reopened
+            } else {
+                // Verify the live registered checkout identity even when the
+                // selected commit comes from the saved Mission row.
+                let captured = capture_specify_subagent_pin(
+                    path.clone(), project_id.clone(), name.clone(),
+                )?
+                let selected = match saved_commit {
+                    .Some(commit) => reopen_specify_subagent_pin(
+                        path.clone(), data_dir.clone(), mission_id.clone(), project_id.clone(),
+                        name.clone(), commit, multiple,
+                    )?,
+                    .None => prefer_specify_subagent_pin(
+                        captured, data_dir.clone(), mission_id.clone(), project_id.clone(), multiple,
+                    ),
+                }
+                selected
             }
-            selected
+            if pin.root.is_empty() || pin.common_dir.is_empty() || !host_blood.plan.valid_commit_id(pin.commit.clone()) {
+                fail .ParentRevalidationFailed
+            }
+            if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
+                fail .ParentRevalidationFailed
+            }
+            pins.push(pin)
         }
-        if pin.root.is_empty() || pin.common_dir.is_empty() || !host_blood.plan.valid_commit_id(pin.commit.clone()) {
-            fail .ParentRevalidationFailed
+            let others: Vec<str> = []
+            let roots = sql.query_as<LeaderRootRow>(
+                "SELECT root_path AS root_path FROM projects ORDER BY project_id",
+                [],
+            )?
+            for row in roots.view_of() {
+                let root = match row.root_path.clone() {
+                    .Some(value) => value,
+                    .None => fail .JournalUnavailable,
+                }
+                others.push(root)
+            }
+            LeaderProjects { pins: pins, others: others }
         }
-        if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
-            fail .ParentRevalidationFailed
-        }
-        pins.push(pin)
+    } catch {
+        sql.Error.Connection
+        | sql.Error.Busy
+        | sql.Error.Timeout
+        | sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint
+        | sql.Error.Syntax { .. }
+        | sql.Error.NotFound
+        | sql.Error.Decode
+        | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. }
+        | sql.Error.Usage
+        | sql.Error.Internal => fail .JournalUnavailable,
+        _ => ?,
     }
-    let others: Vec<str> = []
-    let roots = db.query_params(
-        "SELECT root_path FROM projects ORDER BY project_id",
-        [],
-    ) ?? fail .JournalUnavailable
-    for index in 0..roots.len() {
-        let root = leader_text(roots, index, 0u64) ?? fail .JournalUnavailable
-        others.push(root)
-    }
-    LeaderProjects { pins: pins, others: others }
 }
 
 priv fn leader_role(build_id: str, phase: str) -> Option<host_blood.toolkits.subagents.ParentRole> {
@@ -717,61 +796,65 @@ priv fn leader_candidate_by_attempt(
 ) -> Option<host_blood.toolkits.subagents.BackgroundCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.JournalError } {
-    let db = host_blood.missions.integration.open_delivery(path, false) catch {
-        _ => fail .Unavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT r.parent_scope,r.parent_id,r.parent_ordinal,a.parent_conversation,
-                r.id,a.current_attempt,a.parent_stamp,a.policy_stamp,a.assignment_stamp,
-                a.selection_json,a.mounts,r.arguments,r.started_ms
-         FROM subagent_runs r
-         JOIN subagent_assignments a ON a.child_id=r.id
-         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
-         WHERE r.id=?1 AND a.current_attempt=?2 AND r.parent_scope='specify'
-           AND r.parent_id=?3 AND a.parent_conversation=?4
-           AND a.cancelled=0 AND r.status='running' AND t.state='executing'
-           AND json_extract(r.arguments,'$.background')=1
-         LIMIT 1",
-        [
-            bsqlite.OwnedVal.text(child),
-            bsqlite.OwnedVal.text(attempt),
-            bsqlite.OwnedVal.text(parent.turn_id),
-            bsqlite.OwnedVal.text(parent.conversation_id),
-        ],
-    ) catch { _ => fail .Unavailable }
-    if rows.is_empty() { return .None }
-    let scope = match leader_text(rows, 0u64, 0u64) ?? fail .Unavailable {
-        "plan" => host_blood.toolkits.codemode.OverflowScope.Plan,
-        "specify" => host_blood.toolkits.codemode.OverflowScope.Specify,
-        _ => fail .Unavailable,
-    }
-    let ordinal: Option<u64> = match leader_i64(rows, 0u64, 2u64) {
-        .None => .None,
-        .Some(value) => {
-            if value < 0i64 { fail .Unavailable }
-            .Some(value.to_u64())
-        },
-    }
-    let started = leader_i64(rows, 0u64, 12u64) ?? fail .Unavailable
-    if started < 0i64 { fail .Unavailable }
-    .Some(host_blood.toolkits.subagents.BackgroundCandidate {
-        parent: host_blood.toolkits.subagents.Parent {
-            scope: scope,
-            ordinal: ordinal,
-            turn_id: leader_text(rows, 0u64, 1u64) ?? fail .Unavailable,
-            conversation_id: leader_text(rows, 0u64, 3u64) ?? fail .Unavailable,
-        },
-        child_id: leader_text(rows, 0u64, 4u64) ?? fail .Unavailable,
-        attempt_id: leader_text(rows, 0u64, 5u64) ?? fail .Unavailable,
-        parent_stamp: leader_text(rows, 0u64, 6u64) ?? fail .Unavailable,
-        policy_stamp: leader_text(rows, 0u64, 7u64) ?? fail .Unavailable,
-        assignment_stamp: leader_text(rows, 0u64, 8u64) ?? fail .Unavailable,
-        selection_json: leader_text(rows, 0u64, 9u64) ?? fail .Unavailable,
-        mounts_json: leader_text(rows, 0u64, 10u64) ?? fail .Unavailable,
-        arguments_json: leader_text(rows, 0u64, 11u64) ?? fail .Unavailable,
-        started_ms: started.to_u64(),
-    })
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let found = sql.query_opt<LeaderCandidateRow>(
+                "SELECT r.parent_scope AS parent_scope,r.parent_id AS parent_id,r.parent_ordinal AS parent_ordinal,
+                        a.parent_conversation AS parent_conversation,
+                        r.id AS id,a.current_attempt AS current_attempt,a.parent_stamp AS parent_stamp,
+                        a.policy_stamp AS policy_stamp,a.assignment_stamp AS assignment_stamp,
+                        a.selection_json AS selection_json,a.mounts AS mounts,
+                        r.arguments AS arguments,r.started_ms AS started_ms
+                 FROM subagent_runs r
+                 JOIN subagent_assignments a ON a.child_id=r.id
+                 JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
+                 WHERE r.id=?1 AND a.current_attempt=?2 AND r.parent_scope='specify'
+                   AND r.parent_id=?3 AND a.parent_conversation=?4
+                   AND a.cancelled=0 AND r.status='running' AND t.state='executing'
+                   AND json_extract(r.arguments,'$.background')=1
+                 LIMIT 1",
+                [
+                    sql.text(child),
+                    sql.text(attempt),
+                    sql.text(parent.turn_id),
+                    sql.text(parent.conversation_id),
+                ],
+            )?
+            let .Some(row) = found else { return .None }
+            let scope = match row.parent_scope.clone() {
+                "plan" => host_blood.toolkits.codemode.OverflowScope.Plan,
+                "specify" => host_blood.toolkits.codemode.OverflowScope.Specify,
+                _ => fail .Unavailable,
+            }
+            let ordinal: Option<u64> = match row.parent_ordinal {
+                .None => .None,
+                .Some(value) => {
+                    if value < 0i64 { fail .Unavailable }
+                    .Some(value.to_u64())
+                },
+            }
+            let started = row.started_ms
+            if started < 0i64 { fail .Unavailable }
+            .Some(host_blood.toolkits.subagents.BackgroundCandidate {
+                parent: host_blood.toolkits.subagents.Parent {
+                    scope: scope,
+                    ordinal: ordinal,
+                    turn_id: row.parent_id.clone(),
+                    conversation_id: row.parent_conversation.clone(),
+                },
+                child_id: row.id.clone(),
+                attempt_id: row.current_attempt.clone(),
+                parent_stamp: row.parent_stamp.clone(),
+                policy_stamp: row.policy_stamp.clone(),
+                assignment_stamp: row.assignment_stamp.clone(),
+                selection_json: row.selection_json.clone(),
+                mounts_json: row.mounts.clone(),
+                arguments_json: row.arguments.clone(),
+                started_ms: started.to_u64(),
+            })
+        }
+    } catch { _ => fail .Unavailable }
 }
 
 priv fn leader_background_live(
@@ -833,16 +916,16 @@ pub fn interrupt_leader_background(
     host_blood.toolkits.subagents.JournalError,
 } {
     if ended_ms > 9_223_372_036_854_775_807u64 { fail .InvalidRequest }
-    let db = host_blood.missions.integration.open_delivery(path, true) catch {
-        _ => fail .Unavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE subagent_runs SET status='interrupted', ended_ms=MAX(started_ms, ?)
-         WHERE status='running' AND parent_scope='specify' AND preset='explore'
-           AND json_extract(arguments,'$.background')=1",
-        [bsqlite.OwnedVal.Int(ended_ms.to_i64())],
-    ) catch { _ => fail .Unavailable }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "UPDATE subagent_runs SET status='interrupted', ended_ms=MAX(started_ms, ?)
+                 WHERE status='running' AND parent_scope='specify' AND preset='explore'
+                   AND json_extract(arguments,'$.background')=1",
+                [sql.int(ended_ms.to_i64())],
+            )?
+        }
+    } catch { _ => fail .Unavailable }
 }
 
 /// Schedule one admitted Leader background Explore child through the normal

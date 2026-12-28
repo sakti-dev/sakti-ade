@@ -495,7 +495,7 @@ test "build dispatch serves the authorization, the unscheduled slice, and the ap
 
 /// Materialize, claim, and finish one Start-to-done Worker attempt so the
 /// journal holds a start and a terminal frame.
-priv fn bw_run_attempt(path: str) needs { std.sys.Fs } fails { host_blood.missions.work_slices.Error } {
+priv fn bw_run_attempt(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.work_slices.Error } {
     let auth = bw_authorization()
     let _ = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
         host_blood.missions.work_slices.Slices.materialize(auth, 1_000)?
@@ -520,7 +520,7 @@ priv fn bw_subscription(scope: str, id: str) -> host_blood.conversations.Subscri
 }
 
 test "worker subscription streams the next attempt event and idles at the head" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-wire-worker")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -561,7 +561,7 @@ test "worker subscription streams the next attempt event and idles at the head" 
 }
 
 test "worker subscription refuses an unknown Build, a foreign scope, and a non-subscribe request" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-wire-worker-refuse")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -578,7 +578,7 @@ test "worker subscription refuses an unknown Build, a foreign scope, and a non-s
 }
 
 test "worker subscription resyncs a future cursor and a gap at the head" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-wire-worker-resync")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
