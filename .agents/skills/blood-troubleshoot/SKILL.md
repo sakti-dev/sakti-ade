@@ -69,6 +69,8 @@ never buffer slow commands behind `| tail` (stream directly or write to a log).
 | `expected sql.Val, found view sql.Val` | `.clone()` on a `view sql.Val` stays a view | Call `.to_owned()` instead |
 | `unsupported_type` on `.None` / `.Some(...)` or `moved_read_param` on `row.field` | Missing expected type on `try`/`match`, or moving non-`Copy` field out of borrowed param | Annotate `let x: Option<T> = try { ... }` and `.clone()` non-`Copy` fields |
 | Missing DB suddenly creates an empty file | `sql.sqlite.Open` creates the file if absent | Guard read-only/non-creating paths with `if !(std.sys.Fs.exists(path) ?? false)` before `provide` |
+| Runtime SQL error masked as `StoreUnavailable` even though `blood check` passed | `${sql.frag(expr)}` was interpolated inside a plain `"..."` string (not `sql"..."`), emitting literal non-SQL text to SQLite | Branch with `if` over complete static SQL strings instead of interpolating `sql.frag` |
+| Focused test fails returning `.Unavailable` instead of `.InvalidRequest` / `.Stale` | `try { provide { sql.sqlite.Open } { sql.tx_write(...) } } catch { _ => fail .Unavailable }` swallowed domain errors or `sql.Error.{UniqueViolation, ForeignKeyViolation, Constraint}` | Explicitly re-raise every reachable domain error variant and map `sql.Error.{UniqueViolation, ForeignKeyViolation, Constraint}` in the `catch` block |
 | Multi-test `--list` times out at 90s/150s with ~300% CPU and zero output | Usually 1 uncached `blood check` failure (or `sql.QueryBuilder.val`) repeating per test in the file | Run `blood check --all-errors` first; fix any error (or skip `--list` if the only error is cross-lane); probe with `-k "<one test>"` if needed |
 
 ## 3. Bisect in a detached temporary worktree

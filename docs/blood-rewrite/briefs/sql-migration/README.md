@@ -134,36 +134,80 @@ Always alias computed expressions with `AS <field_name>` (e.g., `coalesce(..., 0
   2. If the only remaining `blood check` error(s) are outside your assigned files, **skip `--list` and hand off immediately** with the exact error list.
   3. Never keep bumping `timeout` on a hanging `--list` — stop and report the exact `blood check` status.
 
+### 12. Never put `${sql.frag(...)}` inside a plain `"..."` string (silent runtime SQL error)
+- **Trap:** Writing `"SELECT ... ${sql.frag(expr)} ..."` (plain `str`, NOT `sql"..."`) compiles cleanly because `${...}` runs regular string interpolation, emitting garbage SQL text (not a SQL fragment) directly to SQLite. Broad `catch { _ => fail .StoreUnavailable }` then masks the syntax error at runtime.
+  - Caught in Wave 4 (`approvals.blood::pending_turn_approval`), breaking 2/5 tests in `approvals_tests.blood` even though `blood check --all-errors` printed `ok: check`.
+- **Rule:** Avoid `sql.frag(...)` altogether when possible; branch with `if` over complete static SQL strings instead:
+  ```blood
+  // BAD (plain str interpolation emits invalid SQL):
+  let found = sql.query_opt<ApprovalPendingRow>(
+      "SELECT ..., ${sql.frag(session_column)} AS flag FROM ...",
+      params,
+  )?
+
+  // GOOD (static SQL strings):
+  let query = if has_tickets {
+      "SELECT ..., EXISTS(...) AS flag FROM ..."
+  } else {
+      "SELECT ..., 0 AS flag FROM ..."
+  }
+  let found = sql.query_opt<ApprovalPendingRow>(query, params)?
+  ```
+
+### 13. Do NOT swallow domain errors or constraint errors inside `sql.tx_write` `catch`
+- **Trap:** Wrapping `provide { sql.sqlite.Open(...) } { sql.tx_write(...) }` in a `catch { _ => fail .Unavailable }` silently swallows domain errors raised *inside* the closure (e.g., `JournalError.Stale`, `JournalError.InvalidRequest`) AND SQLite constraint errors (`sql.Error.UniqueViolation`, `ForeignKeyViolation`, `Constraint`).
+  - `blood check --all-errors` and `--list` both pass — only executing the focused test catches it.
+  - Caught twice in Wave 4: `durable_runs.blood::admit_durable_run` (swallowed `UniqueViolation`) and `journal.blood::admit_child` (swallowed `JournalError.InvalidRequest` and `JournalError.Stale`).
+- **Rule:** Re-raise **every** domain error variant that can be raised inside the `try` block, and explicitly map `sql.Error.{UniqueViolation, ForeignKeyViolation, Constraint}` whenever the original function treated constraint failures as `InvalidRequest` (do not add unreachable variants, per Trap 6).
+  ```blood
+  } catch {
+      JournalError.InvalidRequest => fail .InvalidRequest,
+      JournalError.Stale => fail .Stale,
+      JournalError.Unavailable => fail .Unavailable,
+      sql.Error.UniqueViolation => fail .InvalidRequest,
+      sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+      sql.Error.Constraint => fail .InvalidRequest,
+      _ => fail .Unavailable,
+  }
+  ```
+
 ---
 
-## Remaining work inventory (after `b49b3d19`)
+## Remaining work inventory (after Wave 4)
+
+Wave 4 is **complete and verified** (`blood check --all-errors` → `ok: check`; 72/72 focused tests passed, 0 failed, 0 refused).
 
 Exact current footprint in `apps/host-blood/`:
-- **40 production files** still reference `bsqlite.` (all blocked on the shared `mut db/tx: bsqlite.Database` seams below).
-- **120 `__test__/*.blood` files** + **1 file in `tests/`** still reference `bsqlite.`.
+- **1 production file** still references `bsqlite.`: `src/missions/integration/results.blood` (`open_delivery` and `open_bsqlite_retry` only — kept temporarily for tests).
+- **120 `__test__/*.blood` files** + **1 file in `tests/`** (`121` test files total) still reference `bsqlite.`.
 
-### Do NOT half-flip shared seams
-In Wave 3, keeping `merge_assessment_owner.blood` on `bsqlite.Database` while migrating its callers forced temporary `*_sql_tx` duplicates. For the final wave:
-1. **Flip the shared interface / owner first** in a single cohesive pass (before fanning out callers), or assign the entire seam (interface + all implementors + callers) to one worker.
-2. Delete any temporary `*_sql_tx` duplicates once all callers pass `sql.Tx` (e.g., in `missions/merge_assessment_owner.blood`).
+### Wave 5 test migration lane breakdown (zero file overlap)
 
-### Wave 4 lane breakdown (zero file overlap, max 4 concurrent workers)
-
-| Lane | Seam / scope | Files |
+| Lane | Scope | Files |
 | --- | --- | --- |
-| **4A — Approval seam** | Flip `ApprovalAuthority.persist_mode` from `mut tx: bsqlite.Database` → `tx: sql.Tx` | `toolkits/codemode/approval_admission.blood`, `toolkits/codemode/approvals.blood`, `projects/onboarding/workspace_tools.blood`, `missions/specify/{draft_approval,leader_approval}.blood`, `transport/codemode_approval_wire.blood` |
-| **4B — Assessment owner seam** | Flip `AssessmentSubmissionOwner.current` & `AssessmentOwnerPublisher.publish` (plus `worker_assessment_*` / `merge_assessment_*`) → `sql.Tx`, and drop temporary `*_sql_tx` duplicates | `workers/assessment_owner.blood`, `missions/merge_assessment_owner.blood`, `toolkits/codemode/{assessment_submission,assessment_attempts,assessment_settlement,assessment_recovery,assessment_acp}.blood`, `transport/{workspace_recovery_roles,assessment_reservation}.blood` |
-| **4C — Overflow & Codemode/Subagents seam** | Flip `stage_overflow`, `apply_conversation_store_delta`, `settle_durable_run`, `current_attempt`, `mission_observe_in_tx` → `sql.Tx` | `toolkits/codemode/{artifact_publish,conversation_store,durable_runs,durable_runtime}.blood`, `toolkits/subagents/journal.blood`, `toolkits/worker_observation/observe.blood`, `plan/{mission_observation,sqlite}.blood`, `transport/{role_web_fetch_runtime,worker_overflow}.blood` |
-| **4D — Remaining Missions/Skills/Onboarding/Recovery seams** | Flip `publish_workflow_in`, `save_confirmation`, `effective_mode_in_db`, `completed_attempt_in_db`, `check_snapshot_digest_in_db`, `BuildRetries.Sqlite`, `verify/commands`, `lifecycle/{handoff,lifecycle}`, `open_delivery` / `open_bsqlite_retry`, `workspace_recovery_wire` | `skills/workflow.blood`, `projects/onboarding/sqlite.blood`, `missions/approval/{explore_reports,permission_preference}.blood`, `missions/build/{preview,sqlite}.blood`, `missions/delivery/{permissions,reviews}.blood`, `missions/integration/results.blood`, `missions/lifecycle/{handoff,lifecycle}.blood`, `missions/verify/commands.blood`, `missions/work_slices/{leader_adjustment,multi_scheduler}.blood`, `transport/workspace_recovery_wire.blood` |
+| **5A — Transport tests** | `src/transport/__test__/*.blood` | 37 |
+| **5B — Toolkits + Workers tests** | `src/toolkits/{codemode,subagents,scripts,workspace,worker_observation}/__test__/*.blood`, `src/workers/__test__/*.blood` | 29 |
+| **5C — Missions (core) tests** | `src/missions/{specify,approval,verify,integration,work_slices,build}/__test__/*.blood` | 29 |
+| **5D — Remaining tests** | `src/missions/{,merge/,lifecycle/,delivery/}__test__/*.blood`, `src/skills/__test__/*.blood`, `src/plan/__test__/*.blood`, `src/projects/{,onboarding/}__test__/*.blood`, `src/agents/__test__/*.blood`, `tests/*.blood` | 26 |
 
-After Lanes 4A–4D pass:
-- Check `missions/approval/inventory.blood::inv_managed_lifecycle` — move it onto the same `sql.Tx` once `missions/lifecycle/lifecycle.blood` flips (removes the nested WAL reader open inside an active tx).
-- **Wave 5 (tests):** Migrate the 120 `__test__/*.blood` files + 1 `tests/` file off `bsqlite.` (or add a tiny shared `sql` test helper module under `src/db/` first so test conversion is a mechanical 1-liner).
+After Lanes 5A–5D pass:
+- Check `missions/approval/inventory.blood::inv_managed_lifecycle` — optionally move it onto the same `sql.Tx` (removes the nested WAL reader open inside an active tx).
+- Optionally remove temporary `*_sql_tx` forwarding aliases in `missions/merge_assessment_owner.blood` and update the 3 `missions/merge/*.blood` callers.
+- Delete `open_delivery` / `open_bsqlite_retry` from `src/missions/integration/results.blood` (if unused after Wave 5).
 - Remove `bsqlite` from `apps/host-blood/package.blood` and re-run `blood pkg lock` (note: `sql.sqlite` retains `bsqlite` as a transitive locked dep).
+
+### Rules specific to test migrations (Wave 5)
+1. **Use `sql.sqlite.Open` + `sql` helpers** inside test helpers (`provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } { ... }`). Ensure `std.sys.Clock.Live` is provided in any `test` block (and `std.sys.Clock` in any private helper's `needs`) that opens SQLite.
+2. **Never use `get_view` / `view_of` inside `sql"..."`** (Trap 1), **never interpolate `${sql.frag(...)}` inside plain `"..."`** (Trap 12), and **never double-close** (`defer bsqlite.Database.close(move db)` + manual `close`) when refactoring a helper.
+3. **Preserve multi-statement DDL** via `sql.exec_script(SCHEMA)?` inside `provide { sql.sqlite.Open(...) }`.
+4. **Preserve `fails { ... }` test helper semantics:** if converting a private helper from `fails { bsqlite.Error }` to `fails { sql.Error }` (or returning `Option<T>`/`i64`/`str`), keep the helper behavior identical (e.g., missing-file guard where a test asserts missing DB behavior, `sql.scalar_opt`, `sql.query_as` with `@derive(sql.Row)` or positional `sql.Db.run` helper).
+5. **Do not weaken assertions.** If a test asserts a specific SQLite error or constraint violation, assert the matching `sql.Error` variant (e.g., `sql.Error.UniqueViolation`).
+6. **Do not edit production files** (`src/**/*.blood` outside `__test__/`) unless specifically assigned. If a test calls `open_delivery` or `open_bsqlite_retry`, switch the test helper to `provide { sql.sqlite.Open(...) }` directly instead of calling those deprecated helpers.
+7. **Always check `blood check --all-errors` first** (Trap 11): only run a single-file `--list` probe if `blood check` prints `ok: check`. Never bump `timeout` or run multi-dir batches / `for` loops.
 
 ---
 
-## Worker & verification rules (Option B-light: max 2 concurrent `worktree` workers)
+## Worker & verification rules (max 2 recommended; up to 4 if user authorizes)
 
 ### Workers (in isolated `worktree` checkouts)
 - First load `.agents/skills/blood/SKILL.md` (the `$blood` skill).
