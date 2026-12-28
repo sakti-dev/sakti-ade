@@ -196,15 +196,15 @@ priv layer ClcBackend(cell: view std.sync.Shared<std.sync.Mutex<ClcState>>): hos
 test "completed Leader CodeDB grant exposes only configured read-only model operations" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
-        assert !completed_leader_code_db_available()
+        assert !leader_code_db_available()
         assert completed_leader_runtime_tools() == completed_leader_tool_names()
 
         std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "")
-        assert !completed_leader_code_db_available()
+        assert !leader_code_db_available()
         assert completed_leader_runtime_tools() == completed_leader_tool_names()
 
         std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "/pinned/codedb")
-        assert completed_leader_code_db_available()
+        assert leader_code_db_available()
         let tools = completed_leader_runtime_tools()
         let models = host_blood.toolkits.codemode.model_tool_names()
         assert models.len() == 6u64
@@ -265,6 +265,7 @@ test "completed Leader CodeDB dispatches the saved Project snapshot and refuses 
             ),
             CompletedLeaderCodeDbAccess(path.clone(), CLC_MISSION, CLC_TURN),
             ClcBackend(cell),
+            host_blood.toolkits.workspace.ProjectNames.Omitted,
             CompletedLeaderTools(path.clone(), CLC_MISSION, CLC_TURN, [CLC_PROJECT.clone()]),
         } {
             let grant = host_blood.toolkits.codemode.CodeDbAccess.grant(scope.clone(), CLC_PROJECT.clone())?
@@ -295,6 +296,26 @@ test "completed Leader CodeDB dispatches the saved Project snapshot and refuses 
             )
             assert reply.ok
             assert reply.result_json.contains("\"operation\":\"codedb_symbol\"")
+
+            let read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 10u64, name: "read",
+                args_json: "{\"path\":\"sample.rs\"}",
+            })
+            assert read.ok
+            assert read.result_json.contains("completed_saved_marker")
+            assert !read.result_json.contains("completed_live_marker")
+            let grep = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 11u64, name: "grep",
+                args_json: "{\"pattern\":\"completed_saved_marker\"}",
+            })
+            assert grep.ok
+            assert grep.result_json.contains("sample.rs")
+            let foreign_read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 12u64, name: "read",
+                args_json: "{\"project\":\"${CLC_FOREIGN}\",\"path\":\"sample.rs\"}",
+            })
+            assert !foreign_read.ok
+            assert foreign_read.result_json.contains("unknown_project")
 
             let legacy = host_blood.toolkits.codemode.ToolDispatcher.invoke(
                 scope.clone(),

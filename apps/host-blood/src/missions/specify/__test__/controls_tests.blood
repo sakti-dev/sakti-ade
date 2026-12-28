@@ -1029,6 +1029,8 @@ test "canonical editor save preserves appendix, inherited deliverables, and lega
         let .Some(inherited) = saved.saved.content.deliverables else { assert false; return }
         assert inherited[0].id == "result-a"
         assert inherited[0].reference_ids[0] == "context"
+        let preview = reference_preview(path, CT_MISSION, 2u64)?
+        assert std.json.encode(preview.references) == std.json.encode(captured.saved.references)
         let replay = save_plain(path, CT_MISSION, plain.clone(), 20)?
         assert replay.replayed
         assert std.json.encode(replay.saved) == std.json.encode(saved.saved)

@@ -6,6 +6,22 @@ pub struct ManagedDraft {
     pub mission_id: str,
     pub checkout: CheckoutIdentity,
     pub base_oid: str,
+    @std.Json(omit_empty)
+    pub dirty_proposal: Option<DirtyCommitProposal> = .None,
+    @std.Json(omit_empty)
+    pub confirmed_dirty_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub dirty_notice: Option<str> = .None,
+}
+
+/// An operator decision tied to the turn and exact checkout bytes it saw.
+@derive(std.Json)
+pub struct DirtyCommitProposal {
+    pub id: str,
+    pub attempt_id: str,
+    pub message: str,
+    pub changes: DirtyChanges,
+    pub authorized_oid: Option<str> = .None,
 }
 
 pub service Worktree {

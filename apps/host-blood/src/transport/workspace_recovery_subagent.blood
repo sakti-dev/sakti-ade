@@ -512,7 +512,7 @@ priv fn sgr_blocker(
 ) -> Option<str> needs {
     std.sys.Fs, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    if row.state != "pre_offer" || !sgr_no_effects(mut db, row.op.clone())? {
+    if !sgr_pre_offer_state(row.state.clone()) || !sgr_no_effects(mut db, row.op.clone())? {
         return .Some(match row.reason {
             .Some(text) => text.clone(),
             .None => SGR_EFFECT_REASON.clone(),
@@ -534,6 +534,8 @@ priv fn sgr_blocker(
     if !proof { return .Some(SGR_PROOF_REASON.clone()) }
     .None
 }
+
+priv fn sgr_pre_offer_state(state: str) -> bool { state == "pre_offer" }
 
 priv fn sgr_list_one(
     path: str, row: SgrRow, live: Option<str>, proof: bool,
@@ -576,7 +578,7 @@ pub fn list_subagent_workspace_recovery(path: str) -> Vec<str> needs {
     let out: Vec<str> = []
     for row in rows {
         // Recorded effects outrank live parent ownership and proof.
-        let ready = row.state == "pre_offer" && !sgr_old_has_effects(
+        let ready = sgr_pre_offer_state(row.state.clone()) && !sgr_old_has_effects(
             path.clone(), row.op.clone(),
         )?
         let live: Option<str> = if ready {
@@ -626,7 +628,7 @@ priv fn sgr_pre(
         mut db, target.mission_id.clone(), target.attempt_id.clone(),
     )?
     let eligible = match old.clone() {
-        .Some(row) => row.state == "pre_offer"
+        .Some(row) => sgr_pre_offer_state(row.state.clone())
             && sgr_no_effects(mut db, row.op.clone())?,
         .None => false,
     }

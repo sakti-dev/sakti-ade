@@ -753,3 +753,46 @@ priv fn ps_read_blob_oid(
     let out: Vec<u8> = answer.out.clone()
     out
 }
+
+pub enum PinnedScanRequest {
+    Read(ScanReadRequest),
+    List(ScanListRequest),
+    Find(ScanFindRequest),
+    Grep(ScanGrepRequest),
+}
+
+pub fn PinnedScanRequest.parse(call: host_blood.toolkits.codemode.ToolCall) -> PinnedScanRequest fails { Error } {
+    match call.name {
+        "read" => {
+            let args = std.json.decode<ScanReadRequest>(call.args_json) ?? fail .InvalidPath
+            if args.format.is_some() && args.format != .Some("raw") && args.format != .Some("anchored") { fail .InvalidPath }
+            .Read(args)
+        },
+        "ls" => .List(std.json.decode<ScanListRequest>(call.args_json) ?? fail .InvalidPath),
+        "find" => .Find(std.json.decode<ScanFindRequest>(call.args_json) ?? fail .InvalidPath),
+        "grep" => .Grep(std.json.decode<ScanGrepRequest>(call.args_json) ?? fail .InvalidPath),
+        _ => fail .Forbidden,
+    }
+}
+
+pub fn PinnedScanRequest.project(request: PinnedScanRequest) -> Option<str> {
+    match request {
+        .Read(args) => args.project.clone(),
+        .List(args) => args.project.clone(),
+        .Find(args) => args.project.clone(),
+        .Grep(args) => args.project.clone(),
+    }
+}
+
+pub fn PinnedScanRequest.execute(request: PinnedScanRequest, tree: ViewRoot) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { Error } {
+    match request {
+        .Read(args) => std.json.encode(pinned_scan_read(tree, args.path, args.offset, args.limit)?),
+        .List(args) => std.json.encode(pinned_scan_ls(tree, args.path, args.limit)?),
+        .Find(args) => std.json.encode(pinned_scan_find(tree, args.path, args.pattern, args.limit)?),
+        .Grep(args) => std.json.encode(pinned_scan_grep(
+            tree, args.path, args.pattern, args.glob, args.literal, args.ignore_case, args.context, args.limit,
+        )?),
+    }
+}

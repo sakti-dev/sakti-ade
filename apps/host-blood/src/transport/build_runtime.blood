@@ -14,6 +14,11 @@ priv struct BuildApprovalEnvelope {
     pub body: BuildWireRequest,
 }
 
+@derive(std.Json)
+priv struct BuildRetryEnvelope {
+    pub body: host_blood.missions.build.RetryBuildRequest,
+}
+
 /// The migrated Host database, only when the Build slice is enabled.
 priv fn build_db() -> Option<str> needs { std.sys.Env } {
     if (std.sys.Env.var("SAKTI_BLOOD_BUILD") ?? "") != "1" { return .None }
@@ -28,7 +33,14 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
         let now = host_blood.projects.onboarding.now_ms()
         if recover {
             let _ = host_blood.missions.work_slices.Slices.recover(now) ?? return -1
+            let _ = host_blood.missions.build.interrupt_started_preparing(path)
             return 0
+        }
+        let inherited = host_blood.missions.build.next_inherited_preparing(path)
+        if inherited is .Some(mission) {
+            let data_dir = host_blood.missions.build.check_data_dir(path)
+            let prepared = host_blood.missions.build.prepare_inherited(path, data_dir, mission.clone())
+            if prepared != 0 { return prepared }
         }
         let next = host_blood.missions.build.next_pending(path) ?? return -1
         let .Some(build) = next else { return 0 }
@@ -54,7 +66,10 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
             host_blood.workers.WorkerTools, host_blood.toolkits.codemode.NoCancellation,
             host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,
-            host_blood.workers.Worker.Host(host_blood.workers.RunConfig { selection: host_blood.harnesses.providers.vibe.managed_default() }),
+            host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
+                selection: host_blood.harnesses.providers.vibe.managed_default(),
+                context_db: .Some(path.clone()),
+            }),
         } {
             let outcome = host_blood.workers.Worker.run(claim)
             let _ = host_blood.missions.work_slices.Slices.finish(claim, outcome, host_blood.projects.onboarding.now_ms()) ?? return -1
@@ -73,6 +88,7 @@ priv fn build_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, s
     provide {
         host_blood.missions.build.Store.Sqlite(path),
         host_blood.missions.build.Builds.Live,
+        host_blood.missions.build.BuildRetries.Sqlite(path),
         BuildBases.Projects,
         host_blood.projects.SqliteStore(path),
         host_blood.projects.onboarding.Review.Git,
@@ -84,6 +100,11 @@ priv fn build_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, s
                 return delivery_work_slice_request(path, route)
             }
             return work_slice_read_wire(route.method, route.path)
+        }
+        if route.path.ends_with("/build/retry") {
+            if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
+            let input = std.json.decode<BuildRetryEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+            return build_retry_wire(route.method, route.path, std.json.encode(input.body))
         }
         if route.method != "POST" {
             return build_read_wire(route.method, route.path)

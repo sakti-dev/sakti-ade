@@ -17,6 +17,7 @@ priv struct ProcessRequest {
     pub manager: Option<Manager> = .None,
     pub name: Option<str> = .None,
     pub cwd: Option<str> = .None,
+    pub directory_id: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -49,6 +50,26 @@ pub layer ScriptProcess.Native: ScriptProcess needs { ScriptBridge } {
         process_request(ProcessRequest {
             operation: "start", run_id: run_id.clone(), manager: .Some(command.manager),
             name: .Some(command.script.name.clone()), cwd: .Some(command.tree.root.clone()),
+        })? ?? fail .LaunchFailed
+    }
+    fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
+        process_request(ProcessRequest { operation: "poll", run_id: run_id.clone() })?
+    }
+    fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
+        process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
+    }
+}
+
+/// Code Mode uses a separate launch operation. Poll and stop share native
+/// process ownership, and the run store supplies the Code Mode owner key.
+pub layer ScriptProcess.Scoped: ScriptProcess needs { ScriptBridge, std.sys.Fs } {
+    fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
+        let stat = std.sys.Fs.lstat(command.tree.root) ?? fail .WorktreeNotReady
+        if !(stat.kind is .Dir) || command.tree.commit.is_some() { fail .WorktreeNotReady }
+        process_request(ProcessRequest {
+            operation: "start_scoped", run_id: run_id.clone(), manager: .Some(command.manager),
+            name: .Some(command.script.name.clone()), cwd: .Some(command.tree.root.clone()),
+            directory_id: .Some("${stat.dev}:${stat.inode}"),
         })? ?? fail .LaunchFailed
     }
     fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {

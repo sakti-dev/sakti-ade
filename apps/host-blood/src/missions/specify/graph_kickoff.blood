@@ -1,0 +1,114 @@
+namespace host_blood.missions.specify
+
+priv const GRAPH_KICKOFF_PROMPT: str = "Plan this authorized Build. Call orchestration.status to read the frozen Specification, ready Projects, and any selected orchestration plan. Use the approved mode and exact step identifiers when a plan is selected. Submit the complete Worker handoffs with orchestration.launch, or submit a complete slice graph if there is no selected plan. The Host starts Workers after this turn succeeds."
+
+@derive(std.Json)
+priv struct GraphKickoffOperation {
+    pub source: str = "graph",
+    pub prompt: str,
+    pub selection: host_blood.agents.Selection,
+}
+
+priv const GRAPH_KICKOFF_CANDIDATES: str = "
+    SELECT b.mission_id,b.build_id,b.revision,a.selection_json,p.operation_id
+    FROM build_authorizations b
+    JOIN mission_delivery_gate g USING(mission_id,build_id)
+    JOIN mission_approvals a USING(mission_id)
+    JOIN specify_approvals s ON s.mission_id=b.mission_id AND s.revision=b.revision
+    LEFT JOIN slice_generations p USING(build_id)
+    LEFT JOIN lifecycle_state l USING(build_id)
+    WHERE b.state='ready' AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+      AND coalesce(l.phase,'build')='build' AND coalesce(l.resume_required,0)=0
+      AND l.review_id IS NULL AND l.blocker IS NULL
+      AND EXISTS(SELECT 1 FROM build_members m WHERE m.build_id=b.build_id)
+      AND NOT EXISTS(SELECT 1 FROM build_members m WHERE m.build_id=b.build_id AND m.state!='ready')
+      AND NOT EXISTS(SELECT 1 FROM blood_multi_builds d WHERE d.build_id=b.build_id)
+      AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.mission_id=b.mission_id AND t.state IN ('queued','running'))
+      AND (p.operation_id IS NULL OR
+           (p.state='planning' AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.turn_id=p.operation_id)))"
+
+priv fn begin_graph_kickoff(
+    mut tx: bsqlite.Database, mission: str, build: str, turn: str,
+) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = tx.query_params("${GRAPH_KICKOFF_CANDIDATES} AND b.mission_id=? AND b.build_id=?",
+        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(build)])?
+    if rows.is_empty() { fail StoreError.StaleAttempt }
+    let prior = lc_text(rows, 0u64, 4u64)
+    if prior is .Some(saved) {
+        if saved != turn { fail StoreError.StaleAttempt }
+        return
+    }
+    let _ = tx.exec_params("INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",
+        [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(turn)])?
+}
+
+/// Reuse any undispatched Rust reservation. The newly queued turn, its grant,
+/// activity, and the planning generation are committed by the same writer.
+pub fn queue_graph_kickoff(path: str, ts_ms: u64) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("${GRAPH_KICKOFF_CANDIDATES} ORDER BY b.rowid") ?? return false
+    for index in 0..rows.len() {
+        let mission = lc_text(rows, index, 0u64) ?? continue
+        let build = lc_text(rows, index, 1u64) ?? continue
+        let revision = lc_u64(rows, index, 2u64) ?? continue
+        let raw_selection = lc_text(rows, index, 3u64) ?? continue
+        let selection = std.json.decode<host_blood.agents.Selection>(raw_selection) ?? continue
+        let config = selection.configuration.clone()
+        if config.agent_id == "mistral-vibe" { config.agent_id = "vibe" }
+        let effective = host_blood.agents.Selection { configuration: config, profile_id: selection.profile_id.clone() }
+        let turn = match lc_text(rows, index, 4u64) {
+            .Some(reserved) => reserved.clone(),
+            .None => std.Uuid.text(std.Uuid.v4() ?? return false),
+        }
+        let receipt = std.json.encode(GraphKickoffOperation {
+            prompt: GRAPH_KICKOFF_PROMPT, selection: effective.clone(),
+        })
+        let accepted = store_start(path, mission, turn, StartStrings {
+            turn_id: turn.clone(), text: GRAPH_KICKOFF_PROMPT,
+            selection_json: std.json.encode(effective), requested_json: .Some(receipt),
+            graph_build: .Some(build),
+        }, revision, ts_ms) ?? continue
+        if !accepted.replayed { return true }
+    }
+    false
+}
+
+priv fn graph_kickoff_status(
+    mut tx: bsqlite.Database, mission: str, build: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lc_table_exists(mut tx, "slice_generations") { return .None }
+    let rows = tx.query_params(
+        "SELECT b.specification,b.revision,g.operation_id FROM build_authorizations b
+         JOIN mission_delivery_gate d USING(build_id,mission_id)
+         JOIN slice_generations g USING(build_id)
+         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready' AND g.state='planning'
+           AND d.spec_revision=b.revision AND d.approved_revision=b.revision",
+        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(build)],
+    )?
+    if rows.is_empty() { return .None }
+    let spec = lc_text(rows, 0u64, 0u64) ?? fail bsqlite.Error.Usage
+    let revision = lc_u64(rows, 0u64, 1u64) ?? fail bsqlite.Error.Usage
+    let operation = lc_text(rows, 0u64, 2u64) ?? fail bsqlite.Error.Usage
+    let projects = lc_mission_projects(mut tx, mission)?
+    let selection = "null"
+    if lc_table_exists(mut tx, "orchestration_approvals") && lc_table_exists(mut tx, "orchestration_submissions") {
+        let plans = tx.query_params(
+            "SELECT a.mode,s.payload FROM orchestration_approvals a
+             JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+             WHERE a.mission_id=? AND a.revision=?",
+            [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.Int(revision.to_i64())],
+        )?
+        if !plans.is_empty() {
+            let mode = lc_text(plans, 0u64, 0u64) ?? fail bsqlite.Error.Usage
+            let payload = lc_text(plans, 0u64, 1u64) ?? fail bsqlite.Error.Usage
+            let submission = std.json.decode<OrchestrationSubmission>(payload) ?? fail bsqlite.Error.Usage
+            let steps = lc_mode_steps(submission.modes, mode)
+            selection = "{\"mode\":${std.json.encode(mode)},\"steps\":${std.json.encode(steps)}}"
+        }
+    }
+    let checked = std.json.decode<std.json.Value>(spec) ?? fail bsqlite.Error.Usage
+    .Some("{\"build_id\":${std.json.encode(build)},\"operation_id\":${std.json.encode(operation)},\"graph_state\":\"planning\",\"revision\":${revision},\"projects\":${std.json.encode(projects)},\"specification\":${std.json.encode(checked)},\"orchestration\":${selection},\"slices\":[]}")
+}

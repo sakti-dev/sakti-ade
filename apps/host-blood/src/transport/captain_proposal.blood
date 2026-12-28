@@ -1,0 +1,132 @@
+namespace host_blood
+
+priv fn captain_proposal_refused(reason: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: "{\"code\":\"precondition_failed\",\"reason\":${std.json.encode(reason)}}",
+    }
+}
+
+/// The proposal is an in-memory decision until the owning Captain turn
+/// completes. A stopped or failed provider cannot publish its staged draft.
+priv layer CaptainProposalTools(
+    path: str, request: str,
+    staged: view std.sync.Shared<std.sync.Mutex<Option<host_blood.missions.approval.ProposalInput>>>,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.plan.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "mission.propose" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
+        if scope.mission_id != request || scope.attempt_id != request {
+            return worker_scan_error("stale_attempt")
+        }
+        let .Some(turn) = host_blood.plan.Store.find(request) ?? return worker_scan_error("store_unavailable") else {
+            return worker_scan_error("stale_attempt")
+        }
+        if turn.terminal.is_some() { return worker_scan_error("stale_attempt") }
+        let input = std.json.decode<host_blood.missions.approval.ProposalInput>(call.args_json)
+            ?? return captain_proposal_refused("Invalid brief or Projects")
+        for id in input.brief.exploration_ids.view_of() {
+            if turn.exploration_id != .Some(id.clone()) {
+                return captain_proposal_refused("Only the Exploration recorded for this Captain turn may be used")
+            }
+        }
+        if !turn.project_scope.is_empty() {
+            let project_ids: Vec<str> = []
+            for project in turn.project_scope.view_of() { project_ids.push(project.project_id.clone()) }
+            for project in input.projects.view_of() {
+                if !project_ids.contains(project.project_id) {
+                    return captain_proposal_refused("Project or branch outside grant")
+                }
+            }
+        }
+        host_blood.missions.approval.validate_captain_proposal(path, input) catch {
+            host_blood.missions.approval.ProposalWriteError.ExploreReportUnavailable => return captain_proposal_refused("Explore Worker report unavailable for these Projects"),
+            host_blood.missions.approval.ProposalWriteError.BaseUnavailable => return captain_proposal_refused("Branch does not exist"),
+            host_blood.missions.approval.ProposalWriteError.ProjectUnavailable
+                | host_blood.missions.approval.ProposalWriteError.UnknownProject => return captain_proposal_refused("Project not registered or checkout changed"),
+            host_blood.missions.approval.ProposalWriteError.InvalidRequest
+                | host_blood.missions.approval.ProposalWriteError.RequestTooLarge => return captain_proposal_refused("Invalid brief, selection, or Project branch"),
+            _ => return worker_scan_error("store_unavailable"),
+        }
+        if !(host_blood.plan.run_is_active(request) ?? false) { return worker_scan_error("stale_attempt") }
+        let accepted = std.sync.Shared.with_mutex(staged) { mut slot =>
+            if slot.is_some() { false } else {
+                slot = .Some(input.clone())
+                true
+            }
+        }
+        if !accepted { return captain_proposal_refused("A proposal is already staged") }
+        host_blood.toolkits.codemode.ToolReply {
+            ok: true, result_json: "{\"staged\":true,\"requires_human_approval\":true}",
+        }
+    }
+}
+
+/// Materialize one completed Captain decision through the canonical proposal
+/// writer. The origin is unique, so restart after the draft commits only
+/// needs to settle the journal, even if the writer response was lost.
+priv fn prepare_captain_proposal(path: str) -> i32 needs {
+    host_blood.plan.Store, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+    provide {
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.agents.Profiles.Sqlite(path.clone()),
+        host_blood.missions.approval.ProposalDrafts.Sqlite(path.clone()),
+    } {
+        prepare_captain_decision(path)
+    }
+}
+
+priv fn prepare_captain_decision(path: str) -> i32 needs {
+    host_blood.missions.approval.ProposalDrafts, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return -1
+    defer bsqlite.Database.close(move db)
+    let installed = db.query("SELECT count(*) FROM sqlite_schema
+        WHERE type='table' AND name IN ('toolkit_plan_decisions','mission_preparations','mission_proposals')") ?? return -1
+    let count = installed.cell(0u64, 0u64) ?? return -1
+    if (count.as_i64() ?? 0i64) != 3i64 { return 0 }
+    let rows = db.query("SELECT d.request_id, d.proposal, p.proposal_id
+        FROM toolkit_plan_decisions d JOIN plan_turns t USING(request_id)
+        LEFT JOIN mission_preparations a USING(request_id)
+        LEFT JOIN mission_proposals p ON p.origin_id=d.request_id
+        WHERE t.status='completed' AND (a.state IS NULL OR a.state='running')
+        ORDER BY t.sequence LIMIT 1") ?? return -1
+    if rows.is_empty() { return 0 }
+    let request = (rows.cell(0u64, 0u64) ?? return -1).as_str() ?? return -1
+    let raw = (rows.cell(0u64, 1u64) ?? return -1).as_str() ?? return -1
+    let prior = rows.cell(0u64, 2u64) ?? return -1
+    let _ = db.exec_params("INSERT OR IGNORE INTO mission_preparations(request_id,state) VALUES(?1,'running')",
+        [bsqlite.OwnedVal.text(request.clone())],
+    ) ?? return -1
+    let completed = if !prior.is_null() { true } else {
+        match try create_captain_draft(request.clone(), raw) {
+            .Ok(_) => true,
+            .Err(host_blood.missions.approval.ProposalWriteError.StoreUnavailable) => return -1,
+            .Err(_) => false,
+        }
+    }
+    let changed = db.exec_params("UPDATE mission_preparations SET state=?2 WHERE request_id=?1 AND state='running'",
+        [bsqlite.OwnedVal.text(request.clone()), bsqlite.OwnedVal.text(if completed { "done" } else { "failed" })],
+    ) ?? return -1
+    if changed == 1i64 { 1 } else { 0 }
+}
+
+priv fn create_captain_draft(origin: str, raw: str) needs {
+    host_blood.missions.approval.ProposalDrafts, std.sys.Random,
+} fails { host_blood.missions.approval.ProposalWriteError } {
+    let input = std.json.decode<host_blood.missions.approval.ProposalInput>(raw) ?? fail .InvalidRequest
+    let id = std.Uuid.v4() ?? fail .StoreUnavailable
+    let _ = host_blood.missions.approval.ProposalDrafts.create(
+        host_blood.missions.approval.CreateMissionProposal {
+            request_id: std.Uuid.text(id), origin_request_id: origin.clone(), input,
+        },
+    )?
+}

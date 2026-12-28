@@ -649,6 +649,38 @@ priv fn lab_dir_mnt_id(dir: std.os.DirFd) -> Option<u64> needs { std.os.Libc } {
     .Some(stx.spare[0])
 }
 
+/// Public cwd alias for the same directory incarnation used by Bash launch.
+pub fn bash_worktree_alias(mount: Mount) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let root = mount_root(mount) ?? return .None
+    let fd = lab_open_root(root) ?? return .None
+    let identity = lab_dir_identity(fd)
+    std.os.DirFd.close_quiet(move fd)
+    let .Some(bytes) = identity else { return .None }
+    bash_alias(mount.project_id, root, bytes.view_of())
+}
+
+pub fn bash_authorized_alias(authorization: Authorization) -> Option<str> {
+    bash_alias(authorization.project_id, authorization.worktree_root, authorization.root_identity.view_of())
+}
+
+priv fn bash_alias(project: str, root: str, identity: [u8]) -> Option<str> {
+    // Rust hashes the same identity fields in big-endian order and requires
+    // birth time, which is absent from the 16-byte fallback identity.
+    if identity.len() != 28u64 { return .None }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("sakti:bash-worktree:v1")
+    bytes.push_u64_be(project.len())
+    bytes.push_str(project)
+    bytes.push_u64_be(root.len())
+    bytes.push_str(root)
+    for i in 0..3u64 {
+        for j in 0..8u64 { bytes.push_byte(identity[i * 8u64 + 7u64 - j]) }
+    }
+    for j in 0..4u64 { bytes.push_byte(identity[27u64 - j]) }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    .Some("/workspace/wt-${digest[0..24u64]}")
+}
+
 /// Rust `bash_output.rs` identity bytes: `dev` LE, `ino` LE, then birth seconds LE and nanos LE
 /// when statx reports a birth time, matching `File::metadata().created()`.
 priv fn lab_dir_identity(dir: std.os.DirFd) -> Option<Vec<u8>> needs { std.os.Libc } {

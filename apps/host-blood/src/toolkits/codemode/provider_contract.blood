@@ -1,11 +1,15 @@
 namespace host_blood.toolkits.codemode
 
-/// Issued by the Host for the one active provider turn.
+/// Issued by the Host for the one active provider turn. `session_id` is the
+/// provider-authenticated ACP session that owns this turn, when the adapter
+/// exposed one; provider arguments can never supply or change it.
 pub struct TurnGrant {
     pub scope: RunScope,
     pub tools: Vec<str>,
     pub timeout_ms: u64,
     pub shell_allowed: bool = false,
+    pub session_id: Option<str> = .None,
+    pub context_operation_id: Option<str> = .None,
 }
 
 @derive(std.Json)

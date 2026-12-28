@@ -164,6 +164,7 @@ priv struct CompleteArgs {
 }
 
 priv struct CheckOutcome {
+    pub chat_state: Option<str> = .None,
     pub replay: Option<str>,
     pub blocked: Option<str>,
 }
@@ -622,7 +623,14 @@ pub fn worker_complete(
                 }
             }
         }
-        CheckOutcome { replay: .None, blocked: .None }
+        let chat_state = graph_chat_reserve_completion(mut tx, run)?
+        if chat_state == .Some("pending") {
+            return CheckOutcome {
+                replay: .None,
+                blocked: .Some(r#"{"code":"precondition_failed","reason":"Reply to the pending Worker messages before completing"}"#),
+            }
+        }
+        CheckOutcome { replay: .None, blocked: .None, chat_state }
     }) catch {
         CoordinationError.Conflict => fail .Conflict,
         CoordinationError.StaleAttempt => fail .StaleAttempt,
@@ -635,13 +643,19 @@ pub fn worker_complete(
     if decision.blocked is .Some(reason) {
         return reason
     }
+    let committed = false
+    defer {
+        if !committed && decision.chat_state is .Some(previous) {
+            graph_chat_release_completion(db_path, run, previous)
+        }
+    }
     let sealed = Checkpoint.seal(run.clone(), ts_ms) catch {
         CheckpointError.StaleAttempt => fail .StaleAttempt,
         CheckpointError.Failed => return "{\"code\":\"precondition_failed\",\"reason\":\"Workspace checkpoint failed\"}",
     }
     let db2 = coord_open(db_path, true)?
     defer bsqlite.Database.close(move db2)
-    db2.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+    let result = db2.transaction_immediate(|mut tx: bsqlite.Database| -> str {
         let _ = tx.exec(WORKER_COORDINATION_SCHEMA)?
         let existing = tx.query_params(
             "SELECT args_json,result_json FROM blood_worker_reports
@@ -677,12 +691,19 @@ pub fn worker_complete(
                 bsqlite.OwnedVal.Int(ts_ms.to_i64()),
             ],
         )?
+        if decision.chat_state.is_some() {
+            let _ = tx.exec_params("UPDATE blood_graph_chat SET state='sealed'
+                WHERE attempt_id=?1 AND generation=?2 AND state='sealing'",
+                [bsqlite.OwnedVal.text(run.attempt_id), bsqlite.OwnedVal.Int(run.generation.to_i64())])?
+        }
         result_json
     }) catch {
         CoordinationError.Conflict => fail .Conflict,
         CoordinationError.StaleAttempt => fail .StaleAttempt,
         _ => fail .StoreUnavailable,
     }
+    committed = true
+    result
 }
 
 /// Read the current attempt's saved checklist, or its launch-handoff seed.

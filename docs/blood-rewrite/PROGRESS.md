@@ -8,6 +8,581 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Checklists 1–3 in [MAP.md](MAP.md) are now checked for the Blood Host
+  and Vibe ACP scope (native Pi continuation remains tracked under
+  checklist **5. Native provider harnesses**):
+  - **Graph Max freeze:** Added `check_approved_hashed` in
+    [check.blood](../../apps/host-blood/src/missions/verify/check.blood)
+    so [freeze.blood](../../apps/host-blood/src/missions/build/freeze.blood)
+    records the real SHA-256 of executed check output in `output_sha256`.
+    Added [freeze_tests.blood](../../apps/host-blood/src/missions/build/__test__/freeze_tests.blood)
+    covering `contract_freeze_pending`, out-of-scope refusal, branch move,
+    clean worktree, replay, and `checked_freeze_receipts` against real Git
+    and Bubblewrap.
+  - **Initial Verify dispatch:** Added
+    [initial_run.blood](../../apps/host-blood/src/missions/verify/initial_run.blood),
+    wired it into
+    [verify_follow_scheduler.blood](../../apps/host-blood/src/transport/verify_follow_scheduler.blood),
+    and extended `recover_verify_follow_ups` in
+    [follow_up_store.blood](../../apps/host-blood/src/missions/verify/follow_up_store.blood)
+    for queued/running initial Vibe reviews. Added
+    [initial_run_tests.blood](../../apps/host-blood/src/missions/verify/__test__/initial_run_tests.blood)
+    covering check pass, check-fail short-circuit without launching the
+    provider, `verify_check_receipts`, rework queueing, and restart
+    recovery.
+  - **Raw context traces:** Added `open_raw_trace`, `record_raw_prompt`,
+    `record_raw_update`, `record_raw_reply`, and `close_raw_trace` to
+    Captain (`plan_wire.blood`), Onboarding (`onboarding_wire.blood`), and
+    Subagents (`subagents/dispatch.blood`).
+  - **SQLite contention & approval restart fixes:** Added
+    `open_bsqlite_retry` (retrying `bsqlite.Error.Busy` on open with a 1s
+    pager busy timeout) in
+    [results.blood](../../apps/host-blood/src/missions/integration/results.blood)
+    and adopted it across `projects/store.blood`, `plan/sqlite.blood`,
+    `conversations/context_capture.blood`,
+    `missions/specify/{sqlite,controls,orchestration_store,plain_save}.blood`,
+    `missions/build/{sqlite,preparation}.blood`, `missions/verify/chat.blood`,
+    and `missions/work_slices/multi_scheduler.blood`. Added 1s busy timeouts
+    to `skills/delivery.blood`, `skills/workflow.blood`, and
+    `projects/workspace_views.blood`. Fixed `interrupt_durable_runs` in
+    [durable_runs.blood](../../apps/host-blood/src/toolkits/codemode/durable_runs.blood)
+    to preserve `paused_line` on inherited pending approvals. Fixed stale
+    expectations in `plan_to_delivery.py` (restricted `verify.count` seed),
+    `multi_delivery.py` (`saktiTools` Verify turn handling), and
+    `projects_parity.py` (draining Worker `text_delta` before
+    `turn_finished`).
+  - **Verification:** Rebuilt `apps/host-blood/target/libhost_blood.so`,
+    `target/debug/sakti-iroh-spike`, `target/debug/sakti-host`, and
+    `target/debug/sakti-codemode-helper` (Forge `--jobs 2`). Passed:
+    - `blood check --all-errors` and all targeted suites (7 raw-trace /
+      freeze / initial-Verify / rework tests, 11 store regression tests,
+      29 Worker chat / park-wake / Merge repair / inherited adoption tests).
+    - Loopback Iroh smoke check.
+    - All 8 `plan_to_delivery.py` modes (`default`, `--toolkits`,
+      `--recovery`, `--lifecycle`, `--restricted`, `--restricted-single`,
+      `--leader-takeover`, `--agent-configuration`).
+    - All 19 standalone Iroh suites: `projects_parity.py` (default,
+      `--onboarding`, `--native-check`), `workspace_parity.py`,
+      `multi_delivery.py`, `project_clone.py`, `plan_exploration.py`,
+      `skills_catalog.py --managed`, `toolkit_approvals.py`,
+      `toolkit_artifacts.py`, `worker_recovery_live_e2e.py`,
+      `workspace_recovery_parity.py`, `legacy_integration_retry.py`,
+      `mission_commands.py`, `mission_explore_reports.py`,
+      `mission_leader_approval.py`, `specification_save.py`,
+      `permission_preferences.py`, and `host_inspection.py` (including
+      `cutover_fixture.py` Rust snapshot creation).
+- Leader rework queueing, claim sync, and settlement are now wired in
+  [rework_settlement.blood](../../apps/host-blood/src/missions/specify/rework_settlement.blood).
+  The Specify tick queues eligible `verify_runs` (`kind='leader'`,
+  `state='queued'`) reusing `run_id` as `turn_id` with normalized Vibe
+  selection matching in `leader_rework_current`, and `Store.claim`
+  advances `verify_runs` to `running`. Terminal settlement (`Store.finish`,
+  `Store.recover`, `cancel_turn`) atomically publishes accepted rework
+  graphs to `lifecycle_rework` (omitting `worker` when unset for Rust
+  compatibility), `verify_rounds` (with normalized findings/check
+  receipts and sorted objectives), and `blood_multi_slices` /
+  `blood_multi_builds`, enforces `verify_no_progress`, `verify_budget`,
+  `verify_worker_integrated`, and `verify_invalid_graph`, settles
+  `scope_change_required` and `verify_evidence_required`, and cleans up
+  staged rows on interruption. Fixed an ambiguous `USING(build_id,mission_id)`
+  join in `work_slice_propose_rework`, `work_slice_report_scope_hold`, and
+  `verify_request_evidence` that returned `leader_state_unavailable` under
+  `bsqlite`. `blood check --all-errors` and all 5 rework, launch
+  settlement, kickoff, and sequential checklist tests passed.
+- Rebuilt the integrated Blood Host and passed the loopback Iroh
+  Plan-to-delivery scenario with fake ACP, including Plan, approval,
+  Specification, Build, Verify, Merge, replay and restart. The separate
+  Toolkit scenario exposed an outdated fixture that supplied a project
+  executable as `npm`. The fixture now uses the pinned Nix npm, verifies a
+  file written inside the scoped worktree, and checks the durable stop
+  receipt. The existing probe still returned `launch_failed` with the
+  pinned npm. The current probe passed the Forge stale-directory and
+  private-HOME sandbox tests. With the rebuilt probe, the Toolkit run
+  reached Verify after all three Worker slices integrated. Verify returned
+  `harness_failed` on the text-only attempt, where the fixture expects
+  `invalid_response` and no verdict receipt. The saved Verify prompt was
+  8,297 bytes, exceeding Vibe's 8,192-byte turn input limit even though it
+  fit the encoded ACP prompt budget. The adapter now checks the encoded
+  256 KiB budget before spawning the provider. The inherited cutover
+  fixture failed earlier in the Rust reference Plan turn with
+  `harness_failed` and still needs acceptance.
+- Sequential launch validates the ordered approved checklist, rejects an
+  added, missing, or downgraded item, and saves the approved titles even
+  when the Leader provides alternatives. The checkout check and all three
+  launch settlement and kickoff tests passed.
+- The next Toolkit run confirmed the scoped script wrote its proof file
+  and persisted a stopped receipt. The dependent Worker then reached an
+  open inbox row and failed with `store_unavailable` before its provider
+  prompt. Opening the Graph Worker inbox and taking parked history now
+  share a writer transaction. The replay test checks that the newly
+  admitted generation receives its history once. The checkout check and
+  all 29 Worker inbox, launch, and Vibe module tests passed.
+- The next headless run recorded a successful Specification Code Mode
+  reply and then failed before publishing the first text delta. Specify
+  text and terminal writers now use the shared SQLite opener with a busy
+  timeout. The runner distinguishes a stale attempt and a store failure
+  while persisting text. The subsequent Toolkit and Plan-to-delivery Iroh
+  replay run passed (`/tmp/sakti-toolkit-replay.log`).
+- Foreground Leader and Specify capture now records provider replies and
+  closes the raw trace on success or interruption. Worker capture records
+  delivered replies and closes interrupted traces without waiting for
+  restart. The new raw trace test covers reply redaction and a single gap
+  on repeated close. The full checkout check, 8 context, chat and launch
+  tests, and a follow-up run of 6 context and chat tests passed.
+- Ready inherited Builds can now queue their first Graph Leader turn in
+  the production Specify tick. Reservation, turn, grant and activity
+  share one transaction. A Rust planning reservation with no turn keeps
+  its operation ID. The graph turn reads the saved Specification and, if
+  present, the approved orchestration mode through `orchestration.status`.
+  The full checkout check and 13 launch, Leader and handoff module tests
+  passed, including refusal to stage after the turn is marked cancelled.
+  Integrated headless execution remains open.
+- Ready inherited launch graphs now enter the Worker scheduler from
+  the saved slice declarations. Adoption preserves dependencies, references,
+  the per-slice Worker selection and handoff, and the approved Verify
+  selection. The full checkout check and 18 handoff and scheduler tests
+  passed. The fixture verifies one adoption, held-lifecycle refusal, a
+  claim for the first eligible slice, and stable Git refs.
+- Parent took over MAP 1 after the worker handed off Leader control,
+  adjustment and freeze. The Graph scheduler now advances pending
+  adjustments and skips fenced slices. The full checkout passed
+  `blood check --all-errors` and all 17 Graph scheduler and live Leader
+  tests. Leader launch now settles the staged graph, handoffs, and turn
+  operation in one transaction. Failed, cancelled, and interrupted turns
+  retire their planning generation. The full checkout check and 16
+  Specification settlement and control tests passed, including one graph
+  publication on terminal replay and discard on recovery. Ready graph
+  admission is covered by the separate scheduler fixture above. Rework
+  settlement, native Graph Max freeze, and headless acceptance remain open.
+- MAP 3 now has a Blood-native Graph Merge repair draft using frozen
+  review pins, Project-scoped conflict steps, and the existing Assessment
+  scheduler. The inherited Build pump also consumes Rust authorizations
+  that are still preparing. The parent fixed Blood compiler errors and
+  added a disposable Git fixture for worktree preparation and replay.
+  `blood check --all-errors` and all 17 Build preview, preparation,
+  and Merge Assessment tests passed in the MAP 3 snapshot. Live Graph
+  repair acceptance and downstream execution of a newly ready inherited
+  Build remain open.
+- MAP 2 recovery integration now includes the worker's inherited Build
+  adoption, provider context capture, and parked Graph Worker inbox draft.
+  The parent fixed the queue check at the idle boundary, reused one wake
+  for messages queued before the next claim, and made Finish drain that
+  queue. The inherited attempt only wakes automatically from the
+  prepared state. Previously offered attempts remain interrupted until
+  continuation evidence is available. `blood check --all-errors` passed
+  in the MAP 2 snapshot. The shared tree check hit parse errors in the
+  concurrent MAP 1 and 3 changes. All 10 Worker inbox, lifecycle
+  handoff, and context capture module tests passed in the snapshot.
+  Inherited attempt chat, Assessment continuation, and initial Verify and
+  Leader rework dispatch still require implementation or acceptance.
+- Specification preview diagnostics now distinguish a missing check,
+  unavailable pinned script, multi-Project Mission, and missing or stale
+  worktree snapshot. Valid plans can still be staged with a Max blocker.
+  The draft returns structured coverage errors and corrective actions.
+  The package check and 16 Specification and Build preview tests passed.
+  The headless submission read returns null before publication, shows a
+  Max blocker on the current preview, and preserves the inherited
+  approved mode. All 10 lifecycle and discovery tests passed in the
+  follow-up run. The public Iroh route still needs integrated acceptance.
+- Specification stages Seq, DAG, and Max orchestration previews against
+  the turn's saved revision. It validates Project assignments, dependency
+  order, Verify and Contract Freeze ancestry, and one assignment per
+  deliverable per mode. Blood publishes the Rust-shaped submission after a
+  successful turn and discards the staged preview on failure or recovery.
+  `blood check --all-errors` and all 11 Specification orchestration and
+  lifecycle tests passed. A separate run passed all 7 declaration and
+  live Leader regression tests. Discovery through live ACP remains for
+  the final headless run.
+- Specification now exposes provider discovery and Mission-scoped Worker
+  observation and refuses retired draft turns. The shared provider list
+  reads saved disablement, hidden models and custom models, and bounds large
+  offsets. The package check passed. Provider settings, Worker observation
+  and Onboarding suites passed, followed by a clean five-test Specification
+  run with the direct discovery and stale-turn assertions.
+- Pre-Build Specification now exposes the six CodeDB operations when a
+  scanner is configured. The dispatcher binds the query to the current
+  draft and rechecks authority before returning. Package check and 20
+  focused Specification and Leader tests passed. The new assertions cover
+  a missing scanner, a read-only draft grant, foreign Project refusal and
+  phase retirement. A fresh real scanner run remains for headless acceptance.
+- Verify and the local skills API now share Rust's absolute HOME and
+  XDG_CONFIG_HOME search rules. Verify uses the selected Registry revision
+  for Markdown and supporting files, and rechecks revision and enablement
+  before and after each read. Disposable fixtures cover source and disk
+  mirror changes, legacy and local skills, and an absolute XDG directory
+  without HOME. Package check and 21 install, Verify reader, workflow,
+  and skills wire tests passed. Live Project inventory still needs
+  headless acceptance.
+- Pre-Build Specification now dispatches canonical mutations, legacy
+  workspace mutations, and Bash through the active draft grant. It
+  checks the saved Mission permission mode, draft identity and turn
+  phase after the decision, and settles approval leases with the script.
+  The package check and 21 focused Leader admission and mount tests
+  passed. The fixture verifies an approved write and structured edit,
+  denial without effects, refusal after a mode or phase change, and
+  the pinned cwd on a denied Bash request. Live Iroh acceptance remains open.
+- Live Build Leader uses one approval lease per tool call. Two different
+  worktree targets in the same script can each request and reuse exact
+  consent. Script settlement interrupts all its pending approvals without
+  touching a sibling script. A fresh read of the pending card preserves
+  its session approval option.
+- Build Leader now exposes Bash through the existing confined runner. It
+  lists pinned virtual working directories when the request is ambiguous,
+  keeps the exact directory identity through approval, and uses the durable
+  output spool. The fixture runs Bash in a disposable Mission worktree
+  alongside a takeover, confirms the mutation stayed in the selected
+  worktree, and reads the saved output without another approval. Package
+  check and 35 Leader, Bash, approval and lifecycle module tests passed.
+  Pre-Build Specification Bash and integrated Iroh acceptance remain open.
+- ACP Code Mode scopes session consent to the Host binding and validated
+  provider session together. A fresh Vibe run cannot inherit a grant by
+  echoing a previous session string. SQLite checks the live lease and running
+  script before reusing exact-action consent. Onboarding Bash approval uses
+  the pinned Project and directory identities, shows the command and optional
+  filter, and skips approval for read-only saved output. Package check and 37
+  bridge, admission and Onboarding tests passed. Another 18 admission and
+  Leader tests passed after adding cross-script reuse and retired-script
+  refusal.
+- Specification and completed Leader now declare and dispatch the four
+  canonical workspace scans. Specification binds its active draft and refuses
+  a cancelled or phase-stale turn. Completed Leader uses the same saved Git
+  tree as its existing read-only evidence tools. External scans share the
+  protected path policy and recheck the current phase. Package check passed.
+  The 13 Leader, external scan, and pinned scan tests passed. The subsequent
+  five-test Leader run also covered anchored and raw reads from a live
+  Specification draft, foreign Project refusal, and cancellation. Build
+  Leader now resolves registered Project names within Mission membership
+  and retains the separate scope checks for synthetic takeover selectors.
+- Host startup now closes inherited raw conversation traces and writes the
+  Rust-compatible interruption gap once. The 17 focused context and scan tests
+  passed. The raw fixture preserves closed traces and the sequence cap. Live
+  provider raw capture remains open.
+- Lifecycle audit found that Graph Verify drops the pinned Project inputs on a
+  combination conflict, preventing the inherited Merge Assessment workflow
+  from claiming it. Rust retains the Mission diff and reviewed target and
+  Mission pins so Merge can record the conflict. Also, Build retry currently
+  commits the request and moves the saved Build to `preparing`, with no Blood
+  production consumer for inherited preparation. Both remain tracked in MAP 3.
+- The 42 focused Graph scheduler, Verify, Merge journal, and workspace recovery
+  tests passed against the shared checkout. The recovery group covered
+  Onboarding, Captain, Leader, and subagent fixtures. This verifies the current
+  module contracts. Native continuation, live raw capture, and the open
+  Graph Merge and Build preparation paths still need implementation.
+- The 29 approval admission, session grant, composer permissions, and skill
+  registry, install, and workflow tests passed. Headless acceptance still
+  needs the live reconnect, interruption, mode switch, and Project inventory
+  cases.
+- The final package check and 31 context, Leader admission, external scan,
+  and pinned scan tests passed after adding registered-name selection.
+- Captain and Leader foreground Explore now install the external scanner
+  from their prepared child grant before admission. The Host protects its
+  data directory and registered checkout and Git common directories. The
+  child still uses its pinned Project dispatcher for relative reads.
+  Package check and 35 external scan, subagent dispatch, background Leader,
+  and Onboarding wire tests passed. The focused fixture checks both parent
+  roles, an undeclared sibling file, and refusal of external paths in
+  background requests.
+- Live Build Leader, Onboarding, and Captain use the common protected
+  absolute-path scanner after checking their active role authority. The
+  Leader test uses a live SQLite Build grant, reads a disposable external
+  file, and refuses it once the turn becomes recovery-only. The package
+  check and 24 external scan, Leader admission, and Onboarding wire tests
+  passed. Captain and direct Onboarding external reads still need focused
+  scenario coverage.
+- Full Access and Restricted Graph Workers now dispatch absolute read, ls,
+  find, and grep through the shared external scanner. The Host checks the
+  active claim and protects registered checkout roots, Git common
+  directories, Host data, and home credentials. Tests cover safe aliases,
+  blocked aliases, a stale attempt, and relative Worktree dispatch.
+  The package check and 33 Worker, workspace, and Explore tests passed.
+- Restricted Worker now carries Code Mode source lines through guarded
+  mutations, script management, and Bash to its permission store. The
+  attempt and Mission permission listings expose the original paused line.
+  Exact action replay on a different source line uses the same approval
+  and leaves its original location intact. The package check and 25
+  Restricted Worker dispatch, permission store, and Bash tests passed.
+  The final Iroh scenarios still need to exercise this projection.
+- Code Mode approval now carries the actual Psychoscript call site from the
+  pinned VM through the helper protocol. The staged helper applies a local
+  patch that uses the VM's existing source map. Build Leader and Onboarding
+  put the source line on the approval ticket. The Host validates the line
+  against the submitted script. Older helper frames can omit it. The package
+  check, 43 focused Host tests, 13 VM tests, and the staged helper build
+  passed. A real pipe exchange reported the same tool on lines 1 and 3.
+  Restricted Worker permission continuation and final Iroh verification remain open.
+- Onboarding foreground Explore uses the external paths in the same grant
+  that is journaled for the child. Read, ls, find, and grep share the
+  workspace scanner's limits and open external path components without
+  following symlinks. Registry and home-directory changes invalidate the
+  parent grant. The package check and 32 scan, dispatch, and Onboarding
+  tests passed. The scan fixture checks protected children and symlink
+  escapes; fake ACP reads a granted file through the production child
+  dispatcher and a replay launches no second child.
+- Explore subagent admission now requires a trusted HOME and an existing
+  regular file or directory for each external grant. Protected roots are
+  compared by their configured and canonical paths. The new module test
+  exercises Onboarding-role admission with disposable paths and refuses
+  both a missing root and access to the target of a credential-directory
+  symlink. The package check and 23 dispatch and Onboarding wire tests passed.
+  The later Onboarding dispatcher change connects these grants to scans.
+- Onboarding `commit_existing_changes` stages a proposal from the active
+  draft turn. The Mission and Project Iroh routes expose explicit confirmation
+  and rejection. Confirmation stores one authorized candidate before taking
+  Git locks, can recover an interrupted index publication, and repins the
+  detached draft before recording completion. The package check and 44
+  focused Onboarding review, storage, wire, and catalog tests passed.
+  Real Git fixtures cover byte drift, refusal before the ACP turn completes,
+  rejection without a commit, foreign locks, and replay after the ref moves.
+  Integrated fake-ACP acceptance remains pending.
+- The lifecycle handoff passed 48 focused proposal, approval, permission,
+  Specification, Build, Graph Verify, and Merge journal tests. Verify
+  retry now resolves historical review IDs within the Mission and checks
+  the current Graph Build inside the writer transaction. The 13 repair,
+  Graph Verify, and delivery routing tests passed after updating the wire
+  fixture for the frozen-check digest column. The new regression covers
+  foreign review refusal, exact replay, and stale review refusal.
+  Blood-native Graph Merge repair still needs the Project-scoped
+  Assessment flow from `/merge/repair`.
+- Onboarding `onboarding.main_status` now preserves Git's porcelain status
+  codes and counts each entry once. It checks the managed draft and running
+  attempt, refuses nonempty arguments, and retains Rust's display bounds.
+  The real Git fixture distinguishes an added-and-modified path from a
+  modified tracked file. The package check and 29 Onboarding review and wire
+  tests passed.
+- Prepared ACP input is now recorded after a successful provider start in
+  Captain, Onboarding, Plan Explore, Worker, Specify, Verify, Assessment,
+  and subagent flows. Fresh managed Vibe calls add delivery metadata in
+  the same transaction when the table is available. The acknowledged
+  configured model and the `fallback_initial` / `started` projection are
+  covered by a Graph Worker context test. `blood check --all-errors` and
+  55 focused Plan, Graph Worker context and chat, Assessment, and Vibe
+  tests passed. Raw events and native continuation delivery remain open.
+- Verify chat and rework now inspect the saved Project Git pins before
+  admitting fresh requests. They compare the saved review, worktree
+  identities, seal, selection, and lifecycle version again before writing.
+  A moved target disables transcript sending and refuses fresh chat and
+  rework without writing a request. Exact chat replay still returns the
+  saved message. The package check and 16 focused Verify authority, Git,
+  Merge owner, and Assessment tests passed.
+- The Lifecycle regression run passed 33 tests across the Specification
+  reference, Build, proposal, permission, and Integration retry routes.
+  The assertions cover immutable reference snapshots, explicit clearing,
+  stale proposal revisions and approval pins, permission persistence, and
+  exact Integration retry replay. A second group of 19 module tests
+  passed for Specification controls, lifecycle, and Graph Verify,
+  including inherited snapshots, rejection without writes when capture
+  is missing, frozen check execution, and stale check refusal.
+- A fresh inherited Merge approval now revalidates accepted repair proof
+  under the saved Review and Build authority before publishing. The Git
+  effect writes the target and its witness together. A recovering job only
+  observes a stored effect and records its receipt, or parks when the
+  effect was never applied. The package check and 28 focused Merge,
+  integration Git, owner, and Assessment tests passed. The Git and fake ACP
+  fixture covers exact approval replay and a restart between Git
+  publication and the SQLite receipt, with one final receipt. Integrated
+  headless acceptance remains pending. One additional Git test passed
+  for exact Rust combined commit metadata, including refusal of an
+  otherwise identical tree and parents with a different commit message.
+- Fresh Merge repairs now claim a queued legacy operation once, rerun the
+  exact pinned conflict, and drive the Assessment. The proof checks
+  candidate parents, the reviewed Mission tree, the exact changed path
+  list, and JSON tokens after stripping only insignificant whitespace.
+  Settlement fences the same review, Build version, and Git receipts, and
+  the inherited Merge read projection exposes the outcome and Assessment
+  history. The package check and 31 focused Git, journal, owner, and
+  Assessment tests passed. A disposable repository and fake ACP provider
+  attest the candidate once with both refs intact before the next explicit
+  Merge approval. Native Pi Assessment remains under MAP 5.
+- Captain `mission.propose` validates Project scope, branch pins, and
+  referenced Explore evidence before staging one decision. The successful
+  turn and its decision commit together in `toolkit_plan_decisions`.
+  Preparation delegates to the canonical proposal writer and reconciles a
+  draft already committed when the preparation acknowledgment was lost. The package
+  check and 19 Plan, Proposal, and Explore Report tests passed, including
+  rollback before the decision commits and exact terminal replay refusal.
+  The later combined run passed 28 tests. It covers a real Git Project
+  through staging and the canonical draft writer, one draft across
+  replay, and a durable `skipped` decision for a completed turn with no
+  proposal.
+- Unscoped Captain turns advertise `project.register`, `project.init`,
+  and `project.clone`. Registration rechecks the turn inside its write
+  transaction and returns the same ID for the same checkout. Init and
+  clone return confirmation payloads. The package check and 23 Captain,
+  Plan Store, and Code Mode discovery tests passed, including forbidden
+  destinations, checkout aliases, stale turns, and preparation replay.
+- Live Build Leader now advertises CodeDB when the Host configures its
+  scanner. The grant resolves the current Build or takeover worktree under
+  the same authority as workspace reads. The 16 Leader tests passed,
+  including the read-only takeover mount and foreign-slice refusal.
+- Merge repair startup now records the Rust `repair_interrupted` step and
+  `merge_uncertain` lifecycle blocker under the saved review and Build
+  version. All four Merge journal module tests passed, including replay
+  leaving the version and operation count unchanged.
+- Verify, Subagent, and Assessment now save prepared ACP user input.
+  Verify uses the Single-Project review attempt ID or the Graph review ID.
+  The 25 Verify tests include prompt capture under the attempt ID and
+  exclusion of the private checkout. The 24 Subagent and Assessment
+  tests include one durable Assessment input across request replay.
+  Durable Code Mode and Assessment also attach dispatched tool calls to
+  the latest captured input. The package check and 22 focused context,
+  Verify, Assessment, and script journal tests passed. The Assessment
+  fixture verifies its submission record survives exact replay. Tool
+  capture outside those runtimes, delivery metadata, and raw writers
+  remain open.
+- Captain now exposes scoped Project list/open and pinned CodeDB using the
+  immutable Plan Project commits. Restricted Workers use read-only Git and
+  CodeDB mounts with the active attempt and Project fence. The package
+  check and 10 Git and Restricted scan tests passed, including branch
+  visibility and refusal of foreign scope.
+- Graph Worker handoff now reads the adopted attempt's frozen Build
+  specification, dependencies, and scoped references. The scheduler test
+  checks handoff identity and reply paging after resume. The combined
+  scheduler, permission dispatcher, and CodeDB suites passed 28 tests.
+- Captain, Onboarding and Worker turn runners now record the prepared ACP
+  input under the same journal contract as Leader. The package check and
+  17 capture, Worker and Onboarding module tests passed. Startup also
+  marks previously running context tool records interrupted. The three
+  focused context and stream tests passed, including replay of recovery.
+
+- Blood Worker replies now persist in the Build stream under the active
+  attempt and generation. Graph Worker chat pages those saved replies.
+  The scheduler test covers paging across resume, refuses a late delta
+  from the previous generation, and refuses writes after completion.
+  The package check and scheduler suite passed.
+- Build Leader uses its live approval gate for canonical Workspace edits,
+  and scan and anchored reads share a script-local snapshot store. The
+  package check and all 12 Leader admission tests passed, including the
+  canonical write denial. Onboarding validates canonical mutations before
+  requesting consent and includes the normalized target paths.
+- Psychoscript terminal frames now carry console output and source error
+  line into durable script receipts. The prepared helper passed 12 tests
+  and built, and the Host passed 47 focused Toolkit and permission tests.
+  The pinned VM's synchronous tool callback does not expose a call-site
+  line. Paused approval line capture remains open.
+- Verify chat refuses an assigned follow-up if the saved review seal or
+  reviewer changes, or the prior verdict is invalid for that review.
+  Rework admission decodes the stored verdict instead of matching
+  substrings. All seven focused Verify authority and verdict tests passed.
+  Six Build admission tests passed. Build retry keeps the interrupted
+  Build and journals the operation once.
+  The combined Graph Build, Verify, Merge journal, and Build wire suites
+  passed 38 tests.
+
+- Assigned Vibe Verify follow-ups now run with the saved reviewer and review
+  pins, journal their input and response, and reserve the next question in
+  the same transaction that settles the current attempt. The gate stays in
+  Verify while the inbox has questions. The fixture uses two questions and
+  proves that a later pass preserves the first finding and queues Leader
+  rework. An approved check requires the original matching passed receipt
+  and is never run again for a follow-up. The test also verifies that
+  restart retires queued and running legacy attempts with different
+  dispatch dispositions, preserves a partial reply, and leaves a native
+  attempt with its existing owner. A Markdown-only Specification save now explicitly tests that
+  the captured reference bytes and metadata survive. `blood check
+  --all-errors` and 19 focused Assessment runtime, Verify authority,
+  Specification controls, and Specification references tests passed.
+  Initial Verify, Leader rework dispatch, live activity, and native
+  continuation remain open.
+
+- Onboarding Code Mode exposes the foreground Explore subagent with a
+  grant tied to the current draft, turn, Project, and deadline. A fake ACP
+  fixture verifies replay with one launch, role discovery, draft read
+  access, and refusal of writes, foreign Projects, and stale turns.
+  Package check and 15 Onboarding and discovery tests passed. Explore
+  external path grants and the Onboarding dirty-commit flow remain open.
+
+- Rechecked nine proposal revision, canonical approval, Mission permission,
+  and Explore attachment tests. The fixtures cover immutable revision evidence,
+  stale proposal refusal, approval replay, persisted permission settings, and
+  attachment replay after the original Explore attempt changes.
+
+- Restricted Worker now grants canonical `script.manage` and routes it
+  through the exact-action approval ledger in Ask for Approval and Accept
+  Edits. The dispatcher revalidates the saved permission mode and active
+  generation before using the assigned Project worktree. Package check and
+  39 focused policy, dispatch, continuation, script, and Restricted scan
+  tests passed. The seven discovery tests also passed, including the
+  canonical schema and refusal outside the grant. Integrated Iroh replay
+  remains open.
+
+- Build Leader exposes `script.manage` during a live Build. It admits the
+  exact request through the existing approval gate, rechecks the selected
+  Mission worktree after discovery, and keeps Code Mode runs under the
+  Mission conversation owner. Leader and Worker Code Mode now launch with
+  bubblewrap, cleared environment, network isolation, and a descriptor-bound
+  worktree. Package check and 35 focused Blood tests passed. Forge passed both
+  native launcher tests, including the opt-in npm sandbox test. Scoped Git
+  metadata still needs parity work.
+
+- Restricted Worker settlement closes scripts for its exact attempt and
+  generation after ACP closes. An unsuccessful live Build Leader turn
+  closes its Code Mode conversation scripts. Cleanup uses the script
+  mutation lease, persists terminal state, and preserves other owners.
+  Package check and 28 script lifecycle, dispatcher, and Leader approval
+  tests passed. Integrated cancellation over Iroh remains open.
+
+- The canonical approval test now exercises a proposal with completed
+  Explore evidence. It advances the worker to a second completed attempt
+  before approval and verifies that the Mission inherits the original
+  pin. It also deletes the pin to exercise transaction rollback, then
+  verifies approval and exact replay after restoring the reviewed pin.
+  All seven canonical approval, proposal revision, and Explore attachment
+  tests passed.
+
+- Blood-native Graph Worker chat now has a generation-fenced SQLite
+  inbox and a Worker runner that takes queued messages in order at a clean
+  provider boundary. The runner passes the original assignment and recent
+  completed exchanges into the next ACP request. The fake adapter test
+  verifies delivery and a persisted reply. Queue tests cover attempt
+  fencing, sealed inboxes, replay, and ambiguous offers across restart.
+  Package check and eight Worker tests passed.
+
+- Full Access and Restricted Graph Worker runtimes now use the chat
+  inbox. The Host send, Finish, and transcript functions route registered
+  graph attempts to this journal. The module fixture exercises send and
+  Finish during fake ACP, cursor-based message reads, linked reply
+  generations, and retirement of uncertain offers on restart. Completion
+  fences the enqueue boundary before sealing a Git checkpoint.
+  Package check and 14 Worker chat, run, and coordination tests passed.
+  The runtime currently waits for Finish after a follow-up using the
+  Worker idle timeout. Rust-style parked idle turns and resumption, full
+  context records, and integrated Iroh acceptance remain open.
+
+- Graph Worker follow-up context now uses the Host-generated operation ID
+  from queue admission through the provider grant and Code Mode tool
+  receipts. The context reader projects the linked user message and
+  reply, and the Worker operation index pages those follow-ups by reply
+  generation. Package check and 23 focused context, Worker chat and ACP
+  bridge tests passed. Raw adapter capture and instruction-delivery
+  records remain open.
+
+- Live Vibe-backed Leader turns now write their prepared ACP prompt blocks
+  to the Rust-compatible context journal. The focused parity test checks
+  the operation, purpose, timing, selection and exact prompt blocks, and
+  confirms that the ACP tool binding is excluded. Package check and the
+  new focused test passed. Recovery notices remain outside this capture.
+
+- MAP 2 handoff adds Worker chat and handoff, Verify chat and rework, and
+  conversation context and stream read routes. Integration connected
+  Verify and Subagent subscriptions to the durable stream cursor.
+  The combined Blood package check and 70 existing focused tests passed.
+  The new cursor replay test passed after fixing its SQLite setup.
+  Remaining roles and context records,
+  Blood-native Worker message and handoff storage, Verify authority and
+  Git-pin checks, and active Rust Worker adoption remain open. Native
+  Pi continuation still depends on MAP 5.
+- MAP 1 handoff adds ACP session identity plumbing for Leader approval
+  reuse and extends the Onboarding, Captain, Leader, and Worker tool
+  dispatchers. The combined package check passed. Remaining role
+  operations and console and paused-line receipts are listed in MAP.
+
+- Packaged Host bootstrap is complete at the module level. The launcher
+  resolves the Rust Host data directory and default log path, emits
+  structured lifecycle records, and keeps the development fixture
+  invocation. Forge passed all 17 focused bootstrap tests, covering
+  arguments, path resolution, NDJSON, data locks, migrations and reopen.
+  The final integrated E2E will rerun packaged cutover and Rust restore.
+
 - Specify activity now journals pending and resolved Build Leader approval
   events in the same transactions as the approval receipts. The package
   check, 39 focused tests, and shared library build passed. Leader
@@ -97,6 +672,7 @@ cases. Older entries below preserve the results of each wave.
   Iroh refuses a zero-page `ls`, keeps the verdict locked after that
   refusal, and then accepts it after a pinned `read` before any Git evidence.
   Single-Project dispatch and live budget exhaustion remain open.
+
 - Worker recovery notice scan, claim and parking passed the package check
   and all seven focused tests. Host startup now parks abandoned dispatches.
   The shared library build and both Legacy Integration Retry Iroh
@@ -124,6 +700,13 @@ cases. Older entries below preserve the results of each wave.
   Project refusal. Single-Project wiring, budget exhaustion coverage,
   receipt enforcement and Verify skills are still open.
 
+- Build Leader approval authority passed the package check and eight
+  focused tests across the Leader authority and shared admission suites.
+  The tests cover lease matching, mode changes and stale Build, owner,
+  mount, Verify and Merge refusal. Live writes still need the durable
+  script ID, approval wait, scoped mount and decision route wiring
+  described in the [Leader approval brief](briefs/toolkit-parity/leader-build-approval.md).
+
 - Captain and Build Leader discovery now return their Rust `subagent.run`
   summaries and schemas. The durable script scope selects the declaration,
   and the active grant still filters visibility. The isolated package
@@ -139,6 +722,15 @@ cases. Older entries below preserve the results of each wave.
   and the fake ACP `plan_to_delivery.py --toolkits` Iroh regression passed.
   The read fault is injected in the focused tests. Rust's separate
   cleanup-unproven result remains open.
+
+- Assessment reservation now loads the current Worker or Merge assignment,
+  pins a private empty cwd, and returns a durable binding with the
+  owner-frozen instructions and prompt. The isolated package check and all
+  56 combined Assessment tests passed, including the four reservation
+  cases. Worker notice production and claiming, the Merge trigger, public
+  recovery, and Iroh acceptance remain open. The next Worker producer
+  should port the Rust notice scan, exact claim and startup fence in
+  `apps/host/src/workers/recovery/store.rs` before wiring runtime launch.
 
 - Specify Code Mode discovery returns the Rust `specify.propose` prompt
   and nested argument schema under the active grant. Focused tests verify
@@ -170,6 +762,13 @@ cases. Older entries below preserve the results of each wave.
   all 24 scan and permission tests passed. Iroh `--restricted-single`
   verified a named Project read using `./README.md/` through the Restricted
   admission path and passed the existing crash and consent scenarios.
+
+- Specify background subagent recovery has eight focused tests with
+  injected authority, including a single successor claim, stale parent
+  refusal, and refusal when the witness or effects change before commit.
+  The production authority still lacks the live delivery channel and
+  wake bridge. The scheduler does not yet park a verified native
+  pre-offer attempt. Public Iroh resume remains open.
 
 - Completed Leader CodeDB queries the saved Project snapshot. The package
   check, six focused Leader tests and library build passed. Iroh
@@ -232,7 +831,73 @@ cases. Older entries below preserve the results of each wave.
   attempt and a role-local result dispatcher. The focused storage fixture
   checks rejection of stale parent authority, foreign turns, invalid
   payloads and duplicate submissions. Production Worker and Merge owner
-  bindings, launch and settlement remain open.
+  bindings and launch remain open.
+  The reservation and submission modules passed all eight focused
+  Assessment tests. The reservation transaction writes the session and
+  original attempt together. Admission distinguishes the caller that
+  claimed launch from a retry observing an already-running attempt, and
+  refuses mismatched active attempt or revoked parent authority.
+  `blood check --all-errors` and all seven `assessment_settlement_tests.blood`
+  cases passed with fake owners. The settlement transaction compares the
+  provider result with the exact stored submission, refuses inactive
+  attempts, requires a native pre-offer witness and an empty effects
+  record for interruption, and rolls back the successor advisory and
+  terminal state together if publication fails. Original completion
+  returns its result without publishing a successor advisory.
+  The ACP runner now passes its verified submission through the shared
+  settlement outcome. The worker's fake ACP suite covered the bound grant,
+  invalid payloads, stale ownership, cancellation, and process cleanup.
+  The integration rerun passed `blood check --all-errors` and all six
+  `assessment_acp_tests.blood` cases after fencing settlement to the caller
+  that claimed the attempt. The pre-claim cancellation test verifies the
+  attempt stays reserved and produces no settlement outcome.
+  The current wave also has independent briefs for the
+  [Worker owner](briefs/toolkit-parity/assessment-worker-owner.md),
+  [Merge owner](briefs/toolkit-parity/assessment-merge-owner.md), and
+  [recovery journal](briefs/toolkit-parity/assessment-recovery-journal.md).
+  The recovery journal classifies interrupted attempts and atomically
+  reserves a single successor with its aggregate receipt. Eight tests
+  passed in a disposable package, covering replay without launch, receipt
+  failure rollback, stale ownership, and changed or missing witness proof.
+  Settlement and recovery now share the transactional no-effects check.
+  The shared checkout passed `blood check --all-errors` and all 15 tests in
+  `assessment_recovery_tests.blood` and `assessment_settlement_tests.blood`.
+  Native checkpoint, position and continuity writes, production owner pin
+  checks, and headless acceptance remain open.
+  The Merge owner reconstructs authority from inherited Rust rows and
+  checks persisted review, receipts and checkout pins, including refusal
+  after a moved Mission branch. The ACP runner now persists partial text
+  against the active attempt with Rust's 32 KiB byte limit. This makes an
+  observed text delta visible to the recovery no-effects check. The shared
+  checkout passed `blood check --all-errors` and all 11 Merge owner and
+  fake ACP cases, including durable partial output and a separate result.
+  Blood's existing Merge paths do not yet write the Rust-compatible
+  `mission_merge_operations` journal. The owner can read that authority
+  from existing rows, and the live repair producer still needs wiring.
+  The Merge journal producer patch passed `blood check --all-errors` and
+  four tests in an isolated snapshot after its Pi worker exited. The tests
+  cover authorization replay, live and parked rows accepted by the owner,
+  restart parking, and rollback of a late transition failure. The normal
+  Blood Merge route and scheduler still use the existing Merge intent
+  store. The new producer still needs an integrated conflict-to-repair
+  path and headless acceptance before the checklist item can close.
+  The resumed journal handoff tightened canonical UUID v4 validation and
+  decodes inherited conflict evidence before checking its Project. The
+  final snapshot passed the package check and all four journal tests,
+  including refusal of invalid identifiers before any database write.
+  The Assessment runtime now composes the selected Worker or Merge owner,
+  private session cwd, ACP grant and settlement. The integration snapshot
+  passed `blood check --all-errors` and all eight runtime tests. Fake ACP
+  proved exact result settlement and replay without relaunch. The tests
+  also cover stale owners, cwd validation and Merge pin and cancellation
+  checks around dispatch and settlement. Production still needs the
+  reservation producer and its Merge/Worker and Iroh entry points.
+  The Worker owner reconstructs inherited notice authority and publishes
+  advice to the parked notice. The combined 11 Worker and Merge owner
+  tests and package check passed after correcting the Merge fingerprint
+  to include the Build ID. The shared fixture compares both owners on
+  the same approved input. Live routing and full Worker adjustment graph
+  parity remain open.
 - The latest discovery and Git evidence changes passed all ten tests
   in `discovery_tests.blood` and `git_evidence_tests.blood`.
   Discovery now supplies Rust's default description and signature guide
@@ -250,6 +915,11 @@ cases. Older entries below preserve the results of each wave.
   a staging file before Iroh serves requests. It also verified that a
   committed receipt remains readable after restart and that unrelated
   files and symlink targets are preserved.
+- Assessment startup reconciliation matches the Rust startup transition.
+  `toolkit_artifacts.py` ran against a rebuilt Blood Host with an inherited
+  Rust database and two Iroh restarts. Reserved and running attempts
+  became unknown. Partial text, completed submissions and interrupted
+  rows survived both restarts. The Blood package check and build passed.
 - Completed Mission Leader admission recognizes both lifecycle Done and a
   landed Blood multi-Project merge receipt for the current Build revision.
   The read-only grant uses the saved Build tree instead of provisioning a
@@ -259,6 +929,21 @@ cases. Older entries below preserve the results of each wave.
   Workers, rejected write, takeover and subagent tools, and left HEAD
   unchanged. Canonical scan and remaining Rust Lead Done declarations
   stay open.
+  The configured web-fetch follow-up matches Rust's discovery copy and
+  single-Project declaration flag. The expanded fixture checks discovery,
+  invocation, UTF-8 clipping and Iroh overflow readback after restart,
+  while retaining the read-only assertions. Python syntax validation,
+  `blood check --all-errors`, the shared library build, and
+  `plan_to_delivery.py --toolkits` all passed.
+- Worker scan now resolves exact registered Project names alongside IDs
+  using the Host-bound grant in both the tool dispatcher and Restricted
+  admission. Foreign selectors fail before reaching the scan or consent
+  ledger. The scan worker passed four Restricted scan tests and seven
+  Project selector tests before the admission wiring. The headless
+  fixtures now exercise named selectors in Full Access and Restricted
+  Workers. `blood check --all-errors`, 23 permission/continuation/scan
+  tests, and the shared library build passed. Both `--restricted-single`
+  and `--toolkits` passed over Iroh with fake ACP and disposable data.
 
 ## Landed in `11809f28`
 
@@ -291,26 +976,6 @@ cases. Older entries below preserve the results of each wave.
 
 ## Project-to-Plan integration
 
-  The configured web-fetch follow-up matches Rust's discovery copy and
-- Assessment startup reconciliation matches the Rust startup transition.
-  `toolkit_artifacts.py` ran against a rebuilt Blood Host with an inherited
-  Rust database and two Iroh restarts. Reserved and running attempts
-  became unknown. Partial text, completed submissions and interrupted
-  rows survived both restarts. The Blood package check and build passed.
-  single-Project declaration flag. The expanded fixture checks discovery,
-  invocation, UTF-8 clipping and Iroh overflow readback after restart,
-  while retaining the read-only assertions. Python syntax validation,
-  `blood check --all-errors`, the shared library build, and
-  `plan_to_delivery.py --toolkits` all passed.
-- Worker scan now resolves exact registered Project names alongside IDs
-  using the Host-bound grant in both the tool dispatcher and Restricted
-  admission. Foreign selectors fail before reaching the scan or consent
-  ledger. The scan worker passed four Restricted scan tests and seven
-  Project selector tests before the admission wiring. The headless
-  fixtures now exercise named selectors in Full Access and Restricted
-  Workers. `blood check --all-errors`, 23 permission/continuation/scan
-  tests, and the shared library build passed. Both `--restricted-single`
-  and `--toolkits` passed over Iroh with fake ACP and disposable data.
 The Project → Plan → agent integration runs over Iroh against a disposable
 Host database and fake Vibe ACP process. The end-to-end harness verifies
 Project-scoped acceptance, committed text and terminal events, duplicate

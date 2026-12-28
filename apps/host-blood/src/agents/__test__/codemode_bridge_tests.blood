@@ -27,6 +27,13 @@ priv fn bridge_transport() -> TurnTransport {
     }
 }
 
+priv fn bridge_session_json(session: Option<str>) -> str {
+    match session {
+        .Some(value) => std.json.encode(value),
+        .None => "null".clone(),
+    }
+}
+
 /// Echoes the grant and the correlated call it was given, so a test can prove
 /// exactly what crossed the contract without a mutable recorder.
 pub layer EchoGrant(ok: bool, marker: str): host_blood.toolkits.codemode.ProviderCodeMode {
@@ -35,7 +42,8 @@ pub layer EchoGrant(ok: bool, marker: str): host_blood.toolkits.codemode.Provide
     }
 
     fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
-        let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"call_id\":${std.json.encode(call.call_id.clone())},\"mission_id\":${std.json.encode(grant.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(grant.scope.attempt_id.clone())},\"code\":${std.json.encode(call.code.clone())},\"tools\":${std.json.encode(grant.tools.clone())}}"
+        let session = bridge_session_json(grant.session_id.clone())
+        let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"call_id\":${std.json.encode(call.call_id.clone())},\"mission_id\":${std.json.encode(grant.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(grant.scope.attempt_id.clone())},\"session_id\":${session},\"code\":${std.json.encode(call.code.clone())},\"tools\":${std.json.encode(grant.tools.clone())}}"
         host_blood.toolkits.codemode.ToolReply { ok: ok, result_json: seen }
     }
 }
@@ -43,7 +51,8 @@ pub layer EchoGrant(ok: bool, marker: str): host_blood.toolkits.codemode.Provide
 /// A runtime fake that reports the script the granted contract layer built.
 pub layer EchoRuntime(marker: str): host_blood.toolkits.codemode.Runtime {
     fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
-        let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"mission_id\":${std.json.encode(script.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(script.scope.attempt_id.clone())},\"timeout_ms\":${script.timeout_ms},\"tools\":${std.json.encode(script.tools.clone())},\"code\":${std.json.encode(script.code.clone())}}"
+        let session = bridge_session_json(script.session_id.clone())
+        let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"mission_id\":${std.json.encode(script.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(script.scope.attempt_id.clone())},\"session_id\":${session},\"timeout_ms\":${script.timeout_ms},\"tools\":${std.json.encode(script.tools.clone())},\"code\":${std.json.encode(script.code.clone())},\"context_operation_id\":${std.json.encode(script.context_operation_id)}}"
         host_blood.toolkits.codemode.Outcome { ok: true, result_json: seen }
     }
 }
@@ -165,6 +174,7 @@ test "bridge: a correlated script call is answered under the same provider call 
     assert body.contains("\"call_id\":\"19\"")
     assert body.contains("\"mission_id\":\"mission-1\"")
     assert body.contains("\"attempt_id\":\"attempt-1\"")
+    assert opt_str(std.json.Cursor.new(std.bytes.of_str(body)), "session_id") == .Some("[\"bind-1\",\"session-1\"]")
     assert body.contains("workspace.search_text")
     assert body.contains("\"code\":\"return 1\"")
     // The reply settled the only open call.
@@ -180,6 +190,25 @@ test "bridge: a forged scope in provider arguments never runs and never replaces
     assert !answered.frame.contains("mission-evil")
     assert !answered.frame.contains("marker")
     assert answered.ledger.spent.len() == 0u64
+}
+
+test "bridge: a repeated provider session ID cannot carry approval into a fresh Host binding" {
+    provide { EchoGrant(true, "session-reuse") } {
+        let first = answer(bridge_transport(), bridge_grant(), empty_ledger(),
+            call_frame("1", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_000u64)
+        let first_key = opt_str(std.json.Cursor.new(std.bytes.of_str(result_text(first.frame))), "session_id")
+        let second = answer(bridge_transport(), bridge_grant(), move first.ledger,
+            call_frame("2", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_100u64)
+        let second_key = opt_str(std.json.Cursor.new(std.bytes.of_str(result_text(second.frame))), "session_id")
+        assert first_key.is_some() && second_key == first_key
+
+        let reopened = bridge_transport()
+        reopened.binding = "bind-2"
+        let fresh = answer(reopened, bridge_grant(), empty_ledger(),
+            call_frame("1", "session-1", "bind-2", "{\"code\":\"return 1\"}"), 1_200u64)
+        let fresh_key = opt_str(std.json.Cursor.new(std.bytes.of_str(result_text(fresh.frame))), "session_id")
+        assert fresh_key.is_some() && fresh_key != first_key
+    }
 }
 
 test "bridge: an unknown tool name is refused before any run" {
@@ -277,19 +306,52 @@ test "bridge: the meta round trip recreates the advertised transport" {
 
 test "bridge: the default contract layer builds the script from the grant, not the call" {
     let ledger: Ledger = empty_ledger()
+    let grant = bridge_grant()
+    grant.context_operation_id = .Some("host-operation")
     let answered: Answered = provide {
         Granted, EchoRuntime("granted"), host_blood.toolkits.codemode.NoCancellation, std.sys.Clock.Live
     } {
-        answer(bridge_transport(), bridge_grant(), move ledger, call_frame("23", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_000u64)
+        answer(bridge_transport(), grant, move ledger, call_frame("23", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_000u64)
     }
     let body: str = result_text(answered.frame)
     assert body.contains("\"marker\":\"granted\"")
     assert body.contains("\"mission_id\":\"mission-1\"")
     assert body.contains("\"attempt_id\":\"attempt-1\"")
+    assert opt_str(std.json.Cursor.new(std.bytes.of_str(body)), "session_id") == .Some("[\"bind-1\",\"session-1\"]")
+    assert body.contains("\"context_operation_id\":\"host-operation\"")
     assert body.contains("workspace.read_text")
     assert body.contains("\"timeout_ms\":2000")
     assert body.contains("\"code\":\"return 1\"")
     assert !is_error(answered.frame)
+}
+
+test "bridge: only a bounded control-free ACP session id scopes approval" {
+    assert authenticated_session_id("session-1") == .Some("session-1".clone())
+    assert authenticated_session_id("").is_none()
+    assert authenticated_session_id("bad\nsession").is_none()
+    assert authenticated_session_id("bad\x7fsession").is_none()
+    let too_long: str = ""
+    let i: u64 = 0u64
+    while i < 513u64 {
+        too_long.push("s")
+        i += 1u64
+    }
+    assert authenticated_session_id(too_long).is_none()
+}
+
+test "bridge: another session's script call never reaches the runtime" {
+    provide { Granted, EchoRuntime("foreign"), host_blood.toolkits.codemode.NoCancellation, std.sys.Clock.Live } {
+        let answered: Answered = answer(
+            bridge_transport(),
+            bridge_grant(),
+            empty_ledger(),
+            call_frame("41", "session-other", "bind-1", "{\"code\":\"return 1\"}"),
+            1_000u64,
+        )
+        assert error_code(answered.frame) == ERR_STALE_BINDING
+        assert !result_text(answered.frame).contains("\"marker\":\"foreign\"")
+        assert answered.ledger.spent.len() == 0u64
+    }
 }
 
 priv fn bridge_grant_with_timeout(tools: Vec<str>, timeout_ms: u64, shell_allowed: bool) -> host_blood.toolkits.codemode.TurnGrant {

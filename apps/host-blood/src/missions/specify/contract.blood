@@ -108,6 +108,7 @@ pub struct AcceptedTurn {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Deliverable {
     pub id: str,
     pub title: str,
@@ -124,6 +125,7 @@ pub struct VerificationCheck {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Proposal {
     pub markdown: str,
     pub projects: Vec<str>,

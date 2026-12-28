@@ -31,16 +31,16 @@ priv fn store_read_project_id(path: str, common_dir: str) -> Option<str> needs {
     }
 }
 
-priv fn store_list(path: str) -> Snapshot needs { std.sys.Fs } fails { ProjectError } {
+priv fn store_list(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { ProjectError } {
     provide { SqliteStore(path) } { Store.list()? }
 }
 
-priv fn store_register(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs } fails { ProjectError } {
+priv fn store_register(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock } fails { ProjectError } {
     provide { SqliteStore(path) } { Store.register(checkout, project_id)? }
 }
 
 test "SqliteStore lists Host-schema projects in rowid order" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-list")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -58,7 +58,7 @@ test "SqliteStore lists Host-schema projects in rowid order" {
 }
 
 test "SqliteStore registers a checkout once and returns the stored project" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-register")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -82,7 +82,7 @@ test "SqliteStore registers a checkout once and returns the stored project" {
 }
 
 test "SqliteStore leaves no row behind when a registration cannot be inserted" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-conflict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -102,7 +102,7 @@ test "SqliteStore leaves no row behind when a registration cannot be inserted" {
 }
 
 test "SqliteStore reports an unavailable store without creating a database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-missing")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("missing.db")?

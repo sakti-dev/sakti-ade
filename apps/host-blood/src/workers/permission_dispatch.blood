@@ -206,26 +206,12 @@ pub fn validate_guarded_call(
         return .Err("stale_attempt")
     }
     match call.name {
-        "apply_patch" => {
-            let input = std.json.decode<host_blood.toolkits.workspace.CanonicalPatchArgs>(call.args_json)
-                ?? return .Err("invalid_request")
-            let canonical = std.json.encode(input)
-            let paths = host_blood.toolkits.workspace.canonical_patch_paths(canonical) catch {
-                _ => return .Err("invalid_request"),
+        "apply_patch" | "edit" | "write" | "hashline_edit" => validate_canonical_mutation(run.project_id.clone(), call),
+        "script.manage" => {
+            let .Some(input) = host_blood.toolkits.scripts.parse_project_script_args(run.project_id, call.args_json) else {
+                return .Err("invalid_request")
             }
-            let display = std.json.encode(paths)
-            if display.len() > 4096u64 { return .Err("invalid_request") }
-            .Ok(validated_workspace_call(call, display, canonical, true))
-        },
-        "edit" => {
-            let input = host_blood.toolkits.workspace.canonical_edit_args(call.args_json)
-                ?? return .Err("invalid_request")
-            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
-        },
-        "write" => {
-            let input = host_blood.toolkits.workspace.canonical_write_args(call.args_json)
-                ?? return .Err("invalid_request")
-            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
+            .Ok(validated_workspace_call(call, input.script_id ?? "", std.json.encode(input), true))
         },
         "read" => {
             let input = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json)
@@ -275,15 +261,6 @@ pub fn validate_guarded_call(
             }
             .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), false))
         },
-        "hashline_edit" => {
-            let input = std.json.decode<host_blood.toolkits.workspace.HashlineToolInput>(call.args_json)
-                ?? return .Err("invalid_request")
-            let header = host_blood.toolkits.workspace.peek_hashline_header(input.input.clone()) catch {
-                _ => return .Err("invalid_request"),
-            }
-            let path = host_blood.toolkits.workspace.relative_path(header.path) ?? return .Err("invalid_request")
-            .Ok(validated_workspace_call(call, path, std.json.encode(input), true))
-        },
         "workspace.read_text" => {
             let input = std.json.decode<GuardReadArgs>(call.args_json) ?? return .Err("invalid_request")
             if input.project != run.project_id {
@@ -303,11 +280,13 @@ pub fn validate_guarded_call(
                     call_id: call.call_id,
                     name: call.name.clone(),
                     args_json: args_json.clone(),
+                    source_line: call.source_line,
                 },
                 action: PermissionAction {
                     tool: call.name.clone(),
                     path: path,
                     args_json,
+                    source_line: call.source_line,
                 },
                 write: false,
             })
@@ -329,11 +308,13 @@ pub fn validate_guarded_call(
                     call_id: call.call_id,
                     name: call.name.clone(),
                     args_json: args_json.clone(),
+                    source_line: call.source_line,
                 },
                 action: PermissionAction {
                     tool: call.name.clone(),
                     path: "",
                     args_json,
+                    source_line: call.source_line,
                 },
                 write: false,
             })
@@ -343,6 +324,62 @@ pub fn validate_guarded_call(
         },
         _ => .Err("policy_unsupported"),
     }
+}
+
+/// Validate a canonical edit before a consent receipt can be staged.
+pub fn validate_canonical_mutation(
+    project: str, call: host_blood.toolkits.codemode.ToolCall,
+) -> Result<ValidatedCall, str> needs { host_blood.toolkits.workspace.ProjectNames } {
+    match call.name {
+        "apply_patch" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.CanonicalPatchArgs>(call.args_json)
+                ?? return .Err("invalid_request")
+            let allowed = validate_mutation_project(project, input.project.clone())
+            if allowed is .Err(code) { return .Err(code) }
+            let canonical = std.json.encode(input)
+            let paths = host_blood.toolkits.workspace.canonical_patch_paths(canonical) catch {
+                _ => return .Err("invalid_request"),
+            }
+            let display = std.json.encode(paths)
+            if display.len() > 4096u64 { return .Err("invalid_request") }
+            .Ok(validated_workspace_call(call, display, canonical, true))
+        },
+        "edit" => {
+            let input = host_blood.toolkits.workspace.canonical_edit_args(call.args_json)
+                ?? return .Err("invalid_request")
+            let allowed = validate_mutation_project(project, input.project.clone())
+            if allowed is .Err(code) { return .Err(code) }
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
+        },
+        "write" => {
+            let input = host_blood.toolkits.workspace.canonical_write_args(call.args_json)
+                ?? return .Err("invalid_request")
+            let allowed = validate_mutation_project(project, input.project.clone())
+            if allowed is .Err(code) { return .Err(code) }
+            .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
+        },
+        "hashline_edit" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.HashlineToolInput>(call.args_json)
+                ?? return .Err("invalid_request")
+            let allowed = validate_mutation_project(project, input.project.clone())
+            if allowed is .Err(code) { return .Err(code) }
+            let header = host_blood.toolkits.workspace.peek_hashline_header(input.input.clone()) catch {
+                _ => return .Err("invalid_request"),
+            }
+            let path = host_blood.toolkits.workspace.relative_path(header.path) ?? return .Err("invalid_request")
+            .Ok(validated_workspace_call(call, path, std.json.encode(input), true))
+        },
+        _ => .Err("policy_unsupported"),
+    }
+}
+
+priv fn validate_mutation_project(project: str, selector: Option<str>) -> Result<(), str> needs {
+    host_blood.toolkits.workspace.ProjectNames,
+} {
+    host_blood.toolkits.workspace.validate_workspace_project(project, selector) catch {
+        error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    .Ok(())
 }
 
 /// Normalize a legacy workspace mutation against an exact Project selector.
@@ -384,11 +421,13 @@ pub fn validate_workspace_mutation(
                     call_id: call.call_id,
                     name: call.name.clone(),
                     args_json: args_json.clone(),
+                    source_line: call.source_line,
                 },
                 action: PermissionAction {
                     tool: call.name.clone(),
                     path: path,
                     args_json,
+                    source_line: call.source_line,
                 },
                 write: true,
             })
@@ -422,11 +461,13 @@ pub fn validate_workspace_mutation(
                     call_id: call.call_id,
                     name: call.name.clone(),
                     args_json: args_json.clone(),
+                    source_line: call.source_line,
                 },
                 action: PermissionAction {
                     tool: call.name.clone(),
                     path: path,
                     args_json,
+                    source_line: call.source_line,
                 },
                 write: true,
             })
@@ -459,11 +500,13 @@ pub fn validate_workspace_mutation(
                     call_id: call.call_id,
                     name: call.name.clone(),
                     args_json: args_json.clone(),
+                    source_line: call.source_line,
                 },
                 action: PermissionAction {
                     tool: call.name.clone(),
                     path: display,
                     args_json,
+                    source_line: call.source_line,
                 },
                 write: true,
             })
@@ -481,9 +524,11 @@ priv fn validated_workspace_call(
     ValidatedCall {
         call: host_blood.toolkits.codemode.ToolCall {
             call_id: call.call_id, name: call.name.clone(), args_json: canonical.clone(),
+            source_line: call.source_line,
         },
         action: PermissionAction {
             tool: call.name.clone(), path: path.clone(), args_json: canonical.clone(),
+            source_line: call.source_line,
         },
         write,
     }

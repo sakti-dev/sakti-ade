@@ -103,7 +103,9 @@ pub fn serve_call_traced(mut calls: Calls, scope: RunScope, name: str, args_json
 /// One completed script, as the Host records it.
 pub struct RunReport {
     pub status: FinishStatus,
-    pub result_json: str
+    pub result_json: str,
+    pub console_output: Option<str> = .None,
+    pub error_line: Option<u64> = .None,
 }
 
 /// The Host's own status for a runtime failure, so a deadline and a cancellation stay distinct
@@ -139,6 +141,8 @@ pub fn run_one(script: Script) -> RunReport needs { Runtime, Cancellation, std.s
         .Ok(o) => RunReport {
             status: if o.ok { .Completed } else { .Failed },
             result_json: o.result_json,
+            console_output: o.console_output,
+            error_line: o.error_line,
         },
         .Err(e) => RunReport { status: RuntimeError.status(e), result_json: "" },
     }

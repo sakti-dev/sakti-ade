@@ -31,7 +31,7 @@ priv fn toolkit_error_code(error: host_blood.toolkits.codemode.ToolkitError) -> 
     }
 }
 
-priv fn script_error_code(error: ScriptError) -> str {
+pub fn script_error_code(error: ScriptError) -> str {
     match error {
         .InvalidRequest => "invalid_request",
         .UnknownScript => "unknown_script",
@@ -94,6 +94,11 @@ priv fn attempt_scope_key(
     project_id: str,
 ) -> str {
     "codemode:${mission_id}:${attempt_id}:${generation}:${project_id}"
+}
+
+/// Build Leader scripts are owned by the Code Mode conversation.
+pub fn leader_script_scope_key(mission_id: str, conversation_id: str) -> str {
+    "codemode:${mission_id}:specify:${conversation_id}"
 }
 
 priv fn status_reply(
@@ -266,26 +271,19 @@ priv fn canonical_status_reply(
     selected: Option<str>,
     scope_key: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs { ScriptDiscovery, ScriptRuns } {
-    let catalog = match try ScriptDiscovery.catalog(member) {
-        .Ok(catalog) => catalog,
-        .Err(error) => return refused(script_error_code(error)),
-    }
-    let runs = match try ScriptRuns.list(scope_key) {
-        .Ok(runs) => runs,
-        .Err(error) => return refused(script_error_code(error)),
-    }
-    let filtered_runs: Vec<ScriptRun> = []
-    for run in runs.view_of() {
-        if selected.is_none() || selected == .Some(run.script_id.clone()) {
-            filtered_runs.push(run.clone())
-        }
-    }
+    canonical_scoped_status([member.clone()], selected, scope_key)
+}
+
+priv fn canonical_project_view(
+    member: host_blood.toolkits.workspace.WorkspaceMember, selected: Option<str>, runs: Vec<ScriptRun>,
+) -> ManageScriptViewProject needs { ScriptDiscovery } fails { ScriptError } {
+    let catalog = ScriptDiscovery.catalog(member)?
     let view: Vec<ManageScriptViewScript> = []
     for script in catalog.scripts.view_of() {
         if selected.is_none() || selected == .Some(script.id.clone()) {
             let state = "idle"
             let exit_code: Option<i32> = .None
-            for run in filtered_runs.view_of() {
+            for run in runs.view_of() {
                 if run.script_id == script.id {
                     state = canonical_state_label(run.state)
                     exit_code = run.exit_code
@@ -306,14 +304,11 @@ priv fn canonical_status_reply(
             splits.push(split.clone())
         }
     }
-    if selected is .Some(_) && view.is_empty() && filtered_runs.is_empty() {
-        return refused("unknown_script")
-    }
     let directory: Option<str> = match member.tree {
         .Some(tree) => .Some(tree.root.clone()),
         .None => .None,
     }
-    let project = ManageScriptViewProject {
+    ManageScriptViewProject {
         id: catalog.id.clone(),
         name: catalog.name.clone(),
         notice: catalog.notice.clone(),
@@ -321,14 +316,56 @@ priv fn canonical_status_reply(
         scripts: view,
         splits: splits,
     }
+}
+
+pub fn canonical_scoped_status(
+    members: Vec<host_blood.toolkits.workspace.WorkspaceMember>, selected: Option<str>, scope_key: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { ScriptDiscovery, ScriptRuns } {
+    let runs = ScriptRuns.list(scope_key) catch { error => return refused(script_error_code(error)) }
     let projects: Vec<ManageScriptViewProject> = []
-    projects.push(project)
-    let public_runs: Vec<ManageScriptViewRun> = []
-    for run in filtered_runs.view_of() {
-        public_runs.push(canonical_run(run))
+    let found = false
+    for member in members.view_of() {
+        let project = canonical_project_view(member, selected, runs) catch {
+            error => return refused(script_error_code(error)),
+        }
+        if !project.scripts.is_empty() { found = true }
+        projects.push(project)
     }
+    let public_runs: Vec<ManageScriptViewRun> = []
+    for run in runs.view_of() {
+        if selected.is_some() && selected != .Some(run.script_id.clone()) { continue }
+        for member in members.view_of() {
+            if scoped_script_id(member.project_id, run.script_id) { public_runs.push(canonical_run(run)); break }
+        }
+    }
+    if selected.is_some() && !found && public_runs.is_empty() { return refused("unknown_script") }
     let result = ManageScriptStatusResult { projects: projects, runs: public_runs }
     ok(std.json.encode(result))
+}
+
+/// Resolve the configured command before the caller rechecks live authority.
+pub fn canonical_scoped_command(
+    member: host_blood.toolkits.workspace.WorkspaceMember, request: ScriptRequest,
+) -> RunnableScript needs { ScriptDiscovery } fails { ScriptError } {
+    let .Some(script_id) = request.script_id else { fail .InvalidRequest }
+    if request.action == .Status || !scoped_script_id(member.project_id, script_id) {
+        fail .InvalidRequest
+    }
+    let command = ScriptDiscovery.resolve(member, script_id)?
+    if command.script.id != script_id { fail .UnknownScript }
+    let .Some(tree) = member.tree else { fail .WorktreeNotReady }
+    if command.tree.commit.is_some() || command.tree.root != tree.root || command.tree.common_dir != tree.common_dir {
+        fail .WorktreeNotReady
+    }
+    command
+}
+
+pub fn canonical_apply(
+    scope_key: str, action: Action, command: RunnableScript,
+) -> host_blood.toolkits.codemode.ToolReply needs { ScriptRuns } {
+    let applied = ScriptRuns.apply(scope_key, action, command) catch { error => return refused(script_error_code(error)) }
+    let .Some(run) = applied else { return refused("unknown_script") }
+    ok(std.json.encode(ManageScriptMutationResult { run: canonical_run(run) }))
 }
 
 /// Canonical Code Mode adapter. The Project comes from the single live grant
@@ -388,22 +425,7 @@ pub fn manage_script_canonical(
         return canonical_status_reply(member, selected, scope_key)
     }
 
-    let .Some(script_id) = selected else { return refused("invalid_request") }
-    let command = match try ScriptDiscovery.resolve(member, script_id) {
-        .Ok(command) => command,
-        .Err(error) => return refused(script_error_code(error)),
-    }
-    if command.script.id != script_id {
-        return refused("unknown_script")
-    }
-    let .Some(member_tree) = member.tree.clone() else {
-        return refused("worktree_not_ready")
-    }
-    if command.tree.commit.is_some()
-        || command.tree.root != member_tree.root
-        || command.tree.common_dir != member_tree.common_dir {
-        return refused("worktree_not_ready")
-    }
+    let command = canonical_scoped_command(member, request) catch { error => return refused(script_error_code(error)) }
 
     let live = match live_binding(scope) {
         .Ok(binding) => binding,
@@ -416,11 +438,5 @@ pub fn manage_script_canonical(
         return refused("forbidden")
     }
 
-    let applied = match try ScriptRuns.apply(scope_key, request.action, command) {
-        .Ok(applied) => applied,
-        .Err(error) => return refused(script_error_code(error)),
-    }
-    let .Some(run) = applied else { return refused("unknown_script") }
-    let result = ManageScriptMutationResult { run: canonical_run(run) }
-    ok(std.json.encode(result))
+    canonical_apply(scope_key, request.action, command)
 }

@@ -282,6 +282,7 @@ test "permission store: replay, deny, and one-shot consumption" {
         ps_seed(path, "ask_for_approval")?
         let run = ps_run(0, .AskForApproval)
         let action = ps_action("{\"text\":\"a\\n\"}")
+        action.source_line = .Some(7u32)
 
         let opened = host_blood.workers.open_permission(path, run, PS_PERM_A, action)?
         assert opened.status is .Pending
@@ -291,10 +292,15 @@ test "permission store: replay, deny, and one-shot consumption" {
         assert opened.project_id == PS_PROJECT
         assert opened.tool == "workspace.write_text"
         assert opened.path == "a.txt"
+        assert opened.paused_line == .Some(7u32)
 
         // Exact reopen returns the same pending row, never a second grant.
-        let again = host_blood.workers.open_permission(path, run, PS_PERM_A, action)?
+        let moved = action.clone()
+        moved.source_line = .Some(12u32)
+        assert host_blood.workers.host_permission_id(run, moved) == host_blood.workers.host_permission_id(run, action)
+        let again = host_blood.workers.open_permission(path, run, PS_PERM_A, moved)?
         assert again.status is .Pending
+        assert again.paused_line == .Some(7u32)
         assert host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?.len() == 1
 
         // A different action under the same permission ID conflicts.
@@ -328,11 +334,13 @@ test "permission store: replay, deny, and one-shot consumption" {
         assert changed
 
         // Exactly one consume observes Allowed; the next sees Consumed.
-        assert host_blood.workers.consume_permission(path, run, PS_PERM_A, action)? is .Allowed
+        assert host_blood.workers.consume_permission(path, run, PS_PERM_A, moved)? is .Allowed
         assert host_blood.workers.consume_permission(path, run, PS_PERM_A, action)? is .Consumed
         let views = host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?
         assert views.len() == 1
         assert views[0].status is .Consumed
+        assert views[0].paused_line == .Some(7u32)
+        assert host_blood.workers.mission_permission_history(path, PS_MISSION)?.entries[0].paused_line == .Some(7u32)
 
         // Denied stays denied and cannot be consumed or re-answered.
         let _ = host_blood.workers.open_permission(path, run, PS_PERM_B, ps_action("{\"text\":\"c\\n\"}"))?

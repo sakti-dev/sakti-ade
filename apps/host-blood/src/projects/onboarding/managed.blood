@@ -23,10 +23,17 @@ pub fn ensure_draft(session: Session) -> ManagedDraft needs { MissionStore, Work
 
 pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher needs {
     Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random,
+    std.sys.Process, std.sys.Clock, std.sys.Env,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.skills.Registry, host_blood.skills.SkillInstall,
     host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.workspace.GitEvidence,
     host_blood.toolkits.workspace.Scan,
     host_blood.toolkits.workspace.ProjectNames,
+    host_blood.toolkits.codemode.CodeDbAccess,
+    host_blood.toolkits.codemode.CodeDbBackend,
+    host_blood.agents.Catalog,
 } {
     let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
         std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
@@ -37,7 +44,20 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
                 onboarding_workspace_tool(scope, call, mut store)
             }
         }
-        if call.name == "read_skill" {
+        if onboarding_workspace_mutation_tools().contains(call.name.clone()) {
+            return snapshots.with { mut store =>
+                onboarding_workspace_mutation_tool(scope, call, mut store)
+            }
+        }
+        if host_blood.toolkits.workspace.canonical_git_tool(call.name.clone()).is_some() {
+            return provide { host_blood.toolkits.workspace.GitEvidenceTools } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            }
+        }
+        if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
+            return host_blood.toolkits.codemode.tool(scope, call)
+        }
+        if call.name == "read_skill" || call.name == "skill.read" || call.name == "skill.list" {
             let loaded = Store.for_mission(scope.mission_id.clone()) catch {
                 _ => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"skill_unavailable\"}" },
             }
@@ -48,6 +68,38 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
                 call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan,
                 [session.project_id.clone()],
             )
+        }
+        if call.name == "provider.list" {
+            return host_blood.agents.provider_list_tool(path, call.args_json)
+        }
+        if call.name == "onboarding.main_status" {
+            let args = std.json.Cursor.new(std.bytes.of_str(call.args_json))
+            let empty = try { args.kind()? == .Object && args.next_field()?.is_none() } catch { _ => false }
+            if !empty {
+                return host_blood.toolkits.codemode.ToolReply {
+                    ok: true,
+                    result_json: "{\"code\":\"precondition_failed\",\"reason\":\"Expected an empty object.\"}",
+                }
+            }
+            let value = onboarding_main_status(scope) catch {
+                error => return host_blood.toolkits.codemode.ToolReply {
+                    ok: false, result_json: "{\"code\":${std.json.encode(onboarding_error_code(error))}}",
+                },
+            }
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value }
+        }
+        if call.name == "onboarding.commit_existing_changes" {
+            let value = dirty_commit_tool(path, scope, call.args_json) catch {
+                error => {
+                    let reason = match error {
+                        .InvalidRequest => "Supply a meaningful commit message of at most 2048 bytes.",
+                        .StaleProposal => "The checkout must contain committable changes, the draft must be clean, and any earlier proposal must be resolved.",
+                        _ => "The Host could not inspect or save the existing changes.",
+                    }
+                    "{\"code\":\"precondition_failed\",\"reason\":${std.json.encode(reason)}}"
+                },
+            }
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value }
         }
         if call.name != "onboarding.ready" {
             return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
@@ -76,6 +128,7 @@ priv fn ready_from_draft(path: str, scope: host_blood.toolkits.codemode.RunScope
     if last.attempt_id != scope.attempt_id || last.status != .Running { fail .StaleAttempt }
     if session.pending_proposal_id.is_some() { fail .StaleProposal }
     let draft = MissionStore.draft(scope.mission_id)? ?? fail Error.CheckoutUnavailable
+    if draft.dirty_proposal.is_some() { fail .StaleProposal }
     let root = Worktree.reopen(draft) ?? fail Error.CheckoutUnavailable
     let proposal = std.Uuid.v4() ?? fail Error.StoreUnavailable
     let review = Review.capture(ReviewKey {

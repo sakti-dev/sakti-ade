@@ -60,6 +60,7 @@ pub layer host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path: str): h
             _ => fail .StoreUnavailable,
         }
         defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(1000))
         let rows = db.query_params(
             "SELECT name, root_path, common_dir FROM projects WHERE project_id = ?",
             [bsqlite.OwnedVal.text(project_id.clone())],

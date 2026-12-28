@@ -311,7 +311,9 @@ pub fn orchestration_status(
                 bsqlite.OwnedVal.text(mission_id.clone()),
             ],
         )?
-        if build_rows.is_empty() { return "{\"error\":\"stale\"}" }
+        if build_rows.is_empty() {
+            return graph_kickoff_status(mut tx, mission_id, build_id)? ?? "{\"error\":\"stale\"}"
+        }
         let build_state = lt_text_cell(build_rows, 0, 1) ?? ""
         let build_error = lt_optional_text(build_rows, 0, 2)
         let graph_state = if build_state == "ready" || build_state.is_empty() { "ready" } else { build_state.clone() }
@@ -837,6 +839,11 @@ priv fn lt_manage_prepare(
     db.transaction_immediate(|mut tx: bsqlite.Database| -> ManageStage {
         let _ = tx.exec(LEADER_COORDINATION_SCHEMA)?
         let slices = lt_slice_rows(mut tx, build_id.clone())?
+        if host_blood.missions.delivery.leader_adjustment_pending(mut tx, build_id.clone()) {
+            return ManageStage.Done {
+                receipt: "{\"error\":\"blocked\",\"reason\":\"leader_adjustment_pending\"}",
+            }
+        }
         let .Some(target) = lt_find_slice(slices.clone(), request.slice_id.clone()) else {
             return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
         }
@@ -1586,6 +1593,11 @@ priv fn lt_complete_prepare(
         )?
         if builds.is_empty() { return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" } }
         let slices = lt_slice_rows(mut tx, build_id.clone())?
+        if host_blood.missions.delivery.leader_adjustment_pending(mut tx, build_id.clone()) {
+            return CompleteStage.Done {
+                receipt: "{\"error\":\"blocked\",\"reason\":\"leader_adjustment_pending\"}",
+            }
+        }
         let .Some(target) = lt_find_slice(slices, request.slice_id.clone()) else {
             return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
         }
@@ -1879,7 +1891,7 @@ pub layer LeaderCoordinationTools(
     build_id: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     std.sys.Clock, std.sys.Fs, host_blood.workers.Checkpoint,
-    host_blood.projects.Store,
+    host_blood.projects.Store, host_blood.projects.onboarding.Review,
     std.sys.Process, std.sys.Env,
 } {
     fn invoke(
@@ -1887,15 +1899,45 @@ pub layer LeaderCoordinationTools(
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if scope.mission_id != mission_id { return lt_refused("stale_leader_turn") }
-        let grant = current_leader_grant(
+        if call.args_json.len() > 65536u64 { return lt_refused("binding_denied") }
+        let capabilities = match leader_turn_capabilities(
             db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
-        ) catch {
-            error => return lt_refused(LiveLeaderError.code(error)),
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return lt_refused(LiveLeaderError.code(error)),
         }
-        if grant.mission_id != mission_id || grant.build_id != build_id {
+        if !build_id.is_empty() && capabilities.build_id != build_id {
             return lt_refused("stale_leader_turn")
         }
         let now = host_blood.projects.onboarding.now_ms()
+        let live_tools: Vec<str> = [
+            "orchestration.status", "worker.message", "work_slice.manage",
+        ]
+        if live_tools.contains(call.name.clone()) {
+            let grant = current_leader_grant(
+                db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+            ) catch {
+                error => return lt_refused(LiveLeaderError.code(error)),
+            }
+            if grant.mission_id != mission_id || grant.build_id != build_id {
+                return lt_refused("stale_leader_turn")
+            }
+        }
+        if !capabilities.tools.contains(call.name.clone()) {
+            if call.name == "worker.list" || call.name == "worker.status" || call.name == "worker.read" {
+                return lt_refused("leader_authority_denied")
+            }
+            return lt_refused("leader_authority_denied")
+        }
+        let terminal = call.name == "orchestration.launch"
+            || call.name == "build.retry_preparation"
+            || call.name == "work_slice.propose_adjustment"
+            || call.name == "work_slice.propose_rework"
+            || call.name == "work_slice.report_scope_hold"
+            || call.name == "verify.request_evidence"
+        if terminal && !leader_terminal_gate_open(db_path.clone(), scope.attempt_id.clone()) {
+            return lt_refused("gate_already_used")
+        }
         match call.name {
             "orchestration.status" => {
                 let value = orchestration_status(db_path.clone(), mission_id.clone(), build_id.clone()) catch {
@@ -1938,6 +1980,107 @@ pub layer LeaderCoordinationTools(
                 ) catch {
                     _ => return lt_refused("leader_state_unavailable"),
                 }
+                lt_ok(value)
+            },
+            "orchestration.launch" => {
+                let value = match orchestration_launch(
+                    db_path.clone(), mission_id.clone(), build_id.clone(),
+                    scope.attempt_id.clone(), call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(code) => return lt_refused(code),
+                }
+                let _ = leader_terminal_gate_mark(
+                    db_path.clone(), scope.attempt_id.clone(),
+                    "orchestration.launch".clone(), now,
+                )
+                lt_ok(value)
+            },
+            "orchestration.freeze" => {
+                let args = std.json.decode<LeaderControlFreezeArgs>(call.args_json) ?? {
+                    return lt_refused("invalid_arguments")
+                }
+                if !capabilities.freeze_step_ids.contains(args.step_id.clone()) {
+                    return lt_refused("invalid_freeze_step")
+                }
+                let value = match orchestration_freeze(
+                    db_path.clone(), mission_id.clone(), call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(code) => return lt_refused(code),
+                }
+                lt_ok(value)
+            },
+            "build.retry_preparation" => {
+                let value = match build_retry_preparation(
+                    db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+                    call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(code) => return lt_refused(code),
+                }
+                let _ = leader_terminal_gate_mark(
+                    db_path.clone(), scope.attempt_id.clone(),
+                    "build.retry_preparation".clone(), now,
+                )
+                lt_ok(value)
+            },
+            "work_slice.propose_adjustment" => {
+                let value = match host_blood.missions.delivery.leader_adjustment_submit(
+                    db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+                    call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(error) => return lt_refused(host_blood.missions.delivery.LeaderAdjustmentError.code(error)),
+                }
+                if !value.starts_with("{\"error\":") {
+                    let _ = leader_terminal_gate_mark(
+                        db_path.clone(), scope.attempt_id.clone(),
+                        "work_slice.propose_adjustment".clone(), now,
+                    )
+                }
+                lt_ok(value)
+            },
+            "work_slice.propose_rework" => {
+                let value = match work_slice_propose_rework(
+                    db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+                    call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(code) => return lt_refused(code),
+                }
+                let _ = leader_terminal_gate_mark(
+                    db_path.clone(), scope.attempt_id.clone(),
+                    "work_slice.propose_rework".clone(), now,
+                )
+                lt_ok(value)
+            },
+            "work_slice.report_scope_hold" => {
+                let value = match work_slice_report_scope_hold(
+                    db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+                    call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(code) => return lt_refused(code),
+                }
+                let _ = leader_terminal_gate_mark(
+                    db_path.clone(), scope.attempt_id.clone(),
+                    "work_slice.report_scope_hold".clone(), now,
+                )
+                lt_ok(value)
+            },
+            "verify.request_evidence" => {
+                let value = match verify_request_evidence(
+                    db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+                    call.args_json, now,
+                ) {
+                    .Ok(value) => value,
+                    .Err(code) => return lt_refused(code),
+                }
+                let _ = leader_terminal_gate_mark(
+                    db_path.clone(), scope.attempt_id.clone(),
+                    "verify.request_evidence".clone(), now,
+                )
                 lt_ok(value)
             },
             _ => lt_refused("unknown_tool"),

@@ -20,6 +20,7 @@ pub struct Input {
     pub target_commit: Option<str> = .None,
     pub target_branch: Option<str> = .None,
     pub review_attempt_id: Option<str> = .None,
+    pub context_db: Option<str> = .None,
     pub specification: str,
     pub diff: host_blood.missions.work_slices.ResultDiff,
     pub check_snapshot: Option<host_blood.missions.specify.VerificationCheckSnapshot> = .None,

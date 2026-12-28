@@ -92,10 +92,11 @@ test "frame: eval frames carry an optional store snapshot and decode old helpers
 }
 
 test "frame: helper frames round-trip through the Host's parser" {
-    let call: str = tool_call_frame(3u64, "onboarding.ready", "{\"summary\":\"s\"}")
+    let call: str = located_tool_call_frame(3u64, "onboarding.ready", "{\"summary\":\"s\"}", .Some(7u32))
     match parse_helper_frame(call)? {
-        .ToolCall { call_id, name, args_json } => {
+        .ToolCall { call_id, name, args_json, source_line } => {
             assert call_id == 3u64
+            assert source_line == .Some(7u32)
             assert name == "onboarding.ready"
             assert args_json == "{\"summary\":\"s\"}"
         }
@@ -103,7 +104,9 @@ test "frame: helper frames round-trip through the Host's parser" {
     }
     let done: str = finished_frame(.TimedOut, "{}")
     match parse_helper_frame(done)? {
-        .Finished { status, result_json, store_delta } => {
+        .Finished { status, result_json, store_delta, console_output, error_line } => {
+            assert console_output.is_none()
+            assert error_line.is_none()
             assert FinishStatus.tag(status) == "timed_out"
             assert result_json == "{}"
             assert store_delta is .None
@@ -115,7 +118,7 @@ test "frame: helper frames round-trip through the Host's parser" {
         delete: ["seed"],
     }))
     match parse_helper_frame(stored)? {
-        .Finished { status, result_json, store_delta } => {
+        .Finished { status, result_json, store_delta, .. } => {
             assert FinishStatus.tag(status) == "completed"
             assert result_json == "1"
             let .Some(delta) = store_delta else { assert false; return }
@@ -130,6 +133,19 @@ test "frame: helper frames round-trip through the Host's parser" {
     let reply: str = tool_result_frame(3u64, ToolReply { ok: true, result_json: "{\"ready\":true}" })
     assert reply.contains("\"call_id\":3")
     assert reply.contains("\"ok\":true")
+}
+
+test "frame: helper diagnostics preserve console text and the source line" {
+    let text = finished_frame_with_diagnostics(
+        .Failed, "{}", .None, .Some("before\nafter"), .Some(7u64),
+    )
+    match parse_helper_frame(text)? {
+        .Finished { console_output, error_line, .. } => {
+            assert console_output == .Some("before\nafter")
+            assert error_line == .Some(7u64)
+        },
+        _ => assert false,
+    }
 }
 
 test "frame: the frame cap is the one the QuickJS helper enforced" {
@@ -157,8 +173,9 @@ test "call: the wire frame the Host wrote carries the catalog name and args" {
         trace.sent
     }
     match parse_helper_frame(sent)? {
-        .ToolCall { call_id, name, args_json } => {
+        .ToolCall { call_id, name, args_json, source_line } => {
             assert call_id == 1u64
+            assert source_line.is_none()
             assert name == "onboarding.ready"
             assert args_json == "{\"summary\":\"s\"}"
         }

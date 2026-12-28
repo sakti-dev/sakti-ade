@@ -463,6 +463,28 @@ test "dispatch: Explore accepts an explicit parent-readable external path" {
     }
 }
 
+test "dispatch: Explore refuses missing external paths and canonical aliases to private data" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { DtHost(cell), std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("dispatch-external-private")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.resolve(temp.path())?
+        let home = std.path.join(root, "home")
+        let secrets = std.path.join(root, "personal")
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(secrets)?
+        std.os.symlink(secrets, std.path.join(home, ".ssh"))?
+        let grant = dt_parent(.ProjectOnboarding, .Onboarding, "turn-1")
+        grant.home_dir = .Some(home.clone())
+        let private_args = "{\"preset\":\"explore\",\"task\":\"Inspect notes\",\"paths\":[${std.json.encode(secrets.clone())}]}"
+        assert dt_fail_is(try prepare_child(grant, private_args, 1u64), .ExternalPathDenied)
+        let missing = std.path.join(root, "absent")
+        let missing_args = "{\"preset\":\"explore\",\"task\":\"Inspect notes\",\"paths\":[${std.json.encode(missing)}]}"
+        assert dt_fail_is(try prepare_child(grant, missing_args, 1u64), .ExternalPathUnavailable)
+    }
+}
+
 test "dispatch: General fake ACP turn uses the parent selection and empty catalog" {
     let cell = dt_cell("normal")
     defer std.sync.Shared.release_mutex(move cell)

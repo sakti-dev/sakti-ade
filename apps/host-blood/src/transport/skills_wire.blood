@@ -240,35 +240,13 @@ pub fn skill_install_wire(route: IrohRoute, text: str) -> Option<str> needs { ho
     .Some(iroh_reply(if outcome.created { 201u16 } else { 200u16 }, outcome.item))
 }
 
-priv fn local_skill_roots() -> Vec<str> needs { std.sys.Env } {
-    let roots: Vec<str> = []
-    let .Some(home) = std.sys.Env.var("HOME") else {
-        return roots
-    }
-    if std.path.is_abs(home.clone()) {
-        let agents = std.path.join(home.clone(), ".agents")
-        let _ = roots.push(agents)
-        let .Some(xdg) = std.sys.Env.var("XDG_CONFIG_HOME") else {
-            let default_config = std.path.join(home, ".config")
-            if std.path.is_abs(default_config.clone()) {
-                let _ = roots.push(std.path.join(default_config, "agents"))
-            }
-            return roots
-        }
-        if std.path.is_abs(xdg.clone()) {
-            let _ = roots.push(std.path.join(xdg, "agents"))
-        }
-    }
-    roots
-}
-
 /// GET /v1/skills/local and PUT /v1/skills/local/{id}.
 pub fn skill_local_wire(route: IrohRoute, text: str) -> Option<str> needs {
     host_blood.skills.SkillInstall, std.sys.Env,
 } {
     if route.path == "/v1/skills/local" {
         if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
-        let roots = local_skill_roots()
+        let roots = host_blood.skills.local_skill_roots()
         let skills = host_blood.skills.SkillInstall.publish_local(roots, "".clone()) catch {
             error => return .Some(install_wire_error(error)),
         }
@@ -287,7 +265,7 @@ pub fn skill_local_wire(route: IrohRoute, text: str) -> Option<str> needs {
         if !hex { return .Some(iroh_error(400, "invalid_request")) }
     }
     let input = std.json.decode<LocalSkillEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
-    let roots = local_skill_roots()
+    let roots = host_blood.skills.local_skill_roots()
     let saved = host_blood.skills.SkillInstall.set_local_enabled(
         id, input.body.enabled, roots,
     ) catch {

@@ -17,6 +17,20 @@ priv fn specify_db() -> Option<str> needs { std.sys.Env } {
 
 priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let path = specify_db() ?? return iroh_error(503, "store_unavailable")
+    if route.path.ends_with("/orchestration/submission") {
+        if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+        let parts = route.path.split("/")
+        if parts.len() != 6u64 || parts[4] != "orchestration" {
+            return iroh_error(404, "unknown_request")
+        }
+        let mission = parts[3].clone()
+        if !host_blood.missions.specify.valid_uuid(mission) { return iroh_error(400, "invalid_request") }
+        let preview = host_blood.missions.specify.read_orchestration_preview(path, mission) catch {
+            host_blood.missions.specify.StoreError.UnknownMission => return iroh_error(404, "unknown_mission"),
+            _ => return iroh_error(503, "store_unavailable"),
+        }
+        return iroh_reply(200, preview)
+    }
     provide { host_blood.missions.specify.Store.Sqlite(path), host_blood.missions.specify.Specify.Live } {
         if route.path.starts_with("/v1/chat-stream/specify/") { return specify_activity_read(route.method, route.path) }
         if route.path.ends_with("/conversation") { return specify_conversation_read(route.method, route.path) }
@@ -63,7 +77,9 @@ priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env,
     }
 }
 
-priv fn specify_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn specify_tick(path: str, recover: bool) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge,
+} {
     if specify_db().is_none() { return 0 }
     let data_dir = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return -1
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return -1

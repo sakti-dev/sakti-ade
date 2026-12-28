@@ -28,7 +28,7 @@ priv fn verify_skill_reply(call: host_blood.toolkits.codemode.ToolCall) -> host_
         host_blood.skills.PackageSource.Fixture(""),
         host_blood.skills.SkillInstall.Sqlite(path),
     } {
-        host_blood.skills.verify_skill_tool(call.name, call.args_json, root, host_blood.skills.verify_skill_roots())
+        host_blood.skills.verify_skill_tool(call.name, call.args_json, root, host_blood.skills.local_skill_roots())
     }
 }
 
@@ -173,6 +173,7 @@ priv layer VerifyReviewEvidenceTools(
 
 priv layer VerifyLiveEvidenceRuntime(
     helper: str,
+    review_id: Option<str>,
     scope: host_blood.toolkits.codemode.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
@@ -192,7 +193,9 @@ priv layer VerifyLiveEvidenceRuntime(
             MultiVerifyEvidenceFence(scope.clone(), pins.clone(), roots.clone()),
             VerifyReviewEvidenceTools(scope.clone(), pins.clone(), roots.clone(), state),
         } {
-            run_verify_script(helper.clone(), script)?
+            let bound = script.clone()
+            bound.context_operation_id = review_id.clone()
+            run_verify_script(helper.clone(), bound)?
         }
     }
 }
@@ -255,7 +258,9 @@ priv layer SingleVerifyEvidenceRuntime(
             SingleVerifyEvidenceFence(path.clone(), input.clone(), pin.clone()),
             VerifyReviewEvidenceTools(scope.clone(), pins, roots, state),
         } {
-            run_verify_script(helper.clone(), script)?
+            let bound = script.clone()
+            bound.context_operation_id = input.review_attempt_id.clone()
+            run_verify_script(helper.clone(), bound)?
         }
     }
 }

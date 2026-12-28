@@ -1151,6 +1151,30 @@ priv fn pf_selection_shape(selection: host_blood.agents.Selection) fails { Propo
     }
 }
 
+/// Validate an explicit Captain decision before it can be staged. The
+/// preparation worker resolves the branch tips again after the turn commits.
+pub fn validate_captain_proposal(path: str, input: ProposalInput) needs {
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+} fails { bsqlite.Error, ProposalWriteError } {
+    pf_input(input)?
+    let project_ids: Vec<str> = []
+    for project in input.projects.view_of() {
+        let root = pf_project_root(path, project.project_id)?
+        if pf_tip(root, project.base_branch)?.is_none() { fail ProposalWriteError.BaseUnavailable }
+        project_ids.push(project.project_id.clone())
+    }
+    if input.brief.explore_worker_ids.is_empty() { return }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    for worker in input.brief.explore_worker_ids.view_of() {
+        let attempt = completed_attempt_in_db(mut db, worker, project_ids) catch {
+            _ => fail ProposalWriteError.StoreUnavailable,
+        }
+        if attempt.is_none() { fail ProposalWriteError.ExploreReportUnavailable }
+    }
+}
+
 priv fn pf_input(input: ProposalInput) fails { ProposalWriteError } {
     let encoded = std.json.encode(input.clone())
     if encoded.len() > PF_INPUT_LIMIT {

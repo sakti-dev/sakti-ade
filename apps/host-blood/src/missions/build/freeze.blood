@@ -1,0 +1,859 @@
+namespace host_blood.missions.build
+
+/// Host-owned Contract Freeze publication for an approved Max Parallel plan.
+///
+/// Rust reference: `apps/host/src/missions/build/freeze.rs`. This port keeps
+/// the same invariants for the Build members recorded in `build_members`: only
+/// the scoped worktree paths are staged through a private index, the candidate
+/// commit object exists before the approved check runs, and the Mission branch
+/// moves only after that check passed on the exact candidate.
+pub const FREEZE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_leader_freeze_checks (
+    build_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    check_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS blood_leader_freeze_receipts (
+    build_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, step_id)
+);
+"""
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FreezeCheckReceipt {
+    pub script: str,
+    @std.Json(omit_empty)
+    pub script_sha256: Option<str> = .None,
+    pub checked_commit: str,
+    pub exit_code: i32,
+    pub output_sha256: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FreezeReceipt {
+    pub step_id: str,
+    pub project_id: str,
+    pub base_commit: str,
+    pub commit: str,
+    pub paths: Vec<str>,
+    pub check: FreezeCheckReceipt,
+}
+
+@derive(std.Json)
+priv struct FreezeLocation {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+@derive(std.Json)
+priv struct FreezeMember {
+    pub build_id: str,
+    pub project_id: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub location: FreezeLocation,
+    pub path: str,
+    pub directory_id: str,
+}
+
+@derive(std.Json)
+priv struct FreezeReviewed {
+    pub specify_commits: Map<str, str> = Map.new(),
+}
+
+priv fn fz_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    !rows.is_empty()
+}
+
+priv fn fz_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn fz_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn fz_full_oid(value: str) -> bool {
+    if value.len() != 40u64 && value.len() != 64u64 { return false }
+    for byte in std.bytes.of_str(value).view_of() {
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv fn fz_portable(path: str) -> bool {
+    if path.is_empty() || path.len() > 1024u64 || path.contains("\0") || path.contains("\\") {
+        return false
+    }
+    if path.starts_with("/") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        if part == ".git" || part == ".GIT" { return false }
+    }
+    true
+}
+
+priv fn fz_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, "git")
+        let resolved = std.path.resolve(candidate) ?? continue
+        let stat = std.sys.Fs.lstat(resolved) ?? continue
+        if stat.kind is .File { return .Some(resolved) }
+    }
+    .None
+}
+
+priv fn fz_git_args(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+}
+
+priv fn fz_git_env(extra: Vec<str>) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("PATH=/dev/null")
+    env.push("LC_ALL=C")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env.push("GIT_AUTHOR_NAME=Sakti")
+    env.push("GIT_COMMITTER_NAME=Sakti")
+    env.push("GIT_AUTHOR_EMAIL=sakti@localhost")
+    env.push("GIT_COMMITTER_EMAIL=sakti@localhost")
+    env.push("GIT_AUTHOR_DATE=@1000000000 +0000")
+    env.push("GIT_COMMITTER_DATE=@1000000000 +0000")
+    for item in extra.view_of() { env.push(item.clone()) }
+    env
+}
+
+priv fn fz_git(where: str, args: Vec<str>, extra_env: Vec<str>, limit: u64) -> Option<(i64, Vec<u8>)> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(program) = fz_git_program() else { return .None }
+    let cmd = std.sys.command(program)
+    fz_git_args(mut cmd)
+    std.sys.in_dir(mut cmd, where)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
+    cmd.env = .Some(fz_git_env(extra_env))
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let code: i64 = match out.status {
+        .Code { code } => code.to_i64(),
+        _ => -1i64,
+    }
+    .Some((code, out.stdout.clone()))
+}
+
+priv fn fz_git_ok(where: str, args: Vec<str>, extra_env: Vec<str>) -> Option<Vec<u8>> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some((code, out)) = fz_git(where, args, extra_env, 1024u64 * 1024u64) else { return .None }
+    if code != 0i64 { return .None }
+    .Some(out)
+}
+
+priv fn fz_git_line(where: str, args: Vec<str>) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(out) = fz_git_ok(where, args, []) else { return .None }
+    if out.len() == 0 || out[out.len() - 1] != 10u8 { return .None }
+    for index in 0..out.len() - 1 {
+        if out[index] == 10u8 || out[index] == 0u8 { return .None }
+    }
+    let text = std.text.from_utf8(out) ?? return .None
+    if text.len() == 0 { return .None }
+    .Some(text[0..text.len() - 1].clone())
+}
+
+priv fn fz_split_nul(raw: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = std.text.from_utf8(raw) ?? return out
+    for part in text.split("\0") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn fz_selection(mut db: bsqlite.Database, mission_id: str) -> Option<(str, u64, host_blood.missions.specify.OrchestrationModes)> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    if !fz_table_exists(mut db, "orchestration_approvals") || !fz_table_exists(mut db, "orchestration_submissions") {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT a.submission_id,a.revision,a.mode,s.payload
+         FROM orchestration_approvals a
+         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+         WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() { return .None }
+    let submission_id = fz_text(rows, 0, 0) ?? return .None
+    let revision = fz_u64(rows, 0, 1) ?? return .None
+    let mode = fz_text(rows, 0, 2) ?? return .None
+    let payload = fz_text(rows, 0, 3) ?? return .None
+    let submission = match try std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(payload) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if submission.submission_id != submission_id || submission.revision.to_u64() != revision {
+        return .None
+    }
+    .Some((mode, revision, submission.modes))
+}
+
+priv fn fz_selection_at(
+    path: str, mission_id: str,
+) -> Option<(str, u64, host_blood.missions.specify.OrchestrationModes)> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return .None
+    defer bsqlite.Database.close(move db)
+    fz_selection(mut db, mission_id) catch { _ => .None }
+}
+
+priv fn fz_freeze_step(
+    modes: host_blood.missions.specify.OrchestrationModes,
+    mode: str,
+    step_id: str,
+) -> Option<str> {
+    if mode != "max" { return .None }
+    for step in modes.max.steps.view_of() {
+        match step {
+            .ContractFreeze { id, project_id, .. } => {
+                if id.clone() == step_id { return .Some(project_id.clone()) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn fz_freeze_steps(
+    modes: host_blood.missions.specify.OrchestrationModes,
+    mode: str,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if mode != "max" { return out }
+    for step in modes.max.steps.view_of() {
+        match step {
+            .ContractFreeze { id, project_id, .. } => out.push((id.clone(), project_id.clone())),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn fz_member(mut db: bsqlite.Database, mission_id: str, revision: u64, project_id: str) -> Option<FreezeMember> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    if !fz_table_exists(mut db, "build_members") { return .None }
+    let rows = db.query_params(
+        "SELECT b.build_id,m.project_id,m.base_commit,m.branch,m.location,m.path,m.directory_id
+         FROM build_members m JOIN build_authorizations b USING(build_id)
+         WHERE b.mission_id=? AND b.revision=? AND b.state='ready'
+           AND m.project_id=? AND m.state='ready'",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.text(project_id),
+        ],
+    )?
+    if rows.is_empty() { return .None }
+    let build_id = fz_text(rows, 0, 0) ?? return .None
+    let project = fz_text(rows, 0, 1) ?? return .None
+    let base_commit = fz_text(rows, 0, 2) ?? return .None
+    let branch = fz_text(rows, 0, 3) ?? return .None
+    let location_raw = fz_text(rows, 0, 4) ?? return .None
+    let path = fz_text(rows, 0, 5) ?? return .None
+    let directory_id = fz_text(rows, 0, 6) ?? return .None
+    let location = match try std.json.decode<FreezeLocation>(location_raw) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if !fz_full_oid(base_commit.clone()) || directory_id.is_empty() || !std.path.is_abs(path.clone()) {
+        return .None
+    }
+    .Some(FreezeMember {
+        build_id: build_id,
+        project_id: project,
+        base_commit: base_commit,
+        branch: branch,
+        location: location,
+        path: path,
+        directory_id: directory_id,
+    })
+}
+
+priv fn fz_prepared(mut db: bsqlite.Database, member: FreezeMember) -> str needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT payload FROM build_operations WHERE build_id=? AND kind='approve' LIMIT 1",
+        [bsqlite.OwnedVal.text(member.build_id.clone())],
+    )?
+    if rows.is_empty() { return member.base_commit.clone() }
+    let raw = fz_text(rows, 0, 0) ?? return member.base_commit.clone()
+    let reviewed = match try std.json.decode<FreezeReviewed>(raw) {
+        .Ok(value) => value,
+        .Err(_) => return member.base_commit.clone(),
+    }
+    match reviewed.specify_commits.lookup(member.project_id.clone()) {
+        .Some(pinned) => if fz_full_oid(pinned.clone()) { pinned.clone() } else { member.base_commit.clone() },
+        .None => member.base_commit.clone(),
+    }
+}
+
+priv fn fz_approved_check(
+    db_path: str,
+    member: FreezeMember,
+    mission_id: str,
+    revision: u64,
+) -> Result<(host_blood.missions.specify.VerificationCheck, Option<host_blood.missions.specify.VerificationCheckSnapshot>, str), str> needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? return .Err("contract_freeze_invalid".clone())
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT specification FROM build_authorizations WHERE build_id=?",
+        [bsqlite.OwnedVal.text(member.build_id.clone())],
+    ) ?? return .Err("contract_freeze_invalid".clone())
+    if rows.is_empty() { return .Err("contract_freeze_invalid".clone()) }
+    let raw = fz_text(rows, 0, 0) ?? return .Err("contract_freeze_invalid".clone())
+    let .Some(check) = host_blood.missions.build.specification_verification_check(raw.clone()) else {
+        return .Err("contract_freeze_check_required".clone())
+    }
+    if !host_blood.missions.specify.valid_verification_check(check.clone()) {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let snapshot = host_blood.missions.build.approved_check_snapshot(
+        db_path, member.build_id.clone(), mission_id, revision, member.project_id.clone(), raw.clone(),
+    )
+    if check.source != "pinned_base" && check.source != "" && snapshot is .None {
+        return .Err("contract_freeze_check_snapshot_missing".clone())
+    }
+    .Ok((check, snapshot, raw))
+}
+
+priv fn fz_check_matches(
+    receipt: FreezeCheckReceipt,
+    check: host_blood.missions.specify.VerificationCheck,
+    snapshot: Option<host_blood.missions.specify.VerificationCheckSnapshot>,
+    commit: str,
+) -> bool {
+    if receipt.exit_code != 0i32 || receipt.script != check.script || receipt.checked_commit != commit {
+        return false
+    }
+    let expected_sha: Option<str> = match snapshot {
+        .Some(value) => .Some(value.sha256.clone()),
+        .None => .None,
+    }
+    receipt.script_sha256 == expected_sha
+}
+
+priv fn fz_stored_check(
+    mut db: bsqlite.Database, build_id: str, step_id: str,
+) -> Option<FreezeCheckReceipt> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !fz_table_exists(mut db, "blood_leader_freeze_checks") { return .None }
+    let rows = db.query_params(
+        "SELECT check_json FROM blood_leader_freeze_checks WHERE build_id=? AND step_id=?",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(step_id),
+        ],
+    )?
+    if rows.is_empty() { return .None }
+    let raw = fz_text(rows, 0, 0) ?? return .None
+    match try std.json.decode<FreezeCheckReceipt>(raw) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn fz_record_check(
+    mut db: bsqlite.Database,
+    build_id: str,
+    step_id: str,
+    check: FreezeCheckReceipt,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(FREEZE_SCHEMA)?
+    let raw = std.json.encode(check)
+    let _ = db.exec_params(
+        "INSERT INTO blood_leader_freeze_checks(build_id,step_id,check_json,created_ms)
+         VALUES(?,?,?,?) ON CONFLICT(build_id,step_id) DO UPDATE SET
+         check_json=excluded.check_json,created_ms=excluded.created_ms",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(step_id),
+            bsqlite.OwnedVal.text(raw),
+            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+        ],
+    )?
+    ()
+}
+
+priv fn fz_record_receipt(
+    mut db: bsqlite.Database,
+    build_id: str,
+    receipt: FreezeReceipt,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(FREEZE_SCHEMA)?
+    let raw = std.json.encode(receipt)
+    let _ = db.exec_params(
+        "INSERT INTO blood_leader_freeze_receipts(build_id,step_id,receipt_json,created_ms)
+         VALUES(?,?,?,?) ON CONFLICT(build_id,step_id) DO UPDATE SET
+         receipt_json=excluded.receipt_json,created_ms=excluded.created_ms",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(receipt.step_id),
+            bsqlite.OwnedVal.text(raw),
+            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+        ],
+    )?
+    ()
+}
+
+priv fn fz_verify_identity(member: FreezeMember) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let path = std.path.resolve(member.path.clone()) ?? return false
+    if path != member.path { return false }
+    let stat = std.sys.Fs.lstat(path.clone()) ?? return false
+    if stat.kind != .Dir { return false }
+    if "${stat.dev}:${stat.inode}" != member.directory_id { return false }
+    let root = std.path.resolve(member.location.root.clone()) ?? return false
+    if root != member.location.root { return false }
+    let root_stat = std.sys.Fs.lstat(root) ?? return false
+    if root_stat.kind != .Dir || "${root_stat.dev}:${root_stat.inode}" != member.location.root_id { return false }
+    let common = std.path.resolve(member.location.common.clone()) ?? return false
+    if common != member.location.common { return false }
+    let common_stat = std.sys.Fs.lstat(common.clone()) ?? return false
+    if common_stat.kind != .Dir || "${common_stat.dev}:${common_stat.inode}" != member.location.common_id { return false }
+    let .Some(admin) = fz_git_line(path.clone(), ["rev-parse", "--path-format=absolute", "--git-dir"]) else {
+        return false
+    }
+    let parent = std.path.parent(admin.clone()) catch { _ => return false }
+    let worktrees = std.path.join(common.clone(), "worktrees")
+    parent == worktrees
+}
+
+priv fn fz_dedicated(member: FreezeMember, base: str) -> Result<(str, Vec<str>), str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    if !fz_verify_identity(member.clone()) { return .Err("contract_freeze_invalid".clone()) }
+    let branch_ref = "refs/heads/${member.branch}"
+    let .Some(tip) = fz_git_line(member.location.root.clone(), ["rev-parse", "--verify", "--quiet", branch_ref]) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    if tip == base { return .Err("contract_freeze_pending".clone()) }
+    let range = "${base}..${tip}"
+    let .Some(count) = fz_git_line(member.location.root.clone(), ["rev-list", "--count", range.clone()]) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let .Some(merges) = fz_git_line(member.location.root.clone(), ["rev-list", "--merges", "--count", range.clone()]) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    if count != "1" || merges != "0" { return .Err("contract_freeze_invalid".clone()) }
+    let .Some(parent) = fz_git_line(member.location.root.clone(), ["rev-parse", "--verify", "${tip}^"]) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    if parent != base { return .Err("contract_freeze_invalid".clone()) }
+    let .Some(raw) = fz_git_ok(
+        member.location.root.clone(),
+        ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", base.clone(), tip.clone()],
+        [],
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let paths = fz_split_nul(raw)
+    let span = 0u64
+    if paths.is_empty() || paths.len() > 128u64 { return .Err("contract_freeze_invalid".clone()) }
+    for path in paths.view_of() {
+        if !fz_portable(path.clone()) { return .Err("contract_freeze_invalid".clone()) }
+        span += path.len()
+        if span > 16384u64 { return .Err("contract_freeze_invalid".clone()) }
+    }
+    // The worktree must be clean and on this branch.
+    let .Some(status) = fz_git_ok(
+        member.path.clone(),
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+        [],
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    if !status.is_empty() { return .Err("contract_freeze_invalid".clone()) }
+    .Ok((tip, paths))
+}
+
+priv fn fz_touched(member: FreezeMember) -> Option<Vec<str>> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(diff) = fz_git_ok(
+        member.path.clone(),
+        ["diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
+        [],
+    ) else { return .None }
+    let .Some(untracked) = fz_git_ok(
+        member.path.clone(),
+        ["ls-files", "-o", "--exclude-standard", "-z"],
+        [],
+    ) else { return .None }
+    let out: Vec<str> = []
+    for path in fz_split_nul(diff) {
+        if !out.contains(path.clone()) { out.push(path.clone()) }
+    }
+    for path in fz_split_nul(untracked) {
+        if !out.contains(path.clone()) { out.push(path.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn fz_scratch(member: FreezeMember) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let dir = std.path.join(base, "sakti-contract-freeze-${pid}-${now}")
+    let made = try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 0o700)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made { return .None }
+    .Some(dir)
+}
+
+priv fn fz_stage(
+    member: FreezeMember,
+    index: str,
+    base: str,
+    paths: Vec<str>,
+) -> Result<(str, Vec<str>), str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let env: Vec<str> = ["GIT_INDEX_FILE=${index}".clone()]
+    if fz_git_ok(member.path.clone(), ["read-tree", base.clone()], env.clone()).is_none() {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let add_args: Vec<str> = ["add", "-A", "--"]
+    for path in paths.view_of() { add_args.push(path.clone()) }
+    if fz_git_ok(member.path.clone(), add_args, env.clone()).is_none() {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let .Some(tree_raw) = fz_git_ok(member.path.clone(), ["write-tree"], env.clone()) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let tree = std.text.from_utf8(tree_raw) ?? return .Err("contract_freeze_invalid".clone())
+    let tree = if tree.ends_with("\n") { tree[0..tree.len() - 1].clone() } else { tree }
+    if !fz_full_oid(tree.clone()) { return .Err("contract_freeze_invalid".clone()) }
+    let .Some(diff_raw) = fz_git_ok(
+        member.path.clone(),
+        ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", base.clone(), "--"],
+        env.clone(),
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let changed = fz_split_nul(diff_raw)
+    if changed.is_empty() { return .Err("contract_freeze_pending".clone()) }
+    let scoped: Vec<str> = []
+    for path in paths.view_of() { scoped.push(path.clone()) }
+    for path in changed.view_of() {
+        if !scoped.contains(path.clone()) { return .Err("contract_freeze_invalid".clone()) }
+    }
+    .Ok((tree, changed))
+}
+
+/// Publish one approved Contract Freeze step. Returns the JSON receipt.
+pub fn publish_freeze(
+    db_path: str,
+    mission_id: str,
+    step_id: str,
+    paths: Vec<str>,
+    ts_ms: u64,
+) -> Result<str, str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    host_blood.projects.onboarding.Review,
+} {
+    let .Some((mode, revision, modes)) = fz_selection_at(db_path.clone(), mission_id.clone()) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let .Some(project_id) = fz_freeze_step(modes.clone(), mode.clone(), step_id.clone()) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    // Scope validation.
+    if paths.is_empty() || paths.len() > 128u64 { return .Err("contract_freeze_invalid".clone()) }
+    let scoped: Vec<str> = []
+    let span = 0u64
+    for path in paths.view_of() {
+        if !fz_portable(path.clone()) || scoped.contains(path.clone()) {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        span += path.len()
+        if span > 16384u64 { return .Err("contract_freeze_invalid".clone()) }
+        scoped.push(path.clone())
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), true) ?? return .Err("leader_state_unavailable".clone())
+    defer bsqlite.Database.close(move db)
+    let found_member = fz_member(mut db, mission_id.clone(), revision, project_id.clone()) catch { _ => .None }
+    let .Some(member) = found_member else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let base = fz_prepared(mut db, member.clone()) catch { _ => member.base_commit.clone() }
+    let (approved, snapshot, specification) = match fz_approved_check(
+        db_path.clone(), member.clone(), mission_id.clone(), revision,
+    ) {
+        .Ok(value) => value,
+        .Err(code) => return .Err(code),
+    }
+    let branch_ref = "refs/heads/${member.branch}"
+    let .Some(tip) = fz_git_line(member.location.root.clone(), ["rev-parse", "--verify", "--quiet", branch_ref.clone()]) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    if tip != base {
+        let .Ok((commit, changed)) = fz_dedicated(member.clone(), base.clone()) else {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        let stored = fz_stored_check(mut db, member.build_id.clone(), step_id.clone()) catch { _ => .None }
+        let .Some(check) = stored else {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        if commit != tip || !fz_check_matches(check.clone(), approved.clone(), snapshot.clone(), commit.clone()) {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        let receipt = FreezeReceipt {
+            step_id: step_id.clone(),
+            project_id: project_id,
+            base_commit: base,
+            commit: commit,
+            paths: changed,
+            check: check,
+        };
+        let _ = fz_record_receipt(mut db, member.build_id.clone(), receipt.clone(), ts_ms) catch {
+            _ => return .Err("leader_state_unavailable".clone()),
+        }
+        return .Ok(std.json.encode(receipt))
+    }
+    if !fz_verify_identity(member.clone()) { return .Err("contract_freeze_invalid".clone()) }
+    let .Some(touched) = fz_touched(member.clone()) else { return .Err("contract_freeze_invalid".clone()) }
+    if touched.is_empty() { return .Err("contract_freeze_pending".clone()) }
+    for path in touched.view_of() {
+        if !scoped.contains(path.clone()) { return .Err("contract_freeze_invalid".clone()) }
+    }
+    let .Some(scratch) = fz_scratch(member.clone()) else { return .Err("contract_freeze_invalid".clone()) }
+    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    let index = std.path.join(scratch.clone(), "candidate")
+    let .Ok((tree, changed_unused)) = fz_stage(member.clone(), index.clone(), base.clone(), scoped.clone()) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let _ = changed_unused
+    let .Some(commit_raw) = fz_git_ok(
+        member.path.clone(),
+        ["-c", "commit.gpgSign=false", "commit-tree", tree.clone(), "-p", base.clone(), "-m", "Contract Freeze: checked shared contracts"],
+        ["GIT_INDEX_FILE=${index}".clone()],
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let commit_text = std.text.from_utf8(commit_raw) ?? return .Err("contract_freeze_invalid".clone())
+    let commit = if commit_text.ends_with("\n") { commit_text[0..commit_text.len() - 1].clone() } else { commit_text }
+    if !fz_full_oid(commit.clone()) { return .Err("contract_freeze_invalid".clone()) }
+    // Run the Host-approved check against the unpublished candidate object.
+    let check_input = host_blood.missions.verify.Input {
+        build: host_blood.missions.build.Authorization {
+            mission_id: mission_id.clone(),
+            build_id: member.build_id.clone(),
+            revision: revision,
+            deliverable: host_blood.missions.specify.Deliverable {
+                id: step_id.clone(),
+                title: step_id.clone(),
+                project_id: member.project_id.clone(),
+                r#requires: [],
+                reference_ids: [],
+            },
+            base_commit: member.base_commit.clone(),
+        },
+        published: host_blood.missions.integration.Published {
+            commit: commit.clone(),
+            checkout: member.location.root.clone(),
+        },
+        specification: specification.clone(),
+        diff: host_blood.missions.work_slices.ResultDiff { paths: [], patch: "" },
+        check_snapshot: snapshot.clone(),
+    }
+    let output_sha = match host_blood.missions.verify.check_approved_hashed(check_input) {
+        .Ok(digest) => digest,
+        .Err(code) => {
+            let mapped = match code {
+                "verification_check_unavailable" => "contract_freeze_check_unavailable".clone(),
+                "verification_check_timeout" => "contract_freeze_check_timeout".clone(),
+                "verification_check_failed" => "contract_freeze_check_failed".clone(),
+                _ => "contract_freeze_invalid".clone(),
+            }
+            return .Err(mapped)
+        },
+    }
+    let script_sha: Option<str> = match snapshot.clone() {
+        .Some(value) => .Some(value.sha256.clone()),
+        .None => .None,
+    }
+    let check = FreezeCheckReceipt {
+        script: approved.script.clone(),
+        script_sha256: script_sha,
+        checked_commit: commit.clone(),
+        exit_code: 0i32,
+        output_sha256: output_sha,
+    }
+    if !fz_check_matches(check.clone(), approved.clone(), snapshot.clone(), commit.clone()) {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let _ = fz_record_check(mut db, member.build_id.clone(), step_id.clone(), check.clone(), ts_ms) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    // Move the Mission branch only after the check proof was saved.
+    if fz_git_ok(
+        member.location.root.clone(),
+        ["update-ref", "--no-deref", branch_ref.clone(), commit.clone(), base.clone()],
+        [],
+    ).is_none() {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    // Publish the exact private index into the worktree Git directory so the
+    // branch, index and worktree agree after the ref move.
+    let .Some(admin_index) = fz_git_line(
+        member.path.clone(),
+        ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let _ = std.sys.Fs.rename(index, admin_index) catch { _ => return .Err("contract_freeze_invalid".clone()) }
+    let .Some(status) = fz_git_ok(
+        member.path.clone(),
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+        [],
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    if !status.is_empty() { return .Err("contract_freeze_invalid".clone()) }
+    let .Some(raw_paths) = fz_git_ok(
+        member.location.root.clone(),
+        ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", base.clone(), commit.clone()],
+        [],
+    ) else {
+        return .Err("contract_freeze_invalid".clone())
+    }
+    let changed = fz_split_nul(raw_paths)
+    let receipt = FreezeReceipt {
+        step_id: step_id.clone(),
+        project_id: project_id,
+        base_commit: base,
+        commit: commit,
+        paths: changed,
+        check: check,
+    };
+    let _ = fz_record_receipt(mut db, member.build_id.clone(), receipt.clone(), ts_ms) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    return .Ok(std.json.encode(receipt))
+}
+
+/// Verify every freeze step of the approved Max plan and return its checked
+/// receipts. Used by `orchestration.launch` before accepting the launch.
+pub fn checked_freeze_receipts(
+    db_path: str,
+    mission_id: str,
+) -> Result<Vec<FreezeReceipt>, str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let .Some((mode, revision, modes)) = fz_selection_at(db_path.clone(), mission_id.clone()) else {
+        return .Ok([])
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) ?? return .Err("orchestration_invalid".clone())
+    defer bsqlite.Database.close(move db)
+    if mode != "max" { return .Ok([]) }
+    let steps = fz_freeze_steps(modes.clone(), mode.clone())
+    if steps.is_empty() { return .Err("contract_freeze_invalid".clone()) }
+    let receipts: Vec<FreezeReceipt> = []
+    let projects: Vec<str> = []
+    for step_index in 0..steps.len() {
+        let step_id = steps[step_index].0.clone()
+        let project_id = steps[step_index].1.clone()
+        if projects.contains(project_id.clone()) { return .Err("contract_freeze_invalid".clone()) }
+        projects.push(project_id.clone())
+        let found_member = fz_member(mut db, mission_id.clone(), revision, project_id.clone()) catch { _ => .None }
+        let .Some(member) = found_member else {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        let base = fz_prepared(mut db, member.clone()) catch { _ => member.base_commit.clone() }
+        let (commit, paths) = match fz_dedicated(member.clone(), base.clone()) {
+            .Ok(value) => value,
+            .Err(code) => return .Err(code),
+        }
+        let stored = fz_stored_check(mut db, member.build_id.clone(), step_id.clone()) catch { _ => .None }
+        let .Some(check) = stored else {
+            return .Err("contract_freeze_pending".clone())
+        }
+        let (approved, snapshot, spec_unused) = match fz_approved_check(
+            db_path.clone(), member.clone(), mission_id.clone(), revision,
+        ) {
+            .Ok(value) => value,
+            .Err(code) => return .Err(code),
+        }
+        let _ = spec_unused
+        if !fz_check_matches(check.clone(), approved, snapshot, commit.clone()) {
+            return .Err("contract_freeze_invalid".clone())
+        }
+        receipts.push(FreezeReceipt {
+            step_id: step_id.clone(),
+            project_id: project_id.clone(),
+            base_commit: base,
+            commit: commit,
+            paths: paths,
+            check: check,
+        })
+    }
+    .Ok(receipts)
+}

@@ -363,6 +363,7 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
     let scope = vc_scope(VC_BUILD.clone())
     let verdict = provide {
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
         VcAdapter(cell),
         host_blood.agents.Granted,
         VcRuntime,
@@ -440,6 +441,7 @@ test "verify codedb: multi reviewer advertises scan-only grant without CodeDB" {
     let scope = vc_scope(VC_BUILD.clone())
     let verdict = provide {
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
         VcAdapter(cell),
         host_blood.agents.Granted,
         VcRuntime,

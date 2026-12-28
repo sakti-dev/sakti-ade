@@ -16,6 +16,7 @@ priv struct GateState {
     pub tool: str = "",
     pub path: str = "",
     pub args_json: str = "",
+    pub source_line: Option<u32> = .None,
     pub mission_id: str = "",
     pub attempt_id: str = "",
     pub project_id: str = "",
@@ -91,6 +92,7 @@ priv layer FakeGate(cell: view std.sync.Shared<std.sync.Mutex<GateState>>): Perm
             state.tool = action.tool.clone()
             state.path = action.path.clone()
             state.args_json = action.args_json.clone()
+            state.source_line = action.source_line
             state.mission_id = run.mission_id.clone()
             state.attempt_id = run.attempt_id.clone()
             state.project_id = run.project_id.clone()
@@ -298,7 +300,7 @@ test "reads are allowed in every mode and reach the downstream tool" {
 test "unsupported tools never reach the gate or the downstream tool" {
     let run = run_with(.FullAccess)
     let scope = scope_for(run)
-    let names = ["bash", "script.manage", "workspace.delete", ""]
+    let names = ["workspace.delete", ""]
     for name in names {
         let gate = gate_cell()
         let sink = sink_cell()
@@ -319,6 +321,42 @@ test "unsupported tools never reach the gate or the downstream tool" {
             assert opened(gate) == 0u64
             assert consumed(gate) == 0u64
         }
+    }
+}
+
+test "Restricted Worker script approval binds the exact action and Project" {
+    let run = run_with(.AcceptEdits)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let foreign = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64, name: "script.manage", args_json: r#"{"action":"run","script_id":"other:test"}"#,
+        }
+        let refused = invoke_guarded(run, HostPermission.New { permission_id: "script" }, scope, foreign)
+        assert refused.result_json == r#"{"code":"invalid_request"}"#
+        assert opened(gate) == 0u64 && calls(sink) == 0u64
+        let call = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64, name: "script.manage", args_json: r#"{"action":"run","script_id":"project:test"}"#,
+            source_line: .Some(7u32),
+        }
+        let pending = invoke_guarded(run, HostPermission.New { permission_id: "script" }, scope, call)
+        assert !pending.ok && pending.result_json.contains("approval_required")
+        assert opened(gate) == 1u64 && calls(sink) == 0u64
+        assert std.sync.Shared.with_mutex(gate) { state => state.source_line } == .Some(7u32)
+        let changed = call.clone()
+        changed.args_json = r#"{"action":"restart","script_id":"project:test"}"#
+        assert !invoke_guarded(run, HostPermission.Existing { permission_id: "script" }, scope, changed).ok
+        assert calls(sink) == 0u64
+        let same = call.clone()
+        same.args_json = r#"{"script_id":"project:test","action":"run"}"#
+        assert invoke_guarded(run, HostPermission.Existing { permission_id: "script" }, scope, same).ok
+        assert !invoke_guarded(run, HostPermission.Existing { permission_id: "script" }, scope, call).ok
+        assert calls(sink) == 1u64
     }
 }
 

@@ -80,6 +80,96 @@ priv layer RestrictedWorkspaceTools(run: host_blood.workers.PermissionRun): host
     }
 }
 
+priv layer RestrictedSkillTools(
+    run: host_blood.workers.PermissionRun,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.skills.Registry,
+    host_blood.skills.SkillInstall,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "skill.read" | "skill.list" | "read_skill" => host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Worker,
+                [run.project_id.clone()],
+            ),
+            _ => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call),
+        }
+    }
+}
+
+priv layer RestrictedGitAccess(
+    run: host_blood.workers.PermissionRun,
+): host_blood.toolkits.workspace.GitAccess needs {
+    host_blood.toolkits.workspace.Access, host_blood.workers.PermissionGate,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+    ) -> host_blood.toolkits.workspace.EvidenceGrant fails { host_blood.toolkits.workspace.Error } {
+        let mount = restricted_evidence_mount(run, scope, project_id)?
+        host_blood.toolkits.workspace.EvidenceGrant { mount }
+    }
+}
+
+priv layer RestrictedCodeDbAccess(
+    run: host_blood.workers.PermissionRun,
+): host_blood.toolkits.codemode.CodeDbAccess needs {
+    host_blood.toolkits.workspace.Access, host_blood.workers.PermissionGate,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        let mount = restricted_evidence_mount(run, scope, project_id) catch {
+            host_blood.toolkits.workspace.Error.StaleAttempt => fail .StaleAttempt,
+            host_blood.toolkits.workspace.Error.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.Error.Unavailable => fail .Unavailable,
+            _ => fail .Forbidden,
+        }
+        host_blood.toolkits.codemode.CodeDbGrant { mount }
+    }
+}
+
+priv fn restricted_evidence_mount(
+    run: host_blood.workers.PermissionRun, scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+) -> host_blood.toolkits.workspace.Mount needs {
+    host_blood.toolkits.workspace.Access, host_blood.workers.PermissionGate,
+} fails { host_blood.toolkits.workspace.Error } {
+    if run.attempt_id != scope.attempt_id || run.mission_id != scope.mission_id {
+        fail .StaleAttempt
+    }
+    if project_id != run.project_id { fail .UnknownProject }
+    let live = host_blood.workers.PermissionGate.live(run) ?? fail .Unavailable
+    if !live { fail .StaleAttempt }
+    let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id)?
+    host_blood.toolkits.workspace.Mount {
+        project_id: mount.project_id, worktree_root: mount.worktree_root, can_write: false,
+    }
+}
+
+priv layer RestrictedEvidenceTools: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.workspace.GitEvidence,
+    host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
+    std.sys.Fs,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
+            return host_blood.toolkits.codemode.tool(scope, call)
+        }
+        if host_blood.toolkits.workspace.canonical_git_tool(call.name).is_some() {
+            return provide { host_blood.toolkits.workspace.GitEvidenceTools } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            }
+        }
+        host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+    }
+}
+
 priv layer RestrictedPermissionTools(db_path: str, run: host_blood.workers.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.workspace.Access,
@@ -103,6 +193,7 @@ priv layer RestrictedPermissionTools(db_path: str, run: host_blood.workers.Permi
 
 priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.missions.delivery.PermissionMode, selection: host_blood.agents.Selection, required: str) -> host_blood.missions.work_slices.Outcome needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge,
     host_blood.missions.delivery.Scheduler,
 } {
     let .Some(provider) = restricted_provider_config() else { return .Failed { code: "unsupported_permission_mode" } }
@@ -128,9 +219,17 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     tools.push("edit")
     tools.push("write")
     tools.push("bash")
+    tools.push("script.manage")
+    tools.push("skill.read")
+    tools.push("skill.list")
+    tools.push("read_skill")
+    for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
+    if host_blood.toolkits.codemode.scanner_from_env().is_some() {
+        for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
+    }
     if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
     let coordination = coordination_run_for_claim(claim.clone())
-    let (outcome, frozen) = provide {
+    let (outcome, frozen, cleanup_ok) = provide {
         host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
         host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
@@ -138,24 +237,44 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         host_blood.harnesses.providers.vibe.Vibe(launch.program, launch.arguments, launch.session_cwd),
         host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host, host_blood.toolkits.workspace.ProjectNames.Host,
+        WorkerToolkitAuthority(db_path, claim.clone(), mode), WorkerScriptWorkspace,
+        host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(db_path),
+        host_blood.toolkits.workspace.WorkspaceRead.Git,
+        host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
+        host_blood.toolkits.scripts.ScriptProcess.Scoped,
+        host_blood.toolkits.scripts.ScriptRuns.Sqlite(db_path),
         host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
-        RestrictedWorkspaceTools(run.clone()), RestrictedPermissionTools(db_path.clone(), run.clone()),
+        host_blood.skills.Registry.Sqlite(db_path.clone()),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(db_path.clone()),
+        RestrictedWorkspaceTools(run.clone()), WorkerScriptTools, RestrictedSkillTools(run.clone()),
+        RestrictedPermissionTools(db_path.clone(), run.clone()),
+        RestrictedGitAccess(run.clone()), host_blood.toolkits.workspace.GitEvidence.Host,
+        RestrictedCodeDbAccess(run.clone()),
+        host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_dir.clone()),
+        RestrictedEvidenceTools,
+        WorkerExternalReads(db_path, data_dir),
         host_blood.workers.Checkpoint.Host(db_path.clone()),
         WorkerCoordinationDispatcher(db_path.clone(), coordination.clone()),
         MultiWorkerCancellation(db_path.clone(), claim.clone()),
-        RestrictedCodeModeRuntime(helper, db_path.clone(), data_dir, run, coordination.clone()),
+        RestrictedCodeModeRuntime(helper, db_path.clone(), data_dir, run.clone(), coordination.clone()),
         WorkerCoordinationRuntime(db_path.clone(), coordination),
         host_blood.agents.Granted,
         host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
             selection: selection.clone(), use_claim_base: true, restricted: true,
             toolkit_tools: .Some(tools), toolkit_context: required.clone(),
+            context_db: .Some(db_path.clone()),
+            graph_chat: true,
         }),
     } {
         let outcome = host_blood.workers.Worker.run(claim.clone())
         let frozen = worker_completed_diff(db_path.clone(), claim.clone())
-        (outcome, frozen)
+        let cleanup_ok = (try host_blood.toolkits.scripts.close_worker_scripts(db_path, run)).is_ok()
+        (outcome, frozen, cleanup_ok)
     }
     let completed = frozen is .Some(_)
+    if !cleanup_ok && !completed { return .Failed { code: "script_cleanup_failed" } }
     let outcome = match frozen {
         .Some(diff) => host_blood.missions.work_slices.Outcome.Finished(diff),
         .None => outcome,

@@ -54,6 +54,8 @@ pub service AssessmentOwnerPublisher {
 pub struct AssessmentSettlementReceipt {
     pub state: AssessmentSettlement,
     pub completed: bool,
+    /// The authorized provider finished, even if it did not submit an answer.
+    pub turn_completed: bool = false,
     pub advisory_published: bool,
     /// Exact stored submission released to the original result path only when
     /// settlement completed. Application remains with the owning service.
@@ -209,6 +211,7 @@ pub fn settle_assessment_attempt(
         AssessmentSettlementReceipt {
             state: state,
             completed: state is .Completed,
+            turn_completed: authorized && turn_completed,
             advisory_published: advisory_published,
             result_json: match state {
                 .Completed => stored_submission.clone(),

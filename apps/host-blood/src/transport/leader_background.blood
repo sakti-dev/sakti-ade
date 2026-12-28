@@ -69,17 +69,27 @@ pub layer LeaderSubagentTools(
             }
         }
         let stamp = resolved.grant.parent_stamp.clone()
+        let allowed_parent = foreground_external_parent(path, resolved.grant, spec) catch {
+            error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
+        }
         let reply = provide {
             host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
             LeaderParentAuthority(path.clone(), turn.clone(), stamp.clone(), false),
             LeaderChildCancellation(path.clone(), resolved.grant.parent.clone(), stamp),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
-            RoleWebFetchRuntime(helper, path.clone(), .Subagent),
-            host_blood.agents.Granted,
         } {
-            host_blood.toolkits.subagents.dispatch(path, resolved.grant, call.args_json, host_blood.plan.now_ms()) catch {
+            let child = host_blood.toolkits.subagents.prepare_child(allowed_parent, call.args_json, host_blood.plan.now_ms()) catch {
                 error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
+            }
+            let external = host_blood.toolkits.subagents.external_scan_scope(allowed_parent, child.grant)
+            provide {
+                ForegroundChildExternalReads(external), RoleWebFetchRuntime(helper, path.clone(), .Subagent),
+                host_blood.agents.Granted,
+            } {
+                host_blood.toolkits.subagents.dispatch_prepared(path, child) catch {
+                    error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
+                }
             }
         }
         match reply {

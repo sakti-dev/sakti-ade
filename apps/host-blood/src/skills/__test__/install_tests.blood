@@ -128,6 +128,22 @@ test "install: idempotent request and source identity, pinned support reads surv
         assert reads.0.content == "---\nname: fixture-skill\ndescription: Fixture skill description.\n---\nOriginal body."
         assert reads.1.content == "Original notes."
         assert !reads.2
+
+        let root = dir.path()
+        let mirror = std.path.join(root, "skills/${I_REQ_INSTALL}")
+        i_write(mirror, "SKILL.md", "# Mirror body")?
+        i_write(mirror, "references/notes.md", "Mirror notes")?
+        provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture(checkout), SkillInstall.Sqlite(path),
+        } {
+            let _ = Registry.set_enabled_current(first.skill_id, true)?
+            let reply = verify_skill_tool("skill.read",
+                r#"{"name":"fixture-skill","path":"references/notes.md"}"#, root, [],
+            )
+            assert reply.ok && reply.result_json.contains("Original notes.")
+            assert !reply.result_json.contains("Mirror notes")
+        }
     }
 }
 

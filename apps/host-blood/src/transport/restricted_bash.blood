@@ -97,6 +97,7 @@ pub fn restricted_bash_tool(
         .Err(code) => return restricted_bash_refused(code),
     }
     let action = restricted_bash_action(prepared.command, prepared.input)
+    action.source_line = call.source_line
     let policy: host_blood.workers.WorkerToolPolicy = if prepared.read_only {
         .Allowed
     } else {

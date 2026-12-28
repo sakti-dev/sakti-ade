@@ -1,0 +1,197 @@
+namespace host_blood.missions.specify
+
+@derive(std.Json)
+pub struct OrchestrationSubmission {
+    pub submission_id: str,
+    pub revision: u32,
+    pub modes: OrchestrationModes,
+    pub source_turn_id: str,
+}
+
+@derive(std.Json)
+pub struct OrchestrationPreview {
+    pub submission_id: str,
+    pub revision: u32,
+    pub modes: OrchestrationModes,
+    pub source_turn_id: str,
+    @std.Json(omit_empty)
+    pub approved_mode: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub max_blocker: Option<str> = .None,
+}
+
+pub fn read_orchestration_preview(path: str, mission_id: str) -> Option<OrchestrationPreview> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+} fails { bsqlite.Error, StoreError } {
+    store_require_existing(path)?
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let .Some((submission, mode)) = db.transaction(|mut tx: bsqlite.Database| -> Option<(OrchestrationSubmission, Option<str>)> {
+        let _ = mission_conversation(mut tx, mission_id)?
+        let approved = tx.query_params(
+            "SELECT s.payload,a.mode FROM orchestration_approvals a
+             JOIN orchestration_submissions s ON s.mission_id=a.mission_id
+               AND s.submission_id=a.submission_id AND s.revision=a.revision
+             WHERE a.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if !approved.is_empty() {
+            let submission = std.json.decode<OrchestrationSubmission>(text_cell(approved, 0u64, 0u64)?) ?? fail StoreError.Unavailable
+            return .Some((submission, .Some(text_cell(approved, 0u64, 1u64)?)))
+        }
+        let gate = read_gate(mut tx, mission_id)?
+        if gate.current == 0u64 { return .None }
+        let rows = tx.query_params(
+            "SELECT payload FROM orchestration_submissions WHERE mission_id=? AND revision=? ORDER BY rowid DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.Int(gate.current.to_i64())],
+        )?
+        if rows.is_empty() { return .None }
+        let submission = std.json.decode<OrchestrationSubmission>(text_cell(rows, 0u64, 0u64)?) ?? fail StoreError.Unavailable
+        .Some((submission, .None))
+    })? else { return .None }
+    let blocker: Option<str> = .None
+    if mode.is_none() {
+        let review = review_at(mut db, mission_id, submission.revision.to_u64(), .None)?
+        blocker = host_blood.missions.build.max_preview_blocker(
+            path, mission_id, review.revision, review.proposal.projects, review.proposal.verification_check,
+        ) ?? fail StoreError.Unavailable
+    }
+    .Some(OrchestrationPreview {
+        submission_id: submission.submission_id.clone(), revision: submission.revision,
+        modes: submission.modes.clone(), source_turn_id: submission.source_turn_id.clone(),
+        approved_mode: mode.clone(), max_blocker: blocker,
+    })
+}
+
+// Proposal and orchestration may both stage during one turn. Keep their
+// pending records distinct in the existing operation journal.
+priv fn submission_operation(turn_id: str) -> str {
+    "orchestration:${turn_id}"
+}
+
+priv fn orchestration_turn_review(
+    mut db: bsqlite.Database, mission_id: str, turn_id: str, revision: u32,
+) -> Review needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let .Some(turn) = read_turn(mut db, mission_id, turn_id)? else { fail StoreError.StaleAttempt }
+    if turn.state != .Running { fail StoreError.StaleAttempt }
+    let gate = read_gate(mut db, mission_id)?
+    if gate.build.is_some() { fail StoreError.WrongPhase }
+    if revision == 0u32 || gate.current != turn.revision || gate.current != revision.to_u64() {
+        fail StoreError.StaleRevision
+    }
+    review_at(mut db, mission_id, gate.current, gate.approved)?
+}
+
+priv fn orchestration_review(
+    path: str, mission_id: str, turn_id: str, revision: u32,
+) -> Review needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    store_require_existing(path)?
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Review {
+        orchestration_turn_review(mut tx, mission_id, turn_id, revision)?
+    })?
+}
+
+pub fn stage_orchestration_preview(
+    path: str, mission_id: str, turn_id: str, input: SubmitOrchestration,
+) -> Option<PreviewIssue> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, StoreError } {
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<PreviewIssue> {
+        let review = orchestration_turn_review(mut tx, mission_id, turn_id, input.revision)?
+        if validate_orchestration_preview(input.modes, review.proposal.projects, review.proposal.deliverables) is .Some(issue) {
+            return .Some(issue.clone())
+        }
+        let key = submission_operation(turn_id)
+        let previous = tx.query_params(
+            "SELECT 1 FROM specify_operations WHERE request_id=?",
+            [bsqlite.OwnedVal.text(key.clone())],
+        )?
+        if !previous.is_empty() { fail StoreError.RequestIdConflict }
+        let uuid = std.Uuid.v4() ?? fail StoreError.Unavailable
+        let payload = std.json.encode(OrchestrationSubmission {
+            submission_id: std.Uuid.text(uuid), revision: input.revision,
+            modes: input.modes.clone(), source_turn_id: turn_id.clone(),
+        })
+        if payload.len() > 131072u64 { fail StoreError.InvalidRequest }
+        let _ = tx.exec_params(
+            "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
+             VALUES(?,?,'save',?,'pending_orchestration')",
+            [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(payload)],
+        )?
+        .None
+    })?
+}
+
+priv fn pending_orchestration(
+    mut db: bsqlite.Database, mission_id: str, turn_id: str,
+) -> Option<OrchestrationSubmission> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query_params(
+        "SELECT payload FROM specify_operations
+         WHERE request_id=? AND mission_id=? AND kind='save' AND result_key='pending_orchestration'",
+        [bsqlite.OwnedVal.text(submission_operation(turn_id)), bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() { return .None }
+    let input = std.json.decode<OrchestrationSubmission>(text_cell(rows, 0u64, 0u64)?) ?? fail StoreError.Unavailable
+    .Some(input)
+}
+
+priv fn publish_orchestration(
+    mut db: bsqlite.Database, mission_id: str, turn: TurnRecord,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let .Some(input) = pending_orchestration(mut db, mission_id, turn.turn_id)? else { return }
+    let gate = read_gate(mut db, mission_id)?
+    let notice = if gate.build.is_some() || gate.current != turn.revision || gate.current != input.revision.to_u64() {
+        "\n\nHost: Orchestration submission not saved (stale_revision)."
+    } else {
+        let id = save_orchestration(mut db, mission_id, input, gate) catch {
+            _ => "",
+        }
+        if id.is_empty() {
+            "\n\nHost: Orchestration submission not saved (store_unavailable)."
+        } else {
+            "\n\nHost: Orchestration submission ${id} saved for revision ${gate.current} with seq, dag, and max previews (not approved)."
+        }
+    }
+    let _ = db.exec_params(
+        "UPDATE specify_turns SET reply=reply || ?1 WHERE mission_id=?2 AND turn_id=?3
+         AND state='running' AND length(CAST(reply || ?1 AS BLOB)) <= 32768",
+        [bsqlite.OwnedVal.text(notice), bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(turn.turn_id)],
+    )?
+    discard_orchestration(mut db, turn.turn_id)?
+}
+
+priv fn save_orchestration(
+    mut db: bsqlite.Database, mission_id: str, input: OrchestrationSubmission, gate: Gate,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let review = review_at(mut db, mission_id, gate.current, gate.approved)?
+    if validate_orchestration_preview(input.modes, review.proposal.projects, review.proposal.deliverables).is_some() {
+        fail StoreError.InvalidRequest
+    }
+    let latest = db.query_params(
+        "SELECT payload FROM orchestration_submissions WHERE mission_id=? AND revision=? ORDER BY rowid DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(gate.current.to_i64())],
+    )?
+    if !latest.is_empty() {
+        let previous = std.json.decode<OrchestrationSubmission>(text_cell(latest, 0u64, 0u64)?) ?? fail StoreError.Unavailable
+        if previous.modes == input.modes { return previous.submission_id.clone() }
+    }
+    let payload = std.json.encode(input)
+    let _ = db.exec_params(
+        "INSERT INTO orchestration_submissions(mission_id,submission_id,revision,payload) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(input.submission_id.clone()),
+            bsqlite.OwnedVal.Int(gate.current.to_i64()), bsqlite.OwnedVal.text(payload),
+        ],
+    )?
+    input.submission_id.clone()
+}
+
+priv fn discard_orchestration(mut db: bsqlite.Database, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "DELETE FROM specify_operations WHERE request_id=? AND kind='save' AND result_key='pending_orchestration'",
+        [bsqlite.OwnedVal.text(submission_operation(turn_id))],
+    )?
+}

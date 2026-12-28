@@ -134,6 +134,11 @@ empty. Check the reviewed proposal through the Onboarding route.
   timeout. Include fake-provider stderr or its exception log when a
   terminal phase records only `harness_failed`. Inspect this before
   changing the production dispatcher or rebuilding the library.
+  If the fake provider received no prompt, compare the saved ACP input
+  and its encoded byte length with the adapter's pre-launch limits.
+  For managed scripts, use the pinned Nix executable and verify worktree
+  effects and durable status. A fixture executable outside the sandbox
+  is not available to the child.
   When a script runs multiple Bash calls, inspect the shared
   script deadline and the enclosing turn before changing the outer E2E
   wait. A timeout test should assert the child was reaped.

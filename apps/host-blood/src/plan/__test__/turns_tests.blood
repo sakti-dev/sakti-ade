@@ -1001,6 +1001,7 @@ test "begin hands the run its frozen selection, prompt, and eligible history" {
         .Running(run) => {
             assert run.applied_bytes == 0
             assert run.adapter_run_id == "run-scripted"
+            assert run.prepared_input is .Some(_)
         },
         .Finished(_) => assert false,
     }

@@ -1,0 +1,155 @@
+namespace host_blood
+
+priv fn onboarding_child_grant(path: str, root: str, scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.subagents.ParentGrant needs {
+    host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
+    host_blood.projects.onboarding.Worktree, host_blood.projects.Store, std.sys.Fs, std.sys.Env,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    let session = host_blood.projects.onboarding.onboarding_live_session(scope) ?? fail .ParentRevalidationFailed
+    let draft = host_blood.projects.onboarding.MissionStore.draft(session.mission_id) ?? fail .ParentRevalidationFailed
+    let .Some(draft) = draft else { fail .ParentRevalidationFailed }
+    let worktree = host_blood.projects.onboarding.Worktree.reopen(draft) ?? fail .ParentRevalidationFailed
+    let stat = std.sys.Fs.lstat(worktree) ?? fail .ParentRevalidationFailed
+    let turn = session.turns[session.turns.len() - 1u64]
+    let registry = host_blood.projects.Store.list() ?? fail .ParentRevalidationFailed
+    let roots: Vec<str> = []
+    for project in registry.projects.view_of() { roots.push(project.root_path.clone()) }
+    roots.sort()
+    let home = std.sys.Env.var("HOME")
+    let parts: Vec<str> = [
+        path.clone(), session.mission_id.clone(), session.project_id.clone(), draft.base_oid.clone(),
+        worktree.clone(), "${stat.dev}:${stat.inode}", std.json.encode(session.permission_mode), std.json.encode(turn.selection),
+        std.json.encode(roots), std.json.encode(home),
+    ]
+    let material = std.json.encode(parts)
+    host_blood.toolkits.subagents.ParentGrant {
+        parent: host_blood.toolkits.subagents.Parent {
+            scope: .Onboarding, conversation_id: session.mission_id.clone(), turn_id: turn.attempt_id.clone(), ordinal: .None,
+        },
+        role: .ProjectOnboarding, selection: turn.selection.clone(),
+        projects: [host_blood.toolkits.subagents.ParentProject {
+            project_id: session.project_id.clone(), worktree_root: worktree, pinned_commit: .None,
+        }],
+        other_registered_roots: roots, allowed_external_roots: .None, host_data_dir: .Some(root.clone()), home_dir: home,
+        parent_stamp: host_blood.missions.specify.reference_digest(material),
+    }
+}
+
+priv fn onboarding_child_current(
+    path: str, root: str, scope: host_blood.toolkits.codemode.RunScope, stamp: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> bool needs {
+    host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
+    host_blood.projects.onboarding.Worktree, host_blood.projects.Store, std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    if deadline.remaining_ms() == 0u64 { return false }
+    let live = onboarding_child_grant(path, root, scope) ?? return false
+    live.parent_stamp == stamp
+}
+
+priv fn onboarding_child_parent(
+    parent: host_blood.toolkits.subagents.Parent, scope: host_blood.toolkits.codemode.RunScope,
+) -> bool {
+    parent.scope is .Onboarding && parent.conversation_id == scope.mission_id && parent.turn_id == scope.attempt_id
+}
+
+priv layer OnboardingChildAuthority(
+    path: str, root: str, scope: host_blood.toolkits.codemode.RunScope, stamp: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.subagents.SubagentHost, host_blood.toolkits.codemode.Cancellation needs {
+    host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
+    host_blood.projects.onboarding.Worktree, host_blood.projects.Store, host_blood.agents.Adapter,
+    std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    fn parent_current(parent: host_blood.toolkits.subagents.Parent, parent_stamp: str) -> bool {
+        onboarding_child_parent(parent, scope) && parent_stamp == stamp
+            && onboarding_child_current(path, root, scope, stamp, deadline)
+    }
+
+    fn parent_stopped(parent: host_blood.toolkits.subagents.Parent) -> bool {
+        !onboarding_child_parent(parent, scope) || !onboarding_child_current(path, root, scope, stamp, deadline)
+    }
+
+    fn background_stopped(_parent: host_blood.toolkits.subagents.Parent, _child: str, _attempt: str) -> bool { true }
+
+    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails {
+        host_blood.toolkits.subagents.DispatchError,
+    } {
+        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration { agent_id: provider.clone(), model: .Some(model.clone()) },
+        }) ?? fail .ProviderCatalogUnavailable
+    }
+
+    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+        (try host_blood.agents.Adapter.resolve(selection)).is_ok()
+    }
+
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        !onboarding_child_current(path, root, scope, stamp, deadline)
+    }
+}
+
+priv layer OnboardingChildReads(
+    parent: host_blood.toolkits.codemode.RunScope, project_selected: bool, external: host_blood.toolkits.workspace.ExternalScanScope,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.projects.onboarding.Store, host_blood.toolkits.workspace.Access, host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.os.Libc,
+} {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return onboarding_tool_refused("interrupted") }
+        let absolute = host_blood.toolkits.workspace.external_scan_call(external, call) catch {
+            error => return onboarding_tool_refused(host_blood.toolkits.workspace.Error.code(error)),
+        }
+        if absolute is .Some(reply) { return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: reply } }
+        if !project_selected { return onboarding_tool_refused("unknown_project") }
+        snapshots.with { mut stored => host_blood.projects.onboarding.onboarding_workspace_tool(parent, call, mut stored) }
+    }
+}
+
+priv layer OnboardingSubagentTools(
+    path: str, root: str, helper: str, program: str, cwd: str, deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.projects.onboarding.Store,
+    host_blood.projects.onboarding.MissionStore, host_blood.projects.onboarding.Worktree, host_blood.projects.Store,
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.workspace.Scan, host_blood.toolkits.workspace.ProjectNames,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "subagent.run" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
+        let .Some(spec) = host_blood.toolkits.subagents.parse_child_spec(call.args_json) else {
+            return onboarding_tool_refused("invalid_child_arguments")
+        }
+        if spec.preset != "explore" { return onboarding_tool_refused("invalid_child_arguments") }
+        let grant = onboarding_child_grant(path, root, scope) catch {
+            error => return onboarding_tool_refused(host_blood.toolkits.subagents.error_code(error)),
+        }
+        let stamp = grant.parent_stamp.clone()
+        let reply = provide {
+            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+            OnboardingChildAuthority(path, root, scope, stamp, deadline),
+            host_blood.toolkits.subagents.SubagentJournal.Blood,
+        } {
+            let prepared = host_blood.toolkits.subagents.prepare_child(grant, call.args_json, host_blood.plan.now_ms()) catch {
+                error => return onboarding_tool_refused(host_blood.toolkits.subagents.error_code(error)),
+            }
+            let selected = !prepared.grant.mounts.is_empty()
+            let external = host_blood.toolkits.subagents.external_scan_scope(grant, prepared.grant)
+            provide {
+                OnboardingChildReads(scope, selected, external),
+                RoleWebFetchRuntime(helper, path, .Subagent),
+                host_blood.agents.Granted,
+            } {
+                host_blood.toolkits.subagents.dispatch_prepared(path, prepared) catch {
+                    error => return onboarding_tool_refused(host_blood.toolkits.subagents.error_code(error)),
+                }
+            }
+        }
+        match reply {
+            .Replay { result_json } | .Completed { result_json } =>
+                host_blood.toolkits.codemode.ToolReply { ok: true, result_json },
+            .Background { .. } => onboarding_tool_refused("background_not_allowed"),
+        }
+    }
+}

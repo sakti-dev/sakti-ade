@@ -1,0 +1,105 @@
+namespace host_blood.agents
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProviderListArgs {
+    pub offset: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ProviderListModel {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+priv struct ProviderListProvider {
+    pub id: str,
+    pub name: str,
+    pub models: Vec<ProviderListModel>,
+}
+
+@derive(std.Json)
+priv struct ProviderListReply {
+    pub providers: Vec<ProviderListProvider>,
+    pub next_offset: Option<u64>,
+}
+
+priv fn provider_list_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+/// Bounded paginated catalog of available child providers for `provider.list`.
+///
+/// The offset pages each provider's model list by 16 entries, matching Rust
+/// `subagent_selection::list`. Blood's managed Vibe catalog has no static model
+/// list until the adapter observes one, so the provider entry is still
+/// reported with an empty page.
+pub fn provider_list_tool(
+    path: str, args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { Catalog, std.sys.Fs, std.sys.Clock } {
+    let input = std.json.decode<ProviderListArgs>(args_json) ?? return provider_list_refused("invalid_provider_list_arguments")
+    let offset = input.offset
+    let catalog = Catalog.list() catch {
+        _ => return provider_list_refused("provider_catalog_unavailable"),
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return provider_list_refused("provider_catalog_unavailable")
+    defer bsqlite.Database.close(move db)
+    let has_disabled = preferences_table_exists(mut db, "agents_disabled") ?? return provider_list_refused("provider_catalog_unavailable")
+    let has_models = preferences_table_exists(mut db, "agent_model_preferences") ?? return provider_list_refused("provider_catalog_unavailable")
+    let providers: Vec<ProviderListProvider> = []
+    let more = false
+    for agent in catalog.agents.view_of() {
+        if agent.availability != .Available
+            || !(agent.agent_id == "vibe" || agent.agent_id == "mistral-vibe"
+                || agent.agent_id == "pi" || agent.agent_id == "codex") { continue }
+        if has_disabled {
+            let rows = db.query_params("SELECT 1 FROM agents_disabled WHERE agent_id=?",
+                [bsqlite.OwnedVal.text(agent.agent_id.clone())]) ?? return provider_list_refused("provider_catalog_unavailable")
+            if !rows.is_empty() { continue }
+        }
+        let prefs = if has_models {
+            profiles_preferences_tx(mut db, agent.agent_id) ?? return provider_list_refused("provider_catalog_unavailable")
+        } else { ModelPreferences {} }
+        let all_models: Vec<ProviderListModel> = []
+        let known: Set<str> = Set.new()
+        for model in agent.models.view_of() {
+            let id = model.model_id.clone()
+            let _ = known.insert(id.clone())
+            if prefs.hidden.contains(id.clone()) { continue }
+            let name = if model.name.len() > 128u64 {
+                model.name[0u64..model.name.floor_char_boundary(128u64)].clone()
+            } else {
+                model.name.clone()
+            }
+            all_models.push(ProviderListModel { id: id, name: name })
+        }
+        for model in prefs.custom.view_of() {
+            if !prefs.hidden.contains(model.clone()) && known.insert(model.clone()) {
+                all_models.push(ProviderListModel { id: model.clone(), name: model.clone() })
+            }
+        }
+        let total = all_models.len()
+        let page: Vec<ProviderListModel> = []
+        let start = std.num.min(offset, total)
+        let end = start + std.num.min(total - start, 16u64)
+        if end < total { more = true }
+        for index in start..end {
+            page.push(all_models[index].clone())
+        }
+        providers.push(ProviderListProvider {
+            id: agent.agent_id.clone(),
+            name: agent.name.clone(),
+            models: page,
+        })
+    }
+    let next: Option<u64> = match more {
+        true => .Some(offset + 16u64),
+        false => .None,
+    }
+    let reply = std.json.encode(ProviderListReply { providers: providers, next_offset: next })
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: reply }
+}

@@ -22,24 +22,32 @@ priv fn plan_evidence_context(turn: host_blood.plan.Turn, excerpts: Vec<host_blo
     context
 }
 
-priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 needs {
+priv fn drive_exploration(
+    path: str, request_id: str, context: str, binding: str,
+    unscoped: bool,
+    staged: view std.sync.Shared<std.sync.Mutex<Option<host_blood.missions.approval.ProposalInput>>>,
+) -> i32 needs {
     host_blood.plan.Store,
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
-    std.sys.Clock, std.sys.Env,
+    std.sys.Clock, std.sys.Env, std.sys.Fs,
 } {
     let started = host_blood.plan.begin_with_context(request_id, context, .Some(binding.clone())) catch {
         host_blood.plan.RunError.AlreadyFinished => return 0,
         _ => return -1,
     }
     let .Running(run) = started else { return 1 }
+    if run.prepared_input is .Some(input) {
+        host_blood.conversations.record_started_acp_input(path, "captain", input)
+    }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Plan)
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: host_blood.toolkits.codemode.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
         tools: [
-            "workspace.read_text", "workspace.search_text", "read_skill", "subagent.run",
-            "mission.list", "mission.get", "worker.list", "worker.status", "worker.read",
+            "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
+            "read", "ls", "find", "grep", "subagent.run", "provider.list", "project.list", "project.open",
+            "mission.list", "mission.get", "mission.propose", "worker.list", "worker.status", "worker.read",
         ],
         timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
@@ -47,7 +55,15 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
     if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
         grant.tools.push("web_fetch")
     }
+    if captain_codedb_root().is_some() {
+        for name in host_blood.toolkits.codemode.model_tool_names() {
+            grant.tools.push(name.clone())
+        }
+    }
     let ledger = host_blood.agents.empty_ledger()
+    if unscoped {
+        for name in captain_project_mutations() { grant.tools.push(name.clone()) }
+    }
     let start = std.sys.Clock.now()
     loop {
         if std.sys.Clock.now() - start >= 30000000000u64 {
@@ -86,6 +102,19 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
                 }
             }
         } else {
+            if update is .Completed {
+                let proposal = std.sync.Shared.with_mutex(staged) { saved => saved.clone() }
+                host_blood.plan.finish_captain_turn(
+                    path, request_id, proposal, host_blood.plan.now_ms(),
+                ) catch {
+                    _ => {
+                        let failed = host_blood.plan.finish_run(run, .Failed { code: .IndexUnavailable })
+                        return if failed is .Unavailable { -1 } else { 1 }
+                    },
+                }
+                host_blood.agents.Adapter.close(run.adapter_run_id) ?? ()
+                return 1
+            }
             match host_blood.plan.apply_update(mut run, update) {
                 .Unavailable => return -1,
                 .Finished(_) => return 1,
@@ -173,19 +202,36 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         let evidence = host_blood.plan.ExplorationEvidence.excerpts() ?? return plan_pin_failure(request, .HarnessFailed, .None)
         let required = host_blood.skills.required_prompt(path, .Plan, project_ids.clone()) ?? return plan_pin_failure(request, .HarnessFailed, .None)
         let context = "${plan_evidence_context(turn, evidence)}${required}"
-        let .Some(runtime) = helper else { return plan_run(request, context) }
+        let .Some(runtime) = helper else { return plan_run(path, request, context) }
         let binding = std.Uuid.v4() ?? return plan_pin_failure(request, .HarnessFailed, .None)
+        let empty: Option<host_blood.missions.approval.ProposalInput> = .None
+        let staged = std.sync.Shared.new_mutex(empty)
+        defer std.sync.Shared.release_mutex(move staged)
         provide {
-            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.vibe.Vibe(program.clone(), ["acp"], cwd.clone()),
+            host_blood.agents.Catalog.ManagedVibe(program, cwd),
             host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()),
+            CaptainRoleTools(path.clone(), pins.clone(), project_ids.clone()),
+            CaptainCodeDbAccess(request.clone(), pins.clone()),
+            host_blood.toolkits.codemode.CodeDbBackend.Pinned(captain_codedb_root() ?? ""),
             PlanCaptainTools(path, request, runtime, turn.effective_selection, pins, program, cwd),
+            CaptainProposalTools(path.clone(), request.clone(), staged),
+            CaptainProjectChanges(path.clone(), request.clone(), project_ids.is_empty()),
             PlanToolCancellation,
             RoleWebFetchRuntime(runtime, path, .Plan),
             host_blood.agents.Granted,
         } {
-            drive_exploration(request, context, std.Uuid.text(binding))
+            drive_exploration(path, request, context, std.Uuid.text(binding), project_ids.is_empty(), staged)
         }
     }
+}
+
+priv fn captain_codedb_root() -> Option<str> needs { std.sys.Env } {
+    let scanner = host_blood.toolkits.codemode.scanner_from_env() ?? return .None
+    if scanner.is_empty() { return .None }
+    let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return .None
+    if root.is_empty() { return .None }
+    .Some(root)
 }
 
 priv fn plan_pin_failure(request: str, code: host_blood.plan.TurnFailure, project: Option<str>) -> i32 needs {

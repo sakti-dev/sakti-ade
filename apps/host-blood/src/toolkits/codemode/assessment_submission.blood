@@ -22,14 +22,18 @@ priv struct MergeAssessmentSubmission {
 /// Validate the submitted object ID. The Merge owner still checks its
 /// ancestry and pinned checkout before applying the proposal.
 pub fn valid_merge_assessment_submission(args_json: str) -> bool {
-    if !args_json.trim().starts_with("{") { return false }
-    let input = std.json.decode<MergeAssessmentSubmission>(args_json) ?? return false
+    merge_assessment_candidate(args_json).is_some()
+}
+
+pub fn merge_assessment_candidate(args_json: str) -> Option<str> {
+    if !args_json.trim().starts_with("{") { return .None }
+    let input = std.json.decode<MergeAssessmentSubmission>(args_json) ?? return .None
     let commit = input.candidate_commit
-    if commit.len() != 40u64 && commit.len() != 64u64 { return false }
+    if commit.len() != 40u64 && commit.len() != 64u64 { return .None }
     for byte in std.bytes.of_str(commit).view_of() {
-        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return .None }
     }
-    true
+    .Some(commit)
 }
 
 priv fn assessment_kind_key(kind: AssessmentKind) -> str {

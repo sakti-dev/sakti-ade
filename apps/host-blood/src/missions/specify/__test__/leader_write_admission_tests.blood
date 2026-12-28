@@ -798,6 +798,63 @@ test "leader write admission grants a session approval without staging a second 
     }
 }
 
+test "leader write admission refuses session grant reuse across native sessions and without a session" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-lwa-session-refusal")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        lwa_repo(repo.clone())?
+        let repo_root = std.path.resolve(repo.clone()) ?? repo
+        let base = lwa_git_text(repo_root.clone(), ["rev-parse", "HEAD".clone()])
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data_root = std.path.resolve(data.clone()) ?? data
+        let _ = lwa_worktree(repo_root.clone(), data_root.clone(), base.clone())?
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        lwa_seed(db.clone(), repo_root.clone(), base.clone())?
+        let cell = lwa_cell("approve_for_session".clone())
+        defer std.sync.Shared.release_mutex(move cell)
+        provide {
+            host_blood.projects.SqliteStore(db.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
+            LeaderApprovalAuthority(db.clone()),
+            LwaFakeWait(cell, db.clone()),
+            LwaFakeCancellation(cell),
+            host_blood.toolkits.codemode.ApprovalAdmission.Live,
+        } {
+            let first = lwa_admit(db.clone(), lwa_request("lwa-lease-session-1".clone()))
+            assert lwa_code(first) == "granted"
+            assert lwa_wait_calls(cell) == 1u64
+            assert lwa_i64(db.clone(), "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1i64
+            assert lwa_text(
+                db.clone(),
+                "SELECT native_session FROM blood_codemode_approval_session_grants LIMIT 1",
+            )? == "lwa-native-session"
+
+            // Another native session repeats the action but cannot reuse the grant.
+            lwa_set_outcome(cell, "deny".clone())
+            let other = lwa_request("lwa-lease-session-2".clone())
+            other.session_id = .Some("lwa-other-session".clone())
+            let refused_other = lwa_admit(db.clone(), other)
+            assert lwa_code(refused_other) == "denied"
+            assert lwa_wait_calls(cell) == 2u64
+            assert lwa_i64(db.clone(), "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1i64
+
+            // A lease with no authenticated session cannot approve for session.
+            lwa_set_outcome(cell, "approve_for_session".clone())
+            let no_session = lwa_request("lwa-lease-session-3".clone())
+            no_session.session_id = .None
+            let refused_missing = lwa_admit(db.clone(), no_session)
+            assert lwa_code(refused_missing) == "approval_unavailable"
+            assert lwa_wait_calls(cell) == 3u64
+            assert lwa_i64(db.clone(), "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1i64
+        }
+    }
+}
+
 test "leader write admission grants a switched mode only when the write no longer needs approval" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("sakti-lwa-switch")?
@@ -879,4 +936,342 @@ test "leader write admission refuses a switched mode that still requires approva
 
 priv fn lwa_set_mode(cell: view std.sync.Shared<std.sync.Mutex<LwaState>>, mode: str) {
     std.sync.Shared.with_mutex(cell) { mut state => state.mode = .Some(mode.clone()) }
+}
+
+priv fn lwa_set_outcome(cell: view std.sync.Shared<std.sync.Mutex<LwaState>>, outcome: str) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.outcome = outcome.clone() }
+}
+
+priv struct LwsCapture {
+    pub paused_line: Option<u32> = .None,
+    pub session_id: Option<str>,
+    pub lease_id: str,
+    pub conversation_id: str,
+    pub calls: u64,
+    pub project: Option<str> = .None,
+    pub command: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+}
+
+priv fn lws_cell() -> std.sync.Shared<std.sync.Mutex<LwsCapture>> {
+    std.sync.Shared.new_mutex(LwsCapture {
+        session_id: .None, lease_id: "", conversation_id: "", calls: 0u64,
+    })
+}
+
+priv layer LwsDeniedAdmission(
+    cell: view std.sync.Shared<std.sync.Mutex<LwsCapture>>,
+): host_blood.toolkits.codemode.ApprovalAdmission {
+    fn wait(
+        request: host_blood.toolkits.codemode.ApprovalWait,
+    ) -> host_blood.toolkits.codemode.ApprovalResolution fails {
+        host_blood.toolkits.codemode.ApprovalError,
+    } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.session_id = request.lease.session_id.clone()
+            state.paused_line = request.ticket.paused_line
+            state.lease_id = request.lease.lease_id.clone()
+            state.conversation_id = request.lease.conversation_id.clone()
+            state.project = request.ticket.project.clone()
+            state.command = request.ticket.command.clone()
+            state.cwd = request.ticket.cwd.clone()
+            state.calls += 1u64
+        }
+        .Denied { note: .None }
+    }
+}
+
+priv layer LwsAccess: host_blood.toolkits.workspace.Access {
+    fn mount(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        _project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        fail .Forbidden
+    }
+}
+
+priv layer LwsSpecify: Specify {
+    fn conversation(_mission_id: str) -> Conversation fails { Error } { fail .InvalidRequest }
+    fn accept(_mission_id: str, _request: TurnRequest) -> AcceptedTurn fails { Error } { fail .InvalidRequest }
+    fn review(_mission_id: str) -> Option<Review> fails { Error } { fail .InvalidRequest }
+    fn propose(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        _proposal: Proposal,
+    ) -> Review fails { Error } { fail .InvalidRequest }
+    fn confirm(_mission_id: str, _revision: u64) -> Review fails { Error } { fail .InvalidRequest }
+    fn activity(_mission_id: str, _before: Option<u64>, _limit: u64) -> ActivityPage fails { Error } { fail .InvalidRequest }
+}
+
+priv layer LwsInner: host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        _call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"inner\"}".clone() }
+    }
+}
+
+priv layer LwsScriptRuns: host_blood.toolkits.scripts.ScriptRuns {
+    fn list(owner: str) -> Vec<host_blood.toolkits.scripts.ScriptRun> fails { host_blood.toolkits.scripts.ScriptError } {
+        if owner != "codemode:${LWA_MISSION}:specify:${LWA_CONVERSATION}" { fail .StoreUnavailable }
+        []
+    }
+    fn apply(_owner: str, _action: host_blood.toolkits.scripts.Action, _script: host_blood.toolkits.scripts.RunnableScript)
+        -> Option<host_blood.toolkits.scripts.ScriptRun> fails { host_blood.toolkits.scripts.ScriptError } {
+        fail .LaunchFailed
+    }
+    fn recover() -> () fails { host_blood.toolkits.scripts.ScriptError } {}
+}
+
+test "Build Leader scripts and Bash use the exact approved worktree" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-leader-scripts")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        lwa_repo(repo)?
+        let base = lwa_git_text(repo, ["rev-parse", "HEAD"])
+        let _ = lwa_worktree(repo, tmp.path(), base)?
+        let worktree = tmp.join("mission-worktree")?
+        lwa_git(repo, ["worktree", "add", "--quiet", "--detach", worktree.clone(), base.clone()])?
+        std.sys.write_text(std.path.join(worktree, "package.json"), r#"{"packageManager":"npm@11.0.0","scripts":{"test":"echo fixture"}}"#)?
+        let identity = std.sys.Fs.lstat(worktree)?
+        let db = tmp.join("host.sqlite3")?
+        lwa_seed(db, repo, base)?
+        lwa_exec(db, """
+            CREATE TABLE mission_members(mission_id TEXT, project_id TEXT, ordinal INTEGER);
+            INSERT INTO mission_members VALUES('${LWA_MISSION}','${LWA_PROJECT}',0);
+            CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_commit TEXT,directory_id TEXT,path TEXT,state TEXT);
+            CREATE TABLE codemode_bash_output (
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                script_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, root_path BLOB NOT NULL,
+                cwd_path BLOB NOT NULL, root_identity BLOB NOT NULL, cwd_identity BLOB NOT NULL, file_identity BLOB NOT NULL,
+                command TEXT NOT NULL, state TEXT NOT NULL, exit_code INTEGER, total_bytes INTEGER NOT NULL DEFAULT 0,
+                truncated INTEGER NOT NULL DEFAULT 0, started_ms INTEGER NOT NULL, ended_ms INTEGER,
+                UNIQUE(scope,conversation_id,turn_id,script_id,ordinal)
+            ) STRICT;
+            """)?
+        let handle = bsqlite.Database.open_rw(db)?
+        let inserted = try handle.exec_params("INSERT INTO build_members VALUES(?1,?2,?3,?4,?5,'ready')", [
+            bsqlite.OwnedVal.text(LWA_BUILD), bsqlite.OwnedVal.text(LWA_PROJECT), bsqlite.OwnedVal.text(base),
+            bsqlite.OwnedVal.text("${identity.dev}:${identity.inode}"), bsqlite.OwnedVal.text(worktree),
+        ])
+        bsqlite.Database.close(move handle)
+        assert inserted is .Ok(1i64)
+        let waits = lwa_cell("approve_for_session")
+        defer std.sync.Shared.release_mutex(move waits)
+        provide {
+            host_blood.projects.SqliteStore(db), host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(tmp.path()), LwaFakeCancellation(waits),
+            host_blood.toolkits.codemode.Approvals.Sqlite(db), LeaderApprovalAuthority(db),
+            LwaFakeWait(waits, db), host_blood.toolkits.codemode.ApprovalAdmission.Live,
+        } {
+            let first = lwa_request(LWA_SCRIPT)
+            let second = lwa_request(LWA_SCRIPT)
+            second.ordinal = 2u32
+            second.project = LWA_PROJECT
+            assert lwa_code(lwa_admit(db, first)) == "granted"
+            assert lwa_code(lwa_admit(db, second)) == "granted"
+            assert lwa_wait_calls(waits) == 2u64
+
+            first.ordinal = 3u32
+            second.ordinal = 4u32
+            assert lwa_code(lwa_admit(db, first)) == "granted"
+            assert lwa_code(lwa_admit(db, second)) == "granted"
+            assert lwa_wait_calls(waits) == 2u64
+        }
+        let cell = lws_cell()
+        defer std.sync.Shared.release_mutex(move cell)
+        let bash_cell = lws_cell()
+        defer std.sync.Shared.release_mutex(move bash_cell)
+        provide {
+            host_blood.projects.SqliteStore(db), host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(tmp.path()), host_blood.toolkits.codemode.NoCancellation,
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(db, tmp.path()),
+            LwsInner, LwsDeniedAdmission(bash_cell),
+            host_blood.LeaderBashTools(db, LWA_SCRIPT, LWA_CONVERSATION, .Some("session"), host_blood.toolkits.codemode.deadline_in(10000u64)),
+        } {
+            let shell = host_blood.toolkits.codemode.ToolCall {
+                name: "bash", call_id: 5u64, args_json: r#"{"command":"printf note"}"#,
+            }
+            let ambiguous = host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), shell)
+            assert !ambiguous.ok && ambiguous.result_json.contains("bash_cwd")
+            assert !ambiguous.result_json.contains(worktree)
+            let .Some(alias) = host_blood.toolkits.workspace.bash_worktree_alias(host_blood.toolkits.workspace.Mount {
+                project_id: LWA_PROJECT, worktree_root: worktree.clone(), can_write: true,
+            }) else {
+                assert false
+                return
+            }
+            assert ambiguous.result_json.contains(alias)
+            shell.args_json = "{\"command\":\"printf note\",\"pipe\":\"wc -c\",\"cwd\":${std.json.encode(alias)}}"
+            let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), shell)
+            assert !denied.ok && denied.result_json.contains("denied")
+            std.sync.Shared.with_mutex(bash_cell) { state =>
+                assert state.calls == 1u64
+                assert state.project == .Some(LWA_PROJECT)
+                assert state.cwd == .Some(alias.clone())
+                assert state.command == .Some("printf note\nFilter saved output on stdin:\nwc -c")
+            }
+            lwa_exec(db, "UPDATE worker_modes SET mode='full_access'")?
+            shell.call_id = 6u64
+            shell.args_json = "{\"command\":\"printf mission-bash; touch scoped-marker\",\"cwd\":${std.json.encode(alias)}}"
+            let ran = host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), shell)
+            assert (if ran.ok { "" } else { ran.result_json.clone() }) == ""
+            assert ran.result_json.contains("mission-bash")
+            assert std.sys.Fs.exists(std.path.join(worktree, "scoped-marker"))?
+            let takeover_root = std.path.join(std.path.join(tmp.path(), "worker-worktrees"), LWA_ATTEMPT)
+            assert !std.sys.Fs.exists(std.path.join(takeover_root, "scoped-marker"))?
+            let cursor = std.json.Cursor.new(std.bytes.of_str(ran.result_json))
+            let .Some(output_id) = cursor.opt_str("output_id")? else {
+                assert false
+                return
+            }
+            lwa_exec(db, "UPDATE worker_modes SET mode='ask_for_approval'")?
+            shell.call_id = 7u64
+            shell.args_json = "{\"id\":${std.json.encode(output_id)}}"
+            let replay = host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), shell)
+            assert replay.ok && replay.result_json.contains("mission-bash")
+            assert std.sync.Shared.with_mutex(bash_cell) { state => state.calls } == 1u64
+        }
+        provide {
+            host_blood.projects.SqliteStore(db), host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(tmp.path()), host_blood.toolkits.codemode.NoCancellation,
+            LwsInner, LwsDeniedAdmission(cell), host_blood.toolkits.workspace.WorkspaceRead.Git,
+            host_blood.toolkits.scripts.ScriptDiscovery.Manifest, LwsScriptRuns,
+        } {
+            provide { host_blood.LeaderScriptTools(db, LWA_SCRIPT, LWA_CONVERSATION, .None, host_blood.toolkits.codemode.deadline_in(10000u64)) } {
+                let call = host_blood.toolkits.codemode.ToolCall {
+                    name: "script.manage", call_id: 1u64, args_json: r#"{"action":"run","script_id":"foreign:test"}"#,
+                }
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), call).ok
+                let run = call.clone()
+                run.args_json = "{\"action\":\"run\",\"script_id\":\"${LWA_PROJECT}:test\"}"
+                let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), run)
+                assert denied.result_json.contains("denied")
+                let prompts = std.sync.Shared.with_mutex(cell) { state => state.calls }
+                assert prompts == 1u64
+                lwa_exec(db, "UPDATE worker_modes SET mode='full_access'")?
+                let status = call.clone()
+                status.args_json = r#"{"action":"status"}"#
+                let result = host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), status)
+                assert result.ok
+                assert result.result_json.contains(worktree) && result.result_json.contains("npm run test")
+                lwa_exec(db, "UPDATE specify_turns SET state='completed'")?
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(lwa_scope(), status).ok
+            }
+        }
+    }
+}
+
+test "leader write tools bind the script native session into the live approval lease" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-lws-session")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        lwa_repo(repo.clone())?
+        let repo_root = std.path.resolve(repo.clone()) ?? repo
+        let base = lwa_git_text(repo_root.clone(), ["rev-parse", "HEAD".clone()])
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data_root = std.path.resolve(data.clone()) ?? data
+        let _ = lwa_worktree(repo_root.clone(), data_root.clone(), base.clone())?
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        lwa_seed(db.clone(), repo_root.clone(), base.clone())?
+        let cell = lws_cell()
+        defer std.sync.Shared.release_mutex(move cell)
+        let args = "{\"project\":\"slice:a\",\"path\":\"README.md\",\"text\":\"changed\\n\"}"
+        provide {
+            host_blood.projects.SqliteStore(db.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            LwsSpecify,
+            host_blood.toolkits.codemode.NoCancellation,
+            LwsAccess,
+            host_blood.toolkits.workspace.Files.Host,
+            LwsInner,
+            LwsDeniedAdmission(cell),
+        } {
+            provide { LiveLeaderCodeDbAccess(db.clone()) } {
+                let mount = host_blood.toolkits.codemode.CodeDbAccess.grant(lwa_scope(), "slice:a") catch {
+                    _ => assert false,
+                }
+                assert !mount.mount.can_write
+                assert mount.mount.worktree_root.starts_with(data_root)
+                let foreign = try host_blood.toolkits.codemode.CodeDbAccess.grant(lwa_scope(), "slice:foreign")
+                assert foreign.is_err()
+            }
+            let deadline = host_blood.toolkits.codemode.deadline_in(5_000u64)
+            let reply = provide {
+                LeaderWriteTools(
+                    db.clone(), LWA_SCRIPT.clone(), LWA_CONVERSATION.clone(),
+                    .Some("native-acp-session".clone()), deadline,
+                ),
+            } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    lwa_scope(),
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 1u64, name: "workspace.write_text".clone(),
+                        args_json: args.clone(),
+                        source_line: .Some(7u32),
+                    },
+                )
+            }
+            assert !reply.ok
+            assert reply.result_json.contains("denied")
+            assert std.sync.Shared.with_mutex(cell) { state => state.paused_line } == .Some(7u32)
+            let (session_id, lease_id, conversation_id, calls) = std.sync.Shared.with_mutex(cell) {
+                state => (
+                    state.session_id.clone(),
+                    state.lease_id.clone(),
+                    state.conversation_id.clone(),
+                    state.calls,
+                )
+            }
+            assert session_id == .Some("native-acp-session".clone())
+            assert lease_id == "${LWA_SCRIPT}:1"
+            assert conversation_id == LWA_CONVERSATION
+            assert calls == 1u64
+
+            // Without an authenticated session, the lease carries no session id.
+            let deadline2 = host_blood.toolkits.codemode.deadline_in(5_000u64)
+            let reply2 = provide {
+                LeaderWriteTools(
+                    db.clone(), LWA_SCRIPT.clone(), LWA_CONVERSATION.clone(), .None, deadline2,
+                ),
+            } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    lwa_scope(),
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 2u64, name: "workspace.write_text".clone(),
+                        args_json: args.clone(),
+                    },
+                )
+            }
+            assert !reply2.ok
+            let (session_id2, _, _, calls2) = std.sync.Shared.with_mutex(cell) {
+                state => (state.session_id.clone(), state.lease_id.clone(), state.conversation_id.clone(), state.calls)
+            }
+            assert session_id2.is_none()
+            assert calls2 == 2u64
+            let deadline3 = host_blood.toolkits.codemode.deadline_in(5_000u64)
+            let canonical = provide {
+                LeaderWriteTools(
+                    db.clone(), LWA_SCRIPT.clone(), LWA_CONVERSATION.clone(),
+                    .Some("native-acp-session"), deadline3,
+                ),
+            } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    lwa_scope(),
+                    host_blood.toolkits.codemode.ToolCall {
+                        call_id: 3u64, name: "write",
+                        args_json: "{\"project\":\"slice:a\",\"path\":\"README.md\",\"content\":\"changed\\n\"}",
+                    },
+                )
+            }
+            assert !canonical.ok
+            assert canonical.result_json.contains("denied")
+            assert std.sync.Shared.with_mutex(cell) { state => state.calls } == 3u64
+        }
+    }
 }

@@ -1,5 +1,19 @@
 namespace host_blood.skills
 
+test "local Skill inventory accepts standalone absolute XDG and ignores relative overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("HOME")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        defer std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        assert local_skill_roots() == ["/config/agents"]
+        std.sys.Env.Test.set("HOME", "/home/disposable")
+        defer std.sys.Env.Test.unset("HOME")
+        assert local_skill_roots() == ["/home/disposable/.agents", "/config/agents"]
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
+        assert local_skill_roots() == ["/home/disposable/.agents", "/home/disposable/.config/agents"]
+    }
+}
+
 test "Verify skill listing accepts null and clamps the offset" {
     assert verify_skill_request("skill.list", "{}") is .Some(.List(0u64))
     assert verify_skill_request("skill.list", "{\"offset\":null}") is .Some(.List(0u64))
@@ -242,6 +256,9 @@ test "Verify catalog includes enabled Registry skills with pinned supporting fil
                 skill_id: skill_id.clone(), expected_revision: 1u64, enabled: true,
             })?
         }
+        let mirror = std.path.join(root, "skills/${skill_id}")
+        std.sys.Fs.make_dir_all(mirror)?
+        std.sys.write_text(std.path.join(mirror, "SKILL.md"), "# Unregistered mirror content")?
         provide {
             Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
             PackageSource.Fixture(""), SkillFs.Host,

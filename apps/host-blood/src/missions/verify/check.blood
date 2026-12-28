@@ -6,35 +6,46 @@ namespace host_blood.missions.verify
 pub fn check_approved(input: Input) -> Option<str> needs {
     host_blood.projects.onboarding.Review, std.sys.Process, std.sys.Fs, std.sys.Env
 } {
+    match check_approved_hashed(input) {
+        .Ok(_) => .None,
+        .Err(code) => .Some(code),
+    }
+}
+
+/// Execute the approved base script against the published Mission commit and
+/// return the SHA-256 hex digest of its output bytes on exit code 0.
+pub fn check_approved_hashed(input: Input) -> Result<str, str> needs {
+    host_blood.projects.onboarding.Review, std.sys.Process, std.sys.Fs, std.sys.Env
+} {
     let .Some(check) = host_blood.missions.build.specification_verification_check(input.specification.clone()) else {
-        return .Some("verification_check_unavailable")
+        return .Err("verification_check_unavailable")
     }
     if !host_blood.missions.specify.valid_verification_check(check.clone()) {
-        return .Some("verification_check_unavailable")
+        return .Err("verification_check_unavailable")
     }
     let frozen_text: str = ""
     if check.source == "pinned_base" {
         if input.check_snapshot is .Some(_) {
-            return .Some("verification_check_unavailable")
+            return .Err("verification_check_unavailable")
         }
     } else {
         let .Some(snapshot) = input.check_snapshot.clone() else {
-            return .Some("verification_check_unavailable")
+            return .Err("verification_check_unavailable")
         }
         if snapshot.project_id != input.build.deliverable.project_id
             || snapshot.path != check.script
             || !valid_snapshot_text(snapshot.text.clone())
             || host_blood.missions.specify.reference_digest(snapshot.text.clone()) != snapshot.sha256
         {
-            return .Some("verification_check_unavailable")
+            return .Err("verification_check_unavailable")
         }
         frozen_text = snapshot.text.clone()
     }
-    let checkout = host_blood.projects.onboarding.Review.preflight(input.published.checkout) ?? return .Some("verification_check_unavailable")
+    let checkout = host_blood.projects.onboarding.Review.preflight(input.published.checkout) ?? return .Err("verification_check_unavailable")
     let objects = std.path.join(checkout.checkout.common_dir, "objects")
-    let stat = std.sys.Fs.lstat(objects) ?? return .Some("verification_check_unavailable")
-    let .Dir = stat.kind else { return .Some("verification_check_unavailable") }
-    let path = std.sys.Env.var("PATH") ?? return .Some("verification_check_unavailable")
+    let stat = std.sys.Fs.lstat(objects) ?? return .Err("verification_check_unavailable")
+    let .Dir = stat.kind else { return .Err("verification_check_unavailable") }
+    let path = std.sys.Env.var("PATH") ?? return .Err("verification_check_unavailable")
     let dirs: Vec<str> = []
     let shell: Option<str> = .None
     let bwrap: Option<str> = .None
@@ -46,8 +57,8 @@ pub fn check_approved(input: Input) -> Option<str> needs {
         if shell.is_none() { shell = check_program(absolute, "sh") }
         if bwrap.is_none() { bwrap = check_program(absolute, "bwrap") }
     }
-    let .Some(shell_bin) = shell else { return .Some("verification_check_unavailable") }
-    let .Some(sandbox) = bwrap else { return .Some("verification_check_unavailable") }
+    let .Some(shell_bin) = shell else { return .Err("verification_check_unavailable") }
+    let .Some(sandbox) = bwrap else { return .Err("verification_check_unavailable") }
     let candidate = input.merge_candidate ?? input.published.commit.clone()
     let format = if candidate.len() == 64 { "sha256" } else { "sha1" }
     let cmd = std.sys.command(sandbox)
@@ -85,17 +96,20 @@ pub fn check_approved(input: Input) -> Option<str> needs {
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd.env = .Some([])
     std.sys.timeout(mut cmd, 60000000000u64)
-    let out = std.sys.run_bytes(cmd, 65536) ?? return .Some("verification_check_unavailable")
-    if out.timed_out { return .Some("verification_check_timeout") }
-    if out.truncated || out.spawn.is_some() { return .Some("verification_check_unavailable") }
+    let out = std.sys.run_bytes(cmd, 65536) ?? return .Err("verification_check_unavailable")
+    if out.timed_out { return .Err("verification_check_timeout") }
+    if out.truncated || out.spawn.is_some() { return .Err("verification_check_unavailable") }
     match out.status {
         .Code { code: 0 } => (),
-        _ => return .Some("verification_check_unavailable"),
+        _ => return .Err("verification_check_unavailable"),
     }
-    let status = std.text.from_utf8(out.stdout) ?? return .Some("verification_check_unavailable")
-    if status == "0\n" { return .None }
-    if status == "failed\n" { return .Some("verification_check_failed") }
-    .Some("verification_check_unavailable")
+    let status = std.text.from_utf8(out.stdout) ?? return .Err("verification_check_unavailable")
+    if status == "0\n" {
+        let digest = std.enc.hex_32(std.crypto.sha256(out.stderr.view_of()))
+        return .Ok(digest)
+    }
+    if status == "failed\n" { return .Err("verification_check_failed") }
+    .Err("verification_check_unavailable")
 }
 
 priv const CHECK_SCRIPT: str = """

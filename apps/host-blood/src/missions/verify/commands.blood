@@ -1,0 +1,185 @@
+namespace host_blood.missions.verify
+
+/// Durable Verify command receipts. The Host migration already creates this
+/// table; repeating the exact shape idempotently lets narrow fixtures exercise
+/// the same replay and conflict contract.
+pub const VERIFY_COMMAND_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS verify_requests (
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(mission_id, request_id)
+);
+"""
+
+@derive(Copy, Eq)
+pub enum ReviewCommandError {
+    InvalidRequest,
+    MissionNotFound,
+    ReviewNotFound,
+    IdempotencyConflict,
+    Stale,
+    StoreUnavailable,
+}
+
+pub fn review_command_error_status(error: ReviewCommandError) -> u16 {
+    match error {
+        .InvalidRequest => 400u16,
+        .MissionNotFound => 404u16,
+        .ReviewNotFound => 404u16,
+        .IdempotencyConflict => 409u16,
+        .Stale => 409u16,
+        .StoreUnavailable => 503u16,
+    }
+}
+
+pub fn review_command_error_code(error: ReviewCommandError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request".clone(),
+        .MissionNotFound => "mission_not_found".clone(),
+        .ReviewNotFound => "review_not_found".clone(),
+        .IdempotencyConflict => "idempotency_conflict".clone(),
+        .Stale => "stale_state".clone(),
+        .StoreUnavailable => "store_unavailable".clone(),
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReviewCommandRequest {
+    pub request_id: str,
+    pub review_id: str,
+}
+
+/// Serialize the exact Rust `Action::Retry { review_id }` payload stored in
+/// `verify_requests`, so inherited rows replay after a Host cutover.
+pub fn review_retry_payload(review_id: str) -> str {
+    "{\"Retry\":{\"review_id\":${std.json.encode(review_id)}}}"
+}
+
+pub struct ReviewCommandOutcome {
+    pub replayed: bool,
+}
+
+/// Resolve one durable Retry request before any review mutation.
+/// Returns true for an exact replay, false for a fresh request, and fails
+/// idempotency conflict when the same request ID names another review.
+pub fn review_command_replay(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    request_id: str,
+    payload: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error, ReviewCommandError } {
+    let _ = tx.exec(VERIFY_COMMAND_SQLITE_SCHEMA)?
+    let rows = tx.query_params(
+        "SELECT payload FROM verify_requests WHERE mission_id=? AND request_id=?",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(request_id),
+        ],
+    )?
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { fail ReviewCommandError.StoreUnavailable }
+    let .Some(saved) = cell.as_str() else { fail ReviewCommandError.StoreUnavailable }
+    if saved != payload { fail ReviewCommandError.IdempotencyConflict }
+    true
+}
+
+pub fn review_command_record(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    request_id: str,
+    payload: str,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error, ReviewCommandError } {
+    let _ = tx.exec(VERIFY_COMMAND_SQLITE_SCHEMA)?
+    let inserted = tx.exec_params(
+        "INSERT INTO verify_requests(mission_id,request_id,payload) VALUES(?,?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(payload),
+        ],
+    )?
+    if inserted != 1 { fail ReviewCommandError.StoreUnavailable }
+    ()
+}
+
+pub fn review_command_mission_exists(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error, ReviewCommandError } {
+    let rows = tx.query_params(
+        "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() { fail ReviewCommandError.MissionNotFound }
+    ()
+}
+
+/// Whether this review ID was ever persisted for this Mission. Used only to
+/// distinguish a stale prior review from a completely unknown review.
+pub fn review_id_known(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    review_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec(VERIFY_COMMAND_SQLITE_SCHEMA)?
+    let history = tx.query_params(
+        "SELECT 1 FROM verify_requests WHERE mission_id=?1
+         AND (json_extract(payload,'$.Retry.review_id')=?2
+              OR json_extract(payload,'$.Rework.review_id')=?2) LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text(review_id.clone()),
+        ],
+    )?
+    if !history.is_empty() { return true }
+    if verify_table_exists(mut tx, "blood_multi_reviews")? {
+        let rows = tx.query_params(
+            "SELECT 1 FROM blood_multi_reviews r JOIN blood_multi_builds b USING(build_id)
+             WHERE b.mission_id=? AND json_extract(r.review_json,'$.review_id')=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(review_id.clone())],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    if verify_table_exists(mut tx, "blood_multi_merge_operations")? {
+        let rows = tx.query_params(
+            "SELECT 1 FROM blood_multi_merge_operations WHERE mission_id=? AND review_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(review_id.clone())],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    if verify_table_exists(mut tx, "blood_multi_repair_commands")? {
+        let rows = tx.query_params(
+            "SELECT 1 FROM blood_multi_repair_commands WHERE mission_id=? AND review_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(review_id.clone())],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    if verify_table_exists(mut tx, "blood_delivery_results")? {
+        let rows = tx.query_params(
+            "SELECT 1 FROM blood_delivery_results r JOIN build_authorizations b USING(build_id)
+             WHERE b.mission_id=? AND r.review_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(review_id.clone())],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    if verify_table_exists(mut tx, "lifecycle_reviews")? {
+        let rows = tx.query_params(
+            "SELECT 1 FROM lifecycle_reviews r JOIN build_authorizations b USING(build_id)
+             WHERE b.mission_id=? AND r.review_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(review_id)],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    false
+}
+
+priv fn verify_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    (cell.as_i64() ?? 0) > 0
+}

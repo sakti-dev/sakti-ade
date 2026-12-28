@@ -172,7 +172,7 @@ priv fn rv_grown(count: u64) -> str {
 test "reviewer passes on the documented passing verdict and binds the prompt to the integrated commit" {
     let cell = rv_script(rv_reply_steps(RV_PASS.clone()))
     defer std.sync.Shared.release_mutex(move cell)
-    let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }
+    let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }
     assert verdict is .Passed
     assert rv_closes(cell) == 1
     let requests = rv_request_list(cell)
@@ -195,10 +195,40 @@ test "reviewer passes on the documented passing verdict and binds the prompt to 
     assert !request.text.contains(RV_CHECKOUT)
 }
 
+test "reviewer captures the prepared prompt under the attempt ID" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("verify-context")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE conversation_context_inputs (
+            ordinal INTEGER PRIMARY KEY, operation_id TEXT, purpose TEXT,
+            captured_ms INTEGER, selection TEXT, input TEXT
+        )")?
+        let cell = rv_script(rv_reply_steps(RV_PASS.clone()))
+        defer std.sync.Shared.release_mutex(move cell)
+        let input = rv_input()
+        input.context_db = .Some(path)
+        input.review_attempt_id = .Some("review-attempt")
+        let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), Reviewer.Acp } {
+            Reviewer.review(input).verdict
+        }
+        assert verdict is .Passed
+        let rows = db.query("SELECT purpose,input FROM conversation_context_inputs
+            WHERE operation_id='review-attempt'")?
+        let .Some(purpose) = rows.cell(0u64, 0u64) else { assert false; return }
+        let .Some(payload) = rows.cell(0u64, 1u64) else { assert false; return }
+        assert (purpose.as_str() ?? "") == "verify"
+        assert (payload.as_str() ?? "").contains(RV_COMMIT)
+        assert !(payload.as_str() ?? "").contains(RV_CHECKOUT)
+    }
+}
+
 test "reviewer asks for changes with actionable findings" {
     let cell = rv_script(rv_reply_steps(RV_CHANGES.clone()))
     defer std.sync.Shared.release_mutex(move cell)
-    let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }
+    let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }
     match verdict {
         .ChangesRequested { findings } => {
             assert findings.len() == 1
@@ -215,7 +245,7 @@ test "reviewer blocks a reply that is not the documented JSON shape" {
     let fenced: str = "```json\n{\"verdict\":\"passed\",\"summary\":\"ok\"}\n```"
     let cell = rv_script(rv_reply_steps(fenced))
     defer std.sync.Shared.release_mutex(move cell)
-    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "invalid_response"
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "invalid_response"
     assert rv_closes(cell) == 1
     let blank: str = "{\"verdict\":\"passed\",\"summary\":\"   \"}"
     assert rv_blocked(judge(blank)) == "invalid_response"
@@ -232,11 +262,11 @@ test "reviewer blocks a reply that is not the documented JSON shape" {
 test "reviewer blocks a tool request instead of answering it" {
     let cell = rv_script([.Code])
     defer std.sync.Shared.release_mutex(move cell)
-    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "tool_not_permitted"
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "tool_not_permitted"
     assert rv_closes(cell) == 1
     let calls = rv_script([.Call])
     defer std.sync.Shared.release_mutex(move calls)
-    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(calls), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "tool_not_permitted"
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(calls), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "tool_not_permitted"
     assert rv_closes(calls) == 1
 }
 
@@ -244,7 +274,7 @@ test "reviewer blocks accumulated text beyond the reply bound" {
     let huge = rv_grown(33u64 * 1024u64)
     let cell = rv_script(rv_reply_steps(huge))
     defer std.sync.Shared.release_mutex(move cell)
-    provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } {
+    provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } {
         assert rv_blocked(Reviewer.review(rv_input()).verdict) == "reply_too_large"
     }
 }
@@ -253,9 +283,9 @@ test "reviewer blocks when the adapter cannot start or fails mid-turn" {
     let down = rv_script([])
     defer std.sync.Shared.release_mutex(move down)
     rv_set_start_fails(down)
-    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(down), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "harness_failed"
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(down), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "harness_failed"
     let broken = rv_script([.Fail(host_blood.agents.AdapterError.Failed)])
     defer std.sync.Shared.release_mutex(move broken)
-    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(broken), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "harness_failed"
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(broken), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } { Reviewer.review(rv_input()).verdict }) == "harness_failed"
     assert rv_closes(broken) == 1
 }

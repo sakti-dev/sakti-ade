@@ -25,13 +25,30 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
         if check_shape is .Unsupported {
             return mv_blocked("verification_check_unavailable")
         }
+        if check_shape is .Worktree && input.projects.len() != 1 {
+            return mv_blocked("verification_check_unavailable")
+        }
         let live = match mv_inspect(input.graph.build_id, input.projects) {
             .Ok(live) => live,
             .Err(code) => return mv_blocked(code),
         }
-        if check_shape is .Pinned {
+        if check_shape is .Pinned || check_shape is .Worktree {
             for i in 0..input.projects.len() {
                 let pin = input.projects[i]
+                let snapshot: Option<host_blood.missions.specify.VerificationCheckSnapshot> = if check_shape is .Worktree {
+                    let .Some(db_path) = input.db_path.clone() else {
+                        return mv_blocked("verification_check_unavailable")
+                    }
+                    let .Some(found) = host_blood.missions.build.approved_check_snapshot(
+                        db_path, input.graph.build_id.clone(), input.graph.mission_id.clone(),
+                        input.graph.revision, pin.project.project_id.clone(), input.specification.clone(),
+                    ) else {
+                        return mv_blocked("verification_check_unavailable")
+                    }
+                    .Some(found)
+                } else {
+                    .None
+                }
                 let check_input = host_blood.missions.verify.Input {
                     build: host_blood.missions.build.Authorization {
                         mission_id: input.graph.mission_id.clone(),
@@ -54,6 +71,7 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
                     target_commit: .Some(pin.target_commit.clone()),
                     specification: input.specification.clone(),
                     diff: live.diffs[i].clone(),
+                    check_snapshot: snapshot,
                 }
                 if check_approved(check_input) is .Some(code) {
                     return mv_blocked(code)
@@ -101,13 +119,30 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
         if check_shape is .Unsupported {
             return mv_blocked("verification_check_unavailable")
         }
+        if check_shape is .Worktree && input.projects.len() != 1 {
+            return mv_blocked("verification_check_unavailable")
+        }
         let live = match mv_inspect(input.graph.build_id, input.projects) {
             .Ok(live) => live,
             .Err(code) => return mv_blocked(code),
         }
-        if check_shape is .Pinned {
+        if check_shape is .Pinned || check_shape is .Worktree {
             for i in 0..input.projects.len() {
                 let pin = input.projects[i]
+                let snapshot: Option<host_blood.missions.specify.VerificationCheckSnapshot> = if check_shape is .Worktree {
+                    let .Some(db_path) = input.db_path.clone() else {
+                        return mv_blocked("verification_check_unavailable")
+                    }
+                    let .Some(found) = host_blood.missions.build.approved_check_snapshot(
+                        db_path, input.graph.build_id.clone(), input.graph.mission_id.clone(),
+                        input.graph.revision, pin.project.project_id.clone(), input.specification.clone(),
+                    ) else {
+                        return mv_blocked("verification_check_unavailable")
+                    }
+                    .Some(found)
+                } else {
+                    .None
+                }
                 let check_input = host_blood.missions.verify.Input {
                     build: host_blood.missions.build.Authorization {
                         mission_id: input.graph.mission_id.clone(),
@@ -130,6 +165,7 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
                     target_commit: .Some(pin.target_commit.clone()),
                     specification: input.specification.clone(),
                     diff: live.diffs[i].clone(),
+                    check_snapshot: snapshot,
                 }
                 if check_approved(check_input) is .Some(code) {
                     return mv_blocked(code)
@@ -153,7 +189,8 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
             provide {
                 VerifyCodeDbAccess(scope.clone(), input.projects.clone()),
                 host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
-                VerifyLiveEvidenceRuntime(helper.clone(), scope.clone(), input.projects.clone(), live.roots.clone(), state),
+                VerifyLiveEvidenceRuntime(helper.clone(), input.review_id.clone(), scope.clone(),
+                    input.projects.clone(), live.roots.clone(), state),
                 host_blood.toolkits.codemode.NoCancellation,
                 host_blood.agents.Granted,
             } {
@@ -250,16 +287,23 @@ priv fn mv_prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<ho
             },
             .None => (),
         }
+        let conflict = false
         let candidate = host_blood.missions.integration.combine(
             actual_root,
-            target_commit,
-            tip.mission_commit,
+            target_commit.clone(),
+            tip.mission_commit.clone(),
         ) catch {
-            host_blood.missions.integration.CombineError.Conflict => fail .Conflict,
+            // A conflicting combination contributes no second object diff.
+            // Keep the frozen Project pins intact so the passing Review can
+            // reach Merge, which records the real conflict for repair.
+            host_blood.missions.integration.CombineError.Conflict => {
+                conflict = true
+                tip.mission_commit.clone()
+            },
             host_blood.missions.integration.CombineError.Unavailable => fail .GitUnavailable,
         }
         if tip.merged_commit is .Some(merged) {
-            if !mv_ancestor(git, actual_root, merged, candidate) {
+            if !mv_ancestor(git, actual_root, merged, candidate.clone()) {
                 fail .PinChanged
             }
         }
@@ -269,6 +313,7 @@ priv fn mv_prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<ho
             target_commit: target_commit.clone(),
             candidate: candidate.clone(),
             merged_commit: tip.merged_commit.clone(),
+            conflict: conflict,
         })
     }
     pins
@@ -330,6 +375,7 @@ priv fn mv_valid_graph(input: host_blood.missions.delivery.VerifyInput) -> bool 
             || !mv_full_oid(pin.candidate) {
             return false
         }
+        if pin.conflict && pin.candidate != pin.mission_commit { return false }
         match pin.merged_commit {
             .Some(merged) => if !mv_full_oid(merged) { return false },
             .None => (),
@@ -396,13 +442,46 @@ priv fn mv_inspect(build_id: str, pins: Vec<host_blood.missions.delivery.Project
         }
         let candidate = host_blood.missions.integration.combine(
             actual_root,
-            pin.target_commit,
-            pin.mission_commit,
+            pin.target_commit.clone(),
+            pin.mission_commit.clone(),
         ) catch {
-            host_blood.missions.integration.CombineError.Conflict => return .Err("merge_conflict"),
+            host_blood.missions.integration.CombineError.Conflict => {
+                if !pin.conflict || pin.candidate != pin.mission_commit {
+                    return .Err("review_pin_changed")
+                }
+                let diff = host_blood.missions.integration.combined_diff(
+                    actual_root.clone(),
+                    pin.project.base_commit.clone(),
+                    pin.mission_commit.clone(),
+                ) catch {
+                    _ => return .Err("candidate_unavailable"),
+                }
+                roots.push(actual_root.clone())
+                diffs.push(diff)
+                // The remaining checks for a clean candidate are skipped; the
+                // frozen target and Mission pins still came from this checkout.
+                if pin.project.target_branch == mission_ref { return .Err("invalid_request") }
+                let after = try {
+                    host_blood.projects.onboarding.Review.preflight(actual_root.clone())?
+                } catch {
+                    _ => return .Err("review_pin_changed"),
+                }
+                if after.checkout.target_ref != pin.project.target_branch
+                    || after.checkout.head_oid != pin.target_commit {
+                    return .Err("review_pin_changed")
+                }
+                let .Some(ref_after) = mv_ref_tip(git, actual_root.clone(), mission_ref.clone()) else {
+                    return .Err("candidate_unavailable")
+                }
+                let .Some(typed_after) = ref_after else {
+                    return .Err("review_pin_changed")
+                }
+                if typed_after != pin.mission_commit { return .Err("review_pin_changed") }
+                continue
+            },
             host_blood.missions.integration.CombineError.Unavailable => return .Err("candidate_unavailable"),
         }
-        if candidate != pin.candidate { return .Err("review_pin_changed") }
+        if pin.conflict || candidate != pin.candidate { return .Err("review_pin_changed") }
         if pin.merged_commit is .Some(merged) {
             if !mv_ancestor(git, actual_root, merged, candidate) {
                 return .Err("review_pin_changed")
@@ -436,23 +515,37 @@ priv struct MvSpecification {
     pub checks: Option<str> = .None,
 }
 
+@derive(std.Json)
+priv struct MvWrappedSpecification {
+    pub content: MvSpecification,
+}
+
 @derive(Copy)
 priv enum MvCheckShape {
     None,
     Pinned,
+    Worktree,
     Unsupported,
 }
 
 priv fn mv_check_shape(specification: str) -> MvCheckShape {
-    let parsed = (try std.json.decode<MvSpecification>(specification.clone()))
-    let shape = match parsed {
-        .Ok(value) => value,
+    // Rust-written authorizations wrap the content; Blood stores it directly.
+    let wrapped = (try std.json.decode<MvWrappedSpecification>(specification.clone()))
+    let shape_opt: Option<MvSpecification> = match wrapped {
+        .Ok(value) => .Some(value.content),
         .Err(_) => {
-            if specification.contains("\"verification_check\"") || specification.contains("\"checks\"") {
-                return .Unsupported
+            let direct = (try std.json.decode<MvSpecification>(specification.clone()))
+            match direct {
+                .Ok(value) => .Some(value),
+                .Err(_) => .None,
             }
-            return .None
         },
+    }
+    let .Some(shape) = shape_opt else {
+        if specification.contains("\"verification_check\"") || specification.contains("\"checks\"") {
+            return .Unsupported
+        }
+        return .None
     }
     if shape.checks is .Some(_) { return .Unsupported }
     match shape.verification_check {
@@ -464,7 +557,7 @@ priv fn mv_check_shape(specification: str) -> MvCheckShape {
                     source: check.source.clone(),
                 },
             ) {
-                .Pinned
+                if check.source == "mission_worktree" { .Worktree } else { .Pinned }
             } else {
                 .Unsupported
             }
@@ -511,7 +604,7 @@ priv fn mv_review_turn(
     input: host_blood.missions.delivery.VerifyInput,
     diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
     roots: Vec<str>,
-) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock } {
+) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
@@ -519,6 +612,7 @@ priv fn mv_review_turn(
         history: [],
         tool_binding: .None,
     }
+    record_review_input(input.db_path, input.review_id, request)
     let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let reply: str = ""
@@ -574,7 +668,7 @@ priv fn mv_review_turn_tools(
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
-    std.sys.Clock,
+    std.sys.Clock, std.sys.Fs,
 } {
     let project_ids: Vec<str> = []
     for pin in input.projects.view_of() {
@@ -601,6 +695,7 @@ priv fn mv_review_turn_tools(
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     }
+    record_review_input(input.db_path, input.review_id, request)
     let run_id = host_blood.agents.Adapter.start(request) ?? return .Some("harness_failed")
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let ledger = host_blood.agents.empty_ledger()

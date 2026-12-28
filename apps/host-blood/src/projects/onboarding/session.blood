@@ -68,6 +68,7 @@ pub struct Run {
     pub mission_id: str,
     pub attempt_id: str,
     pub adapter_run_id: str,
+    pub prepared_input: host_blood.conversations.PreparedAcpInput,
     /// Assistant text already committed for this run, so an uncertain `append_text` is told
     /// apart from a lost one.
     pub applied_bytes: u64,
@@ -238,6 +239,7 @@ pub fn begin_bound(
             mission_id: mission.clone(),
             attempt_id: attempt.clone(),
             adapter_run_id,
+            prepared_input: host_blood.conversations.prepare_acp_input(request),
             applied_bytes: turn.assistant_text.len(),
         }),
         .Err(error) => .Finished(commit_failure(mission, attempt, error)?),

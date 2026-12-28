@@ -1,0 +1,159 @@
+namespace host_blood
+
+priv fn dispatch_legacy_merge_publication(path: str) -> i32 needs {
+    WorkerRecoveryStop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    if !(merge_enabled() || multi_enabled()) || WorkerRecoveryStop.requested() != 0u8 { return 0 }
+    let root = host_blood.toolkits.codemode.artifacts_data_root() ?? return 0
+    let .Some(job) = host_blood.missions.merge.claim_legacy_merge(path) ?? return -1 else { return 0 }
+    provide {
+        WorkerRecoveryCancellation, host_blood.missions.MergeAssessmentEvidence.Git,
+        host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
+    } {
+        let result = drive_legacy_merge(path, root, job)
+        if result < 0 && !job.recovering {
+            host_blood.missions.merge.retry_legacy_merge_observation(path, job) ?? return -1
+        }
+        result
+    }
+}
+
+priv fn drive_legacy_merge(
+    path: str, root: str, job: host_blood.missions.merge.MergeAssessmentJob,
+) -> i32 needs {
+    host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    if job.recovering { return recover_legacy_merge(path, job) }
+    for index in 0..job.authority.members.len() {
+        if legacy_merge_stopped(job) { return 0 }
+        let receipts = host_blood.missions.merge.legacy_merge_receipts(path, job) catch {
+            host_blood.missions.merge.MergeAssessmentJournalError.Stale => return quarantine_legacy_publication(path, job),
+            _ => return -1,
+        }
+        for i in 0..job.authority.members.len() {
+            let member = job.authority.members[i]
+            let pin = job.authority.input.projects[i]
+            let worktrees = std.path.join(std.path.join(std.path.join(root, "missions"), job.authority.input.build.mission_id), "worktrees")
+            if member.tree != std.path.join(worktrees, member.project)
+                || !host_blood.missions.MergeAssessmentEvidence.inspect(member, pin, legacy_receipt(receipts, member.project)) {
+                return finish_legacy_publication(path, job, .Some(member.project.clone()), .Stale("identity_changed"))
+            }
+        }
+        let member = job.authority.members[index]
+        let pin = job.authority.input.projects[index]
+        if legacy_receipt(receipts, member.project).is_some() { continue }
+        let proof = host_blood.missions.merge.legacy_accepted_proof(path, job, member.project) ?? return -1
+        let candidate = if proof is .Some(accepted) {
+            if accepted.request.input != job.authority.input || accepted.request.leader != job.authority.leader
+                || accepted.request.project_id != pin.project_id
+                || accepted.evidence_id != host_blood.missions.merge_repair_evidence_id(accepted.request, accepted.candidate)
+                || !host_blood.missions.integration.equivalent_merge_repair(member.location.root, pin, accepted.request.evidence, accepted.candidate) {
+                return finish_legacy_publication(path, job, .Some(member.project.clone()), .Stale("unproven_repair"))
+            }
+            accepted.candidate.clone()
+        } else {
+            let conflict = host_blood.missions.integration.observe_repair_conflict(member.location.root, pin.target_commit, pin.mission_commit)
+            if conflict is .Some(evidence) {
+                return finish_legacy_publication(path, job, .Some(member.project.clone()), .Conflict(evidence))
+            }
+            let reviewed = pin.merge_candidate.clone() ?? pin.mission_commit.clone()
+            if !host_blood.missions.integration.matches_rust_review_candidate(member.location.root, pin.target_commit, pin.mission_commit, reviewed) {
+                return finish_legacy_publication(path, job, .Some(member.project.clone()), .Stale("candidate_unreviewed"))
+            }
+            reviewed
+        }
+        let checked_out = host_blood.missions.merge.legacy_merge_checked_out(member, pin) catch {
+            _ => return finish_legacy_publication(path, job, .Some(member.project.clone()), .Attention("checkout_changed")),
+        }
+        if legacy_merge_stopped(job) { return 0 }
+        let effect = host_blood.missions.merge.LegacyMergeEffect {
+            project_id: member.project.clone(), candidate, checked_out,
+        }
+        host_blood.missions.merge.legacy_begin_merge_effect(path, job, effect) ?? return -1
+        let fence = host_blood.missions.merge.LegacyGitFence {
+            path: path.clone(), job: job.clone(), member: member.clone(),
+            project: pin.clone(), effect: effect.clone(), proof,
+        }
+        let applied = try host_blood.missions.merge.apply_legacy_merge(fence)
+        if legacy_merge_stopped(job) { return 0 }
+        match host_blood.missions.merge.observe_legacy_merge(fence) {
+            .Some(.Applied) => host_blood.missions.merge.legacy_confirm_merge_effect(path, job, pin, effect.candidate) ?? return -1,
+            .Some(.Untouched) => {
+                let end: host_blood.missions.merge.LegacyMergeEnd = match applied {
+                    .Err(.ReviewPinChanged) => .Stale("identity_changed"),
+                    .Err(error) => .Attention(host_blood.missions.merge.error_code(error)),
+                    .Ok(_) => .Attention("not_applied"),
+                }
+                return finish_legacy_publication(path, job, .Some(member.project.clone()), end)
+            },
+            .None => return finish_legacy_publication(path, job, .Some(member.project.clone()), .Uncertain("merge_uncertain")),
+        }
+    }
+    finish_legacy_publication(path, job, .None, .Done)
+}
+
+priv fn recover_legacy_merge(path: str, job: host_blood.missions.merge.MergeAssessmentJob) -> i32 needs {
+    host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    let outstanding = host_blood.missions.merge.legacy_outstanding_merge(path, job) catch {
+        host_blood.missions.merge.MergeAssessmentJournalError.Stale => return quarantine_legacy_publication(path, job),
+        _ => return -1,
+    }
+    if outstanding is .Some(effect) {
+        let index = 0u64
+        while index < job.authority.members.len() && job.authority.members[index].project != effect.project_id {
+            index += 1u64
+        }
+        if index >= job.authority.members.len() { return -1 }
+        let member = job.authority.members[index]
+        let pin = job.authority.input.projects[index]
+        let fence = host_blood.missions.merge.LegacyGitFence {
+            path: path.clone(), job: job.clone(), member: member.clone(), project: pin.clone(),
+            effect: effect.clone(), proof: .None,
+        }
+        let observed = host_blood.missions.merge.observe_legacy_merge(fence)
+        if legacy_merge_stopped(job) { return 0 }
+        match observed {
+            .Some(.Applied) => host_blood.missions.merge.legacy_confirm_merge_effect(path, job, pin, effect.candidate) ?? return -1,
+            .Some(.Untouched) => return finish_legacy_publication(path, job, .Some(effect.project_id.clone()), .Await),
+            .None => return finish_legacy_publication(path, job, .Some(effect.project_id.clone()), .Uncertain("merge_uncertain")),
+        }
+    }
+    let receipts = host_blood.missions.merge.legacy_merge_receipts(path, job) ?? return -1
+    let end: host_blood.missions.merge.LegacyMergeEnd = if receipts.len() == job.authority.members.len() { .Done } else { .Await }
+    finish_legacy_publication(path, job, .None, end)
+}
+
+priv fn legacy_receipt(receipts: Vec<host_blood.missions.MergeReceipt>, project: str) -> Option<str> {
+    for receipt in receipts.view_of() {
+        if receipt.project_id == project { return .Some(receipt.merged_commit.clone()) }
+    }
+    .None
+}
+
+priv fn finish_legacy_publication(
+    path: str, job: host_blood.missions.merge.MergeAssessmentJob, project: Option<str>,
+    end: host_blood.missions.merge.LegacyMergeEnd,
+) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    match try host_blood.missions.merge.legacy_finish_merge(path, job, project, end) {
+        .Ok(_) => 1,
+        .Err(.Stale) => quarantine_legacy_publication(path, job),
+        .Err(_) => -1,
+    }
+}
+
+priv fn quarantine_legacy_publication(path: str, job: host_blood.missions.merge.MergeAssessmentJob) -> i32 needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    host_blood.missions.merge.quarantine_legacy_merge(path, job) ?? return -1
+    1
+}
+
+priv fn legacy_merge_stopped(job: host_blood.missions.merge.MergeAssessmentJob) -> bool needs { host_blood.toolkits.codemode.Cancellation } {
+    host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+        mission_id: job.authority.input.build.mission_id.clone(), attempt_id: job.operation_id.clone(),
+    })
+}

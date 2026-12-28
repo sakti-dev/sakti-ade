@@ -1,0 +1,203 @@
+namespace host_blood
+
+// Wire adapter for Verify reviewer follow-up chat and rework:
+// - POST /v1/missions/{id}/verify/rework
+// - GET  /v1/missions/{id}/verify/reviews/{review_id}/runs/{run_id}/chat
+// - POST /v1/missions/{id}/verify/reviews/{review_id}/runs/{run_id}/chat/messages
+
+@derive(std.Json)
+priv struct VerifyReworkEnvelope {
+    pub body: VerifyReworkBody,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VerifyReworkBody {
+    pub request_id: str,
+    pub review_id: str,
+    pub direction: str,
+}
+
+@derive(std.Json)
+priv struct VerifyChatSendEnvelope {
+    pub body: VerifyChatSendBody,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VerifyChatSendBody {
+    pub request_id: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+priv struct VerifyReworkAck {
+    pub request_id: str,
+}
+
+priv fn verify_follow_db_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_BUILD_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(root) => .Some(std.path.join(root, "host.sqlite3")),
+        .None => .None,
+    }
+}
+
+priv fn verify_follow_error(error: host_blood.missions.verify.VerifyChatError) -> str {
+    iroh_error(
+        host_blood.missions.verify.verify_chat_status(error),
+        host_blood.missions.verify.verify_chat_code(error),
+    )
+}
+
+priv fn verify_follow_digits(value: str) -> bool {
+    if value.is_empty() { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48u8 || byte > 57u8 { return false }
+    }
+    true
+}
+
+priv fn verify_follow_page(
+    query: Option<str>,
+) -> Option<(Option<u64>, Option<u32>)> {
+    let after: Option<u64> = .None
+    let limit: Option<u32> = .None
+    if query is .Some(raw) {
+        if !raw.is_empty() {
+            for pair in raw.split("&") {
+                if pair.is_empty() { return .None }
+                let kv = pair.split("=")
+                if kv.len() != 2u64 { return .None }
+                if kv[0] == "after_sequence" && after is .None {
+                    if !verify_follow_digits(kv[1].clone()) { return .None }
+                    let parsed = std.num.parse_u64(kv[1].clone()) catch { _ => return .None }
+                    after = .Some(parsed)
+                } else if kv[0] == "limit" && limit is .None {
+                    if !verify_follow_digits(kv[1].clone()) { return .None }
+                    let parsed = std.num.parse_u32(kv[1].clone()) catch { _ => return .None }
+                    limit = .Some(parsed)
+                } else if kv[0] == "after_sequence" || kv[0] == "limit" {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some((after, limit))
+}
+
+// Route one Verify follow-up or rework request. Returns `.None` for unowned paths.
+pub fn verify_follow_route(
+    method: str, path: str, text: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let raw_parts = path.split("?")
+    let base = raw_parts[0]
+    let query: Option<str> = if raw_parts.len() >= 2u64 {
+        let joined = raw_parts[1].clone()
+        if raw_parts.len() > 2u64 {
+            for index in 2..raw_parts.len() {
+                joined.push("?")
+                joined.push(raw_parts[index])
+            }
+        }
+        .Some(joined)
+    } else {
+        .None
+    }
+    let parts = base.split("/")
+    if parts.len() < 6u64 || parts[1] != "v1" || parts[2] != "missions"
+        || parts[4] != "verify"
+    {
+        return .None
+    }
+    let rework = parts.len() == 6u64 && parts[5] == "rework"
+    let chat = parts.len() == 10u64 && parts[5] == "reviews" && parts[7] == "runs"
+        && parts[9] == "chat"
+    let messages = parts.len() == 11u64 && parts[5] == "reviews" && parts[7] == "runs"
+        && parts[9] == "chat" && parts[10] == "messages"
+    if !rework && !chat && !messages { return .None }
+    let allowed = if rework || messages { method == "POST" } else { method == "GET" }
+    if !allowed { return .Some(iroh_error(405, "invalid_request")) }
+    let mission = parts[3]
+    if !host_blood.workers.attempt_details.canonical_uuid(mission.clone()) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let path_db = verify_follow_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
+    if rework {
+        let envelope = std.json.decode<VerifyReworkEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let body = envelope.body
+        if !host_blood.workers.attempt_details.canonical_uuid(body.request_id.clone())
+            || !host_blood.workers.attempt_details.canonical_uuid(body.review_id.clone())
+        {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        return match try host_blood.missions.verify.verify_rework(
+            path_db,
+            mission.clone(),
+            body.request_id.clone(),
+            body.review_id.clone(),
+            body.direction.clone(),
+        ) {
+            .Ok(value) => .Some(iroh_reply(
+                if value.created { 202 } else { 200 },
+                VerifyReworkAck { request_id: value.request_id },
+            )),
+            .Err(error) => .Some(verify_follow_error(error)),
+        }
+    }
+    let review = parts[6]
+    let run = parts[8]
+    if !host_blood.workers.attempt_details.canonical_uuid(review.clone())
+        || !host_blood.workers.attempt_details.canonical_uuid(run.clone())
+    {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    if chat {
+        let .Some((after, limit)) = verify_follow_page(query) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        return match try host_blood.missions.verify.verify_chat_transcript(
+            path_db, mission.clone(), review.clone(), run.clone(), after, limit,
+        ) {
+            .Ok(value) => .Some(iroh_reply(200, value)),
+            .Err(error) => .Some(verify_follow_error(error)),
+        }
+    }
+    if query is .Some(_) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let envelope = std.json.decode<VerifyChatSendEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+    let body = envelope.body
+    match try host_blood.missions.verify.verify_chat_send(
+        path_db,
+        mission.clone(),
+        review.clone(),
+        run.clone(),
+        body.request_id.clone(),
+        body.text.clone(),
+    ) {
+        .Ok(value) => .Some(iroh_reply(
+            if value.created { 202 } else { 200 }, value.message,
+        )),
+        .Err(error) => .Some(verify_follow_error(error)),
+    }
+}
+
+// Focused route seam using the raw envelope text.
+pub fn verify_follow_wire(
+    method: str, path: str, text: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    verify_follow_route(method, path, text)
+}

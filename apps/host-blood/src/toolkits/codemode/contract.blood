@@ -12,6 +12,10 @@ pub struct Script {
     pub code: str,
     pub tools: Vec<str>,
     pub timeout_ms: u64,
+    /// Host-bound ACP session identity for approval scoping, never provider code.
+    pub session_id: Option<str> = .None,
+    /// Override the context journal key when it differs from the execution scope.
+    pub context_operation_id: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -19,6 +23,8 @@ pub struct ToolCall {
     pub call_id: u64,
     pub name: str,
     pub args_json: str,
+    @std.Json(omit_empty)
+    pub source_line: Option<u32> = .None,
 }
 
 @derive(std.Json)
@@ -38,6 +44,8 @@ pub enum RuntimeError {
 pub struct Outcome {
     pub ok: bool,
     pub result_json: str,
+    pub console_output: Option<str> = .None,
+    pub error_line: Option<u64> = .None,
 }
 
 /// JSON text preserves values across the helper pipe and SQLite.

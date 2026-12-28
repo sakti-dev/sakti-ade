@@ -10,6 +10,23 @@ priv struct MultiMergeEnvelope {
     pub body: host_blood.missions.delivery.MergeRequest,
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MultiVerifyRetryBody {
+    pub request_id: Option<str> = .None,
+    pub review_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MultiVerifyRetryEnvelope {
+    pub body: Option<MultiVerifyRetryBody> = .None,
+}
+
+@derive(std.Json)
+priv struct VerifyCommandAck {
+    pub request_id: str,
+}
+
 priv fn multi_enabled() -> bool needs { std.sys.Env } {
     build_db().is_some() && (std.sys.Env.var("SAKTI_BLOOD_MULTI_PROJECT") ?? "") == "1"
 }
@@ -69,8 +86,40 @@ priv fn multi_route(route: IrohRoute, text: str) -> Option<str> needs {
         }
         let .Some(saved) = graph else { return .None }
         if action == "verify" && parts.len() == 6 && route.method == "POST" {
-            host_blood.missions.delivery.queue_review(path, saved.build_id) catch { error => return .Some(multi_error(error)) }
-            return .Some(iroh_reply(202, true))
+            let input = std.json.decode<MultiVerifyRetryEnvelope>(text) ?? {
+                return .Some(iroh_error(400, "invalid_request"))
+            }
+            let body = match input.body {
+                .Some(value) => value,
+                .None => MultiVerifyRetryBody { request_id: .None, review_id: .None },
+            }
+            match (body.request_id, body.review_id) {
+                (.None, .None) => {
+                    host_blood.missions.delivery.queue_review(path, saved.build_id) catch {
+                        error => return .Some(multi_error(error)),
+                    }
+                    return .Some(iroh_reply(202, true))
+                },
+                (.Some(request_id), .Some(review_id)) => {
+                    let outcome = host_blood.missions.delivery.retry_multi_review_command(
+                        path, mission.clone(), saved.build_id.clone(),
+                        host_blood.missions.verify.ReviewCommandRequest {
+                            request_id: request_id.clone(),
+                            review_id: review_id,
+                        },
+                    ) catch {
+                        error => return .Some(iroh_error(
+                            host_blood.missions.verify.review_command_error_status(error),
+                            host_blood.missions.verify.review_command_error_code(error),
+                        )),
+                    }
+                    return .Some(iroh_reply(
+                        if outcome.replayed { 200 } else { 202 },
+                        VerifyCommandAck { request_id: request_id },
+                    ))
+                },
+                _ => return .Some(iroh_error(400, "invalid_request")),
+            }
         }
         if action == "merge" && route.method == "POST" {
             return .Some(multi_approve_merge(path, saved, text))
@@ -132,6 +181,10 @@ priv fn multi_error(error: host_blood.missions.delivery.Error) -> str {
         .Conflict => iroh_error(409, "merge_conflict"),
         .DirtyCheckout => iroh_error(409, "dirty_target"),
         .GitUnavailable => iroh_error(503, "checkout_unavailable"),
+        .CheckUnavailable => iroh_error(422, "contract_freeze_check_unavailable"),
+        .CheckSnapshotMissing => iroh_error(422, "contract_freeze_check_snapshot_missing"),
+        .CheckSnapshotStale => iroh_error(422, "contract_freeze_check_snapshot_stale"),
+        .SingleProjectRequired => iroh_error(422, "contract_freeze_single_project_required"),
         .StoreUnavailable => iroh_error(503, "store_unavailable"),
     }
 }
@@ -196,6 +249,7 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
     host_blood.missions.delivery.Verifier, std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
     let id = std.Uuid.v4() ?? return -1
+    let review_id = std.Uuid.text(id)
     let selections = host_blood.missions.delivery.build_selections(path, job.graph.build_id) ?? return -1
     if !(host_blood.missions.delivery.begin_review(path, job.graph.clone()) ?? return -1) { return 0 }
     let prepared = try host_blood.missions.delivery.Verifier.prepare(job.tips)
@@ -207,7 +261,8 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
                 .Err(_) => host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: "required_skill_unavailable" } },
                 .Ok(required) => host_blood.missions.delivery.Verifier.verify(host_blood.missions.delivery.VerifyInput {
                     graph: job.graph.clone(), specification: job.specification.clone(), projects: projects.clone(),
-                    selection: .Some(selections.verify), workflow_context: required,
+                    selection: .Some(selections.verify), workflow_context: required, db_path: .Some(path.clone()),
+                    review_id: .Some(review_id.clone()),
                 }),
             }
             (projects.clone(), result)
@@ -217,7 +272,7 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
         .Err(_) => ([], host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: "verification_unavailable" } }),
     }
     host_blood.missions.delivery.save_review(path, host_blood.missions.delivery.Review {
-        review_id: std.Uuid.text(id), build_id: job.graph.build_id.clone(),
+        review_id, build_id: job.graph.build_id.clone(),
         revision: job.graph.revision, projects: pins, verdict: outcome.verdict, verdict_receipt: outcome.receipt,
     }) ?? return -1
     1
@@ -228,20 +283,37 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
     host_blood.toolkits.scripts.ScriptBridge, std.os.Libc,
 } {
     if !multi_enabled() { return 0 }
-    if !multi_worker_ready(path) { return 0 }
+    let now = host_blood.projects.onboarding.now_ms()
+    let adopted = host_blood.missions.lifecycle.adopt_ready_launch(path, now)
+    if !multi_worker_ready(path) { return if adopted { 1 } else { 0 } }
+    let advanced = host_blood.missions.delivery.advance_leader_adjustments(path, now)
     let data_dir = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return -1
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return -1
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return -1
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return -1
     let attempt = std.Uuid.v4() ?? return -1
     provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
-        let claimed = host_blood.missions.delivery.Scheduler.claim_next(std.Uuid.text(attempt), host_blood.projects.onboarding.now_ms()) ?? return 0
-        let .Some(claim) = claimed else { return 0 }
+        let claimed = host_blood.missions.delivery.Scheduler.claim_next(std.Uuid.text(attempt), now) ?? return 0
+        let .Some(claim) = claimed else { return if advanced > 0u64 { 1 } else { 0 } }
         let mode = host_blood.missions.delivery.permission_mode(path, claim.build.mission_id) ?? return multi_finish_worker(claim, .Failed { code: "permission_mode_unavailable" })
         let selections = host_blood.missions.delivery.build_selections(path, claim.build.build_id) ?? return multi_finish_worker(claim, .Failed { code: "store_unavailable" })
+        let worker = selections.worker.clone()
         let required = host_blood.skills.required_prompt(path, .Worker, [claim.slice.project_id.clone()]) ?? return multi_finish_worker(claim, .Failed { code: "required_skill_unavailable" })
+        let inherited = host_blood.missions.delivery.inherited_worker_plan(
+            path, claim.build.build_id, claim.slice.slice_id, claim.slice.project_id,
+        ) ?? return multi_finish_worker(claim, .Failed { code: "worker_handoff_unavailable" })
+        if inherited is .Some(plan) {
+            if plan.declaration.worker is .Some(config) {
+                worker = host_blood.missions.delivery.inherited_selection(config)
+            }
+            let details = match plan.handoff {
+                .Some(handoff) => "\nSaved handoff requirements: ${std.json.encode(handoff)}",
+                .None => "",
+            }
+            required = "${required}\nApproved objective: ${plan.declaration.objective}${details}"
+        }
         if !(host_blood.workers.select_worker_dispatch(mode, .None, true) is .NativeFullAccess) {
-            return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, selections.worker, required))
+            return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, worker, required))
         }
         let coordination = coordination_run_for_claim(claim.clone())
         provide {
@@ -251,19 +323,20 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
             host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
             host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
-            WorkerToolkitAuthority(path, claim.clone()), WorkerScriptWorkspace,
+            WorkerToolkitAuthority(path, claim.clone(), .FullAccess), WorkerScriptWorkspace,
             WorkerGitAccess, host_blood.toolkits.workspace.GitEvidence.Host,
             WorkerCodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_dir),
             host_blood.toolkits.workspace.Scan.Host,
             host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path),
             host_blood.toolkits.workspace.WorkspaceRead.Git,
             host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
-            host_blood.toolkits.scripts.ScriptProcess.Native,
+            host_blood.toolkits.scripts.ScriptProcess.Scoped,
             host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
             host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
             host_blood.toolkits.workspace.ProjectNames.Host,
             host_blood.workers.Checkpoint.Host(path),
             WorkerToolkitDispatcher,
+            WorkerExternalReads(path, data_dir),
             WorkerCoordinationDispatcher(path, coordination.clone()),
             MultiWorkerCancellation(path, claim.clone()),
             WorkerOverflowRuntime(helper, path, data_dir, coordination.clone()),
@@ -283,6 +356,8 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             tools.push("edit")
             tools.push("write")
             tools.push("script.manage")
+            tools.push("skill.read")
+            tools.push("skill.list")
             for name in worker_coordination_tool_names() { tools.push(name.clone()) }
             for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
             for name in worker_scan_tool_names() { tools.push(name.clone()) }
@@ -291,8 +366,10 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             }
             let outcome = provide {
                 host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
-                    selection: selections.worker, use_claim_base: true,
+                    selection: worker, use_claim_base: true,
                     toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
+                    context_db: .Some(path.clone()),
+                    graph_chat: true,
                 }),
             } {
                 host_blood.workers.Worker.run(claim.clone())

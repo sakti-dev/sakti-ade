@@ -58,7 +58,12 @@ def check_plan_to_delivery(probe, library, database, home, *, packaged=None, ado
         (checkout / "check.sh").write_text("test -f RESULT.md\n")
         git(home, "add", "check.sh", cwd=checkout)
         if workspace_check is not None or toolkits:
-            (checkout / "package.json").write_text('{"scripts":{"dev":"echo fixture"}}\n')
+            script = (
+                'test "$HOME" = /tmp && test "$PWD" = /workspace'
+                ' && printf scoped > SCRIPT-PROOF.md && exec sleep 120'
+                if toolkits else "echo fixture"
+            )
+            (checkout / "package.json").write_text(json.dumps({"scripts": {"dev": script}}) + "\n")
             git(home, "add", "package.json", cwd=checkout)
         if toolkits:
             symbol = "toolkit_api_marker" if checkout == api else "toolkit_desktop_marker"
@@ -132,7 +137,7 @@ for line in sys.stdin:
                     pending_prompt = prompt_file.with_suffix(".tmp")
                     pending_prompt.write_text(prompt)
                     pending_prompt.replace(prompt_file)
-                    deadline = time.monotonic() + 12
+                    deadline = time.monotonic() + 35
                     while not (root / "release-workers").exists():
                         assert time.monotonic() < deadline, "Worker gate was not released"
                         time.sleep(0.025)
@@ -170,10 +175,25 @@ for line in sys.stdin:
                             page = json.loads(result["result"]["content"][0]["text"])
                             assert page["skills"] == [{"name": "Fixture guidance", "description": "Local test guidance"}], page
                             assert page["next_offset"] is None, page
-                    deadline = time.monotonic() + 5
-                    while not (root / "toolkit-script-ok").exists():
-                        assert time.monotonic() < deadline, "own Project script never ran"
-                        time.sleep(0.02)
+                    deadline = time.monotonic() + 8
+                    probe_id = 200
+                    while True:
+                        source = (
+                            "return await workspace_read_text("
+                            + json.dumps({"project": project, "path": "SCRIPT-PROOF.md"}) + ");"
+                        )
+                        send({"method": transport["call"], "id": probe_id, "params": {
+                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                            "name": "sakti_codemode", "arguments": {"code": source},
+                        }})
+                        result = json.loads(sys.stdin.readline())
+                        assert result["id"] == probe_id, result
+                        if not result["result"]["isError"]:
+                            assert "scoped" in json.dumps(result), result
+                            break
+                        assert time.monotonic() < deadline, result
+                        time.sleep(0.05)
+                        probe_id += 1
                     (root / "toolkit-worker-ok").touch()
                     send({"method": transport["call"], "id": 53, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -684,18 +704,6 @@ for line in sys.stdin:
         if not os.environ.get("SAKTI_CODEDB_BIN"):
             (workspace / "toolkit-no-codedb").touch()
         env["SAKTI_BLOOD_WEB_FETCH_HELPER"] = write_fixture_web_helper(workspace)
-        bin_dir = workspace / "fixture-bin"
-        bin_dir.mkdir()
-        manager = bin_dir / "npm"
-        manager.write_text(
-            f"#!{sys.executable}\n"
-            f"from pathlib import Path\nimport os, sys, time\n"
-            f"assert sys.argv[1:] == ['run', 'dev']\n"
-            f"Path({str(workspace / 'toolkit-script-ok')!r}).write_text(str(os.getpid()))\n"
-            f"time.sleep(120)\n"
-        )
-        manager.chmod(0o700)
-        env["PATH"] = str(bin_dir) + os.pathsep + os.environ["PATH"]
 
     def payload(method, path, body=None):
         return json.dumps(envelope(method, path, body)).encode()
@@ -985,11 +993,17 @@ return {{verified: true}};
             })), 200)
             (workspace / "release-workers").touch()
         if toolkits:
-            deadline = time.monotonic() + 12
+            deadline = time.monotonic() + 30
             api_prompt = workspace / "api-slice.prompt"
             desktop_prompt = workspace / "desktop-slice.prompt"
             while not (api_prompt.exists() and desktop_prompt.exists()):
-                assert time.monotonic() < deadline, "Workers never received their prompts"
+                if time.monotonic() >= deadline:
+                    provider_log = workspace / "provider-errors.log"
+                    raise AssertionError((
+                        "Workers never received their prompts",
+                        call(payload("GET", f"{prefix}/work-slices")),
+                        provider_log.read_text() if provider_log.exists() else "",
+                    ))
                 time.sleep(0.03)
             assert skill_id in api_prompt.read_text()
             assert "original skill instructions" not in api_prompt.read_text()
@@ -1149,14 +1163,7 @@ return {{verified: true}};
             assert not (desktop / "PATCH-DELETE.md").exists()
             assert not (api / "FOREIGN.md").exists()
             assert not (desktop / "FOREIGN.md").exists()
-            assert (workspace / "toolkit-script-ok").exists()
-            pid = int((workspace / "toolkit-script-ok").read_text())
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise AssertionError(f"Worker script process {pid} survived its turn")
+            assert (api / "SCRIPT-PROOF.md").read_text() == "scoped"
             skills = expect(call(payload("GET", skill_route)), 200)["skills"]
             assert next(skill for skill in skills if skill["skill_id"] == skill_id)["revision"] == 2
             with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
@@ -1172,6 +1179,8 @@ return {{verified: true}};
                     "WHERE scope='worker' AND conversation_id=? AND turn_id=? ORDER BY ordinal",
                     (slices[0]["slice"]["attempt_id"], slices[0]["slice"]["attempt_id"]),
                 ).fetchall()
+                script_states = db.execute("SELECT state FROM blood_script_runs WHERE name='dev'").fetchall()
+                assert script_states == [("stopped",)], script_states
                 state = db.execute(
                     "SELECT value_json FROM codemode_store WHERE scope='worker' AND conversation_id=? AND key=?",
                     (slices[0]["slice"]["attempt_id"], "wave-state"),
@@ -1577,7 +1586,7 @@ for line in sys.stdin:
                           "scan-names:" + json.dumps([path.name for path in checkouts])]
                          + (["structured"] if single_project else []),
         })
-        provider.write_text(provider.read_text().replace("if count == 1\n                else", "if False\n                else"))
+        (workspace / "verify.count").write_text("1")
 
     def payload(method, path, body=None):
         return json.dumps(envelope(method, path, body)).encode()

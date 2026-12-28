@@ -5,6 +5,56 @@ pub struct BuildSelections {
     pub verify: host_blood.agents.Selection,
 }
 
+pub struct InheritedWorkerPlan {
+    pub declaration: host_blood.missions.specify.LeaderControlSlice,
+    pub handoff: Option<host_blood.missions.specify.LeaderControlHandoff> = .None,
+}
+
+pub fn inherited_selection(config: host_blood.agents.Configuration) -> host_blood.agents.Selection {
+    let configuration = config.clone()
+    if configuration.agent_id == "mistral-vibe" { configuration.agent_id = "vibe" }
+    host_blood.agents.Selection { configuration }
+}
+
+/// The scheduler stores its dependency projection separately from the
+/// accepted launch. Worker identity and instructions come from that launch.
+pub fn inherited_worker_plan(path: str, build: str, slice: str, project: str) -> Option<InheritedWorkerPlan> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let table = db.query("SELECT 1 FROM sqlite_schema WHERE name='blood_lifecycle_handoffs'") ?? fail Error.StoreUnavailable
+    if table.is_empty() { return .None }
+    let graph = db.query_params(
+        "SELECT g.graph FROM slice_generations g JOIN blood_lifecycle_handoffs h USING(build_id,operation_id)
+         WHERE g.build_id=? AND g.state='ready'",
+        [bsqlite.OwnedVal.text(build)],
+    ) ?? fail Error.StoreUnavailable
+    if graph.is_empty() { return .None }
+    let launch = std.json.decode<host_blood.missions.specify.SettledLaunchGraph>(text_cell(graph, 0u64, 0u64)?) ?? fail Error.StoreUnavailable
+    for item in launch.slices.view_of() {
+        if item.id != slice { continue }
+        if item.project_id != project { fail Error.PinChanged }
+        let handoff: Option<host_blood.missions.specify.LeaderControlHandoff> = .None
+        let schema = db.query("SELECT 1 FROM sqlite_schema WHERE name='orchestration_handoffs'") ?? fail Error.StoreUnavailable
+        if !schema.is_empty() {
+            let rows = db.query_params(
+                "SELECT payload FROM orchestration_handoffs WHERE build_id=? AND step_id=?",
+                [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(slice)],
+            ) ?? fail Error.StoreUnavailable
+            if !rows.is_empty() {
+                let saved = std.json.decode<host_blood.missions.specify.LeaderControlHandoff>(
+                    text_cell(rows, 0u64, 0u64)?,
+                ) ?? fail Error.StoreUnavailable
+                if saved.step_id != slice || saved.objective != item.objective { fail Error.PinChanged }
+                handoff = .Some(saved)
+            }
+        }
+        return .Some(InheritedWorkerPlan { declaration: item.clone(), handoff })
+    }
+    fail Error.PinChanged
+}
+
 /// Adopted builds without a binding keep their original managed defaults.
 pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable

@@ -45,10 +45,11 @@ for line in sys.stdin:
         params = msg["params"]
         prompt = json.dumps(params)
         transport = (params.get("_meta") or {}).get("saktiTools")
-        if transport:
+        verifying = "Review the" in prompt or "verify.submit_verdict" in prompt or "ACCEPTANCE.md" in prompt and "desktop-slice" in prompt and "(" not in prompt.split("ACCEPTANCE.md")[0][-30:]
+        deliverable = next((name for name in ("api-slice", "desktop-slice", "acceptance-slice")
+                            if f"({name})" in prompt), None)
+        if transport and deliverable is not None:
             projects = json.loads((root / "projects.json").read_text())
-            deliverable = next(name for name in ("api-slice", "desktop-slice", "acceptance-slice")
-                               if f"({name})" in prompt)
             if deliverable != "acceptance-slice":
                 (root / deliverable).touch()
                 deadline = time.monotonic() + 8
@@ -74,10 +75,23 @@ for line in sys.stdin:
         else:
             assert "ACCEPTANCE.md" in prompt and "desktop-slice" in prompt, params
             (root / "review-prompt").write_text(prompt)
+            verdict = {"verdict": "passed", "summary": "Both Projects meet the specification."}
+            if transport:
+                projects = json.loads((root / "projects.json").read_text())
+                code = (
+                    "await tool_call({name:'verify.commit',arguments:{project:" + json.dumps(projects[0]) + "}});"
+                    "return await tool_call({name:'verify.submit_verdict',arguments:" + json.dumps(verdict) + "});"
+                )
+                send({"method": transport["call"], "id": 80, "params": {
+                    "sessionId": "multi-fixture", "binding": transport["binding"],
+                    "name": "sakti_codemode", "arguments": {"code": code},
+                }})
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == 80 and not reply["result"]["isError"], reply
             send({"method": "session/update", "params": {
                 "sessionId": "multi-fixture", "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": '{"verdict":"passed","summary":"Both Projects meet the specification."}'},
+                    "content": {"type": "text", "text": json.dumps(verdict)},
                 },
             }})
     result = {

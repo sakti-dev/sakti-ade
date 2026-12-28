@@ -226,70 +226,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         limit: Option<u64>,
     ) -> ScanRead fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        let data = scan_file_bytes(target.path)?
-        let view = data.view_of()
-        let text: Option<str> = scan_text_of_data(view)
-        match text {
-            .None => scan_binary_reply(path, view.len()),
-            .Some(body) => {
-                let start: u64 = match offset {
-                    .Some(value) => value,
-                    .None => 1u64,
-                }
-                if start == 0u64 {
-                    fail .InvalidPath
-                }
-                let cap: u64 = match limit {
-                    .Some(value) => value,
-                    .None => SCAN_READ_DEFAULT_LIMIT,
-                }
-                let lines = scan_split_lines(body)
-                let total = lines.len()
-                let content = ""
-                let shown = 0u64
-                let cut = false
-                let index = 0u64
-                while index < lines.len() {
-                    let line_no = index + 1u64
-                    index += 1u64
-                    if line_no < start {
-                        continue
-                    }
-                    if cut || shown == cap || (shown != 0u64 && content.len() == SCAN_READ_PAGE_BYTES) {
-                        cut = true
-                        continue
-                    }
-                    if shown > 0u64 {
-                        content.push("\n")
-                    }
-                    let remaining = if content.len() >= SCAN_READ_PAGE_BYTES {
-                        0u64
-                    } else {
-                        SCAN_READ_PAGE_BYTES - content.len()
-                    }
-                    let line = lines[line_no - 1u64]
-                    let want = if remaining < line.len() { remaining } else { line.len() }
-                    let n = line.floor_char_boundary(want)
-                    content.push(line[0..n].clone())
-                    if n < line.len() {
-                        cut = true
-                    }
-                    shown += 1u64
-                }
-                let end_line = start.saturating_sub(1u64) + shown
-                ScanRead {
-                    path: path.clone(),
-                    binary: .None,
-                    bytes: .None,
-                    mime_hint: .None,
-                    content: .Some(content),
-                    start_line: .Some(start),
-                    end_line: .Some(end_line),
-                    total_lines: .Some(total),
-                    truncated: .Some(cut),
-                }
-            }
-        }
+        provide { ScanSource.Workspace } { scan_read_at(target, path, offset, limit)? }
     }
 
     fn ls(
@@ -299,33 +236,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         limit: Option<u64>,
     ) -> ScanLs fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
-            .Some(stat) => stat,
-            .None => fail .NotFound,
-        }
-        if stat.kind != .Dir {
-            fail .Forbidden
-        }
-        let rows = scan_rows(target.root.clone(), target.path.clone(), false)?
-        let cap: u64 = match limit {
-            .Some(value) => value,
-            .None => SCAN_LS_DEFAULT_LIMIT,
-        }
-        let truncated = rows.len() > cap
-        let entries: Vec<ScanEntry> = []
-        let taken = 0u64
-        for row in rows.view_of() {
-            if taken >= cap {
-                break
-            }
-            entries.push(ScanEntry {
-                name: row.name.clone(),
-                kind: row.kind.clone(),
-                size: row.size,
-            })
-            taken += 1u64
-        }
-        ScanLs { entries: entries, truncated: truncated }
+        provide { ScanSource.Workspace } { scan_ls_at(target, limit, .None)? }
     }
 
     fn find(
@@ -336,35 +247,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         limit: Option<u64>,
     ) -> ScanFind fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
-            .Some(stat) => stat,
-            .None => fail .NotFound,
-        }
-        if stat.kind != .Dir {
-            fail .Forbidden
-        }
-        let compiled = scan_glob_patterns(pattern.clone())?
-        let rows = scan_rows(target.root.clone(), target.path.clone(), true)?
-        let cap: u64 = match limit {
-            .Some(value) => value,
-            .None => SCAN_FIND_DEFAULT_LIMIT,
-        }
-        let files: Vec<str> = []
-        let truncated = false
-        for row in rows.view_of() {
-            if row.kind != "file" {
-                continue
-            }
-            if !scan_glob_matches(compiled.view_of(), pattern.clone(), row.name.clone()) {
-                continue
-            }
-            if files.len() >= cap {
-                truncated = true
-                break
-            }
-            files.push(row.name.clone())
-        }
-        ScanFind { files: files, truncated: truncated }
+        provide { ScanSource.Workspace } { scan_find_at(target, pattern, limit, .None)? }
     }
 
     fn grep(
@@ -379,144 +262,278 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         limit: Option<u64>,
     ) -> ScanGrep fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
-            .Some(stat) => stat,
-            .None => fail .NotFound,
-        }
-        let single = stat.kind == .File
-        if stat.kind != .File && stat.kind != .Dir {
-            fail .Forbidden
-        }
-        if single && stat.nlink > 1u64 {
-            fail .Forbidden
-        }
-        if single && stat.len > SCAN_MAX_BLOB_BYTES {
-            fail .LimitExceeded
-        }
-        let matcher = scan_grep_matcher(pattern.clone(), literal, ignore_case)?
-        let glob_patterns: Vec<str> = match glob {
-            .Some(value) => scan_glob_patterns(value.clone())?,
-            .None => [],
-        }
-        let has_glob = glob is .Some(_)
-        let glob_source: str = match glob {
-            .Some(value) => value.clone(),
-            .None => "",
-        }
-        let rows: Vec<ScanRow> = if single {
-            let normalized: str = match scan_relative_path(path) {
+        provide { ScanSource.Workspace } { scan_grep_at(target, path, pattern, glob, literal, ignore_case, context, limit, .None)? }
+    }
+}
+
+priv fn scan_read_at(target: Target, path: str, offset: Option<u64>, limit: Option<u64>) -> ScanRead needs { ScanSource, std.sys.Fs } fails { Error } {
+    let data = ScanSource.bytes(target.path, SCAN_MAX_BLOB_BYTES)?
+    let view = data.view_of()
+    let text: Option<str> = scan_text_of_data(view)
+    match text {
+        .None => scan_binary_reply(path, view.len()),
+        .Some(body) => {
+            let start: u64 = match offset {
                 .Some(value) => value,
-                .None => path.clone(),
+                .None => 1u64,
             }
-            [ScanRow {
-                name: scan_basename(normalized),
-                kind: "file",
-                size: .None,
-            }]
-        } else {
-            scan_rows(target.root.clone(), target.path.clone(), true)?
-        }
-        let cap: u64 = match limit {
-            .Some(value) => value,
-            .None => SCAN_GREP_DEFAULT_LIMIT,
-        }
-        let raw_context: u64 = match context {
-            .Some(value) => value,
-            .None => 0u64,
-        }
-        let ctx = grep_context_limit(raw_context)
-        let hits: Vec<ScanHit> = []
-        let truncated = false
-        let used = 0u64
-        let inspected = 0u64
-        for row in rows.view_of() {
-            if has_glob && !scan_glob_matches(glob_patterns.view_of(), glob_source.clone(), row.name.clone()) {
-                continue
+            if start == 0u64 {
+                fail .InvalidPath
             }
-            if row.size is .Some(size) {
-                if size > SCAN_MAX_BLOB_BYTES {
-                    truncated = true
+            let cap: u64 = match limit {
+                .Some(value) => value,
+                .None => SCAN_READ_DEFAULT_LIMIT,
+            }
+            let lines = scan_split_lines(body)
+            let total = lines.len()
+            let content = ""
+            let shown = 0u64
+            let cut = false
+            let index = 0u64
+            while index < lines.len() {
+                let line_no = index + 1u64
+                index += 1u64
+                if line_no < start {
                     continue
                 }
+                if cut || shown == cap || (shown != 0u64 && content.len() == SCAN_READ_PAGE_BYTES) {
+                    cut = true
+                    continue
+                }
+                if shown > 0u64 {
+                    content.push("\n")
+                }
+                let remaining = if content.len() >= SCAN_READ_PAGE_BYTES {
+                    0u64
+                } else {
+                    SCAN_READ_PAGE_BYTES - content.len()
+                }
+                let line = lines[line_no - 1u64]
+                let want = if remaining < line.len() { remaining } else { line.len() }
+                let n = line.floor_char_boundary(want)
+                content.push(line[0..n].clone())
+                if n < line.len() {
+                    cut = true
+                }
+                shown += 1u64
             }
-            let file_path: str = if single {
-                target.path.clone()
-            } else {
-                std.path.join(target.path.clone(), row.name.clone())
+            let end_line = start.saturating_sub(1u64) + shown
+            ScanRead {
+                path: path.clone(),
+                binary: .None,
+                bytes: .None,
+                mime_hint: .None,
+                content: .Some(content),
+                start_line: .Some(start),
+                end_line: .Some(end_line),
+                total_lines: .Some(total),
+                truncated: .Some(cut),
             }
-            let data = scan_read_bytes(file_path, SCAN_MAX_BLOB_BYTES)?
-            inspected += data.len()
-            if inspected > SCAN_GREP_INSPECTED_BYTES {
+        }
+    }
+}
+
+priv fn scan_ls_at(target: Target, limit: Option<u64>, external: Option<ExternalScanScope>) -> ScanLs needs { ScanSource, std.sys.Fs } fails { Error } {
+    let stat: std.sys.Stat = match ScanSource.stat(target.path.clone())? {
+        .Some(stat) => stat,
+        .None => fail .NotFound,
+    }
+    if stat.kind != .Dir {
+        fail .Forbidden
+    }
+    let rows = scan_rows(target.root.clone(), target.path.clone(), false, external)?
+    let cap: u64 = match limit {
+        .Some(value) => value,
+        .None => SCAN_LS_DEFAULT_LIMIT,
+    }
+    let truncated = rows.len() > cap
+    let entries: Vec<ScanEntry> = []
+    let taken = 0u64
+    for row in rows.view_of() {
+        if taken >= cap {
+            break
+        }
+        entries.push(ScanEntry {
+            name: row.name.clone(),
+            kind: row.kind.clone(),
+            size: row.size,
+        })
+        taken += 1u64
+    }
+    ScanLs { entries: entries, truncated: truncated }
+}
+
+priv fn scan_find_at(target: Target, pattern: str, limit: Option<u64>, external: Option<ExternalScanScope>) -> ScanFind needs { ScanSource, std.sys.Fs } fails { Error } {
+    let stat: std.sys.Stat = match ScanSource.stat(target.path.clone())? {
+        .Some(stat) => stat,
+        .None => fail .NotFound,
+    }
+    if stat.kind != .Dir {
+        fail .Forbidden
+    }
+    let compiled = scan_glob_patterns(pattern.clone())?
+    let rows = scan_rows(target.root.clone(), target.path.clone(), true, external)?
+    let cap: u64 = match limit {
+        .Some(value) => value,
+        .None => SCAN_FIND_DEFAULT_LIMIT,
+    }
+    let files: Vec<str> = []
+    let truncated = false
+    for row in rows.view_of() {
+        if row.kind != "file" {
+            continue
+        }
+        if !scan_glob_matches(compiled.view_of(), pattern.clone(), row.name.clone()) {
+            continue
+        }
+        if files.len() >= cap {
+            truncated = true
+            break
+        }
+        files.push(row.name.clone())
+    }
+    ScanFind { files: files, truncated: truncated }
+}
+
+priv fn scan_grep_at(target: Target, path: str, pattern: str, glob: Option<str>, literal: bool, ignore_case: bool, context: Option<u64>, limit: Option<u64>, external: Option<ExternalScanScope>) -> ScanGrep needs { ScanSource, std.sys.Fs } fails { Error } {
+    let stat: std.sys.Stat = match ScanSource.stat(target.path.clone())? {
+        .Some(stat) => stat,
+        .None => fail .NotFound,
+    }
+    let single = stat.kind == .File
+    if stat.kind != .File && stat.kind != .Dir {
+        fail .Forbidden
+    }
+    if single && stat.nlink > 1u64 {
+        fail .Forbidden
+    }
+    if single && stat.len > SCAN_MAX_BLOB_BYTES {
+        fail .LimitExceeded
+    }
+    let matcher = scan_grep_matcher(pattern.clone(), literal, ignore_case)?
+    let glob_patterns: Vec<str> = match glob {
+        .Some(value) => scan_glob_patterns(value.clone())?,
+        .None => [],
+    }
+    let has_glob = glob is .Some(_)
+    let glob_source: str = match glob {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let rows: Vec<ScanRow> = if single {
+        let normalized: str = match scan_relative_path(path) {
+            .Some(value) => value,
+            .None => path.clone(),
+        }
+        [ScanRow {
+            name: scan_basename(normalized),
+            kind: "file",
+            size: .None,
+        }]
+    } else {
+        scan_rows(target.root.clone(), target.path.clone(), true, external)?
+    }
+    let cap: u64 = match limit {
+        .Some(value) => value,
+        .None => SCAN_GREP_DEFAULT_LIMIT,
+    }
+    let raw_context: u64 = match context {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    let ctx = grep_context_limit(raw_context)
+    let hits: Vec<ScanHit> = []
+    let truncated = false
+    let used = 0u64
+    let inspected = 0u64
+    for row in rows.view_of() {
+        if has_glob && !scan_glob_matches(glob_patterns.view_of(), glob_source.clone(), row.name.clone()) {
+            continue
+        }
+        if row.size is .Some(size) {
+            if size > SCAN_MAX_BLOB_BYTES {
                 truncated = true
-                break
+                continue
             }
-            let body: Option<str> = scan_text_of_data(data.view_of())
-            let text = match body {
-                .Some(value) => value,
-                .None => continue,
-            }
-            let lines = scan_split_lines(text)
-            let index = 0u64
-            let stop = false
-            while index < lines.len() {
-                if stop {
-                    break
-                }
-                let line = lines[index]
-                if regex.is_match(matcher, line.clone()) {
-                    if hits.len() >= cap || used >= SCAN_MATCH_BYTES {
-                        truncated = true
-                        stop = true
-                        break
-                    }
-                    let snippet = scan_snippet(line.clone())
-                    let before: Option<Vec<str>> = if ctx == 0u64 {
-                        .None
-                    } else {
-                        let values: Vec<str> = []
-                        let first = if index > ctx { index - ctx } else { 0u64 }
-                        let j = first
-                        while j < index {
-                            values.push(scan_snippet(lines[j].clone()))
-                            j += 1u64
-                        }
-                        .Some(values)
-                    }
-                    let after: Option<Vec<str>> = if ctx == 0u64 {
-                        .None
-                    } else {
-                        let values: Vec<str> = []
-                        let end = if index + 1u64 + ctx > lines.len() {
-                            lines.len()
-                        } else {
-                            index + 1u64 + ctx
-                        }
-                        let j = index + 1u64
-                        while j < end {
-                            values.push(scan_snippet(lines[j].clone()))
-                            j += 1u64
-                        }
-                        .Some(values)
-                    }
-                    let hit = ScanHit {
-                        path: row.name.clone(),
-                        line: index + 1u64,
-                        text: snippet,
-                        before: before,
-                        after: after,
-                    }
-                    used += scan_grep_hit_bytes(hit)
-                    hits.push(hit)
-                }
-                index += 1u64
-            }
+        }
+        let file_path: str = if single {
+            target.path.clone()
+        } else {
+            std.path.join(target.path.clone(), row.name.clone())
+        }
+        if !scan_external_allowed(external, file_path) { continue }
+        let data = ScanSource.bytes(file_path, SCAN_MAX_BLOB_BYTES)?
+        inspected += data.len()
+        if inspected > SCAN_GREP_INSPECTED_BYTES {
+            truncated = true
+            break
+        }
+        let body: Option<str> = scan_text_of_data(data.view_of())
+        let text = match body {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let lines = scan_split_lines(text)
+        let index = 0u64
+        let stop = false
+        while index < lines.len() {
             if stop {
                 break
             }
+            let line = lines[index]
+            if regex.is_match(matcher, line.clone()) {
+                if hits.len() >= cap || used >= SCAN_MATCH_BYTES {
+                    truncated = true
+                    stop = true
+                    break
+                }
+                let snippet = scan_snippet(line.clone())
+                let before: Option<Vec<str>> = if ctx == 0u64 {
+                    .None
+                } else {
+                    let values: Vec<str> = []
+                    let first = if index > ctx { index - ctx } else { 0u64 }
+                    let j = first
+                    while j < index {
+                        values.push(scan_snippet(lines[j].clone()))
+                        j += 1u64
+                    }
+                    .Some(values)
+                }
+                let after: Option<Vec<str>> = if ctx == 0u64 {
+                    .None
+                } else {
+                    let values: Vec<str> = []
+                    let end = if index + 1u64 + ctx > lines.len() {
+                        lines.len()
+                    } else {
+                        index + 1u64 + ctx
+                    }
+                    let j = index + 1u64
+                    while j < end {
+                        values.push(scan_snippet(lines[j].clone()))
+                        j += 1u64
+                    }
+                    .Some(values)
+                }
+                let hit = ScanHit {
+                    path: row.name.clone(),
+                    line: index + 1u64,
+                    text: snippet,
+                    before: before,
+                    after: after,
+                }
+                used += scan_grep_hit_bytes(hit)
+                hits.push(hit)
+            }
+            index += 1u64
         }
-        let total_shown = hits.len()
-        ScanGrep { matches: hits, total_shown: total_shown, truncated: truncated }
+        if stop {
+            break
+        }
     }
+    let total_shown = hits.len()
+    ScanGrep { matches: hits, total_shown: total_shown, truncated: truncated }
 }
 
 /// Normalize an ordinary relative scan spelling the way Rust `paths::relative`
@@ -726,9 +743,10 @@ priv struct ScanWalker {
     pub visited: u64,
     pub rules: Vec<IgnoreRule>,
     pub rows: Vec<ScanRow>,
+    pub external: Option<ExternalScanScope>,
 }
 
-priv fn scan_rows(root: str, start: str, recursive: bool) -> Vec<ScanRow> needs { std.sys.Fs } fails { Error } {
+priv fn scan_rows(root: str, start: str, recursive: bool, external: Option<ExternalScanScope>) -> Vec<ScanRow> needs { ScanSource, std.sys.Fs } fails { Error } {
     let walker: ScanWalker = ScanWalker {
         root: root.clone(),
         start: start.clone(),
@@ -736,6 +754,7 @@ priv fn scan_rows(root: str, start: str, recursive: bool) -> Vec<ScanRow> needs 
         visited: 0u64,
         rules: [],
         rows: [],
+        external: external.clone(),
     }
     if recursive && root != start {
         scan_load_parent_ignores(mut walker, start.clone())?
@@ -746,7 +765,7 @@ priv fn scan_rows(root: str, start: str, recursive: bool) -> Vec<ScanRow> needs 
     rows
 }
 
-priv fn scan_load_parent_ignores(mut w: ScanWalker, target: str) -> () needs { std.sys.Fs } fails { Error } {
+priv fn scan_load_parent_ignores(mut w: ScanWalker, target: str) -> () needs { ScanSource, std.sys.Fs } fails { Error } {
     scan_load_ignore(mut w, w.root.clone())?
     let rel = std.path.relative(w.root.clone(), target.clone())
     if rel == "." || rel.is_empty() {
@@ -765,9 +784,10 @@ priv fn scan_load_parent_ignores(mut w: ScanWalker, target: str) -> () needs { s
     ()
 }
 
-priv fn scan_load_ignore(mut w: ScanWalker, dir: str) -> () needs { std.sys.Fs } fails { Error } {
+priv fn scan_load_ignore(mut w: ScanWalker, dir: str) -> () needs { ScanSource, std.sys.Fs } fails { Error } {
     let path = std.path.join(dir.clone(), ".gitignore")
-    let stat: std.sys.Stat = match stat_of(path.clone())? {
+    if !scan_external_allowed(w.external, path) { return }
+    let stat: std.sys.Stat = match ScanSource.stat(path.clone())? {
         .Some(stat) => stat,
         .None => return (),
     }
@@ -777,8 +797,8 @@ priv fn scan_load_ignore(mut w: ScanWalker, dir: str) -> () needs { std.sys.Fs }
     if stat.len > SCAN_IGNORE_BYTES {
         fail .LimitExceeded
     }
-    let text = match try read_bounded(path.clone(), SCAN_IGNORE_BYTES) {
-        .Ok(value) => value,
+    let text = match try ScanSource.bytes(path.clone(), SCAN_IGNORE_BYTES) {
+        .Ok(value) => std.text.from_utf8_slice(value.view_of()) ?? return (),
         .Err(_) => return (),
     }
     let lines = scan_split_lines(text)
@@ -857,15 +877,12 @@ priv fn scan_ignored(rules: [IgnoreRule], path: str, name: str, is_dir: bool) ->
     false
 }
 
-priv fn scan_walk(mut w: ScanWalker, dir: str, depth: u64) -> () needs { std.sys.Fs } fails { Error } {
+priv fn scan_walk(mut w: ScanWalker, dir: str, depth: u64) -> () needs { ScanSource, std.sys.Fs } fails { Error } {
     if depth > MAX_SEARCH_DEPTH {
         fail .LimitExceeded
     }
-    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir.clone()) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return (),
-        std.sys.IoError { kind: .Denied, .. } => return (),
-        std.sys.IoError { .. } => fail .Unavailable,
-    }
+    if !scan_external_allowed(w.external, dir) { return }
+    let entries: Vec<std.sys.DirEntry> = ScanSource.list(dir.clone())?
     let old_rules = w.rules.len()
     if w.recursive {
         scan_load_ignore(mut w, dir.clone())?
@@ -880,7 +897,8 @@ priv fn scan_walk(mut w: ScanWalker, dir: str, depth: u64) -> () needs { std.sys
             continue
         }
         let path = std.path.join(dir.clone(), name.clone())
-        let stat: std.sys.Stat = match stat_of(path.clone())? {
+        if !scan_external_allowed(w.external, path) { continue }
+        let stat: std.sys.Stat = match ScanSource.stat(path.clone())? {
             .Some(stat) => stat,
             .None => continue,
         }

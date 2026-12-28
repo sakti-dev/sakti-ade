@@ -13,7 +13,7 @@ namespace host_blood.projects
 /// `insert_project.sql` statement inside one immediate transaction so a
 /// repeated `common_dir` returns the already-registered project instead of a
 /// second row.
-pub layer SqliteStore(db_path: str): Store needs { std.sys.Fs } {
+pub layer SqliteStore(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } {
 
     fn list() -> Snapshot fails { ProjectError } {
         try { store_read_projects(db_path)? } catch { _ => fail .StoreUnavailable }
@@ -25,8 +25,8 @@ pub layer SqliteStore(db_path: str): Store needs { std.sys.Fs } {
 }
 
 /// Read every project in insertion order, matching `list_projects.sql`.
-priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error, ProjectError } {
-    let db = bsqlite.Database.open(path)?
+priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProjectError } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
     defer bsqlite.Database.close(move db)
     let rows = db.query("SELECT project_id, name, root_path FROM projects ORDER BY rowid")?
     let projects: Vec<Project> = []
@@ -38,9 +38,9 @@ priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs } fails { 
 
 /// Register `checkout` once: an existing `common_dir` wins over the requested
 /// `project_id`, `name`, and `root_path`.
-priv fn store_write_registration(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs } fails { bsqlite.Error, ProjectError } {
+priv fn store_write_registration(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProjectError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN IMMEDIATE")?
     let existing = db.query_params("SELECT project_id, name, root_path FROM projects WHERE common_dir = ?", [bsqlite.OwnedVal.text(checkout.common_dir)])?

@@ -190,7 +190,7 @@ priv fn plan_journal_entries() -> Vec<host_blood.conversations.JournalEntry> nee
 }
 
 test "Store.Sqlite commits a new turn with its scope, selection, and start event" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-accept")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -241,7 +241,7 @@ test "Store.Sqlite commits a new turn with its scope, selection, and start event
 }
 
 test "Store.accept replays an exact duplicate and rejects a conflicting one" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-duplicate")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -303,7 +303,7 @@ test "Store.accept replays an exact duplicate and rejects a conflicting one" {
 }
 
 test "Store.accept refuses a second running turn after checking the request ID" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-busy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -325,7 +325,7 @@ test "Store.accept refuses a second running turn after checking the request ID" 
 }
 
 test "Store appends text with its journal entry and rejects a stale turn" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-append")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -369,7 +369,7 @@ test "Store appends text with its journal entry and rejects a stale turn" {
 }
 
 test "Store.finish persists each terminal outcome with its journal event" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-finish")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -399,8 +399,59 @@ test "Store.finish persists each terminal outcome with its journal event" {
     }
 }
 
+test "Captain proposal decision and completed turn commit together" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("captain-proposal-finish")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "stage a proposal", [], .None),
+                [], plan_selection("vibe", .None), 10u64)?
+        }
+        let input = host_blood.missions.approval.ProposalInput {
+            brief: host_blood.missions.approval.ProposalBriefInput {
+                title: "Change", objective: "Implement change", constraints: [],
+                acceptance_criteria: ["Pass checks"], exploration_ids: [],
+            },
+            projects: [host_blood.missions.approval.ProposalProjectInput {
+                project_id: ALPHA_ID, base_branch: "refs/heads/main",
+            }],
+        }
+        let rolled_back = try { finish_captain_turn(path, FIRST_ID, .Some(input.clone()), 20u64)?; false } catch { _ => true }
+        assert rolled_back
+        assert plan_query_text(path, "SELECT status FROM plan_turns")? == .Some("running")
+        assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+        let _ = db.exec("CREATE TABLE toolkit_plan_decisions (
+            request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id), proposal TEXT NOT NULL CHECK(json_valid(proposal))
+        )")?
+        finish_captain_turn(path, FIRST_ID, .Some(input.clone()), 21u64)?
+        assert plan_query_text(path, "SELECT status FROM plan_turns")? == .Some("completed")
+        assert plan_query_text(path, "SELECT json_extract(proposal,'$.brief.title') FROM toolkit_plan_decisions")? == .Some("Change")
+        assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+        let stale = try { finish_captain_turn(path, FIRST_ID, .Some(input), 22u64)?; false } catch {
+            StoreError.StaleTurn => true,
+            _ => false,
+        }
+        assert stale
+        assert plan_query_int(path, "SELECT count(*) FROM toolkit_plan_decisions")? == 1
+        let _ = db.exec("CREATE TABLE mission_preparations (
+            request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id), state TEXT NOT NULL
+        )")?
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(SECOND_ID, "answer without a proposal", [], .None),
+                [], plan_selection("vibe", .None), 23u64)?
+        }
+        finish_captain_turn(path, SECOND_ID, .None, 24u64)?
+        assert plan_query_text(path, "SELECT state FROM mission_preparations")? == .Some("skipped")
+        assert plan_query_int(path, "SELECT count(*) FROM toolkit_plan_decisions")? == 1
+    }
+}
+
 test "Store keeps the legacy index-failure code apart from the journal code" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-index")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -427,7 +478,7 @@ test "Store keeps the legacy index-failure code apart from the journal code" {
 }
 
 test "Store.recover interrupts an unfinished turn and keeps its journal in order" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -461,7 +512,7 @@ test "Store.recover interrupts an unfinished turn and keeps its journal in order
 }
 
 test "PlanJournal resumes from the last applied cursor and resyncs a future one" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-journal")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -497,7 +548,7 @@ test "PlanJournal resumes from the last applied cursor and resyncs a future one"
 }
 
 test "Store.snapshot and Store.find report an unknown request and an empty journal" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-empty")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -512,7 +563,7 @@ test "Store.snapshot and Store.find report an unknown request and an empty journ
 }
 
 test "Store reports an unavailable database instead of creating one" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-missing")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("missing.sqlite3")?
@@ -536,7 +587,7 @@ priv fn plan_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Erro
 }
 
 test "Store reads a turn the Rust Host wrote before this adapter existed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-sqlite-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -633,7 +684,7 @@ priv fn plan_trigger_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Err
 }
 
 test "candidate Worker-mode trigger inserts a new mode, keeps an existing one, and propagates a check failure" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-trigger-candidate")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -670,7 +721,7 @@ test "candidate Worker-mode trigger inserts a new mode, keeps an existing one, a
 // Installing it is already refused by the engine's schema parse, so no Blood
 // database can reach the writer-admission failure in the first place.
 test "Blood refuses the production UPSERT trigger at creation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-trigger-upsert")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

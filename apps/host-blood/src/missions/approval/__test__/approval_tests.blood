@@ -97,7 +97,7 @@ priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs
     ])?
 }
 
-priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs } fails { host_blood.plan.StoreError } {
+priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.plan.StoreError } {
     provide { host_blood.plan.Store.Sqlite(path) } {
         let submission = host_blood.plan.Submission {
             request_id: A_PLAN_TURN,

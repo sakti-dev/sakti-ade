@@ -1,0 +1,358 @@
+namespace host_blood.missions.specify
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SubmitOrchestration {
+    pub revision: u32,
+    pub modes: OrchestrationModes,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct OrchestrationModes {
+    pub seq: SequentialPlan,
+    pub dag: ParallelPlan,
+    pub max: ParallelPlan,
+    @std.Json(omit_empty)
+    pub coverage: Option<OrchestrationCoverage> = .None,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct OrchestrationCoverage {
+    pub seq: Map<str, Vec<str>>,
+    pub dag: Map<str, Vec<str>>,
+    pub max: Map<str, Vec<str>>,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SequentialPlan {
+    pub builder: host_blood.agents.Configuration,
+    pub steps: Vec<OrchestrationStep>,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ParallelPlan {
+    pub steps: Vec<OrchestrationStep>,
+}
+
+@derive(std.Json, Eq)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum OrchestrationStep {
+    Todo { id: str, title: str },
+    WorkSlice {
+        id: str, title: str, project_id: str, depends_on: Vec<str>,
+        agent: host_blood.agents.Configuration,
+    },
+    ContractFreeze {
+        id: str, title: str, project_id: str, depends_on: Vec<str>,
+        agent: host_blood.agents.Configuration, summary: str,
+    },
+    Verify {
+        id: str, title: str, depends_on: Vec<str>,
+        agent: host_blood.agents.Configuration,
+    },
+}
+
+priv struct PreviewNode {
+    id: str,
+    title: str,
+    kind: PreviewKind,
+    project: Option<str>,
+    dependencies: Vec<str>,
+    summary: str,
+}
+
+@derive(Copy, Eq)
+priv enum PreviewKind {
+    Todo,
+    Work,
+    Freeze,
+    Verify,
+}
+
+priv fn preview_node(step: OrchestrationStep) -> PreviewNode {
+    match step {
+        .Todo { id, title } =>
+            PreviewNode { id: id.clone(), title: title.clone(), kind: .Todo, project: .None, dependencies: [], summary: "" },
+        .WorkSlice { id, title, project_id, depends_on, agent: _ } =>
+            PreviewNode { id: id.clone(), title: title.clone(), kind: .Work, project: .Some(project_id.clone()), dependencies: depends_on.clone(), summary: "" },
+        .ContractFreeze { id, title, project_id, depends_on, agent: _, summary } =>
+            PreviewNode { id: id.clone(), title: title.clone(), kind: .Freeze, project: .Some(project_id.clone()), dependencies: depends_on.clone(), summary: summary.clone() },
+        .Verify { id, title, depends_on, agent: _ } =>
+            PreviewNode { id: id.clone(), title: title.clone(), kind: .Verify, project: .None, dependencies: depends_on.clone(), summary: "" },
+    }
+}
+
+priv fn preview_nodes(steps: Vec<OrchestrationStep>) -> Vec<PreviewNode> {
+    let nodes: Vec<PreviewNode> = []
+    for step in steps.view_of() { nodes.push(preview_node(step.clone())) }
+    nodes
+}
+
+priv fn preview_label_valid(id: str, title: str) -> bool {
+    if id.len() == 0u64 || id.len() > 64u64 || title.trim().len() == 0u64 || title.len() > 128u64 {
+        return false
+    }
+    for byte in std.bytes.of_str(id).view_of() {
+        if !(byte >= 48u8 && byte <= 57u8 || byte >= 65u8 && byte <= 90u8 ||
+            byte >= 97u8 && byte <= 122u8 || byte == 95u8 || byte == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn preview_labels(nodes: Vec<PreviewNode>) -> bool {
+    let seen: Vec<str> = []
+    for node in nodes.view_of() {
+        if !preview_label_valid(node.id.clone(), node.title.clone()) || seen.contains(node.id.clone()) {
+            return false
+        }
+        seen.push(node.id.clone())
+    }
+    true
+}
+
+priv struct PreviewGraph {
+    ancestors: Map<str, Vec<str>>,
+    error: Option<str> = .None,
+}
+
+priv fn preview_seq(nodes: Vec<PreviewNode>) -> PreviewGraph {
+    let ancestors: Map<str, Vec<str>> = Map.new()
+    if nodes.len() == 0u64 { return PreviewGraph { ancestors, error: .Some("sequential_steps_required") } }
+    if !preview_labels(nodes.clone()) { return PreviewGraph { ancestors, error: .Some("invalid_or_duplicate_step") } }
+    if nodes.len() < 2u64 || nodes.len() > 33u64 {
+        return PreviewGraph { ancestors, error: .Some("invalid_sequential_steps") }
+    }
+    let preceding: Vec<str> = []
+    let last = nodes.len() - 1u64
+    for index in 0u64..last {
+        let node = nodes[index].clone()
+        if node.kind != .Todo || node.id == "builder" {
+            return PreviewGraph { ancestors, error: .Some("invalid_sequential_steps") }
+        }
+        ancestors.insert(node.id.clone(), preceding.clone())
+        preceding.push(node.id)
+    }
+    let verify = nodes[last].clone()
+    if verify.kind != .Verify { return PreviewGraph { ancestors, error: .Some("invalid_sequential_steps") } }
+    if verify.id == "builder" || (verify.dependencies.len() != 0u64 &&
+        (verify.dependencies.len() != 1u64 ||
+            (verify.dependencies[0u64] != "builder" && verify.dependencies[0u64] != preceding[last - 1u64]))) {
+        return PreviewGraph { ancestors, error: .Some("invalid_sequential_verify") }
+    }
+    PreviewGraph { ancestors }
+}
+
+priv fn preview_parallel(nodes: Vec<PreviewNode>, projects: Vec<str>, max: bool) -> PreviewGraph {
+    let ancestors: Map<str, Vec<str>> = Map.new()
+    if !preview_labels(nodes.clone()) { return PreviewGraph { ancestors, error: .Some("invalid_or_duplicate_step") } }
+    let workers = 0u64
+    let verifies: Vec<str> = []
+    let freezes: Vec<str> = []
+    for node in nodes.view_of() {
+        match node.kind {
+            .Work => { workers = workers + 1u64 },
+            .Freeze => freezes.push(node.id.clone()),
+            .Verify => verifies.push(node.id.clone()),
+            .Todo => {},
+        }
+    }
+    if workers == 0u64 || workers > 64u64 || verifies.len() != 1u64 ||
+        (max && (freezes.len() == 0u64 || freezes.len() > projects.len())) || (!max && freezes.len() != 0u64) {
+        return PreviewGraph { ancestors, error: .Some("invalid_parallel_steps") }
+    }
+    for node in nodes.view_of() {
+        let unique: Vec<str> = []
+        for dependency in node.dependencies.view_of() {
+            if unique.contains(dependency.clone()) || unique.len() == 32u64 {
+                return PreviewGraph { ancestors, error: .Some("invalid_dependencies") }
+            }
+            unique.push(dependency.clone())
+        }
+        if node.kind == .Todo { return PreviewGraph { ancestors, error: .Some("invalid_parallel_step_kind") } }
+        if node.project.clone() is .Some(project) {
+            if !projects.contains(project) { return PreviewGraph { ancestors, error: .Some("unknown_orchestration_project") } }
+        }
+        if node.kind == .Freeze && (node.summary.trim().len() == 0u64 ||
+            node.summary.len() > 1024u64 || node.dependencies.len() != 0u64) {
+            return PreviewGraph { ancestors, error: .Some("invalid_contract_freeze") }
+        }
+    }
+    while ancestors.len() < nodes.len() {
+        let before = ancestors.len()
+        for node in nodes.view_of() {
+            if ancestors.lookup(node.id.clone()) is .Some(_) { continue }
+            let inherited: Vec<str> = []
+            let ready = true
+            for dependency in node.dependencies.view_of() {
+                let .Some(previous) = ancestors.lookup(dependency.clone()) else {
+                    ready = false
+                    break
+                }
+                if !inherited.contains(dependency.clone()) { inherited.push(dependency.clone()) }
+                for id in previous.view_of() {
+                    if !inherited.contains(id.clone()) { inherited.push(id.clone()) }
+                }
+            }
+            if ready { ancestors.insert(node.id.clone(), inherited) }
+        }
+        if ancestors.len() == before { return PreviewGraph { ancestors, error: .Some("cycle_or_unknown_dependency") } }
+    }
+    let .Some(verified) = ancestors.lookup(verifies[0u64].clone()) else {
+        return PreviewGraph { ancestors, error: .Some("cycle_or_unknown_dependency") }
+    }
+    if verified.len() != nodes.len() - 1u64 {
+        return PreviewGraph { ancestors, error: .Some("verify_must_follow_every_step") }
+    }
+    for node in nodes.view_of() {
+        if node.kind != .Work { continue }
+        let .Some(inherited) = ancestors.lookup(node.id.clone()) else { continue }
+        for freeze in freezes.view_of() {
+            if !inherited.contains(freeze.clone()) {
+                return PreviewGraph { ancestors, error: .Some("worker_must_follow_contract_freeze") }
+            }
+        }
+    }
+    PreviewGraph { ancestors }
+}
+
+@derive(std.Json, Eq)
+pub struct PreviewIssue {
+    pub error: str,
+    @std.Json(omit_empty)
+    pub mode: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub step_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub deliverable_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub r#requires: Option<str> = .None,
+}
+
+priv fn preview_coverage_issue(
+    code: str, mode: str, step: str, deliverable: Option<str>,
+) -> PreviewIssue {
+    PreviewIssue { error: code.clone(), mode: .Some(mode.clone()), step_id: .Some(step.clone()), deliverable_id: deliverable.clone() }
+}
+
+priv fn preview_coverage(
+    mode: str, nodes: Vec<PreviewNode>, graph: PreviewGraph,
+    coverage: Map<str, Vec<str>>, deliverables: Vec<Deliverable>,
+) -> Option<PreviewIssue> {
+    let build_nodes: Vec<PreviewNode> = []
+    let build_ids: Vec<str> = []
+    for node in nodes.view_of() {
+        if node.kind != .Verify {
+            build_nodes.push(node.clone())
+            build_ids.push(node.id.clone())
+        }
+    }
+    let keys = coverage.keys()
+    keys.sort()
+    for id in keys.view_of() {
+        if !build_ids.contains(id.clone()) {
+            return .Some(preview_coverage_issue("coverage_unknown_step", mode, id.clone(), .None))
+        }
+    }
+    let by_id: Map<str, Deliverable> = Map.new()
+    for deliverable in deliverables.view_of() { by_id.insert(deliverable.id.clone(), deliverable.clone()) }
+    for node in build_nodes.view_of() {
+        let ids = coverage.lookup(node.id.clone()).unwrap_or([])
+        if ids.len() == 0u64 {
+            return .Some(preview_coverage_issue("deliverable_unassigned", mode, node.id.clone(), .None))
+        }
+    }
+    let assigned: Vec<str> = []
+    for node in build_nodes.view_of() {
+        let ids = coverage.lookup(node.id.clone()).unwrap_or([])
+        for id in ids.view_of() {
+            let .Some(item) = by_id.lookup(id.clone()) else {
+                return .Some(preview_coverage_issue("coverage_unknown_deliverable", mode, node.id.clone(), .Some(id.clone())))
+            }
+            if assigned.contains(id.clone()) {
+                return .Some(preview_coverage_issue("deliverable_duplicate_assignment", mode, node.id.clone(), .Some(id.clone())))
+            }
+            if node.project.clone() is .Some(project) {
+                if project != item.project_id {
+                    return .Some(preview_coverage_issue("deliverable_wrong_project", mode, node.id.clone(), .Some(id.clone())))
+                }
+            }
+            assigned.push(id.clone())
+        }
+    }
+    for node in build_nodes.view_of() {
+        let available: Vec<str> = []
+        let ancestors = graph.ancestors.lookup(node.id.clone()).unwrap_or([])
+        for ancestor in ancestors.view_of() {
+            let ids = coverage.lookup(ancestor.clone()).unwrap_or([])
+            for id in ids.view_of() { available.push(id.clone()) }
+        }
+        let ids = coverage.lookup(node.id.clone()).unwrap_or([])
+        for id in ids.view_of() {
+            let .Some(item) = by_id.lookup(id.clone()) else { continue }
+            for dependency in item.r#requires.view_of() {
+                if !available.contains(dependency.clone()) {
+                    return .Some(PreviewIssue {
+                        error: "deliverable_prerequisite_unsatisfied", mode: .Some(mode.clone()),
+                        step_id: .Some(node.id.clone()), deliverable_id: .Some(id.clone()),
+                        r#requires: .Some(dependency.clone()),
+                    })
+                }
+            }
+            available.push(id.clone())
+        }
+    }
+    for deliverable in deliverables.view_of() {
+        if !assigned.contains(deliverable.id.clone()) {
+            return .Some(PreviewIssue {
+                error: "deliverable_unassigned", mode: .Some(mode.clone()),
+                deliverable_id: .Some(deliverable.id.clone()),
+            })
+        }
+    }
+    .None
+}
+
+pub fn validate_orchestration_preview(
+    modes: OrchestrationModes, projects: Vec<str>, deliverables: Vec<Deliverable>,
+) -> Option<PreviewIssue> {
+    let seq = preview_nodes(modes.seq.steps)
+    let dag = preview_nodes(modes.dag.steps)
+    let max = preview_nodes(modes.max.steps)
+    let seq_graph = preview_seq(seq.clone())
+    if seq_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error }) }
+    let dag_graph = preview_parallel(dag.clone(), projects.clone(), false)
+    if dag_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error }) }
+    let max_graph = preview_parallel(max.clone(), projects, true)
+    if max_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error }) }
+    let .Some(coverage) = modes.coverage else { return .Some(PreviewIssue { error: "coverage_required" }) }
+    if deliverables.len() == 0u64 { return .Some(PreviewIssue { error: "deliverables_required" }) }
+    if preview_coverage("seq", seq, seq_graph, coverage.seq, deliverables.clone()) is .Some(issue) {
+        return .Some(issue)
+    }
+    if preview_coverage("dag", dag, dag_graph, coverage.dag, deliverables.clone()) is .Some(issue) {
+        return .Some(issue)
+    }
+    preview_coverage("max", max, max_graph, coverage.max, deliverables)
+}
+
+pub fn preview_agents(modes: OrchestrationModes) -> Vec<host_blood.agents.Configuration> {
+    let agents: Vec<host_blood.agents.Configuration> = [modes.seq.builder.clone()]
+    let plans: Vec<Vec<OrchestrationStep>> = [modes.seq.steps.clone(), modes.dag.steps.clone(), modes.max.steps.clone()]
+    for steps in plans.view_of() {
+        for step in steps.view_of() {
+            match step {
+                .Todo { .. } => {},
+                .WorkSlice { agent, .. } | .ContractFreeze { agent, .. } | .Verify { agent, .. } => {
+                    if !agents.contains(agent.clone()) { agents.push(agent.clone()) }
+                },
+            }
+        }
+    }
+    agents
+}

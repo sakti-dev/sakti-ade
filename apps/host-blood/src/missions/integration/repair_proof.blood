@@ -1,0 +1,106 @@
+namespace host_blood.missions.integration
+
+/// An inherited Review names the Rust Host's deterministic merge commit.
+/// Match its exact object bytes without rewriting the object or either ref.
+pub fn matches_rust_review_candidate(root: str, target: str, mission: str, candidate: str) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    if !full_oid(candidate) || !full_oid(target) || !full_oid(mission) { return false }
+    let git = git_tool() ?? return false
+    if !safe_combine_config(git, root) { return false }
+    if guarded_text(git, root, ["merge-base", "--is-ancestor", target.clone(), mission.clone()], GIT_META_LIMIT, .None).is_some() {
+        return candidate == mission
+    }
+    if guarded_text(git, root, ["merge-base", "--is-ancestor", mission.clone(), target.clone()], GIT_META_LIMIT, .None).is_some() {
+        return candidate == target
+    }
+    let raw_tree = guarded_text(git, root, ["merge-tree", "--write-tree", "--no-messages",
+        target.clone(), mission.clone()], GIT_META_LIMIT, .None) ?? return false
+    let tree = without_final_newline(raw_tree) ?? return false
+    if !full_oid(tree) { return false }
+    let body = guarded_text(git, root, ["cat-file", "commit", candidate.clone()], GIT_META_LIMIT, .None) ?? return false
+    body == "tree $tree\nparent $target\nparent $mission\nauthor Sakti <mission@localhost> 1000000000 +0000\ncommitter Sakti <mission@localhost> 1000000000 +0000\n\nMerge approved Mission result\n"
+}
+
+/// Recompute the conflict advertised to the reviewer using the same pinned
+/// parents and guarded Git environment as Combine. Git must specifically
+/// report a conflict and emit a complete NUL-delimited tree and path list.
+pub fn observe_repair_conflict(
+    root: str, target: str, mission: str,
+) -> Option<host_blood.missions.MergeConflict> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let git = git_tool() ?? return .None
+    repair_conflict(git, root, target, mission)
+}
+
+priv fn repair_conflict(
+    git: GitTool, root: str, target: str, mission: str,
+) -> Option<host_blood.missions.MergeConflict> needs { std.sys.Process, std.sys.Clock } {
+    if !full_oid(target) || !full_oid(mission) || !safe_combine_config(git, root) { return .None }
+    let answer = run_guarded(git, root, ["merge-tree", "--write-tree", "--name-only",
+        "--no-messages", "-z", target.clone(), mission.clone()], 131072u64, .None) ?? return .None
+    if answer.exit_code != .Some(1i64) { return .None }
+    let text = text_of(answer.out) ?? return .None
+    if !text.ends_with("\0") { return .None }
+    let body = text[0..text.len() - 1u64].clone()
+    let parts = body.split("\0")
+    if parts.len() < 2u64 || !full_oid(parts[0]) { return .None }
+    let paths: Vec<str> = []
+    for index in 1u64..parts.len() {
+        if parts[index].is_empty() { return .None }
+        paths.push(parts[index].clone())
+    }
+    .Some(host_blood.missions.MergeConflict { conflict_tree: parts[0].clone(), paths })
+}
+
+/// Rust Merge accepts a repair only when it uses the pinned parent pair,
+/// keeps the reviewed Mission tree, and each conflict changes only JSON
+/// whitespace. Compare lexical bytes after validating JSON.
+pub fn equivalent_merge_repair(
+    root: str, pin: host_blood.missions.MergeReviewedProject,
+    expected: host_blood.missions.MergeConflict, candidate: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !full_oid(candidate) || expected.paths.is_empty() || expected.paths.len() > 32u64 { return false }
+    let git = git_tool() ?? return false
+    if repair_conflict(git, root, pin.target_commit, pin.mission_commit) != .Some(expected.clone()) { return false }
+    let parents = guarded_text(git, root, ["rev-list", "--parents", "-1", candidate.clone()], GIT_META_LIMIT, .None) ?? return false
+    if parents != "$candidate ${pin.target_commit} ${pin.mission_commit}\n" { return false }
+    let candidate_tree = guarded_text(git, root, ["rev-parse", "${candidate}^{tree}"], GIT_META_LIMIT, .None) ?? return false
+    let mission_tree = guarded_text(git, root, ["rev-parse", "${pin.mission_commit}^{tree}"], GIT_META_LIMIT, .None) ?? return false
+    if candidate_tree != mission_tree { return false }
+    let changed = guarded_text(git, root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z",
+        "--no-renames", pin.target_commit.clone(), candidate.clone(), "--"], 131072u64, .None) ?? return false
+    if changed != "${std.text.join(expected.paths, "\0")}\0" { return false }
+    for path in expected.paths.view_of() {
+        if !path.ends_with(".json") || path.len() > 4096u64 { return false }
+        let target = repair_json_blob(git, root, pin.target_commit, path) ?? return false
+        let repaired = repair_json_blob(git, root, candidate, path) ?? return false
+        if target != repaired { return false }
+    }
+    true
+}
+
+priv fn repair_json_blob(git: GitTool, root: str, oid: str, path: str) -> Option<str> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let entry = guarded_text(git, root, ["ls-tree", "-z", oid.clone(), "--", path.clone()], 131072u64, .None) ?? return .None
+    if !entry.starts_with("100644 blob ") { return .None }
+    let text = guarded_text(git, root, ["cat-file", "blob", "$oid:$path"], 131072u64, .None) ?? return .None
+    repair_json_tokens(text)
+}
+
+priv fn repair_json_tokens(text: str) -> Option<str> {
+    let _ = std.json.decode<std.json.Value>(text) ?? return .None
+    let inside = false
+    let escaped = false
+    let tokens = std.bytes.Bytes.with_capacity(text.len())
+    for byte in std.bytes.of_str(text).view_of() {
+        if !inside && (byte == 32u8 || byte == 13u8 || byte == 10u8 || byte == 9u8) { continue }
+        tokens.push_byte(byte)
+        if escaped { escaped = false }
+        else if inside && byte == 92u8 { escaped = true }
+        else if byte == 34u8 { inside = !inside }
+    }
+    .Some(tokens.to_str() ?? return .None)
+}

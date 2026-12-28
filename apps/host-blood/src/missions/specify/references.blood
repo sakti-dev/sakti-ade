@@ -1197,6 +1197,10 @@ priv fn ref_blob_text(checkout: RefCheckout, commit: str, path: str) -> str need
     if size > REFERENCE_TEXT_BYTES {
         fail .ReferenceTooLarge
     }
+    let blob_kind = ref_git_text(program.clone(), checkout.common.clone(), [
+        "--git-dir=.", "cat-file", "-t", oid.clone(),
+    ], 4096u64) ?? fail ReferenceError.ReferenceInvalid
+    if blob_kind != "blob" { fail .ReferenceInvalid }
     let blob = ref_git_run(program, checkout.common.clone(), [
         "--git-dir=.", "cat-file", "blob", oid,
     ], REF_GIT_META_LIMIT, false) ?? fail ReferenceError.ReferenceInvalid
@@ -1204,6 +1208,22 @@ priv fn ref_blob_text(checkout: RefCheckout, commit: str, path: str) -> str need
         fail .ReferenceInvalid
     }
     std.text.from_utf8_slice(blob.out.view_of()) ?? fail ReferenceError.ReferenceInvalid
+}
+
+/// Check the saved script at its pinned commit. The working tree can have
+/// advanced or contain edits without changing this answer.
+pub fn pinned_check_available(
+    root: str, common: str, base: str, check: VerificationCheck,
+) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !valid_reference_check(check.clone()) || !ref_full_oid(base.clone()) { return false }
+    let checkout = ref_open_checkout(RefRegistration { root: root.clone(), common: common.clone() }) ?? return false
+    let text = ref_blob_text(checkout.clone(), base, check.script) ?? return false
+    for scalar in text.chars() {
+        if ref_is_control(scalar) && scalar != 10u32 && scalar != 13u32 && scalar != 9u32 {
+            return false
+        }
+    }
+    ref_verify_checkout(checkout)
 }
 
 priv fn ref_lstat_beneath(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {

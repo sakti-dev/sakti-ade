@@ -201,13 +201,63 @@ priv layer SpecifyTools: host_blood.toolkits.codemode.ToolDispatcher needs { Spe
     }
 }
 
-priv layer SpecifySkillTools(projects: Vec<str>): host_blood.toolkits.codemode.ToolDispatcher needs {
-    Specify, host_blood.toolkits.workspace.Files, host_blood.skills.Registry,
-    host_blood.skills.SkillInstall,
+priv fn leader_scan_project(projects: Vec<str>, selector: Option<str>) -> str needs {
+    host_blood.toolkits.workspace.ProjectNames,
+} fails { host_blood.toolkits.workspace.Error } {
+    let .Some(selector) = selector else {
+        if projects.len() != 1u64 { fail .UnknownProject }
+        return projects.get_cloned(0u64) ?? fail .UnknownProject
+    }
+    for project in projects.view_of() {
+        if project == selector { return project.clone() }
+    }
+    let selected: Option<str> = .None
+    for project in projects.view_of() {
+        if host_blood.toolkits.workspace.ProjectNames.registered_name(project.clone())? == .Some(selector.clone()) {
+            if selected.is_some() { fail .UnknownProject }
+            selected = .Some(project.clone())
+        }
+    }
+    selected ?? fail .UnknownProject
+}
+
+priv layer SpecifySkillTools(db: str, projects: Vec<str>, owner: DraftToolOwner): host_blood.toolkits.codemode.ToolDispatcher needs {
+    Specify, host_blood.agents.Catalog, host_blood.toolkits.workspace.Files, host_blood.skills.Registry,
+    host_blood.skills.SkillInstall, std.sys.Fs, std.sys.Clock,
+    host_blood.toolkits.workspace.Scan, host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation, host_blood.toolkits.codemode.ToolDispatcher,
+    std.sys.Random, std.sys.Process, std.sys.Env,
 } {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            return refused("stale_leader_turn")
+        }
         match call.name {
-            "workspace.edit_text" | "workspace.apply_patch" => host_blood.toolkits.workspace.structured_tool(scope, call),
+            "provider.list" => host_blood.agents.provider_list_tool(db, call.args_json),
+            "specify.submit" => draft_submit_orchestration(db, scope, call.args_json),
+            "worker.list" | "worker.status" | "worker.read" => leader_observation_reply(db, scope, call),
+            "read" | "ls" | "find" | "grep" => {
+                let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                let project = leader_scan_project(projects, request.project()) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                snapshots.with { mut store =>
+                    let body = host_blood.worker_bound_scan(scope, project, call, mut store) catch {
+                        error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                    }
+                    ok(body)
+                }
+            },
+            "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch"
+            | "write" | "edit" | "apply_patch" | "hashline_edit" => {
+                snapshots.with { mut store => draft_mutation(db, projects, owner, scope, call, mut store) }
+            },
             "workspace.read_text" => {
                 let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
                 let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
@@ -222,32 +272,106 @@ priv layer SpecifySkillTools(projects: Vec<str>): host_blood.toolkits.codemode.T
                 }
                 ok("{\"paths\":${std.json.encode(value)}}")
             },
-            "workspace.write_text" => {
-                let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
-                host_blood.toolkits.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
-                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
-                }
-                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
-            },
             "specify.propose" => {
                 let proposal = std.json.decode<Proposal>(call.args_json) ?? return refused("invalid_request")
                 let review = Specify.propose(scope, proposal) ?? return refused("proposal_rejected")
                 ok(std.json.encode(review))
             },
-            "read_skill" => host_blood.skills.role_skill_tool(
+            "read_skill" | "skill.read" | "skill.list" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.toolkits.codemode.ToolkitRole.Specify, projects.clone(),
             ),
-            _ => refused("unknown_tool"),
+            _ => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call),
         }
     }
 }
 
-@derive(std.Json)
-priv struct LeaderWriteProject {
-    pub project: str,
+priv fn draft_submit_orchestration(
+    db: str, scope: host_blood.toolkits.codemode.RunScope, args: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.agents.Catalog, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env,
+} {
+    let input = std.json.decode<SubmitOrchestration>(args) ?? return refused("invalid_request")
+    let review = orchestration_review(db, scope.mission_id, scope.attempt_id, input.revision) catch {
+        StoreError.StaleRevision => return refused("stale_revision"),
+        StoreError.StaleAttempt | StoreError.WrongPhase => return refused("stale_leader_turn"),
+        _ => return refused("store_unavailable"),
+    }
+    if validate_orchestration_preview(input.modes, review.proposal.projects, review.proposal.deliverables) is .Some(issue) {
+        return orchestration_issue_reply(issue)
+    }
+    let valid = provide {
+        host_blood.agents.Profiles.Sqlite(db), host_blood.agents.Preferences.Sqlite(db),
+        host_blood.agents.Selections.Live,
+    } {
+        let valid = true
+        for configuration in preview_agents(input.modes).view_of() {
+            let selected = host_blood.agents.Selection { configuration: configuration.clone() }
+            if (try host_blood.agents.Selections.resolve(.Worker, .Some(selected.clone()), .None)) != .Ok(selected) {
+                valid = false
+                break
+            }
+        }
+        valid
+    }
+    if !valid { return refused("invalid_agent_selection") }
+    let blocker = host_blood.missions.build.max_preview_blocker(
+        db, scope.mission_id, review.revision, review.proposal.projects, review.proposal.verification_check,
+    ) ?? return refused("store_unavailable")
+    if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return refused("stale_leader_turn")
+    }
+    let result = stage_orchestration_preview(db, scope.mission_id, scope.attempt_id, input) catch {
+        StoreError.StaleRevision => return refused("stale_revision"),
+        StoreError.StaleAttempt | StoreError.WrongPhase => return refused("stale_leader_turn"),
+        StoreError.RequestIdConflict => return refused("gate_already_used"),
+        StoreError.InvalidRequest => return refused("invalid_request"),
+        _ => return refused("store_unavailable"),
+    }
+    if result is .Some(issue) { return orchestration_issue_reply(issue) }
+    if blocker is .Some(blocker) {
+        let action = match blocker {
+            "contract_freeze_single_project_required" =>
+                "Contract Freeze verification requires a single-Project Mission.",
+            "contract_freeze_check_required" =>
+                "Use specify.propose to stage a suitable script from the pinned base or the Mission worktree. Wait for the saved revision, then submit again.",
+            "contract_freeze_check_snapshot_missing" | "contract_freeze_check_snapshot_stale" =>
+                "Use specify.propose with verification_check.source set to mission_worktree to capture the current script for review. Wait for the saved revision, then submit again.",
+            _ => "Check the script path and source. Stage a valid replacement with specify.propose, then submit the saved revision again.",
+        }
+        return ok("{\"status\":\"staged\",\"revision\":${review.revision},\"max_blocker\":${std.json.encode(blocker)},\"action\":${std.json.encode(action)}}")
+    }
+    ok("{\"status\":\"staged\",\"revision\":${review.revision}}")
 }
 
-priv layer ApprovedLeaderWorkspace(
+priv fn orchestration_issue_reply(issue: PreviewIssue) -> host_blood.toolkits.codemode.ToolReply {
+    if issue.error == "deliverables_required" {
+        return ok(r#"{"error":"deliverables_required","action":"Use specify.propose to save the deliverables for the existing specification and references. Wait for the Host-confirmed revision and submit that revision."}"#)
+    }
+    if issue.mode.is_none() && issue.error != "coverage_required" { return refused(issue.error) }
+    let action = match issue.error {
+        "deliverable_prerequisite_unsatisfied" =>
+            "Place the required result before this result in the same step or an earlier Sequential todo, or make its producer an ancestor in this parallel preview.",
+        "deliverable_wrong_project" => "Assign this result to a step in its saved Project.",
+        _ => "Use api(\"specify.submit\") and map each saved deliverable exactly once per mode, using Build step IDs. Then submit the corrected previews.",
+    }
+    ok("{\"error\":${std.json.encode(issue.error)},\"mode\":${std.json.encode(issue.mode)},\"step_id\":${std.json.encode(issue.step_id)},\"deliverable_id\":${std.json.encode(issue.deliverable_id)},\"requires\":${std.json.encode(issue.r#requires)},\"action\":${std.json.encode(action)}}")
+}
+
+@derive(std.Json)
+priv struct LeaderWriteProject {
+    pub project: Option<str> = .None,
+}
+
+priv fn leader_tool_project(db: str, mission: str, args: str) -> Option<str> needs { std.sys.Fs } {
+    let input = std.json.decode<LeaderWriteProject>(args) ?? return .None
+    if input.project is .Some(project) { return .Some(project.clone()) }
+    let projects = saved_members(db, mission) ?? return .None
+    if projects.len() != 1u64 { return .None }
+    projects.get_cloned(0u64)
+}
+
+pub layer ApprovedLeaderWorkspace(
     db: str,
     binding: LeaderApprovalBinding,
 ): host_blood.toolkits.workspace.Access needs {
@@ -272,10 +396,36 @@ priv layer ApprovedLeaderWorkspace(
     }
 }
 
+priv layer LiveLeaderCodeDbAccess(db: str): host_blood.toolkits.codemode.CodeDbAccess needs {
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { fail .StaleAttempt }
+        let binding = match leader_approval_grant(db, scope, project_id) {
+            .Ok(value) => value,
+            .Err(.StoreUnavailable) => fail .Unavailable,
+            .Err(_) => fail .Forbidden,
+        }
+        host_blood.toolkits.codemode.CodeDbGrant {
+            mount: host_blood.toolkits.workspace.Mount {
+                project_id: binding.project_id.clone(),
+                worktree_root: binding.worktree_root.clone(),
+                can_write: false,
+            },
+        }
+    }
+}
+
 pub layer LeaderWriteTools(
     db: str,
     script_id: str,
     conversation: str,
+    native_session: Option<str>,
     deadline: host_blood.toolkits.codemode.Deadline,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
@@ -284,27 +434,98 @@ pub layer LeaderWriteTools(
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
+        if host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
+            let data_root = host_blood.toolkits.codemode.artifacts_data_root()
+                ?? (std.path.parent(db.clone()) ?? return refused("store_unavailable"))
+            return provide {
+                LiveLeaderCodeDbAccess(db.clone()),
+                host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
+            } {
+                host_blood.toolkits.codemode.tool(scope, call)
+            }
+        }
+        let scan_tools: Vec<str> = ["read", "ls", "find", "grep"]
+        if scan_tools.contains(call.name.clone()) {
+            let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            let selector = request.project()
+            let project = if selector is .Some(value) && takeover_slice_selector(value).is_some() {
+                value.clone()
+            } else {
+                let members = saved_members(db, scope.mission_id) ?? return refused("store_unavailable")
+                let selected = provide { host_blood.toolkits.workspace.ProjectNames.Host } {
+                    try leader_scan_project(members, selector)
+                }
+                match selected {
+                    .Ok(value) => value,
+                    .Err(error) => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+            }
+            let mount = match leader_approval_grant(db, scope, project) {
+                .Ok(binding) => binding,
+                .Err(error) => return refused(LeaderApprovalError.code(error)),
+            }
+            return provide {
+                ApprovedLeaderWorkspace(db.clone(), mount), host_blood.toolkits.workspace.Scan.Host,
+                host_blood.toolkits.workspace.ProjectNames.Host,
+            } {
+                snapshots.with { mut store =>
+                    let body = host_blood.worker_bound_scan(scope, project, call, mut store) catch {
+                        error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                    }
+                    ok(body)
+                }
+            }
+        }
         if !leader_approval_workspace_mutation(call.name.clone()) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        let input = std.json.decode<LeaderWriteProject>(call.args_json) ?? return refused("invalid_request")
-        let validated = match host_blood.workers.validate_workspace_mutation(input.project.clone(), call) {
+        let project = leader_tool_project(db, scope.mission_id, call.args_json) ?? return refused("invalid_request")
+        let canonical = leader_canonical_mutation(call.name.clone())
+        let action = if canonical {
+            provide { host_blood.toolkits.workspace.ProjectNames.Host } {
+                host_blood.workers.validate_canonical_mutation(project.clone(), call)
+            }
+        } else {
+            host_blood.workers.validate_workspace_mutation(project.clone(), call)
+        }
+        let validated = match action {
             .Ok(value) => value,
             .Err(code) => return refused(code),
         }
         let grant = match admit_leader_write(db.clone(), LeaderWriteAdmission {
             scope: scope.clone(), script_id: script_id.clone(), conversation_id: conversation.clone(),
-            lease_id: script_id.clone(), ordinal: validated.call.call_id.to_u32(),
-            timeout_ms: deadline.remaining_ms(), project: input.project, tool: validated.call.name.clone(),
+            lease_id: script_id.clone(), session_id: native_session.clone(),
+            ordinal: validated.call.call_id.to_u32(),
+            timeout_ms: deadline.remaining_ms(), project: project.clone(), tool: validated.call.name.clone(),
             normalized_json: validated.action.args_json, path: .Some(validated.action.path),
+            source_line: call.source_line,
         }) {
             .Granted(binding) => binding,
             .Refused { code } => return refused(code),
         }
-        provide { ApprovedLeaderWorkspace(db.clone(), grant), host_blood.toolkits.workspace.Files.Host } {
+        provide {
+            ApprovedLeaderWorkspace(db.clone(), grant), host_blood.toolkits.workspace.Files.Host,
+            host_blood.toolkits.workspace.ProjectNames.Host,
+        } {
+            if canonical {
+                let args = validated.call.args_json.clone()
+                return snapshots.with { mut store =>
+                    match validated.call.name {
+                        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args, mut store),
+                        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args, mut store),
+                        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args, mut store),
+                        _ => host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, project, args, mut store),
+                    }
+                }
+            }
             if validated.call.name == "workspace.write_text" {
                 provide { SpecifyTools } {
                     host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call)
@@ -316,11 +537,18 @@ pub layer LeaderWriteTools(
     }
 }
 
-priv layer LeaderTakeoverTools: host_blood.toolkits.codemode.ToolDispatcher needs {
-    host_blood.toolkits.codemode.ToolDispatcher, Specify, host_blood.toolkits.workspace.Files,
+priv layer LeaderTakeoverTools(db: str, projects: Vec<str>): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, Specify,
+    host_blood.toolkits.workspace.Files,
+    host_blood.skills.Registry, host_blood.skills.SkillInstall,
+    host_blood.agents.Catalog, std.sys.Fs, std.sys.Clock,
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
+            "skill.read" | "skill.list" | "read_skill" => host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Specify, projects.clone(),
+            ),
+            "provider.list" => host_blood.agents.provider_list_tool(db, call.args_json),
             "workspace.read_text" | "workspace.search_text" | "workspace.write_text" => provide { SpecifyTools } {
                 host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
             },
@@ -328,6 +556,15 @@ priv layer LeaderTakeoverTools: host_blood.toolkits.codemode.ToolDispatcher need
             _ => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call),
         }
     }
+}
+
+priv fn leader_observation_reply(
+    path: str, scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs, std.sys.Clock } {
+    let value = host_blood.toolkits.worker_observation.observe(
+        path, .Specify, scope.attempt_id, .Some(scope.mission_id.clone()), [], call.name, call.args_json,
+    ) ?? return refused("leader_state_unavailable")
+    ok(value)
 }
 
 /// Completed Mission read-only dispatcher. Every call rechecks the durable
@@ -339,7 +576,8 @@ priv layer CompletedLeaderTools(
     turn_id: str,
     projects: Vec<str>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
-    std.sys.Clock, std.sys.Fs,
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env,
+    host_blood.toolkits.workspace.MissionWorkspace, host_blood.toolkits.workspace.ProjectNames,
     host_blood.toolkits.workspace.Files,
     host_blood.skills.Registry,
     host_blood.skills.SkillInstall,
@@ -363,6 +601,21 @@ priv layer CompletedLeaderTools(
             return refused("stale_leader_turn")
         }
         match call.name {
+            "read" | "ls" | "find" | "grep" => {
+                let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                let project = leader_scan_project(projects, request.project()) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                let tree = completed_leader_tree(scope, project) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                let body = request.execute(tree) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                ok(body)
+            },
             "workspace.read_text" => {
                 let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
                 let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
@@ -377,22 +630,14 @@ priv layer CompletedLeaderTools(
                 }
                 ok("{\"paths\":${std.json.encode(value)}}")
             },
-            "read_skill" => host_blood.skills.role_skill_tool(
+            "read_skill" | "skill.read" | "skill.list" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.toolkits.codemode.ToolkitRole.Specify, projects.clone(),
             ),
             "codedb.context" | "codedb.explain" | "codedb.callpath"
             | "codedb.symbol" | "codedb.callers" | "codedb.outline" => {
                 host_blood.toolkits.codemode.tool(scope, call)
             },
-            "worker.list" | "worker.status" | "worker.read" => {
-                let value = host_blood.toolkits.worker_observation.observe(
-                    db_path.clone(), .Specify, scope.attempt_id.clone(),
-                    .Some(mission_id.clone()), [], call.name.clone(), call.args_json.clone(),
-                ) catch {
-                    _ => return refused("leader_state_unavailable"),
-                }
-                ok(value)
-            },
+            "worker.list" | "worker.status" | "worker.read" => leader_observation_reply(db_path, scope, call),
             "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "hashline_edit" | "apply_patch" => refused("write_denied"),
             "orchestration.status" | "worker.message" | "work_slice.manage" | "subagent.run" | "bash" => refused("leader_authority_denied"),
             _ => refused("unknown_tool"),
@@ -570,8 +815,8 @@ priv layer SpecifyCancellation: host_blood.toolkits.codemode.Cancellation needs 
     }
 }
 
-priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str, tools: Vec<str>) -> Terminal needs {
-    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock
+priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str, tools: Vec<str>) -> Terminal needs {
+    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock, std.sys.Fs
 } {
     let scope = host_blood.toolkits.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Specify)
@@ -584,11 +829,33 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
         .Some(value) => "${value}\n\nUser request:\n${turn.text}",
         .None => "${turn.text}${required}",
     }
-    let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+    let request = host_blood.agents.RunRequest {
         request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
         text, history: [], tool_binding: if context.is_some() || tools.is_empty() { .None } else { .Some(binding.clone()) },
-    }) ?? return .Failed { code: "harness_failed" }
+    }
+    let run_id = host_blood.agents.Adapter.start(request) ?? return .Failed { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let tracing = context.is_none() && host_blood.conversations.open_raw_trace(
+        path, turn.turn_id, job.selection.configuration.agent_id,
+    )
+    defer {
+        if tracing {
+            host_blood.conversations.close_raw_trace(path, turn.turn_id, false, "Provider turn interrupted")
+        }
+    }
+    // Recovery context can contain private notices. Keep those turns out of
+    // the public context journal, just as the Rust Host does.
+    if context.is_none() {
+        host_blood.conversations.record_started_acp_input(
+            path, "leader", host_blood.conversations.prepare_acp_input(request),
+        )
+    }
+    if tracing {
+        host_blood.conversations.record_raw_prompt(
+            path, turn.turn_id, "session/prompt",
+            host_blood.harnesses.providers.vibe.prompt_blocks(request),
+        )
+    }
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
     loop {
@@ -599,14 +866,35 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
         let now_ms = host_blood.projects.onboarding.now_ms()
         match update {
             .Pending => (),
-            .Completed => return .Completed,
-            .TextDelta(delta) => Store.append(job.mission_id, job.turn_id, delta, now_ms) ?? return .Failed { code: "harness_failed" },
+            .Completed => {
+                if tracing {
+                    host_blood.conversations.close_raw_trace(path, turn.turn_id, true, "Provider turn completed")
+                }
+                return .Completed
+            },
+            .TextDelta(delta) => {
+                match try Store.append(job.mission_id, job.turn_id, delta, now_ms) {
+                    .Ok(_) => (),
+                    .Err(.StaleAttempt) => return .Cancelled,
+                    .Err(.InvalidRequest) => return .Failed { code: "harness_failed" },
+                    .Err(_) => return .Failed { code: "store_unavailable" },
+                }
+                if tracing {
+                    host_blood.conversations.record_raw_update(
+                        path, turn.turn_id, "text_delta", "agent_message_chunk",
+                        "{\"text\":${std.json.encode(delta)}}",
+                    )
+                }
+            },
             .CodeMode(_) => return .Failed { code: "harness_failed" },
             .ProviderCall { session_id, frame } => {
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
                 let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
                 grant.timeout_ms = remaining_ms
+                if tracing {
+                    host_blood.conversations.record_raw_update(path, turn.turn_id, "provider_call", "session/request", frame)
+                }
                 let transport = host_blood.agents.TurnTransport {
                     session_id, binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
                     list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
@@ -615,13 +903,20 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
                 ledger = result.ledger
                 if !result.frame.is_empty() {
                     host_blood.agents.AcpReply.reply(run_id, result.frame) ?? return .Failed { code: "harness_failed" }
+                    if tracing {
+                        host_blood.conversations.record_raw_reply(
+                            path, turn.turn_id, .None, "session/response", result.frame,
+                        )
+                    }
                 }
             },
         }
     }
 }
 
-pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+pub fn tick(config: RunConfig, recover: bool) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge,
+} {
     provide {
         Store.Sqlite(config.db), Specify.Live,
         host_blood.projects.SqliteStore(config.db), host_blood.projects.GitCheckoutResolver,
@@ -632,6 +927,12 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
             return 0
         }
         let next = next_job(config.db) ?? return -1
+        if next.is_none() && queue_graph_kickoff(config.db, host_blood.projects.onboarding.now_ms()) {
+            next = next_job(config.db) ?? return -1
+        }
+        if next.is_none() && queue_leader_rework(config.db, host_blood.projects.onboarding.now_ms()) {
+            next = next_job(config.db) ?? return -1
+        }
         let .Some(job) = next else { return 0 }
         let turn = match try Store.claim(job.mission_id, job.turn_id) {
             .Ok(value) => value,
@@ -662,6 +963,7 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
 priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal needs {
     Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
+    host_blood.toolkits.scripts.ScriptBridge,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     let context = recovery_context(config.db, job) ?? return .Failed { code: "store_unavailable" }
@@ -679,23 +981,30 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
                 let _ = projects.push(grant.project_id.clone())
             }
             let required = host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
-            let tools: Vec<str> = ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill",
-                 "workspace.edit_text", "workspace.apply_patch", "subagent.run"]
+            let tools: Vec<str> = ["read", "ls", "find", "grep", "workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill", "skill.read", "skill.list",
+                 "workspace.edit_text", "workspace.apply_patch", "write", "edit", "apply_patch", "hashline_edit", "bash", "subagent.run", "provider.list", "worker.list", "worker.status", "worker.read"]
+            if turn.revision > 0u64 { tools.push("specify.submit") }
             if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
                 tools.push("web_fetch")
             }
+            if leader_code_db_available() {
+                for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
+            }
             provide {
                 host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
-                TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifySkillTools(projects),
+                host_blood.agents.Catalog.ManagedVibe(config.program.clone(), config.cwd.clone()),
+                TurnAccess(mount), host_blood.toolkits.workspace.Files.Host,
+                host_blood.toolkits.workspace.Scan.Host, host_blood.toolkits.workspace.ProjectNames.Host,
                 host_blood.skills.Registry.Sqlite(config.db),
                 host_blood.skills.SkillFs.Host,
                 host_blood.skills.PackageSource.Fixture("".clone()),
                 host_blood.skills.SkillInstall.Sqlite(config.db),
+                SpecifyTools,
                 host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
                     config.program.clone(), config.cwd.clone(), config.helper.clone()),
-                SpecifyCancellation, host_blood.RoleWebFetchRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
+                SpecifyCancellation, SpecifyDraftRuntime(config.helper, config.db, projects), host_blood.agents.Granted
             } {
-                run_agent(job, turn, std.Uuid.text(id), context, required, tools)
+                run_agent(config.db, job, turn, std.Uuid.text(id), context, required, tools)
             }
         },
         .Live { grant } => run_leader_job(config, job, turn, .Some(grant), .None),
@@ -714,37 +1023,84 @@ priv fn run_leader_job(
 ) -> Terminal needs {
     Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
+    host_blood.toolkits.scripts.ScriptBridge,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
 } {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
-    let live = grant is .Some(_)
-    let tools: Vec<str> = if live { live_leader_tool_names() } else { [] }
-    if live {
-        for name in ["subagent.run", "workspace.read_text", "workspace.search_text",
-                     "workspace.write_text", "workspace.edit_text", "workspace.apply_patch"] {
-            tools.push(name.clone())
+    let capabilities: Option<LeaderTurnCapabilities> = if context.is_some() {
+        .None
+    } else {
+        match leader_turn_capabilities(
+            config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
+        ) {
+            .Ok(value) => .Some(value.clone()),
+            .Err(.StaleTurn) => .None,
+            .Err(.StoreUnavailable) => return .Failed { code: "store_unavailable" },
+            .Err(_) => .None,
+        }
+    }
+    let active = match capabilities.clone() {
+        .Some(value) => value.active,
+        .None => false,
+    }
+    let tools: Vec<str> = match capabilities.clone() {
+        .Some(value) => value.tools.clone(),
+        .None => [],
+    }
+    if active {
+        for name in ["subagent.run", "read", "ls", "find", "grep", "write", "edit", "apply_patch", "hashline_edit", "bash",
+                     "workspace.read_text", "workspace.search_text",
+                     "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                     "skill.read", "skill.list", "read_skill", "provider.list", "script.manage"] {
+            if !tools.contains(name.clone()) { tools.push(name.clone()) }
         }
         if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
             tools.push("web_fetch")
         }
+        if leader_code_db_available() {
+            for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
+        }
     }
-    let build_id = match grant.clone() {
+    let build_id = match capabilities.clone() {
         .Some(value) => value.build_id.clone(),
-        .None => "".clone(),
+        .None => match grant.clone() {
+            .Some(value) => value.build_id.clone(),
+            .None => "".clone(),
+        },
     }
+    let live = active || grant is .Some(_)
+    let build_projects = saved_members(config.db.clone(), job.mission_id.clone()) ?? []
     provide {
         host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
         host_blood.workers.WorkerDraftRoot(config.data_dir.clone()),
         TakeoverAccess(config.db.clone()), host_blood.toolkits.workspace.Files.Host,
         host_blood.workers.Checkpoint.Takeover(config.db.clone(), job.turn_id.clone()),
         LeaderCoordinationTools(config.db.clone(), job.mission_id.clone(), build_id),
-        LeaderTakeoverTools,
+        LeaderTakeoverTools(config.db.clone(), build_projects),
+        host_blood.skills.Registry.Sqlite(config.db.clone()),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(config.db.clone()),
+        host_blood.agents.Catalog.ManagedVibe(config.program.clone(), config.cwd.clone()),
         host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
             config.program.clone(), config.cwd.clone(), config.helper.clone()),
         SpecifyCancellation, host_blood.LeaderWriteRuntime(config.helper, config.db), host_blood.agents.Granted
     } {
         let required: str = ""
-        run_agent(job, turn, std.Uuid.text(id), context, required, tools)
+        let terminal = run_agent(config.db, job, turn, std.Uuid.text(id), context, required, tools)
+        if !(terminal is .Completed) {
+            let _ = host_blood.toolkits.codemode.clear_approval_session_grants(
+                config.db.clone(), job.mission_id.clone(),
+            ) ?? 0u64
+            if live {
+                let scope = host_blood.toolkits.scripts.leader_script_scope_key(job.mission_id, job.mission_id)
+                let closed = provide { host_blood.toolkits.scripts.ScriptProcess.Scoped } {
+                    try host_blood.toolkits.scripts.close_script_scope(config.db, scope)
+                }
+                if closed.is_err() { return .Failed { code: "script_cleanup_failed" } }
+            }
+        }
+        terminal
     }
 }
 
@@ -773,6 +1129,8 @@ priv fn run_completed_leader_job(
         CompletedLeaderCodeDbAccess(config.db.clone(), job.mission_id.clone(), job.turn_id.clone()),
         host_blood.toolkits.codemode.CodeDbBackend.Pinned(config.data_dir.clone()),
         CompletedLeaderFiles,
+        host_blood.projects.SqliteStore(config.db.clone()),
+        host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.skills.Registry.Sqlite(config.db.clone()),
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
@@ -781,18 +1139,18 @@ priv fn run_completed_leader_job(
         SpecifyCancellation, host_blood.RoleWebFetchRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
     } {
         let required: str = ""
-        run_agent(job, turn, std.Uuid.text(id), .None, required, tools)
+        run_agent(config.db, job, turn, std.Uuid.text(id), .None, required, tools)
     }
 }
 
-priv fn completed_leader_code_db_available() -> bool needs { std.sys.Env } {
+priv fn leader_code_db_available() -> bool needs { std.sys.Env } {
     let .Some(scanner) = host_blood.toolkits.codemode.scanner_from_env() else { return false }
     !scanner.is_empty()
 }
 
 priv fn completed_leader_runtime_tools() -> Vec<str> needs { std.sys.Env } {
     let tools: Vec<str> = completed_leader_tool_names()
-    if !completed_leader_code_db_available() {
+    if !leader_code_db_available() {
         return tools
     }
     for name in host_blood.toolkits.codemode.model_tool_names() {

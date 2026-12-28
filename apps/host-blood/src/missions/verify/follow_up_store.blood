@@ -1,0 +1,236 @@
+namespace host_blood.missions.verify
+
+priv fn vc_next_follow_up(path: str) -> Option<VerifyFollowUpRun> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { VerifyChatError } {
+    let db = vc_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    if !vc_table_exists(mut db, "verify_chat_attempts") || !vc_table_exists(mut db, "verify_native_attempts") {
+        return .None
+    }
+    let rows = db.query(
+        "SELECT r.run_id,a.root_run_id,b.mission_id,r.review_id,m.selection_json,m.text,a.prior_json
+         FROM verify_runs r JOIN verify_chat_attempts a ON a.run_id=r.run_id
+         JOIN verify_chat_messages m ON m.ordinal=a.ordinal
+         JOIN lifecycle_reviews v ON v.review_id=r.review_id
+         JOIN build_authorizations b ON b.build_id=v.build_id
+         JOIN lifecycle_state s ON s.build_id=v.build_id
+         LEFT JOIN verify_native_attempts n ON n.run_id=r.run_id
+         WHERE r.kind='review' AND r.state='queued' AND n.run_id IS NULL
+           AND v.verdict_json IS NULL AND s.review_id=r.review_id AND s.phase='verify'
+           AND s.blocker IS NULL AND s.resume_required=0
+         ORDER BY r.seq",
+    ) catch { _ => fail .Store }
+    for index in 0..rows.len() {
+        let selection_json = vc_text(rows, index, 4u64)?
+        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) catch { _ => continue }
+        if selection.configuration.agent_id != "vibe" { continue }
+        let run = vc_text(rows, index, 0u64)?
+        let mission = vc_text(rows, index, 2u64)?
+        let review = vc_text(rows, index, 3u64)?
+        if !vc_latest_follow_up(mut db, review, run)? { continue }
+        let .Some(pins) = vc_pins(mut db, mission, review)? else { continue }
+        return .Some(VerifyFollowUpRun {
+            run, root_run: vc_text(rows, index, 1u64)?, mission, review, selection, selection_json,
+            question: vc_text(rows, index, 5u64)?, prior: vc_text(rows, index, 6u64)?, pins,
+        })
+    }
+    .None
+}
+
+priv fn vc_latest_follow_up(mut db: bsqlite.Database, review: str, run: str) -> bool needs { std.sys.Fs } fails { VerifyChatError } {
+    let rows = db.query_params("SELECT run_id FROM verify_runs WHERE review_id=?1 ORDER BY seq DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(review)]) catch { _ => fail .Store }
+    !rows.is_empty() && vc_text(rows, 0u64, 0u64)? == run
+}
+
+priv fn vc_follow_up_current(mut tx: bsqlite.Database, run: VerifyFollowUpRun, state: str) -> bool needs {
+    std.sys.Fs,
+} fails { VerifyChatError } {
+    if vc_pins(mut tx, run.mission, run.review)? != .Some(run.pins.clone())
+        || !vc_latest_follow_up(mut tx, run.review, run.run)?
+        || !vc_active(mut tx, run.mission, run.review, run.root_run, run.pins.input.build.build_id)? { return false }
+    let rows = tx.query_params(
+        "SELECT 1 FROM verify_runs r JOIN verify_chat_attempts a ON a.run_id=r.run_id
+         JOIN verify_chat_messages m ON m.ordinal=a.ordinal WHERE r.run_id=?1 AND r.state=?2
+         AND a.root_run_id=?3 AND a.prior_json=?4 AND m.text=?5 AND m.selection_json=?6",
+        [bsqlite.OwnedVal.text(run.run), bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.text(run.root_run),
+         bsqlite.OwnedVal.text(run.prior), bsqlite.OwnedVal.text(run.question), bsqlite.OwnedVal.text(run.selection_json)],
+    ) catch { _ => fail .Store }
+    !rows.is_empty()
+}
+
+priv fn vc_claim_follow_up(path: str, run: VerifyFollowUpRun) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { VerifyChatError } {
+    let db = vc_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        if !vc_follow_up_current(mut tx, run, "queued")? { return false }
+        let changed = tx.exec_params("UPDATE verify_runs SET state='running' WHERE run_id=?1 AND state='queued'",
+            [bsqlite.OwnedVal.text(run.run)])?
+        changed == 1i64
+    }) catch { _ => fail .Store }
+}
+
+priv fn vc_append_follow_up(path: str, run: VerifyFollowUpRun, delta: str) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { VerifyChatError } {
+    let db = vc_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        if !vc_follow_up_current(mut tx, run, "running")? { return false }
+        let changed = tx.exec_params("UPDATE verify_runs SET partial_text=partial_text || ?2
+            WHERE run_id=?1 AND state='running' AND length(CAST(partial_text AS BLOB)) + ?3<=32768",
+            [bsqlite.OwnedVal.text(run.run), bsqlite.OwnedVal.text(delta), bsqlite.OwnedVal.Int(delta.len().to_i64())])?
+        changed == 1i64
+    }) catch { _ => fail .Store }
+}
+
+priv fn vc_retire_follow_up(path: str, run: str, from: str, state: str, code: str, sent: bool) -> i32 needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = vc_open(path, true) ?? return -1
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params("UPDATE verify_runs SET state=?3,error_code=?4,dispatch=?5 WHERE run_id=?1 AND state=?2",
+        [bsqlite.OwnedVal.text(run), bsqlite.OwnedVal.text(from), bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.text(code),
+         bsqlite.OwnedVal.text(if sent { "dispatched" } else { "not_dispatched" })]) ?? return -1
+    if changed == 1i64 { 1 } else { 0 }
+}
+
+/// Close a dispatched follow-up and bind the next unanswered question in the
+/// same writer transaction. Publish the verdict only when the inbox is drained.
+priv fn vc_finish_follow_up(path: str, run: VerifyFollowUpRun, verdict: ReviewVerdictReceipt) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { VerifyChatError } {
+    let db = vc_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let raw = std.json.encode(verdict)
+    let passed = verdict is .Passed { .. }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        if !vc_follow_up_current(mut tx, run, "running")? { return false }
+        let changed = tx.exec_params("UPDATE verify_runs SET state=?2,dispatch='dispatched' WHERE run_id=?1 AND state='running'",
+            [bsqlite.OwnedVal.text(run.run), bsqlite.OwnedVal.text(if passed { "passed" } else { "findings" })])?
+        if changed != 1i64 { fail VerifyChatError.Stale }
+        let pending = vc_pending_follow_up(mut tx, run.review)?
+        if pending is .Some(ordinal) {
+            vc_enqueue_follow_up(mut tx, run, ordinal, raw)?
+            return true
+        }
+        let stored = tx.exec_params("UPDATE lifecycle_reviews SET verdict_json=?2 WHERE review_id=?1 AND verdict_json IS NULL",
+            [bsqlite.OwnedVal.text(run.review), bsqlite.OwnedVal.text(raw)])?
+        if stored != 1i64 { fail VerifyChatError.Stale }
+        let input = run.pins.input
+        let build = input.build.build_id
+        let round = input.round.to_i64()
+        let budget = tx.query_params("SELECT start_round,allowance,direction FROM verify_windows WHERE build_id=?1",
+            [bsqlite.OwnedVal.text(build)])?
+        let can_rework = round >= 1i64 && round <= 3i64
+        let direction = bsqlite.OwnedVal.Null
+        if !budget.is_empty() {
+            let start = vc_i64(budget, 0u64, 0u64)?
+            can_rework = start >= 0i64 && round >= start && round - start < vc_i64(budget, 0u64, 1u64)?
+            direction = bsqlite.OwnedVal.text(vc_text(budget, 0u64, 2u64)?)
+        }
+        let blocker = if passed { bsqlite.OwnedVal.Null } else {
+            bsqlite.OwnedVal.text(if can_rework { "verify_rework" } else { "verify_budget" })
+        }
+        let gate = tx.exec_params("UPDATE lifecycle_state SET phase=?2,blocker=?3,version=version+1
+            WHERE build_id=?1 AND phase='verify' AND review_id=?4 AND version=?5 AND version<9223372036854775807",
+            [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(if passed { "in_review" } else { "build" }),
+             blocker, bsqlite.OwnedVal.text(run.review), bsqlite.OwnedVal.Int(run.pins.version)])?
+        if gate != 1i64 { fail VerifyChatError.Stale }
+        if !passed && can_rework {
+            let next = std.Uuid.text(std.Uuid.v4() ?? fail VerifyChatError.Store)
+            let _ = tx.exec_params("INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(?1,?2,'leader',?3,'queued')",
+                [bsqlite.OwnedVal.text(next), bsqlite.OwnedVal.text(run.review), direction])?
+        }
+        true
+    }) catch { _ => fail .Store }
+}
+
+priv fn vc_pending_follow_up(mut tx: bsqlite.Database, review: str) -> Option<i64> needs { std.sys.Fs } fails {
+    VerifyChatError, bsqlite.Error,
+} {
+    let inbox = tx.query_params("SELECT m.ordinal FROM verify_chat_messages m JOIN verify_runs o ON o.run_id=m.run_id
+        WHERE o.review_id=?1 ORDER BY m.ordinal", [bsqlite.OwnedVal.text(review)])?
+    let answered = tx.query_params("SELECT a.ordinal FROM verify_chat_attempts a JOIN verify_runs r ON r.run_id=a.run_id
+        WHERE r.review_id=?1 AND r.kind='review' AND r.dispatch='dispatched' AND r.state IN ('passed','findings')
+        ORDER BY a.ordinal", [bsqlite.OwnedVal.text(review)])?
+    let cursor = 0u64
+    for index in 0..inbox.len() {
+        let ordinal = vc_i64(inbox, index, 0u64)?
+        while cursor < answered.len() && vc_i64(answered, cursor, 0u64)? < ordinal { cursor += 1u64 }
+        if cursor == answered.len() || vc_i64(answered, cursor, 0u64)? != ordinal { return .Some(ordinal) }
+    }
+    .None
+}
+
+priv fn vc_enqueue_follow_up(
+    mut tx: bsqlite.Database, previous: VerifyFollowUpRun, ordinal: i64, prior: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VerifyChatError, bsqlite.Error } {
+    let next = std.Uuid.text(std.Uuid.v4() ?? fail VerifyChatError.Store)
+    let _ = tx.exec_params("INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES(?1,?2,'review','queued')",
+        [bsqlite.OwnedVal.text(next), bsqlite.OwnedVal.text(previous.review)])?
+    let _ = tx.exec_params("INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json) VALUES(?1,?2,?3,?4)",
+        [bsqlite.OwnedVal.text(next), bsqlite.OwnedVal.text(previous.root_run), bsqlite.OwnedVal.Int(ordinal), bsqlite.OwnedVal.text(prior)])?
+    if vc_table_exists(mut tx, "verify_reviewer_bindings") {
+        let _ = tx.exec_params("INSERT INTO verify_reviewer_bindings(run_id,selection_json) VALUES(?1,?2)",
+            [bsqlite.OwnedVal.text(next), bsqlite.OwnedVal.text(previous.selection_json)])?
+    }
+}
+
+pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { VerifyChatError } {
+    let db = vc_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    if !vc_table_exists(mut db, "verify_chat_attempts") || !vc_table_exists(mut db, "verify_native_attempts") { return }
+    // Restart invalidates even an unoffered intent. A running attempt may
+    // have reached the provider before the process disappeared.
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let rows = tx.query("SELECT r.run_id,m.selection_json,r.state FROM verify_runs r
+            JOIN verify_chat_attempts a ON a.run_id=r.run_id JOIN verify_chat_messages m ON m.ordinal=a.ordinal
+            LEFT JOIN verify_native_attempts n ON n.run_id=r.run_id
+            WHERE r.state IN ('queued','running') AND n.run_id IS NULL")?
+        for index in 0..rows.len() {
+            let selection_json = vc_text(rows, index, 1u64)?
+            let selection = std.json.decode<host_blood.agents.Selection>(selection_json) catch { _ => continue }
+            if selection.configuration.agent_id != "vibe" { continue }
+            let run = vc_text(rows, index, 0u64)?
+            let previous = vc_text(rows, index, 2u64)?
+            let dispatch = if previous == "queued" { "not_dispatched" } else { "dispatched" }
+            let _ = tx.exec_params("UPDATE verify_runs SET state='interrupted',error_code='host_interrupted',dispatch=?2
+                WHERE run_id=?1 AND state=?3",
+                [bsqlite.OwnedVal.text(run), bsqlite.OwnedVal.text(dispatch), bsqlite.OwnedVal.text(previous)])?
+        }
+        // Also recover queued or running initial Vibe review attempts.
+        let initial_rows = tx.query("SELECT r.run_id,r.state,a.selection_json FROM verify_runs r
+            JOIN lifecycle_reviews v ON v.review_id=r.review_id
+            JOIN build_authorizations b ON b.build_id=v.build_id
+            JOIN mission_approvals a ON a.mission_id=b.mission_id
+            LEFT JOIN verify_chat_attempts c ON c.run_id=r.run_id
+            LEFT JOIN verify_native_attempts n ON n.run_id=r.run_id
+            WHERE r.kind='review' AND r.state IN ('queued','running')
+              AND c.run_id IS NULL AND n.run_id IS NULL")?
+        let has_bindings = vc_table_exists(mut tx, "verify_reviewer_bindings")
+        for index in 0..initial_rows.len() {
+            let run = vc_text(initial_rows, index, 0u64)?
+            let previous = vc_text(initial_rows, index, 1u64)?
+            let raw_selection = vc_text(initial_rows, index, 2u64)?
+            if has_bindings {
+                let bound = tx.query_params(
+                    "SELECT selection_json FROM verify_reviewer_bindings WHERE run_id=?1 LIMIT 1",
+                    [bsqlite.OwnedVal.text(run.clone())],
+                )?
+                if !bound.is_empty() {
+                    raw_selection = vc_text(bound, 0u64, 0u64)?
+                }
+            }
+            let selection = std.json.decode<host_blood.agents.Selection>(raw_selection) catch { _ => continue }
+            if selection.configuration.agent_id != "vibe" && selection.configuration.agent_id != "mistral-vibe" { continue }
+            let dispatch = if previous == "queued" { "not_dispatched" } else { "dispatched" }
+            let _ = tx.exec_params("UPDATE verify_runs SET state='interrupted',error_code='host_interrupted',dispatch=?2
+                WHERE run_id=?1 AND state=?3",
+                [bsqlite.OwnedVal.text(run), bsqlite.OwnedVal.text(dispatch), bsqlite.OwnedVal.text(previous)])?
+        }
+    }) catch { _ => fail .Store }
+}

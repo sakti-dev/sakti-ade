@@ -158,6 +158,31 @@ priv fn runs_seed_lease(path: str, scope_key: str, script_id: str) needs { std.s
     )?
 }
 
+test "closing Code Mode stops only the retired owner and is safe to replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("script-owner-close")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        runs_fixture(path)?
+        let proc = fake_state()
+        defer std.sync.Shared.release_mutex(move proc)
+        provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            let owner = leader_script_scope_key("mission", "conversation")
+            let other = leader_script_scope_key("mission", "other")
+            let command = run_command("project:test")
+            let .Some(owned) = ScriptRuns.apply(owner, .Run, command)? else { assert false; return }
+            let .Some(separate) = ScriptRuns.apply(other, .Run, command)? else { assert false; return }
+            close_script_scope(path, owner)?
+            close_script_scope(path, owner)?
+            let stops = fake_stops(proc)
+            assert stops.len() == 1u64 && stops[0] == owned.run_id
+            assert ScriptRuns.list(owner)?[0].state == .Stopped
+            let remaining = ScriptRuns.list(other)?
+            assert remaining[0].run_id == separate.run_id && remaining[0].state == .Running
+        }
+    }
+}
+
 test "run reuses a live id and restart stops the old process before starting another" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed } {
         let dir = std.test.TempDir.with_prefix("script-runs-reuse")?

@@ -1,5 +1,30 @@
 namespace host_blood.missions
 
+test "Merge repair evidence correlation uses Rust field order and sorted agent options" {
+    let options = Map.new<str, str>()
+    options.insert("zeta", "last")
+    options.insert("alpha", "first")
+    let request = MergeRepairRequest {
+        operation_id: "op",
+        input: MergeReviewInput {
+            build: MergeAssessmentBuildKey { mission_id: "m", build_id: "b", spec_revision: 1u32 },
+            review_id: "review",
+            round: 2u32,
+            projects: [MergeReviewedProject {
+                project_id: "project", mission_commit: "mission",
+                target_branch: "refs/heads/main", target_commit: "target",
+            }],
+        },
+        project_id: "project",
+        evidence: MergeConflict { conflict_tree: "tree", paths: ["state.json"] },
+        leader: host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration { agent_id: "vibe", options },
+        },
+    }
+    assert merge_repair_evidence_id(request, "candidate") ==
+        "440a6bcbc392fd375ebe93e28c9908a623867715e5d4c46e9e5a4e9eb663518a"
+}
+
 // Focused Merge owner checks over inherited Host tables and disposable
 // repositories. No production Merge effect, ref update, or acceptance.
 

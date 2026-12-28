@@ -1,0 +1,722 @@
+namespace host_blood.missions.merge
+
+// Focused producer tests for the Merge assessment journal over a disposable
+// SQLite database. The producer writes Rust-compatible mission_merge_*
+// operations and steps; the existing Merge owner rebuilds and accepts them.
+
+priv const MAJ_MISSION: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MAJ_BUILD: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const MAJ_REVIEW: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const MAJ_OLD_OP: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const MAJ_REQUEST: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const MAJ_MISSING: str = "34343434-3434-4434-8434-343434343434"
+priv const MAJ_PROJECT_A: str = "11111111-1111-4111-8111-111111111111"
+priv const MAJ_PROJECT_B: str = "22222222-2222-4222-8222-222222222222"
+priv const MAJ_BASE_A: str = "0101010101010101010101010101010101010101"
+priv const MAJ_MISSION_A: str = "0202020202020202020202020202020202020202"
+priv const MAJ_TARGET_A: str = "0303030303030303030303030303030303030303"
+priv const MAJ_BASE_B: str = "0404040404040404040404040404040404040404"
+priv const MAJ_MISSION_B: str = "0505050505050505050505050505050505050505"
+priv const MAJ_TARGET_B: str = "0606060606060606060606060606060606060606"
+priv const MAJ_RECEIPT: str = "0707070707070707070707070707070707070707"
+priv const MAJ_CONFLICT_TREE: str = "0909090909090909090909090909090909090909"
+
+priv const MAJ_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL, selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL, PRIMARY KEY(mission_id, ordinal), UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL, spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER, build_id TEXT UNIQUE
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL,
+    source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_approvals (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_revision_references (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+    reference_id TEXT NOT NULL, metadata_json TEXT NOT NULL, content TEXT NOT NULL,
+    sha256 TEXT NOT NULL, PRIMARY KEY(mission_id, revision, reference_id),
+    UNIQUE(mission_id, revision, ordinal)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE build_members (
+    build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL,
+    base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL,
+    directory_id TEXT, path TEXT, state TEXT NOT NULL, error TEXT,
+    PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL,
+    version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT
+);
+CREATE TABLE lifecycle_reviews (
+    review_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, round INTEGER NOT NULL,
+    input_json TEXT NOT NULL, verdict_json TEXT
+);
+CREATE TABLE lifecycle_merged_projects (
+    build_id TEXT NOT NULL, project_id TEXT NOT NULL, review_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL, reviewed_mission_commit TEXT NOT NULL,
+    merged_commit TEXT NOT NULL, PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE mission_merge_operations (
+    seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE, mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL, build_id TEXT NOT NULL, review_id TEXT NOT NULL,
+    repair_project TEXT, authority TEXT NOT NULL, claimed_version INTEGER NOT NULL,
+    state TEXT NOT NULL, reason TEXT, UNIQUE(mission_id, request_id)
+);
+CREATE TABLE mission_merge_steps (
+    seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    state TEXT NOT NULL, candidate TEXT, checkout_json TEXT, evidence_json TEXT,
+    error_code TEXT, UNIQUE(operation_id, project_id)
+);
+"""
+
+priv fn maj_leader() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: "pi",
+            model: .Some("fixture/a"),
+        },
+    }
+}
+
+priv fn maj_evidence_json() -> str {
+    std.json.encode(host_blood.missions.MergeConflict {
+        conflict_tree: MAJ_CONFLICT_TREE.clone(),
+        paths: ["conflict.txt"],
+    })
+}
+
+priv fn maj_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn maj_exec_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn maj_int_text(path: str, sql: str) -> i64 needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return -1
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql) ?? return -1
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn maj_text_value(path: str, sql: str) -> Option<str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql) ?? return .None
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn maj_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(MAJ_SCHEMA)?
+    let leader = maj_leader()
+    let selection_json = std.json.encode(leader.clone())
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?1,'proposal-a',1,'conv-a','{}',?2)",
+        [bsqlite.OwnedVal.text(MAJ_MISSION.clone()), bsqlite.OwnedVal.text(selection_json)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?1,1,1,?2)",
+        [bsqlite.OwnedVal.text(MAJ_MISSION.clone()), bsqlite.OwnedVal.text(MAJ_BUILD.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?1,?2,1,'spec','ready')",
+        [bsqlite.OwnedVal.text(MAJ_BUILD.clone()), bsqlite.OwnedVal.text(MAJ_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
+         VALUES(?1,1,'user',NULL,'{}')",
+        [bsqlite.OwnedVal.text(MAJ_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?1,1)",
+        [bsqlite.OwnedVal.text(MAJ_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,0,?2,?3)",
+        [
+            bsqlite.OwnedVal.text(MAJ_MISSION.clone()),
+            bsqlite.OwnedVal.text(MAJ_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text("{\"project_id\":\"${MAJ_PROJECT_A}\"}".clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,1,?2,?3)",
+        [
+            bsqlite.OwnedVal.text(MAJ_MISSION.clone()),
+            bsqlite.OwnedVal.text(MAJ_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text("{\"project_id\":\"${MAJ_PROJECT_B}\"}".clone()),
+        ],
+    )?
+    let location_a = host_blood.missions.MergeLocation {
+        root: "/fixture/root-a", common: "/fixture/root-a/.git",
+        root_id: "1:2", common_id: "1:3",
+    }
+    let location_b = host_blood.missions.MergeLocation {
+        root: "/fixture/root-b", common: "/fixture/root-b/.git",
+        root_id: "4:5", common_id: "4:6",
+    }
+    let branch_a = "sakti/m/${MAJ_MISSION}/${MAJ_PROJECT_A}"
+    let branch_b = "sakti/m/${MAJ_MISSION}/${MAJ_PROJECT_B}"
+    let _ = db.exec_params(
+        "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
+         VALUES(?1,?2,'refs/heads/main',?3,?4,?5,'10:11','/fixture/tree-a','ready')",
+        [
+            bsqlite.OwnedVal.text(MAJ_BUILD.clone()),
+            bsqlite.OwnedVal.text(MAJ_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text(MAJ_BASE_A.clone()),
+            bsqlite.OwnedVal.text(branch_a.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(location_a.clone())),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
+         VALUES(?1,?2,'refs/heads/main',?3,?4,?5,'12:13','/fixture/tree-b','ready')",
+        [
+            bsqlite.OwnedVal.text(MAJ_BUILD.clone()),
+            bsqlite.OwnedVal.text(MAJ_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(MAJ_BASE_B.clone()),
+            bsqlite.OwnedVal.text(branch_b.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(location_b.clone())),
+        ],
+    )?
+    let review_input = host_blood.missions.MergeReviewInput {
+        build: host_blood.missions.MergeAssessmentBuildKey {
+            mission_id: MAJ_MISSION.clone(),
+            build_id: MAJ_BUILD.clone(),
+            spec_revision: 1u32,
+        },
+        review_id: MAJ_REVIEW.clone(),
+        round: 1u32,
+        projects: [
+            host_blood.missions.MergeReviewedProject {
+                project_id: MAJ_PROJECT_A.clone(),
+                mission_commit: MAJ_MISSION_A.clone(),
+                target_branch: "refs/heads/main",
+                target_commit: MAJ_TARGET_A.clone(),
+                merged_commit: .None,
+                merge_candidate: .None,
+            },
+            host_blood.missions.MergeReviewedProject {
+                project_id: MAJ_PROJECT_B.clone(),
+                mission_commit: MAJ_MISSION_B.clone(),
+                target_branch: "refs/heads/main",
+                target_commit: MAJ_TARGET_B.clone(),
+                merged_commit: .None,
+                merge_candidate: .None,
+            },
+        ],
+    }
+    let verdict = host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed two Projects" }
+    let authority = host_blood.missions.MergeAuthority {
+        input: review_input.clone(),
+        verdict: verdict.clone(),
+        members: [
+            host_blood.missions.MergeMember {
+                project: MAJ_PROJECT_A.clone(), location: location_a,
+                base: MAJ_BASE_A.clone(), branch: branch_a,
+                tree: "/fixture/tree-a", directory: "10:11",
+            },
+            host_blood.missions.MergeMember {
+                project: MAJ_PROJECT_B.clone(), location: location_b,
+                base: MAJ_BASE_B.clone(), branch: branch_b,
+                tree: "/fixture/tree-b", directory: "12:13",
+            },
+        ],
+        leader: leader.clone(),
+    }
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_reviews(review_id,build_id,round,input_json,verdict_json) VALUES(?1,?2,1,?3,?4)",
+        [
+            bsqlite.OwnedVal.text(MAJ_REVIEW.clone()),
+            bsqlite.OwnedVal.text(MAJ_BUILD.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(review_input)),
+            bsqlite.OwnedVal.text(std.json.encode(verdict)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?1,'in_review',1,5,?2,0,NULL)",
+        [bsqlite.OwnedVal.text(MAJ_BUILD.clone()), bsqlite.OwnedVal.text(MAJ_REVIEW.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
+         VALUES(?1,?2,'request-old',?3,?4,NULL,'{}',4,'needs_attention')",
+        [
+            bsqlite.OwnedVal.text(MAJ_OLD_OP.clone()),
+            bsqlite.OwnedVal.text(MAJ_MISSION.clone()),
+            bsqlite.OwnedVal.text(MAJ_BUILD.clone()),
+            bsqlite.OwnedVal.text(MAJ_REVIEW.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_merge_steps(operation_id,project_id,state,evidence_json,error_code)
+         VALUES(?1,?2,'conflict',?3,'merge_conflict')",
+        [
+            bsqlite.OwnedVal.text(MAJ_OLD_OP.clone()),
+            bsqlite.OwnedVal.text(MAJ_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text(maj_evidence_json()),
+        ],
+    )?
+    let _ = authority
+}
+
+test "merge assessment journal authorizes repair once and fences stale or conflicting input" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-journal-auth")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        maj_seed(path.clone())?
+
+        // Invalid identifiers are refused before a transaction opens or writes.
+        let invalid = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), "not-a-request".clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.InvalidRequest => true, _ => false }
+        assert invalid
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 5i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 1i64
+
+        // A lifecycle version at the i64 ceiling cannot advance for a new operation.
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET version=9223372036854775807")?
+        let overflow = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.Stale => true, _ => false }
+        assert overflow
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 9223372036854775807i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 1i64
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET version=5")?
+
+        // A blocked Build and a non-conflict repair member are stale too.
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET blocker='merge_active'")?
+        let blocked = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.Stale => true, _ => false }
+        assert blocked
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET blocker=NULL")?
+        let wrong_member = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_B.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.Stale => true, _ => false }
+        assert wrong_member
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 1i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 5i64
+
+        // An uncertain earlier step blocks authorization.
+        maj_exec_params(
+            path.clone(),
+            "INSERT INTO mission_merge_steps(operation_id,project_id,state) VALUES(?1,?2,'uncertain')",
+            [
+                bsqlite.OwnedVal.text(MAJ_OLD_OP.clone()),
+                bsqlite.OwnedVal.text(MAJ_PROJECT_B.clone()),
+            ],
+        )?
+        let uncertain = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.Stale => true, _ => false }
+        assert uncertain
+        maj_exec(
+            path.clone(),
+            "DELETE FROM mission_merge_steps WHERE operation_id='${MAJ_OLD_OP}' AND project_id='${MAJ_PROJECT_B}'",
+        )?
+
+        // A receipt for the repair member rejects the repair.
+        maj_exec_params(
+            path.clone(),
+            "INSERT INTO lifecycle_merged_projects(build_id,project_id,review_id,target_branch,reviewed_mission_commit,merged_commit)
+             VALUES(?1,?2,?3,'refs/heads/main',?4,?5)",
+            [
+                bsqlite.OwnedVal.text(MAJ_BUILD.clone()),
+                bsqlite.OwnedVal.text(MAJ_PROJECT_A.clone()),
+                bsqlite.OwnedVal.text(MAJ_REVIEW.clone()),
+                bsqlite.OwnedVal.text(MAJ_MISSION_A.clone()),
+                bsqlite.OwnedVal.text(MAJ_RECEIPT.clone()),
+            ],
+        )?
+        let finished = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.Stale => true, _ => false }
+        assert finished
+        maj_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
+
+        // Missing Mission, Review and Project answer their distinct errors.
+        let missing_mission = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSING.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.MissionNotFound => true, _ => false }
+        assert missing_mission
+        let missing_review = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_MISSING.clone(), MAJ_PROJECT_A.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.ReviewNotFound => true, _ => false }
+        assert missing_review
+        let missing_project = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_MISSING.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.ProjectNotFound => true, _ => false }
+        assert missing_project
+
+        // The fresh request creates one queued repair operation and freezes the conflict evidence.
+        let fresh = merge_assessment_authorize_repair(
+            path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+            MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+        ) catch { _ => assert false }
+        assert fresh
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .Some("merge_active")
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        let operation_id = maj_text_value(
+            path.clone(),
+            "SELECT operation_id FROM mission_merge_operations WHERE request_id='${MAJ_REQUEST}'",
+        ) ?? assert false
+        assert operation_id != MAJ_OLD_OP
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("queued")
+        assert maj_int_text(
+            path.clone(),
+            "SELECT claimed_version FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == 6i64
+        assert maj_text_value(
+            path.clone(),
+            "SELECT repair_project FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some(MAJ_PROJECT_A)
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some("repairing")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT evidence_json FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some(maj_evidence_json())
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps") == 2i64
+
+        // Exact replay does not duplicate or advance anything.
+        let replay = merge_assessment_authorize_repair(
+            path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+            MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+        ) catch { _ => assert false }
+        assert !replay
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps") == 2i64
+
+        // Reusing the request ID for another Project is an idempotency conflict.
+        let conflict = try {
+            let _ = merge_assessment_authorize_repair(
+                path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+                MAJ_REVIEW.clone(), MAJ_PROJECT_B.clone(),
+            )?
+            false
+        } catch { MergeAssessmentJournalError.IdempotencyConflict => true, _ => false }
+        assert conflict
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+    }
+}
+
+test "merge assessment journal produces live and parked rows accepted by the owner" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-journal-live")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        maj_seed(path.clone())?
+
+        assert merge_assessment_authorize_repair(
+            path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+            MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+        ) catch { _ => assert false }
+        let operation_id = maj_text_value(
+            path.clone(),
+            "SELECT operation_id FROM mission_merge_operations WHERE request_id='${MAJ_REQUEST}'",
+        ) ?? assert false
+
+        let claimed = merge_assessment_claim(path.clone()) catch { _ => assert false }
+        let .Some(job) = claimed else { assert false }
+        assert job.operation_id == operation_id
+        assert job.claimed_version == 6i64
+        assert job.repair_project == .Some(MAJ_PROJECT_A)
+        assert !job.recovering
+        assert job.authority.input.review_id == MAJ_REVIEW
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("running")
+        // Claiming again has no second effect.
+        let again = merge_assessment_claim(path.clone()) catch { _ => assert false }
+        assert again.is_none()
+
+        let db = bsqlite.Database.open(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let live = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), false) catch { _ => assert false }
+        let .Some(live) = live else { assert false }
+        assert live.repair.project_id == MAJ_PROJECT_A
+        assert live.repair.evidence.conflict_tree == MAJ_CONFLICT_TREE
+        assert live.repair.evidence.paths == ["conflict.txt"]
+        assert live.authority.starts_with("[6,")
+        assert host_blood.missions.merge_assessment_current(mut db, operation_id.clone(), false) catch { _ => assert false }
+
+        // A changed lifecycle version makes both the owner and the producer refuse
+        // the stale live row without mutating it.
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET version=7")?
+        let stale_live = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), false) catch { _ => assert false }
+        assert stale_live.is_none()
+        let stale_park = try {
+            let _ = merge_assessment_park(path.clone(), operation_id.clone())?
+            false
+        } catch { MergeAssessmentJournalError.Stale => true, _ => false }
+        assert stale_park
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("running")
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET version=6")?
+
+        // Parking moves the exact live row to the parked owner contract.
+        let parked_fresh = merge_assessment_park(path.clone(), operation_id.clone()) catch { _ => assert false }
+        assert parked_fresh
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .None
+        assert maj_text_value(path.clone(), "SELECT phase FROM lifecycle_state") == .Some("in_review")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("awaiting_approval")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some("aborted")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT error_code FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some("assessment_parked")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT evidence_json FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some(maj_evidence_json())
+
+        let live_after = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), false) catch { _ => assert false }
+        assert live_after.is_none()
+        let parked = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), true) catch { _ => assert false }
+        let .Some(parked) = parked else { assert false }
+        assert parked.repair.project_id == MAJ_PROJECT_A
+        assert parked.repair.evidence.conflict_tree == MAJ_CONFLICT_TREE
+        assert parked.authority.starts_with("[6,")
+        assert host_blood.missions.merge_assessment_current(mut db, operation_id.clone(), true) catch { _ => assert false }
+        assert !(host_blood.missions.merge_assessment_current(mut db, operation_id.clone(), false) catch { _ => assert false })
+
+        // Replaying park leaves the parked version and rows untouched.
+        let replay = merge_assessment_park(path.clone(), operation_id.clone()) catch { _ => assert false }
+        assert !replay
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps") == 2i64
+
+        // A later approval version makes the parked authority stale for the owner.
+        maj_exec(path.clone(), "UPDATE lifecycle_state SET version=8")?
+        let stale_parked = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), true) catch { _ => assert false }
+        assert stale_parked.is_none()
+    }
+}
+
+test "Merge repair settles one accepted or unproven result under its original grant" {
+    provide { std.sys.Host } {
+        for accepted in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("merge-repair-outcome")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let path = std.path.join(tmp.path(), "host.sqlite3")
+            maj_seed(path)?
+            assert merge_assessment_authorize_repair(path, MAJ_MISSION, MAJ_REQUEST, MAJ_REVIEW, MAJ_PROJECT_A)?
+            let .Some(job) = claim_fresh_merge_repair(path)? else { assert false; return }
+            assert claim_fresh_merge_repair(path)?.is_none()
+            let .Some(snapshot) = read_claimed_merge_repair(path, job.operation_id)? else { assert false; return }
+            let proof = host_blood.missions.MergeRepairProof {
+                request: snapshot.repair.clone(), candidate: MAJ_MISSION_A,
+                evidence_id: host_blood.missions.merge_repair_evidence_id(snapshot.repair, MAJ_MISSION_A),
+            }
+            let outcome: MergeRepairOutcome = if accepted { .Accepted(proof) } else { .Unproven(proof) }
+            maj_exec(path, "UPDATE lifecycle_state SET version=7")?
+            let stale = try { finish_merge_repair(path, job, snapshot, outcome)?; false } catch {
+                MergeAssessmentJournalError.Stale => true,
+                _ => false,
+            }
+            assert stale
+            assert maj_text_value(path, "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}'") == .Some("repairing")
+            maj_exec(path, "UPDATE lifecycle_state SET version=6")?
+            finish_merge_repair(path, job, snapshot, outcome)?
+            assert maj_int_text(path, "SELECT version FROM lifecycle_state") == 7i64
+            assert maj_text_value(path, "SELECT candidate FROM mission_merge_steps WHERE operation_id='${job.operation_id}'") == .Some(MAJ_MISSION_A)
+            assert maj_text_value(path, "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}'") ==
+                .Some(if accepted { "accepted" } else { "failed" })
+            assert maj_text_value(path, "SELECT phase FROM lifecycle_state") == .Some(if accepted { "in_review" } else { "build" })
+            assert maj_text_value(path, "SELECT review_id FROM lifecycle_state") == (if accepted { .Some(MAJ_REVIEW) } else { .None })
+            assert maj_text_value(path, "SELECT blocker FROM lifecycle_state") == .None
+        }
+    }
+}
+
+test "merge assessment journal startup park fences recovering claims and replay" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-journal-park")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        maj_seed(path.clone())?
+
+        assert merge_assessment_authorize_repair(
+            path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+            MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+        ) catch { _ => assert false }
+        let operation_id = maj_text_value(
+            path.clone(),
+            "SELECT operation_id FROM mission_merge_operations WHERE request_id='${MAJ_REQUEST}'",
+        ) ?? assert false
+        let first_park = merge_assessment_startup_park(path.clone()) catch { _ => -1i64 }
+        assert first_park == 1i64
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("recovering")
+        let second_park = merge_assessment_startup_park(path.clone()) catch { _ => -1i64 }
+        assert second_park == 0i64
+
+        let claimed = merge_assessment_claim(path.clone()) catch { _ => assert false }
+        let .Some(job) = claimed else { assert false }
+        assert job.operation_id == operation_id
+        assert job.recovering
+        assert job.claimed_version == 6i64
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("recovering")
+        // A recovering operation keeps its state and may be re-observed; no
+        // second row or version advance appears.
+        let again = merge_assessment_claim(path.clone()) catch { _ => assert false }
+        let .Some(retry) = again else { assert false }
+        assert retry.operation_id == operation_id
+        assert retry.recovering
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
+        ) == .Some("recovering")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some("repairing")
+        reconcile_interrupted_merge_repairs(path.clone()) catch { _ => assert false }
+        assert maj_text_value(path.clone(),
+            "SELECT error_code FROM mission_merge_steps WHERE operation_id='${operation_id}' AND state='uncertain'",
+        ) == .Some("repair_interrupted")
+        assert maj_text_value(path.clone(),
+            "SELECT reason FROM mission_merge_operations WHERE operation_id='${operation_id}' AND state='needs_attention'",
+        ) == .Some("merge_uncertain")
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .Some("merge_uncertain")
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        reconcile_interrupted_merge_repairs(path.clone()) catch { _ => assert false }
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+    }
+}
+
+test "merge assessment journal park rolls back a late transition failure" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-journal-rollback")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        maj_seed(path.clone())?
+        assert merge_assessment_authorize_repair(
+            path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
+            MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
+        ) catch { _ => assert false }
+        let claimed = merge_assessment_claim(path.clone()) catch { _ => assert false }
+        let .Some(job) = claimed else { assert false }
+        maj_exec(
+            path.clone(),
+            "CREATE TRIGGER maj_reject_park BEFORE UPDATE ON mission_merge_operations
+             WHEN NEW.state='awaiting_approval' BEGIN SELECT RAISE(ABORT,'forced'); END",
+        )?
+        let failed = try {
+            let _ = merge_assessment_park(path.clone(), job.operation_id.clone())?
+            false
+        } catch { _ => true }
+        assert failed
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .Some("merge_active")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_operations WHERE operation_id='${job.operation_id}'",
+        ) == .Some("running")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .Some("repairing")
+        assert maj_text_value(
+            path.clone(),
+            "SELECT error_code FROM mission_merge_steps WHERE operation_id='${job.operation_id}' AND project_id='${MAJ_PROJECT_A}'",
+        ) == .None
+    }
+}
+

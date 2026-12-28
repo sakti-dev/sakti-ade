@@ -589,3 +589,103 @@ test "Specify conversation exposes the first pending approval and ignores resolv
         }
     }
 }
+
+test "orchestration preflight is revision-bound and publishes only completed turns" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-orchestration")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE orchestration_submissions(
+                mission_id TEXT NOT NULL, submission_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(mission_id,submission_id,revision),
+                FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id,revision));
+                CREATE TABLE orchestration_approvals(mission_id TEXT PRIMARY KEY, submission_id TEXT, revision INTEGER, mode TEXT);
+                CREATE TABLE leader_build_recovery(turn_id TEXT PRIMARY KEY, build_id TEXT);
+                CREATE TABLE agents_preferences(singleton INTEGER PRIMARY KEY, revision INTEGER, default_selection TEXT);
+                CREATE TABLE agent_model_preferences(agent_id TEXT PRIMARY KEY, document TEXT)")?
+        }
+        let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "draft", 0)?
+        provide { Store.Sqlite(path) } {
+            let _ = Store.claim(SP_MISSION, SP_TURN_1)?
+            let draft = Proposal {
+                markdown: "Produce an API and its consumer", projects: [SP_PROJECT],
+                deliverables: [
+                    Deliverable { id: "a", title: "API", project_id: SP_PROJECT },
+                    Deliverable { id: "b", title: "Consumer", project_id: SP_PROJECT, r#requires: ["a"] },
+                ],
+            }
+            let _ = Store.propose(SP_MISSION, SP_TURN_1, draft, 1)?
+            let _ = Store.finish(SP_MISSION, SP_TURN_1, .Completed, 2)?
+        }
+        let modes = sample_modes(SP_PROJECT, "vibe")?
+        let input = SubmitOrchestration { revision: 1, modes: modes.clone() }
+        assert read_orchestration_preview(path, SP_MISSION)?.is_none()
+        let _ = sp_start(path, SP_REQUEST_2, SP_TURN_2, "preview", 1)?
+        provide { Store.Sqlite(path) } { let _ = Store.claim(SP_MISSION, SP_TURN_2)? }
+        let stale = try {
+            let _ = stage_orchestration_preview(path, SP_MISSION, SP_TURN_2, SubmitOrchestration {
+                revision: 2, modes: modes.clone(),
+            })?
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert stale
+        assert stage_orchestration_preview(path, SP_MISSION, SP_TURN_2, input)?.is_none()
+        assert sp_query_int(path, "SELECT count(*) FROM orchestration_submissions")? == 0
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, SP_TURN_2, .Failed { code: "harness_failed" }, 3)?
+        }
+        assert sp_query_int(path, "SELECT count(*) FROM specify_operations WHERE result_key='pending_orchestration'")? == 0
+        assert sp_query_int(path, "SELECT count(*) FROM orchestration_submissions")? == 0
+        let _ = sp_start(path, SP_REQUEST_3, SP_TURN_3, "preview again", 1)?
+        provide { Store.Sqlite(path) } { let _ = Store.claim(SP_MISSION, SP_TURN_3)? }
+        provide {
+            host_blood.agents.Catalog.ManagedVibe("sh", dir.path()),
+            host_blood.toolkits.codemode.NoCancellation,
+        } {
+            let scope = host_blood.toolkits.codemode.RunScope { mission_id: SP_MISSION, attempt_id: SP_TURN_3 }
+            let missing = draft_submit_orchestration(path, scope, std.json.encode(SubmitOrchestration {
+                revision: 1,
+                modes: OrchestrationModes { seq: modes.seq.clone(), dag: modes.dag.clone(), max: modes.max.clone() },
+            }))
+            assert missing.ok
+            assert missing.result_json.contains(r#""error":"coverage_required""#)
+            assert missing.result_json.contains(r#""mode":null"#)
+            assert missing.result_json.contains(r#""action":"Use api"#)
+            let staged = draft_submit_orchestration(path, scope, std.json.encode(input))
+            assert staged.ok
+            assert staged.result_json.contains(r#""status":"staged","revision":1"#)
+            assert staged.result_json.contains(r#""max_blocker":"contract_freeze_check_required""#)
+        }
+        let duplicate = try {
+            let _ = stage_orchestration_preview(path, SP_MISSION, SP_TURN_3, input)?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert duplicate
+        let completed = provide { Store.Sqlite(path) } { Store.finish(SP_MISSION, SP_TURN_3, .Completed, 4)? }
+        let raw = sp_query_text(path, "SELECT payload FROM orchestration_submissions")?.unwrap_or("")
+        let receipt = std.json.decode<OrchestrationSubmission>(raw)?
+        assert receipt.revision == 1
+        assert receipt.source_turn_id == SP_TURN_3
+        assert receipt.modes == modes
+        assert completed.assistant_text.contains(receipt.submission_id)
+        assert sp_query_int(path, "SELECT count(*) FROM specify_operations WHERE result_key='pending_orchestration'")? == 0
+        let .Some(current) = read_orchestration_preview(path, SP_MISSION)? else { assert false; return }
+        assert current.submission_id == receipt.submission_id
+        assert current.max_blocker == .Some("contract_freeze_check_required")
+        assert current.approved_mode.is_none()
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO orchestration_approvals SELECT mission_id,submission_id,revision,'dag' FROM orchestration_submissions")?
+        }
+        let .Some(approved) = read_orchestration_preview(path, SP_MISSION)? else { assert false; return }
+        assert approved.submission_id == receipt.submission_id
+        assert approved.approved_mode == .Some("dag")
+        assert approved.max_blocker.is_none()
+    }
+}

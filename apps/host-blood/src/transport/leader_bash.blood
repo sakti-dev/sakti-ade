@@ -1,0 +1,211 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct LeaderBashChoice {
+    pub cwd: str,
+    pub label: str,
+}
+
+priv struct LeaderBashTarget {
+    pub choice: LeaderBashChoice,
+    pub mount: host_blood.toolkits.workspace.Mount,
+}
+
+priv fn leader_bash_mount(binding: host_blood.missions.specify.LeaderApprovalBinding) -> host_blood.toolkits.workspace.Mount {
+    host_blood.toolkits.workspace.Mount {
+        project_id: binding.project_id.clone(), worktree_root: binding.worktree_root.clone(), can_write: true,
+    }
+}
+
+priv fn leader_bash_cwd_error(targets: Vec<LeaderBashTarget>) -> host_blood.toolkits.codemode.ToolReply {
+    let choices: Vec<LeaderBashChoice> = []
+    for target in targets.view_of() { choices.push(target.choice.clone()) }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false, result_json: "{\"code\":\"bash_cwd\",\"choices\":${std.json.encode(choices)}}",
+    }
+}
+
+priv fn select_leader_bash_target(
+    targets: Vec<LeaderBashTarget>, single: bool, mut input: WorkerBashInput,
+    run: host_blood.toolkits.workspace.SavedBashCall,
+) -> Result<Option<LeaderBashTarget>, host_blood.toolkits.codemode.ToolReply> needs {
+    host_blood.toolkits.codemode.BashOutputStore,
+} {
+    let selected: Option<LeaderBashTarget> = .None
+    if input.id is .Some(id) {
+        for target in targets.view_of() {
+            let probe = try host_blood.toolkits.codemode.BashOutputStore.describe(run, target.mount, id)
+            if probe.is_ok() {
+                selected = .Some(target.clone())
+                break
+            }
+        }
+        if selected.is_none() { return .Err(worker_scan_error("not_found")) }
+    } else if input.cwd is .Some(cwd) && cwd.starts_with("/") {
+        for target in targets.view_of() {
+            let alias = target.choice.cwd
+            if cwd == alias {
+                input.cwd = .None
+            } else if cwd.starts_with("${alias}/") {
+                input.cwd = .Some(cwd[(alias.len() + 1u64)..cwd.len()].clone())
+            } else { continue }
+            selected = .Some(target.clone())
+            break
+        }
+    } else if single && input.cwd != .Some("") {
+        selected = targets.get_cloned(0u64)
+    }
+    .Ok(selected)
+}
+
+pub layer LeaderBashTools(
+    path: str, script_id: str, conversation: str, session: Option<str>,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation, host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("interrupted") }
+        if call.call_id == 0u64 || call.call_id > 1_000_000u64 { return worker_scan_error("invalid_request") }
+        let input = worker_bash_parse(call.args_json) catch {
+            error => return worker_scan_error(host_blood.toolkits.workspace.BashError.code(error)),
+        }
+        let run = host_blood.toolkits.workspace.SavedBashCall {
+            scope: .Specify, conversation_id: conversation.clone(), turn_id: scope.attempt_id.clone(),
+            script_id: script_id.clone(), ordinal: call.call_id,
+        }
+        let projects = host_blood.missions.specify.saved_members(path, scope.mission_id) ?? return worker_scan_error("store_unavailable")
+        let takeovers = match host_blood.missions.specify.active_takeover_mounts(path, scope) {
+            .Ok(value) => value,
+            .Err(error) => return worker_scan_error(host_blood.toolkits.workspace.Error.code(host_blood.missions.specify.takeover_access_error(error))),
+        }
+        for takeover in takeovers.view_of() { projects.push(takeover.project_id.clone()) }
+        let registry = host_blood.projects.Store.list() ?? return worker_scan_error("store_unavailable")
+        let targets: Vec<LeaderBashTarget> = []
+        for project in projects.view_of() {
+            let .Ok(binding) = host_blood.missions.specify.leader_approval_grant(path, scope, project.clone()) else { continue }
+            let .Some(alias) = host_blood.toolkits.workspace.bash_worktree_alias(leader_bash_mount(binding)) else { continue }
+            let label = project.clone()
+            for entry in registry.projects.view_of() {
+                if entry.project_id == project {
+                    label = entry.name.clone()
+                    break
+                }
+            }
+            targets.push(LeaderBashTarget { choice: LeaderBashChoice { cwd: alias, label }, mount: leader_bash_mount(binding) })
+        }
+
+        let selected = select_leader_bash_target(targets, projects.len() == 1u64, mut input, run)
+        let target = match selected {
+            .Ok(.Some(value)) => value,
+            .Ok(.None) => return leader_bash_cwd_error(targets),
+            .Err(reply) => return reply,
+        }
+        let mount = target.mount.clone()
+        let prepared = worker_bash_prepare(scope, mount, run, input) catch {
+            error => return worker_scan_error(host_blood.toolkits.workspace.BashError.code(error)),
+        }
+        if host_blood.toolkits.workspace.bash_authorized_alias(prepared.command) != .Some(target.choice.cwd.clone()) {
+            return leader_bash_cwd_error(targets)
+        }
+
+        let grant = match host_blood.missions.specify.leader_approval_grant(path, scope, mount.project_id) {
+            .Ok(value) => value,
+            .Err(error) => return worker_scan_error(host_blood.missions.specify.LeaderApprovalError.code(error)),
+        }
+        if !prepared.read_only {
+            let action = restricted_bash_action(prepared.command, prepared.input)
+            let decision = host_blood.missions.specify.admit_leader_write(path, host_blood.missions.specify.LeaderWriteAdmission {
+                scope: scope.clone(), script_id: script_id.clone(), conversation_id: conversation.clone(),
+                lease_id: script_id.clone(), session_id: session.clone(), ordinal: call.call_id.to_u32(),
+                timeout_ms: deadline.remaining_ms(), project: mount.project_id.clone(), tool: "bash",
+                normalized_json: action.args_json, source_line: call.source_line,
+                command: .Some(bash_approval_command(prepared)),
+                cwd: .Some(if prepared.command.cwd.is_empty() { target.choice.cwd.clone() }
+                    else { "${target.choice.cwd}/${prepared.command.cwd}" }),
+            })
+            match decision {
+                .Granted(binding) => grant = binding,
+                .Refused { code } => return worker_scan_error(code),
+            }
+        }
+        let result = provide { host_blood.missions.specify.ApprovedLeaderWorkspace(path.clone(), grant) } {
+            try worker_bash_execute(prepared, run, deadline)
+        }
+        match result {
+            .Ok(reply) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: worker_bash_reply_json(reply) },
+            .Err(error) => worker_scan_error(host_blood.toolkits.workspace.BashError.code(error)),
+        }
+    }
+}
+
+pub layer SpecifyDraftBashTools(
+    db: str, projects: Vec<str>, owner: host_blood.missions.specify.DraftToolOwner,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation, host_blood.toolkits.codemode.BashOutputStore,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
+        if !host_blood.missions.specify.draft_is_current(db, scope)
+            || host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("stale_leader_turn") }
+        if call.call_id == 0u64 || call.call_id > 1_000_000u64 { return worker_scan_error("invalid_request") }
+        let input = worker_bash_parse(call.args_json) catch {
+            error => return worker_scan_error(host_blood.toolkits.workspace.BashError.code(error)),
+        }
+        let run = host_blood.toolkits.workspace.SavedBashCall {
+            scope: .Specify, conversation_id: scope.mission_id.clone(), turn_id: scope.attempt_id.clone(),
+            script_id: owner.script_id.clone(), ordinal: call.call_id,
+        }
+        let targets: Vec<LeaderBashTarget> = []
+        for project in projects.view_of() {
+            let mount = host_blood.toolkits.workspace.Access.mount(scope, project.clone()) ?? continue
+            let .Some(alias) = host_blood.toolkits.workspace.bash_worktree_alias(mount) else { continue }
+            let label = (host_blood.toolkits.workspace.ProjectNames.registered_name(project.clone()) ?? .None) ?? project.clone()
+            targets.push(LeaderBashTarget { choice: LeaderBashChoice { cwd: alias, label }, mount })
+        }
+        let selected = select_leader_bash_target(targets, projects.len() == 1u64, mut input, run)
+        let target = match selected {
+            .Ok(.Some(value)) => value,
+            .Ok(.None) => return leader_bash_cwd_error(targets),
+            .Err(reply) => return reply,
+        }
+        let prepared = worker_bash_prepare(scope, target.mount, run, input) catch {
+            error => return worker_scan_error(host_blood.toolkits.workspace.BashError.code(error)),
+        }
+        if host_blood.toolkits.workspace.bash_authorized_alias(prepared.command) != .Some(target.choice.cwd.clone()) {
+            return leader_bash_cwd_error(targets)
+        }
+        if !prepared.read_only {
+            let action = restricted_bash_action(prepared.command, prepared.input)
+            let admitted = host_blood.missions.specify.admit_draft_action(db, owner, scope, host_blood.toolkits.codemode.ApprovalTicket {
+                lease_id: "${owner.script_id}:${call.call_id}", ordinal: call.call_id.to_u32(), title: "Allow Specification Bash",
+                summary: "One Bash call in the managed Specification draft", project: .Some(target.mount.project_id.clone()),
+                command: .Some(bash_approval_command(prepared)),
+                cwd: .Some(if prepared.command.cwd.is_empty() { target.choice.cwd.clone() }
+                    else { "${target.choice.cwd}/${prepared.command.cwd}" }),
+                paused_line: call.source_line,
+                action: host_blood.toolkits.codemode.ApprovalAction {
+                    tool: "bash", normalized_json: action.args_json,
+                },
+            })
+            if admitted is .Err(code) { return worker_scan_error(code) }
+        }
+        let result = provide { host_blood.missions.specify.LiveDraftAccess(db) } {
+            try worker_bash_execute(prepared, run, owner.deadline)
+        }
+        match result {
+            .Ok(reply) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: worker_bash_reply_json(reply) },
+            .Err(error) => worker_scan_error(host_blood.toolkits.workspace.BashError.code(error)),
+        }
+    }
+}

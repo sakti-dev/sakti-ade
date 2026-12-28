@@ -186,7 +186,7 @@ priv struct FinishPlan {
 }
 
 /// Durable [[Scheduler]] over the Host database.
-pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env } {
     fn approve(mission_id: str, request: BuildRequest) -> Accepted fails { Error } {
         store_approve(db_path, mission_id, request, .None, .None) catch {
             Error.InvalidRequest => fail .InvalidRequest,
@@ -198,6 +198,10 @@ pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.
             Error.StaleAttempt => fail .StaleAttempt,
             Error.PinChanged => fail .PinChanged,
             Error.Conflict => fail .Conflict,
+            Error.CheckUnavailable => fail .CheckUnavailable,
+            Error.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+            Error.CheckSnapshotStale => fail .CheckSnapshotStale,
+            Error.SingleProjectRequired => fail .SingleProjectRequired,
             _ => fail .StoreUnavailable,
         }
     }
@@ -274,16 +278,68 @@ pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.
 
 // --- Approval ---------------------------------------------------------------
 
-priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplied: Option<Vec<ProjectBase>>, selections: Option<BuildSelections>) -> Accepted needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Error } {
+/// Validate one graph Build's approved check and return the exact digest to
+/// freeze on its authorization. Pinned-base checks need no snapshot; a
+/// Mission-worktree check requires one single Project, a matching frozen row,
+/// and a live worktree whose bytes still match that digest.
+priv fn graph_check_digest(
+    mut tx: bsqlite.Database,
+    data_dir: str,
+    mission_id: str,
+    revision: u64,
+    projects: Vec<ProjectBase>,
+    content: host_blood.missions.specify.RevisionContent,
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, Error } {
+    let .Some(check) = content.verification_check.clone() else { return .None }
+    if !host_blood.missions.specify.valid_verification_check(check.clone()) {
+        fail Error.CheckUnavailable
+    }
+    if check.source == "pinned_base" || check.source.is_empty() {
+        return .None
+    }
+    if projects.len() != 1 { fail Error.SingleProjectRequired }
+    let project = projects[0].clone()
+    let frozen = host_blood.missions.build.check_snapshot_digest_in_db(
+        mut tx, mission_id.clone(), revision, project.project_id.clone(), check.clone(),
+    ) catch {
+        host_blood.missions.build.PreviewError.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
+        host_blood.missions.build.PreviewError.CheckUnavailable => fail Error.CheckUnavailable,
+        host_blood.missions.build.PreviewError.SingleProjectRequired => fail Error.SingleProjectRequired,
+        _ => fail Error.CheckSnapshotStale,
+    }
+    let root_rows = tx.query_params(
+        "SELECT root_path FROM projects WHERE project_id=?",
+        [bsqlite.OwnedVal.text(project.project_id.clone())],
+    )?
+    if root_rows.is_empty() { fail Error.CheckSnapshotStale }
+    let root_path = text_cell(root_rows, 0, 0) catch {
+        Error.StoreUnavailable => fail Error.CheckSnapshotStale,
+        _ => ?,
+    }
+    let preview_project = host_blood.missions.build.PreviewProject {
+        project_id: project.project_id.clone(),
+        name: "",
+        base_branch: project.target_branch.clone(),
+        base_commit: project.base_commit.clone(),
+    }
+    let _ = host_blood.missions.build.confirm_graph_verification_worktree(
+        data_dir, mission_id, preview_project, root_path, check, frozen.clone(),
+    ) catch { _ => fail Error.CheckSnapshotStale }
+    .Some(frozen)
+}
+
+priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplied: Option<Vec<ProjectBase>>, selections: Option<BuildSelections>) -> Accepted needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, Error } {
     if mission_id.is_empty() || !host_blood.missions.specify.valid_uuid(request.request_id) || request.revision == 0 {
         fail Error.InvalidRequest
     }
     let payload = std.json.encode(request.clone())
     let candidate_id = std.Uuid.text(std.Uuid.v4() ?? fail Error.StoreUnavailable)
+    let data_dir = host_blood.missions.build.check_data_dir(path.clone())
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Accepted {
         let replay = tx.query_params(
             "SELECT b.mission_id,o.kind,o.payload,o.build_id
@@ -353,7 +409,11 @@ priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplie
             .Ok(value) => value,
             .Err(_) => fail Error.StoreUnavailable,
         }
-        validate_graph(content, projects)?
+        validate_graph(content.clone(), projects.clone())?
+
+        let check_digest = graph_check_digest(
+            mut tx, data_dir, mission_id.clone(), request.revision, projects.clone(), content.clone(),
+        )?
 
         let graph = Graph {
             mission_id: mission_id.clone(),
@@ -363,13 +423,17 @@ priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplie
             slices: content.deliverables.clone(),
         }
         let _ = tx.exec_params(
-            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-             VALUES(?,?,?,?,'ready')",
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
+             VALUES(?,?,?,?,'ready',?)",
             [
                 bsqlite.OwnedVal.text(candidate_id.clone()),
                 bsqlite.OwnedVal.text(mission_id.clone()),
                 bsqlite.OwnedVal.Int(request.revision.to_i64()),
                 bsqlite.OwnedVal.text(content_text),
+                match check_digest {
+                    .Some(digest) => bsqlite.OwnedVal.text(digest),
+                    .None => bsqlite.OwnedVal.Null,
+                },
             ],
         )?
         let _ = tx.exec_params(
@@ -719,14 +783,13 @@ priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys
 
 // --- Claims -----------------------------------------------------------------
 
-priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     if attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<host_blood.missions.work_slices.Claim> {
         control_install(mut tx)?
         let existing = tx.query_params(
@@ -786,6 +849,9 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
         let chosen: Option<SliceRecord> = .None
         for ordinal in 0..rows.len() {
             let record = slice_record(rows, ordinal)?
+            if leader_adjustment_held(mut tx, record.build_id).contains(record.slice_id) {
+                continue
+            }
             let deliverable = deliverable_from(record)
             let integrated_rows = tx.query_params(
                 "SELECT slice_id FROM blood_multi_integrations WHERE build_id=?",
@@ -980,7 +1046,7 @@ priv fn make_claim(mut db: bsqlite.Database, record: SliceRecord, attempt_id: st
 
 // --- Worker outcomes --------------------------------------------------------
 
-priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     let build_id = claim.build.build_id.clone()
     let slice_id = claim.build.deliverable.id.clone()
     if build_id.is_empty() || slice_id.is_empty() || claim.attempt_id.is_empty() || claim.attempt_id.len() > ATTEMPT_LIMIT {
@@ -994,9 +1060,8 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
     }
     let plan = finish_plan(outcome)
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
         control_install(mut tx)?
         let build_rows = tx.query_params(
@@ -1196,11 +1261,10 @@ priv fn diff_columns(plan: FinishPlan) -> (Option<str>, Option<str>) {
 
 // --- Integration ------------------------------------------------------------
 
-priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     db.transaction(|mut tx: bsqlite.Database| -> Option<IntegrationJob> {
         let rows = tx.query(
             "SELECT s.build_id,s.slice_id,s.project_id,s.title,s.requires_json,s.reference_ids_json,
@@ -1270,7 +1334,7 @@ priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.
     })?
 }
 
-priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     let build_id = job.claim.build.build_id.clone()
     let slice_id = job.claim.build.deliverable.id.clone()
     let attempt_id = job.claim.attempt_id.clone()
@@ -1286,9 +1350,8 @@ priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: Integr
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
         let rows = tx.query_params(
             "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
@@ -1446,11 +1509,10 @@ priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: Integr
 
 // --- Restart recovery -------------------------------------------------------
 
-priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
         control_install(mut tx)?
         let rows = tx.query(
@@ -2015,7 +2077,43 @@ priv fn clear_control_intent(mut db: bsqlite.Database, attempt_id: str, ts_ms: u
 
 // --- Activity ---------------------------------------------------------------
 
-priv fn append_activity(mut db: bsqlite.Database, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+/// Publish streamed text only while this exact attempt generation owns the
+/// running slice. Holding the writer transaction fences concurrent resume
+/// and terminal publication.
+pub fn append_worker_text(
+    path: str, claim: host_blood.missions.work_slices.Claim, delta: str, ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let rows = tx.query_params(
+            "SELECT 1 FROM blood_multi_slices s
+             JOIN blood_multi_builds b USING(build_id)
+             JOIN blood_multi_attempts a USING(build_id,slice_id,attempt_id)
+             JOIN blood_multi_worker_control c USING(build_id,slice_id,attempt_id)
+             WHERE s.build_id=? AND s.slice_id=? AND s.attempt_id=?
+               AND s.project_id=? AND b.mission_id=?
+               AND s.state='running' AND a.state='active' AND c.generation=?
+               AND c.intent IS NULL AND c.requeued=0",
+            [
+                bsqlite.OwnedVal.text(claim.build.build_id.clone()),
+                bsqlite.OwnedVal.text(claim.slice.slice_id.clone()),
+                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+                bsqlite.OwnedVal.text(claim.slice.project_id.clone()),
+                bsqlite.OwnedVal.text(claim.build.mission_id.clone()),
+                bsqlite.OwnedVal.Int(claim.generation.to_i64()),
+            ],
+        )?
+        if rows.is_empty() { return false }
+        append_activity(
+            mut tx, claim.build.build_id.clone(), claim.attempt_id.clone(), ts_ms,
+            host_blood.conversations.Event.TextDelta { delta: delta.clone() },
+        )?
+        true
+    })?
+}
+
+pub fn append_activity(mut db: bsqlite.Database, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let seq = journal_head(mut db, build_id)? + 1
     let envelope = MultiEnvelope {
         seq: seq,
@@ -2123,7 +2221,7 @@ priv fn optional_param(value: Option<str>) -> bsqlite.OwnedVal {
 
 /// Admit production Builds using registered Git state, with replay before Git I/O.
 pub fn replay_registered(path: str, mission_id: str, request: BuildRequest) -> Option<Accepted> needs {
-    std.sys.Fs, std.sys.Random,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
 } fails { Error } {
     let accepted = store_approve(path, mission_id, request, .Some([]), .None) catch {
         Error.PinChanged => return .None,
@@ -2132,19 +2230,25 @@ pub fn replay_registered(path: str, mission_id: str, request: BuildRequest) -> O
         Error.StaleRevision => fail .StaleRevision,
         Error.RequestIdConflict => fail .RequestIdConflict,
         Error.BuildExists => fail .BuildExists,
+        Error.CheckUnavailable => fail .CheckUnavailable,
+        Error.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        Error.CheckSnapshotStale => fail .CheckSnapshotStale,
+        Error.SingleProjectRequired => fail .SingleProjectRequired,
         _ => fail .StoreUnavailable,
     }
     .Some(accepted)
 }
 
 pub fn approve_registered(path: str, mission_id: str, request: BuildRequest) -> Accepted needs {
-    host_blood.projects.Store, host_blood.projects.onboarding.Review, std.sys.Fs, std.sys.Random,
+    host_blood.projects.Store, host_blood.projects.onboarding.Review,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
 } fails { Error } {
     approve_registered_with_selections(path, mission_id, request, .None)?
 }
 
 pub fn approve_registered_with_selections(path: str, mission_id: str, request: BuildRequest, selections: Option<BuildSelections>) -> Accepted needs {
-    host_blood.projects.Store, host_blood.projects.onboarding.Review, std.sys.Fs, std.sys.Random,
+    host_blood.projects.Store, host_blood.projects.onboarding.Review,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
 } fails { Error } {
     return store_approve(path, mission_id, request, .Some([]), .None) catch {
         Error.PinChanged => {
@@ -2155,6 +2259,10 @@ pub fn approve_registered_with_selections(path: str, mission_id: str, request: B
                 Error.StaleRevision => fail .StaleRevision,
                 Error.RequestIdConflict => fail .RequestIdConflict,
                 Error.BuildExists => fail .BuildExists,
+                Error.CheckUnavailable => fail .CheckUnavailable,
+                Error.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+                Error.CheckSnapshotStale => fail .CheckSnapshotStale,
+                Error.SingleProjectRequired => fail .SingleProjectRequired,
                 _ => fail .StoreUnavailable,
             }
         },
@@ -2163,16 +2271,19 @@ pub fn approve_registered_with_selections(path: str, mission_id: str, request: B
         Error.StaleRevision => fail .StaleRevision,
         Error.RequestIdConflict => fail .RequestIdConflict,
         Error.BuildExists => fail .BuildExists,
+        Error.CheckUnavailable => fail .CheckUnavailable,
+        Error.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        Error.CheckSnapshotStale => fail .CheckSnapshotStale,
+        Error.SingleProjectRequired => fail .SingleProjectRequired,
         _ => fail .StoreUnavailable,
     }
 }
 
 priv fn registered_pins(path: str, mission_id: str) -> Vec<ProjectBase> needs {
-    std.sys.Fs, host_blood.projects.Store, host_blood.projects.onboarding.Review,
+    std.sys.Fs, std.sys.Clock, host_blood.projects.Store, host_blood.projects.onboarding.Review,
 } fails { Error } {
-    let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     let members = db.query_params(
         "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
         [bsqlite.OwnedVal.text(mission_id)],

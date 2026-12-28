@@ -1003,6 +1003,8 @@ return {{verified: true}};
             started = receive()
             assert started["event"]["type"] == "turn_started", started
             finished = receive()
+            while finished["event"]["type"] == "text_delta":
+                finished = receive()
             assert finished["event"]["status"] == "completed", finished
             assert finished["turn_id"] == started["turn_id"]
         result = expect(call(slices), 200)
@@ -1017,7 +1019,10 @@ return {{verified: true}};
         assert expect(call(authorize), 200) == authorization
         assert expect(call(slices), 200) == result
         with delivery_activity(probe, startup, started["seq"], scope="worker", conversation=build_id) as receive:
-            assert receive() == finished
+            replayed = receive()
+            while replayed["event"]["type"] == "text_delta":
+                replayed = receive()
+            assert replayed == finished, replayed
         assert build_provider.with_suffix(".prompts").read_text().splitlines() == ["prompt"]
     print("Build Iroh passed: approved Specify revision, real Worker diff, and restart replay")
     if native_check:

@@ -18,6 +18,7 @@ trap 'rm -rf -- "$stage"' EXIT
 cp -R -- "$workspace_source/." "$stage/workspace"
 chmod -R u+w "$stage/workspace"
 cd "$stage/workspace"
+patch --batch --forward -p1 < "$app/psychoscript-helper/host-call-location.patch"
 
 mkdir -p helper/src/__test__
 for source in contract frame helper catalog; do

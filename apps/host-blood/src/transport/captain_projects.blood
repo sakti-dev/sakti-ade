@@ -1,0 +1,179 @@
+namespace host_blood
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptainRegisterProject { pub path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptainInitProject {
+    pub destination: str,
+    pub name: str,
+    pub default_branch: str = "main",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptainCloneProject { pub destination: str, pub url: str }
+
+priv fn captain_project_mutations() -> Vec<str> {
+    ["project.register", "project.init", "project.clone"]
+}
+
+priv layer CaptainProjectChanges(path: str, owner: str, unscoped: bool): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if !captain_project_mutations().contains(call.name) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        if !unscoped { return worker_scan_error("forbidden") }
+        if scope.mission_id != owner || scope.attempt_id != owner || !(host_blood.plan.run_is_active(owner) ?? false) {
+            return worker_scan_error("stale_attempt")
+        }
+        let home = std.sys.Env.var("HOME") ?? return worker_scan_error("forbidden")
+        let data = host_blood.toolkits.codemode.artifacts_data_root()
+            ?? (std.path.parent(path) ?? return worker_scan_error("store_unavailable"))
+        match call.name {
+            "project.register" => captain_register_project(path, owner, data, home, call.args_json),
+            "project.init" => captain_confirm_init(data, home, call.args_json),
+            _ => captain_confirm_clone(data, home, call.args_json),
+        }
+    }
+}
+
+priv fn captain_project_label(value: str, limit: u64) -> bool {
+    if value.trim().is_empty() || value.len() > limit { return false }
+    for point in value.chars() {
+        if point < 32u32 || (point >= 127u32 && point <= 159u32) { return false }
+    }
+    true
+}
+
+priv fn captain_path_within(path: str, root: str) -> bool {
+    path == root || path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
+}
+
+/// Exact local paths only. The target may be absent for init and clone,
+/// but its parent must already be canonical. Apply both lexical and
+/// resolved private-path checks as the Rust Captain does.
+priv fn captain_project_path(path: str, data: str, home: str) -> bool needs { std.sys.Fs } {
+    if !captain_project_label(path, 4096u64) || !std.path.is_abs(path)
+        || !std.path.is_abs(home) || !std.path.is_abs(data) || std.path.normalize(path) != path { return false }
+    for part in path.split("/") {
+        if part == ".." || part == ".git" { return false }
+    }
+    let denied = ["/proc", "/sys", "/dev", "/etc/shadow", "/etc/gshadow", data.clone()]
+    for root in denied {
+        if captain_path_within(path, root) || captain_path_within(path, std.path.resolve(root) ?? root.clone()) { return false }
+    }
+    let private = [".ssh", ".gnupg", ".aws", ".config/gh", ".kube", ".netrc", ".npmrc",
+        ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", ".docker/config.json"]
+    let canonical_home = std.path.resolve(home) ?? return false
+    for item in private {
+        let root = std.path.join(home, item)
+        if captain_path_within(path, root) || captain_path_within(path, std.path.join(canonical_home, item))
+            || captain_path_within(path, std.path.resolve(root) ?? root.clone()) { return false }
+    }
+    let parent = std.path.parent(path) ?? return false
+    (std.path.resolve(parent) ?? "") == parent
+}
+
+priv fn captain_empty_destination(path: str, data: str, home: str) -> bool needs { std.sys.Fs } {
+    if !captain_project_path(path, data, home) { return false }
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        _ => return false,
+    }
+    if !(stat.kind is .Dir) { return false }
+    let entries = std.sys.Fs.list(path) ?? return false
+    entries.is_empty()
+}
+
+priv fn captain_branch_name(branch: str) -> bool {
+    if !branch.starts_with("refs/heads/") || branch.len() > 255u64 || branch.ends_with(".")
+        || branch.contains("..") || branch.contains("@{") { return false }
+    for part in branch.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    let forbidden = std.bytes.of_str("~^:?*[\\")
+    for byte in std.bytes.of_str(branch).view_of() {
+        if byte <= 32u8 || byte == 127u8 || forbidden.contains(byte) { return false }
+    }
+    true
+}
+
+priv fn captain_confirm_init(data: str, home: str, arguments: str) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
+    let input = std.json.decode<CaptainInitProject>(arguments) ?? return worker_scan_error("invalid_request")
+    let branch = if input.default_branch.starts_with("refs/heads/") {
+        input.default_branch.clone()
+    } else {
+        "refs/heads/${input.default_branch}"
+    }
+    if !captain_project_label(input.name, 128u64) || !captain_project_label(input.default_branch, 255u64)
+        || !captain_branch_name(branch)
+        || !captain_empty_destination(input.destination, data, home) { return worker_scan_error("invalid_request") }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: "{\"action\":\"project.init\",\"pending_confirmation\":true,\"destination\":${std.json.encode(input.destination)},\"name\":${std.json.encode(input.name)},\"default_branch\":${std.json.encode(branch)}}",
+    }
+}
+
+priv fn captain_confirm_clone(data: str, home: str, arguments: str) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
+    let input = std.json.decode<CaptainCloneProject>(arguments) ?? return worker_scan_error("invalid_request")
+    let supported = (input.url.starts_with("https://") && input.url.len() > 8u64)
+        || (input.url.starts_with("ssh://") && input.url.len() > 6u64)
+        || (input.url.starts_with("git@") && input.url.len() > 4u64)
+    if !captain_project_label(input.url, 2048u64)
+        || !supported
+        || !captain_empty_destination(input.destination, data, home) { return worker_scan_error("invalid_request") }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: "{\"action\":\"project.clone\",\"pending_confirmation\":true,\"destination\":${std.json.encode(input.destination)},\"url\":${std.json.encode(input.url)}}",
+    }
+}
+
+priv fn captain_register_project(
+    path: str, owner: str, data: str, home: str, arguments: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.projects.CheckoutResolver,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let input = std.json.decode<CaptainRegisterProject>(arguments) ?? return worker_scan_error("invalid_request")
+    if !captain_project_path(input.path, data, home) { return worker_scan_error("forbidden") }
+    let checkout = host_blood.projects.CheckoutResolver.resolve(input.path) ?? return worker_scan_error("invalid_checkout")
+    if checkout.root_path != input.path { return worker_scan_error("invalid_checkout") }
+    let id = std.Uuid.text(std.Uuid.v4() ?? return worker_scan_error("store_unavailable"))
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return worker_scan_error("store_unavailable")
+    defer bsqlite.Database.close(move db)
+    let registered = db.transaction_immediate(|mut tx: bsqlite.Database| -> host_blood.toolkits.codemode.ToolReply {
+        let active = tx.query_params("SELECT 1 FROM plan_turns WHERE request_id=?1 AND status='running'",
+            [bsqlite.OwnedVal.text(owner)],
+        )?
+        if active.is_empty() { return worker_scan_error("stale_attempt") }
+        let prior = tx.query_params("SELECT project_id,root_path FROM projects WHERE common_dir=?1",
+            [bsqlite.OwnedVal.text(checkout.common_dir)],
+        )?
+        let project = id.clone()
+        if prior.is_empty() {
+            let _ = tx.exec_params("INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?1,?2,?3,?4)",
+                [bsqlite.OwnedVal.text(id.clone()), bsqlite.OwnedVal.text(checkout.name),
+                 bsqlite.OwnedVal.text(checkout.root_path), bsqlite.OwnedVal.text(checkout.common_dir)],
+            )?
+        } else {
+            let found_root = (prior.cell(0u64, 1u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
+            if found_root != checkout.root_path { return worker_scan_error("checkout_registered_elsewhere") }
+            project = ((prior.cell(0u64, 0u64) ?? return worker_scan_error("store_unavailable")).as_str()
+                ?? return worker_scan_error("store_unavailable")).clone()
+        }
+        host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(project) }
+    }) catch { _ => return worker_scan_error("store_unavailable") }
+    if !registered.ok { return registered }
+    let refs = host_blood.toolkits.workspace.project_local_branches(checkout.root_path) ?? host_blood.toolkits.workspace.LocalProjectBranches {
+        default_branch: .None, branches: [],
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: "{\"project_id\":${registered.result_json},\"name\":${std.json.encode(checkout.name)},\"root_path\":${std.json.encode(checkout.root_path)},\"default_branch\":${std.json.encode(refs.default_branch)}}",
+    }
+}

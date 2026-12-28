@@ -280,6 +280,7 @@ test "completion requires the provider result to equal the exact stored submissi
         ) catch { _ => assert false }
         assert mismatch.state == .Unknown
         assert !mismatch.completed && !mismatch.advisory_published
+        assert mismatch.turn_completed
         assert mismatch.result_json == .None
         assert as_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("unknown")
         assert as_text(path.clone(), "SELECT submission FROM assessment_attempts WHERE id='attempt-1'")? == .Some(AS_VALID_ADVICE.clone())
@@ -292,6 +293,7 @@ test "completion requires the provider result to equal the exact stored submissi
             path.clone(), binding, AssessmentProviderOutcome.Failed,
         ) catch { _ => assert false }
         assert failed.state == .Unknown
+        assert !failed.turn_completed
         assert as_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("unknown")
         assert as_text(path, "SELECT submission FROM assessment_attempts WHERE id='attempt-1'")? == .Some(AS_VALID_ADVICE.clone())
     }

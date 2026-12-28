@@ -10,6 +10,9 @@ priv const LEADER_TURN_BUILD_SCHEMA: str =
 /// for the same Mission and a Leader turn with live Build authority.
 pub fn live_leader_tool_names() -> Vec<str> {
     ["orchestration.status", "worker.message", "work_slice.manage",
+     "orchestration.launch", "orchestration.freeze", "build.retry_preparation",
+     "work_slice.propose_adjustment", "work_slice.propose_rework",
+     "work_slice.report_scope_hold", "verify.request_evidence",
      "worker.list", "worker.status", "worker.read"]
 }
 
@@ -17,7 +20,7 @@ pub fn live_leader_tool_names() -> Vec<str> {
 /// callable read and observation surfaces stay available, without any
 /// Build mutation or takeover authority.
 pub fn completed_leader_tool_names() -> Vec<str> {
-    ["workspace.read_text", "workspace.search_text", "read_skill",
+    ["read", "ls", "find", "grep", "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
      "worker.list", "worker.status", "worker.read"]
 }
 
@@ -281,5 +284,326 @@ pub fn completed_leader_grant(
         .Ok(.Recovery) => .Err(.RecoveryReadOnly),
         .Ok(.Specify) | .Ok(.Live { .. }) | .Ok(.Inactive) => .Err(.AuthorityDenied),
         .Err(error) => .Err(error),
+    }
+}
+
+@derive(std.Json)
+priv struct LeaderTurnSourceEnvelope {
+    pub source: Option<str> = .None,
+}
+
+/// The phase/source-gated tools and authority facts for one Leader turn.
+/// Rust reference: `Run::names` in `missions/specify/bindings.rs`.
+pub struct LeaderTurnCapabilities {
+    pub mission_id: str,
+    pub build_id: str,
+    pub turn_id: str,
+    pub source: str,
+    pub phase: str,
+    pub preparation: str,
+    pub delivery_phase: str,
+    pub active: bool,
+    pub merge_fenced: bool,
+    pub rework: bool,
+    pub freeze_step_ids: Vec<str>,
+    pub tools: Vec<str>,
+}
+
+priv fn ll_source(
+    mut db: bsqlite.Database, mission_id: str, turn_id: str,
+) -> str needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT o.payload FROM specify_turns t
+         JOIN specify_operations o ON o.mission_id=t.mission_id AND o.request_id=t.request_id
+         WHERE t.turn_id=? AND t.mission_id=? AND o.kind='turn' AND o.result_key=t.turn_id",
+        [
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text(mission_id),
+        ],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return "human".clone(),
+    }
+    if rows.is_empty() { return "human".clone() }
+    let .Some(raw) = ll_text(rows, 0, 0) else { return "human".clone() }
+    let envelope = match try std.json.decode<LeaderTurnSourceEnvelope>(raw) {
+        .Ok(value) => value,
+        .Err(_) => return "human".clone(),
+    }
+    match envelope.source {
+        .Some(source) => if source.is_empty() { "human".clone() } else { source },
+        .None => "human".clone(),
+    }
+}
+
+priv fn ll_freeze_steps(
+    mut db: bsqlite.Database, mission_id: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !ll_table_exists(mut db, "orchestration_approvals")
+        || !ll_table_exists(mut db, "orchestration_submissions")
+    {
+        return out
+    }
+    let rows = match try db.query_params(
+        "SELECT a.mode,s.payload FROM orchestration_approvals a
+         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+         WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return out,
+    }
+    if rows.is_empty() { return out }
+    let .Some(mode) = ll_text(rows, 0, 0) else { return out }
+    if mode != "max" { return out }
+    let .Some(payload) = ll_text(rows, 0, 1) else { return out }
+    let submission = match try std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(payload) {
+        .Ok(value) => value,
+        .Err(_) => return out,
+    }
+    for step in submission.modes.max.steps.view_of() {
+        match step {
+            .ContractFreeze { id, .. } => out.push(id.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Resolve the exact per-turn tool list and source/phase facts. Recovery
+/// advisory turns keep their read-only classification in [[turn_authority]].
+pub fn leader_turn_capabilities(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LeaderTurnCapabilities, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+    if mission_id.is_empty() || turn_id.is_empty() {
+        return .Err(.StaleTurn)
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    let turn_rows = match try db.query_params(
+        "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,''),t.revision_at_submit
+         FROM specify_turns t
+         JOIN mission_approvals a ON a.mission_id=t.mission_id
+         LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
+         LEFT JOIN leader_build_recovery r ON r.turn_id=t.turn_id
+         WHERE t.turn_id=? AND t.mission_id=?",
+        [
+            bsqlite.OwnedVal.text(turn_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    if turn_rows.is_empty() { return .Err(.StaleTurn) }
+    let .Some(state) = ll_text(turn_rows, 0, 0) else { return .Err(.StoreUnavailable) }
+    let .Some(cancelled) = ll_u64(turn_rows, 0, 1) else { return .Err(.StoreUnavailable) }
+    if state != "running" || cancelled != 0u64 { return .Err(.StaleTurn) }
+    let .Some(recovery_build) = ll_text(turn_rows, 0, 3) else { return .Err(.StoreUnavailable) }
+    let source = ll_source(mut db, mission_id.clone(), turn_id.clone())
+    let tools: Vec<str> = ["skill.read", "skill.list"]
+    if !recovery_build.is_empty() {
+        return .Err(.RecoveryReadOnly)
+    }
+    let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
+    let admitted_build: Option<str> = if ll_table_exists(mut db, "blood_leader_turn_builds") {
+        let admitted = match try db.query_params(
+            "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        ) {
+            .Ok(value) => value,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        ll_text(admitted, 0, 0)
+    } else {
+        .None
+    }
+    if build_id.is_empty() {
+        if admitted_build is .Some(_) {
+            return .Ok(LeaderTurnCapabilities {
+                mission_id: mission_id.clone(), build_id: "", turn_id: turn_id.clone(), source: source,
+                phase: "inactive".clone(), preparation: "".clone(), delivery_phase: "".clone(),
+                active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+            })
+        }
+        let revision = ll_u64(turn_rows, 0, 4) ?? 0u64
+        tools.push("worker.list")
+        tools.push("worker.status")
+        tools.push("worker.read")
+        tools.push("specify.propose")
+        tools.push("provider.list")
+        tools.push("subagent.run")
+        if revision > 0u64 { tools.push("specify.submit") }
+        return .Ok(LeaderTurnCapabilities {
+            mission_id: mission_id.clone(), build_id: "", turn_id: turn_id.clone(), source: source,
+            phase: "specify".clone(), preparation: "".clone(), delivery_phase: "specify".clone(),
+            active: true, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+        })
+    }
+    if admitted_build != .Some(build_id.clone()) {
+        return .Ok(LeaderTurnCapabilities {
+            mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
+            phase: "inactive".clone(), preparation: "".clone(), delivery_phase: "".clone(),
+            active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+        })
+    }
+    let stamp = if ll_table_exists(mut db, "specify_approvals") {
+        match try db.query_params(
+            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
+                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
+                    g.spec_revision,g.approved_revision
+             FROM build_authorizations b
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             JOIN specify_approvals ap ON ap.mission_id=b.mission_id AND ap.revision=b.revision
+             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        ) {
+            .Ok(value) => value,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+    } else {
+        match try db.query_params(
+            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
+                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
+                    g.spec_revision,g.approved_revision
+             FROM build_authorizations b
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        ) {
+            .Ok(value) => value,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+    }
+    if stamp.is_empty() {
+        return .Ok(LeaderTurnCapabilities {
+            mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
+            phase: "inactive".clone(), preparation: "".clone(), delivery_phase: "".clone(),
+            active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+        })
+    }
+    let .Some(raw_phase) = ll_text(stamp, 0, 0) else { return .Err(.StoreUnavailable) }
+    let .Some(resume_required) = ll_u64(stamp, 0, 1) else { return .Err(.StoreUnavailable) }
+    let .Some(review_id) = ll_text(stamp, 0, 2) else { return .Err(.StoreUnavailable) }
+    let .Some(blocker) = ll_text(stamp, 0, 3) else { return .Err(.StoreUnavailable) }
+    let .Some(preparation) = ll_text(stamp, 0, 4) else { return .Err(.StoreUnavailable) }
+    let .Some(revision) = ll_u64(stamp, 0, 5) else { return .Err(.StoreUnavailable) }
+    let .Some(spec_revision) = ll_u64(stamp, 0, 6) else { return .Err(.StoreUnavailable) }
+    let .Some(approved_revision) = ll_u64(stamp, 0, 7) else { return .Err(.StoreUnavailable) }
+    let current_revision = revision == spec_revision && revision == approved_revision
+    let merge_fenced = ll_merge_fenced(mut db, build_id.clone())
+    let completed = if raw_phase == "done" {
+        true
+    } else if ll_table_exists(mut db, "blood_multi_merge_operations") {
+        let landed = db.query_params(
+            "SELECT 1 FROM blood_multi_merge_operations
+             WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(build_id.clone()),
+             bsqlite.OwnedVal.Int(revision.to_i64())],
+        ) ?? return .Err(.StoreUnavailable)
+        !landed.is_empty()
+    } else {
+        false
+    }
+    if merge_fenced {
+        return .Ok(LeaderTurnCapabilities {
+            mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
+            phase: if completed { "done".clone() } else { "build".clone() },
+            preparation: preparation, delivery_phase: raw_phase, active: false,
+            merge_fenced: true, rework: false, freeze_step_ids: [], tools: tools,
+        })
+    }
+    tools.push("worker.list")
+    tools.push("worker.status")
+    tools.push("worker.read")
+    let rework = source == "rework"
+        && host_blood.missions.specify.leader_rework_current(
+            db_path.clone(), mission_id.clone(), turn_id.clone(),
+        )
+    if rework {
+        tools.push("work_slice.propose_rework")
+        tools.push("work_slice.report_scope_hold")
+        tools.push("verify.request_evidence")
+        return .Ok(LeaderTurnCapabilities {
+            mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
+            phase: "build".clone(), preparation: preparation, delivery_phase: raw_phase,
+            active: false, merge_fenced: false, rework: true, freeze_step_ids: [], tools: tools,
+        })
+    }
+    if (raw_phase == "verify" || raw_phase == "in_review") && source == "human" {
+        tools.push("work_slice.propose_adjustment")
+        return .Ok(LeaderTurnCapabilities {
+            mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
+            phase: "done".clone(), preparation: preparation, delivery_phase: raw_phase,
+            active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+        })
+    }
+    let active = raw_phase == "build"
+        && preparation == "ready"
+        && resume_required == 0u64
+        && review_id.is_empty()
+        && blocker.is_empty()
+        && current_revision
+        && !merge_fenced
+    let phase = if raw_phase == "done" || raw_phase == "verify" || raw_phase == "in_review" {
+        "done".clone()
+    } else if raw_phase == "build" {
+        "build".clone()
+    } else {
+        "inactive".clone()
+    }
+    if active {
+        tools.push("provider.list")
+        tools.push("subagent.run")
+        tools.push("script.manage")
+        tools.push("orchestration.status")
+        tools.push("worker.message")
+        tools.push("work_slice.manage")
+        if source == "graph" {
+            tools.push("orchestration.launch")
+        }
+    }
+    let freeze_step_ids = if source == "graph" {
+        ll_freeze_steps(mut db, mission_id.clone())
+    } else {
+        []
+    }
+    if source == "graph" && active && !freeze_step_ids.is_empty() {
+        tools.push("orchestration.freeze")
+    }
+    if source == "human" && phase == "build" {
+        if preparation == "failed" || preparation == "interrupted" {
+            tools.push("build.retry_preparation")
+        } else if active {
+            tools.push("work_slice.propose_adjustment")
+        }
+    }
+    .Ok(LeaderTurnCapabilities {
+        mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
+        phase: phase, preparation: preparation, delivery_phase: raw_phase, active: active,
+        merge_fenced: false, rework: false, freeze_step_ids: freeze_step_ids, tools: tools,
+    })
+}
+
+/// Convenience wrapper for the run loop: exact tools or none on refusal.
+pub fn live_leader_tool_names_for(
+    db_path: str, mission_id: str, turn_id: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    match leader_turn_capabilities(db_path, mission_id, turn_id) {
+        .Ok(capabilities) => capabilities.tools,
+        .Err(_) => [],
     }
 }

@@ -41,6 +41,8 @@ pub struct PermissionView {
     pub tool: str,
     pub path: str,
     pub status: PermissionStatus,
+    @std.Json(omit_empty)
+    pub paused_line: Option<u32> = .None,
 }
 
 /// Host-owned identity for a single run. Never decode this from a tool request.
@@ -59,4 +61,6 @@ pub struct PermissionAction {
     pub tool: str,
     pub path: str,
     pub args_json: str,
+    /// Helper metadata for display. Consent remains keyed to the action.
+    pub source_line: Option<u32> = .None,
 }

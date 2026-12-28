@@ -1,0 +1,71 @@
+namespace host_blood
+
+test "Captain init and clone return confirmation and reject private destinations" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("captain-project-actions")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let data = std.path.join(root, "host-data")
+        let home = std.path.join(root, "home")
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(home)?
+        let dest = std.path.join(root, "new-project")
+        let init = captain_confirm_init(data, home, "{\"name\":\"Project\",\"destination\":${std.json.encode(dest)}}")
+        assert init.ok
+        assert init.result_json.contains("\"pending_confirmation\":true")
+        assert init.result_json.contains("\"default_branch\":\"refs/heads/main\"")
+        let malformed = captain_confirm_init(data, home,
+            "{\"name\":\"Project\",\"destination\":${std.json.encode(dest)},\"default_branch\":\"\"}")
+        assert !malformed.ok
+        let clone = captain_confirm_clone(data, home,
+            "{\"url\":\"https://example.invalid/fixture.git\",\"destination\":${std.json.encode(dest)}}")
+        assert clone.ok && clone.result_json.contains("\"action\":\"project.clone\"")
+        assert !(std.sys.Fs.exists(dest)?)
+        let invalid = captain_confirm_clone(data, home, "{\"url\":\"file:///tmp/repo\",\"destination\":${std.json.encode(dest)}}")
+        assert !invalid.ok
+        assert !captain_empty_destination(std.path.join(home, ".ssh"), data, home)
+        assert !captain_empty_destination(std.path.join(data, "new"), data, home)
+        let _ = std.sys.Fs.symlink(home, dest)?
+        assert !captain_empty_destination(dest, data, home)
+    }
+}
+
+priv layer CaptainCheckoutFixture(expected: str, common: str): host_blood.projects.CheckoutResolver {
+    fn resolve(_path: str) -> host_blood.projects.Checkout fails { host_blood.projects.ProjectError } {
+        host_blood.projects.Checkout {
+            name: "Project", root_path: expected.clone(), common_dir: common.clone(),
+        }
+    }
+}
+
+test "Captain register requires the exact checkout and the active owner and replays its ID" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("captain-register")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let path = std.path.join(root, "host.sqlite3")
+        let repo = std.path.join(root, "repository")
+        let data = std.path.join(root, "host-data")
+        std.sys.Fs.make_dir_all(repo)?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE plan_turns (request_id TEXT PRIMARY KEY, status TEXT);
+            INSERT INTO plan_turns VALUES ('live-turn','running');
+            CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT UNIQUE)")?
+        let args = "{\"path\":${std.json.encode(repo)}}"
+        provide { CaptainCheckoutFixture(repo.clone(), std.path.join(repo, ".git")) } {
+            let first = captain_register_project(path, "live-turn", data, root, args)
+            assert first.ok
+            let repeat = captain_register_project(path, "live-turn", data, root, args)
+            assert repeat.ok && repeat.result_json == first.result_json
+            let nested = std.path.join(repo, "nested")
+            let invalid = captain_register_project(path, "live-turn", data, root,
+                "{\"path\":${std.json.encode(nested)}}")
+            assert !invalid.ok && invalid.result_json.contains("invalid_checkout")
+            let _ = db.exec("UPDATE plan_turns SET status='completed'")?
+            let stale = captain_register_project(path, "live-turn", data, root, args)
+            assert !stale.ok && stale.result_json.contains("stale_attempt")
+            assert (db.query("SELECT project_id FROM projects")?).len() == 1u64
+        }
+    }
+}

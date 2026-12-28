@@ -227,3 +227,18 @@ test "discovery: synthesized declarations cannot introduce colliding globals" {
         _ => assert false,
     }
 }
+
+test "discovery: script management exposes the canonical schema only when granted" {
+    let docs = workspace_documents()
+    let grant = catalog_of(["read", "script.manage"])?
+    let scripts = discover_selector(grant, docs.view_of(), "script")?
+    assert scripts.len() == 1u64
+    assert scripts[0].name == "script.manage"
+    assert scripts[0].input_schema.contains(r#""required":["action"]"#)
+    assert scripts[0].input_schema.contains(r#""script_id":{"type":"string"}"#)
+    let read_only = catalog_of(["read"])?
+    match try discover_selector(read_only, docs.view_of(), "script") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "script",
+        _ => assert false,
+    }
+}

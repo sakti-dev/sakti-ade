@@ -2,9 +2,16 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    fs::OpenOptions,
     io::{self, Read},
-    os::unix::process::CommandExt,
-    path::Path,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, LazyLock, Mutex},
     thread::{self, JoinHandle},
@@ -115,7 +122,98 @@ fn cleanup(mut run: ChildRun, completed: bool) -> Value {
     snapshot(state, exit_code, &run.output)
 }
 
-fn spawn(manager: &str, name: &str, cwd: &Path) -> Option<ChildRun> {
+fn trusted_program(paths: &[PathBuf], name: &str) -> Option<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|path| path.join(name).canonicalize().ok())
+        .find(|path| path.starts_with("/nix/store") && path.is_file())
+}
+
+fn scoped_command(manager: &str, name: &str, cwd: &Path, directory_id: &str) -> Option<Command> {
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(cwd)
+        .ok()?;
+    let metadata = fd.metadata().ok()?;
+    if format!("{}:{}", metadata.dev(), metadata.ino()) != directory_id {
+        return None;
+    }
+    let raw_fd = fd.as_raw_fd();
+    let paths: Vec<_> = std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path.starts_with("/nix/store"))
+        .collect();
+    let bwrap = trusted_program(&paths, "bwrap")?;
+    let shell = trusted_program(&paths, "sh")?;
+    let env = trusted_program(&paths, "env")?;
+    let executable = trusted_program(&paths, manager)?;
+    let path = std::env::join_paths(&paths).ok()?;
+    let mut command = Command::new(bwrap);
+    command
+        .env_clear()
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+            "--ro-bind",
+            "/nix/store",
+            "/nix/store",
+            "--dev",
+            "/dev",
+            "--size",
+            "67108864",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/bin",
+            "--symlink",
+        ])
+        .arg(shell)
+        .args(["/bin/sh", "--dir", "/usr/bin", "--symlink"])
+        .arg(env)
+        .args(["/usr/bin/env", "--setenv", "PATH"])
+        .arg(path)
+        .args([
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "GIT_CONFIG_NOSYSTEM",
+            "1",
+            "--setenv",
+            "GIT_CONFIG_GLOBAL",
+            "/dev/null",
+            "--setenv",
+            "GIT_TERMINAL_PROMPT",
+            "0",
+            "--bind-fd",
+        ])
+        .arg(raw_fd.to_string())
+        .args(["/workspace", "--chdir", "/workspace", "--"])
+        .arg(executable)
+        .args(["run", name]);
+    // Keep the exact directory open until the sandbox inherits its descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Some(command)
+}
+
+fn spawn(manager: &str, name: &str, cwd: &Path, directory_id: Option<&str>) -> Option<ChildRun> {
     if !matches!(manager, "npm" | "pnpm" | "yarn" | "bun")
         || name.is_empty()
         || name.len() > 96
@@ -128,15 +226,22 @@ fn spawn(manager: &str, name: &str, cwd: &Path) -> Option<ChildRun> {
     {
         return None;
     }
-    let command = std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|entry| entry.is_absolute())
-        .map(|entry| entry.join(manager))
-        .find(|entry| entry.is_file())?;
-    let mut child = Command::new(command)
-        .current_dir(cwd)
-        .args(["run", name])
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb")
+    let mut command = if let Some(directory_id) = directory_id {
+        scoped_command(manager, name, cwd, directory_id)?
+    } else {
+        let executable = std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|entry| entry.is_absolute())
+            .map(|entry| entry.join(manager))
+            .find(|entry| entry.is_file())?;
+        let mut command = Command::new(executable);
+        command
+            .current_dir(cwd)
+            .args(["run", name])
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb");
+        command
+    };
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -177,7 +282,7 @@ impl Children {
             return Some(json!({"snapshot": saved}));
         }
         match op {
-            "start" => {
+            "start" | "start_scoped" => {
                 if self.live.len() >= MAX_LIVE && !self.live.contains_key(id) {
                     return Some(json!({"error": "busy"}));
                 }
@@ -186,6 +291,11 @@ impl Children {
                         request["manager"].as_str()?,
                         request["name"].as_str()?,
                         Path::new(request["cwd"].as_str()?),
+                        if op == "start_scoped" {
+                            Some(request["directory_id"].as_str()?)
+                        } else {
+                            None
+                        },
                     );
                     let Some(run) = run else {
                         return Some(json!({"error": "launch_failed"}));
@@ -247,5 +357,45 @@ pub(super) fn shutdown() {
             let _ = cleanup(run, false);
         }
         children.retained.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_launch_rejects_a_stale_worktree_identity() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert!(scoped_command("npm", "test", &cwd, "0:0").is_none());
+        assert!(spawn("npm", "test", &cwd, Some("0:0")).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires bubblewrap, user namespaces, and npm from Nix"]
+    fn scoped_launch_runs_from_worktree_with_private_home() {
+        let root = std::env::temp_dir().join(format!("sakti-scoped-script-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let worktree = root.join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let cwd = worktree.canonicalize().unwrap();
+        let private = root.canonicalize().unwrap().join("private-marker");
+        std::fs::write(&private, "outside the worktree").unwrap();
+        let test = r#"test "$HOME" = /tmp && test "$PWD" = /workspace && test ! -e /private-marker && printf scoped > proof.txt"#;
+        std::fs::write(
+            cwd.join("package.json"),
+            json!({"scripts": {"test": test}}).to_string(),
+        )
+        .unwrap();
+        let stat = std::fs::metadata(&cwd).unwrap();
+        let directory_id = format!("{}:{}", stat.dev(), stat.ino());
+        let result = scoped_command("npm", "test", &cwd, &directory_id)
+            .expect("the Nix test environment supplies bwrap and npm")
+            .output()
+            .unwrap();
+        let proof = std::fs::read_to_string(cwd.join("proof.txt"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        assert_eq!(proof.unwrap(), "scoped");
     }
 }

@@ -541,12 +541,59 @@ priv fn lc_read_multi_merge(mut tx: bsqlite.Database, build_id: str) -> LcMergeR
         let rows = tx.query_params(
             "SELECT phase,review_id,error_code FROM blood_multi_merge_operations
              WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id)],
+            [bsqlite.OwnedVal.text(build_id.clone())],
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
             review_id = lc_text_at(rows, 0, 1)
             error_code = lc_text_at(rows, 0, 2)
+        }
+        if lc_table_exists(mut tx, "blood_multi_merge_repairs")?
+            && lc_table_exists(mut tx, "blood_multi_merge_steps")?
+        {
+            let repairs = tx.query_params(
+                "SELECT o.state,o.review_id,o.reason,
+                    (SELECT s.state FROM blood_multi_merge_steps s
+                     WHERE s.operation_id=o.operation_id AND s.project_id=o.project_id
+                     ORDER BY s.seq DESC LIMIT 1)
+                 FROM blood_multi_merge_repairs o
+                 WHERE o.build_id=? ORDER BY o.seq DESC LIMIT 1",
+                [bsqlite.OwnedVal.text(build_id)],
+            )?
+            if !repairs.is_empty() {
+                let state = lc_text(repairs, 0, 0)?
+                let repair_review = lc_text_at(repairs, 0, 1)
+                let reason = lc_text_at(repairs, 0, 2)
+                let step = lc_text_at(repairs, 0, 3)
+                let step_accepted = match step.clone() {
+                    .Some(value) => value == "accepted",
+                    .None => false,
+                }
+                let step_parked = match step {
+                    .Some(value) => value == "aborted",
+                    .None => false,
+                }
+                if repair_review is .Some(_) { review_id = repair_review }
+                if state == "queued" || state == "running" {
+                    return LcMergeRow { phase: "running", review_id: review_id, error_code: .None }
+                }
+                if state == "awaiting_approval" && step_accepted {
+                    return LcMergeRow { phase: "", review_id: review_id, error_code: .None }
+                }
+                if state == "awaiting_approval" && step_parked {
+                    return LcMergeRow {
+                        phase: "blocked", review_id: review_id,
+                        error_code: .Some("merge_conflict"),
+                    }
+                }
+                if state == "needs_attention" {
+                    let code = reason ?? "merge_uncertain".clone()
+                    return LcMergeRow {
+                        phase: "blocked", review_id: review_id,
+                        error_code: .Some(code),
+                    }
+                }
+            }
         }
     }
     LcMergeRow { phase: phase, review_id: review_id, error_code: error_code }

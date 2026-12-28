@@ -426,6 +426,47 @@ priv struct GeGit {
     pub started: u64,
 }
 
+pub struct LocalProjectBranches {
+    pub default_branch: Option<str>,
+    pub branches: Vec<str>,
+}
+
+/// A registry projection contains local refs only, excluding Sakti work refs.
+pub fn project_local_branches(root: str) -> LocalProjectBranches needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} fails { Error } {
+    let program = ge_git_program() ?? fail .Unavailable
+    let git = GeGit { program, started: std.sys.Clock.now() }
+    let raw = ge_run_strict(git, root, [
+        "for-each-ref", "--count=200", "--exclude=refs/heads/sakti/",
+        "--format=%(refname)", "refs/heads/",
+    ], 65_536u64, .None, .None)?
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? fail .Unavailable
+    let branches: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("refs/heads/") { branches.push(line.clone()) }
+    }
+    let remote = try ge_run_strict(git, root, [
+        "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD",
+    ], 4096u64, .None, .None)
+    let default_branch: Option<str> = .None
+    match remote {
+        .Ok(value) => {
+            let target = std.text.from_utf8_slice(value.view_of()) ?? fail .Unavailable
+            let prefix = "refs/remotes/origin/"
+            if target.starts_with(prefix) {
+                let name = target.trim()
+                let local = "refs/heads/${name[prefix.len()..name.len()]}"
+                if branches.contains(local.clone()) { default_branch = .Some(local) }
+            }
+        },
+        .Err(_) => {
+            if branches.len() == 1u64 { default_branch = branches.get_cloned(0u64) }
+        },
+    }
+    LocalProjectBranches { default_branch, branches }
+}
+
 /// Prepare one live checkout read: verify the granted root and copy the index
 /// into a private scratch file so status/diff never write the real index.
 priv struct GeLive {

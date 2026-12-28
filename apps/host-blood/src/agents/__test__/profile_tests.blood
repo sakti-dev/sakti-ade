@@ -603,3 +603,30 @@ test "model preferences revision, order, stale writes and bounded ids" {
         assert over_limit
     }
 }
+
+test "provider discovery honors disabled providers and saved model preferences" {
+    provide { std.sys.Host, FakeCatalog } {
+        let temp = std.test.TempDir.with_prefix("provider-list")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        p_fixture(path)?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE agents_disabled(agent_id TEXT PRIMARY KEY);
+            INSERT INTO agent_model_preferences VALUES
+                ('vibe','{"revision":1,"hidden":["vibe-default"],"custom":["configured-model"]}');
+        """)?
+        let visible = provider_list_tool(path, "{}")
+        assert visible.ok && visible.result_json.contains("configured-model")
+        assert !visible.result_json.contains("vibe-default")
+        assert !visible.result_json.contains("closed-default")
+        assert !provider_list_tool(path, r#"{"offset":null}"#).ok
+        let at_end = provider_list_tool(path, r#"{"offset":18446744073709551615}"#)
+        assert at_end.ok && !at_end.result_json.contains("configured-model")
+        let _ = db.exec("INSERT INTO agents_disabled VALUES('vibe')")?
+        let disabled = provider_list_tool(path, "{}")
+        assert disabled.ok && !disabled.result_json.contains("configured-model")
+        assert !disabled.result_json.contains(r#""id":"vibe""#)
+    }
+}

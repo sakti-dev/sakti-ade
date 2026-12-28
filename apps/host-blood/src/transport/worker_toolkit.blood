@@ -54,7 +54,9 @@ priv fn worker_toolkit_context(items: Vec<host_blood.skills.SkillItem>) -> str {
     context
 }
 
-priv layer WorkerToolkitAuthority(path: str, claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.codemode.ToolkitAuthority needs {
+priv layer WorkerToolkitAuthority(
+    path: str, claim: host_blood.missions.work_slices.Claim, expected_mode: host_blood.missions.delivery.PermissionMode,
+): host_blood.toolkits.codemode.ToolkitAuthority needs {
     std.sys.Fs, std.sys.Clock,
 } {
     fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
@@ -84,7 +86,7 @@ priv layer WorkerToolkitAuthority(path: str, claim: host_blood.missions.work_sli
         ) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
         if current.is_empty() { fail .StaleAttempt }
         let mode = host_blood.missions.delivery.permission_mode(path, scope.mission_id) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
-        if mode != .FullAccess { fail .Forbidden }
+        if mode != expected_mode { fail .Forbidden }
         host_blood.toolkits.codemode.ToolkitBinding {
             scope: worker_toolkit_scope(claim),
             role: .Worker,
@@ -93,6 +95,19 @@ priv layer WorkerToolkitAuthority(path: str, claim: host_blood.missions.work_sli
             allow_script_control: true,
             allow_skills: true,
         }
+    }
+}
+
+priv layer WorkerScriptTools: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
+    host_blood.toolkits.scripts.ScriptWorkspace, host_blood.toolkits.scripts.ScriptDiscovery, host_blood.toolkits.scripts.ScriptRuns,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if call.name == "script.manage" {
+            return host_blood.toolkits.scripts.manage_script_canonical(scope, call.args_json)
+        }
+        host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
     }
 }
 
@@ -198,7 +213,7 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
         match call.name {
             "manage_script" => host_blood.toolkits.scripts.manage_script(scope, call.args_json),
             "script.manage" => host_blood.toolkits.scripts.manage_script_canonical(scope, call.args_json),
-            "read_skill" => host_blood.skills.read_skill_tool(scope, call.args_json),
+            "read_skill" | "skill.read" | "skill.list" => host_blood.skills.read_skill_tool(scope, call.args_json),
             "hashline_edit" | "edit" | "write" | "apply_patch" => {
                 let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
                     _ => return worker_scan_error("forbidden"),

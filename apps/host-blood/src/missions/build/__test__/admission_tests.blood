@@ -217,6 +217,40 @@ priv fn ba_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlit
     cell.as_i64() ?? -1
 }
 
+test "Build retry keeps the interrupted Build and records only one operation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("build-admission-retry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ba_create_fixture(path)?
+        ba_seed_mission(path, BA_MISSION, 3, .Some(3), [BA_PROJECT_A])?
+        let build_id = "77777777-7777-4777-8777-777777777777"
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
+             VALUES(?,?,3,'{}','interrupted','host_interrupted')",
+            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(BA_MISSION)],
+        )?
+        provide { BuildRetries.Sqlite(path.clone()) } {
+            let request = RetryBuildRequest { request_id: BA_REQUEST_1, expected_build_id: build_id.clone() }
+            let first = BuildRetries.retry(BA_MISSION, request)?
+            assert !first.replayed
+            assert first.preparation.build_id == build_id
+            assert first.preparation.status == "preparing"
+            assert first.preparation.error_code.is_none()
+            let repeat = BuildRetries.retry(BA_MISSION, request)?
+            assert repeat.replayed
+            assert std.json.encode(repeat.preparation) == std.json.encode(first.preparation)
+            let changed = RetryBuildRequest { request_id: BA_REQUEST_1, expected_build_id: BA_OTHER_MISSION }
+            assert (try BuildRetries.retry(BA_MISSION, changed)) is .Err(RetryError.RequestIdConflict)
+            let fresh = RetryBuildRequest { request_id: BA_REQUEST_2, expected_build_id: build_id.clone() }
+            assert (try BuildRetries.retry(BA_MISSION, fresh)) is .Err(RetryError.BuildInProgress)
+        }
+        assert ba_count(path, "SELECT count(*) FROM build_operations")? == 1i64
+    }
+}
+
 test "approve binds one Build and replays it, refusing a changed payload" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-admission-authorize")?

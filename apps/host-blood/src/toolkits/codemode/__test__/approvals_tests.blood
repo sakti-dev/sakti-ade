@@ -480,6 +480,7 @@ test "approval service refuses stale leases and interrupts tickets on lease or t
             cmappr_seed_run(path, "script-4b", "worker", "chat", "turn-4")?
             cmappr_seed_call(path, "worker", "turn-4", 1, "script-4a")?
             cmappr_seed_call(path, "worker", "turn-4", 2, "script-4b")?
+            cmappr_seed_call(path, "worker", "turn-4", 3, "script-4a")?
             let lease4a = cmappr_lease(
                 "lease-4a", "script-4a", "turn-4",
                 host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
@@ -488,14 +489,21 @@ test "approval service refuses stale leases and interrupts tickets on lease or t
                 "lease-4b", "script-4b", "turn-4",
                 host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
             )
+            let lease4c = cmappr_lease("lease-4c", "script-4a", "turn-4", .AskForApproval, .None)
             let action4a = cmappr_action("write", "{\"path\":\"a\"}")
             let action4b = cmappr_action("write", "{\"path\":\"b\"}")
             assert Approvals.open_lease(lease4a)?
             assert Approvals.open_lease(lease4b)?
+            assert Approvals.open_lease(lease4c)?
             let card4a = Approvals.stage(cmappr_ticket("lease-4a", action4a, 1u32))?
             let card4b = Approvals.stage(cmappr_ticket("lease-4b", action4b, 2u32))?
-            assert Approvals.close_turn(.Worker, "chat", "turn-4")? == 2u64
+            let card4c = Approvals.stage(cmappr_ticket("lease-4c", action4a, 3u32))?
+            assert close_approval_script(path, .Worker, "chat", "turn-4", "script-4a")? == 2u64
+            assert close_approval_script(path, .Worker, "chat", "turn-4", "script-4a")? == 0u64
             assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4a.approval_id}'")? == .Some("interrupted")
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4c.approval_id}'")? == .Some("interrupted")
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4b.approval_id}'")? == .Some("pending")
+            assert Approvals.close_turn(.Worker, "chat", "turn-4")? == 1u64
             assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4b.approval_id}'")? == .Some("interrupted")
             assert cmappr_int(path, "SELECT count(*) FROM codemode_pending_approvals WHERE turn_id='turn-4' AND status='pending'")? == 0
             assert Approvals.resolution("lease-4a", card4a.approval_id, action4a)? is .Interrupted
@@ -534,6 +542,12 @@ test "approval service binds session grants and narrows modes without executing 
         provide { Approvals.Sqlite(path.clone()) } {
             assert Approvals.open_lease(lease_session)?
             let card = Approvals.stage(cmappr_ticket("lease-5", action5, 1u32))?
+            let .Some(reopened) = pending_turn_approval(path, .Worker, "chat", "turn-5")? else {
+                assert false
+                return
+            }
+            assert reopened.approval_id == card.approval_id
+            assert reopened.can_approve_for_session
             let session_decision = Approvals.decision(
                 card.approval_id,
                 cmappr_decision(.ApproveForSession, .None, .None),

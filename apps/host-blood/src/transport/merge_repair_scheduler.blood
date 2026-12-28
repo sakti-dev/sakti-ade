@@ -1,0 +1,112 @@
+namespace host_blood
+
+priv struct MergeRepairRunner {
+    pub path: str,
+    pub root: str,
+    pub program: str,
+    pub args: Vec<str> = ["acp"],
+    pub helper: str,
+}
+
+priv fn dispatch_merge_repair(path: str) -> i32 needs {
+    WorkerRecoveryStop, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if !merge_enabled() && !multi_enabled() { return 0 }
+    if WorkerRecoveryStop.requested() != 0u8 { return 0 }
+    let root = host_blood.toolkits.codemode.artifacts_data_root() ?? return 0
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
+    let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return 0
+    if program.is_empty() || helper.is_empty() { return 0 }
+    let pending = host_blood.missions.merge.claim_fresh_merge_repair(path) ?? return -1
+    let .Some(job) = pending else { return 0 }
+    provide { WorkerRecoveryCancellation, host_blood.missions.MergeAssessmentEvidence.Git } {
+        drive_merge_repair(MergeRepairRunner { path: path.clone(), root, program, helper }, job)
+    }
+}
+
+priv fn drive_merge_repair(
+    runner: MergeRepairRunner, job: host_blood.missions.merge.MergeAssessmentJob,
+) -> i32 needs {
+    host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    let active = host_blood.missions.merge.read_claimed_merge_repair(runner.path, job.operation_id) ?? return -1
+    let .Some(active) = active else { return 0 }
+    let project_index = 0u64
+    while project_index < job.authority.members.len() && job.authority.members[project_index].project != active.repair.project_id {
+        project_index += 1u64
+    }
+    if project_index >= job.authority.members.len() || project_index >= job.authority.input.projects.len() { return -1 }
+    let member = job.authority.members[project_index]
+    let pin = job.authority.input.projects[project_index]
+    let operation = job.operation_id.clone()
+    let stop_scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: active.repair.input.build.mission_id.clone(), attempt_id: operation.clone(),
+    }
+    let outcome = if !host_blood.missions.merge_assessment_pins(runner.path, runner.root, operation, false)
+        || host_blood.missions.integration.observe_repair_conflict(member.location.root, pin.target_commit, pin.mission_commit)
+            != .Some(active.repair.evidence.clone()) {
+        host_blood.missions.merge.MergeRepairOutcome.ConflictChanged
+    } else {
+        if host_blood.toolkits.codemode.Cancellation.requested(stop_scope) { return 0 }
+        let settled = run_merge_repair_assessment(runner, operation)
+        if host_blood.toolkits.codemode.Cancellation.requested(stop_scope) { return 0 }
+        if settled is .Some(receipt) && receipt.state is .Interrupted {
+            return match try host_blood.missions.merge.merge_assessment_park(runner.path, operation) {
+                .Ok(_) => 1,
+                .Err(.Stale) => 0,
+                .Err(_) => -1,
+            }
+        }
+        merge_repair_outcome(runner, active.repair, member.location.root, pin, settled)
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(stop_scope) { return 0 }
+    match try host_blood.missions.merge.finish_merge_repair(runner.path, job, active, outcome) {
+        .Ok(_) => 1,
+        .Err(.Stale) => 0,
+        .Err(_) => -1,
+    }
+}
+
+priv fn run_merge_repair_assessment(
+    runner: MergeRepairRunner, operation: str,
+) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
+    host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    let bundle = produce_assessment_reservation(AssessmentReservationRequest {
+        path: runner.path.clone(), root: runner.root.clone(), kind: .Merge, parent_id: operation.clone(),
+    }) ?? return .None
+    run_reserved_assessment_attempt(AssessmentRuntimeRequest {
+        path: runner.path.clone(), root: runner.root.clone(), reservation: bundle.reservation,
+        text: "${bundle.instructions}\n\n${bundle.prompt}", acp_program: runner.program.clone(),
+        acp_args: runner.args.clone(),
+        code_mode_program: runner.helper.clone(),
+    })
+}
+
+priv fn merge_repair_outcome(
+    runner: MergeRepairRunner, request: host_blood.missions.MergeRepairRequest, repo: str,
+    pin: host_blood.missions.MergeReviewedProject,
+    settled: Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt>,
+) -> host_blood.missions.merge.MergeRepairOutcome needs {
+    host_blood.missions.MergeAssessmentEvidence, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    if !host_blood.missions.merge_assessment_pins(runner.path, runner.root, request.operation_id, false) {
+        return .ConflictChanged
+    }
+    let .Some(receipt) = settled else { return .ProviderFailed }
+    if !receipt.turn_completed { return .ProviderFailed }
+    let .Some(raw) = receipt.result_json else { return .RequiresReview }
+    let commit = host_blood.toolkits.codemode.merge_assessment_candidate(raw) ?? return .RequiresReview
+    let proof = host_blood.missions.MergeRepairProof {
+        request: request.clone(),
+        candidate: commit.clone(),
+        evidence_id: host_blood.missions.merge_repair_evidence_id(request, commit),
+    }
+    let equivalent = host_blood.missions.integration.equivalent_merge_repair(repo, pin, request.evidence, commit)
+    if !host_blood.missions.merge_assessment_pins(runner.path, runner.root, request.operation_id, false) {
+        return .ConflictChanged
+    }
+    if equivalent { .Accepted(proof) } else { .Unproven(proof) }
+}

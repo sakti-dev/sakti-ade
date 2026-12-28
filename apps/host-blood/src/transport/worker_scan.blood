@@ -8,6 +8,60 @@ priv fn worker_scan_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
     host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
 }
 
+/// Both live Worker runtimes use the same active claim and permission mode
+/// check before reading from an absolute path. Relative calls keep their
+/// existing Worktree dispatcher and hashline snapshot store.
+priv layer WorkerExternalReads(path: str, data_root: str): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if !external_workspace_operand(call) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) ?? return worker_scan_error("forbidden")
+        if binding.role != .Worker { return worker_scan_error("forbidden") }
+        external_workspace_read(path, data_root, call)
+    }
+}
+
+pub fn external_workspace_operand(call: host_blood.toolkits.codemode.ToolCall) -> bool {
+    if !worker_scan_tool_names().contains(call.name) { return false }
+    let args = std.json.Cursor.new(std.bytes.of_str(call.args_json))
+    let .Some(operand) = args.opt_str("path") ?? .None else { return false }
+    std.path.is_abs(operand)
+}
+
+/// Read-only external dispatch after the calling role proves its live scope.
+pub fn external_workspace_read(path: str, data_root: str, call: host_blood.toolkits.codemode.ToolCall)
+    -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let home = std.sys.Env.var("HOME") ?? return worker_scan_error("forbidden")
+    let roots = registered_external_roots(path) ?? return worker_scan_error("store_unavailable")
+    let external = host_blood.toolkits.workspace.external_workspace_scope(home, data_root, roots)
+        ?? return worker_scan_error("forbidden")
+    let result = host_blood.toolkits.workspace.external_scan_call(external, call) catch {
+        error => return worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    let .Some(body) = result else { return worker_scan_error("invalid_path") }
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body }
+}
+
+priv fn registered_external_roots(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails {
+    host_blood.missions.delivery.Error,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT root_path FROM projects UNION SELECT common_dir FROM projects")
+        ?? fail .StoreUnavailable
+    let roots: Vec<str> = []
+    for row in 0u64..rows.len() {
+        let path = (rows.cell(row, 0u64) ?? fail .StoreUnavailable).as_str() ?? fail .StoreUnavailable
+        roots.push(path.clone())
+    }
+    roots
+}
+
 priv fn worker_scan_call(
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
@@ -35,7 +89,7 @@ priv fn worker_scan_project(
     project.clone()
 }
 
-priv fn worker_bound_scan(
+pub fn worker_bound_scan(
     scope: host_blood.toolkits.codemode.RunScope,
     project: str,
     call: host_blood.toolkits.codemode.ToolCall,

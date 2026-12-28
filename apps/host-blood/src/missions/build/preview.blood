@@ -912,6 +912,50 @@ pub fn approval_check_digest(
     .Some(snapshot.sha256)
 }
 
+/// Report why the saved revision cannot run Contract Freeze. A blocker affects
+/// Max readiness independently of whether the three plan previews can be saved.
+pub fn max_preview_blocker(
+    db_path: str, mission_id: str, revision: u64, project_ids: Vec<str>,
+    check: Option<host_blood.missions.specify.VerificationCheck>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
+fails { bsqlite.Error, PreviewError } {
+    if project_ids.len() != 1u64 { return .Some("contract_freeze_single_project_required") }
+    let .Some(check) = check else { return .Some("contract_freeze_check_required") }
+    let projects = read_mission_projects(db_path, mission_id)?
+    let project_id = project_ids[0u64].clone()
+    if projects.len() != 1u64 || projects[0u64].project_id != project_id {
+        fail PreviewError.StoreUnavailable
+    }
+    let project = projects[0u64].clone()
+    if check.source != "pinned_base" {
+        let snapshot = reviewed_check_snapshot(db_path, mission_id, revision, project_id.clone(), check.clone()) catch {
+            PreviewError.CheckSnapshotMissing => return .Some("contract_freeze_check_snapshot_missing"),
+            PreviewError.CheckUnavailable => return .Some("contract_freeze_check_unavailable"),
+            _ => ?,
+        }
+        let loc = location_of_for_project(db_path, project_id) catch {
+            PreviewError.ProjectUnavailable => return .Some("contract_freeze_check_snapshot_stale"),
+            _ => ?,
+        }
+        confirm_verification_worktree(
+            check_data_dir(db_path), mission_id, project, loc, check, snapshot.sha256,
+        ) catch {
+            PreviewError.CheckSnapshotStale => return .Some("contract_freeze_check_snapshot_stale"),
+            PreviewError.WorktreeConflict => return .Some("contract_freeze_check_snapshot_stale"),
+            _ => ?,
+        }
+        return .None
+    }
+    let loc = location_of_for_project(db_path, project_id) catch {
+        PreviewError.ProjectUnavailable => return .Some("contract_freeze_check_unavailable"),
+        _ => ?,
+    }
+    if !host_blood.missions.specify.pinned_check_available(loc.root, loc.common, project.base_commit, check) {
+        return .Some("contract_freeze_check_unavailable")
+    }
+    .None
+}
+
 /// Load the frozen Mission-worktree check snapshot after approval or restart.
 /// The authorization digest must match both the snapshot row and its bytes.
 pub fn approved_check_snapshot(
@@ -929,36 +973,18 @@ pub fn approved_check_snapshot(
     if !valid_check_path(check.script.clone()) { return .None }
     let db = host_blood.missions.integration.open_delivery(db_path, false) ?? return .None
     defer bsqlite.Database.close(move db)
-    let has_members = table_exists(mut db, "build_members") catch { _ => false }
-    let rows = if has_members {
-        db.query_params(
-            "SELECT a.verification_check_sha256 FROM build_authorizations a
-             WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
-               AND (EXISTS (SELECT 1 FROM build_admissions d WHERE d.build_id=a.build_id AND d.project_id=?)
-                 OR EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=a.build_id AND m.project_id=?))
-             LIMIT 1",
-            [
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-                bsqlite.OwnedVal.text(project_id.clone()),
-                bsqlite.OwnedVal.text(project_id.clone()),
-            ],
-        ) ?? return .None
-    } else {
-        db.query_params(
-            "SELECT a.verification_check_sha256 FROM build_authorizations a
-             WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
-               AND EXISTS (SELECT 1 FROM build_admissions d WHERE d.build_id=a.build_id AND d.project_id=?)
-             LIMIT 1",
-            [
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-                bsqlite.OwnedVal.text(project_id.clone()),
-            ],
-        ) ?? return .None
-    }
+    let member = build_has_project(mut db, build_id.clone(), project_id.clone())
+    if !member { return .None }
+    let rows = db.query_params(
+        "SELECT a.verification_check_sha256 FROM build_authorizations a
+         WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
+         LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    ) ?? return .None
     if rows.is_empty() { return .None }
     let .Some(digest) = optional_pv_text_cell(rows, 0, 0) else { return .None }
     let snapshot = check_snapshot_on(mut db, mission_id, revision, project_id, check) catch {
@@ -971,6 +997,33 @@ pub fn approved_check_snapshot(
         sha256: snapshot.sha256,
         text: snapshot.text,
     })
+}
+
+/// True when the Build authorized this Project through Single-Project
+/// admission, a Rust `build_members` row, or a Multi-Project graph pin.
+priv fn build_has_project(mut db: bsqlite.Database, build_id: str, project_id: str) -> bool needs { std.sys.Fs } {
+    if table_exists(mut db, "build_admissions") catch { _ => false } {
+        let rows = db.query_params(
+            "SELECT 1 FROM build_admissions WHERE build_id=? AND project_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
+        ) ?? return false
+        if !rows.is_empty() { return true }
+    }
+    if table_exists(mut db, "build_members") catch { _ => false } {
+        let rows = db.query_params(
+            "SELECT 1 FROM build_members WHERE build_id=? AND project_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
+        ) ?? return false
+        if !rows.is_empty() { return true }
+    }
+    if table_exists(mut db, "blood_multi_pins") catch { _ => false } {
+        let rows = db.query_params(
+            "SELECT 1 FROM blood_multi_pins WHERE build_id=? AND project_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
+        ) ?? return false
+        if !rows.is_empty() { return true }
+    }
+    false
 }
 
 pub fn reviewed_check_digest(
@@ -1047,6 +1100,22 @@ priv fn confirm_verification_worktree(
         fail PreviewError.CheckSnapshotStale
     }
     confirm_reserved_verification_worktree(data_dir, mission_id, project, loc, reservation, check, digest)?
+}
+
+/// Recheck the live Mission worktree bytes for a graph Build approval using
+/// the same reservation and native-draft checks as Single-Project admission.
+pub fn confirm_graph_verification_worktree(
+    data_dir: str,
+    mission_id: str,
+    project: PreviewProject,
+    root_path: str,
+    check: host_blood.missions.specify.VerificationCheck,
+    digest: str,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    let loc = location_of(root_path)?
+    confirm_verification_worktree(data_dir, mission_id, project, loc, check, digest)?
 }
 
 priv fn confirm_reserved_verification_worktree(

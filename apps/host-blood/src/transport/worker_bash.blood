@@ -30,6 +30,17 @@ priv struct PreparedWorkerBash {
     pub read_only: bool,
 }
 
+priv fn bash_approval_command(prepared: PreparedWorkerBash) -> str {
+    let command = if prepared.input.id is .Some(id) {
+        "Read saved output: ${id}"
+    } else {
+        prepared.command.command.clone()
+    }
+    if prepared.input.pipe is .Some(pipe) {
+        "${command}\nFilter saved output on stdin:\n${pipe}"
+    } else { command }
+}
+
 priv layer WorkerBashDispatcher(script_id: str, deadline: host_blood.toolkits.codemode.Deadline): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,

@@ -1,0 +1,44 @@
+namespace host_blood
+
+test "Graph Worker context uses the offered operation for transcript and tool receipts" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("graph-worker-context")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE blood_graph_chat(attempt_id TEXT, generation INTEGER, state TEXT);
+            CREATE TABLE blood_graph_chat_messages(seq INTEGER,attempt_id TEXT,text TEXT,reply TEXT,status TEXT,error_code TEXT,reply_generation INTEGER);
+            CREATE TABLE blood_graph_chat_operations(operation_id TEXT,message_seq INTEGER);
+            CREATE TABLE conversation_context_inputs(ordinal INTEGER PRIMARY KEY,operation_id TEXT,purpose TEXT,
+                captured_ms INTEGER,selection TEXT,effective_model TEXT,instructions TEXT,input TEXT,usage TEXT);
+            CREATE TABLE conversation_context_tools(ordinal INTEGER PRIMARY KEY,input_ordinal INTEGER,tool TEXT,
+                started_ms INTEGER,ended_ms INTEGER,arguments TEXT,result TEXT,status TEXT);
+            CREATE TABLE conversation_context_delivery(input_ordinal INTEGER PRIMARY KEY,
+                instruction_delivery TEXT, instruction_refresh_reason TEXT, session_transition TEXT);
+            INSERT INTO blood_graph_chat VALUES('attempt',4,'sealed');
+            INSERT INTO blood_graph_chat_messages VALUES(9,'attempt','Follow up','Done','replied',NULL,2);
+            INSERT INTO blood_graph_chat_operations VALUES('operation',9);
+            """)?
+        let selection = host_blood.agents.Configuration { agent_id: "vibe", model: .Some("confirmed-model") }
+        host_blood.conversations.record_started_acp_input(path, "worker", host_blood.conversations.PreparedAcpInput {
+            operation: "operation", selection, blocks: r#"[{"type":"text","text":"Follow up"}]"#,
+        })
+        let input = host_blood.conversations.start_context_tool(path, "operation", "read", r#"{"path":"README.md"}"#)
+        let .Some(tool) = input else { assert false; return }
+        host_blood.conversations.finish_context_tool(path, tool, true, r#"{"content":"contents"}"#)
+        let .Some(context) = ctx_read_context(mut db, "operation", 0i64)? else { assert false; return }
+        let transcript = std.json.encode(context.transcript)
+        assert transcript.contains(r#""user":"Follow up""#) && transcript.contains(r#""assistant":"Done""#)
+        let .Some(input) = context.prepared_input else { assert false; return }
+        assert input.instruction_delivery == .Some("fallback_initial")
+        assert input.session_transition == .Some("started")
+        assert input.effective_model == .Some("confirmed-model")
+        assert input.instruction_refresh_reason.is_none() && context.sakti_tool_calls.len() == 1u64
+        let .Some(index) = ctx_read_worker_operations(mut db, "attempt", 1u32)? else { assert false; return }
+        assert index.operations.len() == 1u64 && index.operations[0].operation_id == "operation"
+        let .Some(after) = ctx_read_worker_operations(mut db, "attempt", 2u32)? else { assert false; return }
+        assert after.operations.is_empty()
+    }
+}

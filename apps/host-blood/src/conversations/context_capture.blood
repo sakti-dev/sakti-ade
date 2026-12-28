@@ -1,0 +1,390 @@
+namespace host_blood.conversations
+
+pub struct PreparedAcpInput {
+    pub operation: str,
+    pub selection: host_blood.agents.Configuration,
+    pub blocks: str,
+}
+
+pub fn prepare_acp_input(request: host_blood.agents.RunRequest) -> PreparedAcpInput {
+    PreparedAcpInput {
+        operation: request.request_id.clone(),
+        selection: request.effective_selection.configuration.clone(),
+        blocks: host_blood.harnesses.providers.vibe.prompt_blocks(request),
+    }
+}
+
+/// The managed Vibe adapter starts a fresh session and sends the entire
+/// prompt in ACP text blocks. Record the delivery only after start succeeds.
+pub fn record_started_acp_input(
+    path: str, purpose: str, input: PreparedAcpInput,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let captured_ms = host_blood.projects.onboarding.now_ms()
+    if input.selection.agent_id == host_blood.harnesses.providers.vibe.VIBE_AGENT_ID {
+        let saved = try record_fresh_vibe_input(path, purpose, input, captured_ms)
+        if saved is .Ok(true) { return }
+    }
+    record_prepared_input(path, input.operation, purpose, input.selection, input.blocks, captured_ms) ?? ()
+}
+
+priv fn record_fresh_vibe_input(
+    path: str, purpose: str, input: PreparedAcpInput, captured_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
+    defer bsqlite.Database.close(move db)
+    let installed = db.query("SELECT 1 FROM sqlite_schema
+        WHERE type='table' AND name='conversation_context_delivery'")?
+    if installed.is_empty() { return false }
+    // Explicit Vibe selections require a matching set_model response.
+    // The adapter does not resolve the provider's implicit default model.
+    let model = if input.selection.model is .Some(value) { bsqlite.OwnedVal.text(value) } else { bsqlite.OwnedVal.Null }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let changed = tx.exec_params("INSERT INTO conversation_context_inputs
+            (operation_id,purpose,captured_ms,selection,input,effective_model) VALUES (?,?,?,?,?,?)",
+            [bsqlite.OwnedVal.text(input.operation), bsqlite.OwnedVal.text(purpose),
+             bsqlite.OwnedVal.Int(captured_ms.to_i64()), bsqlite.OwnedVal.text(std.json.encode(input.selection)),
+             prepared_payload(input.blocks), model.clone()])?
+        if changed != 1i64 { fail bsqlite.Error.Usage }
+        let _ = tx.exec("INSERT INTO conversation_context_delivery
+            (input_ordinal,instruction_delivery,session_transition) VALUES(last_insert_rowid(),'fallback_initial','started')")?
+        true
+    })?
+}
+
+priv fn prepared_payload(input: str) -> bsqlite.OwnedVal {
+    if input.len() <= 1_572_866u64 { bsqlite.OwnedVal.text(input) } else { .Null }
+}
+
+/// Save the user-channel input for an operation without storing ACP framing,
+/// session identifiers, or freshly issued tool bindings.
+pub fn record_prepared_input(
+    path: str, operation: str, purpose: str, selection: host_blood.agents.Configuration,
+    input: str, captured_ms: u64,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO conversation_context_inputs
+         (operation_id,purpose,captured_ms,selection,input) VALUES (?,?,?,?,?)",
+        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(purpose),
+         bsqlite.OwnedVal.Int(captured_ms.to_i64()),
+         bsqlite.OwnedVal.text(std.json.encode(selection)), prepared_payload(input)],
+    )?
+}
+
+priv fn bounded_tool_payload(payload: str) -> bsqlite.OwnedVal {
+    if payload.len() > 32_768u64 { return .Null }
+    let value = std.json.decode<std.json.Value>(payload) ?? return .Null
+    bsqlite.OwnedVal.text(std.json.encode(value))
+}
+
+/// Attach a dispatched domain call to the most recent input for this
+/// operation. Refused discovery calls and uncaptured turns have no record.
+pub fn start_context_tool(
+    path: str, operation: str, tool: str, arguments: str,
+) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let inserted = db.exec_params(
+        "INSERT INTO conversation_context_tools (input_ordinal,tool,started_ms,arguments,status)
+         SELECT ordinal,?2,?3,?4,'running' FROM conversation_context_inputs
+         WHERE operation_id=?1 ORDER BY ordinal DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(tool),
+         bsqlite.OwnedVal.Int(host_blood.projects.onboarding.now_ms().to_i64()),
+         bounded_tool_payload(arguments)],
+    ) ?? return .None
+    if inserted != 1i64 { return .None }
+    let rows = db.query("SELECT last_insert_rowid()") ?? return .None
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    cell.as_i64()
+}
+
+pub fn finish_context_tool(
+    path: str, ordinal: i64, ok: bool, payload: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE conversation_context_tools SET ended_ms=max(started_ms,?2),status=?3,result=?4
+         WHERE ordinal=?1 AND status='running'",
+        [bsqlite.OwnedVal.Int(ordinal),
+         bsqlite.OwnedVal.Int(host_blood.projects.onboarding.now_ms().to_i64()),
+         bsqlite.OwnedVal.text(if ok { "completed" } else { "failed" }),
+         bounded_tool_payload(payload)],
+    ) ?? 0i64
+}
+
+// --- Raw adapter evidence ----------------------------------------------------
+
+priv const RAW_MAX_SEQ: i64 = 4096
+priv const RAW_PAYLOAD_LIMIT: u64 = 65_536
+
+priv fn raw_uuid(value: str) -> bool {
+    let parsed = std.Uuid.parse(value) ?? return false
+    std.Uuid.text(parsed) == value
+}
+
+priv fn raw_runtime(value: str) -> Option<str> {
+    match value {
+        "pi" => .Some("pi".clone()),
+        "codex" => .Some("codex".clone()),
+        "vibe" | "mistral-vibe" => .Some("mistral-vibe".clone()),
+        _ => .None,
+    }
+}
+
+priv fn raw_safe_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 128u64 { return false }
+    for scalar in value.chars() {
+        if scalar < 32u32 || scalar == 127u32 { return false }
+    }
+    true
+}
+
+priv fn raw_risky(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    let markers: Vec<str> = [
+        "authorization", "bearer ", "basic ", "token=", "token:", "token\"", "token'",
+        "password", "passwd", "api_key", "api-key", "apikey", "api key", "client_secret",
+        "clientsecret", "secret=", "secret:", "secret\"", "secret'", "cookie:", "cookie=",
+        "credential=", "sk-", "ghp_", "ghs_", "github_pat_", "glpat-", "aiza", "sk_live_",
+        "rk_live_", "xoxa-", "xoxs-", "xoxb-", "xoxp-", "akia", "asia", "eyj", "private_key",
+        "access_key", "refresh_token", "access_token", "auth_token", "client-secret",
+        "service_account", "set-cookie", "-----begin", "/.ssh/", "/.aws/", "file://",
+    ]
+    for marker in markers.view_of() {
+        if lower.contains(marker.clone()) { return true }
+    }
+    for token in std.text.split_whitespace(lower.clone()) {
+        if token.contains("://") && token.contains("@") { return true }
+    }
+    false
+}
+
+priv fn raw_payload(raw: str) -> (str, bool, bool) {
+    if raw.len() > RAW_PAYLOAD_LIMIT { return ("null".clone(), false, true) }
+    if raw.is_empty() { return ("null".clone(), false, false) }
+    let decoded = match try std.json.decode<std.json.Value>(raw.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return ("null".clone(), false, true),
+    }
+    let encoded = std.json.encode(decoded)
+    if encoded.len() > RAW_PAYLOAD_LIMIT { return ("null".clone(), false, true) }
+    if raw_risky(encoded.clone()) {
+        return ("null".clone(), true, false)
+    }
+    (encoded, false, false)
+}
+
+fn raw_event_json(
+    seq: i64, channel: str, direction: Option<str>, kind: str, label: str,
+    script_id: Option<str>, call_id: Option<str>, payload: str,
+    redacted: bool, truncated: bool,
+) -> str needs { std.sys.Clock } {
+    let dir = match direction {
+        .Some(value) => std.json.encode(value),
+        .None => "null".clone(),
+    }
+    let script = match script_id {
+        .Some(value) => std.json.encode(value),
+        .None => "null".clone(),
+    }
+    let call = match call_id {
+        .Some(value) => std.json.encode(value),
+        .None => "null".clone(),
+    }
+    let payload_json = if payload.is_empty() { "null".clone() } else { payload }
+    let redacted_json = if redacted { "true" } else { "false" }
+    let truncated_json = if truncated { "true" } else { "false" }
+    "{\"seq\":${seq},\"observed_ms\":${host_blood.projects.onboarding.now_ms()},\"channel\":${std.json.encode(channel)},\"direction\":${dir},\"kind\":${std.json.encode(kind)},\"label\":${std.json.encode(label)},\"script_id\":${script},\"call_id\":${call},\"payload\":${payload_json},\"redacted\":${redacted_json},\"truncated\":${truncated_json}}"
+}
+
+priv fn raw_gap_json(seq: i64, label: str) -> str needs { std.sys.Clock } {
+    "{\"seq\":${seq},\"observed_ms\":${host_blood.projects.onboarding.now_ms()},\"channel\":\"adapter\",\"direction\":null,\"kind\":\"capture_gap\",\"label\":${std.json.encode(label)},\"script_id\":null,\"call_id\":null,\"payload\":null,\"redacted\":false,\"truncated\":false}"
+}
+
+/// Open the durable raw evidence stream for one physical provider operation.
+/// Missing schemas or invalid identities leave capture disabled.
+pub fn open_raw_trace(path: str, operation: str, runtime: str) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    if !raw_uuid(operation.clone()) { return false }
+    let .Some(runtime_name) = raw_runtime(runtime) else { return false }
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return false
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(
+        "INSERT INTO context_raw_operations(operation_id,runtime,closed) VALUES(?1,?2,0)",
+        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(runtime_name)],
+    ) ?? return false
+    changed == 1i64
+}
+
+/// Append one sanitized raw event while preserving one contiguous sequence and
+/// the 4,096-event cap. Capacity loss records one gap and closes the stream.
+fn record_raw_event(
+    path: str, operation: str, channel: str, direction: Option<str>, kind: str,
+    label: str, script_id: Option<str>, call_id: Option<str>, raw_payload_json: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return
+    defer bsqlite.Database.close(move db)
+    let safe_label = if raw_safe_id(label.clone()) { label } else { "runtime event".clone() }
+    let safe_script: Option<str> = match script_id {
+        .Some(value) if raw_safe_id(value.clone()) => .Some(value.clone()),
+        _ => .None,
+    }
+    let safe_call: Option<str> = match call_id {
+        .Some(value) if raw_safe_id(value.clone()) => .Some(value.clone()),
+        _ => .None,
+    }
+    let (payload, redacted, truncated) = raw_payload(raw_payload_json)
+    let saved = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let state = tx.query_params(
+            "SELECT o.closed,coalesce((SELECT max(e.seq) FROM context_raw_events e
+                WHERE e.operation_id=o.operation_id),0)
+             FROM context_raw_operations o WHERE o.operation_id=?1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => return () }
+        if state.is_empty() { return () }
+        let closed = match state.cell(0u64, 0u64) {
+            .Some(cell) => cell.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let last = match state.cell(0u64, 1u64) {
+            .Some(cell) => cell.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        if closed != 0i64 { return () }
+        if last + 1i64 >= RAW_MAX_SEQ {
+            let gap = raw_gap_json(last + 1i64, "Observation interrupted or capacity reached".clone())
+            let _ = tx.exec_params(
+                "INSERT INTO context_raw_events(operation_id,seq,event) VALUES(?1,?2,?3)",
+                [bsqlite.OwnedVal.text(operation.clone()), bsqlite.OwnedVal.Int(last + 1i64),
+                 bsqlite.OwnedVal.text(gap)],
+            ) catch { _ => return () }
+            let _ = tx.exec_params(
+                "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?1",
+                [bsqlite.OwnedVal.text(operation.clone())],
+            ) catch { _ => return () }
+            return ()
+        }
+        let event = raw_event_json(
+            last + 1i64, channel, direction, kind, safe_label, safe_script, safe_call,
+            payload,
+            redacted, truncated,
+        )
+        let _ = tx.exec_params(
+            "INSERT INTO context_raw_events(operation_id,seq,event) VALUES(?1,?2,?3)",
+            [bsqlite.OwnedVal.text(operation.clone()), bsqlite.OwnedVal.Int(last + 1i64),
+             bsqlite.OwnedVal.text(event)],
+        ) catch { _ => return () }
+        if kind == "turn_end" {
+            let _ = tx.exec_params(
+                "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?1",
+                [bsqlite.OwnedVal.text(operation.clone())],
+            ) catch { _ => return () }
+        }
+    }) catch { _ => () }
+    let _ = saved
+}
+
+/// Record a raw prompt event for one operation.
+pub fn record_raw_prompt(
+    path: str, operation: str, label: str, payload_json: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    record_raw_event(
+        path, operation, "adapter", .Some("adapter_to_runtime".clone()), "prompt",
+        label, .None, .None, payload_json,
+    )
+}
+
+/// Record one provider runtime-to-host update.
+pub fn record_raw_update(
+    path: str, operation: str, kind: str, label: str, payload_json: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    record_raw_event(
+        path, operation, "adapter", .Some("runtime_to_adapter".clone()), kind,
+        label, .None, .None, payload_json,
+    )
+}
+
+/// Record one Host-to-runtime tool reply.
+pub fn record_raw_reply(
+    path: str, operation: str, call_id: Option<str>, label: str, payload_json: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    record_raw_event(
+        path, operation, "adapter", .Some("adapter_to_runtime".clone()), "tool_result",
+        label, .None, call_id, payload_json,
+    )
+}
+
+/// Terminally close a raw operation. A selected failure records an explicit
+/// interruption gap; a completed turn records one final `turn_end` event.
+pub fn close_raw_trace(path: str, operation: str, completed: bool, reason: str) -> () needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    if completed {
+        record_raw_event(
+            path, operation, "adapter", .Some("runtime_to_adapter".clone()), "turn_end",
+            "Provider turn completed", .None, .None, "{}".clone(),
+        )
+        return
+    }
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let state = tx.query_params(
+            "SELECT o.closed,coalesce((SELECT max(e.seq) FROM context_raw_events e
+                WHERE e.operation_id=o.operation_id),0)
+             FROM context_raw_operations o WHERE o.operation_id=?1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => return () }
+        if state.is_empty() { return () }
+        let closed = match state.cell(0u64, 0u64) {
+            .Some(cell) => cell.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let last = match state.cell(0u64, 1u64) {
+            .Some(cell) => cell.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        if closed != 0i64 || last >= RAW_MAX_SEQ { return () }
+        let gap = raw_gap_json(last + 1i64, reason)
+        let _ = tx.exec_params(
+            "INSERT INTO context_raw_events(operation_id,seq,event) VALUES(?1,?2,?3)",
+            [bsqlite.OwnedVal.text(operation.clone()), bsqlite.OwnedVal.Int(last + 1i64),
+             bsqlite.OwnedVal.text(gap)],
+        ) catch { _ => return () }
+        let _ = tx.exec_params(
+            "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => return () }
+    }) catch { _ => () }
+}
+
+/// Retire unfinished context records under the Host startup lock.
+/// An interrupted raw trace records a gap before closing its operation.
+pub fn recover_context_capture(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let tool_table = tx.query("SELECT 1 FROM sqlite_schema
+            WHERE type='table' AND name='conversation_context_tools'")?
+        if !tool_table.is_empty() {
+            let _ = tx.exec("UPDATE conversation_context_tools SET status='interrupted' WHERE status='running'")?
+        }
+        let raw_tables = tx.query("SELECT 1 FROM sqlite_schema
+            WHERE type='table' AND name IN ('context_raw_operations','context_raw_events')")?
+        if raw_tables.len() != 2u64 { return }
+        let _ = tx.exec("""
+            INSERT INTO context_raw_events(operation_id,seq,event)
+            SELECT o.operation_id,coalesce(max(e.seq),0)+1,
+             json_object('seq',coalesce(max(e.seq),0)+1,'observed_ms',max(1,unixepoch()*1000),
+             'channel','adapter','direction',NULL,'kind','capture_gap','label','Host interrupted capture',
+             'script_id',NULL,'call_id',NULL,'payload',NULL,'redacted',json('false'),'truncated',json('false'))
+            FROM context_raw_operations o LEFT JOIN context_raw_events e USING(operation_id)
+            WHERE o.closed=0 GROUP BY o.operation_id HAVING coalesce(max(e.seq),0)<4096;
+        """)?
+        let _ = tx.exec("UPDATE context_raw_operations SET closed=1 WHERE closed=0")?
+    })?
+}

@@ -32,6 +32,249 @@ priv struct SavedRevision {
 }
 
 /// Durable [[Store]] over the Host database.
+/// Retry the Mission's existing failed or interrupted Build preparation.
+///
+/// The exact request replay returns the durable Build projection without
+/// touching the row again; a reused request ID with another payload or Build
+/// fails. Every authority, state and operation-receipt check shares one
+/// immediate writer transaction.
+pub layer BuildRetries.Sqlite(db_path: str): BuildRetries needs { std.sys.Fs } {
+    fn retry(mission_id: str, request: RetryBuildRequest) -> RetryAccepted fails { RetryError } {
+        retry_build_db(db_path, mission_id, request) catch {
+            RetryError.InvalidRequest => fail .InvalidRequest,
+            RetryError.MissionNotFound => fail .MissionNotFound,
+            RetryError.BuildNotFound => fail .BuildNotFound,
+            RetryError.RequestIdConflict => fail .RequestIdConflict,
+            RetryError.ApprovalConflict => fail .ApprovalConflict,
+            RetryError.BuildInProgress => fail .BuildInProgress,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct RetrySavedProject {
+    pub base_branch: str = "",
+}
+
+priv fn retry_build_db(
+    path: str, mission_id: str, request: RetryBuildRequest,
+) -> RetryAccepted needs { std.sys.Fs } fails { bsqlite.Error, RetryError } {
+    if !host_blood.missions.specify.valid_uuid(mission_id.clone())
+        || !host_blood.missions.specify.valid_uuid(request.request_id.clone())
+        || !host_blood.missions.specify.valid_uuid(request.expected_build_id.clone())
+    {
+        fail RetryError.InvalidRequest
+    }
+    let payload = std.json.encode(request.clone())
+    let exists = match try std.sys.Fs.exists(path.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail RetryError.StoreUnavailable,
+    }
+    if !exists { fail RetryError.StoreUnavailable }
+    let db = bsqlite.Database.open_rw(path) catch { _ => fail RetryError.StoreUnavailable }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> RetryAccepted {
+        let replay = tx.query_params(
+            "SELECT b.mission_id,o.kind,o.payload,o.build_id
+             FROM build_operations o JOIN build_authorizations b ON b.build_id=o.build_id
+             WHERE o.request_id=?",
+            [bsqlite.OwnedVal.text(request.request_id.clone())],
+        )?
+        if !replay.is_empty() {
+            let saved_mission = retry_text_cell(replay, 0, 0)?
+            let kind = retry_text_cell(replay, 0, 1)?
+            let saved_payload = retry_text_cell(replay, 0, 2)?
+            let saved_build = retry_text_cell(replay, 0, 3)?
+            if saved_mission != mission_id || kind != "retry" || saved_payload != payload {
+                fail RetryError.RequestIdConflict
+            }
+            let .Some(preparation) = retry_preparation_tx(mut tx, saved_build)? else {
+                fail RetryError.BuildNotFound
+            }
+            return RetryAccepted { preparation: preparation, replayed: true }
+        }
+        let mission_rows = tx.query_params(
+            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if mission_rows.is_empty() {
+            fail RetryError.MissionNotFound
+        }
+        let current_rows = tx.query_params(
+            "SELECT build_id,state FROM build_authorizations WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if current_rows.is_empty() {
+            fail RetryError.BuildNotFound
+        }
+        let build_id = retry_text_cell(current_rows, 0, 0)?
+        let state = retry_text_cell(current_rows, 0, 1)?
+        if build_id != request.expected_build_id {
+            fail RetryError.ApprovalConflict
+        }
+        if state != "failed" && state != "interrupted" {
+            fail RetryError.BuildInProgress
+        }
+        let reset = tx.exec_params(
+            "UPDATE build_authorizations SET state='preparing',error=NULL
+             WHERE build_id=? AND state IN ('failed','interrupted')",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if reset != 1 {
+            fail RetryError.BuildInProgress
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text("retry"),
+                bsqlite.OwnedVal.text(payload.clone()),
+            ],
+        )?
+        let .Some(preparation) = retry_preparation_tx(mut tx, build_id)? else {
+            fail RetryError.BuildNotFound
+        }
+        RetryAccepted { preparation: preparation, replayed: false }
+    })?
+}
+
+priv fn retry_preparation_tx(
+    mut tx: bsqlite.Database,
+    build_id: str,
+) -> Option<BuildPreparation> needs { std.sys.Fs } fails { bsqlite.Error, RetryError } {
+    let rows = tx.query_params(
+        "SELECT build_id,mission_id,revision,state,error FROM build_authorizations WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    if rows.is_empty() { return .None }
+    let saved_build = retry_text_cell(rows, 0, 0)?
+    let mission_id = retry_text_cell(rows, 0, 1)?
+    let revision = retry_u64_cell(rows, 0, 2)?
+    let state = retry_text_cell(rows, 0, 3)?
+    let error_code = retry_optional_text_cell(rows, 0, 4)
+    let projects: Vec<BuildPreparationWorktree> = []
+    if retry_table_exists(mut tx, "build_members")? {
+        let members = tx.query_params(
+            "SELECT project_id,base_branch,base_commit,branch,path,state,error
+             FROM build_members WHERE build_id=? ORDER BY project_id",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        for index in 0..members.len() {
+            projects.push(BuildPreparationWorktree {
+                project_id: retry_text_cell(members, index, 0)?,
+                base_branch: retry_text_cell(members, index, 1)?,
+                base_commit: retry_text_cell(members, index, 2)?,
+                branch: retry_text_cell(members, index, 3)?,
+                path: retry_optional_text_cell(members, index, 4),
+                status: retry_text_cell(members, index, 5)?,
+                error_code: retry_optional_text_cell(members, index, 6),
+            })
+        }
+    }
+    if projects.is_empty() && retry_table_exists(mut tx, "build_admissions")? {
+        let members = tx.query_params(
+            "SELECT project_id,base_commit FROM build_admissions WHERE build_id=? ORDER BY project_id",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        for index in 0..members.len() {
+            let project_id = retry_text_cell(members, index, 0)?
+            let base_commit = retry_text_cell(members, index, 1)?
+            let base_branch = retry_project_branch(mut tx, mission_id.clone(), project_id.clone())?
+            projects.push(BuildPreparationWorktree {
+                project_id: project_id.clone(),
+                base_branch: base_branch,
+                base_commit: base_commit,
+                branch: "sakti/m/${mission_id}/${project_id}",
+                path: .None,
+                status: retry_member_state(state.clone()),
+                error_code: error_code.clone(),
+            })
+        }
+    }
+    if projects.is_empty() && retry_table_exists(mut tx, "blood_multi_pins")? {
+        let members = tx.query_params(
+            "SELECT project_id,target_branch,base_commit FROM blood_multi_pins
+             WHERE build_id=? ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        for index in 0..members.len() {
+            let project_id = retry_text_cell(members, index, 0)?
+            projects.push(BuildPreparationWorktree {
+                project_id: project_id.clone(),
+                base_branch: retry_text_cell(members, index, 1)?,
+                base_commit: retry_text_cell(members, index, 2)?,
+                branch: "sakti/m/${mission_id}/${project_id}",
+                path: .None,
+                status: retry_member_state(state.clone()),
+                error_code: error_code.clone(),
+            })
+        }
+    }
+    return .Some(BuildPreparation {
+        build_id: saved_build,
+        mission_id: mission_id,
+        specification_revision: revision,
+        status: state,
+        projects: projects,
+        error_code: error_code,
+    })
+}
+
+priv fn retry_project_branch(
+    mut tx: bsqlite.Database, mission_id: str, project_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, RetryError } {
+    let rows = tx.query_params(
+        "SELECT project_json FROM mission_members WHERE mission_id=? AND project_id=? LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(project_id),
+        ],
+    )?
+    if rows.is_empty() { return "" }
+    let raw = retry_text_cell(rows, 0, 0)?
+    match try std.json.decode<RetrySavedProject>(raw) {
+        .Ok(saved) => saved.base_branch,
+        .Err(_) => "",
+    }
+}
+
+priv fn retry_member_state(state: str) -> str {
+    if state == "ready" { return "ready" }
+    if state == "failed" || state == "interrupted" || state == "needs_attention" { return "failed" }
+    "pending"
+}
+
+priv fn retry_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    (cell.as_i64() ?? 0) > 0
+}
+
+priv fn retry_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { RetryError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail RetryError.StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail RetryError.StoreUnavailable }
+    text.clone()
+}
+
+priv fn retry_optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn retry_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { RetryError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail RetryError.StoreUnavailable }
+    let .Some(value) = cell.as_i64() else { fail RetryError.StoreUnavailable }
+    if value < 0 { fail RetryError.StoreUnavailable }
+    value.to_u64()
+}
+
 pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     fn admission(mission_id: str, request: Request) -> Admission fails { Error } {
         store_admission(db_path, mission_id, request) catch {
@@ -71,12 +314,12 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process,
 
 // --- Admission --------------------------------------------------------------
 
-priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     if !valid_request(request) {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> Admission {
         let payload = std.json.encode(request.clone())
@@ -130,7 +373,7 @@ priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: 
         PreviewError.SingleProjectRequired => fail Error.SingleProjectRequired,
         _ => fail Error.StoreUnavailable,
     }
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Authorization {
         let payload = std.json.encode(request.clone())
@@ -219,9 +462,9 @@ priv fn owned_optional(value: Option<str>) -> bsqlite.OwnedVal {
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> Option<Authorization> {
         read_authorization(mut tx, mission_id)?
@@ -230,9 +473,9 @@ priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs
 
 /// Pick the oldest Blood authorization whose slice can still be claimed.
 /// The admission row distinguishes it from authorizations owned by the Rust runner.
-pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs } fails { Error } {
+pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
     let installed = db.query(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='slice_generations'",

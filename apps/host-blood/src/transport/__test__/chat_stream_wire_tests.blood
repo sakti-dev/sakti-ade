@@ -1,0 +1,42 @@
+namespace host_blood
+
+test "Verify and subagent chat streams resume from their own durable cursors" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("chat-stream-replay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "stream.sqlite3")
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE chat_stream_events (
+            scope TEXT, conversation TEXT, seq INTEGER, last_seq INTEGER, envelope TEXT
+        )")?
+        for scope in ["verify", "subagent"] {
+            for seq in [1u64, 2u64] {
+                let frame = host_blood.conversations.Activity {
+                    seq: seq, scope: scope.clone(), id: "shared-id", turn_id: "turn",
+                    ts_ms: seq, event: .TurnStarted,
+                }
+                let _ = db.exec_params(
+                    "INSERT INTO chat_stream_events VALUES (?, 'shared-id', ?, ?, ?)",
+                    [bsqlite.OwnedVal.text(scope.clone()), bsqlite.OwnedVal.Int(seq.to_i64()),
+                     bsqlite.OwnedVal.Int(seq.to_i64()), bsqlite.OwnedVal.text(std.json.encode(frame))],
+                )?
+            }
+            let subscription = host_blood.conversations.Subscription {
+                type: "subscribe", scope: scope.clone(), id: "shared-id", after_seq: 1u64,
+            }
+            let .Event(frame) = chat_stream_poll(path.clone(), subscription.clone(), 1u64) else {
+                assert false
+                return
+            }
+            assert frame.seq == 2u64
+            assert frame.scope == scope
+            assert chat_stream_poll(path.clone(), subscription.clone(), 2u64) is .Idle
+            let .Resync(head) = chat_stream_poll(path.clone(), subscription, 3u64) else {
+                assert false
+                return
+            }
+            assert head == 2u64
+        }
+    }
+}

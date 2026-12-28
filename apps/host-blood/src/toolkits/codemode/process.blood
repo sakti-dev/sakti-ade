@@ -31,6 +31,7 @@ pub fn execute_process_with_store(
     let role = match kind {
         .Plan => SubagentDocumentRole.Captain,
         .Specify => SubagentDocumentRole.Leader,
+        .Onboarding => SubagentDocumentRole.Onboarding,
         _ => SubagentDocumentRole.Legacy,
     }
     execute_inner(program, script, .Some(snapshot.clone()), role)?
@@ -62,6 +63,7 @@ priv fn exchange(
     ToolDispatcher, Cancellation, std.sys.Clock,
 } fails { RuntimeError } {
     let budget = deadline_in(script.timeout_ms)
+    let line_count = script.code.lines().len()
     let code = std.json.encode(script.code)
     let catalog = catalog_of(script.tools.clone()) ?? fail RuntimeError.InvalidFrame
     let tool_names = catalog.tools.clone()
@@ -97,22 +99,26 @@ priv fn exchange(
         if bytes[bytes.len() - 1] != 10u8 { continue }
         let text = std.text.from_utf8_slice(bytes) ?? fail RuntimeError.InvalidFrame
         match parse_helper_frame(text.trim())? {
-            .Finished { status, result_json, store_delta } => {
+            .Finished { status, result_json, store_delta, console_output, error_line } => {
                 if status is .TimedOut { fail .TimedOut }
                 let completed: bool = status is .Completed
                 let published: Option<StoreDelta> = if completed { store_delta } else { .None }
                 return StatefulOutcome {
-                    outcome: Outcome { ok: completed, result_json: result_json },
+                    outcome: Outcome {
+                        ok: completed, result_json: result_json,
+                        console_output: console_output, error_line: error_line,
+                    },
                     status: status,
                     store_delta: published,
                 }
             },
-            .ToolCall { call_id, name, args_json } => {
+            .ToolCall { call_id, name, args_json, source_line } => {
                 let ordinal = calls.spend() ?? fail RuntimeError.InvalidFrame
                 if call_id != 1u64 || !tool_names.contains(name) { fail .InvalidFrame }
+                if source_line is .Some(line) && line.to_u64() > line_count { fail .InvalidFrame }
                 // The helper reuses its wire ID for serial calls. Dispatchers
                 // receive the Host-assigned ordinal within this script run.
-                let reply = invoke_granted(catalog, script.scope, role, ToolCall { call_id: ordinal, name, args_json })
+                let reply = invoke_granted(catalog, script.scope, role, ToolCall { call_id: ordinal, name, args_json, source_line })
                 if budget.expired() { fail .TimedOut }
                 send_frame(mut child, tool_result_frame(call_id, reply))?
                 pending.clear()
@@ -132,6 +138,29 @@ priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocument
         for tool in leader.view_of() { declared.push(tool.clone()) }
         let verify = verify_documents()
         for tool in verify.view_of() { declared.push(tool.clone()) }
+        if role is .Captain {
+            declared.push(ToolDeclaration {
+                name: "project.register", r#namespace: .Some("project"),
+                summary: "Register an existing checkout at its exact local root.",
+                input_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+            })
+            declared.push(ToolDeclaration {
+                name: "project.init", r#namespace: .Some("project"),
+                summary: "Prepare a Project initialization for human confirmation.",
+                input_schema: r#"{"type":"object","properties":{"destination":{"type":"string"},"name":{"type":"string"},"default_branch":{"type":"string"}},"required":["destination","name"],"additionalProperties":false}"#,
+            })
+            declared.push(ToolDeclaration {
+                name: "project.clone", r#namespace: .Some("project"),
+                summary: "Prepare a Project clone for human confirmation.",
+                input_schema: r#"{"type":"object","properties":{"destination":{"type":"string"},"url":{"type":"string"}},"required":["destination","url"],"additionalProperties":false}"#,
+            })
+            declared.push(ToolDeclaration {
+                name: "mission.propose", r#namespace: .Some("mission"),
+                summary: "Stage one Mission proposal for human approval after the Captain turn completes.",
+                input_schema: r#"{"type":"object","properties":{"brief":{"type":"object","properties":{"title":{"type":"string"},"objective":{"type":"string"},"constraints":{"type":"array","items":{"type":"string"}},"acceptance_criteria":{"type":"array","items":{"type":"string"}},"exploration_ids":{"type":"array","items":{"type":"string"}},"explore_worker_ids":{"type":"array","items":{"type":"string"}}},"required":["title","objective","constraints","acceptance_criteria","exploration_ids"],"additionalProperties":false},"projects":{"type":"array","items":{"type":"object","properties":{"project_id":{"type":"string"},"base_branch":{"type":"string"}},"required":["project_id","base_branch"],"additionalProperties":false}},"leader_selection":{"type":["object","null"]}},"required":["brief","projects"],"additionalProperties":false}"#,
+                omit_project_for_single_project: false,
+            })
+        }
         let matches = search(catalog, declared.view_of(), query) ?? return invalid
         let names: Vec<str> = []
         for tool in matches.view_of() { names.push(tool.name.clone()) }
@@ -148,7 +177,7 @@ priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocument
             _ => return invalid,
         }
         return ToolDispatcher.invoke(scope, ToolCall {
-            call_id: call.call_id, name: target.name, args_json: target.arguments_json,
+            call_id: call.call_id, name: target.name, args_json: target.arguments_json, source_line: call.source_line,
         })
     }
     ToolDispatcher.invoke(scope, call)

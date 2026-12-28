@@ -112,6 +112,8 @@ priv struct WireSession {
     pub changes: Option<WireChangeSet> = .None,
     @std.Json(omit_empty)
     pub proposal: Option<WireProposal> = .None,
+    @std.Json(omit_empty)
+    pub dirty_checkout: Option<Vec<str>> = .None,
 }
 
 @derive(std.Json)
@@ -312,9 +314,23 @@ priv fn mission_session(mission_id: str) -> str needs { host_blood.projects.onbo
     let saved = host_blood.projects.onboarding.MissionStore.review(mission_id) catch {
         error => return mission_store_error(error),
     }
+    let wire = project_session(view, saved)
+    let draft = host_blood.projects.onboarding.MissionStore.draft(mission_id) catch {
+        error => return mission_store_error(error),
+    }
+    if draft is .Some(value) {
+        wire.notice = value.dirty_notice.clone()
+        if value.dirty_proposal is .Some(proposal) && wire.state != "running" {
+            wire.dirty_checkout = .Some(proposal.changes.entries.clone())
+            wire.proposal = .Some(WireProposal {
+                id: proposal.id.clone(), confirmed: false, paths: proposal.changes.entries.clone(),
+                summary: "Commit the listed changes in your main checkout with message: ${proposal.message}",
+            })
+        }
+    }
     iroh_reply(200, WireSessionReply {
         mission_id: view.session.mission_id.clone(),
-        session: project_session(view, saved),
+        session: wire,
     })
 }
 
@@ -448,7 +464,7 @@ priv fn mission_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs
     iroh_reply(200, found)
 }
 
-priv fn mission_git_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn mission_git_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.projects.onboarding.MissionStore.Sqlite(path), host_blood.projects.SqliteStore(path) } {
         mission_git(route)
@@ -476,7 +492,7 @@ priv fn onboarding_error(error: host_blood.projects.onboarding.Error) -> str {
     }
 }
 
-priv fn onboarding_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn onboarding_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
     let parts = route.path.split("/")
     if parts.len() != 5 || parts[1] != "v1" || parts[4] != "onboarding" { return iroh_error(404, "unknown_request") }
@@ -501,10 +517,51 @@ priv fn onboarding_request(route: IrohRoute, text: str) -> str needs { std.sys.E
         if project_route && input.body.action == "prepare" && (std.sys.Env.var("SAKTI_BLOOD_DATA_DIR").is_some()) {
             return managed_prepare(id, configured, input.body.permission_mode)
         }
+        if input.body.action == "confirm" || input.body.action == "reject" {
+            let mission = if project_route {
+                let existing = host_blood.projects.onboarding.load_for_project(id) catch {
+                    error => return onboarding_error(error),
+                }
+                let .Some(session) = existing else { return iroh_error(409, "stale_proposal") }
+                session.mission_id.clone()
+            } else {
+                id.clone()
+            }
+            let handled = onboarding_dirty_action(path, mission, input.body) catch {
+                error => return onboarding_error(error),
+            }
+            if handled is .Some(reply) { return reply }
+        }
         onboarding_action(path, id, project_route, configured, input.body) catch {
             error => onboarding_error(error),
         }
     }
+}
+
+@derive(std.Json)
+priv struct DirtyCommitReply {
+    pub mission_id: str,
+    pub status: str,
+}
+
+priv fn onboarding_dirty_action(path: str, mission: str, input: OnboardingAction) -> Option<str> needs {
+    host_blood.projects.onboarding.MissionStore, host_blood.projects.CheckoutResolver,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc,
+} fails { host_blood.projects.onboarding.Error } {
+    let proposal_id = input.proposal_id ?? fail .InvalidRequest
+    let draft = host_blood.projects.onboarding.MissionStore.draft(mission)?
+    if input.action == "reject" {
+        host_blood.projects.onboarding.reject_dirty_commit(path, mission, proposal_id)?
+        return .Some(iroh_reply(200, DirtyCommitReply { mission_id: mission.clone(), status: "rejected" }))
+    }
+    let .Some(value) = draft else { return .None }
+    let pending = value.dirty_proposal is .Some(proposal) && proposal.id == proposal_id
+    if !pending && value.confirmed_dirty_id != .Some(proposal_id.clone()) { return .None }
+    let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? fail .StoreUnavailable
+    provide { host_blood.projects.onboarding.DraftRoot.Configured(root) } {
+        host_blood.projects.onboarding.confirm_dirty_commit(path, mission, proposal_id)?
+    }
+    .Some(iroh_reply(200, DirtyCommitReply { mission_id: mission.clone(), status: "confirmed" }))
 }
 
 priv fn onboarding_action(path: str, id: str, project_route: bool, configured: Option<host_blood.agents.Selection>, input: OnboardingAction) -> str needs {
@@ -688,20 +745,46 @@ priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>
     project_session_reply(id)
 }
 
+priv fn onboarding_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let tools: Vec<str> = [
+        "onboarding.ready", "onboarding.main_status", "onboarding.commit_existing_changes",
+        "read_skill", "skill.read", "skill.list",
+        "provider.list", "subagent.run", "bash",
+    ]
+    for name in host_blood.projects.onboarding.onboarding_workspace_tools() {
+        tools.push(name.clone())
+    }
+    for name in host_blood.toolkits.workspace.git_tool_names() {
+        tools.push(name.clone())
+    }
+    if host_blood.toolkits.codemode.scanner_from_env().is_some() {
+        for name in host_blood.toolkits.codemode.model_tool_names() {
+            tools.push(name.clone())
+        }
+    }
+    if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
+    tools
+}
+
 priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode.RunScope, code: str) -> bool needs {
-    host_blood.projects.onboarding.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
 } {
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return false
-    let tools: Vec<str> = ["onboarding.ready", "read_skill"]
-    for name in host_blood.projects.onboarding.onboarding_workspace_read_tools() {
-        tools.push(name.clone())
-    }
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+    let timeout_ms = 2000u64
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path),
         host_blood.projects.SqliteStore(path),
-        host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
+        host_blood.projects.onboarding.DraftRoot.Configured(root.clone()), host_blood.projects.onboarding.Worktree.Host,
         host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+        host_blood.projects.onboarding.OnboardingGitAccess,
+        host_blood.projects.onboarding.OnboardingCodeDbAccess,
+        host_blood.toolkits.workspace.GitEvidence.Host,
+        host_blood.toolkits.codemode.CodeDbBackend.Pinned(root),
+        host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host,
         host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
@@ -710,28 +793,38 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
         host_blood.skills.SkillInstall.Sqlite(path),
-        host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.DurableRuntime(helper, path, .Onboarding)
+        host_blood.toolkits.codemode.NoCancellation,
     } {
-        let out = host_blood.toolkits.codemode.Runtime.execute(host_blood.toolkits.codemode.Script {
-            scope: scope.clone(),
-            code: code.clone(), tools: tools.clone(), timeout_ms: 2000,
-        }) ?? return false
-        out.ok
+        provide {
+            OnboardingSubagentTools(path, root, helper, program, cwd, host_blood.toolkits.codemode.deadline_in(timeout_ms)),
+            OnboardingRuntime(helper, path),
+        } {
+            let out = host_blood.toolkits.codemode.Runtime.execute(host_blood.toolkits.codemode.Script {
+                scope: scope.clone(), code: code.clone(), tools: onboarding_tools(), timeout_ms,
+            }) ?? return false
+            out.ok
+        }
     }
 }
 
 priv fn onboarding_call_reply(
     path: str, root: str, helper: str, transport: host_blood.agents.TurnTransport,
     grant: host_blood.toolkits.codemode.TurnGrant, move ledger: host_blood.agents.Ledger, frame: str,
+    program: str, cwd: str,
 ) -> host_blood.agents.Answered needs {
-    host_blood.projects.onboarding.Store, std.sys.Env, std.sys.Fs, std.sys.Process,
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path),
         host_blood.projects.SqliteStore(path),
-        host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
+        host_blood.projects.onboarding.DraftRoot.Configured(root.clone()), host_blood.projects.onboarding.Worktree.Host,
         host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+        host_blood.projects.onboarding.OnboardingGitAccess,
+        host_blood.projects.onboarding.OnboardingCodeDbAccess,
+        host_blood.toolkits.workspace.GitEvidence.Host,
+        host_blood.toolkits.codemode.CodeDbBackend.Pinned(root),
+        host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host,
         host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
@@ -741,9 +834,13 @@ priv fn onboarding_call_reply(
         host_blood.skills.PackageSource.Fixture("".clone()),
         host_blood.skills.SkillInstall.Sqlite(path),
         host_blood.projects.onboarding.ActiveTurn,
-        RoleWebFetchRuntime(helper, path, .Onboarding), host_blood.agents.Granted,
     } {
-        host_blood.agents.answer(transport, grant, move ledger, frame, host_blood.plan.now_ms())
+        provide {
+            OnboardingSubagentTools(path, root, helper, program, cwd, host_blood.toolkits.codemode.deadline_in(grant.timeout_ms)),
+            OnboardingRuntime(helper, path), host_blood.agents.Granted,
+        } {
+            host_blood.agents.answer(transport, grant, move ledger, frame, host_blood.plan.now_ms())
+        }
     }
 }
 
@@ -764,7 +861,10 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
         let .Some((mission, attempt)) = next else { return 0 }
         let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
         let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-        provide { host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd) } {
+        provide {
+            host_blood.harnesses.providers.vibe.Vibe(program.clone(), ["acp"], cwd.clone()),
+            host_blood.agents.Catalog.ManagedVibe(program.clone(), cwd.clone()),
+        } {
             let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? ""
             let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
             let binding: Option<str> = if helper.is_empty() || root.is_empty() {
@@ -774,12 +874,19 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
             }
             let started = host_blood.projects.onboarding.begin_bound(mission, attempt, binding.clone()) ?? return -1
             let .Running(run) = started else { return 1 }
-            let scope = host_blood.toolkits.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
-            let tools: Vec<str> = ["onboarding.ready", "read_skill"]
-            for name in host_blood.projects.onboarding.onboarding_workspace_read_tools() {
-                tools.push(name.clone())
+            host_blood.conversations.record_started_acp_input(path, "onboarding", run.prepared_input)
+            let tracing = host_blood.conversations.open_raw_trace(path, attempt.clone(), "vibe")
+            let raw_completed = false
+            defer {
+                if tracing && !raw_completed {
+                    host_blood.conversations.close_raw_trace(path, attempt.clone(), false, "Provider turn interrupted")
+                }
             }
-            if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
+            if tracing {
+                host_blood.conversations.record_raw_prompt(path, attempt.clone(), "onboarding", "{\"mission\":${std.json.encode(mission.clone())}}")
+            }
+            let scope = host_blood.toolkits.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
+            let tools = onboarding_tools()
             let ledger = host_blood.agents.empty_ledger()
             let start = std.sys.Clock.now()
             loop {
@@ -790,9 +897,18 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
                 }
                 match host_blood.projects.onboarding.pump_bound(mut run, 100, binding.is_some()) {
                     .Unavailable => return -1,
-                    .Finished(_) => return 1,
+                    .Finished(_) => {
+                        if tracing {
+                            raw_completed = true
+                            host_blood.conversations.close_raw_trace(path, attempt.clone(), true, "Provider turn completed")
+                        }
+                        return 1
+                    },
                     .ProviderCall { session_id, frame } => {
                         let .Some(token) = binding.clone() else { return -1 }
+                        if tracing {
+                            host_blood.conversations.record_raw_update(path, attempt.clone(), "provider_call", "session/request", frame.clone())
+                        }
                         if !host_blood.projects.onboarding.turn_is_active(scope) {
                             let _ = try host_blood.agents.Adapter.close(run.adapter_run_id)
                             return 1
@@ -809,14 +925,19 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
                         }
                         let grant = host_blood.toolkits.codemode.TurnGrant {
                             scope: scope.clone(), tools: tools.clone(),
-                            timeout_ms: (30000000000u64 - elapsed) / 1000000u64, shell_allowed: false,
+                            timeout_ms: (30000000000u64 - elapsed) / 1000000u64, shell_allowed: true,
                         }
-                        let answered = onboarding_call_reply(path, root, helper, transport, grant, move ledger, frame)
+                        let answered = onboarding_call_reply(path, root, helper, transport, grant, move ledger, frame, program, cwd)
                         ledger = answered.ledger
-                        if !answered.frame.is_empty() && (try host_blood.agents.AcpReply.reply(run.adapter_run_id, answered.frame)).is_err() {
-                            let result = host_blood.projects.onboarding.finish_step(run, .Failed, .Some("harness_failed"))
-                            if result is .Unavailable { return -1 }
-                            return 1
+                        if !answered.frame.is_empty() {
+                            if tracing {
+                                host_blood.conversations.record_raw_reply(path, attempt.clone(), .None, "session/response", answered.frame.clone())
+                            }
+                            if (try host_blood.agents.AcpReply.reply(run.adapter_run_id, answered.frame)).is_err() {
+                                let result = host_blood.projects.onboarding.finish_step(run, .Failed, .Some("harness_failed"))
+                                if result is .Unavailable { return -1 }
+                                return 1
+                            }
                         }
                     },
                     .CodeMode(code) => {

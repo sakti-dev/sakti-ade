@@ -441,6 +441,7 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
     defer std.sync.Shared.release_mutex(move state)
     let verdict = provide {
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
         SrAdapter(cell),
         host_blood.agents.Granted,
         SrRuntime,
@@ -484,6 +485,7 @@ test "single verify codedb: tool turn advertises scan-only grant without CodeDB"
     defer std.sync.Shared.release_mutex(move state)
     let verdict = provide {
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
         SrAdapter(cell),
         host_blood.agents.Granted,
         SrRuntime,
@@ -524,6 +526,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
     defer std.sync.Shared.release_mutex(move state)
     provide {
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
         SrAdapter(oversized),
         host_blood.agents.Granted,
         SrRuntime,
@@ -537,6 +540,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
     defer std.sync.Shared.release_mutex(move broken)
     provide {
         std.sys.Clock.Fixed,
+        std.sys.MemFs,
         SrAdapter(broken),
         host_blood.agents.Granted,
         SrRuntime,

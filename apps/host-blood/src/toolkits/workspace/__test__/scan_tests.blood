@@ -1,5 +1,47 @@
 namespace host_blood.toolkits.workspace
 
+test "external Explore scans stay inside the grant and skip protected entries and symlinks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("external-explore-scan")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.resolve(temp.path())?
+        let granted = std.path.join(root, "granted")
+        std.sys.Fs.make_dir_all(granted)?
+        let visible = std.path.join(granted, "notes.txt")
+        let protected = std.path.join(granted, "private.txt")
+        let outside = std.path.join(root, "other.txt")
+        let escape = std.path.join(granted, "escape.txt")
+        std.sys.write_text(visible, "needle visible\n")?
+        std.sys.write_text(protected, "needle private\n")?
+        std.sys.write_text(outside, "needle outside\n")?
+        std.os.symlink(outside, escape)?
+        let scope = ExternalScanScope { roots: [granted.clone()], protected_paths: [protected.clone()] }
+        let read = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64, name: "read", args_json: "{\"path\":${std.json.encode(visible)}}",
+        }
+        assert (external_scan_call(scope, read)? ?? "").contains("needle visible")
+        for path in [protected.clone(), outside.clone(), escape.clone()] {
+            let refused = read.clone()
+            refused.args_json = "{\"path\":${std.json.encode(path)}}"
+            assert (try external_scan_call(scope, refused)) is .Err(.Forbidden)
+        }
+        let directory = read.clone()
+        let path_json = std.json.encode(granted)
+        directory.name = "ls"
+        directory.args_json = "{\"path\":$path_json}"
+        let listed = external_scan_call(scope, directory)? ?? ""
+        assert listed.contains("notes.txt") && !listed.contains("private.txt") && !listed.contains("escape.txt")
+        directory.name = "find"
+        directory.args_json = "{\"path\":$path_json,\"pattern\":\"*.txt\"}"
+        let found = external_scan_call(scope, directory)? ?? ""
+        assert found.contains("notes.txt") && !found.contains("private.txt") && !found.contains("escape.txt")
+        directory.name = "grep"
+        directory.args_json = "{\"path\":$path_json,\"pattern\":\"needle\"}"
+        let matches = external_scan_call(scope, directory)? ?? ""
+        assert matches.contains("needle visible") && !matches.contains("needle private") && !matches.contains("needle outside")
+    }
+}
+
 test "scan: line splitting preserves a carriage return without a newline" {
     assert scan_split_lines("first\r\nlast\r") == ["first", "last\r"]
 }

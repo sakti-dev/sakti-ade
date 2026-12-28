@@ -125,7 +125,7 @@ priv fn ca_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sy
     let _ = std.sys.Process.run(cmd)?
 }
 
-priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process } fails {
+priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails {
     bsqlite.Error,
     std.sys.IoError,
     std.sys.Nonzero,
@@ -252,6 +252,12 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
         let path = dir.join("host.sqlite3")?
         let repo = dir.join("repo")?
         let _ = ca_fixture(path, repo.clone())?
+        let schemas = ER_SCHEMA.split("CREATE TABLE subagent_runs")
+        ca_exec(path, "CREATE TABLE subagent_runs${schemas[1]}")?
+        let mounts = "[{\"project_id\":\"${CA_PROJECT}\"}]"
+        er_seed_run(path, ER_WORKER_1, ER_ATTEMPT_1, mounts, "Original Explore evidence", "", "completed", "completed", 0, "{}")?
+        let input = ca_input("Canonical approval")
+        input.brief.explore_worker_ids = [ER_WORKER_1]
         let proposal = provide {
             host_blood.plan.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
@@ -259,10 +265,13 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
             host_blood.agents.Profiles.Sqlite(path),
             ProposalDrafts.Sqlite(path),
         } {
-            ca_create(path, ca_input("Canonical approval"))?
+            ca_create(path, input)?
         }
         let proposal_id = proposal.proposal_id.clone()
         let base = proposal.projects[0].base_commit.clone()
+        // A later report becomes the current attempt before approval. The
+        // immutable proposal revision still owns the earlier reviewed report.
+        er_seed_run(path, ER_WORKER_1, ER_ATTEMPT_2, mounts, "Later Explore evidence", "", "completed", "completed", 0, "{}")?
 
         let request = ca_request(1, .Some(.AcceptEdits))
         let first = provide {
@@ -272,6 +281,19 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
             host_blood.agents.Profiles.Sqlite(path),
             CanonicalApproval.Sqlite(path),
         } {
+            ca_exec(path, "DELETE FROM proposal_explore_reports")?
+            match try CanonicalApproval.approve(proposal_id.clone(), request.clone()) {
+                .Err(CanonicalApprovalError.ExploreReportUnavailable) => (),
+                _ => assert false,
+            }
+            assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 0
+            assert ca_count(path, "SELECT count(*) FROM mission_members")? == 0
+            assert ca_count(path, "SELECT count(*) FROM mission_permission_modes")? == 0
+            assert ca_count(path, "SELECT count(*) FROM mission_attempts")? == 0
+            assert ca_count(path, "SELECT count(*) FROM mission_revisions")? == 1
+            ca_exec_params(path, "INSERT INTO proposal_explore_reports VALUES(?1,1,?2,?3)", [
+                bsqlite.OwnedVal.text(proposal_id), bsqlite.OwnedVal.text(ER_WORKER_1), bsqlite.OwnedVal.text(ER_ATTEMPT_1),
+            ])?
             CanonicalApproval.approve(proposal_id.clone(), request.clone())?
         }
         assert first.created
@@ -297,7 +319,9 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
         assert ca_count(path, "SELECT count(*) FROM mission_attempts WHERE state='queued'")? == 1
         assert ca_count(path, "SELECT count(*) FROM mission_permission_modes WHERE mode='accept_edits'")? == 1
         assert ca_count(path, "SELECT count(*) FROM mission_revisions WHERE json_extract(evidence_json,'$[0].findings_text')='Pinned finding'")? == 1
-        assert ca_count(path, "SELECT count(*) FROM proposal_explore_reports")? == 0
+        assert ca_count(path, "SELECT count(*) FROM proposal_explore_reports WHERE revision=1 AND worker_id='${ER_WORKER_1}' AND attempt_id='${ER_ATTEMPT_1}'")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_explore_reports WHERE worker_id='${ER_WORKER_1}' AND attempt_id='${ER_ATTEMPT_1}'")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_explore_reports WHERE attempt_id='${ER_ATTEMPT_2}'")? == 0
 
         ca_git(repo.clone(), ["commit", "--allow-empty", "-qm", "moved after review"])?
         let replay = provide {
@@ -315,6 +339,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
         assert replay.result.proposal.status == "approved"
         assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 1
         assert ca_count(path, "SELECT count(*) FROM mission_attempts")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_explore_reports WHERE attempt_id='${ER_ATTEMPT_1}'")? == 1
 
         let wrong_mode = request.clone()
         wrong_mode.permission_mode = .Some(.AskForApproval)

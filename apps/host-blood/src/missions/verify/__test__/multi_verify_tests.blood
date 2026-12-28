@@ -340,3 +340,188 @@ test "multi verify blocks on an approved check failure on the second Project can
         assert mv_requests(adapter).len() == 0
     }
 }
+
+priv fn mv_register_one(cell: std.sync.Shared<std.sync.Mutex<MvFixture>>, root: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.projects = [
+            host_blood.projects.Project {
+                project_id: MV_PROJECT_1.clone(),
+                name: "api",
+                root_path: root.clone(),
+            },
+        ]
+    }
+}
+
+priv fn mv_single_graph(p1: host_blood.missions.delivery.ProjectBase) -> host_blood.missions.delivery.Graph {
+    let slices: Vec<host_blood.missions.specify.Deliverable> = [
+        host_blood.missions.specify.Deliverable {
+            id: "api-change",
+            title: "API change",
+            project_id: MV_PROJECT_1.clone(),
+            r#requires: [],
+            reference_ids: [],
+        },
+    ]
+    host_blood.missions.delivery.Graph {
+        mission_id: MV_MISSION.clone(),
+        build_id: MV_BUILD.clone(),
+        revision: 3u64,
+        projects: [p1.clone()],
+        slices: slices,
+    }
+}
+
+priv const MV_CHECK_SCHEMA: str = """
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    verification_check_sha256 TEXT
+);
+CREATE TABLE blood_multi_pins (
+    build_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    tip_commit TEXT NOT NULL,
+    PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE specify_verification_check_snapshots (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    content BLOB NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+"""
+
+priv fn mv_seed_check_db(path: str, base: str, text: str, saved_digest: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(MV_CHECK_SCHEMA)?
+    let blob: Vec<u8> = std.bytes.of_str(text.clone())
+    let sha = host_blood.missions.specify.reference_digest(text.clone())
+    let digest = match saved_digest {
+        .Some(value) => value,
+        .None => sha.clone(),
+    }
+    let _ = db.exec_params(
+        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+         VALUES(?,3,?,'check.sh',?,?)",
+        [
+            bsqlite.OwnedVal.text(MV_MISSION),
+            bsqlite.OwnedVal.text(MV_PROJECT_1),
+            bsqlite.OwnedVal.text(sha),
+            bsqlite.OwnedVal.blob(blob.view_of()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
+         VALUES(?,?,3,'{}','ready',?)",
+        [
+            bsqlite.OwnedVal.text(MV_BUILD),
+            bsqlite.OwnedVal.text(MV_MISSION),
+            bsqlite.OwnedVal.text(digest),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+         VALUES(?,0,?,'refs/heads/main',?,?)",
+        [
+            bsqlite.OwnedVal.text(MV_BUILD),
+            bsqlite.OwnedVal.text(MV_PROJECT_1),
+            bsqlite.OwnedVal.text(base.clone()),
+            bsqlite.OwnedVal.text(base),
+        ],
+    )?
+}
+
+test "multi verify executes a frozen Mission-worktree check from the authorized snapshot" {
+    let state = mv_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let adapter = mv_script([MV_PASS])
+    defer std.sync.Shared.release_mutex(move adapter)
+    provide {
+        std.sys.Host,
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MvFixtureStore(state),
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.agents.Adapter.MvScripted(adapter),
+        host_blood.missions.delivery.Verifier.Host,
+    } {
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-verify-worktree")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "api")
+        mv_init(repo)?
+        let base = mv_text(repo, ["rev-parse", "HEAD"])
+        let mission = mv_mission(repo, base, "ACCEPTED.md", "accepted\n")?
+        let root = std.path.resolve(repo)?
+        mv_register_one(state, root)
+        let db_path = std.path.join(tmp.path(), "host.sqlite3")
+        mv_seed_check_db(db_path.clone(), base.clone(), "test -f ACCEPTED.md\n", .None)?
+        let p1 = mv_project(MV_PROJECT_1, base)
+        let pins = host_blood.missions.delivery.Verifier.prepare([mv_tip(p1, mission)])?
+        let input = host_blood.missions.delivery.VerifyInput {
+            graph: mv_single_graph(p1),
+            specification: "{\"markdown\":\"Use the frozen check.\",\"verification_check\":{\"script\":\"check.sh\",\"source\":\"mission_worktree\"}}",
+            projects: pins.clone(),
+            db_path: .Some(db_path),
+        }
+        let verdict = host_blood.missions.delivery.Verifier.verify(input)
+        assert verdict.verdict is .Passed
+        assert mv_requests(adapter).len() == 1
+    }
+}
+
+test "multi verify blocks a stale frozen check snapshot before a provider turn" {
+    let state = mv_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let adapter = mv_script([MV_PASS])
+    defer std.sync.Shared.release_mutex(move adapter)
+    provide {
+        std.sys.Host,
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MvFixtureStore(state),
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.agents.Adapter.MvScripted(adapter),
+        host_blood.missions.delivery.Verifier.Host,
+    } {
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-verify-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "api")
+        mv_init(repo)?
+        let base = mv_text(repo, ["rev-parse", "HEAD"])
+        let mission = mv_mission(repo, base, "ACCEPTED.md", "accepted\n")?
+        let root = std.path.resolve(repo)?
+        mv_register_one(state, root)
+        let db_path = std.path.join(tmp.path(), "host.sqlite3")
+        mv_seed_check_db(
+            db_path.clone(), base.clone(), "test -f ACCEPTED.md\n",
+            .Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )?
+        let p1 = mv_project(MV_PROJECT_1, base)
+        let pins = host_blood.missions.delivery.Verifier.prepare([mv_tip(p1, mission)])?
+        let input = host_blood.missions.delivery.VerifyInput {
+            graph: mv_single_graph(p1),
+            specification: "{\"markdown\":\"Use the frozen check.\",\"verification_check\":{\"script\":\"check.sh\",\"source\":\"mission_worktree\"}}",
+            projects: pins.clone(),
+            db_path: .Some(db_path),
+        }
+        let verdict = host_blood.missions.delivery.Verifier.verify(input)
+        assert verdict.verdict is .Blocked { code: "verification_check_unavailable" }
+        assert mv_requests(adapter).len() == 0
+    }
+}
+
+test "multi verify reads a Rust-wrapped Mission-worktree check shape" {
+    let wrapped = "{\"mission_id\":\"${MV_MISSION}\",\"revision\":3,\"content\":{\"markdown\":\"body\",\"verification_check\":{\"script\":\"check.sh\",\"source\":\"mission_worktree\"}}}"
+    assert mv_check_shape(wrapped) is .Worktree
+    let direct = "{\"markdown\":\"body\",\"verification_check\":{\"script\":\"check.sh\",\"source\":\"pinned_base\"}}"
+    assert mv_check_shape(direct) is .Pinned
+}

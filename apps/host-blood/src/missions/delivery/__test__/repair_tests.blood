@@ -1,6 +1,8 @@
 namespace host_blood.missions.delivery
 
 priv const RP_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const RP_OTHER_MISSION: str = "10101010-1010-4010-8010-101010101010"
+priv const RP_OTHER_BUILD: str = "20202020-2020-4020-8020-202020202020"
 priv const RP_BUILD: str = "22222222-2222-4222-8222-222222222222"
 priv const RP_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const RP_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -255,6 +257,41 @@ priv fn rp_seed_merge_op(path: str, review_id: str, phase: str) needs { std.sys.
             bsqlite.OwnedVal.text(phase),
         ],
     )?
+}
+
+test "Verify retry replays after clearing the review and refuses other Missions' review IDs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("verify-retry-scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        rp_fixture(path)?
+        rp_seed_review(path, RP_REVIEW_1, "verify_blocked", false)?
+        rp_exec(path, """
+            CREATE TABLE mission_approvals (mission_id TEXT PRIMARY KEY);
+            INSERT INTO mission_approvals VALUES ('$RP_MISSION'), ('$RP_OTHER_MISSION');
+            INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+            VALUES('$RP_OTHER_BUILD','$RP_OTHER_MISSION',1,'other-build-request','{}',1);
+            INSERT INTO blood_multi_reviews(build_id,phase,review_json)
+            VALUES('$RP_OTHER_BUILD','verify_blocked','{"review_id":"$RP_REVIEW_2"}');
+        """)?
+        let foreign = host_blood.missions.verify.ReviewCommandRequest {
+            request_id: RP_REQUEST_2, review_id: RP_REVIEW_2,
+        }
+        let unknown = try retry_multi_review_command(path, RP_MISSION, RP_BUILD, foreign)
+        assert unknown is .Err(host_blood.missions.verify.ReviewCommandError.ReviewNotFound)
+        assert rp_query_text(path, "SELECT phase FROM blood_multi_reviews WHERE build_id='$RP_OTHER_BUILD'")? == .Some("verify_blocked")
+        let request = host_blood.missions.verify.ReviewCommandRequest {
+            request_id: RP_REQUEST_1, review_id: RP_REVIEW_1,
+        }
+        assert !(retry_multi_review_command(path, RP_MISSION, RP_BUILD, request)?).replayed
+        assert (retry_multi_review_command(path, RP_MISSION, RP_BUILD, request)?).replayed
+        let repeat = host_blood.missions.verify.ReviewCommandRequest {
+            request_id: RP_REQUEST_3, review_id: RP_REVIEW_1,
+        }
+        let stale = try retry_multi_review_command(path, RP_MISSION, RP_BUILD, repeat)
+        assert stale is .Err(host_blood.missions.verify.ReviewCommandError.Stale)
+        assert rp_query_int(path, "SELECT count(*) FROM verify_requests")? == 1
+    }
 }
 
 test "repair: stale review is rejected without admitting slices" {

@@ -38,7 +38,7 @@ pub(crate) async fn prepare_database(path: &Path) -> Result<()> {
     if !permits_migration(managed, populated) {
         bail!("Host database predates Reylo. Start with a fresh Sakti data directory.");
     }
-    let _applied = MIGRATIONS
+    let applied = MIGRATIONS
         .run(&db)
         .await
         .map_err(|error| anyhow!("Could not run Host migrations: {error}"))?;
@@ -57,6 +57,15 @@ pub(crate) async fn prepare_database(path: &Path) -> Result<()> {
         .context("Could not configure the Host SQLite journal")?;
     if !journal.eq_ignore_ascii_case("wal") {
         bail!("Host SQLite database could not enable WAL: {journal}");
+    }
+    for migration in applied {
+        crate::bootstrap_log::event(
+            "host_migration_applied",
+            vec![(
+                "migration",
+                serde_json::Value::String(migration.to_string()),
+            )],
+        );
     }
     db.close().await;
     Ok(())

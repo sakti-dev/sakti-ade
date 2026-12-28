@@ -1,0 +1,161 @@
+namespace host_blood.toolkits.workspace
+
+priv service ScanSource {
+    fn stat(path: str) -> Option<std.sys.Stat> fails { Error }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { Error }
+    fn bytes(path: str, limit: u64) -> std.bytes.Bytes fails { Error }
+}
+
+pub layer ScanSource.Workspace: ScanSource needs { std.sys.Fs } {
+    fn stat(path: str) -> Option<std.sys.Stat> fails { Error } { stat_of(path)? }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { Error } {
+        std.sys.Fs.list(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .Denied, .. } => [],
+            std.sys.IoError { .. } => fail .Unavailable,
+        }
+    }
+    fn bytes(path: str, limit: u64) -> std.bytes.Bytes fails { Error } {
+        let stat = stat_of(path)? ?? fail .NotFound
+        if stat.kind != .File || stat.nlink > 1u64 { fail .Forbidden }
+        if stat.len > limit { fail .LimitExceeded }
+        scan_read_bytes(path, limit)?
+    }
+}
+
+priv layer ScanSource.External: ScanSource needs { std.sys.Fs, std.os.Libc } {
+    fn stat(path: str) -> Option<std.sys.Stat> fails { Error } {
+        if path == "/" { return stat_of(path)? }
+        let parent = std.path.parent(path) ?? return .None
+        let dir = external_dir(parent) ?? return .None
+        defer std.os.DirFd.close_quiet(move dir)
+        let info = std.os.DirFd.fstatat(dir, scan_basename(path), std.os.AT_SYMLINK_NOFOLLOW) ?? return .None
+        let stat = std.sys.stat_meta(info)
+        stat.nlink = std.sys.stat_nlink(info)
+        .Some(stat)
+    }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { Error } {
+        let dir = external_dir(path) ?? return []
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.DirFd.list_dir(dir) ?? fail .Unavailable
+    }
+    fn bytes(path: str, limit: u64) -> std.bytes.Bytes fails { Error } {
+        let parent = std.path.parent(path) ?? fail .Forbidden
+        let dir = external_dir(parent) ?? fail .Forbidden
+        defer std.os.DirFd.close_quiet(move dir)
+        let name = std.path.OsPath.from_str(scan_basename(path))
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let fd = std.os.DirFd.open_at_bytes(dir, name.view_of(), flags, 0u32) ?? fail .Forbidden
+        defer std.os.close_quiet(move fd)
+        let info = std.os.Fd.fstat(fd) ?? fail .Unavailable
+        let stat = std.sys.stat_meta(info)
+        if stat.kind != .File || std.sys.stat_nlink(info) != 1u64 { fail .Forbidden }
+        if stat.len > limit { fail .LimitExceeded }
+        std.sys.Fs.read_regular_bounded_fd(fd, limit) ?? fail .Unavailable
+    }
+}
+
+priv fn external_dir(path: str) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if path == "/" { return (try std.os.DirFd.open_dir("/")).ok() }
+    lab_open_root(path)
+}
+
+pub const EXTERNAL_SYSTEM_PATHS: Vec<str> = ["/proc", "/sys", "/dev", "/etc/shadow", "/etc/gshadow"]
+pub const EXTERNAL_PRIVATE_PATHS: Vec<str> = [
+    ".ssh", ".gnupg", ".aws", ".config/gh", ".kube", ".netrc",
+    ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", ".docker/config.json",
+]
+
+/// Build the live workspace policy from Host-owned paths. The absolute
+/// operand may start anywhere except the protected roots and their aliases.
+pub fn external_workspace_scope(home: str, host_root: str, registered: Vec<str>) -> Option<ExternalScanScope> {
+    if !std.path.is_abs(home) || !std.path.is_abs(host_root) { return .None }
+    let protected = EXTERNAL_SYSTEM_PATHS.clone()
+    protected.push(host_root.clone())
+    for path in registered.view_of() {
+        if !std.path.is_abs(path) { return .None }
+        protected.push(path.clone())
+    }
+    for path in EXTERNAL_PRIVATE_PATHS.view_of() { protected.push(std.path.join(home, path.clone())) }
+    .Some(ExternalScanScope { roots: ["/"], protected_paths: protected })
+}
+
+/// The canonical paths granted to this child and the Host-owned exclusions.
+pub struct ExternalScanScope {
+    pub roots: Vec<str>,
+    pub protected_paths: Vec<str>,
+}
+
+priv fn scan_external_allowed(scope: Option<ExternalScanScope>, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(grant) = scope else { return true }
+    external_path_granted(grant, path) && (std.path.resolve(path) ?? "") == path
+}
+
+priv fn external_path_granted(grant: ExternalScanScope, path: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs(path) || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part == ".." || part == ".git" { return false }
+    }
+    for protected in grant.protected_paths.view_of() {
+        if path == protected || under(protected, path) { return false }
+        let canonical = std.path.resolve(protected) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => return false,
+        }
+        if path == canonical || under(canonical, path) { return false }
+    }
+    for root in grant.roots.view_of() {
+        if path == root || under(root, path) { return true }
+    }
+    false
+}
+
+priv fn external_scan_target(scope: ExternalScanScope, path: str, project: Option<str>) -> Target needs {
+    std.sys.Fs,
+} fails { Error } {
+    if project.is_some() || !external_path_granted(scope, path) { fail .Forbidden }
+    let resolved = std.path.resolve(path) ?? fail .NotFound
+    if !external_path_granted(scope, resolved) { fail .Forbidden }
+    Target { root: resolved.clone(), path: resolved, relative: "" }
+}
+
+/// Handle absolute operands only. The caller retains its project dispatcher
+/// for relative paths and other domain tools.
+pub fn external_scan_call(scope: ExternalScanScope, call: host_blood.toolkits.codemode.ToolCall)
+    -> Option<str> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    provide { ScanSource.External } { external_scan_invoke(scope, call)? }
+}
+
+priv fn external_scan_invoke(scope: ExternalScanScope, call: host_blood.toolkits.codemode.ToolCall)
+    -> Option<str> needs { ScanSource, std.sys.Fs } fails { Error } {
+    match call.name {
+        "read" => {
+            let args = std.json.decode<ScanReadRequest>(call.args_json) ?? return .None
+            if !std.path.is_abs(args.path) { return .None }
+            if args.format.is_some() && args.format != .Some("raw") && args.format != .Some("anchored") {
+                fail .InvalidPath
+            }
+            let target = external_scan_target(scope, args.path, args.project)?
+            .Some(std.json.encode(scan_read_at(target, args.path, args.offset, args.limit)?))
+        },
+        "ls" => {
+            let args = std.json.decode<ScanListRequest>(call.args_json) ?? return .None
+            if !std.path.is_abs(args.path) { return .None }
+            let target = external_scan_target(scope, args.path, args.project)?
+            .Some(std.json.encode(scan_ls_at(target, args.limit, .Some(scope.clone()))?))
+        },
+        "find" => {
+            let args = std.json.decode<ScanFindRequest>(call.args_json) ?? return .None
+            if !std.path.is_abs(args.path) { return .None }
+            let target = external_scan_target(scope, args.path, args.project)?
+            .Some(std.json.encode(scan_find_at(target, args.pattern, args.limit, .Some(scope.clone()))?))
+        },
+        "grep" => {
+            let args = std.json.decode<ScanGrepRequest>(call.args_json) ?? return .None
+            if !std.path.is_abs(args.path) { return .None }
+            let target = external_scan_target(scope, args.path, args.project)?
+            .Some(std.json.encode(scan_grep_at(target, args.path, args.pattern, args.glob, args.literal,
+                args.ignore_case, args.context, args.limit, .Some(scope.clone()))?))
+        },
+        _ => .None,
+    }
+}

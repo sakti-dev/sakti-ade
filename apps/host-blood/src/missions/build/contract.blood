@@ -40,9 +40,62 @@ pub struct Accepted {
     pub replayed: bool,
 }
 
+/// The `POST /v1/missions/{id}/build/retry` body. The Build id must name the
+/// existing failed or interrupted authorization; retry never creates a new one.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RetryBuildRequest {
+    pub request_id: str,
+    pub expected_build_id: str,
+}
+
+/// One Project's worktree preparation inside a Build preparation reply.
+@derive(std.Json)
+pub struct BuildPreparationWorktree {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: Option<str>,
+    pub status: str,
+    pub error_code: Option<str>,
+}
+
+/// The durable Build preparation projection returned by an approval or retry.
+@derive(std.Json)
+pub struct BuildPreparation {
+    pub build_id: str,
+    pub mission_id: str,
+    pub specification_revision: u64,
+    pub status: str,
+    pub projects: Vec<BuildPreparationWorktree>,
+    pub error_code: Option<str>,
+}
+
+pub struct RetryAccepted {
+    pub preparation: BuildPreparation,
+    pub replayed: bool,
+}
+
+@derive(Copy)
+pub enum RetryError {
+    InvalidRequest,
+    MissionNotFound,
+    BuildNotFound,
+    RequestIdConflict,
+    ApprovalConflict,
+    BuildInProgress,
+    StoreUnavailable,
+}
+
 pub service Builds {
     fn approve(mission_id: str, request: Request) -> Accepted fails { Error }
     fn current(mission_id: str) -> Option<Authorization> fails { Error }
+}
+
+/// Retry preparation of the Mission's existing Build exactly once.
+pub service BuildRetries {
+    fn retry(mission_id: str, request: RetryBuildRequest) -> RetryAccepted fails { RetryError }
 }
 
 /// Resolve the registered Project's base before admission. Reuse the

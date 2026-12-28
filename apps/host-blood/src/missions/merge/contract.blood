@@ -8,6 +8,14 @@ pub struct Request {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RepairRequest {
+    pub request_id: str,
+    pub review_id: str,
+    pub project_id: str,
+}
+
+@derive(std.Json)
 pub struct Pin {
     pub build_id: str,
     pub project_id: str,
@@ -20,6 +28,7 @@ pub struct Pin {
 pub struct Intent {
     pub request_id: str,
     pub pin: Pin,
+    pub proof: Option<host_blood.missions.MergeRepairProof> = .None,
 }
 
 @derive(Copy, std.Json)

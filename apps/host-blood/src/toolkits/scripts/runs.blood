@@ -578,16 +578,41 @@ pub fn close_attempt_scripts(path: str, binding: host_blood.toolkits.codemode.To
 } fails { ScriptError } {
     let .Some(generation) = binding.generation else { fail .InvalidRequest }
     if binding.role != .Worker || binding.project_ids.len() != 1 { fail .InvalidRequest }
-    let scope = attempt_scope_key(binding.scope.mission_id, binding.scope.attempt_id, generation, binding.project_ids[0])
+    close_script_scope(path, attempt_scope_key(binding.scope.mission_id, binding.scope.attempt_id, generation, binding.project_ids[0]))?
+}
+
+pub fn close_worker_scripts(
+    path: str, run: host_blood.workers.PermissionRun,
+) needs { ScriptProcess, std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+    close_script_scope(path, attempt_scope_key(run.mission_id, run.attempt_id, run.generation, run.project_id))?
+}
+
+/// Stop runs for one exact owner after its provider has stopped dispatching.
+pub fn close_script_scope(path: str, scope: str) needs {
+    ScriptProcess, std.sys.Fs, std.sys.Clock,
+} fails { ScriptError } {
+    let count = runs_schema_count(path)?
+    if count == 0 { return }
+    if count != 2 { fail .StoreUnavailable }
     let rows = runs_rows_for_scope(path, scope)?
     let failed = false
     for row in rows.view_of() {
         if row.state == .CleanupFailed {
             failed = true
         } else if row.state == .Running {
-            let result = try runs_stop_row(path, scope, row)
+            let result = try runs_close_row(path, scope, row)
             if result.is_err() { failed = true }
         }
     }
     if failed { fail .CleanupFailed }
+}
+
+priv fn runs_close_row(path: str, scope: str, row: RunRow) needs {
+    ScriptProcess, std.sys.Fs, std.sys.Clock,
+} fails { ScriptError } {
+    runs_acquire(path, scope, row.script_id, "stop")?
+    defer runs_release(path, scope, row.script_id)
+    let .Some(current) = runs_read_row(path, scope, row.script_id)? else { return }
+    if current.run_id != row.run_id { fail .Busy }
+    let _ = runs_stop_row(path, scope, current)?
 }

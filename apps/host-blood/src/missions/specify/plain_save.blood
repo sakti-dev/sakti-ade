@@ -31,7 +31,7 @@ pub struct PlainSaveOutcome {
 /// retry answers 200 with the recorded revision. Omitted deliverables inherit
 /// the prior revision's list, an explicit list replaces it, and every saved
 /// citation is checked against the prior validated evidence snapshot.
-pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms: u64) -> PlainSaveOutcome needs { std.sys.Fs } fails { StoreError } {
+pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms: u64) -> PlainSaveOutcome needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     if !valid_uuid(mission_id) || !valid_uuid(request.request_id) {
         fail StoreError.InvalidRequest
     }

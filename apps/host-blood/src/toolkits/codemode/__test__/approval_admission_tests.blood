@@ -623,6 +623,27 @@ test "admission session grants stay scoped by Project, target and action" {
         assert ad_wait_calls(cell) == 3u64
         assert ad_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1
 
+        // The reusable consent survives a script, but a finished script has
+        // no authority to use it even if its approval lease has not closed.
+        ad_exec(path, "UPDATE codemode_runs SET status='completed' WHERE script_id='script-s'")?
+        let repeat_ticket = ad_ticket("lease-s", action_a.clone(), 5u32, project_a.clone())
+        assert !approval_session_granted(path, lease, repeat_ticket)?
+        ad_exec(path, "INSERT INTO codemode_runs(
+            script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms
+        ) VALUES('script-next','worker','chat','turn-s',2,'',0,'running',2)")?
+        let next_lease = ad_lease("lease-next", "script-next", "turn-s")
+        let next_script = ad_request(next_lease, ad_ticket(
+            "lease-next", action_a.clone(), 1u32, project_a.clone(),
+        ), 0u64, 1000u64)
+        provide {
+            Approvals.Sqlite(path.clone()), FakeCancellation(cell), FakeAuthority(cell),
+            FakeWait(cell, path.clone()), ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(next_script)? is .ApprovedForSession
+        }
+        assert ad_wait_calls(cell) == 3u64
+        ad_exec(path, "UPDATE codemode_runs SET status='running' WHERE script_id='script-s'")?
+
         // Clearing the Mission's grants (a mode change or Host recovery)
         // forces the previously granted action to ask again.
         assert clear_approval_session_grants(path, AD_MISSION)? == 1u64

@@ -665,14 +665,23 @@ pub fn approval_session_granted(
     let db = approval_open(path, false)?
     defer bsqlite.Database.close(move db)
     let rows = db.query_params(
-        "SELECT project,target,action_key FROM blood_codemode_approval_session_grants
-         WHERE scope=? AND conversation_id=? AND mission_id=? AND native_session=? AND mode=?",
+        "SELECT g.project,g.target,g.action_key FROM blood_codemode_approval_session_grants g
+         JOIN blood_codemode_approval_leases l
+           ON l.scope=g.scope AND l.conversation_id=g.conversation_id AND l.mission_id=g.mission_id
+           AND l.session_id=g.native_session AND l.mode=g.mode
+         JOIN codemode_runs r ON r.script_id=l.script_id
+           AND r.scope=l.scope AND r.conversation_id=l.conversation_id AND r.turn_id=l.turn_id
+         WHERE g.scope=? AND g.conversation_id=? AND g.mission_id=? AND g.native_session=? AND g.mode=?
+           AND l.lease_id=? AND l.script_id=? AND l.turn_id=? AND l.active=1 AND r.status='running'",
         [
             bsqlite.OwnedVal.text(scope),
             bsqlite.OwnedVal.text(lease.conversation_id),
             bsqlite.OwnedVal.text(lease.mission_id),
             bsqlite.OwnedVal.text(session),
             bsqlite.OwnedVal.text(mode),
+            bsqlite.OwnedVal.text(lease.lease_id.clone()),
+            bsqlite.OwnedVal.text(lease.script_id.clone()),
+            bsqlite.OwnedVal.text(lease.turn_id.clone()),
         ],
     ) catch {
         // A narrow fixture may not have created the additive table yet.
@@ -875,10 +884,17 @@ pub fn pending_turn_approval_tx(
     if !approval_table_exists(mut db, "codemode_pending_approvals")? {
         return .None
     }
+    let session_column = if approval_table_exists(mut db, "blood_codemode_approval_tickets")? {
+        "EXISTS(SELECT 1 FROM blood_codemode_approval_tickets t
+          WHERE t.approval_id=codemode_pending_approvals.approval_id
+            AND t.can_approve_for_session=1 AND t.decision_claimed=0)"
+    } else {
+        "0"
+    }
     let rows = db.query_params(
         "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
                 project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
-                status,created_ms
+                status,created_ms,${session_column}
          FROM codemode_pending_approvals
          WHERE scope=? AND conversation_id=? AND turn_id=? AND status='pending'
          ORDER BY created_ms, approval_id
@@ -909,7 +925,7 @@ pub fn pending_turn_approval_tx(
         paused_line: approval_opt_cell_u32(rows, 0, 13),
         current_mode: approval_opt_cell_text(rows, 0, 14),
         can_switch_mode: approval_cell_bool(rows, 0, 15),
-        can_approve_for_session: false,
+        can_approve_for_session: approval_cell_bool(rows, 0, 18),
         status: .Pending,
         created_ms: approval_cell_u64(rows, 0, 17),
     })
@@ -1748,6 +1764,28 @@ pub fn close_approval_turn(
     conversation_id: str,
     turn_id: str,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    close_approval_owner(path, scope, conversation_id, turn_id, .None)?
+}
+
+/// Settle the leases of one script while leaving sibling scripts active.
+pub fn close_approval_script(
+    path: str,
+    scope: ConversationScope,
+    conversation_id: str,
+    turn_id: str,
+    script_id: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    if !approval_valid_text(script_id, APPROVAL_ID_LIMIT) { fail .InvalidRequest }
+    close_approval_owner(path, scope, conversation_id, turn_id, .Some(script_id.clone()))?
+}
+
+priv fn close_approval_owner(
+    path: str,
+    scope: ConversationScope,
+    conversation_id: str,
+    turn_id: str,
+    script_id: Option<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
     if !approval_valid_text(conversation_id, APPROVAL_ID_LIMIT)
         || !approval_valid_text(turn_id, APPROVAL_ID_LIMIT)
     {
@@ -1761,11 +1799,13 @@ pub fn close_approval_turn(
         let _ = tx.exec(APPROVAL_LEASE_SCHEMA)?
         let leases = tx.query_params(
             "SELECT lease_id FROM blood_codemode_approval_leases
-             WHERE scope=? AND conversation_id=? AND turn_id=? AND active=1",
+             WHERE scope=?1 AND conversation_id=?2 AND turn_id=?3 AND active=1
+               AND (?4 IS NULL OR script_id=?4)",
             [
                 bsqlite.OwnedVal.text(scope_key.clone()),
                 bsqlite.OwnedVal.text(conversation_id.clone()),
                 bsqlite.OwnedVal.text(turn_id.clone()),
+                approval_opt_val(script_id.clone()),
             ],
         )?
         let total = 0u64

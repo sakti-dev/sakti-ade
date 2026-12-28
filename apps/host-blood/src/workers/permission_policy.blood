@@ -21,9 +21,8 @@ pub fn needs_approval(mode: host_blood.missions.delivery.PermissionMode, tool: s
 ///
 /// Worker tool names are the Host's restricted catalog, not the Rust Code Mode
 /// names above. Reads, including the scan tools, are always allowed; write,
-/// edit and patch map to the Rust mutation rule. Bash requires consent in Ask
-/// For Approval and Accept Edits. Every other name, including tools Rust allows
-/// elsewhere such as `script.manage`, is unsupported here.
+/// edit and patch map to the Rust mutation rule. Bash and script management
+/// require consent in Ask For Approval and Accept Edits.
 pub fn worker_tool_policy(mode: host_blood.missions.delivery.PermissionMode, tool: str) -> WorkerToolPolicy {
     match tool {
         "read" | "ls" | "find" | "grep" | "workspace.read_text" | "workspace.search_text" => .Allowed,
@@ -31,7 +30,7 @@ pub fn worker_tool_policy(mode: host_blood.missions.delivery.PermissionMode, too
             if needs_approval(mode, tool) { .ApprovalRequired } else { .Allowed },
         "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" =>
             if needs_approval(mode, "write") { .ApprovalRequired } else { .Allowed },
-        "bash" => if needs_approval(mode, "bash") { .ApprovalRequired } else { .Allowed },
+        "bash" | "script.manage" => if needs_approval(mode, tool) { .ApprovalRequired } else { .Allowed },
         _ => .Unsupported,
     }
 }

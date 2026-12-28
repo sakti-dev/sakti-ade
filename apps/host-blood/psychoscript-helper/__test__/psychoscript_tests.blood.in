@@ -27,6 +27,26 @@ pub layer EchoTool: ToolDispatcher {
     }
 }
 
+priv layer LocationTool: ToolDispatcher {
+    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+        ToolReply { ok: true, result_json: std.json.encode(call.source_line) }
+    }
+}
+
+test "psychoscript: reports the executed call site when one tool is used on two lines" {
+    let script = ps_script(
+        "await onboarding_ready({});\n\nreturn await onboarding_ready({});",
+        one_tool("onboarding.ready"),
+    )
+    let outcome = provide {
+        Psychoscript(script.tools.clone(), limits_default()), LocationTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        Runtime.execute(script)?
+    }
+    assert outcome.ok
+    assert outcome.result_json == "3"
+}
+
 /// Refuses every call with the structured error object the protocol uses.
 pub layer RefusingTool: ToolDispatcher {
     fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
@@ -44,6 +64,19 @@ pub layer GarbledTool: ToolDispatcher {
         let _ = call
         ToolReply { ok: true, result_json: "not json" }
     }
+}
+
+test "psychoscript: the run report includes console output before a located failure" {
+    let script = ps_script("console.log('before failure');\nthrow new Error('broken');", [])
+    let report = provide {
+        Psychoscript(script.tools.clone(), limits_default()), EchoTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        run_one(script)
+    }
+    assert report.status is .Failed
+    let .Some(console) = report.console_output else { assert false; return }
+    assert console.contains("before failure")
+    assert report.error_line == .Some(2u64)
 }
 
 test "psychoscript: an awaited host binding drives the real VM" {

@@ -1,0 +1,144 @@
+namespace host_blood.missions.specify
+
+test "sequential launch keeps the approved checklist order and titles" {
+    let steps: Vec<OrchestrationStep> = [
+        .Todo { id: "first", title: "Update the API" },
+        .Todo { id: "second", title: "Document the change" },
+    ]
+    let first = LeaderControlHandoffTodo { id: "first", text: "Changed title", required: true }
+    let second = LeaderControlHandoffTodo { id: "second", text: "Another title", required: true }
+    let .Ok(seeded) = lc_seq_checklist(steps.clone(), []) else { assert false; return }
+    let .Ok(echoed) = lc_seq_checklist(steps.clone(), [first.clone(), second.clone()]) else { assert false; return }
+    assert seeded.len() == 2u64 && echoed.len() == 2u64
+    assert seeded[0u64].text == "Update the API" && echoed[0u64].text == seeded[0u64].text
+    assert echoed[1u64].id == "second" && echoed[1u64].required
+    assert lc_seq_checklist(steps.clone(), [second.clone(), first.clone()]) is .Err("handoff_checklist_mismatch")
+    first.required = false
+    assert lc_seq_checklist(steps, [first, second]) is .Err("handoff_checklist_required")
+}
+
+test "graph launch settlement publishes one accepted graph and drops an interrupted draft" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("specify-launch-settle")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let build = "a1111111-1111-4111-8111-111111111111"
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        sp_seed_legacy_revision(path)?
+        let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "plan graph", 1)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT);
+                CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY,operation_id TEXT,state TEXT,graph TEXT,error_code TEXT);
+                INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready');
+                INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
+                UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
+                INSERT INTO slice_generations VALUES('${build}','${SP_TURN_1}','planning',NULL,NULL);
+            """)?
+        }
+        let args = """
+        {"mode":"dag","slices":[{"id":"a","project_id":"${SP_PROJECT}","title":"API","objective":"Implement API","depends_on":[]}]}
+        """
+        assert orchestration_launch(path, SP_MISSION, build, SP_TURN_1, args, 1u64).is_ok()
+        assert sp_query_text(path, "SELECT graph FROM slice_generations")?.is_none()
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_launch_stages")? == 1
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, SP_TURN_1, .Completed, 2u64)?
+            let _ = Store.finish(SP_MISSION, SP_TURN_1, .Completed, 2u64)?
+        }
+        assert sp_query_text(path, "SELECT state FROM slice_generations")? == .Some("ready")
+        let saved = sp_query_text(path, "SELECT graph FROM slice_generations")?.unwrap_or("")
+        let graph = std.json.decode<SettledLaunchGraph>(saved)?
+        assert graph.slices.len() == 1u64 && graph.slices[0u64].id == "a"
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_launch_stages")? == 0
+        assert sp_query_int(path, "SELECT count(*) FROM specify_operations WHERE json_type(payload,'$.launch')='object'")? == 1
+
+        let _ = sp_start(path, SP_REQUEST_2, SP_TURN_2, "plan after restart", 1)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_2)? }
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE slice_generations SET operation_id='${SP_TURN_2}',state='planning',graph=NULL")?
+        }
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE specify_turns SET cancel_requested=1 WHERE turn_id='${SP_TURN_2}'")?
+        }
+        assert orchestration_launch(path, SP_MISSION, build, SP_TURN_2, args, 3u64).is_err()
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_launch_stages")? == 0
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE specify_turns SET cancel_requested=0 WHERE turn_id='${SP_TURN_2}'")?
+        }
+        assert orchestration_launch(path, SP_MISSION, build, SP_TURN_2, args, 3u64).is_ok()
+        provide { Store.Sqlite(path) } {
+            let _ = Store.recover(4u64)?
+        }
+        assert sp_query_text(path, "SELECT state FROM slice_generations")? == .Some("interrupted")
+        assert sp_query_text(path, "SELECT error_code FROM slice_generations")? == .Some("host_interrupted")
+        assert sp_query_text(path, "SELECT graph FROM slice_generations")?.is_none()
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_launch_stages")? == 0
+    }
+}
+
+test "ready inherited Build queues one Leader turn with its reserved graph identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-graph-kickoff")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let build = "a2222222-2222-4222-8222-222222222222"
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        sp_seed_legacy_revision(path)?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,error TEXT,specification TEXT);
+                CREATE TABLE build_members(build_id TEXT,project_id TEXT,state TEXT);
+                CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY,operation_id TEXT,state TEXT,graph TEXT,error_code TEXT);
+                CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY,phase TEXT,resume_required INTEGER,review_id TEXT,blocker TEXT);
+                CREATE TABLE blood_multi_builds(build_id TEXT,mission_id TEXT,graph_json TEXT);
+                CREATE TABLE leader_build_recovery(turn_id TEXT,build_id TEXT);
+                INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
+                INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready',NULL,'{"content":{"markdown":"Build the API"}}');
+                INSERT INTO build_members VALUES('${build}','${SP_PROJECT}','ready');
+                INSERT INTO slice_generations VALUES('${build}','${SP_TURN_1}','planning',NULL,NULL);
+                INSERT INTO lifecycle_state VALUES('${build}','build',1,NULL,'host_interrupted');
+                UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
+                UPDATE mission_approvals SET selection_json='{"configuration":{"agent_id":"mistral-vibe","model":"leader-model","options":{}}}';
+            """)?
+        }
+        assert !queue_graph_kickoff(path, 1u64)
+        assert sp_query_int(path, "SELECT count(*) FROM specify_turns")? == 0
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE lifecycle_state SET resume_required=0,blocker=NULL")?
+        }
+        assert queue_graph_kickoff(path, 2u64)
+        assert !queue_graph_kickoff(path, 3u64)
+        assert sp_query_int(path, "SELECT count(*) FROM specify_turns")? == 1
+        let .Some(queued) = next_job(path)? else { assert false; return }
+        assert queued.turn_id == SP_TURN_1
+        assert queued.selection.configuration.agent_id == "vibe"
+        assert queued.selection.configuration.model == .Some("leader-model")
+        assert sp_query_text(path, "SELECT json_extract(payload,'$.source') FROM specify_operations")? == .Some("graph")
+        assert sp_query_text(path, "SELECT build_id FROM blood_leader_turn_builds")? == .Some(build.clone())
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+        let .Ok(capabilities) = leader_turn_capabilities(path, SP_MISSION, SP_TURN_1) else { assert false; return }
+        assert capabilities.source == "graph"
+        assert capabilities.tools.contains("orchestration.status")
+        assert capabilities.tools.contains("orchestration.launch")
+        let status = orchestration_status(path, SP_MISSION, build)?
+        assert status.contains("Build the API")
+        assert status.contains(r#""graph_state":"planning""#)
+        assert status.contains(SP_PROJECT)
+    }
+}

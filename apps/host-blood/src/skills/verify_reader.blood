@@ -27,12 +27,12 @@ pub struct VerifySkillError {
     pub error: str,
 }
 
-/// One enabled skill Verify may read. Local entries carry a 64-hex id and a
-/// scanned directory; managed entries carry a Registry skill id, and an empty
-/// `directory` when the content lives only in the Registry.
+/// One enabled skill Verify may read. Local and legacy entries carry a
+/// checked directory. Registry entries carry the selected revision.
 pub struct VerifySkillEntry {
     pub id: str,
     pub local: bool,
+    pub revision: Option<u64> = .None,
     pub directory: str,
     pub name: str,
     pub description: str,
@@ -85,36 +85,36 @@ priv fn vr_domain_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
 
 /// Local roots Verify scans, matching the Host `HOME/.agents` and
 /// `XDG_CONFIG_HOME/agents` (or `HOME/.config/agents`) discovery rule.
-pub fn verify_skill_roots() -> Vec<str> needs { std.sys.Env } {
+pub fn local_skill_roots() -> Vec<str> needs { std.sys.Env } {
     let roots: Vec<str> = []
-    let .Some(home) = std.sys.Env.var("HOME") else { return roots }
-    if !std.path.is_abs(home.clone()) { return roots }
-    let _ = roots.push(std.path.join(home.clone(), ".agents"))
-    let .Some(xdg) = std.sys.Env.var("XDG_CONFIG_HOME") else {
-        let default_config = std.path.join(home, ".config")
-        if std.path.is_abs(default_config.clone()) {
-            let _ = roots.push(std.path.join(default_config, "agents"))
-        }
-        return roots
+    let home = absolute_skill_env("HOME")
+    if home is .Some(path) { roots.push(std.path.join(path, ".agents")) }
+    let config: Option<str> = match absolute_skill_env("XDG_CONFIG_HOME") {
+        .Some(path) => .Some(path),
+        .None => home.clone().map { move path => std.path.join(path, ".config") },
     }
-    if std.path.is_abs(xdg.clone()) {
-        let _ = roots.push(std.path.join(xdg, "agents"))
-    }
+    if config is .Some(path) { roots.push(std.path.join(path, "agents")) }
     roots
+}
+
+priv fn absolute_skill_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? return .None
+    if !std.path.is_abs(value) { return .None }
+    .Some(value)
 }
 
 /// Verify `skill.read` over the Host data directory and standard local roots.
 pub fn verify_skill_read_tool(args_json: str, root: str) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Env,
 } {
-    verify_skill_tool("skill.read", args_json, root, verify_skill_roots())
+    verify_skill_tool("skill.read", args_json, root, local_skill_roots())
 }
 
 /// Verify `skill.list` over the Host data directory and standard local roots.
 pub fn verify_skill_list_tool(args_json: str, root: str) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Env,
 } {
-    verify_skill_tool("skill.list", args_json, root, verify_skill_roots())
+    verify_skill_tool("skill.list", args_json, root, local_skill_roots())
 }
 
 /// The Verify `skill.read` and `skill.list` tools over the live enabled
@@ -194,21 +194,23 @@ priv fn vr_enabled(root: str, entry: VerifySkillEntry) -> Option<bool> needs {
     if entry.local { return vr_local_enabled(std.path.join(root, "host.sqlite3"), entry.id) }
     let views = vr_managed_views(root) ?? return .None
     for view in views.view_of() {
-        if view.id == entry.id { return .Some(view.enabled) }
+        if view.id == entry.id {
+            return .Some(view.enabled && view.revision == (entry.revision ?? 0u64))
+        }
     }
     .Some(false)
 }
 
 /// Live file content for one entry. On-disk skills read through the checked
-/// filesystem layer; Registry-only skills read their current head revision.
+/// filesystem layer; Registry skills read the revision chosen by the catalog.
 /// Supporting files require a regular SKILL.md beside them.
 priv fn vr_content(root: str, entry: VerifySkillEntry, path: str) -> Option<str> needs {
     SkillInstall, SkillFs, std.sys.Fs,
 } {
-    if entry.directory.is_empty() {
+    if entry.revision is .Some(revision) {
         if !valid_relative_path(path.clone()) { return .None }
         let document = SkillInstall.read_pinned(ReadPinnedSkill {
-            skill_id: entry.id.clone(), path: .Some(path.clone()), revision: .None,
+            skill_id: entry.id.clone(), path: .Some(path.clone()), revision: .Some(revision),
         }) catch { _ => return .None }
         if document.content.len() > VERIFY_SKILL_FILE_BYTES { return .None }
         return .Some(document.content)
@@ -255,7 +257,7 @@ priv fn vr_inventory(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>
         if !on_disk && item.revision == 0u64 { continue }
         let name = ""
         let description = ""
-        if on_disk {
+        if item.revision == 0u64 {
             let markdown = SkillFs.read_text(
                 std.path.join(directory.clone(), READ_SKILL_DEFAULT_PATH), VERIFY_SKILL_FILE_BYTES,
             ) ?? ""
@@ -269,7 +271,8 @@ priv fn vr_inventory(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>
         entries.push(VerifySkillEntry {
             id: item.id.clone(),
             local: false,
-            directory: if on_disk { directory.clone() } else { "" },
+            revision: if item.revision > 0u64 { .Some(item.revision) } else { .None },
+            directory: if item.revision == 0u64 { directory.clone() } else { "" },
             name: name,
             description: description,
         })

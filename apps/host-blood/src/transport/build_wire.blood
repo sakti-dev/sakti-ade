@@ -102,6 +102,43 @@ pub fn build_approve_wire(method: str, path: str, body: str) -> str needs { host
     iroh_reply(202, accepted.build)
 }
 
+priv fn build_retry_error(error: host_blood.missions.build.RetryError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .MissionNotFound => iroh_error(404, "mission_not_found"),
+        .BuildNotFound => iroh_error(404, "build_not_found"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .ApprovalConflict => iroh_error(409, "build_approval_conflict"),
+        .BuildInProgress => iroh_error(409, "build_in_progress"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+/// `POST /v1/missions/{id}/build/retry`: retry the existing failed or
+/// interrupted Build preparation. An exact replay answers `200` with the same
+/// current Build projection; a fresh retry answers `202`.
+pub fn build_retry_wire(method: str, path: str, body: str) -> str needs { host_blood.missions.build.BuildRetries } {
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[1] != "v1" || parts[2] != "missions"
+        || parts[4] != "build" || parts[5] != "retry"
+    {
+        return iroh_error(404, "unknown_request")
+    }
+    if method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let mission_id = parts[3]
+    if !host_blood.missions.specify.valid_uuid(mission_id.clone()) {
+        return iroh_error(400, "invalid_request")
+    }
+    let input = std.json.decode<host_blood.missions.build.RetryBuildRequest>(body) ?? {
+        return iroh_error(400, "invalid_request")
+    }
+    let accepted = host_blood.missions.build.BuildRetries.retry(mission_id, input) catch {
+        error => return build_retry_error(error),
+    }
+    if accepted.replayed { return iroh_reply(200, accepted.preparation) }
+    iroh_reply(202, accepted.preparation)
+}
+
 /// One saved Work Slice, without its private worktree.
 ///
 /// `state` is the contract's snake_case string, `attempt_id` names the live or

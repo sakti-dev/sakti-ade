@@ -1,0 +1,434 @@
+namespace host_blood.projects.onboarding
+
+priv const DIRTY_BYTES_MAX: u64 = 1_048_576u64
+priv const DIRTY_ENTRIES_MAX: u64 = 512u64
+priv const DIRTY_INDEX_MAX: u64 = 134_217_728u64
+
+/// Rust-compatible seal for existing changes in the registered checkout.
+@derive(std.Json)
+pub struct DirtyChanges {
+    pub token: str,
+    pub entries: Vec<str>,
+    pub can_commit: bool,
+}
+
+/// Capture the exact porcelain entries, index delta and working bytes shown
+/// to the user. A conflicting index or unsupported file is still visible.
+priv fn dirty_checkout_changes(git: GitTool, checkout: CheckoutIdentity) -> DirtyChanges needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs,
+} fails { ReviewError } {
+    let root = checkout.root_path.clone()
+    if !external_filters_clear(git, root) {
+        fail .CheckoutUnavailable
+    }
+    let status = guarded_text(git, root, [
+        "status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z",
+    ], DIRTY_BYTES_MAX, .None) ?? fail .CheckoutUnavailable
+    let index = run_guarded(git, root, ["diff", "--cached", "--raw", "-z"], DIRTY_BYTES_MAX, .None)
+        ?? fail .CheckoutUnavailable
+    if !index.ok { fail .CheckoutUnavailable }
+    let entries = split_nul(status.clone())
+    if entries.len() > DIRTY_ENTRIES_MAX { fail .CheckoutUnavailable }
+    let digest = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(checkout.head_oid).view_of())
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(checkout.target_ref).view_of())
+    std.crypto.Sha256.update(mut digest, std.bytes.of_str(status).view_of())
+    std.crypto.Sha256.update(mut digest, index.out.view_of())
+    let seen: Set<str> = Set.new()
+    let can_commit = true
+    for entry in entries.view_of() {
+        if entry.len() < 4u64 || entry.byte(2u64) != ' ' { fail .CheckoutUnavailable }
+        let codes = entry[0u64..2u64].clone()
+        let relative = entry[3u64..entry.len()].clone()
+        for part in relative.split("/") {
+            if part.is_empty() || part == "." || part == ".." { fail .CheckoutUnavailable }
+        }
+        if !seen.insert(relative.clone())
+            || codes != "??" && entry.byte(0u64) != ' ' && entry.byte(1u64) != ' ' {
+            can_commit = false
+        }
+        let path = std.path.join(root, relative)
+        let parent = std.path.parent(path.clone()) ?? fail .CheckoutUnavailable
+        // A deleted subtree may have missing parents. Existing parents must
+        // still resolve within the registered checkout.
+        let resolved = std.path.resolve(parent.clone()) ?? ""
+        if resolved != parent {
+            can_commit = false
+            continue
+        }
+        match try std.sys.Fs.read_regular_bounded_nofollow(path, DIRTY_BYTES_MAX) {
+            .Ok(bytes) => {
+                let len = std.bytes.Bytes.new()
+                len.push_u64_le(bytes.len())
+                std.crypto.Sha256.update(mut digest, len.view_of())
+                std.crypto.Sha256.update(mut digest, bytes.view_of())
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                std.crypto.Sha256.update(mut digest, std.bytes.of_str("missing").view_of())
+            },
+            .Err(_) => can_commit = false,
+        }
+    }
+    if branch_ref(git, root) != .Some(checkout.target_ref.clone())
+        || head_commit(git, root) != .Some(checkout.head_oid.clone()) {
+        fail .StaleProposal
+    }
+    DirtyChanges { token: std.enc.hex_32(std.crypto.Sha256.finish(mut digest)), entries, can_commit }
+}
+
+priv fn dirty_index_path(git: GitTool, root: str) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs,
+} fails { ReviewError } {
+    let answer = guarded_text(git, root, ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        GIT_META_LIMIT, .None) ?? fail .CheckoutUnavailable
+    absolute_line(answer) ?? fail .CheckoutUnavailable
+}
+
+/// Stage with a private copy of the live index, retaining tracked/excluded
+/// path semantics. This leaves the live index, branch and working files alone.
+priv fn stage_dirty_index(git: GitTool, root: str, scratch_index: str) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs,
+} fails { ReviewError } {
+    if !external_filters_clear(git, root) { fail .CheckoutUnavailable }
+    let unresolved = guarded_text(git, root, ["ls-files", "-u", "-z"], DIRTY_BYTES_MAX, .None)
+        ?? fail .CheckoutUnavailable
+    if !unresolved.is_empty() { fail .StaleProposal }
+    let live = dirty_index_path(git, root)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(live, DIRTY_INDEX_MAX) ?? fail .CheckoutUnavailable
+    std.sys.Fs.write(scratch_index, std.bytes.Bytes.into_vec(move bytes)) ?? fail .GitFailed
+    let _ = guarded_text(git, root, ["add", "-A", "--", "."], GIT_META_LIMIT, .Some(scratch_index.clone()))
+        ?? fail .GitFailed
+    let text = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(scratch_index.clone())) ?? fail .GitFailed
+    let tree = without_final_newline(text) ?? fail .GitFailed
+    if !full_oid(tree) { fail .GitFailed }
+    tree
+}
+
+/// Create the exact candidate object after verifying the saved seal. Callers
+/// must durably authorize the OID before publishing it to a branch.
+priv fn dirty_candidate(
+    git: GitTool, checkout: CheckoutIdentity, token: str, message: str,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { ReviewError } {
+    let root = checkout.root_path.clone()
+    let message = message.trim()
+    if message.is_empty() || message.len() > 2_048u64 || message.contains("\0") { fail .InvalidDraft }
+    if !ordinary_checkout(git, root) { fail .StaleProposal }
+    let before = dirty_checkout_changes(git, checkout)?
+    if before.token != token || !before.can_commit || before.entries.is_empty() { fail .StaleProposal }
+    let scratch = scratch_dir() ?? fail .GitFailed
+    defer discard(scratch)
+    let index = std.path.join(scratch, "index")
+    let tree = stage_dirty_index(git, root, index)?
+    let after = dirty_checkout_changes(git, checkout)?
+    if after.token != token || !after.can_commit { fail .StaleProposal }
+    let text = identity_text(git, root, ["commit-tree", tree, "-p", checkout.head_oid.clone(), "-m", message],
+        GIT_META_LIMIT) ?? fail .GitFailed
+    let commit = without_final_newline(text) ?? fail .GitFailed
+    if !full_oid(commit) { fail .GitFailed }
+    commit
+}
+
+priv fn same_dirty_index(left: str, right: str) -> bool needs { std.sys.Fs } {
+    let a = std.sys.Fs.lstat(left) ?? return false
+    let b = std.sys.Fs.lstat(right) ?? return false
+    a.kind == .File && b.kind == .File && a.dev == b.dev && a.inode == b.inode
+}
+
+priv fn claim_dirty_lock(saved: str, lock: str) -> () needs { std.sys.Fs, std.os.Libc } fails { ReviewError } {
+    std.os.link_bytes(std.bytes.of_str(saved).view_of(), std.bytes.of_str(lock).view_of()) catch {
+        _ => if !same_dirty_index(saved, lock) { fail .StaleProposal },
+    }
+}
+
+priv fn clear_dirty_journal(saved: str, index_lock: str, head_lock: str) -> () needs { std.sys.Fs } {
+    for lock in [index_lock.clone(), head_lock.clone()] {
+        if same_dirty_index(lock, saved) { std.sys.Fs.remove(lock) ?? () }
+    }
+    std.sys.Fs.remove(saved) ?? ()
+}
+
+/// Publish an OID already authorized by the operator. The caller serializes
+/// confirmations for this checkout and keeps the authorized OID across a
+/// restart. The journal owns only its hard-linked locks. The registered
+/// checkout's working files are never opened for writing by this operation.
+priv fn publish_dirty_commit(
+    git: GitTool, checkout: CheckoutIdentity, draft_root: str, token: str, target: str,
+) -> () needs {
+    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc,
+} fails { ReviewError } {
+    let root = checkout.root_path.clone()
+    let base = checkout.head_oid.clone()
+    let branch = checkout.target_ref.clone()
+    let live_repo = registered(git, root) ?? fail .CheckoutUnavailable
+    if live_repo.root_path != root || live_repo.common_dir != checkout.common_dir
+        || target == base || !full_oid(target) || !external_filters_clear(git, root)
+        || branch_ref(git, root) != .Some(branch.clone()) {
+        fail .StaleProposal
+    }
+    let draft_oid = draft_commit(git, checkout, draft_root) ?? fail .InvalidDraft
+    if draft_oid != base && draft_oid != target { fail .StaleProposal }
+    let head = head_commit(git, root) ?? fail .CheckoutUnavailable
+    let index = dirty_index_path(git, root)?
+    let admin = parent_of(index.clone()) ?? fail .CheckoutUnavailable
+    let saved = std.path.join(admin, "sakti-onboarding-${target}.index")
+    let index_lock = "${index}.lock"
+    let head_lock = std.path.join(admin, "HEAD.lock")
+    let keep = true
+    defer {
+        if !keep { clear_dirty_journal(saved, index_lock, head_lock) }
+    }
+    if head == target {
+        let present = fs_present(saved) ?? fail .GitFailed
+        if !present { return }
+        if !same_dirty_index(index, saved) {
+            if !same_dirty_index(index_lock, saved) || !same_dirty_index(head_lock, saved) {
+                fail .StaleProposal
+            }
+            std.sys.Fs.rename(index_lock, index) ?? fail .GitFailed
+        }
+        keep = false
+        return
+    }
+    if head != base || draft_oid != base || !ordinary_checkout(git, root) { fail .StaleProposal }
+    let before = dirty_checkout_changes(git, checkout)?
+    if !before.can_commit || before.token != token { fail .StaleProposal }
+    let expected_tree = tree_of(git, root, target) ?? fail .GitFailed
+    let scratch = scratch_dir_in(admin) ?? fail .GitFailed
+    defer discard(scratch)
+    let sealed = std.path.join(scratch, "index")
+    if stage_dirty_index(git, root, sealed)? != expected_tree { fail .StaleProposal }
+    let mode = std.sys.Fs.lstat(index) ?? fail .GitFailed
+    if mode.kind != .File { fail .StaleProposal }
+    let fd = std.sys.Fs.open(sealed, .ReadNonBlockNoFollow) ?? fail .GitFailed
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.os.fchmod(fd.borrow().raw_fd(), (mode.mode & 0o777u16).to_u32()) ?? fail .GitFailed
+    std.sys.Fs.sync(fd, .Stable) ?? fail .GitFailed
+    let linked = try std.os.link_bytes(std.bytes.of_str(sealed).view_of(), std.bytes.of_str(saved).view_of())
+    if linked.is_err() {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(saved, DIRTY_INDEX_MAX) ?? fail .StaleProposal
+        let recovered = std.path.join(scratch, "recovered")
+        std.sys.Fs.write(recovered, std.bytes.Bytes.into_vec(move bytes)) ?? fail .GitFailed
+        let result = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(recovered)) ?? fail .StaleProposal
+        if without_final_newline(result) != .Some(expected_tree.clone()) { fail .StaleProposal }
+    }
+    keep = false
+    claim_dirty_lock(saved, index_lock)?
+    claim_dirty_lock(saved, head_lock)?
+    let after = dirty_checkout_changes(git, checkout)?
+    if !after.can_commit || after.token != token
+        || stage_dirty_index(git, root, std.path.join(scratch, "recheck"))? != expected_tree {
+        fail .StaleProposal
+    }
+    // Git runs in the detached draft to avoid taking the primary HEAD lock.
+    keep = true
+    let advanced = guarded_text(git, draft_root, [
+        "update-ref", "-m", "Sakti: confirmed existing changes", branch.clone(), target.clone(), base.clone(),
+    ], GIT_META_LIMIT, .None)
+    if advanced.is_none() {
+        if head_commit(git, root) == .Some(base.clone()) && branch_ref(git, root) == .Some(branch.clone()) {
+            keep = false
+        }
+        fail .GitFailed
+    }
+    std.sys.Fs.rename(index_lock, index) ?? fail .GitFailed
+    keep = false
+}
+
+/// Reopen at either side of a completed repin. Refuse to discard draft edits.
+priv fn repin_dirty_draft(
+    git: GitTool, checkout: CheckoutIdentity, draft_root: str, target: str,
+) -> () needs { host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ReviewError } {
+    let current = draft_commit(git, checkout, draft_root) ?? fail .InvalidDraft
+    if current == target { return }
+    if current != checkout.head_oid || !dirty_draft_pristine(git, draft_root) { fail .StaleProposal }
+    let _ = guarded_text(git, draft_root, ["checkout", "--no-overwrite-ignore", "--detach", target.clone()],
+        GIT_META_LIMIT, .None) ?? fail .GitFailed
+    if draft_commit(git, checkout, draft_root) != .Some(target.clone()) { fail .StaleProposal }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DirtyCommitArgs {
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct DirtyCommitOffer {
+    pub pending_confirmation: bool = true,
+    pub message: str,
+    pub dirty_entries: Vec<str>,
+}
+
+/// The ACP tool records a proposal for the active turn. It creates no Git
+/// object and can never authorize the operation it proposes.
+priv fn dirty_commit_tool(path: str, scope: host_blood.toolkits.codemode.RunScope, args: str) -> str needs {
+    Store, MissionStore, Worktree, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
+} fails { Error } {
+    let parsed = std.json.decode<DirtyCommitArgs>(args) ?? fail .InvalidRequest
+    let message = parsed.message.trim()
+    if message.is_empty() || message.len() > 2_048u64 || message.contains("\0") { fail .InvalidRequest }
+    let session = onboarding_live_session(scope.clone())?
+    if session.pending_proposal_id.is_some() { fail .StaleProposal }
+    let draft = MissionStore.draft(scope.mission_id.clone())? ?? fail .CheckoutUnavailable
+    if draft.dirty_proposal.is_some() { fail .StaleProposal }
+    let draft_root = Worktree.reopen(draft) ?? fail .CheckoutUnavailable
+    let git = git_tool() ?? fail .CheckoutUnavailable
+    if !dirty_draft_pristine(git, draft_root) { fail .StaleProposal }
+    let changes = dirty_checkout_changes(git, draft.checkout) ?? fail .CheckoutUnavailable
+    if !changes.can_commit || changes.entries.is_empty() { fail .StaleProposal }
+    let proposal_id = std.Uuid.v4() ?? fail .StoreUnavailable
+    save_dirty_proposal(path, scope, draft, DirtyCommitProposal {
+        id: std.Uuid.text(proposal_id), attempt_id: scope.attempt_id.clone(),
+        message: message.clone(), changes: changes.clone(),
+    })?
+    std.json.encode(DirtyCommitOffer { message, dirty_entries: changes.entries })
+}
+
+priv fn dirty_draft_pristine(git: GitTool, root: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !external_filters_clear(git, root) { return false }
+    let status = guarded_text(git, root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        DIRTY_BYTES_MAX, .None) ?? return false
+    status.is_empty()
+}
+
+priv fn save_dirty_proposal(
+    path: str, scope: host_blood.toolkits.codemode.RunScope, witnessed: ManagedDraft, proposal: DirtyCommitProposal,
+) -> () needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let session = by_mission(mut tx, scope.mission_id.clone())?
+        let _ = last_running(session, scope.attempt_id.clone())?
+        let draft = read_managed_draft(mut tx, scope.mission_id.clone())? ?? fail Error.CheckoutUnavailable
+        if session.pending_proposal_id.is_some() || draft.dirty_proposal.is_some() || !same_draft(draft, witnessed) {
+            fail Error.StaleProposal
+        }
+        check_dirty_registration(mut tx, session, draft)?
+        draft.dirty_proposal = .Some(proposal.clone())
+        save_dirty_draft(mut tx, draft)?
+    }) catch {
+        Error.StaleAttempt => fail .StaleAttempt,
+        Error.StaleProposal => fail .StaleProposal,
+        Error.CheckoutUnavailable => fail .CheckoutUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn check_dirty_registration(mut tx: bsqlite.Database, session: Session, draft: ManagedDraft) -> () needs {
+    std.sys.Fs,
+} fails { bsqlite.Error, Error } {
+    let rows = tx.query_params(
+        "SELECT 1 FROM projects WHERE project_id=? AND root_path=? AND common_dir=?",
+        [bsqlite.OwnedVal.text(session.project_id), bsqlite.OwnedVal.text(draft.checkout.root_path),
+         bsqlite.OwnedVal.text(draft.checkout.common_dir)],
+    )?
+    if rows.is_empty() { fail Error.CheckoutUnavailable }
+}
+
+priv fn save_dirty_draft(mut tx: bsqlite.Database, draft: ManagedDraft) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params("UPDATE blood_onboarding_managed SET draft_json=? WHERE mission_id=?", [
+        bsqlite.OwnedVal.text(std.json.encode(draft)), bsqlite.OwnedVal.text(draft.mission_id),
+    ])?
+}
+
+/// Only a completed ACP proposal in a discussing Mission can be confirmed or
+/// rejected. An already authorized OID remains recoverable after restart.
+priv fn dirty_decision_draft(
+    mut tx: bsqlite.Database, mission: str, proposal_id: str,
+) -> ManagedDraft needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let session = by_mission(mut tx, mission)?
+    let draft = read_managed_draft(mut tx, mission)? ?? fail Error.StaleProposal
+    check_dirty_registration(mut tx, session, draft)?
+    if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return draft }
+    let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+    if proposal.id != proposal_id || session.pending_proposal_id.is_some()
+        || session.turns.is_empty() || session.turns[session.turns.len() - 1u64].status == .Running {
+        fail Error.StaleProposal
+    }
+    let rows = tx.query_params(
+        "SELECT 1 FROM blood_onboarding_managed WHERE mission_id=? AND phase='discussing'",
+        [bsqlite.OwnedVal.text(mission)],
+    )?
+    if rows.is_empty() { fail Error.StaleProposal }
+    draft
+}
+
+/// Reject the exact proposal while the checkout is still untouched.
+pub fn reject_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let draft = dirty_decision_draft(mut tx, mission, proposal_id)?
+        let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+        if proposal.id != proposal_id || proposal.authorized_oid.is_some() { fail Error.StaleProposal }
+        draft.dirty_proposal = .None
+        draft.dirty_notice = .Some("Existing checkout changes were left untouched.")
+        save_dirty_draft(mut tx, draft)?
+    }) catch {
+        Error.StaleProposal => fail .StaleProposal,
+        Error.CheckoutUnavailable => fail .CheckoutUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Confirm through two transactions. The first records one candidate before
+/// the ref can move. The second serializes Git publication, draft repinning
+/// and completion with respect to other decisions for the Mission.
+pub fn confirm_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs {
+    DraftRoot, host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc,
+} fails { Error } {
+    if !host_mission_id(mission) { fail .InvalidRequest }
+    let git = git_tool() ?? fail .CheckoutUnavailable
+    let directory = draft_directory() ?? fail .CheckoutUnavailable
+    let draft_root = std.path.join(directory, mission)
+    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    let applied = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let draft = dirty_decision_draft(mut tx, mission, proposal_id)?
+        if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return true }
+        let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+        if proposal.authorized_oid.is_none() {
+            let _ = draft_at(git, draft.checkout, draft_root, draft.base_oid) ?? fail Error.StaleProposal
+            if !dirty_draft_pristine(git, draft_root) { fail Error.StaleProposal }
+            let target = dirty_candidate(git, draft.checkout, proposal.changes.token, proposal.message)
+                ?? fail Error.StaleProposal
+            proposal.authorized_oid = .Some(target)
+            draft.dirty_proposal = .Some(proposal)
+            save_dirty_draft(mut tx, draft)?
+        }
+        false
+    }) catch {
+        Error.StaleProposal => fail .StaleProposal,
+        Error.CheckoutUnavailable => fail .CheckoutUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+    if applied { return }
+    let repinned = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let draft = dirty_decision_draft(mut tx, mission, proposal_id)?
+        if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return true }
+        let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+        let target = proposal.authorized_oid ?? fail Error.StaleProposal
+        publish_dirty_commit(git, draft.checkout, draft_root, proposal.changes.token, target)
+            ?? fail Error.StaleProposal
+        let updated = try repin_dirty_draft(git, draft.checkout, draft_root, target)
+        if updated.is_err() {
+            draft.dirty_notice = .Some("Your confirmed main-checkout commit succeeded. Resolve edits in the isolated draft before retrying confirmation.")
+            save_dirty_draft(mut tx, draft)?
+            return false
+        }
+        draft.checkout.head_oid = target.clone()
+        draft.base_oid = target.clone()
+        draft.confirmed_dirty_id = .Some(proposal_id.clone())
+        draft.dirty_notice = .Some("Committed the confirmed existing changes: ${proposal.message}")
+        draft.dirty_proposal = .None
+        save_dirty_draft(mut tx, draft)?
+        true
+    }) catch {
+        Error.StaleProposal => fail .StaleProposal,
+        Error.CheckoutUnavailable => fail .CheckoutUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+    if !repinned { fail .StaleProposal }
+}

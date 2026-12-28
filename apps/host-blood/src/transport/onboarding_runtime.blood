@@ -1,0 +1,284 @@
+namespace host_blood
+
+/// The Host-owned identity of one Onboarding draft session. It scopes exact
+/// action grants to this Mission attempt and the active draft.
+priv fn onboarding_approval_target(
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> str {
+    "${scope.mission_id}:${scope.attempt_id}"
+}
+
+priv fn onboarding_tool_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn onboarding_admit_action(
+    scope: host_blood.toolkits.codemode.RunScope,
+    tool: str,
+    normalized_json: str,
+    action_path: Option<str>,
+    bash: Option<PreparedWorkerBash>,
+    ordinal: u64,
+    source_line: Option<u32>,
+    project: str,
+    mode: host_blood.missions.delivery.PermissionMode,
+    script_id: str,
+    conversation_id: str,
+    native_session: Option<str>,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> Result<(), host_blood.toolkits.codemode.ToolReply> needs {
+    host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.ApprovalAuthority,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Clock,
+} {
+    if !host_blood.workers.needs_approval(mode, tool.clone()) {
+        return .Ok(())
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+        return .Err(onboarding_tool_refused("interrupted"))
+    }
+    if ordinal == 0u64 || ordinal > 1_000_000u64 || deadline.remaining_ms() == 0u64 {
+        return .Err(onboarding_tool_refused("invalid_request"))
+    }
+    let generation: Option<u64> = host_blood.toolkits.codemode.ApprovalAuthority.generation(scope.clone()) catch {
+        _ => return .Err(onboarding_tool_refused("approval_unavailable")),
+    }
+    let generation = match generation {
+        .Some(value) => value,
+        .None => return .Err(onboarding_tool_refused("stale_attempt")),
+    }
+    let target = onboarding_approval_target(scope.clone())
+    let lease = host_blood.toolkits.codemode.ApprovalLease {
+        lease_id: script_id.clone(),
+        scope: .Onboarding,
+        conversation_id: conversation_id.clone(),
+        turn_id: scope.attempt_id.clone(),
+        script_id: script_id.clone(),
+        mission_id: scope.mission_id.clone(),
+        mode: mode,
+        can_switch_mode: false,
+        session_id: native_session.clone(),
+        session_target: .Some(target.clone()),
+    }
+    let action = host_blood.toolkits.codemode.ApprovalAction {
+        tool: tool.clone(),
+        normalized_json: normalized_json.clone(),
+        project: .Some(project.clone()),
+        target: .Some(target),
+    }
+    let decision = host_blood.toolkits.codemode.ApprovalAdmission.wait(
+        host_blood.toolkits.codemode.ApprovalWait {
+            scope: scope.clone(),
+            generation: generation,
+            timeout_ms: deadline.remaining_ms(),
+            lease: lease,
+            ticket: host_blood.toolkits.codemode.ApprovalTicket {
+                lease_id: script_id.clone(),
+                action: action,
+                ordinal: ordinal.to_u32(),
+                title: "Allow Onboarding ${tool}",
+                summary: "One ${tool} call in the managed Onboarding draft",
+                project: .Some(project.clone()),
+                command: bash.clone().map { move prepared => bash_approval_command(prepared) },
+                cwd: bash.clone().map { move prepared =>
+                    if prepared.command.cwd.is_empty() { "." } else { prepared.command.cwd.clone() }
+                },
+                path: action_path.clone(),
+                diff_preview: .None,
+                paused_line: source_line,
+            },
+        },
+    ) catch {
+        _ => return .Err(onboarding_tool_refused("approval_unavailable")),
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return .Err(onboarding_tool_refused("interrupted"))
+    }
+    match decision {
+        .Approved | .ApprovedForSession => .Ok(()),
+        .Denied { .. } => .Err(onboarding_tool_refused("denied")),
+        .ModeSwitched { .. } => .Err(onboarding_tool_refused("permission_mode_changed")),
+        .Pending | .Interrupted => .Err(onboarding_tool_refused("interrupted")),
+    }
+}
+
+/// Per-script Onboarding gate over the role dispatcher. Mutating workspace
+/// calls and Bash resolve the live draft's mode and exact action before any
+/// effect; every other tool passes through unchanged.
+priv layer OnboardingApprovalTools(
+    path: str,
+    root: str,
+    script_id: str,
+    conversation_id: str,
+    native_session: Option<str>,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.projects.onboarding.Store,
+    host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.ApprovalAuthority,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames,
+    host_blood.toolkits.codemode.BashOutputStore,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if external_workspace_operand(call) {
+            if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+                return onboarding_tool_refused("interrupted")
+            }
+            let session = host_blood.projects.onboarding.onboarding_live_session(scope)
+                ?? return onboarding_tool_refused("stale_attempt")
+            let _ = host_blood.toolkits.workspace.Access.mount(scope, session.project_id)
+                ?? return onboarding_tool_refused("forbidden")
+            return external_workspace_read(path, root, call)
+        }
+        if call.name == "bash" {
+            return onboarding_bash_tool(scope, call, script_id, conversation_id, native_session, deadline)
+        }
+        if !host_blood.projects.onboarding.onboarding_workspace_mutation_tools().contains(call.name.clone()) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        let session = host_blood.projects.onboarding.onboarding_live_session(scope.clone()) catch {
+            error => return onboarding_tool_refused(host_blood.projects.onboarding.onboarding_error_code(error)),
+        }
+        let mode = host_blood.projects.onboarding.onboarding_delivery_mode(session.permission_mode)
+        let validated = match host_blood.workers.validate_canonical_mutation(session.project_id.clone(), call) {
+            .Ok(value) => value,
+            .Err(code) => return onboarding_tool_refused(code),
+        }
+        let admitted = onboarding_admit_action(
+            scope.clone(), validated.action.tool, validated.action.args_json,
+            .Some(validated.action.path), .None, call.call_id, call.source_line,
+            session.project_id.clone(), mode, script_id.clone(), conversation_id.clone(),
+            native_session.clone(), deadline,
+        )
+        match admitted {
+            .Ok(_) => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call),
+            .Err(reply) => reply,
+        }
+    }
+}
+
+priv fn onboarding_bash_tool(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    script_id: str,
+    conversation_id: str,
+    native_session: Option<str>,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.projects.onboarding.Store,
+    host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.ApprovalAuthority,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames,
+    host_blood.toolkits.codemode.BashOutputStore,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    let session = host_blood.projects.onboarding.onboarding_live_session(scope.clone()) catch {
+        error => return onboarding_tool_refused(host_blood.projects.onboarding.onboarding_error_code(error)),
+    }
+    let project = session.project_id.clone()
+    let mode = host_blood.projects.onboarding.onboarding_delivery_mode(session.permission_mode)
+    let input = match try worker_bash_parse(call.args_json.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return onboarding_tool_refused(host_blood.toolkits.workspace.BashError.code(error)),
+    }
+    let mount = host_blood.toolkits.workspace.Access.mount(scope.clone(), project.clone()) catch {
+        error => return onboarding_tool_refused(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    let run = host_blood.toolkits.workspace.SavedBashCall {
+        scope: .Onboarding,
+        conversation_id: conversation_id.clone(),
+        turn_id: scope.attempt_id.clone(),
+        script_id: script_id.clone(),
+        ordinal: call.call_id,
+    }
+    let prepared = match try worker_bash_prepare(scope.clone(), mount, run.clone(), input) {
+        .Ok(value) => value,
+        .Err(error) => return onboarding_tool_refused(host_blood.toolkits.workspace.BashError.code(error)),
+    }
+    if !prepared.read_only {
+        let action = restricted_bash_action(prepared.command, prepared.input)
+        let admitted = onboarding_admit_action(
+            scope.clone(), action.tool, action.args_json, .None, .Some(prepared.clone()),
+            call.call_id, call.source_line, project, mode, script_id.clone(), conversation_id, native_session, deadline,
+        )
+        if admitted is .Err(reply) { return reply }
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return onboarding_tool_refused("interrupted")
+    }
+    let response = worker_bash_execute(prepared, run, deadline) catch {
+        error => return onboarding_tool_refused(host_blood.toolkits.workspace.BashError.code(error)),
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return onboarding_tool_refused("interrupted")
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: worker_bash_reply_json(response),
+    }
+}
+
+/// Durable Code Mode runtime for a live Onboarding turn. Each script gets a
+/// Host-issued lease and session identity; an approved mutation or Bash call
+/// is admitted before execution and the lease closes when the script settles.
+pub layer OnboardingRuntime(program: str, path: str): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.projects.onboarding.Store,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames,
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
+        let data_root = host_blood.toolkits.codemode.artifacts_data_root()
+        let root = match data_root.clone() {
+            .Some(value) => value,
+            .None => match try std.path.parent(path.clone()) {
+                .Ok(parent) => parent,
+                .Err(_) => "".clone(),
+            },
+        }
+        let owner = role_web_owner(.Onboarding, script.scope.clone(), script_id.clone())
+        defer {
+            let _ = try host_blood.toolkits.codemode.close_approval_lease(path.clone(), script_id.clone())
+        }
+        provide {
+            host_blood.toolkits.codemode.Approvals.Sqlite(path.clone()),
+            host_blood.projects.onboarding.OnboardingApprovalAuthority,
+            host_blood.toolkits.codemode.ApprovalDecisionWait.Sqlite(path.clone(), 100u64),
+            host_blood.toolkits.codemode.ApprovalAdmission.Live,
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), root.clone()),
+        } {
+            provide {
+                OnboardingApprovalTools(
+                    path.clone(), root.clone(), script_id.clone(), owner.conversation_id.clone(),
+                    script.session_id.clone(), deadline,
+                ),
+            } {
+                provide {
+                    RoleWebFetchDispatcher(.Onboarding, path.clone(), root.clone(), script_id.clone(), deadline),
+                } {
+                    host_blood.toolkits.codemode.execute_durable(
+                        program.clone(), path.clone(), data_root, .Onboarding, script_id, script,
+                    )?
+                }
+            }
+        }
+    }
+}

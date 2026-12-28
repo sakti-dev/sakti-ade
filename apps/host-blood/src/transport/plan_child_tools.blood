@@ -21,6 +21,159 @@ priv fn child_view(
     fail .UnknownProject
 }
 
+pub layer CaptainRoleTools(
+    db_path: str, pins: Vec<host_blood.plan.EvidencePin>, project_ids: Vec<str>,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.plan.Store,
+    host_blood.skills.Registry, host_blood.skills.SkillInstall,
+    host_blood.agents.Catalog,
+    host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name == "skill.read" || call.name == "skill.list" || call.name == "read_skill" {
+            return host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan, project_ids.clone(),
+            )
+        }
+        if call.name == "provider.list" {
+            return host_blood.agents.provider_list_tool(db_path, call.args_json)
+        }
+        if call.name == "project.list" || call.name == "project.open" {
+            if scope.attempt_id != scope.mission_id || !(host_blood.plan.run_is_active(scope.attempt_id) ?? false) {
+                return worker_scan_error("stale_attempt")
+            }
+            return captain_project_tool(db_path, project_ids, call)
+        }
+        if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
+            return host_blood.toolkits.codemode.tool(scope, call)
+        }
+        if call.name == "read" || call.name == "ls" || call.name == "find" || call.name == "grep" {
+            if external_workspace_operand(call) {
+                if scope.attempt_id != scope.mission_id || !(host_blood.plan.run_is_active(scope.attempt_id) ?? false) {
+                    return worker_scan_error("stale_attempt")
+                }
+                let root = host_blood.toolkits.codemode.artifacts_data_root()
+                    ?? (std.path.parent(db_path) ?? return worker_scan_error("store_unavailable"))
+                return external_workspace_read(db_path, root, call)
+            }
+            let result = child_scan(pins.view_of(), call) catch {
+                error => return host_blood.toolkits.codemode.ToolReply {
+                    ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+                },
+            }
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+        }
+        host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+    }
+}
+
+@derive(std.Json)
+priv struct CaptainProjectView {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+    pub default_branch: Option<str>,
+    pub branches: Vec<str>,
+    pub onboarded: bool,
+}
+
+@derive(std.Json)
+priv struct CaptainProjectList { pub projects: Vec<CaptainProjectView> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CaptainProjectOpen { pub project: str }
+
+priv fn captain_project_tool(
+    path: str, project_ids: Vec<str>, call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let key: Option<str> = .None
+    if call.name == "project.open" {
+        let request = std.json.decode<CaptainProjectOpen>(call.args_json) ?? return worker_scan_error("invalid_request")
+        if request.project.trim().is_empty() || request.project.len() > 256u64 { return worker_scan_error("invalid_request") }
+        key = .Some(request.project.clone())
+    } else {
+        let data = std.json.decode<std.json.Value>(call.args_json) ?? return worker_scan_error("invalid_request")
+        if std.json.encode(data) != "{}" { return worker_scan_error("invalid_request") }
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return worker_scan_error("store_unavailable")
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT p.project_id,p.name,p.root_path,COALESCE(json_extract(o.document,'$.state')='done',0)
+         FROM projects p LEFT JOIN project_onboarding o USING(project_id)
+         WHERE ?1='[]' OR p.project_id IN (SELECT value FROM json_each(?1))
+         ORDER BY p.rowid LIMIT 129",
+        [bsqlite.OwnedVal.text(std.json.encode(project_ids))],
+    ) ?? return worker_scan_error("store_unavailable")
+    if rows.len() > 128u64 { return worker_scan_error("limit_exceeded") }
+    let projects: Vec<CaptainProjectView> = []
+    let exact: Option<CaptainProjectView> = .None
+    let named: Vec<CaptainProjectView> = []
+    let start = std.sys.Clock.now()
+    for i in 0..rows.len() {
+        if std.sys.Clock.now() - start >= 12_000_000_000u64 { return worker_scan_error("timed_out") }
+        let id = (rows.cell(i, 0u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
+        let name = (rows.cell(i, 1u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
+        if key.is_some() && key != .Some(id.clone()) && key != .Some(name.clone()) { continue }
+        let root = (rows.cell(i, 2u64) ?? return worker_scan_error("store_unavailable")).as_str() ?? return worker_scan_error("store_unavailable")
+        let ready = (rows.cell(i, 3u64) ?? return worker_scan_error("store_unavailable")).as_i64() ?? 0i64
+        let refs = host_blood.toolkits.workspace.project_local_branches(root) ?? host_blood.toolkits.workspace.LocalProjectBranches {
+            default_branch: .None, branches: [],
+        }
+        let item = CaptainProjectView {
+            project_id: id.clone(), name: name.clone(), root_path: root,
+            default_branch: refs.default_branch, branches: refs.branches, onboarded: ready != 0i64,
+        }
+        if key == .Some(id.clone()) { exact = .Some(item.clone()) }
+        if key == .Some(name.clone()) { named.push(item.clone()) }
+        projects.push(item)
+    }
+    if key.is_some() {
+        if exact is .Some(item) {
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(item) }
+        }
+        if named.len() > 1u64 { return worker_scan_error("ambiguous_project") }
+        let .Some(item) = named.get_cloned(0u64) else { return worker_scan_error("unknown_project") }
+        return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(item) }
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: std.json.encode(CaptainProjectList { projects }),
+    }
+}
+
+/// Bind a Captain's index to the same immutable Project commits as its
+/// exploration tools. It cannot use a live checkout or another Plan turn.
+pub layer CaptainCodeDbAccess(
+    request_id: str, pins: Vec<host_blood.plan.EvidencePin>,
+): host_blood.toolkits.codemode.CodeDbAccess needs { host_blood.plan.Store } {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        if scope.mission_id != request_id || scope.attempt_id != request_id
+            || !(host_blood.plan.run_is_active(request_id) ?? false) {
+            fail .StaleAttempt
+        }
+        for pin in pins.view_of() {
+            if pin.project_id == project_id {
+                return host_blood.toolkits.codemode.CodeDbGrant {
+                    mount: host_blood.toolkits.workspace.Mount {
+                        project_id: pin.project_id.clone(), worktree_root: pin.root.clone(), can_write: false,
+                    },
+                    pinned_commit: .Some(pin.commit.clone()),
+                }
+            }
+        }
+        fail .UnknownProject
+    }
+}
+
 priv layer PlanChildTools(pins: Vec<host_blood.plan.EvidencePin>): host_blood.toolkits.codemode.ToolDispatcher needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
@@ -36,35 +189,51 @@ priv layer PlanChildTools(pins: Vec<host_blood.plan.EvidencePin>): host_blood.to
     }
 }
 
+priv fn foreground_external_parent(
+    path: str, parent: host_blood.toolkits.subagents.ParentGrant, spec: host_blood.toolkits.subagents.ChildSpec,
+) -> host_blood.toolkits.subagents.ParentGrant needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails {
+    host_blood.toolkits.subagents.DispatchError,
+} {
+    let .Some(requested) = spec.paths else { return parent.clone() }
+    if spec.background || spec.preset != "explore" || requested.is_empty() { return parent.clone() }
+    let root = leader_data_dir(path) ?? fail .ExternalPathDenied
+    let home = std.sys.Env.var("HOME") ?? fail .ExternalPathDenied
+    let roots = registered_external_roots(path) ?? fail .JournalUnavailable
+    let _ = host_blood.toolkits.workspace.external_workspace_scope(home, root, roots)
+        ?? fail .ExternalPathDenied
+    let grant = parent.clone()
+    grant.host_data_dir = .Some(root)
+    grant.home_dir = .Some(home)
+    grant.other_registered_roots = roots
+    grant.allowed_external_roots = .None
+    grant
+}
+
+priv layer ForegroundChildExternalReads(
+    external: host_blood.toolkits.workspace.ExternalScanScope,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if !external_workspace_operand(call) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("interrupted") }
+        let body = host_blood.toolkits.workspace.external_scan_call(external, call) catch {
+            error => return worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
+        }
+        let .Some(result) = body else { return worker_scan_error("invalid_path") }
+        host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+    }
+}
+
 priv fn child_scan(
     pins: [host_blood.plan.EvidencePin], call: host_blood.toolkits.codemode.ToolCall,
 ) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails {
     host_blood.toolkits.workspace.Error,
 } {
-    match call.name {
-        "read" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json) ?? fail .InvalidPath
-            if args.format.is_some() && args.format != .Some("raw") && args.format != .Some("anchored") { fail .InvalidPath }
-            let tree = child_view(pins, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.pinned_scan_read(tree, args.path, args.offset, args.limit)?)
-        },
-        "ls" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
-            let tree = child_view(pins, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.pinned_scan_ls(tree, args.path, args.limit)?)
-        },
-        "find" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
-            let tree = child_view(pins, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.pinned_scan_find(tree, args.path, args.pattern, args.limit)?)
-        },
-        "grep" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
-            let tree = child_view(pins, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.pinned_scan_grep(
-                tree, args.path, args.pattern, args.glob, args.literal, args.ignore_case, args.context, args.limit,
-            )?)
-        },
-        _ => fail .Forbidden,
-    }
+    let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call)?
+    let tree = child_view(pins, request.project())?
+    request.execute(tree)?
 }

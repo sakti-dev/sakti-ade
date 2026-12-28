@@ -1,0 +1,225 @@
+namespace host_blood.missions.specify
+
+priv fn rwt_setup_build(
+    path: str,
+    build: str,
+    review: str,
+    run_id: str,
+    round: i64,
+    verdict_json: str,
+    direction: str,
+    selection_json: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    sp_create_fixture(path)?
+    sp_seed_mission(path)?
+    sp_seed_legacy_revision(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(LEADER_CONTROL_SCHEMA)?
+    let _ = db.exec("""
+        CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,error TEXT,specification TEXT);
+        CREATE TABLE build_members(build_id TEXT,project_id TEXT,state TEXT);
+        CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY,phase TEXT,round INTEGER,version INTEGER,review_id TEXT,blocker TEXT,resume_required INTEGER);
+        CREATE TABLE lifecycle_reviews(review_id TEXT PRIMARY KEY,build_id TEXT,round INTEGER,input_json TEXT,verdict_json TEXT);
+        CREATE TABLE lifecycle_rework(build_id TEXT NOT NULL,round INTEGER NOT NULL,graph_json TEXT NOT NULL,PRIMARY KEY(build_id,round));
+        CREATE TABLE verify_runs(seq INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL UNIQUE,review_id TEXT NOT NULL,kind TEXT NOT NULL,direction TEXT,state TEXT NOT NULL,partial_text TEXT NOT NULL DEFAULT '',error_code TEXT,dispatch TEXT);
+        CREATE TABLE verify_windows(build_id TEXT PRIMARY KEY,start_round INTEGER NOT NULL,allowance INTEGER NOT NULL,direction TEXT NOT NULL,request_id TEXT NOT NULL);
+        CREATE TABLE verify_rounds(build_id TEXT NOT NULL,round INTEGER NOT NULL,run_id TEXT NOT NULL UNIQUE,findings TEXT NOT NULL,objectives TEXT NOT NULL,PRIMARY KEY(build_id,round));
+        CREATE TABLE blood_multi_builds(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,request_id TEXT,graph_json TEXT,created_ms INTEGER);
+        CREATE TABLE blood_multi_slices(build_id TEXT NOT NULL,ordinal INTEGER NOT NULL,slice_id TEXT NOT NULL,project_id TEXT NOT NULL,title TEXT NOT NULL,requires_json TEXT NOT NULL,reference_ids_json TEXT NOT NULL,state TEXT NOT NULL,attempt_id TEXT,base_commit TEXT,error_code TEXT,diff_paths TEXT,diff_patch TEXT,created_ms INTEGER NOT NULL,updated_ms INTEGER NOT NULL,PRIMARY KEY(build_id,slice_id),UNIQUE(build_id,ordinal));
+        CREATE TABLE leader_build_recovery(turn_id TEXT,build_id TEXT);
+        INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
+        INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready',NULL,'{"content":{"markdown":"Build API"}}');
+        INSERT INTO build_members VALUES('${build}','${SP_PROJECT}','ready');
+        INSERT INTO lifecycle_state VALUES('${build}','build',${round},1,'${review}','verify_rework',0);
+        INSERT INTO lifecycle_reviews VALUES('${review}','${build}',${round},'{}',NULL);
+        INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES('${run_id}','${review}','leader',NULL,'queued');
+        INSERT INTO blood_multi_builds VALUES('${build}','${SP_MISSION}',1,'req-1','{"mission_id":"${SP_MISSION}","build_id":"${build}","revision":1,"projects":[],"slices":[{"id":"base","title":"Base","project_id":"${SP_PROJECT}","requires":[],"reference_ids":[]}]}',0);
+        INSERT INTO blood_multi_slices VALUES('${build}',0,'base','${SP_PROJECT}','Base','[]','[]','integrated',NULL,NULL,NULL,NULL,NULL,0,0);
+        UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
+    """)?
+    // Insert parameterized JSON values separately so quotes never break the script.
+    let _ = db.exec_params("UPDATE lifecycle_reviews SET verdict_json=?1 WHERE review_id=?2",
+        [bsqlite.OwnedVal.text(verdict_json), bsqlite.OwnedVal.text(review)])?
+    let _ = db.exec_params("UPDATE verify_runs SET direction=?1 WHERE run_id=?2",
+        [if direction.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(direction) }, bsqlite.OwnedVal.text(run_id)])?
+    let _ = db.exec_params("UPDATE mission_approvals SET selection_json=?1",
+        [bsqlite.OwnedVal.text(selection_json)])?
+}
+
+test "rework queue claims and settles an accepted graph with normalized rounds and multi slices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-rework-graph")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let build = "b1111111-1111-4111-8111-111111111111"
+        let review = "c1111111-1111-4111-8111-111111111111"
+        let run1 = "d1111111-1111-4111-8111-111111111111"
+        let verdict = "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"${SP_PROJECT}\",\"summary\":\"Fix Null!\",\"evidence\":\"line 42\"}]}"
+        let selection = "{\"configuration\":{\"agent_id\":\"mistral-vibe\",\"model\":\"leader-model\",\"options\":{}}}"
+        rwt_setup_build(path, build, review, run1, 1i64, verdict, "Handle empty input", selection)?
+
+        // Hold prevents queuing.
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE lifecycle_state SET resume_required=1")?
+        }
+        assert !queue_leader_rework(path, 1u64)
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE lifecycle_state SET resume_required=0")?
+        }
+
+        assert queue_leader_rework(path, 2u64)
+        assert !queue_leader_rework(path, 3u64)
+        let .Some(queued) = next_job(path)? else { assert false; return }
+        assert queued.turn_id == run1
+        assert queued.selection.configuration.agent_id == "vibe"
+        assert sp_query_text(path, "SELECT json_extract(payload,'$.source') FROM specify_operations WHERE result_key='${run1}'")? == .Some("rework")
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run1}'")? == .Some("queued")
+
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, run1)? }
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run1}'")? == .Some("running")
+        let .Ok(caps) = leader_turn_capabilities(path, SP_MISSION, run1) else { assert false; return }
+        assert caps.rework
+        assert caps.tools.contains("work_slice.propose_rework")
+        assert caps.tools.contains("work_slice.report_scope_hold")
+        assert caps.tools.contains("verify.request_evidence")
+
+        let args = "{\"slices\":[{\"id\":\"fix-null\",\"project_id\":\"${SP_PROJECT}\",\"title\":\"Fix null\",\"objective\":\"Guard Empty Input!\",\"depends_on\":[\"base\"]}]}"
+        assert work_slice_propose_rework(path, SP_MISSION, run1, args, 4u64).is_ok()
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_rework_outcomes")? == 1
+
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, run1, .Completed, 5u64)?
+        }
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_rework_outcomes")? == 0
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run1}'")? == .Some("accepted")
+        assert sp_query_text(path, "SELECT dispatch FROM verify_runs WHERE run_id='${run1}'")? == .Some("dispatched")
+        assert sp_query_text(path, "SELECT phase FROM lifecycle_state WHERE build_id='${build}'")? == .Some("build")
+        assert sp_query_int(path, "SELECT round FROM lifecycle_state WHERE build_id='${build}'")? == 2
+        assert sp_query_text(path, "SELECT blocker FROM lifecycle_state WHERE build_id='${build}'")?.is_none()
+        assert sp_query_text(path, "SELECT review_id FROM lifecycle_state WHERE build_id='${build}'")?.is_none()
+        let saved_graph = sp_query_text(path, "SELECT graph_json FROM lifecycle_rework WHERE build_id='${build}' AND round=2")?.unwrap_or("")
+        assert saved_graph.contains("\"id\":\"fix-null\"")
+        assert !saved_graph.contains("\"worker\":null")
+        assert sp_query_text(path, "SELECT findings FROM verify_rounds WHERE round=2")?
+            == .Some("[[\"${SP_PROJECT}\",\"fix null\",\"line 42\"]]")
+        assert sp_query_text(path, "SELECT objectives FROM verify_rounds WHERE round=2")?
+            == .Some("[[\"${SP_PROJECT}\",\"guard empty input\"]]")
+        assert sp_query_int(path, "SELECT count(*) FROM blood_multi_slices WHERE build_id='${build}' AND slice_id='fix-null' AND state='queued'")? == 1
+        assert sp_query_text(path, "SELECT graph_json FROM blood_multi_builds WHERE build_id='${build}'")?.unwrap_or("").contains("\"fix-null\"")
+    }
+}
+
+test "rework settlement enforces no-progress budget integrated-id and handles scope hold evidence and recovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-rework-outcomes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let build = "b2222222-2222-4222-8222-222222222222"
+        let review = "c2222222-2222-4222-8222-222222222222"
+        let run_np = "d2222222-2222-4222-8222-222222222222"
+        let run_ev = "d3333333-3333-4333-8333-333333333333"
+        let run_sh = "d4444444-4444-4444-8444-444444444444"
+        let run_bg = "d5555555-5555-4555-8555-555555555555"
+        let run_rec = "d6666666-6666-4666-8666-666666666666"
+        let verdict = "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"${SP_PROJECT}\",\"summary\":\"Same Finding\",\"evidence\":\"ev\"}]}"
+        let selection = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"leader-model\",\"options\":{}}}"
+        rwt_setup_build(path, build, review, run_np, 2i64, verdict, "", selection)?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                INSERT INTO lifecycle_rework VALUES('${build}',2,'[]');
+                INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES('prior-run','${review}','leader','accepted');
+                INSERT INTO verify_rounds VALUES('${build}',2,'prior-run','[["${SP_PROJECT}","same finding","ev"]]','[["${SP_PROJECT}","try again"]]');
+            """)?
+            // Re-bump latest seq back onto run_np.
+            let _ = db.exec("UPDATE verify_runs SET seq=100 WHERE run_id='${run_np}'")?
+        }
+
+        // 1. No-progress rejection.
+        assert queue_leader_rework(path, 10u64)
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, run_np)? }
+        let np_args = "{\"slices\":[{\"id\":\"retry-1\",\"project_id\":\"${SP_PROJECT}\",\"title\":\"Retry\",\"objective\":\"Try Again!\",\"depends_on\":[]}]}"
+        assert work_slice_propose_rework(path, SP_MISSION, run_np, np_args, 11u64).is_ok()
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, run_np, .Completed, 12u64)?
+        }
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run_np}'")? == .Some("failed")
+        assert sp_query_text(path, "SELECT error_code FROM verify_runs WHERE run_id='${run_np}'")? == .Some("verify_no_progress")
+        assert sp_query_text(path, "SELECT blocker FROM lifecycle_state WHERE build_id='${build}'")? == .Some("verify_no_progress")
+
+        // 2. Scope hold.
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE lifecycle_state SET blocker='verify_rework'")?
+            let _ = db.exec("INSERT INTO verify_runs(seq,run_id,review_id,kind,state) VALUES(101,'${run_sh}','${review}','leader','queued')")?
+        }
+        assert queue_leader_rework(path, 20u64)
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, run_sh)? }
+        assert work_slice_report_scope_hold(path, SP_MISSION, run_sh, "{}", 21u64).is_ok()
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, run_sh, .Completed, 22u64)?
+        }
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run_sh}'")? == .Some("failed")
+        assert sp_query_text(path, "SELECT error_code FROM verify_runs WHERE run_id='${run_sh}'")? == .Some("scope_change_required")
+        assert sp_query_text(path, "SELECT blocker FROM lifecycle_state WHERE build_id='${build}'")? == .Some("verify_rework")
+
+        // 3. Evidence required.
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO verify_runs(seq,run_id,review_id,kind,state) VALUES(102,'${run_ev}','${review}','leader','queued')")?
+        }
+        assert queue_leader_rework(path, 30u64)
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, run_ev)? }
+        assert verify_request_evidence(path, SP_MISSION, run_ev, "{\"summary\":\"Need logs for timeout.\"}", 31u64).is_ok()
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, run_ev, .Completed, 32u64)?
+        }
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run_ev}'")? == .Some("failed")
+        assert sp_query_text(path, "SELECT error_code FROM verify_runs WHERE run_id='${run_ev}'")? == .Some("evidence_required")
+        assert sp_query_text(path, "SELECT blocker FROM lifecycle_state WHERE build_id='${build}'")? == .Some("verify_evidence_required")
+
+        // 4. Budget exhausted.
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE lifecycle_state SET round=4,blocker='verify_rework'")?
+            let _ = db.exec("UPDATE lifecycle_reviews SET round=4 WHERE review_id='${review}'")?
+            let _ = db.exec("INSERT INTO verify_runs(seq,run_id,review_id,kind,state) VALUES(103,'${run_bg}','${review}','leader','queued')")?
+        }
+        assert queue_leader_rework(path, 40u64)
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, run_bg)? }
+        let bg_args = "{\"slices\":[{\"id\":\"fresh-slice\",\"project_id\":\"${SP_PROJECT}\",\"title\":\"Fresh\",\"objective\":\"Brand new fix\",\"depends_on\":[]}]}"
+        assert work_slice_propose_rework(path, SP_MISSION, run_bg, bg_args, 41u64).is_ok()
+        provide { Store.Sqlite(path) } {
+            let _ = Store.finish(SP_MISSION, run_bg, .Completed, 42u64)?
+        }
+        assert sp_query_text(path, "SELECT error_code FROM verify_runs WHERE run_id='${run_bg}'")? == .Some("verify_budget")
+        assert sp_query_text(path, "SELECT blocker FROM lifecycle_state WHERE build_id='${build}'")? == .Some("verify_budget")
+
+        // 5. Recovery interrupts running rework and clears staged outcome.
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE lifecycle_state SET round=2,blocker='verify_rework'")?
+            let _ = db.exec("UPDATE lifecycle_reviews SET round=2 WHERE review_id='${review}'")?
+            let _ = db.exec("INSERT INTO verify_runs(seq,run_id,review_id,kind,state) VALUES(104,'${run_rec}','${review}','leader','queued')")?
+        }
+        assert queue_leader_rework(path, 50u64)
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, run_rec)? }
+        assert work_slice_report_scope_hold(path, SP_MISSION, run_rec, "{}", 51u64).is_ok()
+        provide { Store.Sqlite(path) } {
+            let _ = Store.recover(52u64)?
+        }
+        assert sp_query_text(path, "SELECT state FROM verify_runs WHERE run_id='${run_rec}'")? == .Some("interrupted")
+        assert sp_query_text(path, "SELECT error_code FROM verify_runs WHERE run_id='${run_rec}'")? == .Some("host_interrupted")
+        assert sp_query_int(path, "SELECT count(*) FROM blood_leader_rework_outcomes")? == 0
+    }
+}

@@ -161,19 +161,40 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
 
     let budget_ms = std.num.min(request.timeout_ms, MAX_ASSESSMENT_TURN_MS)
     let budget_ns = budget_ms * 1_000_000u64
-    let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+    let provider_request = host_blood.agents.RunRequest {
         request_id: binding.attempt_id.clone(),
         effective_selection: selection,
         text: request.text.clone(),
         history: request.history.clone(),
         tool_binding: .Some(request.binding_token.clone()),
-    }) catch {
+    }
+    let run_id = host_blood.agents.Adapter.start(provider_request) catch {
         error => {
             let _ = error
             return .Finished(.Failed)
         },
     }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    host_blood.conversations.record_started_acp_input(
+        request.path.clone(), "assessment", host_blood.conversations.prepare_acp_input(provider_request.clone()),
+    )
+    if host_blood.conversations.open_raw_trace(
+        request.path.clone(), binding.attempt_id.clone(),
+        provider_request.effective_selection.configuration.agent_id.clone(),
+    ) {
+        host_blood.conversations.record_raw_prompt(
+            request.path.clone(), binding.attempt_id.clone(), "assessment",
+            host_blood.harnesses.providers.vibe.prompt_blocks(provider_request.clone()),
+        )
+    }
+    let raw_completed = false
+    defer {
+        if !raw_completed {
+            host_blood.conversations.close_raw_trace(
+                request.path.clone(), binding.attempt_id.clone(), false, "Provider turn interrupted",
+            )
+        }
+    }
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
     loop {
@@ -190,6 +211,10 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
         match update {
             .Pending => (),
             .TextDelta(chunk) => {
+                host_blood.conversations.record_raw_update(
+                    request.path.clone(), binding.attempt_id.clone(), "text_delta",
+                    "agent_message_chunk", "{\"text\":${std.json.encode(chunk.clone())}}",
+                )
                 if !assessment_append_partial(request.path.clone(), binding.clone(), chunk) {
                     return .Finished(.Failed)
                 }
@@ -200,6 +225,10 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
             .Completed => {
                 if Cancellation.requested(scope.clone()) { return .Cancelled }
                 if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
+                raw_completed = true
+                host_blood.conversations.close_raw_trace(
+                    request.path.clone(), binding.attempt_id.clone(), true, "Provider turn completed",
+                )
                 match assessment_stored_submission(request.path.clone(), binding.clone()) {
                     .Some(result_json) => return .Finished(.Completed { result_json: result_json }),
                     .None => return .Finished(.Failed),

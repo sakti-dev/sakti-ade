@@ -232,3 +232,83 @@ test "publish: a divergent mission ref is refused and left untouched" {
         assert ig_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
     }
 }
+
+test "Merge repair proves JSON whitespace with pinned parents and leaves both refs intact" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("merge-repair-proof")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        ig_init(repo)?
+        ig_write(repo, "state.json", "{\"value\":0}\n")?
+        ig_git(repo, ["add", "state.json"])?
+        ig_git(repo, ["commit", "-qm", "base JSON"])?
+        ig_git(repo, ["branch", "mission"])?
+        ig_write(repo, "state.json", "{ \"value\": 1 }\n")?
+        ig_git(repo, ["commit", "-qam", "target whitespace"])?
+        let target = ig_text(repo, ["rev-parse", "HEAD"])
+        ig_git(repo, ["checkout", "--quiet", "mission"])?
+        ig_write(repo, "state.json", "{\"value\":1}\n")?
+        ig_git(repo, ["commit", "-qam", "mission formatting"])?
+        let mission = ig_text(repo, ["rev-parse", "HEAD"])
+        let tree = ig_text(repo, ["rev-parse", "HEAD^{tree}"])
+        let candidate = ig_text(repo, ["commit-tree", tree.clone(), "-p", target.clone(), "-p", mission.clone(), "-m", "repair"])
+        let reversed = ig_text(repo, ["commit-tree", tree, "-p", mission.clone(), "-p", target.clone(), "-m", "reversed"])
+        let pin = host_blood.missions.MergeReviewedProject {
+            project_id: "project", target_branch: "refs/heads/main",
+            target_commit: target.clone(), mission_commit: mission.clone(),
+        }
+        let .Some(conflict) = observe_repair_conflict(repo, target, mission) else { assert false; return }
+        assert conflict.paths == ["state.json"]
+        assert equivalent_merge_repair(repo, pin, conflict, candidate)
+        assert !equivalent_merge_repair(repo, pin, conflict, reversed)
+        let bad = conflict.clone()
+        bad.conflict_tree = target.clone()
+        assert !equivalent_merge_repair(repo, pin, bad, candidate)
+        assert ig_text(repo, ["rev-parse", "refs/heads/main"]) == target
+        assert ig_text(repo, ["rev-parse", "refs/heads/mission"]) == mission
+    }
+}
+
+test "Merge repair JSON comparison keeps string spaces, key order, duplicate keys, and number tokens" {
+    assert repair_json_tokens(r#" { "x": "a b" } "#) == repair_json_tokens(r#"{"x":"a b"}"#)
+    assert repair_json_tokens(r#"{"x":"a b"}"#) != repair_json_tokens(r#"{"x":"ab"}"#)
+    assert repair_json_tokens(r#"{"x":1,"x":2}"#) == .Some(r#"{"x":1,"x":2}"#)
+    assert repair_json_tokens(r#"{"x":1,"y":2}"#) != repair_json_tokens(r#"{"y":2,"x":1}"#)
+    assert repair_json_tokens(r#"{"x":1}"#) != repair_json_tokens(r#"{"x":1.0}"#)
+    assert repair_json_tokens(r#"{"x":"\u0061"}"#) != repair_json_tokens(r#"{"x":"a"}"#)
+    assert repair_json_tokens(r#"{"x":}"#).is_none()
+}
+
+test "inherited Verify candidate uses the exact Rust combined commit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("rust-merge-candidate")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        ig_init(repo)?
+        ig_git(repo, ["branch", "mission"])?
+        ig_write(repo, "target.txt", "target\n")?
+        ig_git(repo, ["add", "target.txt"])?
+        ig_git(repo, ["commit", "-qm", "target"])?
+        let target = ig_text(repo, ["rev-parse", "HEAD"])
+        ig_git(repo, ["checkout", "-q", "mission"])?
+        ig_write(repo, "mission.txt", "mission\n")?
+        ig_git(repo, ["add", "mission.txt"])?
+        ig_git(repo, ["commit", "-qm", "mission"])?
+        let mission = ig_text(repo, ["rev-parse", "HEAD"])
+        let tree = ig_text(repo, ["merge-tree", "--write-tree", "--no-messages", target.clone(), mission.clone()])
+        let git = git_tool() ?? assert false
+        let env = guarded_env(git)
+        for key in ["AUTHOR", "COMMITTER"] {
+            env.push("GIT_${key}_NAME=Sakti")
+            env.push("GIT_${key}_EMAIL=mission@localhost")
+            env.push("GIT_${key}_DATE=1000000000 +0000")
+        }
+        let raw = spawn(git, repo, ["commit-tree", tree.clone(), "-p", target.clone(), "-p", mission.clone(),
+            "-m", "Merge approved Mission result"], GIT_META_LIMIT, move env, .None) ?? assert false
+        assert raw.ok
+        let candidate = without_final_newline(text_of(raw.out) ?? assert false) ?? assert false
+        let wrong = ig_text(repo, ["commit-tree", tree, "-p", target.clone(), "-p", mission.clone(), "-m", "Different metadata"])
+        assert matches_rust_review_candidate(repo, target, mission, candidate)
+        assert !matches_rust_review_candidate(repo, target, mission, wrong)
+    }
+}

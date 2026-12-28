@@ -33,196 +33,340 @@ pub layer Git.Host: Git needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     fn apply(intent: Intent) -> str fails { Error } {
-        let request_id = intent.request_id.clone()
-        let pin = intent.pin
-        let candidate = pin.merge_candidate ?? pin.mission_commit.clone()
-        if !host_blood.missions.specify.valid_uuid(request_id)
-            || !host_blood.missions.specify.valid_uuid(pin.build_id)
-            || !host_blood.missions.specify.valid_uuid(pin.project_id) {
-            fail .InvalidRequest
+        provide { host_blood.toolkits.codemode.NoCancellation, host_blood.missions.MergeAssessmentEvidence.Git } {
+            mg_apply(intent, "refs/heads/sakti/blood-missions/${intent.pin.build_id}", .None)?
         }
-        if !mg_full_oid(pin.target_commit) || !mg_full_oid(pin.mission_commit) || !mg_full_oid(candidate) {
-            fail .InvalidRequest
-        }
-        if !mg_heads_ref(pin.target_branch) {
-            fail .InvalidRequest
-        }
-        let mission_ref = "refs/heads/sakti/blood-missions/${pin.build_id}"
-        if pin.target_branch == mission_ref {
-            fail .InvalidRequest
-        }
-        let witness = "refs/sakti/mission-merge/${request_id}/${pin.project_id}"
-        let .Some(project_path) = mg_project_root(pin.project_id)? else { fail .CheckoutUnavailable }
-        let .Some(git) = mg_git_tool() else { fail .GitFailed }
-        let checkout = try {
-            host_blood.projects.CheckoutResolver.resolve(project_path)?
-        } catch {
-            _ => fail .CheckoutUnavailable,
-        }
-        if !mg_ok(git, checkout.root_path, ["check-ref-format", pin.target_branch.clone()]) {
-            fail .InvalidRequest
-        }
-        if !mg_ok(git, checkout.root_path, ["check-ref-format", witness.clone()]) {
-            fail .InvalidRequest
-        }
-        let root = checkout.root_path.clone()
-        let common = checkout.common_dir.clone()
-        let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
-        match saved {
-            .Some(existing) => {
-                if existing != candidate {
-                    fail .CheckoutUnavailable
-                }
-                if !mg_direct(git, root, witness, candidate) {
-                    fail .CheckoutUnavailable
-                }
-                if !mg_direct(git, root, mission_ref, pin.mission_commit)
-                    || !mg_direct(git, root, pin.target_branch, candidate)
-                    || !mg_ancestor(git, root, pin.target_commit, candidate) {
-                    fail .ReviewPinChanged
-                }
-                if !mg_live(project_path, root, common) {
-                    fail .CheckoutUnavailable
-                }
-                if !mg_ordinary(git, root) {
-                    fail .CheckoutUnavailable
-                }
-                let placement = mg_placement(git, root, pin.target_branch)?
-                if placement is .Here && !mg_clean(git, root, candidate) {
-                    fail .DirtyTarget
-                }
-                return candidate.clone()
-            },
-            .None => (),
-        }
-        if !mg_direct(git, root, pin.target_branch, pin.target_commit)
-            || !mg_direct(git, root, mission_ref, pin.mission_commit) {
+    }
+}
+
+pub struct LegacyGitFence {
+    pub path: str,
+    pub job: MergeAssessmentJob,
+    pub member: host_blood.missions.MergeMember,
+    pub project: host_blood.missions.MergeReviewedProject,
+    pub effect: LegacyMergeEffect,
+    pub proof: Option<host_blood.missions.MergeRepairProof>,
+}
+
+pub fn apply_legacy_merge(fence: LegacyGitFence) -> str needs {
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.missions.MergeAssessmentEvidence,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { Error } {
+    if fence.job.recovering { fail .ReviewPinChanged }
+    let intent = Intent {
+        request_id: fence.job.operation_id.clone(),
+        pin: Pin {
+            build_id: fence.job.authority.input.build.build_id.clone(), project_id: fence.project.project_id.clone(),
+            target_branch: fence.project.target_branch.clone(), target_commit: fence.project.target_commit.clone(),
+            mission_commit: fence.project.mission_commit.clone(), merge_candidate: .Some(fence.effect.candidate.clone()),
+        },
+    }
+    mg_apply(intent, "refs/heads/${fence.member.branch}", .Some(fence.clone()))?
+}
+
+priv fn mg_legacy_current(fence: Option<LegacyGitFence>, root: str, common: str) -> bool needs {
+    std.sys.Fs, std.sys.Clock, host_blood.toolkits.codemode.Cancellation,
+} {
+    let .Some(legacy) = fence else { return true }
+    if host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+        mission_id: legacy.job.authority.input.build.mission_id.clone(), attempt_id: legacy.job.operation_id.clone(),
+    }) { return false }
+    if legacy.member.location.root != root || legacy.member.location.common != common { return false }
+    let root_id = std.sys.Fs.lstat(root) ?? return false
+    let common_id = std.sys.Fs.lstat(common) ?? return false
+    let worktree = std.sys.Fs.lstat(legacy.member.tree) ?? return false
+    if "${root_id.dev}:${root_id.inode}" != legacy.member.location.root_id
+        || "${common_id.dev}:${common_id.inode}" != legacy.member.location.common_id
+        || "${worktree.dev}:${worktree.inode}" != legacy.member.directory { return false }
+    let outstanding = legacy_outstanding_merge(legacy.path, legacy.job) ?? return false
+    outstanding == .Some(legacy.effect.clone())
+}
+
+priv fn mg_apply(intent: Intent, mission_ref: str, legacy: Option<LegacyGitFence>) -> str needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.missions.MergeAssessmentEvidence,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { Error } {
+    let request_id = intent.request_id.clone()
+    let proof_in = intent.proof.clone()
+    let pin = intent.pin
+    let candidate = pin.merge_candidate ?? pin.mission_commit.clone()
+    if !host_blood.missions.specify.valid_uuid(request_id)
+        || !host_blood.missions.specify.valid_uuid(pin.build_id)
+        || !host_blood.missions.specify.valid_uuid(pin.project_id) {
+        fail .InvalidRequest
+    }
+    if !mg_full_oid(pin.target_commit) || !mg_full_oid(pin.mission_commit) || !mg_full_oid(candidate) {
+        fail .InvalidRequest
+    }
+    if !mg_heads_ref(pin.target_branch) {
+        fail .InvalidRequest
+    }
+    if !mg_heads_ref(mission_ref) || pin.target_branch == mission_ref {
+        fail .InvalidRequest
+    }
+    let witness = "refs/sakti/mission-merge/${request_id}/${pin.project_id}"
+    let .Some(project_path) = mg_project_root(pin.project_id)? else { fail .CheckoutUnavailable }
+    let .Some(git) = mg_git_tool() else { fail .GitFailed }
+    let checkout = try {
+        host_blood.projects.CheckoutResolver.resolve(project_path)?
+    } catch {
+        _ => fail .CheckoutUnavailable,
+    }
+    if !mg_ok(git, checkout.root_path, ["check-ref-format", pin.target_branch.clone()]) {
+        fail .InvalidRequest
+    }
+    if !mg_ok(git, checkout.root_path, ["check-ref-format", witness.clone()]) {
+        fail .InvalidRequest
+    }
+    let root = checkout.root_path.clone()
+    let common = checkout.common_dir.clone()
+    if !mg_legacy_current(legacy, root, common) { fail .ReviewPinChanged }
+    let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
+    match saved {
+        .Some(existing) => {
+            if existing != candidate {
+                fail .CheckoutUnavailable
+            }
+            if !mg_direct(git, root, witness, candidate) {
+                fail .CheckoutUnavailable
+            }
+            if !mg_direct(git, root, mission_ref, pin.mission_commit)
+                || !mg_direct(git, root, pin.target_branch, candidate)
+                || !mg_ancestor(git, root, pin.target_commit, candidate) {
+                fail .ReviewPinChanged
+            }
+            if !mg_live(project_path, root, common) {
+                fail .CheckoutUnavailable
+            }
+            if !mg_ordinary(git, root) {
+                fail .CheckoutUnavailable
+            }
+            let placement = mg_placement(git, root, pin.target_branch)?
+            if placement is .Here && !mg_clean(git, root, candidate) {
+                fail .DirtyTarget
+            }
+            return candidate.clone()
+        },
+        .None => (),
+    }
+    if !mg_direct(git, root, pin.target_branch, pin.target_commit)
+        || !mg_direct(git, root, mission_ref, pin.mission_commit) {
+        fail .ReviewPinChanged
+    }
+    let proof: Option<host_blood.missions.MergeRepairProof> = match legacy {
+        .Some(fence) => fence.proof.clone(),
+        .None => proof_in.clone(),
+    }
+    if proof is .Some(accepted) {
+        if accepted.candidate != candidate || accepted.request.project_id != pin.project_id
+            || accepted.evidence_id != host_blood.missions.merge_repair_evidence_id(accepted.request.clone(), candidate.clone()) {
             fail .ReviewPinChanged
         }
+        match legacy {
+            .Some(fence) => {
+                if accepted.request.input != fence.job.authority.input
+                    || accepted.request.leader != fence.job.authority.leader
+                    || !host_blood.missions.integration.equivalent_merge_repair(
+                        root, fence.project, accepted.request.evidence, candidate,
+                    ) {
+                    fail .ReviewPinChanged
+                }
+            },
+            .None => {
+                let reviewed = host_blood.missions.MergeReviewedProject {
+                    project_id: pin.project_id.clone(),
+                    mission_commit: pin.mission_commit.clone(),
+                    target_branch: pin.target_branch.clone(),
+                    target_commit: pin.target_commit.clone(),
+                    merged_commit: .None,
+                    merge_candidate: if candidate == pin.mission_commit { .None } else { .Some(candidate.clone()) },
+                }
+                if accepted.request.input.build.build_id != pin.build_id
+                    || accepted.request.input.review_id.is_empty()
+                    || !host_blood.missions.integration.equivalent_merge_repair(
+                        root, reviewed, accepted.request.evidence, candidate,
+                    ) {
+                    fail .ReviewPinChanged
+                }
+            },
+        }
+    } else if legacy.is_some() {
+        if !host_blood.missions.integration.matches_rust_review_candidate(root, pin.target_commit, pin.mission_commit, candidate) {
+            fail .ReviewPinChanged
+        }
+    } else {
         let computed = host_blood.missions.integration.combine(root, pin.target_commit, pin.mission_commit) catch {
             _ => fail .ReviewPinChanged,
         }
         if computed != candidate { fail .ReviewPinChanged }
-        if !mg_ancestor(git, root, pin.target_commit, candidate) {
-            fail .ReviewPinChanged
-        }
-        if !mg_ordinary(git, root) {
-            fail .CheckoutUnavailable
-        }
-        let placement = mg_placement(git, root, pin.target_branch)?
-        if placement is .Here && !mg_clean(git, root, pin.target_commit) {
-            fail .DirtyTarget
-        }
-        let cmd = std.sys.command(git.program)
-        mg_guards(mut cmd)
-        std.sys.arg(mut cmd, "-C")
-        std.sys.arg(mut cmd, root)
-        std.sys.arg(mut cmd, "update-ref")
-        std.sys.arg(mut cmd, "--no-deref")
-        std.sys.arg(mut cmd, "--stdin")
-        std.sys.arg(mut cmd, "-m")
-        std.sys.arg(mut cmd, request_id)
-        cmd.env = .Some(mg_guarded_env(git))
-        let elapsed = std.sys.Clock.now() - git.started
-        if elapsed >= MG_TIMEOUT_NS {
-            fail .GitFailed
-        }
-        std.sys.timeout(mut cmd, MG_TIMEOUT_NS - elapsed)
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe,
-            stdout: .Capture,
-            stderr: .Capture,
-            own_group: true,
-            reset_sigpipe: true,
-            detached: false,
-        }) ?? fail .GitFailed
-        defer std.sys.IoChild.abort(move child)
-        let batch = "start\nverify ${mission_ref} ${pin.mission_commit}\nupdate ${pin.target_branch} ${candidate} ${pin.target_commit}\ncreate ${witness} ${candidate}\nprepare\n"
-        let pending = std.bytes.Bytes.new()
-        std.sys.IoChild.write_all(mut child, std.bytes.of_str(batch)) ?? fail .GitFailed
-        if !mg_reply(mut child, mut pending, "start: ok\n")
-            || !mg_reply(mut child, mut pending, "prepare: ok\n") {
-            if !mg_direct(git, root, pin.target_branch, pin.target_commit)
-                || !mg_direct(git, root, mission_ref, pin.mission_commit) {
-                fail .ReviewPinChanged
-            }
-            fail .GitFailed
-        }
-        // Prepare holds the target lock and the witness lock. Recheck everything the
-        // transaction depends on before touching the worktree or committing.
-        if !mg_live(project_path, root, common) {
-            fail .CheckoutUnavailable
-        }
-        if !mg_direct(git, root, mission_ref, pin.mission_commit) {
-            fail .ReviewPinChanged
-        }
-        if !mg_ordinary(git, root) {
-            fail .CheckoutUnavailable
-        }
-        let live = mg_placement(git, root, pin.target_branch)?
-        if live != placement {
-            fail .CheckoutUnavailable
-        }
-        if live is .Here && !mg_clean(git, root, pin.target_commit) {
-            fail .DirtyTarget
-        }
-        if live is .Here && candidate != pin.target_commit {
-            if !mg_ok(git, root, ["read-tree", "-m", "-u", pin.target_commit.clone(), candidate.clone()]) {
-                fail .GitFailed
-            }
-        }
-        if live is .Here && !mg_clean(git, root, candidate) {
-            fail .CheckoutUnavailable
-        }
-        if !mg_direct(git, root, mission_ref, pin.mission_commit) {
-            fail .ReviewPinChanged
-        }
-        if !mg_ordinary(git, root) {
-            fail .CheckoutUnavailable
-        }
-        if mg_placement(git, root, pin.target_branch)? != live {
-            fail .CheckoutUnavailable
-        }
-        std.sys.IoChild.write_all(mut child, std.bytes.of_str("commit\n")) ?? fail .GitFailed
-        if !mg_reply(mut child, mut pending, "commit: ok\n") {
-            fail .GitFailed
-        }
-        std.sys.IoChild.close_stdin(mut child)
-        let drain = std.bytes.Bytes.new()
-        loop {
-            let count = std.sys.IoChild.read_stdout_within(mut child, mut drain, MG_REPLY_NS) catch {
-                std.sys.IoError { .. } => 0,
-            }
-            if count == 0 || drain.len() > MG_META_LIMIT {
-                break
-            }
-        }
-        let waited = std.sys.IoChild.wait_within(mut child, MG_REPLY_NS) catch {
-            std.sys.IoError { .. } => fail .GitFailed,
-        }
-        let committed = match waited {
-            .Some(exit) => match exit {
-                .Code { code } => code == 0,
-                _ => false,
-            },
-            .None => false,
-        }
-        if !committed {
-            fail .GitFailed
-        }
-        let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
-        let .Some(existing) = saved else { fail .GitFailed }
-        if existing != candidate || !mg_direct(git, root, witness, candidate) {
-            fail .CheckoutUnavailable
-        }
-        if !mg_direct(git, root, pin.target_branch, candidate) {
-            fail .GitFailed
-        }
-        if live is .Here && !mg_clean(git, root, candidate) {
-            fail .GitFailed
-        }
-        candidate.clone()
     }
+    if !mg_ancestor(git, root, pin.target_commit, candidate) {
+        fail .ReviewPinChanged
+    }
+    if legacy is .Some(fence) && !host_blood.missions.MergeAssessmentEvidence.inspect(fence.member, fence.project, .None) {
+        fail .ReviewPinChanged
+    }
+    if !mg_ordinary(git, root) {
+        fail .CheckoutUnavailable
+    }
+    let placement = mg_placement(git, root, pin.target_branch)?
+    if legacy is .Some(fence) && (placement is .Here) != fence.effect.checked_out { fail .CheckoutUnavailable }
+    if placement is .Here && !mg_clean(git, root, pin.target_commit) {
+        fail .DirtyTarget
+    }
+    let cmd = std.sys.command(git.program)
+    mg_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, "update-ref")
+    std.sys.arg(mut cmd, "--no-deref")
+    std.sys.arg(mut cmd, "--stdin")
+    std.sys.arg(mut cmd, "-m")
+    std.sys.arg(mut cmd, request_id)
+    cmd.env = .Some(mg_guarded_env(git))
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= MG_TIMEOUT_NS {
+        fail .GitFailed
+    }
+    std.sys.timeout(mut cmd, MG_TIMEOUT_NS - elapsed)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) ?? fail .GitFailed
+    defer std.sys.IoChild.abort(move child)
+    let batch = "start\nverify ${mission_ref} ${pin.mission_commit}\nupdate ${pin.target_branch} ${candidate} ${pin.target_commit}\ncreate ${witness} ${candidate}\nprepare\n"
+    let pending = std.bytes.Bytes.new()
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(batch)) ?? fail .GitFailed
+    if !mg_reply(mut child, mut pending, "start: ok\n")
+        || !mg_reply(mut child, mut pending, "prepare: ok\n") {
+        if !mg_direct(git, root, pin.target_branch, pin.target_commit)
+            || !mg_direct(git, root, mission_ref, pin.mission_commit) {
+            fail .ReviewPinChanged
+        }
+        fail .GitFailed
+    }
+    // Prepare holds the target lock and the witness lock. Recheck everything the
+    // transaction depends on before touching the worktree or committing.
+    if !mg_live(project_path, root, common) {
+        fail .CheckoutUnavailable
+    }
+    if !mg_legacy_current(legacy, root, common) { fail .ReviewPinChanged }
+    if !mg_direct(git, root, mission_ref, pin.mission_commit) {
+        fail .ReviewPinChanged
+    }
+    if !mg_ordinary(git, root) {
+        fail .CheckoutUnavailable
+    }
+    let live = mg_placement(git, root, pin.target_branch)?
+    if live != placement {
+        fail .CheckoutUnavailable
+    }
+    if live is .Here && !mg_clean(git, root, pin.target_commit) {
+        fail .DirtyTarget
+    }
+    if live is .Here && candidate != pin.target_commit {
+        if !mg_ok(git, root, ["read-tree", "-m", "-u", pin.target_commit.clone(), candidate.clone()]) {
+            fail .GitFailed
+        }
+    }
+    if live is .Here && !mg_clean(git, root, candidate) {
+        fail .CheckoutUnavailable
+    }
+    if !mg_direct(git, root, mission_ref, pin.mission_commit) {
+        fail .ReviewPinChanged
+    }
+    if !mg_ordinary(git, root) {
+        fail .CheckoutUnavailable
+    }
+    if mg_placement(git, root, pin.target_branch)? != live {
+        fail .CheckoutUnavailable
+    }
+    if !mg_legacy_current(legacy, root, common) { fail .ReviewPinChanged }
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str("commit\n")) ?? fail .GitFailed
+    if !mg_reply(mut child, mut pending, "commit: ok\n") {
+        fail .GitFailed
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    let drain = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.IoChild.read_stdout_within(mut child, mut drain, MG_REPLY_NS) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if count == 0 || drain.len() > MG_META_LIMIT {
+            break
+        }
+    }
+    let waited = std.sys.IoChild.wait_within(mut child, MG_REPLY_NS) catch {
+        std.sys.IoError { .. } => fail .GitFailed,
+    }
+    let committed = match waited {
+        .Some(exit) => match exit {
+            .Code { code } => code == 0,
+            _ => false,
+        },
+        .None => false,
+    }
+    if !committed {
+        fail .GitFailed
+    }
+    let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
+    let .Some(existing) = saved else { fail .GitFailed }
+    if existing != candidate || !mg_direct(git, root, witness, candidate) {
+        fail .CheckoutUnavailable
+    }
+    if !mg_direct(git, root, pin.target_branch, candidate) {
+        fail .GitFailed
+    }
+    if live is .Here && !mg_clean(git, root, candidate) {
+        fail .GitFailed
+    }
+    candidate.clone()
+}
+
+pub fn legacy_merge_checked_out(member: host_blood.missions.MergeMember, project: host_blood.missions.MergeReviewedProject) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { Error } {
+    let .Some(git) = mg_git_tool() else { fail .GitFailed }
+    mg_placement(git, member.location.root, project.target_branch)? is .Here
+}
+
+pub enum LegacyMergeObservation { Applied, Untouched }
+
+/// Recovery observes only the persisted intent. An absent witness permits
+/// an untouched result only if refs, locks, index and checkout still agree.
+pub fn observe_legacy_merge(fence: LegacyGitFence) -> Option<LegacyMergeObservation> needs {
+    host_blood.missions.MergeAssessmentEvidence, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let root = fence.member.location.root
+    let common = fence.member.location.common
+    let candidate = fence.effect.candidate
+    let target = fence.project.target_branch
+    if !mg_full_oid(candidate) || !mg_heads_ref(target) { return .None }
+    let marker = "refs/sakti/mission-merge/${fence.job.operation_id}/${fence.project.project_id}"
+    let git = mg_git_tool() ?? return .None
+    let listed = mg_run(git, root, ["show-ref", "--exists", marker.clone()]) ?? return .None
+    let placement = mg_placement(git, root, target) ?? return .None
+    if (placement is .Here) != fence.effect.checked_out || !mg_ordinary(git, root) { return .None }
+    if listed.exit_code == .Some(2i64) {
+        for name in [marker.clone(), target.clone()] {
+            let lock = mg_present(std.path.join(common, "$name.lock")) ?? return .None
+            if lock { return .None }
+        }
+        if !host_blood.missions.MergeAssessmentEvidence.inspect(fence.member, fence.project, .None) { return .None }
+        return .Some(.Untouched)
+    }
+    if !listed.ok || !mg_direct(git, root, marker, candidate)
+        || !host_blood.missions.MergeAssessmentEvidence.inspect(fence.member, fence.project, .Some(candidate.clone()))
+        || !mg_ancestor(git, root, fence.project.target_commit, candidate) { return .None }
+    .Some(.Applied)
 }
 
 /// The Project root the Host registry saved for `project_id`.
@@ -476,6 +620,7 @@ priv struct MgGit {
 /// One finished Git call: whether it exited zero, and exactly the bytes it printed.
 priv struct MgAnswer {
     ok: bool,
+    exit_code: Option<i64>,
     out: Vec<u8>,
 }
 
@@ -584,11 +729,11 @@ priv fn mg_run(git: MgGit, where: str, args: [str]) -> Option<MgAnswer> needs { 
     if out.timed_out || out.truncated || out.spawn.is_some() {
         return .None
     }
-    let ok = match out.status {
-        .Code { code } => code == 0,
-        _ => false,
+    let exit_code: Option<i64> = match out.status {
+        .Code { code } => .Some(code.to_i64()),
+        _ => .None,
     }
-    .Some(MgAnswer { ok: ok, out: out.stdout.clone() })
+    .Some(MgAnswer { ok: exit_code == .Some(0i64), exit_code, out: out.stdout.clone() })
 }
 
 // ---------------------------------------------------------------------------------------------

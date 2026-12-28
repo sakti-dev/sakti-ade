@@ -269,10 +269,19 @@ test "approved preview pins the commit and check without authorizing a Build or 
             script: "check.sh",
             source: "pinned_base",
         }
-        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check))?
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check.clone()))?
         let head_before = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
         let refs_before = pv_git_text(root.clone(), ["for-each-ref", "--format=%(refname) %(objectname)"])
         let status_before = pv_git_text(root.clone(), ["status", "--porcelain=v1", "--untracked-files=all"])
+
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT], .Some(check.clone()))?.is_none()
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT], .None)? ==
+            .Some("contract_freeze_check_required")
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT, "other"], .Some(check.clone()))? ==
+            .Some("contract_freeze_single_project_required")
+        let absent = host_blood.missions.specify.VerificationCheck { script: "absent.sh", source: "pinned_base" }
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT], .Some(absent))? ==
+            .Some("contract_freeze_check_unavailable")
 
         let preview = build_preview(db.clone(), data.clone(), PV_MISSION)?
         assert preview.mission_id == PV_MISSION
@@ -343,7 +352,9 @@ test "reviewed changes include the check snapshot and pinned commit without movi
             script: "check.sh",
             source: "mission_worktree",
         }
-        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check))?
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check.clone()))?
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT], .Some(check.clone()))? ==
+            .Some("contract_freeze_check_snapshot_missing")
         let tree = pv_worktree_fixture(data.clone(), root.clone(), base.clone(), "mission_worktree")?
         std.sys.write_text(std.path.join(tree.clone(), "REVIEW.md"), "reviewed change\n")?
         let branch = "refs/heads/sakti/m/${PV_MISSION}/${PV_PROJECT}"
@@ -379,6 +390,10 @@ test "reviewed changes include the check snapshot and pinned commit without movi
         assert pv_git_text(root.clone(), ["rev-parse", branch.clone()]) == branch_before
         assert pv_git_text(tree.clone(), ["rev-parse", "HEAD"]) == tree_head_before
         assert pv_git_text(tree.clone(), ["status", "--porcelain=v1", "--untracked-files=all"]) == status_before
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT], .Some(check.clone()))?.is_none()
+        std.sys.write_text(std.path.join(tree, "check.sh"), "false\n")?
+        assert max_preview_blocker(db, PV_MISSION, 1, [PV_PROJECT], .Some(check.clone()))? ==
+            .Some("contract_freeze_check_snapshot_stale")
         assert pv_count(db.clone(), "SELECT count(*) FROM build_authorizations")? == 0
         assert pv_count(db, "SELECT count(*) FROM build_operations")? == 0
     }
@@ -399,7 +414,7 @@ test "moved worktree is a conflict and a started Build refuses Specification cha
             script: "check.sh",
             source: "mission_worktree",
         }
-        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check))?
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check.clone()))?
         let tree = pv_worktree_fixture(data.clone(), root.clone(), base.clone(), "mission_worktree")?
         let moved = std.path.join(data.clone(), "moved-worktree")
         pv_git(root.clone(), ["worktree", "move", tree.clone(), moved])?
@@ -472,5 +487,48 @@ test "reviewed documents commit their snapshot and reject a live edit after revi
             _ => ?,
         }
         assert conflict
+    }
+}
+
+test "inherited Build preparation pins one managed worktree and consumes the authorization" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("inherited-build-preparation")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path())?
+        let repo = std.path.join(data, "repo")
+        pv_repo(repo)?
+        let root = std.path.resolve(repo)?
+        let base = pv_git_text(root, ["rev-parse", "HEAD"])
+        let path = std.path.join(data, "host.sqlite3")
+        let build = "33333333-3333-4333-8333-333333333333"
+        let branch = "sakti/m/${PV_MISSION}/${PV_PROJECT}"
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,
+                    specification TEXT,state TEXT,error TEXT);
+                CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_branch TEXT,base_commit TEXT,
+                    branch TEXT,location TEXT,directory_id TEXT,path TEXT,state TEXT,error TEXT);
+            """)?
+            let spec = std.json.encode(PrepSpecification { mission_id: PV_MISSION, revision: 1, content: PrepContent {} })
+            let _ = db.exec_params("INSERT INTO build_authorizations VALUES(?,?,1,?,'preparing',NULL)", [
+                bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(spec),
+            ])?
+            let location = prep_live_location(root)?
+            let _ = db.exec_params("INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,NULL,NULL,'pending',NULL)", [
+                bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(PV_PROJECT), bsqlite.OwnedVal.text(base),
+                bsqlite.OwnedVal.text(branch), bsqlite.OwnedVal.text(std.json.encode(location)),
+            ])?
+        }
+        assert !interrupt_started_preparing(path)
+        assert next_inherited_preparing(path) == .Some(PV_MISSION)
+        assert prepare_inherited(path, data, PV_MISSION) == 1
+        assert pv_count(path, "SELECT count(*) FROM build_members WHERE state='ready' AND path IS NOT NULL AND directory_id IS NOT NULL")? == 1
+        assert pv_count(path, "SELECT count(*) FROM build_authorizations WHERE state='ready'")? == 1
+        assert next_inherited_preparing(path).is_none()
+        assert prepare_inherited(path, data, PV_MISSION) == 0
+        assert pv_git_text(root, ["rev-parse", "refs/heads/${branch}"]) == base
+        assert pv_git_text(root, ["rev-parse", "refs/heads/main"]) == base
     }
 }

@@ -1,0 +1,262 @@
+namespace host_blood
+
+// HTTP/Iroh wire adapter for the attempt-local Worker conversation routes:
+// - GET  /v1/missions/{id}/work-slices/{slice}/chat
+// - GET  /v1/missions/{id}/work-slices/{slice}/chat/handoff?attempt_id=
+// - POST /v1/missions/{id}/work-slices/{slice}/chat/messages
+// - POST /v1/missions/{id}/work-slices/{slice}/chat/finish
+
+@derive(std.Json)
+priv struct WorkerChatMessageEnvelope {
+    pub body: WorkerChatMessageBody,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerChatMessageBody {
+    pub attempt_id: str,
+    pub request_id: str,
+    pub text: str,
+    pub selection: Option<host_blood.agents.Selection> = .None,
+}
+
+@derive(std.Json)
+priv struct WorkerChatFinishEnvelope {
+    pub body: WorkerChatFinishBody,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerChatFinishBody {
+    pub attempt_id: str,
+    pub request_id: str,
+}
+
+priv fn worker_chat_db_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_BUILD_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(root) => .Some(std.path.join(root, "host.sqlite3")),
+        .None => .None,
+    }
+}
+
+priv fn worker_chat_error(error: host_blood.workers.ChatError) -> str {
+    iroh_error(
+        host_blood.workers.chat_error_status(error),
+        host_blood.workers.chat_error_code(error),
+    )
+}
+
+priv fn worker_chat_hex(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    .None
+}
+
+priv fn worker_chat_decode(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index < value.len() {
+        let byte = value.byte(index)
+        if byte == 43u8 {
+            out.push_byte(32u8)
+            index += 1
+        } else if byte == 37u8 {
+            if index + 2u64 >= value.len() { return .None }
+            let high = worker_chat_hex(value.byte(index + 1u64)) ?? return .None
+            let low = worker_chat_hex(value.byte(index + 2u64)) ?? return .None
+            out.push_byte(high * 16u8 + low)
+            index += 3u64
+        } else {
+            out.push_byte(byte)
+            index += 1u64
+        }
+    }
+    match try out.to_str() {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn worker_chat_digits(value: str) -> bool {
+    if value.is_empty() { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48u8 || byte > 57u8 { return false }
+    }
+    true
+}
+
+priv fn worker_chat_page(query: Option<str>) -> Option<host_blood.workers.ChatPage> {
+    let attempt: Option<str> = .None
+    let after_message: Option<u64> = .None
+    let after_reply: Option<u64> = .None
+    let limit: Option<u64> = .None
+    if query is .Some(raw) {
+        if !raw.is_empty() {
+            for pair in raw.split("&") {
+                if pair.is_empty() { return .None }
+                let kv = pair.split("=")
+                if kv.len() != 2u64 { return .None }
+                let key = worker_chat_decode(kv[0].clone()) ?? return .None
+                let value = worker_chat_decode(kv[1].clone()) ?? return .None
+                if key == "attempt_id" && attempt is .None {
+                    if !host_blood.workers.attempt_details.canonical_uuid(value.clone()) {
+                        return .None
+                    }
+                    attempt = .Some(value)
+                } else if key == "after_message" && after_message is .None {
+                    if !worker_chat_digits(value.clone()) { return .None }
+                    let parsed = std.num.parse_u64(value) catch { _ => return .None }
+                    if parsed > 9007199254740991u64 { return .None }
+                    after_message = .Some(parsed)
+                } else if key == "after_reply" && after_reply is .None {
+                    if !worker_chat_digits(value.clone()) { return .None }
+                    let parsed = std.num.parse_u64(value) catch { _ => return .None }
+                    if parsed > 9007199254740991u64 { return .None }
+                    after_reply = .Some(parsed)
+                } else if key == "limit" && limit is .None {
+                    if !worker_chat_digits(value.clone()) { return .None }
+                    let parsed = std.num.parse_u64(value) catch { _ => return .None }
+                    if parsed < 1u64 || parsed > 25u64 { return .None }
+                    limit = .Some(parsed)
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(host_blood.workers.ChatPage {
+        attempt_id: attempt,
+        after_message: after_message ?? 0u64,
+        after_reply: after_reply ?? 0u64,
+        limit: limit ?? 20u64,
+    })
+}
+
+priv fn worker_chat_handoff_attempt(query: Option<str>) -> Option<str> {
+    let .Some(raw) = query else { return .None }
+    if !raw.starts_with("attempt_id=") { return .None }
+    let attempt = raw[11u64..raw.len()].clone()
+    if !host_blood.workers.attempt_details.canonical_uuid(attempt.clone()) { return .None }
+    .Some(attempt)
+}
+
+// Route one Worker conversation request, returning `.None` for unowned paths.
+pub fn worker_chat_route(
+    method: str, path: str, text: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let raw_parts = path.split("?")
+    let base = raw_parts[0]
+    let query: Option<str> = if raw_parts.len() >= 2u64 {
+        let joined = raw_parts[1].clone()
+        if raw_parts.len() > 2u64 {
+            for index in 2..raw_parts.len() {
+                joined.push("?")
+                joined.push(raw_parts[index])
+            }
+        }
+        .Some(joined)
+    } else {
+        .None
+    }
+    let parts = base.split("/")
+    if parts.len() < 7u64 || parts[1] != "v1" || parts[2] != "missions"
+        || parts[4] != "work-slices" || parts[6] != "chat"
+    {
+        return .None
+    }
+    let action = if parts.len() == 8u64 { parts[7].clone() } else { "".clone() }
+    if parts.len() > 8u64
+        || (parts.len() == 8u64
+            && action != "handoff" && action != "messages" && action != "finish")
+    {
+        return .None
+    }
+    let allowed = if action == "messages" || action == "finish" {
+        method == "POST"
+    } else {
+        method == "GET"
+    }
+    if !allowed {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    let mission = parts[3]
+    let slice = parts[5]
+    if !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
+        || !host_blood.workers.attempt_details.valid_slice_id(slice.clone())
+    {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let path_db = worker_chat_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
+    if action == "" {
+        let .Some(page) = worker_chat_page(query) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        return match try host_blood.workers.read_chat(
+            path_db, mission.clone(), slice.clone(), page.attempt_id.clone(), page,
+        ) {
+            .Ok(value) => .Some(iroh_reply(200, value)),
+            .Err(error) => .Some(worker_chat_error(error)),
+        }
+    }
+    if action == "handoff" {
+        let .Some(attempt) = worker_chat_handoff_attempt(query) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        return match try host_blood.workers.read_handoff(
+            path_db, mission.clone(), slice.clone(), attempt,
+        ) {
+            .Ok(value) => .Some(iroh_reply(200, value)),
+            .Err(error) => .Some(worker_chat_error(error)),
+        }
+    }
+    if query is .Some(_) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    if action == "messages" {
+        let envelope = std.json.decode<WorkerChatMessageEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let body = envelope.body
+        return match try host_blood.workers.send_chat(
+            path_db,
+            mission.clone(),
+            slice.clone(),
+            body.attempt_id.clone(),
+            body.request_id.clone(),
+            body.text.clone(),
+            body.selection.clone(),
+        ) {
+            .Ok(value) => .Some(iroh_reply(
+                if value.created { 202 } else { 200 }, value.message,
+            )),
+            .Err(error) => .Some(worker_chat_error(error)),
+        }
+    }
+    let envelope = std.json.decode<WorkerChatFinishEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+    let body = envelope.body
+    match try host_blood.workers.finish_chat(
+        path_db, mission.clone(), slice.clone(), body.attempt_id.clone(), body.request_id.clone(),
+    ) {
+        .Ok(value) => .Some(iroh_reply(if value.created { 202 } else { 200 }, value.request)),
+        .Err(error) => .Some(worker_chat_error(error)),
+    }
+}
+
+// Focused route seam using the envelope body text.
+pub fn worker_chat_wire(
+    method: str, path: str, text: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    worker_chat_route(method, path, text)
+}

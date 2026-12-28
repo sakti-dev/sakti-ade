@@ -362,35 +362,63 @@ priv fn denied_prefix(path: str, prefix: str) -> bool {
     path == prefix || path_within(prefix, path)
 }
 
+priv fn overlaps_external_protection(path: str, protected: str) -> bool needs { std.sys.Fs } {
+    if paths_overlap(path, protected) { return true }
+    let canonical = std.path.resolve(protected) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        std.sys.IoError { .. } => return true,
+    }
+    paths_overlap(path, canonical)
+}
+
+pub fn external_scan_scope(parent: ParentGrant, child: ChildGrant) -> host_blood.toolkits.workspace.ExternalScanScope {
+    let paths = host_blood.toolkits.workspace.EXTERNAL_SYSTEM_PATHS.clone()
+    if parent.host_data_dir is .Some(root) { paths.push(root.clone()) }
+    if parent.home_dir is .Some(home) {
+        for relative in host_blood.toolkits.workspace.EXTERNAL_PRIVATE_PATHS.view_of() {
+            paths.push(std.path.join(home, relative.clone()))
+        }
+    }
+    for root in parent.other_registered_roots.view_of() { paths.push(root.clone()) }
+    for project in parent.projects.view_of() {
+        let selected = false
+        for mount in child.mounts.view_of() {
+            if mount.project_id == project.project_id { selected = true
+                break }
+        }
+        if !selected {
+            paths.push(project.worktree_root.clone())
+        }
+    }
+    host_blood.toolkits.workspace.ExternalScanScope {
+        roots: child.allowed_external_roots.clone(),
+        protected_paths: paths,
+    }
+}
+
 priv fn parent_may_read_external(parent: ParentGrant, raw: str) -> bool needs { std.sys.Fs } {
     if !std.path.is_abs(raw.clone()) { return false }
     for part in raw.split("/") {
         if part == ".." || part == ".git" { return false }
     }
-    let deny = ["/proc", "/sys", "/dev", "/etc/shadow", "/etc/gshadow"]
-    for prefix in deny {
+    for prefix in host_blood.toolkits.workspace.EXTERNAL_SYSTEM_PATHS.view_of() {
         if denied_prefix(raw.clone(), prefix.clone()) { return false }
     }
     match parent.host_data_dir.clone() {
-        .Some(path) => if path_within(path, raw.clone()) || paths_overlap(path, raw.clone()) { return false },
+        .Some(path) => if overlaps_external_protection(raw, path) { return false },
         .None => (),
     }
     for root in parent.other_registered_roots.view_of() {
-        if path_within(root.clone(), raw.clone()) || paths_overlap(root.clone(), raw.clone()) { return false }
+        if overlaps_external_protection(raw, root) { return false }
     }
-    match parent.home_dir.clone() {
-        .Some(home) => {
-            let private = [
-                ".ssh", ".gnupg", ".aws", ".config/gh", ".kube", ".netrc",
-                ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml",
-                ".docker/config.json",
-            ]
-            for relative in private {
+    match parent.home_dir {
+        .Some(home) if std.path.is_abs(home) => {
+            for relative in host_blood.toolkits.workspace.EXTERNAL_PRIVATE_PATHS.view_of() {
                 let dir = std.path.join(home.clone(), relative.clone())
-                if path_within(dir, raw.clone()) || paths_overlap(dir, raw.clone()) { return false }
+                if overlaps_external_protection(raw, dir) { return false }
             }
         },
-        .None => (),
+        _ => return false,
     }
     match parent.allowed_external_roots.clone() {
         .None => parent.role != .SubagentExplore && parent.role != .SubagentGeneral && parent.role != .Other,
@@ -603,12 +631,14 @@ priv fn preset_grant(
                         if !child_text_valid(raw.clone(), 4096u64) { fail .InvalidExternalScope }
                         if !parent_may_read_external(parent, raw.clone()) { fail .ExternalPathDenied }
                         let root = std.path.resolve(raw.clone()) catch { _ => fail .ExternalPathUnavailable }
+                        let stat = std.sys.Fs.lstat(root) catch { _ => fail .ExternalPathUnavailable }
+                        if stat.kind != .File && stat.kind != .Dir { fail .ExternalPathDenied }
                         if root != raw.clone() {
                             // The parent had to be entitled to the exact canonical path too.
                             if !parent_may_read_external(parent, root.clone()) { fail .ExternalPathDenied }
                         }
                         for other in other_roots.view_of() {
-                            if paths_overlap(other.clone(), root.clone()) { fail .PathOverlapsUngrantedProject }
+                            if overlaps_external_protection(root, other) { fail .PathOverlapsUngrantedProject }
                         }
                         if !roots.contains(root.clone()) { roots.push(root) }
                     }
@@ -887,6 +917,7 @@ enum TurnStatus {
 /// role grant. Tool calls are answered by the existing Code Mode bridge under
 /// `(mission_id=child_id, attempt_id=attempt_id)`.
 priv fn run_turn(
+    path: str,
     prepared: PreparedChild,
     child_id: str,
     attempt_id: str,
@@ -895,7 +926,7 @@ priv fn run_turn(
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
-    std.sys.Clock,
+    std.sys.Clock, std.sys.Fs,
 } {
     if child_stopped(
         prepared.parent,
@@ -913,6 +944,25 @@ priv fn run_turn(
     }
     let run_id = host_blood.agents.Adapter.start(request) catch { _ => return .Failed }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    host_blood.conversations.record_started_acp_input(
+        path, "subagent", host_blood.conversations.prepare_acp_input(request.clone()),
+    )
+    let tracing = host_blood.conversations.open_raw_trace(
+        path, attempt_id.clone(), request.effective_selection.configuration.agent_id.clone(),
+    )
+    let raw_completed = false
+    defer {
+        if tracing && !raw_completed {
+            host_blood.conversations.close_raw_trace(
+                path, attempt_id.clone(), false, "Provider turn interrupted",
+            )
+        }
+    }
+    if tracing {
+        host_blood.conversations.record_raw_prompt(
+            path, attempt_id.clone(), "subagent", host_blood.harnesses.providers.vibe.prompt_blocks(request),
+        )
+    }
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
     let reply = ""
@@ -932,10 +982,23 @@ priv fn run_turn(
         match update {
             .Pending => (),
             .Completed => {
+                if tracing {
+                    raw_completed = true
+                    host_blood.conversations.close_raw_trace(
+                        path, attempt_id.clone(), !reply.trim().is_empty(),
+                        if reply.trim().is_empty() { "Provider turn failed" } else { "Provider turn completed" },
+                    )
+                }
                 if reply.trim().is_empty() { return .Failed }
                 return .Completed { reply: reply, truncated: truncated }
             },
             .TextDelta(delta) => {
+                if tracing {
+                    host_blood.conversations.record_raw_update(
+                        path, attempt_id.clone(), "text_delta", "agent_message_chunk",
+                        "{\"text\":${std.json.encode(delta.clone())}}",
+                    )
+                }
                 for ch in delta.chars() {
                     if written >= MAX_REPLY_CHARS {
                         truncated = true
@@ -947,6 +1010,11 @@ priv fn run_turn(
             },
             .CodeMode(_) => return .Failed,
             .ProviderCall { session_id, frame } => {
+                if tracing {
+                    host_blood.conversations.record_raw_update(
+                        path, attempt_id.clone(), "provider_call", "session/request", frame.clone(),
+                    )
+                }
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= CHILD_TURN_BUDGET_NS { return .Failed }
                 let remaining_ms = (CHILD_TURN_BUDGET_NS - elapsed) / 1_000_000u64
@@ -972,6 +1040,11 @@ priv fn run_turn(
                 )
                 ledger = answered.ledger
                 if !answered.frame.is_empty() {
+                    if tracing {
+                        host_blood.conversations.record_raw_reply(
+                            path, attempt_id.clone(), .None, "session/response", answered.frame.clone(),
+                        )
+                    }
                     host_blood.agents.AcpReply.reply(run_id, answered.frame) catch { _ => return .Failed }
                 }
             },
@@ -1031,6 +1104,19 @@ pub fn dispatch(
     }
     if SubagentHost.parent_stopped(parent_copy(parent_grant.parent)) { fail .ParentStopped }
     let prepared = prepare_child(parent_grant, args_json, now_ms)?
+    dispatch_prepared(path, prepared)?
+}
+
+/// Use the same prepared grant to wire the child dispatcher and admit its
+/// durable assignment. Recheck the parent immediately before admission.
+pub fn dispatch_prepared(path: str, prepared: PreparedChild) -> DispatchReply needs {
+    SubagentJournal, SubagentHost, host_blood.agents.Adapter, host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock, std.sys.Fs,
+} fails { DispatchError } {
+    if !SubagentHost.parent_current(parent_copy(prepared.parent), prepared.parent_stamp.clone()) {
+        fail .ParentRevalidationFailed
+    }
+    if SubagentHost.parent_stopped(parent_copy(prepared.parent)) { fail .ParentStopped }
     let admission = SubagentJournal.admit(path.clone(), prepared.assignment.clone()) catch {
         error => fail journal_error(error),
     }
@@ -1043,7 +1129,7 @@ pub fn dispatch(
                     receipt_json: receipt,
                     job: BackgroundJob {
                         db_path: path.clone(),
-                        prepared: prepared,
+                        prepared: prepared.clone(),
                         child_id: child_id,
                         attempt_id: attempt_id,
                     },
@@ -1085,7 +1171,7 @@ pub fn dispatch(
                 )
                 fail .Interrupted
             }
-            match run_turn(prepared.clone(), child_id.clone(), attempt_id.clone()) {
+            match run_turn(path.clone(), prepared.clone(), child_id.clone(), attempt_id.clone()) {
                 .Completed { reply, truncated } => {
                     let result = receipt_json(
                         child_id.clone(),
@@ -1141,7 +1227,7 @@ pub fn run_background(job: BackgroundJob) -> BackgroundOutcome needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
-    std.sys.Clock,
+    std.sys.Clock, std.sys.Fs,
 } fails { DispatchError } {
     let prepared = job.prepared
     let claimed = SubagentJournal.claim(
@@ -1154,7 +1240,7 @@ pub fn run_background(job: BackgroundJob) -> BackgroundOutcome needs {
     }
     // Only the scheduler that changed the row to executing may settle it.
     if !claimed { return .NotClaimed }
-    match run_turn(prepared.clone(), job.child_id.clone(), job.attempt_id.clone()) {
+    match run_turn(job.db_path.clone(), prepared.clone(), job.child_id.clone(), job.attempt_id.clone()) {
         .Completed { reply, truncated } => {
             let result = receipt_json(
                 job.child_id.clone(),

@@ -100,7 +100,7 @@ priv struct ReviewRequest {
 
 /// The managed read-only reviewer without Code Mode tools. This is the
 /// fallback whenever the Code Mode helper is not configured.
-pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock } {
+pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
     fn review(input: Input) -> ReviewOutcome {
         ReviewOutcome { verdict: review_turn(input) }
     }
@@ -201,7 +201,17 @@ priv fn review_tools_note(code_db_available: bool) -> str {
 /// The request ID is the Build ID, so a retry after a restart replays the same
 /// reviewer identity instead of opening a second one. The run is closed on
 /// every path, pass or block.
-priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, std.sys.Clock } {
+priv fn record_review_input(
+    context_db: Option<str>, operation_id: Option<str>, request: host_blood.agents.RunRequest,
+) -> () needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(path) = context_db else { return }
+    let .Some(operation) = operation_id else { return }
+    let captured = host_blood.conversations.prepare_acp_input(request)
+    captured.operation = operation.clone()
+    host_blood.conversations.record_started_acp_input(path, "verify", captured)
+}
+
+priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
         effective_selection: host_blood.harnesses.providers.vibe.managed_default(),
@@ -209,8 +219,19 @@ priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, 
         history: [],
         tool_binding: .None,
     }
-    let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
+    let run_id = host_blood.agents.Adapter.start(request.clone()) ?? return .Blocked { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    record_review_input(input.context_db.clone(), input.review_attempt_id.clone(), request.clone())
+    if input.context_db is .Some(path) && input.review_attempt_id is .Some(operation) {
+        if host_blood.conversations.open_raw_trace(
+            path, operation, request.effective_selection.configuration.agent_id.clone(),
+        ) {
+            host_blood.conversations.record_raw_prompt(
+                path, operation, "verify_initial",
+                host_blood.harnesses.providers.vibe.prompt_blocks(request),
+            )
+        }
+    }
     let reply: str = ""
     let start = std.sys.Clock.now()
     loop {
@@ -220,10 +241,23 @@ priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, 
         let update = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Blocked { code: "harness_failed" }
         match update {
             .Pending => (),
-            .Completed => return judge(reply),
+            .Completed => {
+                if input.context_db is .Some(path) && input.review_attempt_id is .Some(operation) {
+                    host_blood.conversations.close_raw_trace(
+                        path, operation, true, "Provider turn completed",
+                    )
+                }
+                return judge(reply)
+            },
             .TextDelta(delta) => {
                 if delta.len() > REPLY_LIMIT - reply.len() {
                     return .Blocked { code: "reply_too_large" }
+                }
+                if input.context_db is .Some(path) && input.review_attempt_id is .Some(operation) {
+                    host_blood.conversations.record_raw_update(
+                        path, operation, "text_delta", "agent_message_chunk",
+                        "{\"text\":${std.json.encode(delta.clone())}}",
+                    )
                 }
                 reply.push(delta)
             },
@@ -248,7 +282,7 @@ priv fn review_turn_tools(
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
-    std.sys.Clock,
+    std.sys.Clock, std.sys.Fs,
 } {
     let project_ids: Vec<str> = [input.build.deliverable.project_id.clone()]
     let binding = host_blood.toolkits.codemode.ToolkitBinding {
@@ -272,6 +306,7 @@ priv fn review_turn_tools(
     }
     let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    record_review_input(input.context_db, input.review_attempt_id, request)
     let ledger = host_blood.agents.empty_ledger()
     let reply_bytes: u64 = 0u64
     let start = std.sys.Clock.now()

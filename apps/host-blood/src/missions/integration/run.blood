@@ -34,6 +34,7 @@ pub fn run(path: str, candidate: Candidate) -> i32 needs {
     let input = host_blood.missions.verify.Input {
         build: job.build.clone(), published: published.clone(),
         review_attempt_id: .Some(job.attempt_id.clone()),
+        context_db: .Some(path.clone()),
         specification: candidate.specification.clone(), diff: job.diff.clone(),
         check_snapshot: check_snapshot,
     }
@@ -77,6 +78,7 @@ priv fn prepare_review(input: host_blood.missions.verify.Input) -> (ReviewTarget
         target_commit: .Some(checkout.checkout.head_oid.clone()),
         target_branch: .Some(checkout.checkout.target_ref.clone()),
         review_attempt_id: input.review_attempt_id.clone(),
+        context_db: input.context_db.clone(),
         specification: input.specification.clone(),
         check_snapshot: input.check_snapshot.clone(),
         diff,

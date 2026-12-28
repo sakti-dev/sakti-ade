@@ -74,15 +74,70 @@ priv fn delivery_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.F
     iroh_reply(200, diff)
 }
 
-priv fn retry_verify_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VerifyRetryBody {
+    pub request_id: Option<str> = .None,
+    pub review_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct VerifyRetryEnvelope {
+    pub body: Option<VerifyRetryBody> = .None,
+}
+
+@derive(std.Json)
+priv struct VerifyRetryAck {
+    pub request_id: str,
+}
+
+priv fn retry_verify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
     if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
     let parts = route.path.split("/")
     if parts.len() != 6 || !host_blood.missions.specify.valid_uuid(parts[3]) {
         return iroh_error(400, "invalid_request")
     }
+    if parts[4] != "verify" || parts[5] != "retry" { return iroh_error(404, "unknown_request") }
+    let mission = parts[3].clone()
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
-    let queued = host_blood.missions.integration.retry_review(path, parts[3]) ?? return iroh_error(503, "store_unavailable")
-    if !queued { return iroh_error(409, "stale_state") }
-    iroh_reply(202, true)
+    let parsed = match try std.json.decode<VerifyRetryEnvelope>(text) {
+        .Ok(value) => value,
+        .Err(_) => return iroh_error(400, "invalid_request"),
+    }
+    let .Some(body) = parsed.body else {
+        let queued = host_blood.missions.integration.retry_review(path, mission) ?? return iroh_error(503, "store_unavailable")
+        if !queued { return iroh_error(409, "stale_state") }
+        return iroh_reply(202, true)
+    }
+    match (body.request_id, body.review_id) {
+        (.None, .None) => {
+            let queued = host_blood.missions.integration.retry_review(path, mission) ?? return iroh_error(503, "store_unavailable")
+            if !queued { return iroh_error(409, "stale_state") }
+            iroh_reply(202, true)
+        },
+        (.Some(request_id), .Some(review_id)) => {
+            if !host_blood.missions.specify.valid_uuid(request_id.clone())
+                || !host_blood.missions.specify.valid_uuid(review_id.clone())
+            {
+                return iroh_error(400, "invalid_request")
+            }
+            let outcome = host_blood.missions.integration.retry_review_command(
+                path, mission, host_blood.missions.verify.ReviewCommandRequest {
+                    request_id: request_id.clone(),
+                    review_id: review_id,
+                },
+            ) catch {
+                error => return iroh_error(
+                    host_blood.missions.verify.review_command_error_status(error),
+                    host_blood.missions.verify.review_command_error_code(error),
+                ),
+            }
+            iroh_reply(
+                if outcome.replayed { 200 } else { 202 },
+                VerifyRetryAck { request_id: request_id },
+            )
+        },
+        _ => iroh_error(400, "invalid_request"),
+    }
 }

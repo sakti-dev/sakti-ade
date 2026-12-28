@@ -1,0 +1,145 @@
+namespace host_blood.conversations
+
+test "Leader context captures ACP prompt blocks and excludes the tool binding" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("prepared-context")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE conversation_context_inputs (
+            operation_id TEXT, purpose TEXT, captured_ms INTEGER,
+            selection TEXT CHECK(json_valid(selection)), input TEXT CHECK(json_valid(input))
+        )")?
+        let selection = host_blood.agents.Configuration { agent_id: "vibe" }
+        let request = host_blood.agents.RunRequest {
+            request_id: "leader-turn",
+            effective_selection: host_blood.agents.Selection { configuration: selection.clone() },
+            text: "latest prompt",
+            history: [host_blood.agents.Exchange { user_text: "prior user", assistant_text: "prior reply" }],
+            tool_binding: .Some("private-binding"),
+        }
+        let input = host_blood.harnesses.providers.vibe.prompt_blocks(request)
+        record_prepared_input(path.clone(), "leader-turn", "leader", selection, input, 123u64)?
+        let rows = db.query("SELECT input FROM conversation_context_inputs
+            WHERE operation_id='leader-turn' AND purpose='leader' AND captured_ms=123
+              AND json_extract(selection, '$.agent_id')='vibe'
+              AND json_extract(input, '$[0].text')='prior user'
+              AND json_extract(input, '$[1].text')='prior reply'
+              AND json_extract(input, '$[2].text')='latest prompt'")?
+        assert rows.len() == 1u64
+        let .Some(cell) = rows.cell(0u64, 0u64) else {
+            assert false
+            return
+        }
+        let payload = cell.as_str() ?? ""
+        assert !payload.contains("private-binding")
+    }
+}
+
+test "context startup recovery retires only tool records left running" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("context-tool-recovery")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        recover_context_capture(path.clone())?
+        let _ = db.exec("CREATE TABLE conversation_context_tools (status TEXT);
+            INSERT INTO conversation_context_tools VALUES ('completed'),('running'),('failed')")?
+        recover_context_capture(path.clone())?
+        recover_context_capture(path)?
+        let rows = db.query("SELECT 1 FROM conversation_context_tools
+            WHERE status IN ('completed','interrupted','failed') GROUP BY status")?
+        assert rows.len() == 3u64
+    }
+}
+
+test "context tool records attach to the latest input and settle only once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("context-tool-capture")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE conversation_context_inputs (ordinal INTEGER PRIMARY KEY, operation_id TEXT);
+            CREATE TABLE conversation_context_tools (
+                ordinal INTEGER PRIMARY KEY, input_ordinal INTEGER, tool TEXT,
+                started_ms INTEGER, ended_ms INTEGER, arguments TEXT, result TEXT, status TEXT
+            );
+            INSERT INTO conversation_context_inputs VALUES (1,'turn'),(2,'turn'),(3,'other')")?
+        assert start_context_tool(path, "missing", "read", "{}").is_none()
+        let .Some(id) = start_context_tool(path, "turn", "read", r#"{"path":"README.md"}"#) else {
+            assert false
+            return
+        }
+        finish_context_tool(path, id, false, r#"{"code":"forbidden"}"#)
+        finish_context_tool(path, id, true, "{}")
+        let rows = db.query("SELECT ordinal FROM conversation_context_tools
+            WHERE input_ordinal=2 AND tool='read' AND status='failed'
+              AND ended_ms>=started_ms AND json_extract(arguments,'$.path')='README.md'
+              AND json_extract(result,'$.code')='forbidden'")?
+        assert rows.len() == 1u64
+    }
+}
+
+
+test "context startup recovery records one gap for an inherited unfinished raw trace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("context-raw-recovery")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE context_raw_operations(operation_id TEXT PRIMARY KEY, closed INTEGER);
+            CREATE TABLE context_raw_events(operation_id TEXT, seq INTEGER, event TEXT, PRIMARY KEY(operation_id,seq));
+            INSERT INTO context_raw_operations VALUES ('unfinished',0),('finished',1),('at-limit',0);
+            INSERT INTO context_raw_events VALUES ('unfinished',2,'{}'),('finished',1,'{}'),('at-limit',4096,'{}');
+        """)?
+        recover_context_capture(path.clone())?
+        recover_context_capture(path)?
+        let gaps = db.query("""
+            SELECT 1 FROM context_raw_events WHERE operation_id='unfinished' AND seq=3
+              AND json_extract(event,'$.kind')='capture_gap'
+              AND json_extract(event,'$.seq')=3 AND json_extract(event,'$.payload') IS NULL
+        """)?
+        assert gaps.len() == 1u64
+        let events = db.query("SELECT 1 FROM context_raw_events")?
+        assert events.len() == 4u64
+        let open = db.query("SELECT 1 FROM context_raw_operations WHERE closed=0")?
+        assert open.is_empty()
+    }
+}
+
+test "raw trace records delivered replies and closes an interrupted capture exactly once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("context-raw-live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE context_raw_operations(operation_id TEXT PRIMARY KEY,runtime TEXT NOT NULL,closed INTEGER NOT NULL);
+            CREATE TABLE context_raw_events(operation_id TEXT,seq INTEGER,event TEXT CHECK(json_valid(event)),PRIMARY KEY(operation_id,seq));
+        """)?
+        let operation = "11111111-1111-4111-8111-111111111111"
+        assert open_raw_trace(path, operation, "vibe")
+        record_raw_prompt(path, operation, "session/prompt", r#"{"text":"Inspect the workspace"}"#)
+        record_raw_reply(path, operation, .None, "session/response", r#"{"result":{"text":"ready"}}"#)
+        record_raw_reply(path, operation, .None, "session/response", r#"{"password":"fixture-redacted"}"#)
+        close_raw_trace(path, operation, false, "Provider turn interrupted")
+        close_raw_trace(path, operation, false, "Provider turn interrupted")
+        let events = db.query("SELECT 1 FROM context_raw_events")?
+        assert events.len() == 4u64
+        let valid = db.query("""
+            SELECT 1 FROM context_raw_events WHERE
+            (seq=1 AND json_extract(event,'$.kind')='prompt') OR
+            (seq=2 AND json_extract(event,'$.kind')='tool_result' AND json_extract(event,'$.payload.result.text')='ready') OR
+            (seq=3 AND json_extract(event,'$.redacted')=1 AND json_type(event,'$.payload')='null') OR
+            (seq=4 AND json_extract(event,'$.kind')='capture_gap')
+        """)?
+        assert valid.len() == 4u64
+        assert db.query("SELECT 1 FROM context_raw_operations WHERE runtime='mistral-vibe' AND closed=1")?.len() == 1u64
+    }
+}

@@ -23,6 +23,7 @@ pub struct ChangedPath {
 pub struct Preflight {
     pub checkout: CheckoutIdentity,
     pub changes: Vec<ChangedPath>,
+    pub status_entries: Vec<str>,
 }
 
 @derive(std.Json)

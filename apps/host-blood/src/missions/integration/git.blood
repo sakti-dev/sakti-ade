@@ -295,6 +295,7 @@ priv struct GitTool {
 /// One finished Git call: whether it exited zero, and exactly the bytes it printed.
 priv struct GitAnswer {
     pub ok: bool,
+    pub exit_code: Option<i64>,
     pub out: Vec<u8>,
 }
 
@@ -422,11 +423,11 @@ priv fn spawn(git: GitTool, where: str, args: [str], limit: u64, move env: Vec<s
     if out.timed_out || out.truncated || out.spawn.is_some() {
         return .None
     }
-    let ok = match out.status {
-        .Code { code } => code == 0,
-        _ => false,
+    let exit_code: Option<i64> = match out.status {
+        .Code { code } => .Some(code.to_i64()),
+        _ => .None,
     }
-    .Some(GitAnswer { ok: ok, out: out.stdout.clone() })
+    .Some(GitAnswer { ok: exit_code == .Some(0i64), exit_code, out: out.stdout.clone() })
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -16,7 +16,9 @@ Forge, and test layout.
 1. Read the current priority and the open checklist in `MAP.md`. An
    unchecked parent can contain verified children. Identify the exact
    operation, role, permission mode, Host entry point, and restart or
-   failure case before selecting a lane.
+   failure case before selecting a lane. Use that inventory to group
+   related gaps that share a Rust contract, production caller, or
+   acceptance scenario.
 2. Find that behavior in `PROGRESS.md`, the linked parity audit and prior
    briefs. Check the cited revision, current source and test assertions.
    A general green suite is evidence only for the behavior its assertions
@@ -37,8 +39,23 @@ Forge, and test layout.
 Delegate implementation only. The integration owner personally writes
 or updates tests and fixtures, runs builds, focused checks, parity, and
 headless E2E, and records the results. This includes disposable probes
-and fixture-only work. Fill free worker slots with independent
-implementation work when available.
+and fixture-only work. Fill free slots with independent checklist items
+when their implementation can proceed without overlapping.
+
+### Assign one worker per checklist item
+
+Use one top-level checkbox in `MAP.md` as one worker assignment. Give
+that worker the entire remaining implementation for the checkbox, with
+one brief that inventories the gaps against current Rust and Blood
+callers. Include declarations, scope and permission checks, dispatch,
+result shape, and persistence where required. Organize the brief in
+sections so the worker can land related changes incrementally under the
+same assignment. If a worker already owns part of the checkbox, expand
+their brief and continue in their thread.
+
+Use parallel worker slots for distinct MAP checkboxes within the user's
+priority order. The integration owner fixes missing or incorrect
+implementation after handoff, then verifies the full checkbox.
 
 1. **Define behavior first.** Identify the Rust reference and describe
    inputs, outputs, errors, state ownership, and the wave's acceptance
@@ -145,15 +162,22 @@ the next action and open gaps there too. After compaction, reopen those
 files and check that the artifacts still exist before repeating the
 translation. Rebuild from the recorded input if scratch is gone.
 
-At handoff, ask what code was reused, which step needed
-the most iteration, what unblocked it, and what would have helped at the
-start. Use observed examples and include elapsed time only if measured.
-In a shared checkout, send diagnostics back to the lane owner while they
-are editing. As integration owner, run the focused checks yourself
-after the final handoff so the result covers the exact files being integrated.
-Follow the
-[blood-rewrite-e2e skill](../blood-rewrite-e2e/SKILL.md) for the combined
-verification after integration.
+## Close the checklist after handoff
+
+A worker completion notification starts the integration owner's work.
+Inspect the actual patch and compare each assigned Rust module with its
+Blood counterpart and the relevant Rust test cases. Fix missing behavior,
+incorrect ports, and integration failures yourself. Add or update focused
+Blood cases when a Rust assertion has no equivalent coverage.
+
+Run the focused checks on the integrated files and fix and rerun failures
+you can resolve. Once all in-scope modules meet the checkbox criteria,
+check it in `MAP.md` and update `PROGRESS.md` in the same pass. If a
+concrete dependency blocks a case, record the exact missing behavior and
+what would unblock it, then continue the independent work.
+
+Run integrated headless E2E at the end, once the modules are connected,
+using the [blood-rewrite-e2e skill](../blood-rewrite-e2e/SKILL.md).
 
 ## Record progress and reconcile the map
 

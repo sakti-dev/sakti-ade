@@ -133,7 +133,10 @@ priv fn workflow_open(path: str, writable: bool) -> bsqlite.Database needs { std
         if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
     }
     match opened {
-        .Ok(db) => db,
+        .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(1000))
+            db
+        },
         .Err(_) => fail .Unavailable,
     }
 }

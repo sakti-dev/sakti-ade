@@ -1,0 +1,194 @@
+namespace host_blood
+
+priv layer ExternalWorkerFixture: host_blood.toolkits.codemode.ToolkitAuthority {
+    fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+        host_blood.toolkits.codemode.ToolkitError,
+    } {
+        if scope.mission_id != "mission-a" || scope.attempt_id != "attempt-a" { fail .StaleAttempt }
+        host_blood.toolkits.codemode.ToolkitBinding { scope: scope.clone(), role: .Worker, project_ids: ["project-a"], generation: .Some(1u64) }
+    }
+}
+
+priv layer ExternalWorkerFallback: host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(_scope: host_blood.toolkits.codemode.RunScope, _call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        host_blood.toolkits.codemode.ToolReply { ok: true, result_json: r#"{"dispatch":"worktree"}"# }
+    }
+}
+
+priv fn external_worker_read(path: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64, name: "read", args_json: "{\"path\":${std.json.encode(path)}}",
+    }
+}
+
+test "Build Worker absolute reads require the live grant and exclude Host data, home credentials, and registered Git roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("worker-external-read")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.resolve(temp.path())?
+        let home = std.path.join(root, "home")
+        let credentials = std.path.join(home, ".ssh")
+        let data = std.path.join(root, "host")
+        let repo = std.path.join(root, "repo")
+        let common = std.path.join(root, "git-common")
+        for dir in [credentials.clone(), data.clone(), repo.clone(), common.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(std.path.join(dir, "note"), "protected fixture")?
+        }
+        let note = std.path.join(root, "note")
+        std.sys.write_text(note, "external fixture")?
+        let alias = std.path.join(root, "alias")
+        std.os.symlink(std.path.join(common, "note"), alias)?
+        let public_alias = std.path.join(root, "public-alias")
+        std.os.symlink(note, public_alias)?
+        let path = std.path.join(data, "host.sqlite3")
+        let db = bsqlite.Database.open_rw(path)?
+        let seeded = try {
+            let _ = db.exec("CREATE TABLE projects(root_path TEXT, common_dir TEXT)")?
+            let _ = db.exec_params("INSERT INTO projects VALUES (?,?)", [
+                bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(common),
+            ])?
+        }
+        bsqlite.Database.close(move db)
+        seeded?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home.clone())
+            defer std.sys.Env.Test.unset("HOME")
+            provide { ExternalWorkerFixture, ExternalWorkerFallback, WorkerExternalReads(path, data) } {
+                let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+                let result = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(note))
+                assert result.ok && result.result_json.contains("external fixture")
+                assert host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(public_alias)).ok
+                for blocked in [data.clone(), repo.clone(), common.clone(), credentials.clone()] {
+                    let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                        scope, external_worker_read(std.path.join(blocked, "note")),
+                    )
+                    assert !denied.ok
+                }
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(alias)).ok
+                let qualified = external_worker_read(note)
+                qualified.args_json = "{\"project\":\"project-a\",\"path\":${std.json.encode(note)}}"
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, qualified).ok
+                let relative = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read("README.md"))
+                assert relative.ok && relative.result_json.contains("worktree")
+                scope.attempt_id = "stale"
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(note)).ok
+            }
+        }
+    }
+}
+
+test "Leader external reads follow Specify Build and completed turn authority" {
+    provide { std.sys.Host, std.os.Libc, host_blood.toolkits.codemode.NoCancellation } {
+        let temp = std.test.TempDir.with_prefix("leader-external-read")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.resolve(temp.path())?
+        let data = std.path.join(root, "host")
+        std.sys.Fs.make_dir_all(data)?
+        let file = std.path.join(root, "notes.txt")
+        std.sys.write_text(file, "external Leader evidence")?
+        let path = std.path.join(data, "host.sqlite3")
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE projects(root_path TEXT, common_dir TEXT);
+            CREATE TABLE specify_turns(turn_id TEXT, mission_id TEXT, state TEXT, cancel_requested INTEGER);
+            CREATE TABLE mission_approvals(mission_id TEXT);
+            CREATE TABLE mission_delivery_gate(mission_id TEXT, build_id TEXT, spec_revision INTEGER, approved_revision INTEGER);
+            CREATE TABLE leader_build_recovery(turn_id TEXT, build_id TEXT);
+            CREATE TABLE blood_leader_turn_builds(turn_id TEXT, build_id TEXT);
+            CREATE TABLE lifecycle_state(build_id TEXT, phase TEXT, resume_required INTEGER, review_id TEXT, blocker TEXT);
+            CREATE TABLE build_authorizations(build_id TEXT, mission_id TEXT, state TEXT, revision INTEGER);
+            INSERT INTO specify_turns VALUES('turn-a','mission-a','running',0);
+            INSERT INTO mission_approvals VALUES('mission-a');
+        """)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", root)
+            defer std.sys.Env.Test.unset("HOME")
+            provide {
+                ExternalWorkerFallback,
+                RoleWebFetchDispatcher(.Specify, path, data, "leader-script", host_blood.toolkits.codemode.deadline_in(5000u64)),
+            } {
+                let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission-a", attempt_id: "turn-a" }
+                let call = external_worker_read(file)
+                let specify = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+                assert specify.ok && specify.result_json.contains("external Leader evidence")
+                let _ = db.exec("""
+                    INSERT INTO mission_delivery_gate VALUES('mission-a','build-a',1,1);
+                    INSERT INTO blood_leader_turn_builds VALUES('turn-a','build-a');
+                    INSERT INTO build_authorizations VALUES('build-a','mission-a','ready',1);
+                """)?
+                let build = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+                assert build.ok && build.result_json.contains("external Leader evidence")
+                let _ = db.exec("INSERT INTO lifecycle_state VALUES('build-a','done',0,NULL,NULL)")?
+                let completed = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+                assert completed.ok && completed.result_json.contains("external Leader evidence")
+                let _ = db.exec("INSERT INTO leader_build_recovery VALUES('turn-a','build-a')")?
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call).ok
+            }
+        }
+    }
+}
+
+priv layer ForegroundExternalFixture: host_blood.toolkits.subagents.SubagentHost {
+    fn parent_current(_parent: host_blood.toolkits.subagents.Parent, _stamp: str) -> bool { true }
+    fn parent_stopped(_parent: host_blood.toolkits.subagents.Parent) -> bool { false }
+    fn background_stopped(_parent: host_blood.toolkits.subagents.Parent, _child: str, _attempt: str) -> bool { false }
+    fn explicit_selection(_provider: str, _model: str) -> host_blood.agents.Selection fails {
+        host_blood.toolkits.subagents.DispatchError,
+    } { fail .ProviderCatalogUnavailable }
+    fn runtime_enabled(_selection: host_blood.agents.Selection) -> bool { true }
+}
+
+test "Captain and Leader foreground Explore read only their declared external files" {
+    provide { std.sys.Host, std.os.Libc, ForegroundExternalFixture, host_blood.toolkits.codemode.NoCancellation } {
+        let temp = std.test.TempDir.with_prefix("foreground-external")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.resolve(temp.path())?
+        let host_data = std.path.join(root, "host")
+        std.sys.Fs.make_dir_all(host_data)?
+        let path = std.path.join(host_data, "host.sqlite3")
+        let granted = std.path.join(root, "notes.txt")
+        let other = std.path.join(root, "ungranted.txt")
+        std.sys.write_text(granted, "declared evidence")?
+        std.sys.write_text(other, "ungranted evidence")?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE projects(root_path TEXT,common_dir TEXT)")?
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", root)
+            std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", host_data)
+            defer std.sys.Env.Test.unset("HOME")
+            defer std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+            let roles: Vec<host_blood.toolkits.subagents.ParentRole> = [.Captain, .LeaderBuild]
+            for role in roles.view_of() {
+                let parent = host_blood.toolkits.subagents.ParentGrant {
+                    parent: host_blood.toolkits.subagents.Parent {
+                        scope: if role is .Captain { .Plan } else { .Specify },
+                        conversation_id: "conv", turn_id: "turn", ordinal: .None,
+                    },
+                    role: role.clone(), selection: ow_selection(), projects: [], other_registered_roots: [],
+                    allowed_external_roots: .Some([]), parent_stamp: "parent",
+                }
+                let args = "{\"preset\":\"explore\",\"task\":\"Read notes\",\"paths\":[${std.json.encode(granted)}]}"
+                let .Some(spec) = host_blood.toolkits.subagents.parse_child_spec(args) else { assert false; return }
+                let permitted = foreground_external_parent(path, parent, spec)?
+                let child = host_blood.toolkits.subagents.prepare_child(permitted, args, 1u64)?
+                let external = host_blood.toolkits.subagents.external_scan_scope(permitted, child.grant)
+                let scope = host_blood.toolkits.codemode.RunScope { mission_id: "child", attempt_id: "attempt" }
+                provide { ExternalWorkerFallback, ForegroundChildExternalReads(external) } {
+                    let response = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(granted))
+                    assert response.ok && response.result_json.contains("declared evidence")
+                    assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(other)).ok
+                    assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(path)).ok
+                }
+                let background = args.replace("\"preset\"", "\"background\":true,\"preset\"")
+                assert (try host_blood.toolkits.subagents.prepare_child(permitted, background, 1u64))
+                    is .Err(host_blood.toolkits.subagents.DispatchError.BackgroundExternalPathNotAllowed)
+            }
+        }
+    }
+}

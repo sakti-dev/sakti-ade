@@ -41,6 +41,7 @@ pub fn run_reserved_assessment_attempt(
             host_blood.workers.WorkerAssessmentPublisher,
             host_blood.toolkits.codemode.ProcessRuntime(helper),
             host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
             host_blood.agents.Granted,
             host_blood.harnesses.providers.vibe.Vibe(program, args, cwd.clone()),
         } {
@@ -51,6 +52,7 @@ pub fn run_reserved_assessment_attempt(
             host_blood.missions.MergeAssessmentPublisher,
             host_blood.toolkits.codemode.ProcessRuntime(helper),
             host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
             host_blood.agents.Granted,
             host_blood.harnesses.providers.vibe.Vibe(program, args, cwd.clone()),
         } {

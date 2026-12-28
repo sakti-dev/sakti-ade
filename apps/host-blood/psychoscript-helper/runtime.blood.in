@@ -298,6 +298,7 @@ priv fn execute_script_cell(
     spec.limits.timeout_ms = .Some(script.timeout_ms)
     spec.limits.max_heap_bytes = .Some(limits.memory_limit_bytes)
     spec.limits.max_result_bytes = .Some(limits.max_result_bytes)
+    spec.limits.max_output_bytes = .Some(65_536u64)
     let budget: Deadline = deadline_in(script.timeout_ms)
     for i in 0..allowed.len() {
         spec.globals.push(ps.Global.HostFn { name: binding_of(allowed[i].clone()) })
@@ -311,14 +312,23 @@ priv fn execute_script_cell(
     let out: ps.Outcome = provide { ToolHost(scope, names, budget, store), ps.InternalSecrets } {
         ps.run_pure(spec, ps.Script { name: "codemode.js", code: code })
     }
+    let console_output: Option<str> = if out.logs.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(out.logs, "\n"))
+    }
     match out.result {
-        ps.RunResult.Done { value } => Outcome { ok: true, result_json: value_to_json(value) },
+        ps.RunResult.Done { value } => Outcome {
+            ok: true, result_json: value_to_json(value), console_output: console_output,
+        },
         ps.RunResult.Failed { error } => {
             let quoted_code: str = std.json.encode(error.kind.clone())
             let quoted_message: str = std.json.encode(error.message.clone())
             Outcome {
                 ok: false,
                 result_json: "{\"code\":${quoted_code},\"message\":${quoted_message}}",
+                console_output: console_output,
+                error_line: if error.located && error.line > 0u32 { .Some(error.line.to_u64()) } else { .None },
             }
         }
     }
@@ -331,7 +341,7 @@ pub layer ToolHost(
     scope: RunScope, tools: Vec<str>, budget: Deadline,
     store: view std.sync.Shared<std.sync.Mutex<StoreState>>,
 ): ps.Host needs { ToolDispatcher, Cancellation, std.sys.Clock } {
-    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+    fn call(name: str, args: Vec<ps.Value>, line: Option<u32>) -> ps.Return {
         if Cancellation.requested(scope) {
             return ps.Return.Fail { failure: ps.failure("HostFailure", "This turn was cancelled.") }
         }
@@ -360,6 +370,7 @@ pub layer ToolHost(
             call_id: 0u64,
             name: tool,
             args_json: args_json,
+            source_line: line,
         })
         if !reply.ok {
             return ps.Return.Fail {

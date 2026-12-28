@@ -59,7 +59,8 @@ CREATE TABLE build_authorizations (
     revision INTEGER NOT NULL,
     specification TEXT NOT NULL,
     state TEXT NOT NULL,
-    error TEXT
+    error TEXT,
+    verification_check_sha256 TEXT
 );
 CREATE TABLE build_admissions (
     build_id TEXT PRIMARY KEY NOT NULL,

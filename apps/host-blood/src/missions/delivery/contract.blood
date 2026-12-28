@@ -40,6 +40,10 @@ pub enum Error {
     Conflict,
     DirtyCheckout,
     GitUnavailable,
+    CheckUnavailable,
+    CheckSnapshotMissing,
+    CheckSnapshotStale,
+    SingleProjectRequired,
     StoreUnavailable,
 }
 
@@ -96,6 +100,9 @@ pub struct ProjectPin {
     pub target_commit: str,
     pub candidate: str,
     pub merged_commit: Option<str> = .None,
+    /// True when the pinned parents conflict and `candidate` holds the
+    /// Mission commit as the frozen placeholder until Merge records evidence.
+    pub conflict: bool = false,
 }
 
 pub struct VerifyInput {
@@ -104,6 +111,8 @@ pub struct VerifyInput {
     pub projects: Vec<ProjectPin>,
     pub selection: Option<host_blood.agents.Selection> = .None,
     pub workflow_context: str = "",
+    pub db_path: Option<str> = .None,
+    pub review_id: Option<str> = .None,
 }
 
 pub struct ProjectTip {

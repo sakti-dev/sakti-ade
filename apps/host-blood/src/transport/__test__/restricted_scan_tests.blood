@@ -83,6 +83,23 @@ priv layer RsNames: host_blood.toolkits.workspace.ProjectNames {
     }
 }
 
+test "Restricted Worker evidence grants keep the Project read-only and reject foreign scopes" {
+    let run = rs_run()
+    provide { RsGate, RsAccess("/fixture"), RestrictedGitAccess(run), RestrictedCodeDbAccess(run) } {
+        let git = host_blood.toolkits.workspace.GitAccess.grant(rs_scope(), RS_PROJECT)?
+        let code = host_blood.toolkits.codemode.CodeDbAccess.grant(rs_scope(), RS_PROJECT)?
+        assert !git.mount.can_write
+        assert !code.mount.can_write
+        assert git.mount.project_id == RS_PROJECT
+        assert code.mount.worktree_root == "/fixture"
+        assert (try host_blood.toolkits.workspace.GitAccess.grant(rs_scope(), RS_OTHER))
+            is .Err(host_blood.toolkits.workspace.Error.UnknownProject)
+        let stale = host_blood.toolkits.codemode.RunScope { mission_id: RS_MISSION, attempt_id: RS_OTHER }
+        assert (try host_blood.toolkits.codemode.CodeDbAccess.grant(stale, RS_PROJECT))
+            is .Err(host_blood.toolkits.codemode.CodeDbError.StaleAttempt)
+    }
+}
+
 priv fn rs_project(selector: Option<str>) -> str needs { host_blood.toolkits.workspace.ProjectNames } {
     try {
         worker_scan_project(RS_PROJECT, selector)?

@@ -31,6 +31,13 @@ pub fn parse_canonical_script_args(args_json: str) -> Option<ScriptRequest> {
     .Some(request)
 }
 
+/// Validate the script selector against the same Project as the live tool.
+pub fn parse_project_script_args(project_id: str, args_json: str) -> Option<ScriptRequest> {
+    let .Some(request) = parse_canonical_script_args(args_json) else { return .None }
+    if request.script_id is .Some(id) && !scoped_script_id(project_id, id) { return .None }
+    .Some(request)
+}
+
 /// Rust-shaped canonical `script.manage` response records.
 @derive(std.Json)
 pub struct ManageScriptViewScript {

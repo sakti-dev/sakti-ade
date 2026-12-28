@@ -1,0 +1,52 @@
+--- a/psychoscript/src/api.blood
++++ b/psychoscript/src/api.blood
+@@ -227,7 +227,7 @@
+ }
+ 
+ pub service ps.Host {
+-    fn call(name: str, args: Vec<ps.Value>) -> ps.Return
++    fn call(name: str, args: Vec<ps.Value>, _line: Option<u32>) -> ps.Return
+     fn decide(d: ps.Decision) -> ps.Verdict
+     fn derive(d: ps.Derivation) -> ps.Derived
+     fn resolve(ns: str, path: Vec<str>) -> ps.Resolved
+@@ -246,7 +246,7 @@
+ }
+ 
+ pub layer ps.NoHost: ps.Host {
+-    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
++    fn call(name: str, _args: Vec<ps.Value>, _line: Option<u32>) -> ps.Return {
+         ps.Return.Fail { failure: ps.failure("HostFailure", "no host handler registered for '${name}'") }
+     }
+     fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+--- a/psychoscript/src/host.blood
++++ b/psychoscript/src/host.blood
+@@ -1578,7 +1578,17 @@
+             }
+         }
+     }
+-    let ret: ps.Return = ps.Host.call(name, val_args)
++    let line: Option<u32> = .None
++    let depth = vm.frames.len()
++    if depth > 0u64 {
++        let pid = vm.frames[depth - 1u64].proto_id
++        let offset = vm_current_offset(vm)
++        let position = vm_proto_line_col(mut vm, pid, offset)
++        if position.4 && position.3 == 0u32 && position.0 > 0u32 {
++            line = .Some(position.0)
++        }
++    }
++    let ret: ps.Return = ps.Host.call(name, val_args, line)
+     match ret {
+         ps.Return.Value { value } => api_value_to_slot(mut vm, value, "Host function '${name}'"),
+         ps.Return.Throw { value } => {
+--- a/psychoscript/src/compiled_tests.blood
++++ b/psychoscript/src/compiled_tests.blood
+@@ -126,7 +126,7 @@
+ }
+ 
+ priv layer TccModHost: ps.Host needs { TccModCtrl } {
+-    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
++    fn call(name: str, _args: Vec<ps.Value>, _line: Option<u32>) -> ps.Return {
+         if name == "pend" {
+             return ps.Return.Value { value: ps.labeled(ps.num(3.0f64), ps.labels(["pending:x"])) }
+         }

@@ -15,6 +15,14 @@ pub fn git_namespace_declaration() -> NamespaceDeclaration {
 /// exposes on the Worker dispatcher.
 pub fn workspace_documents() -> Vec<ToolDeclaration> {
     let out: Vec<ToolDeclaration> = []
+    out.push(ToolDeclaration {
+        name: "script.manage", r#namespace: .Some("script"),
+        summary: "Manage configured scripts in the authorized project.",
+        guidelines: ["Use an existing script ID for run, restart or stop."],
+        examples: ["{action:'status'}"],
+        input_schema: r#"{"type":"object","properties":{"action":{"type":"string"},"script_id":{"type":"string"}},"required":["action"],"additionalProperties":false}"#,
+        output_schema: "{}",
+    })
     out.push(ws_doc(WsDocSpec {
         name: "read",
         summary: "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available.",
@@ -118,6 +126,14 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
         example: "{project:'project-id'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}},\"required\":[\"project\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"current\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]},\"branches\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"oid\":{\"type\":\"string\"},\"is_current\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"oid\",\"is_current\"],\"additionalProperties\":false}}},\"required\":[\"current\",\"branches\"],\"additionalProperties\":false}",
+    }))
+    out.push(ws_doc(WsDocSpec {
+        name: "bash",
+        summary: "Run one bounded shell command inside the granted worktree.",
+        guideline: "Use a relative cwd inside the worktree. Replay a saved output with {id} and an optional pipe filter.",
+        example: "{command:'git status --short'}",
+        input_schema: "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"pipe\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"pipe\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}]}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"output\":{\"type\":\"string\"},\"output_id\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"command_status\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"wall_time_ms\":{\"type\":\"integer\"}},\"required\":[\"output\",\"output_id\",\"command\",\"command_status\",\"truncated\",\"wall_time_ms\"],\"additionalProperties\":false}",
     }))
     out.push(ws_doc(WsDocSpec {
         name: "web_fetch",

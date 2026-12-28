@@ -29,15 +29,16 @@ test "structured edits follow the same mutation approval rule as write" {
     }
 }
 
-test "bash requires consent in Ask For Approval and Accept Edits" {
-    assert worker_tool_policy(.AskForApproval, "bash") == .ApprovalRequired
-    assert worker_tool_policy(.AcceptEdits, "bash") == .ApprovalRequired
-    assert worker_tool_policy(.FullAccess, "bash") == .Allowed
+test "bash and script management require consent in Ask For Approval and Accept Edits" {
+    for tool in ["bash", "script.manage"] {
+        assert worker_tool_policy(.AskForApproval, tool) == .ApprovalRequired
+        assert worker_tool_policy(.AcceptEdits, tool) == .ApprovalRequired
+        assert worker_tool_policy(.FullAccess, tool) == .Allowed
+    }
 }
 
 test "unknown Worker tools are unsupported in every mode" {
     let names = [
-        "script.manage",
         "workspace.delete",
         "workspace.write_text ",
         "",

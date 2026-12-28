@@ -72,7 +72,17 @@ CREATE TABLE build_authorizations (
     revision INTEGER NOT NULL,
     specification TEXT NOT NULL,
     state TEXT NOT NULL,
-    error TEXT
+    error TEXT,
+    verification_check_sha256 TEXT
+);
+CREATE TABLE specify_verification_check_snapshots (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    content BLOB NOT NULL,
+    PRIMARY KEY(mission_id, revision)
 );
 CREATE TABLE build_operations (
     request_id TEXT PRIMARY KEY NOT NULL,
@@ -273,7 +283,7 @@ priv fn ms_find(views: Vec<SliceView>, slice_id: str) -> Option<SliceView> {
 }
 
 test "worker resume refuses generation overflow at the SQLite bound" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-generation-bound")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -325,8 +335,216 @@ test "worker resume refuses generation overflow at the SQLite bound" {
     }
 }
 
+test "graph admission refuses a worktree check across multiple Projects without side effects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-worktree-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("api-slice", MS_PROJECT_A, []),
+                ms_deliverable("desktop-slice", MS_PROJECT_B, []),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B],
+        )
+        content.verification_check = .Some(host_blood.missions.specify.VerificationCheck {
+            script: "check.sh",
+            source: "mission_worktree",
+        })
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b()], content)?
+        let refused = try {
+            let _ = provide { Scheduler.Sqlite(path) } {
+                Scheduler.approve(MS_MISSION, BuildRequest { request_id: MS_REQUEST, revision: 1 })?
+            }
+            false
+        } catch { Error.SingleProjectRequired => true, _ => ? }
+        assert refused
+        assert ms_count(path, "SELECT count(*) FROM build_authorizations")? == 0
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_builds")? == 0
+        assert ms_count(path, "SELECT count(*) FROM build_operations")? == 0
+        assert ms_count(path, "SELECT count(*) FROM mission_delivery_gate WHERE build_id IS NOT NULL")? == 0
+    }
+}
+
+test "graph admission rejects a missing worktree check snapshot before writing a Build" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-worktree-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content([ms_deliverable("api-slice", MS_PROJECT_A, [])], [MS_PROJECT_A])
+        content.verification_check = .Some(host_blood.missions.specify.VerificationCheck {
+            script: "check.sh",
+            source: "mission_worktree",
+        })
+        ms_seed_mission(path, MS_MISSION, [ms_project_a()], content)?
+        let refused = try {
+            let _ = provide { Scheduler.Sqlite(path) } {
+                Scheduler.approve(MS_MISSION, BuildRequest { request_id: MS_REQUEST, revision: 1 })?
+            }
+            false
+        } catch { Error.CheckSnapshotMissing => true, _ => ? }
+        assert refused
+        assert ms_count(path, "SELECT count(*) FROM build_authorizations")? == 0
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_builds")? == 0
+        assert ms_count(path, "SELECT count(*) FROM build_operations")? == 0
+    }
+}
+
+@derive(std.Json)
+priv struct MsCheckLocation {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+@derive(std.Json)
+priv struct MsCheckReservation {
+    pub mission: str,
+    pub project: str,
+    pub branch: str,
+    pub base: str,
+    pub directory: str,
+    pub location: MsCheckLocation,
+}
+
+priv fn ms_git_run(where: str, args: Vec<str>) needs { std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero,
+} {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args.view_of() { std.sys.arg(mut cmd, arg.clone()) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn ms_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args.view_of() { std.sys.arg(mut cmd, arg.clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        return text[0..text.len() - 1].clone()
+    }
+    text
+}
+
+priv fn ms_seed_check_snapshot(path: str, text: str, digest: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let blob: Vec<u8> = std.bytes.of_str(text)
+    let _ = db.exec_params(
+        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+         VALUES(?,1,?,'check.sh',?,?)",
+        [
+            bsqlite.OwnedVal.text(MS_MISSION),
+            bsqlite.OwnedVal.text(MS_PROJECT_A),
+            bsqlite.OwnedVal.text(digest),
+            bsqlite.OwnedVal.blob(blob.view_of()),
+        ],
+    )?
+}
+
+test "graph admission freezes a single-Project worktree check and refuses changed bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-worktree-freeze")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path()) ?? dir.path()
+        let repo = std.path.join(data.clone(), "repo")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        ms_git_run(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+        std.sys.write_text(std.path.join(repo.clone(), "README.md"), "fixture\n")?
+        ms_git_run(repo.clone(), ["add", "-A"])?
+        ms_git_run(repo.clone(), ["commit", "--quiet", "-m", "fixture"])?
+        let root = std.path.resolve(repo.clone()) ?? repo.clone()
+        let base = ms_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let common = ms_git_text(root.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        ms_create_fixture(path)?
+        let content = ms_content([ms_deliverable("api-slice", MS_PROJECT_A, [])], [MS_PROJECT_A])
+        content.verification_check = .Some(host_blood.missions.specify.VerificationCheck {
+            script: "check.sh",
+            source: "mission_worktree",
+        })
+        let project = MsProject {
+            project_id: MS_PROJECT_A,
+            base_branch: "refs/heads/main",
+            base_commit: base.clone(),
+            common_dir: common.clone(),
+        }
+        ms_seed_mission(path.clone(), MS_MISSION, [project], content)?
+        ms_exec(path.clone(), "UPDATE projects SET root_path='${root}' WHERE project_id='${MS_PROJECT_A}'")?
+
+        let branch = "sakti/m/${MS_MISSION}/${MS_PROJECT_A}"
+        let tree_parent = std.path.join(std.path.join(std.path.join(data.clone(), "missions"), MS_MISSION), "worktrees")
+        std.sys.Fs.make_dir_all(tree_parent)?
+        let tree = std.path.join(tree_parent, MS_PROJECT_A)
+        ms_git_run(root.clone(), ["worktree", "add", "--quiet", "--no-track", "-b", branch.clone(), tree.clone(), base.clone()])?
+        let root_stat = std.sys.Fs.lstat(root.clone())?
+        let common_stat = std.sys.Fs.lstat(common.clone())?
+        let tree_stat = std.sys.Fs.lstat(tree.clone())?
+        let receipts = std.path.join(std.path.join(std.path.join(data.clone(), "missions"), MS_MISSION), "specify-reservations")
+        std.sys.Fs.make_dir_all(receipts.clone())?
+        let reservation = MsCheckReservation {
+            mission: MS_MISSION,
+            project: MS_PROJECT_A,
+            branch: branch.clone(),
+            base: base.clone(),
+            directory: "${tree_stat.dev}:${tree_stat.inode}",
+            location: MsCheckLocation {
+                root: root.clone(),
+                common: common.clone(),
+                root_id: "${root_stat.dev}:${root_stat.inode}",
+                common_id: "${common_stat.dev}:${common_stat.inode}",
+            },
+        }
+        std.sys.write_text(std.path.join(receipts, MS_PROJECT_A), std.json.encode(reservation))?
+        let text = "test -f ACCEPTED.md\n"
+        let digest = host_blood.missions.specify.reference_digest(text.clone())
+        ms_seed_check_snapshot(path.clone(), text.clone(), digest.clone())?
+        let script = std.path.join(tree.clone(), "check.sh")
+        std.sys.write_text(script.clone(), text.clone())?
+        std.sys.write_text(script.clone(), "exit 1\n")?
+        let stale = try {
+            let _ = provide { Scheduler.Sqlite(path.clone()) } {
+                Scheduler.approve(MS_MISSION, BuildRequest { request_id: MS_REQUEST, revision: 1 })?
+            }
+            false
+        } catch { Error.CheckSnapshotStale => true, _ => ? }
+        assert stale
+        assert ms_count(path.clone(), "SELECT count(*) FROM build_authorizations")? == 0
+        assert ms_count(path.clone(), "SELECT count(*) FROM blood_multi_builds")? == 0
+
+        std.sys.write_text(script, text)?
+        let accepted = provide { Scheduler.Sqlite(path.clone()) } {
+            Scheduler.approve(MS_MISSION, BuildRequest { request_id: MS_REQUEST, revision: 1 })?
+        }
+        assert !accepted.replayed
+        assert accepted.graph.projects.len() == 1
+        assert ms_text(path.clone(), "SELECT verification_check_sha256 FROM build_authorizations")? == .Some(digest)
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_slices WHERE slice_id='api-slice'")? == 1
+    }
+}
+
 test "two independent workers finish, integration receipts unlock the acceptance slice" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-accept")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -495,7 +713,7 @@ test "two independent workers finish, integration receipts unlock the acceptance
 }
 
 test "awaiting integration blocks a same-Project claim; blockage keeps the diff while worker failure does not" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-block")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -609,7 +827,7 @@ test "awaiting integration blocks a same-Project claim; blockage keeps the diff 
 }
 
 test "recovery fences only running attempts and keeps queued and completed work" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -686,7 +904,7 @@ test "recovery fences only running attempts and keeps queued and completed work"
 }
 
 test "validation refuses cycles, wrong membership, aliases, stale revisions, and stale attempts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-validate")?
         defer std.test.TempDir.close_quiet(move dir)
         let cycle_path = dir.join("cycle.sqlite3")?
@@ -803,7 +1021,7 @@ test "validation refuses cycles, wrong membership, aliases, stale revisions, and
 }
 
 test "pause races finish, resume uses the same attempt at a greater generation, and stale outcomes are refused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-control")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -899,6 +1117,31 @@ test "pause races finish, resume uses the same attempt at a greater generation, 
         assert resumed.build.base_commit == MS_BASE_A
         assert worker_stop_requested(path, claim)?
         assert !worker_stop_requested(path, resumed)?
+        assert !append_worker_text(path, claim, "late text from previous generation", 51u64)?
+        assert append_worker_text(path, resumed, "text from resumed Worker", 52u64)?
+        assert ms_text(path, "SELECT json_extract(envelope,'$.event.delta')
+                             FROM chat_stream_events ORDER BY seq DESC LIMIT 1")?
+            == .Some("text from resumed Worker")
+        let first_chat = host_blood.workers.read_chat(
+            path, MS_MISSION, "a", .Some(MS_ATTEMPT_A),
+            host_blood.workers.ChatPage { attempt_id: .Some(MS_ATTEMPT_A), after_message: 0u64, after_reply: 0u64, limit: 1u64 },
+        )?
+        assert first_chat.replies.len() == 1u64
+        assert !first_chat.replies[0u64].running
+        assert first_chat.next_reply_cursor == .Some(1u64)
+        let resumed_chat = host_blood.workers.read_chat(
+            path, MS_MISSION, "a", .Some(MS_ATTEMPT_A),
+            host_blood.workers.ChatPage { attempt_id: .Some(MS_ATTEMPT_A), after_message: 0u64, after_reply: 1u64, limit: 1u64 },
+        )?
+        assert resumed_chat.replies.len() == 1u64
+        assert resumed_chat.replies[0u64].running
+        assert resumed_chat.replies[0u64].text == "text from resumed Worker"
+        assert resumed_chat.next_reply_cursor.is_none()
+        let saved_handoff = host_blood.workers.read_handoff(path, MS_MISSION, "a", MS_ATTEMPT_A)?
+        let .Some(handoff) = saved_handoff.handoff else { assert false; return }
+        assert saved_handoff.build_id == graph.build_id
+        assert handoff.project_id == MS_PROJECT_A
+        assert handoff.specification_revision == 1u64
 
         let stale = try {
             provide { Scheduler.Sqlite(path) } {
@@ -926,6 +1169,7 @@ test "pause races finish, resume uses the same attempt at a greater generation, 
             return
         }
         assert done_view.slice.state == host_blood.missions.work_slices.State.AwaitingIntegration
+        assert !append_worker_text(path, resumed, "late text after completion", 81u64)?
         let .Some(saved_diff) = done_view.diff else {
             assert false
             return
@@ -935,7 +1179,7 @@ test "pause races finish, resume uses the same attempt at a greater generation, 
 }
 
 test "cancel supersedes pause, cancellation of paused work settles, and retry requeues a new attempt at the current tip" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-retry")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -1041,7 +1285,7 @@ test "cancel supersedes pause, cancellation of paused work settles, and retry re
 }
 
 test "restart settles pending pause and cancel intent before exposing interrupted work and resume checks the tip" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-restart")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -1187,7 +1431,7 @@ test "restart settles pending pause and cancel intent before exposing interrupte
 }
 
 test "resume admission rejects a busy same-Project slice and claims queued resumes before fresh work" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-resume-admit")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("busy.sqlite3")?

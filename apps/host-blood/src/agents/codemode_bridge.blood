@@ -350,6 +350,21 @@ priv fn parse_call(c: std.json.Cursor, params: std.json.Cursor) -> Inbound fails
     .Call { call_id: call_id, session_id: session_id, binding: binding, code: code, timeout_ms: timeout_ms }
 }
 
+/// The ACP session id when it is a bounded opaque token usable as an approval
+/// session identity, mirroring Rust `bind_approval_session`. Empty, oversized
+/// or control-bearing ids confer no session grant.
+pub fn authenticated_session_id(session_id: str) -> Option<str> {
+    if session_id.is_empty() || session_id.len() > 512u64 {
+        return .None
+    }
+    for c in session_id.chars() {
+        if c < 0x20 || c == 0x7f {
+            return .None
+        }
+    }
+    .Some(session_id.clone())
+}
+
 /// Read the transport one turn advertises. A missing or mismatched version is
 /// no bridge, matching the ACP peer's own "unknown transport" behavior.
 pub fn transport_from_meta(session_id: str, meta_json: str) -> Option<TurnTransport> {
@@ -453,11 +468,24 @@ priv fn fence(t: TurnTransport, session_id: str, binding: str) -> () fails { Bri
 pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.toolkits.codemode.ProviderCodeMode } {
     ledger.expire(now_ms)
     let remaining_ms: u64 = ledger.remaining_ms(grant.timeout_ms, now_ms)
+    // The current ACP runners start fresh sessions and issue a new binding.
+    // A provider can reuse its session string, so only the pair can identify
+    // the live session for approval reuse across scripts.
+    let session: Option<str> = if t.binding.is_empty() || t.binding.len() > MAX_ID_BYTES {
+        .None
+    } else if authenticated_session_id(t.session_id) is .Some(id) {
+        let identity: Vec<str> = [t.binding.clone(), id]
+        .Some(std.json.encode(identity))
+    } else {
+        .None
+    }
     let granted = host_blood.toolkits.codemode.TurnGrant {
         scope: grant.scope.clone(),
         tools: grant.tools.clone(),
         timeout_ms: remaining_ms,
         shell_allowed: grant.shell_allowed,
+        session_id: session,
+        context_operation_id: grant.context_operation_id.clone(),
     }
     let parsed: Result<Inbound, BridgeError> = try parse_inbound(t.list_method, t.call_method, frame)
     let inbound: Inbound = match parsed {
@@ -550,6 +578,8 @@ pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
             code: call.code.clone(),
             tools: catalog.tools,
             timeout_ms: timeout_ms,
+            session_id: grant.session_id.clone(),
+            context_operation_id: grant.context_operation_id.clone(),
         }
         let report: host_blood.toolkits.codemode.RunReport = host_blood.toolkits.codemode.run_one(script)
         match report.status {

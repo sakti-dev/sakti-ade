@@ -22,7 +22,7 @@ priv layer Pipe: ToolDispatcher needs { std.sys.Stdio } {
         let rejected = ToolReply { ok: false, result_json: "{\"code\":\"invalid_tool_exchange\"}" }
         // The pipe carries one outstanding call at a time.
         let call_id = 1u64
-        write_frame(tool_call_frame(call_id, call.name, call.args_json)) ?? return rejected
+        write_frame(located_tool_call_frame(call_id, call.name, call.args_json, call.source_line)) ?? return rejected
         let frame = read_frame() ?? return rejected
         let result = parse_host_frame(frame) ?? return rejected
         match result {
@@ -56,6 +56,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     let delta: Option<StoreDelta> = std.sync.Shared.with_mutex(cell) { state =>
         store_delta_for_status(result.status, state.clone())
     }
-    write_frame(finished_frame_with_store(result.status, result.result_json, delta)) ?? return 1u8
+    write_frame(finished_frame_with_diagnostics(
+        result.status, result.result_json, delta, result.console_output, result.error_line,
+    )) ?? return 1u8
     0u8
 }

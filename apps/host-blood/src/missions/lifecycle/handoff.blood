@@ -52,6 +52,27 @@ priv struct HhMember {
     pub location: HhLocation,
 }
 
+priv struct HhWorker {
+    pub attempt_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: str,
+    pub state: str,
+    pub error_code: Option<str>,
+    pub result_commit: Option<str>,
+    pub integration_attempt: Option<str>,
+    pub integration_previous: Option<str>,
+    pub integration_commit: Option<str>,
+}
+
+priv struct HhWorkerDiff {
+    pub attempt_id: str,
+    pub diff_paths: Option<str>,
+    pub diff_patch: Option<str>,
+}
+
 priv struct HhBound {
     pub mission_id: str,
     pub build_id: str,
@@ -60,6 +81,44 @@ priv struct HhBound {
     pub original_request_id: str,
     pub members: Vec<HhMember>,
     pub slices: Vec<host_blood.missions.specify.Deliverable>,
+    pub workers: Vec<HhWorker>,
+    pub accepted_graph: Option<str>,
+    pub handoff_payloads: Vec<str>,
+    pub verify_selection: Option<host_blood.agents.Selection>,
+}
+
+priv fn hh_launch_verify(
+    mut db: bsqlite.Database, mission: str, revision: u64,
+) -> Option<host_blood.agents.Selection> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !hh_table_exists(mut db, "orchestration_approvals")? { return .None }
+    let rows = db.query_params(
+        "SELECT a.revision,a.mode,s.payload FROM orchestration_approvals a
+         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+         WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission)],
+    )?
+    if rows.is_empty() { return .None }
+    if hh_i64(rows, 0u64, 0u64) != .Some(revision.to_i64()) { fail bsqlite.Error.Usage }
+    let raw = hh_text(rows, 0u64, 2u64) ?? fail bsqlite.Error.Usage
+    let saved = std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(raw) ?? fail bsqlite.Error.Usage
+    let steps = match hh_text(rows, 0u64, 1u64).unwrap_or("") {
+        "seq" => saved.modes.seq.steps.clone(),
+        "dag" => saved.modes.dag.steps.clone(),
+        "max" => saved.modes.max.steps.clone(),
+        _ => fail bsqlite.Error.Usage,
+    }
+    let verify: Option<host_blood.agents.Selection> = .None
+    for step in steps.view_of() {
+        match step {
+            .Verify { agent, .. } => {
+                if verify.is_some() { fail bsqlite.Error.Usage }
+                verify = .Some(host_blood.missions.delivery.inherited_selection(agent))
+            },
+            _ => (),
+        }
+    }
+    if verify.is_none() { fail bsqlite.Error.Usage }
+    verify
 }
 
 priv struct HhTip {
@@ -242,34 +301,45 @@ priv fn hh_bound_tx(
     }
     let generation_state = hh_text(generation_rows, 0, 1) ?? ""
     let generation_error = hh_text(generation_rows, 0, 2) ?? ""
-    let graph_saved = hh_text(generation_rows, 0, 3) is .Some(_)
-    if !inherited_interrupted_generation(generation_state, generation_error, graph_saved) {
+    let graph_payload = hh_text(generation_rows, 0, 3)
+    let graph_saved = graph_payload.is_some()
+    let pre_worker = inherited_interrupted_generation(generation_state, generation_error, graph_saved)
+    let has_worker_table = hh_table_exists(mut db, "lifecycle_worker_attempts")?
+    let ready = generation_state == "ready" && graph_saved
+    let ready_with_workers = ready && has_worker_table && hh_count(
+            mut db,
+            "SELECT count(*) FROM lifecycle_worker_attempts WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+    if !pre_worker && !ready {
         return .None
     }
 
-    let turn_rows = db.query_params(
-        "SELECT mission_id,state,error,dispatch_evidence,revision_at_submit FROM specify_turns WHERE turn_id=?",
-        [bsqlite.OwnedVal.text(operation_id)],
-    )?
-    if turn_rows.is_empty() {
-        return .None
-    }
-    if hh_text(turn_rows, 0, 0) != .Some(mission_id.clone())
-        || hh_text(turn_rows, 0, 1) != .Some("interrupted")
-        || hh_text(turn_rows, 0, 2) != .Some("host_interrupted")
-        || hh_i64(turn_rows, 0, 4) != .Some(revision) {
-        return .None
-    }
-    let .Some(dispatch) = hh_text(turn_rows, 0, 3) else { return .None }
-    if dispatch != "dispatched" && dispatch != "not_dispatched" {
-        return .None
-    }
     let active_turns = db.query_params(
         "SELECT count(*) FROM specify_turns WHERE mission_id=? AND state IN ('queued','running')",
-        [bsqlite.OwnedVal.text(mission_id)],
+        [bsqlite.OwnedVal.text(mission_id.clone())],
     )?
     if (hh_i64(active_turns, 0, 0) ?? 0) > 0 {
         return .None
+    }
+    if pre_worker {
+        let turn_rows = db.query_params(
+            "SELECT mission_id,state,error,dispatch_evidence,revision_at_submit FROM specify_turns WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(operation_id)],
+        )?
+        if turn_rows.is_empty() {
+            return .None
+        }
+        if hh_text(turn_rows, 0, 0) != .Some(mission_id.clone())
+            || hh_text(turn_rows, 0, 1) != .Some("interrupted")
+            || hh_text(turn_rows, 0, 2) != .Some("host_interrupted")
+            || hh_i64(turn_rows, 0, 4) != .Some(revision) {
+            return .None
+        }
+        let .Some(dispatch) = hh_text(turn_rows, 0, 3) else { return .None }
+        if dispatch != "dispatched" && dispatch != "not_dispatched" {
+            return .None
+        }
     }
 
     if hh_count(mut db, "SELECT count(*) FROM blood_multi_builds WHERE build_id=? OR mission_id=?", [
@@ -281,7 +351,11 @@ priv fn hh_bound_tx(
     if hh_table_exists(mut db, "work_slice_attempts")? && hh_count(mut db, "SELECT count(*) FROM work_slice_attempts WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(mut db, "slice_attempts")? && hh_count(mut db, "SELECT count(*) FROM slice_attempts WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+    if hh_table_exists(mut db, "slice_attempts")? && hh_count(
+        mut db,
+        "SELECT count(*) FROM slice_attempts WHERE build_id=? AND state!='prepared'",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )? {
         return .None
     }
     if hh_table_exists(mut db, "build_admissions")? && hh_count(mut db, "SELECT count(*) FROM build_admissions WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
@@ -447,7 +521,35 @@ priv fn hh_bound_tx(
     }
 
     let slices: Vec<host_blood.missions.specify.Deliverable> = []
-    if !content.deliverables.is_empty() {
+    let handoff_payloads: Vec<str> = []
+    if ready {
+        let raw = graph_payload.clone() ?? return .None
+        let graph = std.json.decode<host_blood.missions.specify.SettledLaunchGraph>(raw) ?? return .None
+        let has_handoffs = hh_table_exists(mut db, "orchestration_handoffs")?
+        for slice in graph.slices.view_of() {
+            if slice.title.len() > 128u64 || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64 {
+                return .None
+            }
+            let references: Vec<str> = []
+            if has_handoffs {
+                let rows = db.query_params(
+                    "SELECT payload FROM orchestration_handoffs WHERE build_id=? AND step_id=?",
+                    [bsqlite.OwnedVal.text(build_id), bsqlite.OwnedVal.text(slice.id)],
+                )?
+                if !rows.is_empty() {
+                    let payload = hh_text(rows, 0u64, 0u64) ?? return .None
+                    let handoff = std.json.decode<host_blood.missions.specify.LeaderControlHandoff>(payload) ?? return .None
+                    if handoff.step_id != slice.id || handoff.objective != slice.objective { return .None }
+                    references = handoff.reference_ids.clone()
+                    handoff_payloads.push(payload)
+                }
+            }
+            slices.push(host_blood.missions.specify.Deliverable {
+                id: slice.id.clone(), title: slice.title.clone(), project_id: slice.project_id.clone(),
+                r#requires: slice.depends_on.clone(), reference_ids: references,
+            })
+        }
+    } else if !content.deliverables.is_empty() {
         for deliverable in content.deliverables.view_of() {
             slices.push(deliverable.clone())
         }
@@ -493,6 +595,100 @@ priv fn hh_bound_tx(
         .Err(_) => return .None,
     }
 
+    // Adopt existing Rust Worker attempts without replaying their Git work.
+    // Current workers are attributed to a declared deliverable; unknown or
+    // ambiguous rows stay refused rather than being dropped silently.
+    let workers: Vec<HhWorker> = []
+    if ready_with_workers {
+        let has_current = hh_table_exists(mut db, "lifecycle_current_workers")?
+        let has_completed = hh_table_exists(mut db, "lifecycle_completed_attempts")?
+        let has_integrations = hh_table_exists(mut db, "lifecycle_integrations")?
+        if !has_completed || !has_integrations {
+            return .None
+        }
+        let worker_rows = if has_current {
+            db.query_params(
+                "SELECT w.attempt_id,w.slice_id,w.project_id,w.base_commit,w.branch,w.path,
+                        w.state,w.error_code,c.result_commit,i.attempt_id,i.previous_mission_commit,
+                        i.mission_commit
+                 FROM lifecycle_current_workers x
+                 JOIN lifecycle_worker_attempts w ON w.attempt_id=x.attempt_id
+                   AND w.build_id=x.build_id AND w.slice_id=x.slice_id AND w.project_id=x.project_id
+                 LEFT JOIN lifecycle_completed_attempts c ON c.attempt_id=w.attempt_id
+                 LEFT JOIN lifecycle_integrations i ON i.build_id=w.build_id AND i.slice_id=w.slice_id
+                 WHERE x.build_id=? ORDER BY w.slice_id",
+                [bsqlite.OwnedVal.text(build_id.clone())],
+            )?
+        } else {
+            db.query_params(
+                "SELECT w.attempt_id,w.slice_id,w.project_id,w.base_commit,w.branch,w.path,
+                        w.state,w.error_code,c.result_commit,i.attempt_id,i.previous_mission_commit,
+                        i.mission_commit
+                 FROM lifecycle_worker_attempts w
+                 LEFT JOIN lifecycle_completed_attempts c ON c.attempt_id=w.attempt_id
+                 LEFT JOIN lifecycle_integrations i ON i.build_id=w.build_id AND i.slice_id=w.slice_id
+                 WHERE w.build_id=? ORDER BY w.slice_id",
+                [bsqlite.OwnedVal.text(build_id.clone())],
+            )?
+        }
+        let seen: Set<str> = Set.new()
+        for index in 0..worker_rows.len() {
+            let attempt_id = hh_text(worker_rows, index, 0) ?? return .None
+            let slice_id = hh_text(worker_rows, index, 1) ?? return .None
+            let project_id = hh_text(worker_rows, index, 2) ?? return .None
+            let base_commit = hh_text(worker_rows, index, 3) ?? return .None
+            let branch = hh_text(worker_rows, index, 4) ?? return .None
+            let path = hh_text(worker_rows, index, 5) ?? return .None
+            let state = hh_text(worker_rows, index, 6) ?? return .None
+            if attempt_id.is_empty() || !hh_full_oid(base_commit.clone())
+                || branch.is_empty() || path.is_empty() || !std.path.is_abs(path.clone())
+            {
+                return .None
+            }
+            let key = "${slice_id}|${project_id}"
+            if seen.contains(key.clone()) { return .None }
+            let _ = seen.insert(key)
+            let known = false
+            for deliverable in slices.view_of() {
+                if deliverable.id == slice_id && deliverable.project_id == project_id {
+                    known = true
+                }
+            }
+            if !known { return .None }
+            let result_commit = hh_text(worker_rows, index, 8)
+            let integration_attempt = hh_text(worker_rows, index, 9)
+            let integration_previous = hh_text(worker_rows, index, 10)
+            let integration_commit = hh_text(worker_rows, index, 11)
+            if integration_attempt is .Some(_) {
+                let .Some(attempt) = integration_attempt.clone() else { return .None }
+                if attempt != attempt_id
+                    || hh_text(worker_rows, index, 2) != .Some(project_id.clone())
+                    || integration_previous is .None || integration_commit is .None
+                    || state != "completed" || result_commit is .None
+                {
+                    return .None
+                }
+            }
+            if state == "completed" && result_commit is .None {
+                return .None
+            }
+            workers.push(HhWorker {
+                attempt_id: attempt_id,
+                slice_id: slice_id,
+                project_id: project_id,
+                base_commit: base_commit,
+                branch: branch,
+                path: path,
+                state: state,
+                error_code: hh_text(worker_rows, index, 7),
+                result_commit: result_commit,
+                integration_attempt: integration_attempt,
+                integration_previous: integration_previous,
+                integration_commit: integration_commit,
+            })
+        }
+    }
+
     .Some(HhBound {
         mission_id: mission_id.clone(),
         build_id: build_id.clone(),
@@ -501,6 +697,10 @@ priv fn hh_bound_tx(
         original_request_id: original_request_id.clone(),
         members: members,
         slices: slices,
+        workers: workers,
+        accepted_graph: if ready { graph_payload.clone() } else { .None },
+        handoff_payloads,
+        verify_selection: if ready { hh_launch_verify(mut db, mission_id, build_revision)? } else { .None },
     })
 }
 
@@ -635,6 +835,121 @@ priv fn hh_prepare_mission_refs(build_id: str, tips: Vec<HhTip>) -> bool needs {
     true
 }
 
+priv fn hh_worker_same(left: Vec<HhWorker>, right: Vec<HhWorker>) -> bool {
+    if left.len() != right.len() { return false }
+    for index in 0..left.len() {
+        if left[index].attempt_id != right[index].attempt_id
+            || left[index].slice_id != right[index].slice_id
+            || left[index].project_id != right[index].project_id
+            || left[index].base_commit != right[index].base_commit
+            || left[index].branch != right[index].branch
+            || left[index].path != right[index].path
+            || left[index].state != right[index].state
+            || left[index].error_code != right[index].error_code
+            || left[index].result_commit != right[index].result_commit
+            || left[index].integration_attempt != right[index].integration_attempt
+            || left[index].integration_previous != right[index].integration_previous
+            || left[index].integration_commit != right[index].integration_commit
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Verify the inherited Worker Git evidence outside SQLite and compute each
+/// completed-but-unintegrated slice diff. Integrated outcomes are adopted from
+/// their saved receipt and never re-published here.
+priv fn hh_prepare_workers(bound: HhBound) -> Option<Vec<HhWorkerDiff>> needs {
+    std.sys.Process, std.sys.Fs,
+} {
+    let out: Vec<HhWorkerDiff> = []
+    for worker in bound.workers.view_of() {
+        let root = ""
+        for member in bound.members.view_of() {
+            if member.project_id == worker.project_id {
+                root = member.root_path.clone()
+            }
+        }
+        if root.is_empty() { return .None }
+        let .Some(base) = hh_git_line(root.clone(),
+            ["rev-parse", "--verify", "--quiet", worker.base_commit.clone()]) else {
+            return .None
+        }
+        if base != worker.base_commit { return .None }
+        let has_integration = worker.integration_attempt is .Some(_)
+        let diff_paths: Option<str> = .None
+        let diff_patch: Option<str> = .None
+        if !has_integration && worker.state == "completed" {
+            let .Some(result) = worker.result_commit.clone() else { return .None }
+            if !hh_full_oid(result.clone()) { return .None }
+            let .Some(resolved) = hh_git_line(root.clone(),
+                ["rev-parse", "--verify", "--quiet", result.clone()]) else {
+                return .None
+            }
+            if resolved != result { return .None }
+            if hh_git(root.clone(),
+                ["merge-base", "--is-ancestor", worker.base_commit.clone(), result.clone()]) is .None {
+                return .None
+            }
+            let .Some(patch) = hh_git(root.clone(), [
+                "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+                worker.base_commit.clone(), result.clone(), "--",
+            ]) else { return .None }
+            let .Some(names) = hh_git(root.clone(), [
+                "diff", "--name-only", "--no-renames",
+                worker.base_commit.clone(), result,
+            ]) else { return .None }
+            let paths: Vec<str> = []
+            for line in names.split("\n") {
+                if !line.is_empty() { paths.push(line.clone()) }
+            }
+            diff_paths = .Some(std.json.encode(paths))
+            diff_patch = .Some(patch)
+        }
+        if has_integration {
+            let .Some(commit) = worker.integration_commit.clone() else { return .None }
+            if !hh_full_oid(commit.clone()) { return .None }
+            if hh_git_line(root.clone(),
+                ["rev-parse", "--verify", "--quiet", commit.clone()]) != .Some(commit) {
+                return .None
+            }
+        }
+        if worker.state == "completed"
+            && worker.integration_attempt is .None
+            && (diff_paths is .None || diff_patch is .None)
+        {
+            return .None
+        }
+        out.push(HhWorkerDiff {
+            attempt_id: worker.attempt_id.clone(),
+            diff_paths: diff_paths,
+            diff_patch: diff_patch,
+        })
+    }
+    .Some(out)
+}
+
+priv fn hh_worker_for(
+    workers: Vec<HhWorker>, slice_id: str, project_id: str,
+) -> Option<HhWorker> {
+    for worker in workers.view_of() {
+        if worker.slice_id == slice_id && worker.project_id == project_id {
+            return .Some(worker.clone())
+        }
+    }
+    .None
+}
+
+priv fn hh_diff_for(diffs: Vec<HhWorkerDiff>, attempt_id: str) -> (Option<str>, Option<str>) {
+    for diff in diffs.view_of() {
+        if diff.attempt_id == attempt_id {
+            return (diff.diff_paths.clone(), diff.diff_patch.clone())
+        }
+    }
+    (.None, .None)
+}
+
 priv fn hh_existing_handoff(
     mut db: bsqlite.Database,
     mission_id: str,
@@ -664,6 +979,12 @@ pub fn handoff_resume(
     build_id: str,
     request_id: str,
     ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+    handoff_admit(mut db, mission_id, build_id, request_id, ts_ms, false)?
+}
+
+priv fn handoff_admit(
+    mut db: bsqlite.Database, mission_id: str, build_id: str, request_id: str, ts_ms: u64, automatic: bool,
 ) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
     // Resolve an exact replay before any Git inspection or effect.
     let saved_handoff = hh_existing_handoff(mut db, mission_id.clone(), request_id.clone())?
@@ -699,7 +1020,13 @@ pub fn handoff_resume(
     let .Some(bound) = bound_result else {
         fail host_blood.missions.delivery.Error.StaleAttempt
     }
+    if automatic && (!hh_launch_active(mut db, build_id)? || bound.accepted_graph.is_none() || !bound.workers.is_empty()) {
+        return false
+    }
     let .Some(tips) = hh_verify_git(bound.clone()) else {
+        fail host_blood.missions.delivery.Error.PinChanged
+    }
+    let .Some(diffs) = hh_prepare_workers(bound.clone()) else {
         fail host_blood.missions.delivery.Error.PinChanged
     }
     if !hh_prepare_mission_refs(build_id.clone(), tips.clone()) {
@@ -754,9 +1081,13 @@ pub fn handoff_resume(
             || again.operation_id != bound.operation_id
             || again.original_request_id != bound.original_request_id
             || std.json.encode(again.slices.clone()) != std.json.encode(bound.slices.clone())
+            || again.accepted_graph != bound.accepted_graph || again.handoff_payloads != bound.handoff_payloads
+            || again.verify_selection != bound.verify_selection
+            || !hh_worker_same(bound.workers.clone(), again.workers.clone())
             || !same_pins {
             fail host_blood.missions.delivery.Error.StaleRevision
         }
+        if automatic && !hh_launch_active(mut tx, build_id)? { return false }
 
         let pins: Vec<host_blood.missions.delivery.ProjectBase> = []
         for member in bound.members.view_of() {
@@ -785,6 +1116,17 @@ pub fn handoff_resume(
                 bsqlite.OwnedVal.Int(ts_ms.to_i64()),
             ],
         )?
+        if bound.verify_selection is .Some(verify) {
+            let worker = host_blood.harnesses.providers.vibe.managed_default()
+            let _ = tx.exec_params(
+                "INSERT INTO blood_build_agent_selections(build_id,worker_selection,verify_selection) VALUES(?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(build_id),
+                    bsqlite.OwnedVal.text(std.json.encode(worker)),
+                    bsqlite.OwnedVal.text(std.json.encode(verify)),
+                ],
+            )?
+        }
         let pin_ordinal: u64 = 0
         for member in bound.members.view_of() {
             let tip = ""
@@ -812,11 +1154,87 @@ pub fn handoff_resume(
         }
         let slice_ordinal: u64 = 0
         for deliverable in bound.slices.view_of() {
+            let state = "queued".clone()
+            let attempt_id: Option<str> = .None
+            let base_commit: Option<str> = .None
+            let error_code: Option<str> = .None
+            let diff_paths: Option<str> = .None
+            let diff_patch: Option<str> = .None
+            let attempt_state = ""
+            let requeued = false
+            let integrated_attempt: Option<str> = .None
+            let integrated_previous: Option<str> = .None
+            let integrated_commit: Option<str> = .None
+            match hh_worker_for(
+                bound.workers.clone(), deliverable.id.clone(), deliverable.project_id.clone(),
+            ) {
+                .None => (),
+                .Some(worker) => {
+                    attempt_id = .Some(worker.attempt_id.clone())
+                    base_commit = .Some(worker.base_commit.clone())
+                    if worker.integration_attempt is .Some(_) {
+                        state = "integrated".clone()
+                        attempt_state = "finished"
+                        integrated_attempt = worker.integration_attempt
+                        integrated_previous = worker.integration_previous.clone()
+                        integrated_commit = worker.integration_commit.clone()
+                        base_commit = worker.integration_previous.clone()
+                    } else if worker.state == "completed" {
+                        state = "awaiting_integration".clone()
+                        attempt_state = "finished"
+                        let (paths, patch) = hh_diff_for(
+                            diffs.clone(), worker.attempt_id.clone(),
+                        )
+                        diff_paths = paths
+                        diff_patch = patch
+                    } else if worker.state == "prepared" {
+                        // Only the prepared state proves the initial prompt has
+                        // not been offered. In-flight turns need continuation evidence.
+                        state = "queued".clone()
+                        attempt_state = "interrupted"
+                        requeued = true
+                    } else if worker.state == "starting" || worker.state == "running"
+                        || worker.state == "pausing" || worker.state == "paused"
+                        || worker.state == "interrupted" || worker.state == "waiting_permission" {
+                        state = "interrupted".clone()
+                        attempt_state = "interrupted"
+                        error_code = .Some("host_interrupted".clone())
+                    } else if worker.state == "cancelled" {
+                        state = "interrupted".clone()
+                        attempt_state = "interrupted"
+                        error_code = .Some(worker.error_code.clone().unwrap_or("user_cancelled"))
+                    } else {
+                        state = "failed".clone()
+                        attempt_state = "failed"
+                        error_code = .Some(worker.error_code.clone().unwrap_or("failed"))
+                    }
+                },
+            }
+            let attempt_bind = match attempt_id.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let base_bind = match base_commit.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let error_bind = match error_code.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let diff_paths_bind = match diff_paths.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let diff_patch_bind = match diff_patch.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
             let _ = tx.exec_params(
                 "INSERT INTO blood_multi_slices(
                     build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
                     state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-                 VALUES(?,?,?,?,?,?,?,'queued',NULL,NULL,NULL,NULL,NULL,?,?)",
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     bsqlite.OwnedVal.text(build_id.clone()),
                     bsqlite.OwnedVal.Int(slice_ordinal.to_i64()),
@@ -825,10 +1243,72 @@ pub fn handoff_resume(
                     bsqlite.OwnedVal.text(deliverable.title.clone()),
                     bsqlite.OwnedVal.text(std.json.encode(deliverable.r#requires.clone())),
                     bsqlite.OwnedVal.text(std.json.encode(deliverable.reference_ids.clone())),
+                    bsqlite.OwnedVal.text(state.clone()),
+                    attempt_bind,
+                    base_bind,
+                    error_bind,
+                    diff_paths_bind,
+                    diff_patch_bind,
                     bsqlite.OwnedVal.Int(ts_ms.to_i64()),
                     bsqlite.OwnedVal.Int(ts_ms.to_i64()),
                 ],
             )?
+            if attempt_state != "" {
+                let .Some(attempt) = attempt_id.clone() else {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_multi_attempts(
+                        attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+                     VALUES(?,?,?,?,0,?)",
+                    [
+                        bsqlite.OwnedVal.text(attempt.clone()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(deliverable.id.clone()),
+                        bsqlite.OwnedVal.text(attempt_state.clone()),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_multi_worker_control(
+                        attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+                     VALUES(?,?,?,?,NULL,?,?,?)",
+                    [
+                        bsqlite.OwnedVal.text(attempt.clone()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(deliverable.id.clone()),
+                        bsqlite.OwnedVal.text(mission_id.clone()),
+                        bsqlite.OwnedVal.Int(0i64),
+                        bsqlite.OwnedVal.Int(if requeued { 1i64 } else { 0i64 }),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+            }
+            if integrated_attempt is .Some(_) {
+                let .Some(attempt) = integrated_attempt.clone() else {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+                let .Some(previous) = integrated_previous.clone() else {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+                let .Some(commit) = integrated_commit.clone() else {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_multi_integrations(
+                        build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms)
+                     VALUES(?,?,?,?,?,?,?)",
+                    [
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(deliverable.id.clone()),
+                        bsqlite.OwnedVal.text(attempt),
+                        bsqlite.OwnedVal.text(deliverable.project_id.clone()),
+                        bsqlite.OwnedVal.text(previous),
+                        bsqlite.OwnedVal.text(commit),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+            }
             slice_ordinal += 1
         }
         let _ = tx.exec_params(
@@ -856,4 +1336,42 @@ pub fn handoff_resume(
         true
     })?
     converted
+}
+
+priv fn hh_launch_active(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    hh_count(mut db,
+        "SELECT 1 FROM slice_generations g
+         JOIN build_authorizations b USING(build_id)
+         JOIN specify_turns t ON t.turn_id=g.operation_id AND t.mission_id=b.mission_id
+         LEFT JOIN lifecycle_state l USING(build_id)
+         WHERE g.build_id=? AND g.state='ready' AND g.graph IS NOT NULL
+           AND b.state='ready' AND t.state='completed' AND t.revision_at_submit=b.revision
+           AND coalesce(l.phase,'build')='build' AND coalesce(l.resume_required,0)=0
+           AND l.review_id IS NULL AND l.blocker IS NULL",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+}
+
+/// Adopt an accepted, runnable inherited graph before the scheduler claims
+/// a slice. Interrupted and already-active Workers require explicit recovery.
+pub fn adopt_ready_launch(path: str, ts_ms: u64) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(
+        "SELECT g.build_id,b.mission_id,g.operation_id FROM slice_generations g
+         JOIN build_authorizations b USING(build_id)
+         WHERE g.state='ready' AND b.state='ready'
+           AND NOT EXISTS(SELECT 1 FROM blood_multi_builds m WHERE m.build_id=g.build_id)
+         ORDER BY g.rowid",
+    ) ?? return false
+    for i in 0..rows.len() {
+        let build = hh_text(rows, i, 0u64) ?? continue
+        let mission = hh_text(rows, i, 1u64) ?? continue
+        let turn = hh_text(rows, i, 2u64) ?? continue
+        if !(hh_launch_active(mut db, build) ?? false) { continue }
+        if handoff_admit(mut db, mission, build, turn, ts_ms, true) ?? false { return true }
+    }
+    false
 }

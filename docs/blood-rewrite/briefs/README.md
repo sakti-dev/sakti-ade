@@ -84,9 +84,14 @@ integration owner runs the headless harness with disposable data.
 Use the Blood version from the pinned Nix shell. Keep searches scoped to the
 repository or pinned package source, and avoid broad `/nix/store` scans.
 
-Return the paths changed, behavior implemented, remaining gaps, and any
-integration decisions needed. Point out scenarios the integration owner
-should check.
+Use the assigned brief's full outcome as your implementation scope. The
+starter is the first edit. Continue through the other assigned behaviors,
+including grant and dispatch wiring where the brief calls for it.
+
+Account for each acceptance behavior in your handoff. Name the changed
+paths and live entry point that implement it, or state the exact blocker.
+Flag shared integration changes and scenarios the integration owner should
+check.
 
 Include a short starter and translation retrospective. Name the artifact
 and any bodies you reused. Identify the step with the most
@@ -95,8 +100,9 @@ provided earlier. Report elapsed time only when measured. If you reran
 the translator, include the input, command, and generated and TODO counts.
 If the output served only as reference or was skipped, state why.
 
-The integration owner runs worker dispatch. The whole slice has at most
-four workers.
+The integration owner assigns one worker to each top-level MAP checkbox,
+with at most four workers across independent checkboxes. A brief may have
+several implementation sections under that one assignment.
 
 ## Short dispatch prompt
 

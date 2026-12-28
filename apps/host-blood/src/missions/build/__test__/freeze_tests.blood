@@ -1,0 +1,136 @@
+namespace host_blood.missions.build
+
+priv fn fzt_dir_id(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return ""
+    "${stat.dev}:${stat.inode}"
+}
+
+priv fn fzt_git(dir: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let real = std.sys.command("git")
+    std.sys.arg(mut real, "-C")
+    std.sys.arg(mut real, dir)
+    for item in args { std.sys.arg(mut real, item) }
+    let out = std.sys.run_bytes(real, 65536) ?? fail Error.StoreUnavailable
+    match out.status {
+        .Code { code: 0 } => (),
+        _ => fail Error.StoreUnavailable,
+    }
+    let text = std.text.from_utf8(out.stdout) ?? fail Error.StoreUnavailable
+    text.trim().clone()
+}
+
+priv fn fzt_git_env(dir: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Test")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=test@example.com")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgSign=false")
+    for item in args { std.sys.arg(mut cmd, item) }
+    let out = std.sys.run_bytes(cmd, 65536) ?? fail Error.StoreUnavailable
+    match out.status {
+        .Code { code: 0 } => (),
+        _ => fail Error.StoreUnavailable,
+    }
+    let text = std.text.from_utf8(out.stdout) ?? fail Error.StoreUnavailable
+    text.trim().clone()
+}
+
+test "publish_freeze hashes check output, refuses scope violations, replays cleanly, and satisfies checked_freeze_receipts" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live,
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git,
+    } {
+        let dir = std.test.TempDir.with_prefix("build-freeze-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = dir.join("repo")?
+        let worktree = dir.join("wt")?
+        let db_path = dir.join("host.sqlite3")?
+        std.sys.Fs.create_dir(repo)?
+        let _ = fzt_git_env(repo, ["init", "-b", "main"])?
+        let scripts_dir = std.path.join(repo, "scripts")
+        std.sys.Fs.create_dir(scripts_dir)?
+        let script_path = std.path.join(scripts_dir, "check.sh")
+        std.sys.Fs.write_atomic(script_path, std.bytes.of_str("#!/bin/sh\necho freeze-check-ok\ntest -f contract.txt\n"))?
+        std.sys.Fs.write_atomic(std.path.join(repo, "README.md"), std.bytes.of_str("init\n"))?
+        let _ = fzt_git_env(repo, ["add", "."])?
+        let _ = fzt_git_env(repo, ["commit", "-m", "initial"])?
+        let base = fzt_git(repo, ["rev-parse", "HEAD"])?
+        let common = fzt_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+        let _ = fzt_git_env(repo, ["worktree", "add", "-b", "mission/m1", worktree.clone(), base.clone()])?
+        let wt_id = fzt_dir_id(worktree.clone())
+        let root_id = fzt_dir_id(repo.clone())
+        let common_id = fzt_dir_id(common.clone())
+        assert !wt_id.is_empty() && !root_id.is_empty() && !common_id.is_empty()
+
+        let mission = "11111111-1111-4111-8111-111111111111"
+        let build = "22222222-2222-4222-8222-222222222222"
+        let project = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let spec_json = """
+        {"mission_id":"${mission}","revision":1,"content":{"markdown":"Freeze","projects":[{"project_id":"${project}","markdown":"p"}],"deliverables":[{"id":"d1","title":"D1","project_id":"${project}","requires":[],"reference_ids":[]}],"verification_check":{"source":"pinned_base","script":"scripts/check.sh"}}}
+        """
+        let submission_json = """
+        {"submission_id":"sub-1","revision":1,"source_turn_id":"turn-1","modes":{"seq":{"steps":[{"kind":"todo","id":"t1","title":"T1"},{"kind":"verify","id":"v1","title":"Verify","depends_on":["t1"],"agent":{"agent_id":"vibe"}}],"builder":{"agent_id":"vibe"}},"dag":{"steps":[{"kind":"work_slice","id":"s1","title":"S1","project_id":"${project}","depends_on":[],"agent":{"agent_id":"vibe"}},{"kind":"verify","id":"v1","title":"Verify","depends_on":["s1"],"agent":{"agent_id":"vibe"}}]},"max":{"steps":[{"kind":"contract_freeze","id":"freeze-1","title":"Freeze","project_id":"${project}","depends_on":[],"agent":{"agent_id":"vibe"},"summary":"Freeze shared contract"},{"kind":"work_slice","id":"s1","title":"S1","project_id":"${project}","depends_on":["freeze-1"],"agent":{"agent_id":"vibe"}},{"kind":"verify","id":"v1","title":"Verify","depends_on":["s1"],"agent":{"agent_id":"vibe"}}]}}}
+        """
+        let location_json = """
+        {"root":"${repo}","common":"${common}","root_id":"${root_id}","common_id":"${common_id}"}
+        """
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(FREEZE_SCHEMA)?
+        let _ = db.exec("""
+            CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY,spec_revision INTEGER,approved_revision INTEGER,build_id TEXT);
+            CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,specification TEXT);
+            CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_commit TEXT,branch TEXT,location TEXT,path TEXT,directory_id TEXT,state TEXT);
+            CREATE TABLE orchestration_approvals(mission_id TEXT PRIMARY KEY,submission_id TEXT,revision INTEGER,mode TEXT);
+            CREATE TABLE orchestration_submissions(mission_id TEXT,submission_id TEXT,revision INTEGER,payload TEXT,PRIMARY KEY(mission_id,submission_id,revision));
+            INSERT INTO mission_delivery_gate VALUES('${mission}',1,1,'${build}');
+            INSERT INTO build_authorizations VALUES('${build}','${mission}',1,'ready',NULL);
+            INSERT INTO build_members VALUES('${build}','${project}','${base}','mission/m1',NULL,'${worktree}','${wt_id}','ready');
+            INSERT INTO orchestration_approvals VALUES('${mission}','sub-1',1,'max');
+            INSERT INTO orchestration_submissions VALUES('${mission}','sub-1',1,NULL);
+        """)?
+        let _ = db.exec_params("UPDATE build_authorizations SET specification=?1", [bsqlite.OwnedVal.text(spec_json)])?
+        let _ = db.exec_params("UPDATE build_members SET location=?1", [bsqlite.OwnedVal.text(location_json)])?
+        let _ = db.exec_params("UPDATE orchestration_submissions SET payload=?1", [bsqlite.OwnedVal.text(submission_json)])?
+
+        // No touched files -> contract_freeze_pending.
+        assert publish_freeze(db_path, mission, "freeze-1", ["contract.txt"], 1u64) is .Err("contract_freeze_pending")
+
+        // Out-of-scope file -> contract_freeze_invalid.
+        std.sys.Fs.write_atomic(std.path.join(worktree, "extra.txt"), std.bytes.of_str("nope\n"))?
+        assert publish_freeze(db_path, mission, "freeze-1", ["contract.txt"], 2u64) is .Err("contract_freeze_invalid")
+        std.sys.Fs.remove(std.path.join(worktree, "extra.txt"))?
+
+        // Valid scoped file -> publishes commit, runs check, records real output_sha256.
+        std.sys.Fs.write_atomic(std.path.join(worktree, "contract.txt"), std.bytes.of_str("v1\n"))?
+        let .Ok(raw_receipt) = publish_freeze(db_path, mission, "freeze-1", ["contract.txt"], 3u64) else {
+            assert false; return
+        }
+        let receipt = std.json.decode<FreezeReceipt>(raw_receipt)?
+        let expected_sha = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("freeze-check-ok\n").view_of()))
+        assert receipt.check.output_sha256 == expected_sha
+        assert receipt.commit != base
+        assert fzt_git(repo, ["rev-parse", "refs/heads/mission/m1"])? == receipt.commit
+        assert fzt_git(worktree, ["status", "--porcelain=v1"])?.is_empty()
+
+        // Replay returns the same receipt.
+        let .Ok(replayed_raw) = publish_freeze(db_path, mission, "freeze-1", ["contract.txt"], 4u64) else {
+            assert false; return
+        }
+        let replayed = std.json.decode<FreezeReceipt>(replayed_raw)?
+        assert replayed.commit == receipt.commit
+        assert replayed.check.output_sha256 == expected_sha
+
+        // checked_freeze_receipts validates the dedicated commit + stored check proof.
+        let .Ok(checked) = checked_freeze_receipts(db_path, mission) else { assert false; return }
+        assert checked.len() == 1u64
+        assert checked[0u64].commit == receipt.commit
+        assert checked[0u64].check.output_sha256 == expected_sha
+    }
+}

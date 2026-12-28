@@ -96,6 +96,27 @@ priv fn ge_test_big(count: u64) -> str {
     out
 }
 
+test "Project registry branches exclude Sakti refs and prefer the local origin default" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("project-registry-branches")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        ge_test_init(root)?
+        ge_test_write(root, "README.md", "project")?
+        ge_test_commit_all(root, "initial")?
+        ge_test_git(root, ["branch", "sakti/worker"] )?
+        let one = project_local_branches(root)?
+        assert one.default_branch == .Some("refs/heads/main")
+        assert one.branches.len() == 1u64
+        ge_test_git(root, ["branch", "second"] )?
+        let two = project_local_branches(root)?
+        assert two.default_branch.is_none()
+        ge_test_git(root, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/second"] )?
+        let remote = project_local_branches(root)?
+        assert remote.default_branch == .Some("refs/heads/second")
+    }
+}
+
 test "git evidence: pinned grant reads the reviewed commit while worktree grant sees dirty state" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("sakti-git-evidence")?

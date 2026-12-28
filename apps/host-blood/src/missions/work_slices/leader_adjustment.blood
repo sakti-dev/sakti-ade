@@ -1,0 +1,1309 @@
+namespace host_blood.missions.delivery
+
+/// Human-turn-scoped Work Slice adjustment used by the live Build Leader tool.
+///
+/// The durable journal is the canonical `leader_adjustments` table from the
+/// Host schema. This module keeps the same capture, validation, fence and
+/// publication rules as Rust `missions/work_slices/adjustment.rs`, while also
+/// updating the Blood multi-Project scheduler rows so the live dispatcher can
+/// observe a published supplemental graph immediately.
+pub const LEADER_ADJUSTMENT_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS leader_adjustment_messages (
+    turn_id TEXT PRIMARY KEY REFERENCES specify_turns(turn_id),
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    conversation_id TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES specify_operations(request_id),
+    build_id TEXT NOT NULL REFERENCES lifecycle_state(build_id),
+    revision INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('build','verify','in_review')),
+    round INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    review_id TEXT
+);
+CREATE TABLE IF NOT EXISTS leader_adjustments (
+    turn_id TEXT PRIMARY KEY REFERENCES leader_adjustment_messages(turn_id),
+    build_id TEXT NOT NULL REFERENCES lifecycle_state(build_id),
+    arguments TEXT NOT NULL CHECK(json_valid(arguments) AND length(CAST(arguments AS BLOB))<=32768),
+    bindings TEXT NOT NULL CHECK(json_valid(bindings)),
+    expected_version INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('holding','applied','approval_required','stale')),
+    published_round INTEGER,
+    CHECK((state='applied') = (published_round IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS leader_adjustment_one_hold ON leader_adjustments(build_id)
+    WHERE state IN ('holding','approval_required','stale');
+CREATE TABLE IF NOT EXISTS leader_adjustment_fences (
+    turn_id TEXT NOT NULL REFERENCES leader_adjustments(turn_id),
+    slice_id TEXT NOT NULL,
+    PRIMARY KEY(turn_id,slice_id)
+);
+"""
+
+@derive(Copy)
+pub enum LeaderAdjustmentError {
+    NotAuthorized,
+    Stale,
+    StoreUnavailable,
+}
+
+pub fn LeaderAdjustmentError.code(error: LeaderAdjustmentError) -> str {
+    match error {
+        .NotAuthorized => "adjustment_not_authorized",
+        .Stale => "stale_adjustment",
+        .StoreUnavailable => "store_unavailable",
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderAdjustmentSlice {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub objective: str,
+    pub depends_on: Vec<str>,
+    pub worker: Option<host_blood.agents.Configuration> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum LeaderAdjustmentOutcome {
+    Supplemental { slices: Vec<LeaderAdjustmentSlice> },
+    ApprovalRequired,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderAdjustmentProposal {
+    pub affected_slice_ids: Vec<str>,
+    pub explanation: str,
+    pub outcome: LeaderAdjustmentOutcome,
+}
+
+@derive(std.Json)
+pub struct LeaderAdjustmentBound {
+    pub declaration: host_blood.missions.specify.Deliverable,
+    pub reservation: Option<str> = .None,
+    pub attempt: Option<str> = .None,
+    pub version: Option<u64> = .None,
+    pub integrated: bool,
+}
+
+priv struct LadjGate {
+    pub build: str,
+    pub revision: u64,
+    pub phase: str,
+    pub round: u64,
+    pub version: u64,
+    pub review: Option<str>,
+}
+
+priv struct LadjObserved {
+    pub state: str,
+    pub attempt: Option<str>,
+    pub attempt_state: Option<str>,
+    pub version: Option<u64>,
+    pub intent: Option<str>,
+    pub integrated: bool,
+    pub integration: bool,
+    pub live: bool,
+    pub unsettled: bool,
+}
+
+priv struct LadjGraphSlice {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub r#requires: Vec<str>,
+    pub reference_ids: Vec<str>,
+}
+
+priv fn ladj_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    !rows.is_empty()
+}
+
+priv fn ladj_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn ladj_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn ladj_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn leader_adjustment_pending(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } {
+    if !(ladj_table_exists(mut db, "leader_adjustments")) { return false }
+    let rows = match try db.query_params(
+        "SELECT 1 FROM leader_adjustments WHERE build_id=? AND state!='applied' LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return false,
+    }
+    !rows.is_empty()
+}
+
+pub fn leader_adjustment_held(mut db: bsqlite.Database, build_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let held: Vec<str> = []
+    if !(ladj_table_exists(mut db, "leader_adjustment_fences")) { return held }
+    let rows = match try db.query_params(
+        "SELECT f.slice_id FROM leader_adjustment_fences f
+         JOIN leader_adjustments j USING(turn_id)
+         WHERE j.build_id=? AND j.state IN ('holding','stale')",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return held,
+    }
+    for index in 0..rows.len() {
+        if ladj_text(rows, index, 0) is .Some(id) { held.push(id) }
+    }
+    held
+}
+
+priv fn ladj_gate(mut db: bsqlite.Database, turn_id: str) -> Option<LadjGate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT h.build_id,h.revision,h.phase,h.round,h.version,h.review_id,s.version
+         FROM leader_adjustment_messages h
+         JOIN mission_delivery_gate g USING(build_id,mission_id)
+         JOIN build_authorizations b USING(build_id,mission_id)
+         JOIN lifecycle_state s USING(build_id)
+         WHERE h.turn_id=?1 AND b.state='ready' AND b.revision=h.revision
+           AND g.spec_revision=h.revision AND g.approved_revision=h.revision
+           AND s.phase=h.phase AND s.round=h.round AND s.review_id IS h.review_id
+           AND s.resume_required=0 AND s.blocker IS NULL",
+        [bsqlite.OwnedVal.text(turn_id)],
+    )?
+    if rows.is_empty() { return .None }
+    let .Some(build) = ladj_text(rows, 0, 0) else { return .None }
+    let .Some(revision) = ladj_u64(rows, 0, 1) else { return .None }
+    let .Some(phase) = ladj_text(rows, 0, 2) else { return .None }
+    let .Some(round) = ladj_u64(rows, 0, 3) else { return .None }
+    let .Some(version) = ladj_u64(rows, 0, 4) else { return .None }
+    let review = ladj_optional_text(rows, 0, 5)
+    if phase == "in_review" {
+        if review.clone() is .Some(review_id) {
+            let blocked = db.query_params(
+                "SELECT NOT EXISTS(SELECT 1 FROM lifecycle_reviews
+                                   WHERE build_id=?1 AND review_id=?2 AND round=?3
+                                     AND json_extract(verdict_json,'$.verdict')='passed')
+                     OR EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=?1)
+                     OR EXISTS(SELECT 1 FROM mission_merge_operations WHERE build_id=?1
+                               AND state IN ('queued','running','recovering'))
+                     OR EXISTS(SELECT 1 FROM mission_merge_steps JOIN mission_merge_operations USING(operation_id)
+                               WHERE build_id=?1 AND mission_merge_steps.state IN ('merging','repairing','uncertain'))",
+                [
+                    bsqlite.OwnedVal.text(build.clone()),
+                    bsqlite.OwnedVal.text(review_id),
+                    bsqlite.OwnedVal.Int(round.to_i64()),
+                ],
+            )?
+            if !blocked.is_empty() {
+                if (ladj_u64(blocked, 0, 0) ?? 0u64) != 0u64 { return .None }
+            }
+        }
+    }
+    .Some(LadjGate { build: build, revision: revision, phase: phase, round: round, version: version, review: review })
+}
+
+priv fn ladj_current(mut db: bsqlite.Database, mission_id: str, turn_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM leader_adjustment_messages h
+         JOIN mission_approvals a USING(mission_id,conversation_id)
+         JOIN specify_turns t USING(turn_id,mission_id,request_id)
+         JOIN specify_operations o USING(mission_id,request_id)
+         WHERE h.mission_id=?1 AND h.turn_id=?2
+           AND t.revision_at_submit=h.revision
+           AND o.kind='turn' AND o.result_key=t.turn_id
+           AND t.state='running' AND t.cancel_requested=0)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+    (ladj_u64(rows, 0, 0) ?? 0u64) != 0u64
+}
+
+priv fn ladj_decode_requires(text: str) -> Vec<str> {
+    match try std.json.decode<Vec<str>>(text) {
+        .Ok(value) => value,
+        .Err(_) => [],
+    }
+}
+
+priv fn ladj_load_graph(mut db: bsqlite.Database, mission_id: str, build_id: str) -> Option<Graph> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT graph_json FROM blood_multi_builds WHERE build_id=? AND mission_id=?",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mission_id),
+        ],
+    )?
+    if rows.is_empty() { return .None }
+    let .Some(raw) = ladj_text(rows, 0, 0) else { return .None }
+    match try std.json.decode<Graph>(raw) {
+        .Ok(graph) => .Some(graph),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ladj_observe(mut db: bsqlite.Database, build_id: str, slice: LadjGraphSlice) -> LadjObserved needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT state,attempt_id FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(slice.id.clone()),
+        ],
+    )?
+    let state = if rows.is_empty() { "missing".clone() } else { ladj_text(rows, 0, 0) ?? "missing".clone() }
+    let attempt: Option<str> = if rows.is_empty() { .None } else { ladj_optional_text(rows, 0, 1) }
+    let attempt_state: Option<str> = match attempt.clone() {
+        .Some(attempt_id) => {
+            let states = db.query_params(
+                "SELECT state FROM blood_multi_attempts WHERE attempt_id=? AND build_id=? AND slice_id=?",
+                [
+                    bsqlite.OwnedVal.text(attempt_id),
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.text(slice.id.clone()),
+                ],
+            )?
+            ladj_text(states, 0, 0)
+        },
+        .None => .None,
+    }
+    let version: Option<u64> = .None
+    let intent: Option<str> = .None
+    if ladj_table_exists(mut db, "blood_multi_worker_control") {
+        let controls = db.query_params(
+            "SELECT generation,intent FROM blood_multi_worker_control
+             WHERE build_id=? AND slice_id=? AND (?3 IS NULL OR attempt_id=?3)
+             ORDER BY updated_ms DESC LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(slice.id.clone()),
+                match attempt.clone() {
+                    .Some(value) => bsqlite.OwnedVal.text(value),
+                    .None => bsqlite.OwnedVal.Null,
+                },
+            ],
+        )?
+        if !controls.is_empty() {
+            version = ladj_u64(controls, 0, 0)
+            intent = ladj_optional_text(controls, 0, 1)
+        }
+    }
+    let integrated = if ladj_table_exists(mut db, "blood_multi_integrations") {
+        let rows = db.query_params(
+            "SELECT 1 FROM blood_multi_integrations WHERE build_id=? AND slice_id=? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(slice.id),
+            ],
+        )?
+        !rows.is_empty()
+    } else {
+        state == "integrated"
+    }
+    let live = state == "running" || attempt_state == .Some("active".clone())
+    let integration = state == "awaiting_integration"
+    let unsettled = live || intent is .Some(_) || integration
+    LadjObserved {
+        state: state,
+        attempt: attempt,
+        attempt_state: attempt_state,
+        version: version,
+        intent: intent,
+        integrated: integrated,
+        integration: integration,
+        live: live,
+        unsettled: unsettled,
+    }
+}
+
+priv fn ladj_bounds(mut db: bsqlite.Database, build_id: str, graph: Graph) -> Map<str, LeaderAdjustmentBound> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bounds: Map<str, LeaderAdjustmentBound> = Map.new()
+    for index in 0..graph.slices.len() {
+        let deliverable = graph.slices[index].clone()
+        let slice = LadjGraphSlice {
+            id: deliverable.id.clone(),
+            project_id: deliverable.project_id.clone(),
+            title: deliverable.title.clone(),
+            r#requires: deliverable.r#requires.clone(),
+            reference_ids: deliverable.reference_ids.clone(),
+        }
+        let observed = ladj_observe(mut db, build_id.clone(), slice)?
+        let _ = bounds.insert(deliverable.id.clone(), LeaderAdjustmentBound {
+            declaration: deliverable,
+            reservation: observed.attempt.clone(),
+            attempt: observed.attempt,
+            version: observed.version,
+            integrated: observed.integrated,
+        })
+    }
+    bounds
+}
+
+priv fn ladj_descendants(graph: Graph, roots: Vec<str>) -> Vec<str> {
+    let affected: Vec<str> = []
+    for root in roots.view_of() {
+        if !affected.contains(root.clone()) { affected.push(root.clone()) }
+    }
+    loop {
+        let before = affected.len()
+        for slice in graph.slices.view_of() {
+            if affected.contains(slice.id.clone()) { continue }
+            let depends = false
+            for dep in slice.r#requires.view_of() {
+                if affected.contains(dep.clone()) {
+                    depends = true
+                    break
+                }
+            }
+            if depends { affected.push(slice.id.clone()) }
+        }
+        if affected.len() == before {
+            affected.sort()
+            return affected
+        }
+    }
+}
+
+priv fn ladj_valid_slice_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    for byte in std.bytes.of_str(id).view_of() {
+        if !(byte >= 48u8 && byte <= 57u8 || byte >= 65u8 && byte <= 90u8
+            || byte >= 97u8 && byte <= 122u8 || byte == 95u8 || byte == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ladj_valid_worker(config: host_blood.agents.Configuration) -> bool {
+    let agent = config.agent_id == "mistral-vibe" || config.agent_id == "pi"
+        || config.agent_id == "codex" || config.agent_id == "antigravity"
+    if !agent { return false }
+    if config.model is .Some(model) {
+        if !ladj_selection_value(model.clone()) { return false }
+    }
+    if config.options.len() > 32u64 { return false }
+    for key in config.options.keys_view() {
+        if !ladj_option_key(key.clone()) { return false }
+        let .Some(value) = config.options.get_view(key.clone()) else { return false }
+        if !ladj_selection_value(value) { return false }
+    }
+    true
+}
+
+priv fn ladj_option_key(key: str) -> bool {
+    key == "thinking" || key == "reasoning" || key == "reasoning_effort"
+        || key == "reasoning-effort" || key == "thought_level"
+        || key == "thought-level" || key == "thinking_level"
+        || key == "thinkingLevel"
+}
+
+priv fn ladj_selection_value(value: str) -> bool {
+    if value.len() > 256u64 || value.is_empty() || value.trim() != value { return false }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) { return false }
+    }
+    true
+}
+
+priv fn ladj_proposal_ids_valid(proposal: LeaderAdjustmentProposal) -> bool {
+    let ids: Vec<str> = []
+    for id in proposal.affected_slice_ids.view_of() {
+        if !ladj_valid_slice_id(id.clone()) || ids.contains(id.clone()) { return false }
+        ids.push(id.clone())
+    }
+    if ids.len() > 64u64 { return false }
+    if proposal.explanation.trim().is_empty() || proposal.explanation.len() > 2048u64 { return false }
+    true
+}
+
+priv fn ladj_project_valid(mut db: bsqlite.Database, build_id: str, project_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ladj_table_exists(mut db, "lifecycle_merged_projects") {
+        let merged = db.query_params(
+            "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? AND project_id=? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ],
+        )?
+        if !merged.is_empty() { return false }
+    }
+    if ladj_table_exists(mut db, "build_members") {
+        let rows = db.query_params(
+            "SELECT 1 FROM build_members WHERE build_id=? AND project_id=? AND state='ready' LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    if ladj_table_exists(mut db, "blood_multi_pins") {
+        let rows = db.query_params(
+            "SELECT 1 FROM blood_multi_pins WHERE build_id=? AND project_id=? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(project_id),
+            ],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    false
+}
+
+priv fn ladj_validate_extra_declarations(
+    mut db: bsqlite.Database,
+    build_id: str,
+    selected: Vec<LeaderAdjustmentBound>,
+    extra: Vec<LeaderAdjustmentSlice>,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if extra.len() < 1u64 || extra.len() > 64u64 { return false }
+    let projects: Vec<str> = []
+    for bound in selected.view_of() {
+        if !projects.contains(bound.declaration.project_id.clone()) {
+            projects.push(bound.declaration.project_id.clone())
+        }
+    }
+    if projects.is_empty() { return false }
+    let extra_projects: Vec<str> = []
+    for slice in extra.view_of() {
+        if !ladj_valid_slice_id(slice.id.clone())
+            || slice.title.trim().is_empty() || slice.title.len() > 128u64
+            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || slice.depends_on.len() > 32u64
+        {
+            return false
+        }
+        match slice.worker.clone() {
+            .Some(worker) => if !ladj_valid_worker(worker) { return false },
+            .None => (),
+        }
+        if !extra_projects.contains(slice.project_id.clone()) {
+            extra_projects.push(slice.project_id.clone())
+        }
+    }
+    if extra_projects.len() != projects.len() { return false }
+    for project in projects.view_of() {
+        if !extra_projects.contains(project.clone()) { return false }
+        if !ladj_project_valid(mut db, build_id.clone(), project.clone())? { return false }
+    }
+    true
+}
+
+priv fn ladj_graph_has_cycle(
+    existing: Vec<LadjGraphSlice>,
+    extra: Vec<LeaderAdjustmentSlice>,
+    retired: Vec<str>,
+) -> bool {
+    let ids: Vec<str> = []
+    let deps: Map<str, Vec<str>> = Map.new()
+    for slice in existing.view_of() {
+        if retired.contains(slice.id.clone()) { continue }
+        if ids.contains(slice.id.clone()) { return true }
+        ids.push(slice.id.clone())
+        let _ = deps.insert(slice.id.clone(), slice.r#requires.clone())
+    }
+    for slice in extra.view_of() {
+        if ids.contains(slice.id.clone()) { return true }
+        ids.push(slice.id.clone())
+        let _ = deps.insert(slice.id.clone(), slice.depends_on.clone())
+    }
+    for slice in existing.view_of() {
+        if retired.contains(slice.id.clone()) { continue }
+        for dep in slice.r#requires.view_of() {
+            if !ids.contains(dep.clone()) { return true }
+        }
+    }
+    for slice in extra.view_of() {
+        for dep in slice.depends_on.view_of() {
+            if !ids.contains(dep.clone()) { return true }
+        }
+    }
+    let remaining: Vec<str> = []
+    for id in ids.view_of() { remaining.push(id.clone()) }
+    loop {
+        if remaining.is_empty() { return false }
+        let ready_index: Option<u64> = .None
+        for index in 0..remaining.len() {
+            let id = remaining[index].clone()
+            let .Some(required) = deps.lookup(id.clone()) else { continue }
+            let ready = true
+            for dep in required.view_of() {
+                if remaining.contains(dep.clone()) { ready = false; break }
+            }
+            if ready {
+                ready_index = .Some(index)
+                break
+            }
+        }
+        let .Some(index) = ready_index else { return true }
+        let _ = remaining.remove(index) ?? return true
+    }
+}
+
+priv fn ladj_validate_graph(
+    mut db: bsqlite.Database,
+    build_id: str,
+    graph: Graph,
+    selected: Vec<LeaderAdjustmentBound>,
+    extra: Vec<LeaderAdjustmentSlice>,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !ladj_validate_extra_declarations(mut db, build_id.clone(), selected.clone(), extra.clone())? {
+        return false
+    }
+    let existing: Vec<LadjGraphSlice> = []
+    for deliverable in graph.slices.view_of() {
+        existing.push(LadjGraphSlice {
+            id: deliverable.id.clone(),
+            project_id: deliverable.project_id.clone(),
+            title: deliverable.title.clone(),
+            r#requires: deliverable.r#requires.clone(),
+            reference_ids: deliverable.reference_ids.clone(),
+        })
+    }
+    let retired: Vec<str> = []
+    for bound in selected.view_of() {
+        if !bound.integrated { retired.push(bound.declaration.id.clone()) }
+    }
+    if ladj_graph_has_cycle(existing.clone(), extra.clone(), retired.clone()) { return false }
+    // Keep the replacement frontier: every selected integrated slice and every
+    // non-retired prerequisite of a selected slice must be an ancestor of each
+    // replacement in the same Project.
+    let all_ids: Vec<str> = []
+    let all_deps: Map<str, Vec<str>> = Map.new()
+    for slice in existing.view_of() {
+        all_ids.push(slice.id.clone())
+        let _ = all_deps.insert(slice.id.clone(), slice.r#requires.clone())
+    }
+    for slice in extra.view_of() {
+        all_ids.push(slice.id.clone())
+        let _ = all_deps.insert(slice.id.clone(), slice.depends_on.clone())
+    }
+    for replacement in extra.view_of() {
+        let ancestors: Vec<str> = []
+        let visit: Vec<str> = []
+        for dep in replacement.depends_on.view_of() { visit.push(dep.clone()) }
+        while !visit.is_empty() {
+            let id = visit[visit.len() - 1].clone()
+            let _ = visit.remove(visit.len() - 1u64) ?? return false
+            if ancestors.contains(id.clone()) { continue }
+            if !all_ids.contains(id.clone()) { return false }
+            ancestors.push(id.clone())
+            let .Some(required) = all_deps.lookup(id) else { continue }
+            for dep in required.view_of() { visit.push(dep.clone()) }
+        }
+        for old in selected.view_of() {
+            if old.declaration.project_id != replacement.project_id { continue }
+            if old.integrated && !ancestors.contains(old.declaration.id.clone()) { return false }
+            for dep in old.declaration.r#requires.view_of() {
+                if !retired.contains(dep.clone()) && !ancestors.contains(dep.clone()) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn ladj_unsafe_boundary(g: LadjGate, observed: LadjObserved, reserved: bool) -> bool {
+    if observed.integration || observed.intent is .Some(_) { return true }
+    if g.phase != "build" && (!observed.integrated || observed.unsettled) { return true }
+    if observed.integrated && observed.state != "integrated" { return true }
+    if reserved && observed.attempt_state is .None
+        && observed.state != "failed" && observed.state != "interrupted" {
+        return true
+    }
+    false
+}
+
+priv fn ladj_budget_ok(mut db: bsqlite.Database, g: LadjGate) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if g.phase == "in_review" { return true }
+    let start = 1u64
+    let allowance = 3u64
+    if ladj_table_exists(mut db, "verify_windows") {
+        let rows = db.query_params(
+            "SELECT start_round,allowance FROM verify_windows WHERE build_id=?",
+            [bsqlite.OwnedVal.text(g.build.clone())],
+        )?
+        if !rows.is_empty() {
+            start = ladj_u64(rows, 0, 0) ?? 1u64
+            allowance = ladj_u64(rows, 0, 1) ?? 3u64
+        }
+    }
+    if g.round < start { return false }
+    g.round - start < allowance
+}
+
+priv fn ladj_receipt(turn_id: str, state: str, published_round: Option<u64>) -> str {
+    let round_json = match published_round {
+        .Some(value) => "${value}",
+        .None => "null".clone(),
+    }
+    "{\"operation_id\":${std.json.encode(turn_id)},\"state\":${std.json.encode(state)},\"published_round\":${round_json}}"
+}
+
+priv fn ladj_request_stop(mut tx: bsqlite.Database, attempt_id: str, ts_ms: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !ladj_table_exists(mut tx, "blood_multi_worker_control") { return () }
+    let _ = tx.exec_params(
+        "UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=?
+         WHERE attempt_id=? AND intent IS NULL
+           AND EXISTS(SELECT 1 FROM blood_multi_slices
+                      WHERE attempt_id=? AND state IN ('running','awaiting_integration'))",
+        [
+            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.text(attempt_id),
+        ],
+    )?
+    ()
+}
+
+priv fn ladj_bound_matches(prior: LeaderAdjustmentBound, now: LeaderAdjustmentBound) -> bool {
+    if std.json.encode(prior.declaration.clone()) != std.json.encode(now.declaration.clone()) { return false }
+    if prior.reservation != now.reservation || prior.attempt != now.attempt || prior.integrated != now.integrated {
+        return false
+    }
+    match (prior.version, now.version) {
+        (.Some(from), .Some(to)) => {
+            if to < from || to - from > 1u64 { return false }
+            if prior.integrated && to != from { return false }
+            true
+        },
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn ladj_unsettled_leases(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let running = db.query_params(
+        "SELECT 1 FROM blood_multi_slices WHERE build_id=? AND state IN ('running','awaiting_integration') LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    if !running.is_empty() { return true }
+    let attempts = db.query_params(
+        "SELECT 1 FROM blood_multi_attempts WHERE build_id=? AND state='active' LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    if !attempts.is_empty() { return true }
+    if ladj_table_exists(mut db, "blood_multi_worker_control") {
+        let intents = db.query_params(
+            "SELECT 1 FROM blood_multi_worker_control WHERE mission_id IN
+               (SELECT mission_id FROM blood_multi_builds WHERE build_id=?)
+             AND intent IS NOT NULL LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id)],
+        )?
+        if !intents.is_empty() { return true }
+    }
+    false
+}
+
+priv enum LadjPublish {
+    Applied(u64),
+    Draining,
+    Stale,
+}
+
+priv fn ladj_publish(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    g: LadjGate,
+    turn_id: str,
+    selected: Vec<LeaderAdjustmentBound>,
+    extra: Vec<LeaderAdjustmentSlice>,
+    ts_ms: u64,
+) -> LadjPublish needs { std.sys.Fs } fails { LeaderAdjustmentError } {
+    let found = ladj_load_graph(mut tx, mission_id.clone(), g.build.clone()) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let .Some(graph) = found else { return .Stale }
+    let budget = ladj_budget_ok(mut tx, g.clone()) catch { _ => fail .StoreUnavailable }
+    if !budget { return .Stale }
+    // Recheck every selected binding before publishing.
+    let current = ladj_bounds(mut tx, g.build.clone(), graph.clone()) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let draining = false
+    for prior in selected.view_of() {
+        let id = prior.declaration.id.clone()
+        let .Some(now) = current.lookup(id.clone()) else { return .Stale }
+        if !ladj_bound_matches(prior.clone(), now.clone()) { return .Stale }
+        let slice = LadjGraphSlice {
+            id: id.clone(),
+            project_id: prior.declaration.project_id.clone(),
+            title: prior.declaration.title.clone(),
+            r#requires: prior.declaration.r#requires.clone(),
+            reference_ids: prior.declaration.reference_ids.clone(),
+        }
+        let observed = ladj_observe(mut tx, g.build.clone(), slice) catch {
+            _ => fail .StoreUnavailable,
+        }
+        if observed.integration
+            || (observed.intent is .Some(value) && value != "cancel")
+            || (observed.state == "integrated" && !prior.integrated)
+            || (prior.integrated && observed.state != "integrated")
+        {
+            return .Stale
+        }
+        if observed.unsettled || observed.intent is .Some(_) {
+            draining = true
+        } else if !prior.integrated
+            && !(observed.state == "queued" || observed.state == "failed" || observed.state == "interrupted")
+        {
+            return .Stale
+        }
+    }
+    if draining { return .Draining }
+    let unsettled = ladj_unsettled_leases(mut tx, g.build.clone()) catch {
+        _ => fail .StoreUnavailable,
+    }
+    if unsettled { return .Draining }
+    let next = g.round.checked_add(1u64) ?? return .Stale
+    if g.phase != "build" {
+        if ladj_table_exists(mut tx, "verify_runs") {
+            if g.review.clone() is .Some(review) {
+                let _ = tx.exec_params(
+                    "UPDATE verify_runs SET state='interrupted',error_code='stale_state',
+                            dispatch=CASE state WHEN 'running' THEN 'dispatched' ELSE 'not_dispatched' END
+                     WHERE review_id=? AND state IN ('queued','running')",
+                    [bsqlite.OwnedVal.text(review)],
+                ) catch { _ => fail .StoreUnavailable }
+            }
+        }
+    }
+    if g.phase == "in_review" {
+        let turn_rows = tx.query_params(
+            "SELECT request_id,prompt FROM specify_turns WHERE turn_id=?1",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        ) catch { _ => fail .StoreUnavailable }
+        if !turn_rows.is_empty() {
+            let request_id = ladj_text(turn_rows, 0, 0) ?? "".clone()
+            let direction = ladj_text(turn_rows, 0, 1) ?? "".clone()
+            if ladj_table_exists(mut tx, "verify_windows") {
+                let _ = tx.exec_params(
+                    "INSERT INTO verify_windows(build_id,start_round,allowance,direction,request_id)
+                     VALUES(?1,?2,3,?3,?4) ON CONFLICT(build_id) DO UPDATE SET
+                     start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
+                    [
+                        bsqlite.OwnedVal.text(g.build.clone()),
+                        bsqlite.OwnedVal.Int(next.to_i64()),
+                        bsqlite.OwnedVal.text(direction),
+                        bsqlite.OwnedVal.text(request_id),
+                    ],
+                ) catch { _ => fail .StoreUnavailable }
+            }
+        }
+    }
+    if ladj_table_exists(mut tx, "toolkit_slice_changes") {
+        for bound in selected.view_of() {
+            if bound.integrated { continue }
+            let _ = tx.exec_params(
+                "INSERT INTO toolkit_slice_changes(build_id,slice_id,action,round)
+                 VALUES(?,?,'cancel',?)",
+                [
+                    bsqlite.OwnedVal.text(g.build.clone()),
+                    bsqlite.OwnedVal.text(bound.declaration.id.clone()),
+                    bsqlite.OwnedVal.Int(g.round.to_i64()),
+                ],
+            ) catch { _ => fail .StoreUnavailable }
+        }
+    }
+    if ladj_table_exists(mut tx, "lifecycle_rework") {
+        let _ = tx.exec_params(
+            "INSERT INTO lifecycle_rework(build_id,round,graph_json) VALUES(?,?,?)",
+            [
+                bsqlite.OwnedVal.text(g.build.clone()),
+                bsqlite.OwnedVal.Int(next.to_i64()),
+                bsqlite.OwnedVal.text(std.json.encode(extra.clone())),
+            ],
+        ) catch { _ => fail .StoreUnavailable }
+    }
+    let review_bind = match g.review.clone() {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let changed = tx.exec_params(
+        "UPDATE lifecycle_state SET phase='build',round=?,version=version+1,review_id=NULL
+         WHERE build_id=? AND phase=? AND round=? AND version=? AND review_id IS ?
+           AND resume_required=0 AND blocker IS NULL AND version<9223372036854775807",
+        [
+            bsqlite.OwnedVal.Int(next.to_i64()),
+            bsqlite.OwnedVal.text(g.build.clone()),
+            bsqlite.OwnedVal.text(g.phase.clone()),
+            bsqlite.OwnedVal.Int(g.round.to_i64()),
+            bsqlite.OwnedVal.Int(g.version.to_i64()),
+            review_bind,
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if changed != 1i64 { return .Stale }
+    let applied = tx.exec_params(
+        "UPDATE leader_adjustments SET state='applied',published_round=?
+         WHERE turn_id=? AND build_id=? AND state='holding' AND expected_version=?",
+        [
+            bsqlite.OwnedVal.Int(next.to_i64()),
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text(g.build.clone()),
+            bsqlite.OwnedVal.Int(g.version.to_i64()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if applied != 1i64 { return .Stale }
+    // Update the Blood multi-Project projection and rows so the live scheduler
+    // observes the same retired/additions graph.
+    let retired_ids: Vec<str> = []
+    for bound in selected.view_of() {
+        if !bound.integrated { retired_ids.push(bound.declaration.id.clone()) }
+    }
+    let _ = tx.exec(
+        "CREATE TABLE IF NOT EXISTS blood_multi_slice_retirements (
+            build_id TEXT NOT NULL,
+            slice_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            previous_state TEXT NOT NULL CHECK(previous_state IN ('queued','failed','interrupted')),
+            attempt_id TEXT,
+            title TEXT NOT NULL,
+            requires_json TEXT NOT NULL,
+            reference_ids_json TEXT NOT NULL,
+            error_code TEXT,
+            retired_ms INTEGER NOT NULL,
+            PRIMARY KEY(build_id, slice_id)
+        )",
+    ) catch { _ => fail .StoreUnavailable }
+    for id in retired_ids.view_of() {
+        let rows = tx.query_params(
+            "SELECT project_id,state,attempt_id,title,requires_json,reference_ids_json,error_code
+             FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(g.build.clone()),
+                bsqlite.OwnedVal.text(id.clone()),
+            ],
+        ) catch { _ => fail .StoreUnavailable }
+        if rows.is_empty() { continue }
+        let project_id = ladj_text(rows, 0, 0) ?? "".clone()
+        let previous_state = ladj_text(rows, 0, 1) ?? "queued".clone()
+        let attempt_id = ladj_optional_text(rows, 0, 2)
+        let title = ladj_text(rows, 0, 3) ?? "".clone()
+        let requires_json = ladj_text(rows, 0, 4) ?? "[]".clone()
+        let reference_ids_json = ladj_text(rows, 0, 5) ?? "[]".clone()
+        let error_code = ladj_optional_text(rows, 0, 6)
+        let state_for_snapshot = if previous_state == "failed" || previous_state == "interrupted" {
+            previous_state.clone()
+        } else {
+            "queued".clone()
+        }
+        if ladj_table_exists(mut tx, "blood_multi_slice_retirements") {
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO blood_multi_slice_retirements(
+                    build_id,slice_id,request_id,project_id,previous_state,attempt_id,
+                    title,requires_json,reference_ids_json,error_code,retired_ms)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(g.build.clone()),
+                    bsqlite.OwnedVal.text(id.clone()),
+                    bsqlite.OwnedVal.text(turn_id.clone()),
+                    bsqlite.OwnedVal.text(project_id),
+                    bsqlite.OwnedVal.text(state_for_snapshot),
+                    match attempt_id.clone() {
+                        .Some(value) => bsqlite.OwnedVal.text(value),
+                        .None => bsqlite.OwnedVal.Null,
+                    },
+                    bsqlite.OwnedVal.text(title),
+                    bsqlite.OwnedVal.text(requires_json),
+                    bsqlite.OwnedVal.text(reference_ids_json),
+                    match error_code {
+                        .Some(value) => bsqlite.OwnedVal.text(value),
+                        .None => bsqlite.OwnedVal.Null,
+                    },
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                ],
+            ) catch { _ => fail .StoreUnavailable }
+        }
+        let _ = tx.exec_params(
+            "UPDATE blood_multi_slices SET state='interrupted',error_code='slice_retired',updated_ms=?
+             WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(g.build.clone()),
+                bsqlite.OwnedVal.text(id.clone()),
+            ],
+        ) catch { _ => fail .StoreUnavailable }
+    }
+    // Append the replacements at the end of the durable slice order.
+    let max_rows = tx.query_params(
+        "SELECT coalesce(max(ordinal), -1) FROM blood_multi_slices WHERE build_id=?",
+        [bsqlite.OwnedVal.text(g.build.clone())],
+    ) catch { _ => fail .StoreUnavailable }
+    let max_ordinal: i64 = match max_rows.cell(0, 0) {
+        .Some(cell) => cell.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+    let ordinal: u64 = if max_ordinal < 0i64 { 0u64 } else { max_ordinal.to_u64() + 1u64 }
+    for slice in extra.view_of() {
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,?,?,?,?,?,'[]','queued',NULL,NULL,NULL,NULL,NULL,?,?)",
+            [
+                bsqlite.OwnedVal.text(g.build.clone()),
+                bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                bsqlite.OwnedVal.text(slice.id.clone()),
+                bsqlite.OwnedVal.text(slice.project_id.clone()),
+                bsqlite.OwnedVal.text(slice.title.clone()),
+                bsqlite.OwnedVal.text(std.json.encode(slice.depends_on.clone())),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        ) catch { _ => fail .StoreUnavailable }
+        ordinal += 1u64
+    }
+    let effective: Vec<host_blood.missions.specify.Deliverable> = []
+    for slice in graph.slices.view_of() {
+        if retired_ids.contains(slice.id.clone()) { continue }
+        effective.push(slice.clone())
+    }
+    for slice in extra.view_of() {
+        effective.push(host_blood.missions.specify.Deliverable {
+            id: slice.id.clone(),
+            title: slice.title.clone(),
+            project_id: slice.project_id.clone(),
+            r#requires: slice.depends_on.clone(),
+            reference_ids: [],
+        })
+    }
+    let updated_graph = Graph {
+        mission_id: graph.mission_id,
+        build_id: graph.build_id,
+        revision: graph.revision,
+        projects: graph.projects,
+        slices: effective,
+    }
+    let _ = tx.exec_params(
+        "UPDATE blood_multi_builds SET graph_json=? WHERE build_id=? AND mission_id=?",
+        [
+            bsqlite.OwnedVal.text(std.json.encode(updated_graph)),
+            bsqlite.OwnedVal.text(g.build),
+            bsqlite.OwnedVal.text(mission_id),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    return .Applied(next)
+}
+
+/// Advance every held Leader adjustment whose selected slices are safely
+/// quiescent. The Blood scheduler tick should call this before claiming work;
+/// it is also exported for the recovery owner to reconcile after restart.
+pub fn advance_leader_adjustments(path: str, ts_ms: u64) -> u64 needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return 0u64
+    defer bsqlite.Database.close(move db)
+    let advanced = db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let _ = tx.exec(LEADER_ADJUSTMENT_SCHEMA)?
+        if !ladj_table_exists(mut tx, "leader_adjustments") { return 0u64 }
+        let rows = tx.query_params(
+            "SELECT j.turn_id,h.mission_id,j.expected_version,j.arguments,j.bindings
+             FROM leader_adjustments j JOIN leader_adjustment_messages h USING(turn_id,build_id)
+             JOIN lifecycle_state s USING(build_id)
+             WHERE j.state='holding' AND s.resume_required=0 ORDER BY j.rowid",
+            [],
+        )?
+        let count: u64 = 0u64
+        for index in 0..rows.len() {
+            let turn_id = ladj_text(rows, index, 0) ?? "".clone()
+            let mission_id = ladj_text(rows, index, 1) ?? "".clone()
+            let expected = ladj_u64(rows, index, 2) ?? 0u64
+            let raw = ladj_text(rows, index, 3) ?? "".clone()
+            let bindings_raw = ladj_text(rows, index, 4) ?? "{}".clone()
+            let proposal = match try std.json.decode<LeaderAdjustmentProposal>(raw) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    let _ = tx.exec_params(
+                        "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                        [bsqlite.OwnedVal.text(turn_id.clone())],
+                    )?
+                    continue
+                },
+            }
+            let .Supplemental { slices } = proposal.outcome else {
+                let _ = tx.exec_params(
+                    "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                    [bsqlite.OwnedVal.text(turn_id.clone())],
+                )?
+                continue
+            }
+            let bindings = match try std.json.decode<Map<str, LeaderAdjustmentBound>>(bindings_raw) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    let _ = tx.exec_params(
+                        "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                        [bsqlite.OwnedVal.text(turn_id.clone())],
+                    )?
+                    continue
+                },
+            }
+            let gate = ladj_gate(mut tx, turn_id.clone()) catch { _ => .None }
+            let .Some(g) = gate else {
+                let _ = tx.exec_params(
+                    "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                    [bsqlite.OwnedVal.text(turn_id.clone())],
+                )?
+                continue
+            }
+            if g.version != expected { continue }
+            // Gate must be in build to publish here; verify/in_review publish
+            // immediately in the tool call.
+            if g.phase != "build" {
+                let _ = tx.exec_params(
+                    "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                    [bsqlite.OwnedVal.text(turn_id.clone())],
+                )?
+                continue
+            }
+            let selected: Vec<LeaderAdjustmentBound> = []
+            let .Some(graph) = ladj_load_graph(mut tx, mission_id.clone(), g.build.clone())? else {
+                let _ = tx.exec_params(
+                    "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                    [bsqlite.OwnedVal.text(turn_id.clone())],
+                )?
+                continue
+            }
+            let current = ladj_bounds(mut tx, g.build.clone(), graph.clone())?
+            let missing = false
+            for key in bindings.keys_view() {
+                let .Some(prior) = bindings.lookup(key.clone()) else { missing = true; break }
+                let .Some(now) = current.lookup(key.clone()) else { missing = true; break }
+                if !ladj_bound_matches(prior, now) { missing = true; break }
+                selected.push(now)
+            }
+            if missing || selected.is_empty() {
+                let _ = tx.exec_params(
+                    "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                    [bsqlite.OwnedVal.text(turn_id.clone())],
+                )?
+                continue
+            }
+            let published = ladj_publish(
+                mut tx, mission_id.clone(), g.clone(), turn_id.clone(),
+                selected, slices, ts_ms,
+            ) catch { _ => .Draining }
+            match published {
+                .Applied(_) => { count += 1u64 },
+                .Draining => (),
+                .Stale => {
+                    let _ = tx.exec_params(
+                        "UPDATE leader_adjustments SET state='stale' WHERE turn_id=? AND state='holding'",
+                        [bsqlite.OwnedVal.text(turn_id)],
+                    )?
+                },
+            }
+            let _ = g
+        }
+        count
+    }) catch { _ => 0u64 }
+    advanced
+}
+
+pub fn leader_adjustment_submit(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, LeaderAdjustmentError> needs { std.sys.Fs, std.sys.Clock } {
+    if args_json.len() > 32768u64 { return .Ok("{\"error\":\"invalid_adjustment\"}") }
+    let proposal = match try std.json.decode<LeaderAdjustmentProposal>(args_json.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .Ok("{\"error\":\"invalid_adjustment\"}"),
+    }
+    let raw = std.json.encode(proposal.clone())
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    let outcome = db.transaction_immediate(|mut tx: bsqlite.Database| -> Result<str, LeaderAdjustmentError> {
+        let _ = tx.exec(LEADER_ADJUSTMENT_SCHEMA) catch { _ => return .Err(.StoreUnavailable) }
+        let has_message = ladj_table_exists(mut tx, "leader_adjustment_messages")
+        if !has_message { return .Err(.NotAuthorized) }
+        let gate = ladj_gate(mut tx, turn_id.clone()) catch { _ => return .Err(.StoreUnavailable) }
+        let .Some(g) = gate else { return .Err(.NotAuthorized) }
+        let current = ladj_current(mut tx, mission_id.clone(), turn_id.clone()) catch { _ => return .Err(.StoreUnavailable) }
+        if !current { return .Err(.Stale) }
+        // Exact replay returns the stored receipt; a changed payload conflicts.
+        let existing = tx.query_params(
+            "SELECT arguments,state,published_round FROM leader_adjustments WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        ) catch { _ => return .Err(.StoreUnavailable) }
+        if !existing.is_empty() {
+            let old = ladj_text(existing, 0, 0) ?? "".clone()
+            if old != raw { return .Ok("{\"error\":\"idempotency_conflict\"}") }
+            let state = ladj_text(existing, 0, 1) ?? "".clone()
+            let round = ladj_u64(existing, 0, 2)
+            return .Ok(ladj_receipt(turn_id.clone(), state, round))
+        }
+        if !ladj_proposal_ids_valid(proposal.clone()) {
+            return .Ok("{\"error\":\"invalid_adjustment\"}")
+        }
+        let pending = tx.query_params(
+            "SELECT 1 FROM leader_adjustments WHERE build_id=? AND state!='applied' LIMIT 1",
+            [bsqlite.OwnedVal.text(g.build.clone())],
+        ) catch { _ => return .Err(.StoreUnavailable) }
+        if !pending.is_empty() {
+            return .Ok("{\"error\":\"stale_adjustment\"}")
+        }
+        let graph = ladj_load_graph(mut tx, mission_id.clone(), g.build.clone()) catch {
+                    _ => return .Err(.StoreUnavailable),
+                }
+        let .Some(graph) = graph else { return .Ok("{\"error\":\"stale_adjustment\"}") }
+        if graph.build_id != g.build { return .Ok("{\"error\":\"stale_adjustment\"}") }
+        let current_bounds = ladj_bounds(mut tx, g.build.clone(), graph.clone()) catch {
+                    _ => return .Err(.StoreUnavailable),
+                }
+        for id in proposal.affected_slice_ids.view_of() {
+            if current_bounds.lookup(id.clone()) is .None {
+                return .Ok("{\"error\":\"stale_adjustment\"}")
+            }
+        }
+        let affected = ladj_descendants(graph.clone(), proposal.affected_slice_ids.clone())
+        let chosen: Vec<LeaderAdjustmentBound> = []
+        for id in affected.view_of() {
+            let .Some(bound) = current_bounds.lookup(id.clone()) else {
+                return .Ok("{\"error\":\"stale_adjustment\"}")
+            }
+            chosen.push(bound)
+        }
+        match proposal.outcome.clone() {
+            .ApprovalRequired => {
+                if g.phase == "in_review" {
+                    return .Ok("{\"error\":\"adjustment_requires_approval\"}")
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO leader_adjustments(turn_id,build_id,arguments,bindings,expected_version,state)
+                     VALUES(?,?,?,?,?,'approval_required')",
+                    [
+                        bsqlite.OwnedVal.text(turn_id.clone()),
+                        bsqlite.OwnedVal.text(g.build.clone()),
+                        bsqlite.OwnedVal.text(raw.clone()),
+                        bsqlite.OwnedVal.text("{}".clone()),
+                        bsqlite.OwnedVal.Int(g.version.to_i64()),
+                    ],
+                ) catch { _ => return .Err(.StoreUnavailable) }
+                if g.phase == "verify" {
+                    if g.review.clone() is .Some(review) {
+                        if ladj_table_exists(mut tx, "verify_runs") {
+                            let _ = tx.exec_params(
+                                "UPDATE verify_runs SET state='interrupted',error_code='stale_state',
+                                        dispatch=CASE state WHEN 'running' THEN 'dispatched' ELSE 'not_dispatched' END
+                                 WHERE review_id=? AND state IN ('queued','running')",
+                                [bsqlite.OwnedVal.text(review)],
+                            ) catch { _ => return .Err(.StoreUnavailable) }
+                        }
+                    }
+                }
+                let changed = tx.exec_params(
+                    "UPDATE lifecycle_state SET blocker='leader_approval_required'
+                     WHERE build_id=? AND version=? AND blocker IS NULL",
+                    [
+                        bsqlite.OwnedVal.text(g.build.clone()),
+                        bsqlite.OwnedVal.Int(g.version.to_i64()),
+                    ],
+                ) catch { _ => return .Err(.StoreUnavailable) }
+                if changed != 1i64 { return .Err(.Stale) }
+                .Ok(ladj_receipt(turn_id.clone(), "approval_required".clone(), .None))
+            },
+            .Supplemental { slices } => {
+                let budget = ladj_budget_ok(mut tx, g.clone()) catch {
+                    _ => return .Err(.StoreUnavailable),
+                }
+                if !budget { return .Ok("{\"error\":\"verify_budget\"}") }
+                let valid = ladj_validate_graph(
+                    mut tx, g.build.clone(), graph.clone(), chosen.clone(), slices.clone(),
+                ) catch { _ => return .Err(.StoreUnavailable) }
+                if !valid { return .Ok("{\"error\":\"invalid_adjustment_graph\"}") }
+                // Validate every selected boundary before recording the hold.
+                for bound in chosen.view_of() {
+                    let slice = LadjGraphSlice {
+                        id: bound.declaration.id.clone(),
+                        project_id: bound.declaration.project_id.clone(),
+                        title: bound.declaration.title.clone(),
+                        r#requires: bound.declaration.r#requires.clone(),
+                        reference_ids: bound.declaration.reference_ids.clone(),
+                    }
+                    let observed = ladj_observe(mut tx, g.build.clone(), slice) catch {
+                    _ => return .Err(.StoreUnavailable),
+                }
+                    if ladj_unsafe_boundary(g.clone(), observed, bound.reservation is .Some(_)) {
+                        return .Ok("{\"error\":\"unsafe_slice_boundary\"}")
+                    }
+                }
+                let bindings: Map<str, LeaderAdjustmentBound> = Map.new()
+                for bound in chosen.view_of() {
+                    let _ = bindings.insert(bound.declaration.id.clone(), bound.clone())
+                }
+                let bindings_json = std.json.encode(bindings.clone())
+                let _ = tx.exec_params(
+                    "INSERT INTO leader_adjustments(turn_id,build_id,arguments,bindings,expected_version,state)
+                     VALUES(?,?,?,?,?,'holding')",
+                    [
+                        bsqlite.OwnedVal.text(turn_id.clone()),
+                        bsqlite.OwnedVal.text(g.build.clone()),
+                        bsqlite.OwnedVal.text(raw.clone()),
+                        bsqlite.OwnedVal.text(bindings_json),
+                        bsqlite.OwnedVal.Int(g.version.to_i64()),
+                    ],
+                ) catch { _ => return .Err(.StoreUnavailable) }
+                for bound in chosen.view_of() {
+                    let _ = tx.exec_params(
+                        "INSERT INTO leader_adjustment_fences(turn_id,slice_id) VALUES(?,?)",
+                        [
+                            bsqlite.OwnedVal.text(turn_id.clone()),
+                            bsqlite.OwnedVal.text(bound.declaration.id.clone()),
+                        ],
+                    ) catch { _ => return .Err(.StoreUnavailable) }
+                    if !bound.integrated {
+                        if bound.attempt.clone() is .Some(attempt) {
+                            ladj_request_stop(mut tx, attempt, ts_ms) catch {
+                    _ => return .Err(.StoreUnavailable),
+                }
+                        }
+                    }
+                }
+                if g.phase != "build" {
+                    let published = ladj_publish(
+                        mut tx, mission_id.clone(), g.clone(), turn_id.clone(),
+                        chosen, slices, ts_ms,
+                    ) catch { error => return .Err(error) }
+                    match published {
+                        .Applied(round) => return .Ok(ladj_receipt(turn_id.clone(), "applied".clone(), .Some(round))),
+                        .Draining | .Stale => return .Ok("{\"error\":\"unsafe_slice_boundary\"}"),
+                    }
+                }
+                .Ok(ladj_receipt(turn_id.clone(), "holding".clone(), .None))
+            },
+        }
+    }) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    outcome
+}

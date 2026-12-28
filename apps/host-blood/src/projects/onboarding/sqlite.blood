@@ -129,6 +129,13 @@ priv fn finish_turn(mut db: bsqlite.Database, mut session: Session, attempt: str
         .Failed => "failed",
         .Interrupted => "interrupted",
     }
+    if status != .Completed {
+        let _ = db.exec_params(
+            "UPDATE blood_onboarding_managed SET draft_json=json_remove(draft_json,'$.dirty_proposal')
+             WHERE mission_id=? AND json_extract(draft_json,'$.dirty_proposal.attempt_id')=?",
+            [bsqlite.OwnedVal.text(session.mission_id), bsqlite.OwnedVal.text(attempt)],
+        )?
+    }
     if session.pending_proposal_id.is_some() {
         if status == .Completed {
             let _ = db.exec_params("UPDATE blood_onboarding_managed SET phase = 'ready' WHERE mission_id = ?", [bsqlite.OwnedVal.text(session.mission_id)])?
@@ -315,6 +322,12 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs } {
                 if previous.status == .Running { fail Error.TurnInProgress }
             }
             if session.pending_proposal_id.is_some() { fail Error.StaleProposal }
+            let managed = tx.query_params(
+                "SELECT 1 FROM blood_onboarding_managed WHERE mission_id=?
+                 AND json_extract(draft_json,'$.dirty_proposal.authorized_oid') IS NOT NULL",
+                [bsqlite.OwnedVal.text(mission_id)],
+            )?
+            if !managed.is_empty() { fail Error.StaleProposal }
             if (input.kind == .Start) != session.turns.is_empty() { fail Error.InvalidRequest }
             if pending(mut tx)?.is_some() { fail Error.TurnInProgress }
             let turn = Turn {
@@ -470,6 +483,10 @@ priv fn store_mission(path: str, mission_id: str) -> MissionView needs { std.sys
 priv fn store_draft(path: str, mission_id: str) -> Option<ManagedDraft> needs { std.sys.Fs } fails { Error, bsqlite.Error } {
     let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
+    read_managed_draft(mut db, mission_id)?
+}
+
+priv fn read_managed_draft(mut db: bsqlite.Database, mission_id: str) -> Option<ManagedDraft> needs { std.sys.Fs } fails { Error, bsqlite.Error } {
     let rows = db.query_params("SELECT draft_json FROM blood_onboarding_managed WHERE mission_id = ?", [bsqlite.OwnedVal.text(mission_id)])?
     if rows.is_empty() { fail Error.UnknownMission }
     let .Some(text) = optional_text(rows, 0, 0) else { return .None }
@@ -516,6 +533,8 @@ priv fn store_stage_review(path: str, review: DraftReview, status: TurnStatus) -
         let last = session.turns[session.turns.len() - 1]
         if last.attempt_id != review.key.attempt_id || last.status != status { fail Error.StaleAttempt }
         if session.pending_proposal_id.is_some() { fail Error.StaleProposal }
+        let draft = read_managed_draft(mut tx, review.key.mission_id)?
+        if draft is .Some(value) && value.dirty_proposal.is_some() { fail Error.StaleProposal }
         let completed = tx.query_params("SELECT 1 FROM blood_onboarding_managed WHERE mission_id = ? AND completion_json IS NOT NULL", [bsqlite.OwnedVal.text(review.key.mission_id)])?
         if !completed.is_empty() { fail Error.StaleProposal }
         session.pending_proposal_id = .Some(review.key.proposal_id.clone())

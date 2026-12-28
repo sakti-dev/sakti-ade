@@ -140,20 +140,37 @@ priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.
         let snapshot = host_blood.plan.Store.snapshot() ?? return -1
         for turn in snapshot.turns {
             if turn.terminal is .None {
-                if turn.exploration_id.is_some() { return run_pinned_plan(path, turn) }
-                return plan_run(turn.submission.request_id, "")
+                if turn.exploration_id.is_some() || std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER").is_some() {
+                    return run_pinned_plan(path, turn)
+                }
+                return plan_run(path, turn.submission.request_id, "")
             }
         }
-        0
+        prepare_captain_proposal(path)
     }
 }
 
-priv fn plan_run(request_id: str, context: str) -> i32 needs { host_blood.plan.Store, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
+    host_blood.plan.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide { host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd) } {
         let started = host_blood.plan.begin_with_context(request_id, context, .None) ?? return -1
         let .Running(run) = started else { return 1 }
+        if run.prepared_input is .Some(input) {
+            host_blood.conversations.record_started_acp_input(path, "captain", input)
+        }
+        let tracing = host_blood.conversations.open_raw_trace(path, request_id.clone(), "vibe")
+        let raw_completed = false
+        defer {
+            if tracing && !raw_completed {
+                host_blood.conversations.close_raw_trace(path, request_id.clone(), false, "Provider turn interrupted")
+            }
+        }
+        if tracing {
+            host_blood.conversations.record_raw_prompt(path, request_id.clone(), "captain_plan", "{\"text\":${std.json.encode(context.clone())}}")
+        }
         let start = std.sys.Clock.now()
         loop {
             if !(host_blood.plan.run_is_active(request_id) ?? true) {
@@ -167,7 +184,13 @@ priv fn plan_run(request_id: str, context: str) -> i32 needs { host_blood.plan.S
             }
             match host_blood.plan.pump(mut run, 100) {
                 .Unavailable => return -1,
-                .Finished(_) => return 1,
+                .Finished(_) => {
+                    if tracing {
+                        raw_completed = true
+                        host_blood.conversations.close_raw_trace(path, request_id.clone(), true, "Provider turn completed")
+                    }
+                    return 1
+                },
                 _ => (),
             }
         }
@@ -184,6 +207,13 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             let _ = host_blood.toolkits.codemode.interrupt_durable_runs(path, host_blood.plan.now_ms()) ?? return -19
             let _ = host_blood.toolkits.subagents.recover_children(path, host_blood.plan.now_ms()) ?? return -20
             host_blood.toolkits.codemode.recover_assessment_attempts(path) ?? return -21
+            if merge_enabled() || multi_enabled() {
+                host_blood.missions.merge.reconcile_interrupted_merge_repairs(path) ?? return -21
+                host_blood.missions.merge.park_legacy_merge_publications(path) ?? return -21
+            }
+            host_blood.conversations.recover_context_capture(path) ?? return -21
+            host_blood.missions.verify.recover_verify_follow_ups(path) ?? return -21
+            host_blood.workers.recover_graph_chat(path) ?? return -21
             host_blood.workers.worker_recovery_restart(path) ?? return -22
             match host_blood.toolkits.codemode.artifacts_data_root() {
                 .Some(root) => provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root) } {
@@ -207,6 +237,14 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             return 0
         }
         if recover == 5 { return dispatch_worker_recovery(path) }
+        if recover == 0 {
+            let follow_up = dispatch_verify_follow_up(path)
+            if follow_up != 0 { return follow_up }
+            let publication = dispatch_legacy_merge_publication(path)
+            if publication != 0 { return publication }
+            let repair = dispatch_merge_repair(path)
+            if repair != 0 { return repair }
+        }
         let multi = multi_tick(path, recover != 0)
         if multi != 0 { return if recover == 1 && multi < 0 { -11 } else { multi } }
         let status = plan_tick(path, recover != 0)

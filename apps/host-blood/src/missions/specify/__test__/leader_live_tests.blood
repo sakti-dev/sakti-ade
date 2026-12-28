@@ -370,7 +370,12 @@ test "completed Mission grants read-only Leader tools and refuses writes and tak
             host_blood.skills.PackageSource.Fixture("".clone()),
             host_blood.skills.SkillInstall.Sqlite(path.clone()),
             LlCodeDbAccess,
+            host_blood.toolkits.workspace.WorkspaceRead.Git,
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path.clone()),
+            host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path.clone(), root.clone()),
             host_blood.toolkits.codemode.CodeDbBackend.Unindexed,
+            host_blood.toolkits.workspace.ProjectNames.Omitted,
             CompletedLeaderTools(
                 path.clone(), LL_MISSION, LL_TURN, [LL_PROJECT.clone()],
             ),
@@ -414,6 +419,178 @@ test "completed Mission grants read-only Leader tools and refuses writes and tak
         match completed_leader_grant(path, LL_MISSION, LL_TURN) {
             .Err(.StaleTurn) => (),
             _ => assert false,
+        }
+    }
+}
+
+priv layer LlProjectNames: host_blood.toolkits.workspace.ProjectNames {
+    fn registered_name(id: str) -> Option<str> fails { host_blood.toolkits.workspace.Error } {
+        if id == LL_PROJECT { .Some("Project A") } else { .None }
+    }
+}
+
+priv layer LlDraftAdmission(path: str): host_blood.toolkits.codemode.ApprovalAdmission needs { std.sys.Fs } {
+    fn wait(request: host_blood.toolkits.codemode.ApprovalWait)
+        -> host_blood.toolkits.codemode.ApprovalResolution fails { host_blood.toolkits.codemode.ApprovalError } {
+        assert request.lease.mode is .AskForApproval
+        assert !request.lease.can_switch_mode
+        assert request.ticket.project == .Some(LL_PROJECT)
+        if request.ticket.action.tool == "bash" {
+            assert request.lease.session_id == .Some("specify-acp")
+            assert request.ticket.command == .Some("touch refused-shell")
+            let cwd = request.ticket.cwd ?? ""
+            assert cwd.starts_with("/workspace/wt-")
+            return .Denied { note: .None }
+        }
+        assert request.lease.session_id.is_none()
+        let target = request.ticket.path ?? ""
+        if target == "rejected.md" { return .Denied { note: .None } }
+        if target == "different-mode.md" {
+            llt_exec(path, "UPDATE mission_permission_modes SET mode='accept_edits'") catch { _ => fail .StoreUnavailable }
+        }
+        if target == "retired.md" {
+            llt_exec(path, "UPDATE mission_delivery_gate SET build_id='${LL_BUILD}'") catch { _ => fail .StoreUnavailable }
+        }
+        .Approved
+    }
+}
+
+test "pre-Build Specify scopes workspace scans edits and Bash to its running draft" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("specify-draft-scan")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        llt_seed(path.clone())?
+        llt_exec(path.clone(), """
+            ALTER TABLE specify_turns ADD COLUMN reply TEXT NOT NULL DEFAULT '';
+            ALTER TABLE specify_turns ADD COLUMN error TEXT;
+            DELETE FROM blood_leader_turn_builds;
+            UPDATE mission_delivery_gate SET build_id=NULL;
+            CREATE TABLE mission_permission_modes(mission_id TEXT PRIMARY KEY, mode TEXT);
+            INSERT INTO mission_permission_modes VALUES('${LL_MISSION}','ask_for_approval');
+        """)?
+        let root = dir.join("draft")?
+        std.sys.Fs.make_dir_all(root)?
+        let root = std.path.resolve(root)?
+        std.sys.write_text(std.path.join(root, "README.md"), "specify draft evidence\n")?
+        let mount = MountConfig {
+            mounts: [MountGrant { path: root.clone(), project_id: LL_PROJECT }],
+        }
+        let scope = host_blood.toolkits.codemode.RunScope {
+            mission_id: LL_MISSION, attempt_id: LL_TURN,
+        }
+        provide {
+            Store.Sqlite(path.clone()), Specify.Live, TurnAccess(mount),
+            host_blood.toolkits.workspace.Files.Host, host_blood.toolkits.workspace.Scan.Host,
+            LlProjectNames,
+            host_blood.skills.Registry.Sqlite(path.clone()), host_blood.skills.SkillFs.Host,
+            host_blood.skills.PackageSource.Fixture(""), host_blood.skills.SkillInstall.Sqlite(path.clone()),
+            SpecifyTools, LlDraftAdmission(path.clone()), host_blood.toolkits.codemode.NoCancellation,
+            host_blood.agents.Catalog.ManagedVibe("", root.clone()),
+        } {
+            provide {
+                SpecifySkillTools(path.clone(), [LL_PROJECT], DraftToolOwner {
+                    script_id: "specify-script", session: .Some("specify-acp"),
+                    deadline: host_blood.toolkits.codemode.deadline_in(5000u64),
+                }),
+            } {
+                provide { std.sys.Env.Test, DraftCodeDbAccess(path) } {
+                    std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+                    let grant = host_blood.toolkits.codemode.CodeDbAccess.grant(scope, LL_PROJECT)?
+                    assert grant.mount.worktree_root == root
+                    assert !grant.mount.can_write
+                    assert grant.pinned_commit.is_none()
+                    provide { DraftCodeDbTools(path, root) } {
+                        let query = host_blood.toolkits.codemode.ToolCall {
+                            call_id: 11u64, name: "codedb.symbol",
+                            args_json: r#"{"project":"foreign","name":"example"}"#,
+                        }
+                        let absent = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, query)
+                        assert !absent.ok && absent.result_json.contains("unknown_tool")
+                        std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "/fixture/codedb")
+                        defer std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
+                        let refused = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, query)
+                        assert !refused.ok && refused.result_json.contains("unknown_project")
+                    }
+                }
+                let read = host_blood.toolkits.codemode.ToolCall {
+                    call_id: 1u64, name: "read", args_json: "{\"path\":\"README.md\"}",
+                }
+                let anchored = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, read)
+                assert anchored.ok && anchored.result_json.contains("anchored_content")
+                let raw = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 2u64, name: "read", args_json: "{\"project\":\"Project A\",\"path\":\"README.md\",\"format\":\"raw\"}",
+                })
+                assert raw.ok && raw.result_json.contains("specify draft evidence")
+                assert !raw.result_json.contains("anchored_content")
+                let listing = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 3u64, name: "ls", args_json: "{}",
+                })
+                assert listing.ok && listing.result_json.contains("README.md")
+                let foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 4u64, name: "find", args_json: "{\"project\":\"foreign\",\"pattern\":\"*\"}",
+                })
+                assert !foreign.ok && foreign.result_json.contains("unknown_project")
+                let providers = host_blood.toolkits.codemode.ToolCall {
+                    call_id: 12u64, name: "provider.list", args_json: "{}",
+                }
+                let listed = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, providers)
+                assert listed.result_json == r#"{"providers":[],"next_offset":null}"#
+                assert listed.ok
+                let workers = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 13u64, name: "worker.status", args_json: "{}",
+                })
+                assert workers.ok && workers.result_json.contains("invalid_selector")
+                let write = host_blood.toolkits.codemode.ToolCall {
+                    call_id: 5u64, name: "write", args_json: r#"{"path":"rejected.md","content":"refused"}"#,
+                }
+                let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, write)
+                assert !denied.ok && denied.result_json.contains("denied")
+                assert !std.sys.Fs.exists(std.path.join(root, "rejected.md"))?
+                write.call_id = 9u64
+                write.args_json = r#"{"path":"different-mode.md","content":"refused"}"#
+                let revoked = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, write)
+                assert !revoked.ok && revoked.result_json.contains("permission_mode_changed")
+                assert !std.sys.Fs.exists(std.path.join(root, "different-mode.md"))?
+                llt_exec(path, "UPDATE mission_permission_modes SET mode='ask_for_approval'")?
+                write.call_id = 6u64
+                write.args_json = r#"{"path":"approved.md","content":"accepted"}"#
+                let approved = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, write)
+                assert (if approved.ok { "" } else { approved.result_json.clone() }) == ""
+                assert std.sys.Fs.read_text(std.path.join(root, "approved.md"))? == "accepted"
+                let legacy = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 10u64, name: "workspace.edit_text",
+                    args_json: "{\"project\":${std.json.encode(LL_PROJECT)},\"path\":\"approved.md\",\"edits\":[{\"old_text\":\"accepted\",\"new_text\":\"updated\"}]}",
+                })
+                assert legacy.ok
+                assert std.sys.Fs.read_text(std.path.join(root, "approved.md"))? == "updated"
+                let shell = provide {
+                    host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, dir.path()),
+                    host_blood.SpecifyDraftBashTools(path, [LL_PROJECT], DraftToolOwner {
+                        script_id: "specify-script", session: .Some("specify-acp"),
+                        deadline: host_blood.toolkits.codemode.deadline_in(5000u64),
+                    }),
+                } {
+                    host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                        call_id: 8u64, name: "bash", args_json: r#"{"command":"touch refused-shell"}"#,
+                    })
+                }
+                assert !shell.ok && shell.result_json.contains("denied")
+                assert !std.sys.Fs.exists(std.path.join(root, "refused-shell"))?
+                write.call_id = 7u64
+                write.args_json = r#"{"path":"retired.md","content":"refused"}"#
+                let changed = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, write)
+                assert !changed.ok && changed.result_json.contains("stale_leader_turn")
+                assert !std.sys.Fs.exists(std.path.join(root, "retired.md"))?
+                provide { DraftCodeDbAccess(path) } {
+                    assert (try host_blood.toolkits.codemode.CodeDbAccess.grant(scope, LL_PROJECT)) is .Err(.StaleAttempt)
+                }
+                llt_exec(path.clone(), "UPDATE specify_turns SET cancel_requested=1")?
+                let retired = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, read)
+                assert !retired.ok && retired.result_json.contains("stale_leader_turn")
+                let retired_list = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, providers)
+                assert !retired_list.ok && retired_list.result_json.contains("stale_leader_turn")
+            }
         }
     }
 }

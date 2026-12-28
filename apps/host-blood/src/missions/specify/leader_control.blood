@@ -1,0 +1,1312 @@
+namespace host_blood.missions.specify
+
+/// Durable staging and capability helpers for the remaining live Build Leader
+/// tools: orchestration launch/freeze, preparation retry, rework staging and
+/// Verify evidence requests. Rust reference:
+/// `apps/host/src/missions/specify/bindings.rs`.
+pub const LEADER_CONTROL_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_leader_tool_gates (
+    turn_id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blood_leader_launch_stages (
+    turn_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    launch_json TEXT NOT NULL,
+    freeze_json TEXT,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blood_leader_rework_outcomes (
+    turn_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('graph','scope_hold','evidence')),
+    payload_json TEXT,
+    created_ms INTEGER NOT NULL
+);
+"""
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlSlice {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub objective: str,
+    pub depends_on: Vec<str>,
+    pub worker: Option<host_blood.agents.Configuration> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlHandoffTodo {
+    pub id: str,
+    pub text: str,
+    pub required: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlHandoff {
+    pub step_id: str,
+    pub objective: str,
+    pub reference_ids: Vec<str>,
+    pub todos: Vec<LeaderControlHandoffTodo>,
+    pub acceptance_checks: Vec<str>,
+    pub owned_paths: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlLaunch {
+    pub handoffs: Vec<LeaderControlHandoff>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlPreLaunch {
+    pub mode: str,
+    pub slices: Vec<LeaderControlSlice>,
+    pub frozen_contracts: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlEvidenceArgs {
+    pub summary: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlReworkArgs {
+    pub slices: Vec<LeaderControlSlice>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderControlFreezeArgs {
+    pub step_id: str,
+    pub paths: Vec<str>,
+}
+
+priv fn lc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    !rows.is_empty()
+}
+
+priv fn lc_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn lc_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+/// True when no terminal tool was already accepted for this turn.
+pub fn leader_terminal_gate_open(path: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return true
+    defer bsqlite.Database.close(move db)
+    if !lc_table_exists(mut db, "blood_leader_tool_gates") { return true }
+    let rows = match try db.query_params(
+        "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
+        [bsqlite.OwnedVal.text(turn_id)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    rows.is_empty()
+}
+
+/// Record one accepted terminal tool for this turn.
+pub fn leader_terminal_gate_mark(path: str, turn_id: str, tool: str, ts_ms: u64) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
+    defer bsqlite.Database.close(move db)
+    let changed = db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+        let _ = tx.exec(LEADER_CONTROL_SCHEMA)?
+        tx.exec_params(
+            "INSERT OR IGNORE INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
+            [
+                bsqlite.OwnedVal.text(turn_id.clone()),
+                bsqlite.OwnedVal.text(tool.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+    }) catch { _ => return false }
+    changed == 1i64
+}
+
+pub fn leader_rework_current(path: str, mission_id: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
+    defer bsqlite.Database.close(move db)
+    if !lc_table_exists(mut db, "verify_runs") || !lc_table_exists(mut db, "lifecycle_reviews") {
+        return false
+    }
+    let rows = match try db.query_params(
+        "SELECT a.selection_json,t.selection FROM specify_turns t
+          JOIN mission_approvals a USING(mission_id)
+          JOIN mission_delivery_gate g USING(mission_id)
+          JOIN build_authorizations b USING(build_id,mission_id)
+          JOIN lifecycle_state s USING(build_id)
+          JOIN verify_runs r ON r.run_id=t.turn_id AND r.kind='leader' AND r.state='running'
+          JOIN lifecycle_reviews v ON v.review_id=r.review_id AND v.build_id=b.build_id
+          WHERE t.turn_id=?1 AND t.mission_id=?2 AND t.state='running' AND t.cancel_requested=0
+            AND b.state='ready' AND b.revision=g.spec_revision
+            AND g.spec_revision=g.approved_revision
+            AND s.phase='build' AND s.resume_required=0 AND s.blocker='verify_rework'
+            AND r.review_id=s.review_id AND v.round=s.round
+            AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=r.review_id)",
+        [
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text(mission_id),
+        ],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    if rows.is_empty() { return false }
+    let .Some(approved_raw) = lc_text(rows, 0, 0) else { return false }
+    let .Some(turn_raw) = lc_text(rows, 0, 1) else { return false }
+    if approved_raw == turn_raw { return true }
+    let .Some(approved) = rw_normalize_selection(approved_raw) else { return false }
+    let .Some(turn_sel) = rw_normalize_selection(turn_raw) else { return false }
+    std.json.encode(approved) == std.json.encode(turn_sel)
+}
+
+priv fn lc_valid_uuid(value: str) -> bool {
+    valid_uuid(value)
+}
+
+priv fn lc_valid_slice_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    for byte in std.bytes.of_str(id).view_of() {
+        if !(byte >= 48u8 && byte <= 57u8 || byte >= 65u8 && byte <= 90u8
+            || byte >= 97u8 && byte <= 122u8 || byte == 95u8 || byte == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lc_valid_worker(config: host_blood.agents.Configuration) -> bool {
+    let agent = config.agent_id == "mistral-vibe" || config.agent_id == "pi"
+        || config.agent_id == "codex" || config.agent_id == "antigravity"
+    if !agent { return false }
+    if config.model is .Some(model) {
+        if !lc_selection_value(model.clone()) { return false }
+    }
+    if config.options.len() > 32u64 { return false }
+    for key in config.options.keys_view() {
+        if !lc_option_key(key.clone()) { return false }
+        let .Some(value) = config.options.get_view(key) else { return false }
+        if !lc_selection_value(value) { return false }
+    }
+    true
+}
+
+priv fn lc_option_key(key: str) -> bool {
+    key == "thinking" || key == "reasoning" || key == "reasoning_effort"
+        || key == "reasoning-effort" || key == "thought_level"
+        || key == "thought-level" || key == "thinking_level"
+        || key == "thinkingLevel"
+}
+
+priv fn lc_selection_value(value: str) -> bool {
+    if value.len() > 256u64 || value.is_empty() || value.trim() != value { return false }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) { return false }
+    }
+    true
+}
+
+priv fn lc_bounded(value: str, max: u64) -> bool {
+    !value.trim().is_empty() && value.len() <= max
+}
+
+priv fn lc_empty_args(args_json: str) -> bool {
+    let value = std.json.decode<std.json.Value>(args_json) ?? return false
+    std.json.encode(value) == "{}"
+}
+
+priv fn lc_step_id(step: host_blood.missions.specify.OrchestrationStep) -> str {
+    match step {
+        .Todo { id, .. } | .WorkSlice { id, .. } | .ContractFreeze { id, .. } | .Verify { id, .. } => id.clone(),
+    }
+}
+
+priv fn lc_step_title(step: host_blood.missions.specify.OrchestrationStep) -> str {
+    match step {
+        .Todo { title, .. } | .WorkSlice { title, .. } | .ContractFreeze { title, .. } | .Verify { title, .. } => title.clone(),
+    }
+}
+
+priv fn lc_step_deps(step: host_blood.missions.specify.OrchestrationStep) -> Vec<str> {
+    match step {
+        .Todo { .. } => [],
+        .WorkSlice { depends_on, .. } | .ContractFreeze { depends_on, .. } | .Verify { depends_on, .. } => depends_on.clone(),
+    }
+}
+
+priv fn lc_step_agent(step: host_blood.missions.specify.OrchestrationStep) -> Option<host_blood.agents.Configuration> {
+    match step {
+        .Todo { .. } => .None,
+        .WorkSlice { agent, .. } | .ContractFreeze { agent, .. } | .Verify { agent, .. } => .Some(agent.clone()),
+    }
+}
+
+priv fn lc_mode_steps(
+    modes: host_blood.missions.specify.OrchestrationModes, mode: str,
+) -> Vec<host_blood.missions.specify.OrchestrationStep> {
+    match mode {
+        "seq" => modes.seq.steps,
+        "dag" => modes.dag.steps,
+        "max" => modes.max.steps,
+        _ => [],
+    }
+}
+
+priv fn lc_validate_labels(steps: Vec<host_blood.missions.specify.OrchestrationStep>) -> bool {
+    let seen: Vec<str> = []
+    for step in steps.view_of() {
+        let id = lc_step_id(step.clone())
+        let title = lc_step_title(step.clone())
+        if id.is_empty() || id.len() > 64u64 || title.trim().is_empty() || title.len() > 128u64 {
+            return false
+        }
+        for byte in std.bytes.of_str(id.clone()).view_of() {
+            if !(byte >= 48u8 && byte <= 57u8 || byte >= 65u8 && byte <= 90u8
+                || byte >= 97u8 && byte <= 122u8 || byte == 95u8 || byte == 45u8) {
+                return false
+            }
+        }
+        if seen.contains(id.clone()) { return false }
+        seen.push(id)
+    }
+    true
+}
+
+priv fn lc_validate_parallel(
+    steps: Vec<host_blood.missions.specify.OrchestrationStep>,
+    projects: Vec<str>,
+    max: bool,
+) -> bool {
+    if !lc_validate_labels(steps.clone()) { return false }
+    let workers = 0u64
+    let verifies = 0u64
+    let freezes: Vec<str> = []
+    for step in steps.view_of() {
+        match step.clone() {
+            .WorkSlice { .. } => { workers += 1u64 },
+            .Verify { .. } => { verifies += 1u64 },
+            .ContractFreeze { id, .. } => { freezes.push(id.clone()) },
+            .Todo { .. } => (),
+        }
+    }
+    if workers < 1u64 || workers > 64u64 || verifies != 1u64
+        || (max && (freezes.is_empty() || freezes.len() > projects.len()))
+        || (!max && !freezes.is_empty())
+    {
+        return false
+    }
+    let deps: Map<str, Vec<str>> = Map.new()
+    let freeze_projects: Vec<str> = []
+    for step in steps.view_of() {
+        let id = lc_step_id(step.clone())
+        let dependencies = lc_step_deps(step.clone())
+        let unique: Vec<str> = []
+        for dep in dependencies.view_of() {
+            if unique.contains(dep.clone()) || unique.len() >= 32u64 { return false }
+            unique.push(dep.clone())
+        }
+        match step.clone() {
+            .Todo { .. } => return false,
+            .WorkSlice { project_id, .. } | .ContractFreeze { project_id, .. } => {
+                if !projects.contains(project_id.clone()) { return false }
+                match step.clone() {
+                    .ContractFreeze { summary, .. } => {
+                        if summary.trim().is_empty() || summary.len() > 1024u64
+                            || !dependencies.is_empty() { return false }
+                        if freeze_projects.contains(project_id.clone()) { return false }
+                        freeze_projects.push(project_id.clone())
+                    },
+                    _ => (),
+                }
+            },
+            .Verify { .. } => (),
+        }
+        let _ = deps.insert(id, unique)
+    }
+    let ancestors: Map<str, Vec<str>> = Map.new()
+    let progress = true
+    while progress && ancestors.len() < steps.len() {
+        progress = false
+        for step in steps.view_of() {
+            let id = lc_step_id(step.clone())
+            if ancestors.lookup(id.clone()) is .Some(_) { continue }
+            let .Some(required) = deps.lookup(id.clone()) else { continue }
+            let inherited: Vec<str> = []
+            let ready = true
+            for dep in required.view_of() {
+                let .Some(previous) = ancestors.lookup(dep.clone()) else {
+                    ready = false
+                    break
+                }
+                if !inherited.contains(dep.clone()) { inherited.push(dep.clone()) }
+                for prior in previous.view_of() {
+                    if !inherited.contains(prior.clone()) { inherited.push(prior.clone()) }
+                }
+            }
+            if ready {
+                let _ = ancestors.insert(id, inherited)
+                progress = true
+            }
+        }
+    }
+    if ancestors.len() != steps.len() { return false }
+    let verifier = ""
+    for step in steps.view_of() {
+        if step is .Verify { verifier = lc_step_id(step.clone()) }
+    }
+    let .Some(verified) = ancestors.lookup(verifier) else { return false }
+    if verified.len() != steps.len() - 1u64 { return false }
+    if max {
+        for step in steps.view_of() {
+            match step {
+                .WorkSlice { id, .. } => {
+                    let .Some(inherited) = ancestors.lookup(id.clone()) else { return false }
+                    for freeze in freezes.view_of() {
+                        if !inherited.contains(freeze.clone()) { return false }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    true
+}
+
+priv fn lc_validate_modes(
+    modes: host_blood.missions.specify.OrchestrationModes,
+    projects: Vec<str>,
+) -> bool {
+    let seq_steps = modes.seq.steps.clone()
+    if seq_steps.len() < 2u64 || seq_steps.len() > 33u64 { return false }
+    if !lc_validate_labels(seq_steps.clone()) { return false }
+    let last = seq_steps.len() - 1u64
+    let verify = seq_steps[last].clone()
+    match verify {
+        .Verify { id, depends_on, .. } => {
+            let preceding = seq_steps[last - 1u64].clone()
+            let previous_id = lc_step_id(preceding.clone())
+            if id == "builder" { return false }
+            if !depends_on.is_empty()
+                && !(depends_on.len() == 1u64
+                    && (depends_on[0u64] == previous_id || depends_on[0u64] == "builder"))
+            {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    if last < 1u64 || last > 32u64 { return false }
+    for index in 0u64..last {
+        let step = seq_steps[index].clone()
+        if !(step is .Todo) { return false }
+        if lc_step_id(step) == "builder" { return false }
+    }
+    if !lc_validate_worker_configs(modes.clone()) { return false }
+    lc_validate_parallel(modes.dag.steps.clone(), projects.clone(), false)
+        && lc_validate_parallel(modes.max.steps.clone(), projects, true)
+}
+
+priv fn lc_validate_worker_configs(
+    modes: host_blood.missions.specify.OrchestrationModes,
+) -> bool {
+    if !lc_valid_worker(modes.seq.builder.clone()) { return false }
+    let plans: Vec<Vec<host_blood.missions.specify.OrchestrationStep>> =
+        [modes.seq.steps.clone(), modes.dag.steps.clone(), modes.max.steps.clone()]
+    for steps in plans.view_of() {
+        for step in steps.view_of() {
+            match lc_step_agent(step.clone()) {
+                .Some(agent) => if !lc_valid_worker(agent) { return false },
+                .None => (),
+            }
+        }
+    }
+    true
+}
+
+priv fn lc_mission_projects(mut db: bsqlite.Database, mission_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let rows = db.query_params(
+        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    for index in 0..rows.len() {
+        if lc_text(rows, index, 0) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn lc_references(
+    mut db: bsqlite.Database, mission_id: str, revision: u64,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    if !lc_table_exists(mut db, "specify_revision_references") { return out }
+    let rows = db.query_params(
+        "SELECT reference_id FROM specify_revision_references
+         WHERE mission_id=? AND revision=? ORDER BY ordinal",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    )?
+    for index in 0..rows.len() {
+        if lc_text(rows, index, 0) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn lc_validate_handoff(
+    handoff: LeaderControlHandoff, references: Vec<str>,
+) -> Option<str> {
+    if !lc_bounded(handoff.objective.clone(), 2048u64)
+        || handoff.acceptance_checks.len() < 1u64 || handoff.acceptance_checks.len() > 16u64
+    {
+        return .Some("invalid_handoff".clone())
+    }
+    let checks: Vec<str> = []
+    for check in handoff.acceptance_checks.view_of() {
+        if !lc_bounded(check.clone(), 1024u64) || checks.contains(check.clone()) {
+            return .Some("invalid_handoff".clone())
+        }
+        checks.push(check.clone())
+    }
+    if handoff.owned_paths.len() > 32u64 {
+        return .Some("invalid_handoff".clone())
+    }
+    for path in handoff.owned_paths.view_of() {
+        if !lc_bounded(path.clone(), 1024u64) || path.contains("\\") || path.contains("\0") {
+            return .Some("invalid_handoff".clone())
+        }
+        for part in path.split("/") {
+            if part.is_empty() || part == "." || part == ".." {
+                return .Some("invalid_handoff".clone())
+            }
+        }
+    }
+    let refs: Vec<str> = []
+    for id in handoff.reference_ids.view_of() {
+        if !references.contains(id.clone()) || refs.contains(id.clone()) {
+            return .Some("invalid_handoff_reference".clone())
+        }
+        refs.push(id.clone())
+    }
+    if handoff.todos.len() > 32u64 {
+        return .Some("invalid_handoff_todos".clone())
+    }
+    let todos: Vec<str> = []
+    for todo in handoff.todos.view_of() {
+        if !lc_bounded(todo.id.clone(), 64u64) || todos.contains(todo.id.clone())
+            || !lc_bounded(todo.text.clone(), 256u64)
+        {
+            return .Some("invalid_handoff_todos".clone())
+        }
+        todos.push(todo.id.clone())
+    }
+    .None
+}
+
+priv fn lc_validate_launch(
+    launch: LeaderControlLaunch,
+    modes: host_blood.missions.specify.OrchestrationModes,
+    mode: str,
+    references: Vec<str>,
+) -> Option<str> {
+    let expected: Vec<str> = []
+    if mode == "seq" {
+        expected.push("builder".clone())
+    } else {
+        let steps = lc_mode_steps(modes, mode)
+        for step in steps.view_of() {
+            match step {
+                .WorkSlice { id, .. } => expected.push(id.clone()),
+                _ => (),
+            }
+        }
+    }
+    let remaining: Vec<str> = []
+    for id in expected.view_of() { remaining.push(id.clone()) }
+    for handoff in launch.handoffs.view_of() {
+        if !remaining.contains(handoff.step_id.clone()) {
+            return .Some("unexpected_or_duplicate_handoff".clone())
+        }
+        let pos: Option<u64> = .None
+        for index in 0..remaining.len() {
+            if remaining[index] == handoff.step_id {
+                pos = .Some(index)
+                break
+            }
+        }
+        if pos is .Some(index) { let _ = remaining.remove(index) ?? return .Some("invalid_handoff") }
+        if lc_validate_handoff(handoff.clone(), references.clone()) is .Some(code) {
+            return .Some(code)
+        }
+    }
+    if !remaining.is_empty() { return .Some("missing_handoff".clone()) }
+    .None
+}
+
+priv fn lc_seq_checklist(
+    steps: Vec<OrchestrationStep>, offered: Vec<LeaderControlHandoffTodo>,
+) -> Result<Vec<LeaderControlHandoffTodo>, str> {
+    let approved: Vec<LeaderControlHandoffTodo> = []
+    for step in steps.view_of() {
+        if step is .Todo { id, title } {
+            approved.push(LeaderControlHandoffTodo { id: id.clone(), text: title.clone(), required: true })
+        }
+    }
+    if offered.is_empty() { return .Ok(approved) }
+    if offered.len() != approved.len() { return .Err("handoff_checklist_mismatch") }
+    for index in 0..offered.len() {
+        if offered[index].id != approved[index].id { return .Err("handoff_checklist_mismatch") }
+    }
+    for todo in offered.view_of() {
+        if !todo.required { return .Err("handoff_checklist_required") }
+    }
+    .Ok(approved)
+}
+
+priv fn lc_validate_pre_launch(
+    pre: LeaderControlPreLaunch,
+    projects: Vec<str>,
+) -> Result<LeaderControlPreLaunch, str> {
+    if !(pre.mode == "seq" || pre.mode == "dag" || pre.mode == "max") {
+        return .Err("invalid_launch_mode".clone())
+    }
+    match pre.frozen_contracts.clone() {
+        .Some(contracts) => {
+            let contracts_ok = true
+            for value in contracts.view_of() {
+                if !lc_bounded(value.clone(), 1024u64) {
+                    contracts_ok = false
+                    break
+                }
+            }
+            if contracts.is_empty() || contracts.len() > 64u64 || !contracts_ok {
+                return .Err("invalid_frozen_contracts".clone())
+            }
+        },
+        .None => {
+            if pre.mode == "max" { return .Err("frozen_contracts_required".clone()) }
+        },
+    }
+    if pre.slices.len() < 1u64 || pre.slices.len() > 64u64 {
+        return .Err("graph_invalid".clone())
+    }
+    let slices = pre.slices.clone()
+    let ids: Vec<str> = []
+    for index in 0..slices.len() {
+        let slice = slices[index].clone()
+        let unique_deps: Vec<str> = []
+        let valid_id = !slice.id.is_empty() && slice.id.len() <= 64u64
+            && lc_valid_slice_id(slice.id.clone())
+        let deps_ok = slice.depends_on.len() <= 32u64
+        if deps_ok {
+            for dep in slice.depends_on.view_of() {
+                if unique_deps.contains(dep.clone()) { deps_ok = false; break }
+                unique_deps.push(dep.clone())
+            }
+        }
+        let worker_ok = match slice.worker.clone() {
+            .Some(worker) => lc_valid_worker(worker),
+            .None => true,
+        }
+        if !valid_id || !projects.contains(slice.project_id.clone())
+            || slice.title.trim().is_empty() || slice.title.len() > 128u64
+            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || !deps_ok || !worker_ok || ids.contains(slice.id.clone())
+        {
+            return .Err("graph_invalid".clone())
+        }
+        ids.push(slice.id.clone())
+    }
+    let remaining: Vec<str> = []
+    for index in 0..slices.len() { remaining.push(slices[index].id.clone()) }
+    let done: Vec<str> = []
+    let previous: Option<str> = .None
+    while !remaining.is_empty() {
+        let chosen: Option<u64> = .None
+        for index in 0..slices.len() {
+            if !remaining.contains(slices[index].id.clone()) { continue }
+            let ready = true
+            for dep in slices[index].depends_on.view_of() {
+                if !done.contains(dep.clone()) { ready = false; break }
+            }
+            if ready {
+                if chosen is .None { chosen = .Some(index) }
+                break
+            }
+        }
+        let .Some(index) = chosen else { return .Err("cycle_or_unknown_dependency".clone()) }
+        let id = slices[index].id.clone()
+        if pre.mode == "seq" {
+            if previous.clone() is .Some(prior) {
+                if !slices[index].depends_on.contains(prior.clone()) {
+                    slices[index].depends_on.push(prior)
+                    if slices[index].depends_on.len() > 32u64 {
+                        return .Err("graph_invalid".clone())
+                    }
+                }
+            }
+        }
+        previous = .Some(id.clone())
+        let pos: Option<u64> = .None
+        for index in 0..remaining.len() {
+            if remaining[index] == id {
+                pos = .Some(index)
+                break
+            }
+        }
+        if pos is .Some(at) { let _ = remaining.remove(at) ?? return .Err("invalid_handoff") }
+        done.push(id)
+    }
+    .Ok(LeaderControlPreLaunch {
+        mode: pre.mode.clone(),
+        slices: slices,
+        frozen_contracts: pre.frozen_contracts.clone(),
+    })
+}
+
+priv fn lc_stage_launch(
+    path: str,
+    mission_id: str,
+    build_id: str,
+    turn_id: str,
+    launch_json: str,
+    freeze_json: Option<str>,
+    ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
+    defer bsqlite.Database.close(move db)
+    let inserted = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(LEADER_CONTROL_SCHEMA)?
+        let authorized = tx.query_params(
+            "SELECT 1 FROM slice_generations p
+             JOIN build_authorizations b USING(build_id)
+             JOIN mission_delivery_gate g USING(build_id,mission_id)
+             JOIN specify_turns t ON t.turn_id=p.operation_id AND t.mission_id=b.mission_id
+             WHERE p.operation_id=? AND b.mission_id=? AND b.build_id=?
+               AND p.state='planning' AND b.state='ready' AND t.state='running' AND t.cancel_requested=0
+               AND b.revision=g.spec_revision AND b.revision=g.approved_revision AND b.revision=t.revision_at_submit",
+            [bsqlite.OwnedVal.text(turn_id), bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(build_id)],
+        )?
+        if authorized.is_empty() { return false }
+        let gates = tx.query_params(
+            "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        )?
+        if !gates.is_empty() { return false }
+        let stages = tx.query_params(
+            "SELECT 1 FROM blood_leader_launch_stages WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        )?
+        if !stages.is_empty() { return false }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_leader_launch_stages(turn_id,mission_id,build_id,launch_json,freeze_json,created_ms)
+             VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(turn_id.clone()),
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(launch_json),
+                match freeze_json {
+                    .Some(value) => bsqlite.OwnedVal.text(value),
+                    .None => bsqlite.OwnedVal.Null,
+                },
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
+            [
+                bsqlite.OwnedVal.text(turn_id),
+                bsqlite.OwnedVal.text("orchestration.launch"),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        true
+    }) catch { _ => false }
+    inserted
+}
+
+/// `orchestration.launch` for an active graph Build Leader turn.
+pub fn orchestration_launch(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    turn_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    defer bsqlite.Database.close(move db)
+    // The turn must own the single planning generation for this Build.
+    let planning = db.query_params(
+        "SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning' LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(turn_id.clone()),
+        ],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    if planning.is_empty() { return .Err("graph_already_claimed".clone()) }
+    let projects = lc_mission_projects(mut db, mission_id.clone()) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    let approved = if lc_table_exists(mut db, "orchestration_approvals")
+        && lc_table_exists(mut db, "orchestration_submissions")
+    {
+        let rows = db.query_params(
+            "SELECT a.submission_id,a.revision,a.mode,s.payload
+             FROM orchestration_approvals a
+             JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+             WHERE a.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        !rows.is_empty()
+    } else {
+        false
+    }
+    if approved {
+        let rows = db.query_params(
+            "SELECT a.submission_id,a.revision,a.mode,s.payload
+             FROM orchestration_approvals a
+             JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+             WHERE a.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        let submission_id = lc_text(rows, 0, 0) ?? return .Err("orchestration_invalid".clone())
+        let revision = lc_u64(rows, 0, 1) ?? return .Err("orchestration_invalid".clone())
+        let mode = lc_text(rows, 0, 2) ?? return .Err("orchestration_invalid".clone())
+        let payload = lc_text(rows, 0, 3) ?? return .Err("orchestration_invalid".clone())
+        let submission = match try std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(payload) {
+            .Ok(value) => value,
+            .Err(_) => return .Err("orchestration_invalid".clone()),
+        }
+        if submission.submission_id != submission_id || submission.revision.to_u64() != revision
+            || !lc_valid_uuid(submission.source_turn_id.clone())
+        {
+            return .Err("orchestration_invalid".clone())
+        }
+        let gate = db.query_params(
+            "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        if gate.is_empty() || lc_u64(gate, 0, 0) != .Some(revision)
+            || lc_u64(gate, 0, 1) != .Some(revision)
+        {
+            return .Err("orchestration_selection_stale".clone())
+        }
+        if !lc_validate_modes(submission.modes.clone(), projects.clone()) {
+            return .Err("orchestration_invalid".clone())
+        }
+        let launch = match try std.json.decode<LeaderControlLaunch>(args_json.clone()) {
+            .Ok(value) => value,
+            .Err(_) => return .Err("invalid_launch".clone()),
+        };
+        let references = lc_references(mut db, mission_id.clone(), revision) catch {
+            _ => return .Err("leader_state_unavailable".clone()),
+        }
+        if lc_validate_launch(launch.clone(), submission.modes.clone(), mode.clone(), references) is .Some(code) {
+            return .Err(code)
+        }
+        if mode == "seq" {
+            let handoff = launch.handoffs[0u64].clone()
+            handoff.todos = match lc_seq_checklist(submission.modes.seq.steps.clone(), handoff.todos.clone()) {
+                .Ok(todos) => todos,
+                .Err(code) => return .Err(code),
+            }
+            launch.handoffs[0u64] = handoff
+        }
+        let freeze_json: Option<str> = .None
+        if mode == "max" {
+            let receipts = match host_blood.missions.build.checked_freeze_receipts(
+                db_path.clone(), mission_id.clone(),
+            ) {
+                .Ok(value) => value,
+                .Err(code) => return .Err(code),
+            }
+            if receipts.is_empty() {
+                return .Err("contract_freeze_invalid".clone())
+            }
+            freeze_json = .Some(std.json.encode(receipts))
+        }
+        let launch_json = std.json.encode(launch)
+        if !lc_stage_launch(
+            db_path.clone(), mission_id, build_id, turn_id,
+            launch_json, freeze_json, ts_ms,
+        ) {
+            return .Err("gate_already_used".clone())
+        }
+        return .Ok("{\"status\":\"staged\",\"launch_after\":\"successful_turn\"}".clone())
+    }
+    // Pre-orchestration launch payload: {mode, slices, frozen_contracts?}.
+    if args_json.len() > 32_768u64 { return .Err("graph_invalid".clone()) }
+    let pre = match try std.json.decode<LeaderControlPreLaunch>(args_json.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("invalid_launch".clone()),
+    }
+    let normalized = match lc_validate_pre_launch(pre, projects.clone()) {
+        .Ok(value) => value,
+        .Err(code) => return .Err(code),
+    }
+    let launch_json = std.json.encode(normalized)
+    if !lc_stage_launch(
+        db_path.clone(), mission_id, build_id, turn_id,
+        launch_json, .None, ts_ms,
+    ) {
+        return .Err("gate_already_used".clone())
+    }
+    .Ok("{\"status\":\"staged\",\"launch_after\":\"successful_turn\"}".clone())
+}
+
+/// `orchestration.freeze` for an approved Max Contract Freeze step.
+pub fn orchestration_freeze(
+    db_path: str,
+    mission_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    host_blood.projects.onboarding.Review,
+} {
+    let args = match try std.json.decode<LeaderControlFreezeArgs>(args_json) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("invalid_arguments".clone()),
+    }
+    host_blood.missions.build.publish_freeze(
+        db_path, mission_id, args.step_id, args.paths, ts_ms,
+    )
+}
+
+/// `build.retry_preparation` for one human Build recovery turn.
+pub fn build_retry_preparation(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !lc_empty_args(args_json) { return .Err("invalid_arguments".clone()) }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    defer bsqlite.Database.close(move db)
+    let recovery = db.query_params(
+        "SELECT build_id FROM leader_build_recovery WHERE turn_id=?",
+        [bsqlite.OwnedVal.text(turn_id.clone())],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    if recovery.is_empty() { return .Err("retry_not_authorized".clone()) }
+    let build_id = lc_text(recovery, 0, 0) ?? return .Err("leader_state_unavailable".clone())
+    let current = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM leader_build_recovery r
+          JOIN specify_turns t USING(turn_id)
+          JOIN build_authorizations b USING(build_id,mission_id)
+          JOIN mission_delivery_gate g USING(build_id,mission_id)
+          LEFT JOIN lifecycle_state s USING(build_id)
+          WHERE r.turn_id=?1 AND b.build_id=?2 AND b.mission_id=?3
+            AND t.state='running' AND t.cancel_requested=0
+            AND t.revision_at_submit=b.revision AND b.revision=g.spec_revision
+            AND b.revision=g.approved_revision AND coalesce(s.phase,'build')='build'
+            AND b.state IN ('failed','interrupted')
+            AND r.operation_count=(SELECT count(*) FROM build_operations WHERE build_id=b.build_id))",
+        [
+            bsqlite.OwnedVal.text(turn_id.clone()),
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    if (lc_u64(current, 0, 0) ?? 0u64) == 0u64 { return .Err("stale_retry".clone()) }
+    // Build retry is terminal for this turn.
+    if !leader_terminal_gate_open(db_path.clone(), turn_id.clone()) {
+        return .Err("gate_already_used".clone())
+    }
+    let accepted = provide {
+        host_blood.missions.build.BuildRetries.Sqlite(db_path.clone()),
+    } {
+        host_blood.missions.build.BuildRetries.retry(
+            mission_id.clone(),
+            host_blood.missions.build.RetryBuildRequest {
+                request_id: turn_id.clone(),
+                expected_build_id: build_id.clone(),
+            },
+        ) catch {
+            error => return .Err(match error {
+                .InvalidRequest => "invalid_request".clone(),
+                .RequestIdConflict => "request_id_conflict".clone(),
+                .BuildInProgress => "build_in_progress".clone(),
+                .ApprovalConflict => "approval_conflict".clone(),
+                .BuildNotFound => "build_not_found".clone(),
+                .MissionNotFound => "mission_not_found".clone(),
+                _ => "leader_state_unavailable".clone(),
+            }),
+        }
+    }
+    let _ = accepted
+    let _ = leader_terminal_gate_mark(db_path, turn_id, "build.retry_preparation".clone(), ts_ms)
+    return .Ok("{\"status\":\"queued\",\"build_id\":${std.json.encode(build_id)}}")
+}
+
+priv fn lc_validate_rework_graph(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    slices: Vec<LeaderControlSlice>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if slices.is_empty() || slices.len() > 64u64 { return .Err("invalid_rework".clone()) }
+    let raw = std.json.encode(slices.clone())
+    if raw.len() > 32768u64 { return .Err("invalid_rework".clone()) }
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT b.build_id,r.review_id
+         FROM specify_turns t
+         JOIN mission_approvals a USING(mission_id)
+         JOIN mission_delivery_gate g USING(mission_id)
+         JOIN build_authorizations b USING(build_id,mission_id)
+         JOIN lifecycle_state s USING(build_id)
+         JOIN verify_runs r ON r.run_id=t.turn_id AND r.kind='leader'
+         WHERE t.turn_id=?1 AND t.mission_id=?2 AND r.state='running'
+           AND r.review_id=s.review_id",
+        [
+            bsqlite.OwnedVal.text(turn_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    if rows.is_empty() { return .Err("no_rework_grant".clone()) }
+    let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
+    let review_id = lc_text(rows, 0, 1) ?? return .Err("leader_state_unavailable".clone())
+    let projects = lc_mission_projects(mut db, mission_id.clone()) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    let merged: Vec<str> = []
+    if lc_table_exists(mut db, "lifecycle_merged_projects") {
+        let merged_rows = db.query_params(
+            "SELECT project_id FROM lifecycle_merged_projects WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        for index in 0..merged_rows.len() {
+            if lc_text(merged_rows, index, 0) is .Some(id) { merged.push(id) }
+        }
+    }
+    let existing_ids: Vec<str> = []
+    let deps: Map<str, Vec<str>> = Map.new()
+    if lc_table_exists(mut db, "blood_multi_builds") {
+        let graph_rows = db.query_params(
+            "SELECT graph_json FROM blood_multi_builds WHERE build_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        if !graph_rows.is_empty() {
+            if lc_text(graph_rows, 0, 0) is .Some(raw_graph) {
+                match try std.json.decode<host_blood.missions.delivery.Graph>(raw_graph) {
+                    .Ok(graph) => {
+                        for slice in graph.slices.view_of() {
+                            existing_ids.push(slice.id.clone())
+                            let _ = deps.insert(slice.id.clone(), slice.r#requires.clone())
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    if existing_ids.is_empty() && lc_table_exists(mut db, "blood_multi_slices") {
+        let slice_rows = db.query_params(
+            "SELECT slice_id,requires_json FROM blood_multi_slices
+             WHERE build_id=? AND coalesce(error_code,'')!='slice_retired' ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+        for index in 0..slice_rows.len() {
+            let .Some(id) = lc_text(slice_rows, index, 0) else { continue }
+            let raw_requires = lc_text(slice_rows, index, 1) ?? "[]".clone()
+            let required = match try std.json.decode<Vec<str>>(raw_requires) {
+                .Ok(value) => value,
+                .Err(_) => [],
+            }
+            existing_ids.push(id.clone())
+            let _ = deps.insert(id, required)
+        }
+    }
+    let extra_ids: Vec<str> = []
+    for slice in slices.view_of() {
+        if !lc_valid_slice_id(slice.id.clone())
+            || slice.title.trim().is_empty() || slice.title.len() > 128u64
+            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || slice.depends_on.len() > 32u64
+            || !projects.contains(slice.project_id.clone())
+            || merged.contains(slice.project_id.clone())
+            || existing_ids.contains(slice.id.clone())
+            || extra_ids.contains(slice.id.clone())
+        {
+            return .Err("invalid_rework".clone())
+        }
+        match slice.worker.clone() {
+            .Some(worker) => if !lc_valid_worker(worker) { return .Err("invalid_rework".clone()) },
+            .None => (),
+        }
+        let unique: Vec<str> = []
+        for dep in slice.depends_on.view_of() {
+            if dep.clone() == slice.id || unique.contains(dep.clone()) {
+                return .Err("invalid_rework".clone())
+            }
+            unique.push(dep.clone())
+        }
+        extra_ids.push(slice.id.clone())
+    }
+    for slice in slices.view_of() {
+        let _ = deps.insert(slice.id.clone(), slice.depends_on.clone())
+    }
+    for slice in slices.view_of() {
+        for dep in slice.depends_on.view_of() {
+            if !existing_ids.contains(dep.clone()) && !extra_ids.contains(dep.clone()) {
+                return .Err("invalid_rework".clone())
+            }
+        }
+    }
+    // Reject cycles in the combined existing and replacement graph.
+    let all_ids: Vec<str> = []
+    for id in existing_ids.view_of() { all_ids.push(id.clone()) }
+    for id in extra_ids.view_of() { all_ids.push(id.clone()) }
+    let remaining: Vec<str> = []
+    for id in all_ids.view_of() { remaining.push(id.clone()) }
+    loop {
+        if remaining.is_empty() { break }
+        let chosen: Option<u64> = .None
+        for index in 0..remaining.len() {
+            let id = remaining[index].clone()
+            let .Some(required) = deps.lookup(id.clone()) else { chosen = .Some(index); break }
+            let ready = true
+            for dep in required.view_of() {
+                if remaining.contains(dep.clone()) { ready = false; break }
+            }
+            if ready { chosen = .Some(index); break }
+        }
+        let .Some(index) = chosen else { return .Err("invalid_rework".clone()) }
+        let _ = remaining.remove(index) ?? return .Err("invalid_rework")
+    }
+    .Ok(review_id)
+}
+
+priv fn lc_stage_rework(
+    path: str,
+    mission_id: str,
+    build_id: str,
+    review_id: str,
+    turn_id: str,
+    outcome: str,
+    payload_json: Option<str>,
+    ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? return false
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(LEADER_CONTROL_SCHEMA)?
+        let gates = tx.query_params(
+            "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        )?
+        if !gates.is_empty() { return false }
+        let existing = tx.query_params(
+            "SELECT 1 FROM blood_leader_rework_outcomes WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        )?
+        if !existing.is_empty() { return false }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_leader_rework_outcomes(turn_id,mission_id,build_id,review_id,outcome,payload_json,created_ms)
+             VALUES(?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(turn_id.clone()),
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(review_id),
+                bsqlite.OwnedVal.text(outcome),
+                match payload_json {
+                    .Some(value) => bsqlite.OwnedVal.text(value),
+                    .None => bsqlite.OwnedVal.Null,
+                },
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
+            [
+                bsqlite.OwnedVal.text(turn_id),
+                bsqlite.OwnedVal.text("rework"),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        true
+    }) catch { _ => false }
+}
+
+pub fn work_slice_propose_rework(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let args = match try std.json.decode<LeaderControlReworkArgs>(args_json) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("invalid_rework".clone()),
+    }
+    if !leader_rework_current(db_path.clone(), mission_id.clone(), turn_id.clone()) {
+        return .Err("no_rework_grant".clone())
+    }
+    let review_id = match lc_validate_rework_graph(
+        db_path.clone(), mission_id.clone(), turn_id.clone(), args.slices.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(code) => return .Err(code),
+    }
+    // Resolve the build id for the staged row.
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT b.build_id FROM specify_turns t
+         JOIN build_authorizations b ON b.mission_id=t.mission_id
+         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+         JOIN lifecycle_state s ON s.build_id=b.build_id
+         JOIN verify_runs r ON r.run_id=t.turn_id
+         WHERE t.turn_id=?1 AND b.revision=g.approved_revision AND r.review_id=s.review_id",
+        [bsqlite.OwnedVal.text(turn_id.clone())],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
+    let payload = std.json.encode(args.slices)
+    if !lc_stage_rework(
+        db_path, mission_id, build_id, review_id, turn_id,
+        "graph".clone(), .Some(payload), ts_ms,
+    ) {
+        return .Err("gate_already_used".clone())
+    }
+    .Ok("{\"status\":\"staged\"}".clone())
+}
+
+pub fn work_slice_report_scope_hold(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !lc_empty_args(args_json) { return .Err("invalid_arguments".clone()) }
+    if !leader_rework_current(db_path.clone(), mission_id.clone(), turn_id.clone()) {
+        return .Err("no_rework_grant".clone())
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT b.build_id,r.review_id FROM specify_turns t
+         JOIN build_authorizations b ON b.mission_id=t.mission_id
+         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+         JOIN lifecycle_state s ON s.build_id=b.build_id
+         JOIN verify_runs r ON r.run_id=t.turn_id
+         WHERE t.turn_id=?1 AND b.revision=g.approved_revision AND r.review_id=s.review_id",
+        [bsqlite.OwnedVal.text(turn_id.clone())],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
+    let review_id = lc_text(rows, 0, 1) ?? return .Err("leader_state_unavailable".clone())
+    if !lc_stage_rework(
+        db_path, mission_id, build_id, review_id, turn_id,
+        "scope_hold".clone(), .None, ts_ms,
+    ) {
+        return .Err("gate_already_used".clone())
+    }
+    .Ok("{\"status\":\"staged\"}".clone())
+}
+
+pub fn verify_request_evidence(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let args = match try std.json.decode<LeaderControlEvidenceArgs>(args_json) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("invalid_evidence_request".clone()),
+    }
+    if args.summary.trim().is_empty() || args.summary.len() > 2048u64
+        || !host_blood.missions.verify.review_verdict_safe(args.summary.clone())
+    {
+        return .Err("invalid_evidence_request".clone())
+    }
+    if !leader_rework_current(db_path.clone(), mission_id.clone(), turn_id.clone()) {
+        return .Err("no_rework_grant".clone())
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err("leader_state_unavailable".clone()),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT b.build_id,r.review_id FROM specify_turns t
+         JOIN build_authorizations b ON b.mission_id=t.mission_id
+         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+         JOIN lifecycle_state s ON s.build_id=b.build_id
+         JOIN verify_runs r ON r.run_id=t.turn_id
+         WHERE t.turn_id=?1 AND b.revision=g.approved_revision AND r.review_id=s.review_id",
+        [bsqlite.OwnedVal.text(turn_id.clone())],
+    ) catch { _ => return .Err("leader_state_unavailable".clone()) }
+    let build_id = lc_text(rows, 0, 0) ?? return .Err("leader_state_unavailable".clone())
+    let review_id = lc_text(rows, 0, 1) ?? return .Err("leader_state_unavailable".clone())
+    let payload = std.json.encode(args.summary)
+    if !lc_stage_rework(
+        db_path, mission_id, build_id, review_id, turn_id,
+        "evidence".clone(), .Some(payload), ts_ms,
+    ) {
+        return .Err("gate_already_used".clone())
+    }
+    .Ok("{\"status\":\"staged\"}".clone())
+}
+
+/// Read one staged rework outcome for the Verify settlement owner.
+pub fn leader_rework_outcome(
+    path: str, turn_id: str,
+) -> Option<(str, Option<str>, str, str)> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return .None
+    defer bsqlite.Database.close(move db)
+    if !lc_table_exists(mut db, "blood_leader_rework_outcomes") { return .None }
+    let rows = db.query_params(
+        "SELECT outcome,payload_json,mission_id,build_id FROM blood_leader_rework_outcomes WHERE turn_id=?",
+        [bsqlite.OwnedVal.text(turn_id)],
+    ) catch { _ => return .None }
+    if rows.is_empty() { return .None }
+    let outcome = lc_text(rows, 0, 0) ?? return .None
+    let payload = lc_text(rows, 0, 1)
+    let mission_id = lc_text(rows, 0, 2) ?? return .None
+    let build_id = lc_text(rows, 0, 3) ?? return .None
+    .Some((outcome, payload, mission_id, build_id))
+}

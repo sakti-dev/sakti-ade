@@ -1,0 +1,245 @@
+namespace host_blood.missions.specify
+
+pub struct DraftToolOwner {
+    pub script_id: str,
+    pub session: Option<str> = .None,
+    pub deadline: host_blood.toolkits.codemode.Deadline,
+}
+
+pub fn draft_is_current(db: str, scope: host_blood.toolkits.codemode.RunScope) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    turn_authority(db, scope.mission_id, scope.attempt_id) is .Ok(.Specify)
+}
+
+priv fn draft_mode(db: str, mission: str) -> host_blood.missions.delivery.PermissionMode needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { host_blood.toolkits.codemode.ApprovalError } {
+    let mode = host_blood.missions.approval.effective_permission_mode(db, mission) catch {
+        _ => fail .StoreUnavailable,
+    }
+    match mode {
+        .Some(.AskForApproval) => .AskForApproval,
+        .Some(.FullAccess) => .FullAccess,
+        .Some(.AcceptEdits) | .None => .AcceptEdits,
+    }
+}
+
+priv layer DraftApprovalAuthority(db: str): host_blood.toolkits.codemode.ApprovalAuthority needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    fn generation(scope: host_blood.toolkits.codemode.RunScope) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
+        if draft_is_current(db, scope) { .Some(0u64) } else { .None }
+    }
+    fn persisted_mode(lease: host_blood.toolkits.codemode.ApprovalLease) -> Option<str> fails { host_blood.toolkits.codemode.ApprovalError } {
+        .Some(host_blood.toolkits.codemode.approval_mode_key(draft_mode(db, lease.mission_id)?))
+    }
+    fn persist_mode(
+        mut _tx: bsqlite.Database, _lease: host_blood.toolkits.codemode.ApprovalLease, _mode: str,
+    ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } { false }
+}
+
+priv fn draft_workspace_pin(scope: host_blood.toolkits.codemode.RunScope, project: str) -> str needs {
+    host_blood.toolkits.workspace.Access, std.sys.Fs,
+} fails { host_blood.toolkits.workspace.Error } {
+    let mount = host_blood.toolkits.workspace.Access.mount(scope, project)?
+    let root = host_blood.toolkits.workspace.mount_root(mount)?
+    let stat = std.sys.Fs.lstat(root) ?? fail .Unavailable
+    if root != mount.worktree_root || !(stat.kind is .Dir) || !mount.can_write { fail .Forbidden }
+    "${root}:${stat.dev}:${stat.inode}"
+}
+
+priv fn draft_mutation(
+    db: str, projects: Vec<str>, owner: DraftToolOwner,
+    scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    Specify, host_blood.toolkits.workspace.Files, host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+} {
+    if call.call_id == 0u64 || call.call_id > 1_000_000u64 { return refused("invalid_request") }
+    if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return refused("stale_leader_turn")
+    }
+    let select = std.json.decode<LeaderWriteProject>(call.args_json) ?? return refused("invalid_request")
+    let canonical = leader_canonical_mutation(call.name)
+    let project = if canonical {
+        leader_scan_project(projects, select.project) catch {
+            error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+        }
+    } else {
+        let .Some(id) = select.project else { return refused("invalid_request") }
+        if !projects.contains(id.clone()) { return refused("unknown_project") }
+        id.clone()
+    }
+    let validated = match if canonical {
+        host_blood.workers.validate_canonical_mutation(project, call)
+    } else {
+        host_blood.workers.validate_workspace_mutation(project, call)
+    } {
+        .Ok(value) => value,
+        .Err(code) => return refused(code),
+    }
+    let ticket = host_blood.toolkits.codemode.ApprovalTicket {
+        lease_id: "${owner.script_id}:${call.call_id}", ordinal: call.call_id.to_u32(),
+        title: "Allow Specification draft edit", summary: call.name.clone(),
+        project: .Some(project.clone()), path: .Some(validated.action.path.clone()),
+        paused_line: call.source_line,
+        action: host_blood.toolkits.codemode.ApprovalAction {
+            tool: call.name.clone(), normalized_json: validated.action.args_json.clone(),
+        },
+    }
+    let admitted = admit_draft_action(db, owner, scope, ticket)
+    if admitted is .Err(code) { return refused(code) }
+    let args = validated.call.args_json.clone()
+    match call.name {
+        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args, mut snapshots),
+        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args, mut snapshots),
+        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args, mut snapshots),
+        "hashline_edit" => host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, project, args, mut snapshots),
+        "workspace.edit_text" | "workspace.apply_patch" => host_blood.toolkits.workspace.structured_tool(scope, validated.call),
+        _ => provide { SpecifyTools } { host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call) },
+    }
+}
+
+pub fn admit_draft_action(
+    db: str, owner: DraftToolOwner, scope: host_blood.toolkits.codemode.RunScope,
+    ticket: host_blood.toolkits.codemode.ApprovalTicket,
+) -> Result<(), str> needs {
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+} {
+    if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return .Err("stale_leader_turn")
+    }
+    let .Some(project) = ticket.project else { return .Err("unknown_project") }
+    let pin = draft_workspace_pin(scope, project) catch {
+        error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    let mode = draft_mode(db, scope.mission_id) ?? return .Err("approval_unavailable")
+    let tool = if leader_approval_workspace_mutation(ticket.action.tool)
+        && !leader_canonical_mutation(ticket.action.tool) { "write".clone() }
+        else { ticket.action.tool.clone() }
+    if host_blood.workers.needs_approval(mode, tool) {
+        let ticket = ticket.clone()
+        ticket.action.project = .Some(project.clone())
+        ticket.action.target = .Some(pin.clone())
+        let decision = host_blood.toolkits.codemode.ApprovalAdmission.wait(host_blood.toolkits.codemode.ApprovalWait {
+            scope: scope.clone(), generation: 0u64, timeout_ms: owner.deadline.remaining_ms(),
+            lease: host_blood.toolkits.codemode.ApprovalLease {
+                lease_id: ticket.lease_id.clone(), scope: .Specify, conversation_id: scope.mission_id.clone(),
+                turn_id: scope.attempt_id.clone(), script_id: owner.script_id.clone(),
+                mission_id: scope.mission_id.clone(), mode, can_switch_mode: false,
+                session_id: if tool == "bash" { owner.session.clone() } else { .None },
+                session_target: .Some(pin.clone()),
+            },
+            ticket,
+        }) ?? return .Err("approval_unavailable")
+        match decision {
+            .Approved | .ApprovedForSession => (),
+            .Denied { .. } => return .Err("denied"),
+            _ => return .Err("interrupted"),
+        }
+    }
+    if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return .Err("stale_leader_turn")
+    }
+    if (draft_mode(db, scope.mission_id) ?? return .Err("approval_unavailable")) != mode {
+        return .Err("permission_mode_changed")
+    }
+    if (draft_workspace_pin(scope, project) ?? return .Err("stale_leader_turn")) != pin {
+        return .Err("stale_leader_turn")
+    }
+    .Ok(())
+}
+
+pub layer LiveDraftAccess(db: str): host_blood.toolkits.workspace.Access needs {
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Clock,
+} {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project: str)
+        -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .StaleAttempt }
+        host_blood.toolkits.workspace.Access.mount(scope, project)?
+    }
+}
+
+priv layer DraftCodeDbAccess(db: str): host_blood.toolkits.codemode.CodeDbAccess needs {
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Clock,
+} {
+    fn grant(scope: host_blood.toolkits.codemode.RunScope, project_id: str)
+        -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            fail .StaleAttempt
+        }
+        let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id) catch {
+            host_blood.toolkits.workspace.Error.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .Forbidden,
+        }
+        mount.can_write = false
+        host_blood.toolkits.codemode.CodeDbGrant { mount }
+    }
+}
+
+priv layer DraftCodeDbTools(db: str, root: str): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
+    host_blood.toolkits.workspace.Access, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if !host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        if !leader_code_db_available() { return refused("unknown_tool") }
+        let reply = provide { DraftCodeDbAccess(db), host_blood.toolkits.codemode.CodeDbBackend.Pinned(root) } {
+            host_blood.toolkits.codemode.tool(scope, call)
+        }
+        if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            return refused("stale_leader_turn")
+        }
+        reply
+    }
+}
+
+priv layer SpecifyDraftRuntime(program: str, db: str, projects: Vec<str>): host_blood.toolkits.codemode.Runtime needs {
+    Specify, host_blood.agents.Catalog, host_blood.toolkits.workspace.Files, host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Scan, host_blood.toolkits.workspace.ProjectNames,
+    host_blood.skills.Registry, host_blood.skills.SkillInstall,
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
+        let root = host_blood.toolkits.codemode.artifacts_data_root()
+        let data = root ?? (std.path.parent(db.clone()) ?? fail .Unavailable)
+        defer {
+            let _ = try host_blood.toolkits.codemode.close_approval_script(
+                db, .Specify, script.scope.mission_id, script.scope.attempt_id, script_id,
+            )
+        }
+        provide {
+            host_blood.toolkits.codemode.Approvals.Sqlite(db),
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(db, data.clone()),
+            DraftApprovalAuthority(db),
+            host_blood.toolkits.codemode.ApprovalDecisionWait.Sqlite(db, 100u64),
+            host_blood.toolkits.codemode.ApprovalAdmission.Live,
+            LiveDraftAccess(db),
+            host_blood.toolkits.workspace.Files.Host,
+            host_blood.toolkits.workspace.Scan.Host,
+        } {
+            let owner = DraftToolOwner { script_id: script_id.clone(), session: script.session_id.clone(), deadline }
+            provide { SpecifySkillTools(db, projects, owner), DraftCodeDbTools(db, data.clone()) } {
+                provide {
+                    host_blood.SpecifyDraftBashTools(db, projects, owner),
+                    host_blood.RoleWebFetchDispatcher(.Specify, db, data, script_id, deadline),
+                } {
+                    host_blood.toolkits.codemode.execute_durable(program, db, root, .Specify, script_id, script)?
+                }
+            }
+        }
+    }
+}

@@ -175,7 +175,7 @@ priv fn wr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
 }
 
 priv fn wr_fixture(path: str, repo: str) needs {
-    std.sys.Fs, std.sys.Process,
+    std.sys.Fs, std.sys.Clock, std.sys.Process,
 } fails {
     bsqlite.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError,
 } {

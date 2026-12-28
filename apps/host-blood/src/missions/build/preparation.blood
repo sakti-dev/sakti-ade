@@ -1,0 +1,1223 @@
+namespace host_blood.missions.build
+
+// Consume inherited Rust Build authorizations left in `preparing`.
+//
+// The Rust Host prepares each Project's Mission worktree and, when the
+// approval recorded an early Specify commit, materializes the exact reviewed
+// documents before moving the managed branch. The Blood runtime uses the same
+// journaled ownership (`build_members.location`, `directory_id`,
+// `specify-reservations`) and Git effects so a Host restart or handoff can
+// finish preparation without adopting foreign directories or recreating a
+// ready worktree.
+
+@derive(std.Json, Eq)
+priv struct PrepLocation {
+    pub root: str,
+    pub common: str,
+    pub root_id: str = "",
+    pub common_id: str = "",
+}
+
+@derive(std.Json)
+priv struct PrepReservation {
+    pub mission: str,
+    pub project: str,
+    pub branch: str,
+    pub base: str,
+    pub directory: str,
+    pub location: PrepLocation,
+}
+
+@derive(std.Json)
+priv struct PrepContent {
+    pub markdown: str = "",
+    pub projects: Vec<host_blood.missions.specify.ProjectSpecification> = [],
+    pub deliverables: Vec<host_blood.missions.specify.Deliverable> = [],
+    pub verification_check: Option<host_blood.missions.specify.VerificationCheck> = .None,
+}
+
+@derive(std.Json)
+priv struct PrepSpecification {
+    pub mission_id: str = "",
+    pub revision: u64 = 0,
+    pub origin: str = "",
+    pub source_turn_id: Option<str> = .None,
+    pub content: PrepContent,
+}
+
+@derive(std.Json)
+priv struct PrepApproval {
+    pub request_id: str = "",
+    pub specify_commits: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+priv struct PrepMember {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub location: PrepLocation,
+    pub location_raw: str,
+    pub directory_id: Option<str>,
+    pub path: Option<str>,
+    pub status: str,
+}
+
+@derive(std.Json)
+priv struct PrepDocument {
+    pub path: str,
+    pub sha256: str,
+    pub content: str,
+    pub executable: bool = false,
+}
+
+priv struct PrepAnswer {
+    pub code: i64,
+    pub out: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+priv enum PrepFailure {
+    ProjectUnavailable,
+    BranchTaken,
+    PathTaken,
+    GitFailed,
+    WorktreeChanged,
+}
+
+priv fn prep_failure_code(error: PrepFailure) -> str {
+    match error {
+        .ProjectUnavailable => "project_unavailable",
+        .BranchTaken => "branch_taken",
+        .PathTaken => "path_taken",
+        .GitFailed => "git_failed",
+        .WorktreeChanged => "worktree_changed",
+    }
+}
+
+priv const PREP_GIT_TIMEOUT_NS: u64 = 25000000000u64
+priv const PREP_GIT_OUTPUT_LIMIT: u64 = 1048576u64
+priv const PREP_DOCUMENT_LIMIT: u64 = 64u64 * 1024u64
+priv const PREP_CHECK_LIMIT: u64 = 16u64 * 1024u64
+
+/// Mark inherited Builds that started a member before the crash as
+/// interrupted. An untouched authorization may still be prepared once.
+pub fn interrupt_started_preparing(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(
+        "UPDATE build_authorizations SET state='interrupted',error='host_interrupted'
+         WHERE state='preparing' AND EXISTS (
+             SELECT 1 FROM build_members m
+             WHERE m.build_id=build_authorizations.build_id AND m.state!='pending'
+         )",
+        [],
+    ) catch { _ => return false }
+    changed > 0i64
+}
+
+/// Return the oldest inherited Rust Build authorization with Build members
+/// still in `preparing`.
+pub fn next_inherited_preparing(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(
+        "SELECT a.mission_id FROM build_authorizations a
+         WHERE a.state='preparing'
+           AND EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=a.build_id)
+         ORDER BY a.rowid LIMIT 1",
+    ) catch { _ => return .None }
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+/// Prepare one inherited Rust Build. Returns 0 when no matching authorization
+/// exists, 1 when preparation ran (including recorded member failures), and -1
+/// when the database or Build shape is unavailable.
+pub fn prepare_inherited(path: str, data_dir: str, mission_id: str) -> i32 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    if !host_blood.missions.specify.valid_uuid(mission_id.clone()) { return -1 }
+    let db = host_blood.missions.integration.open_bsqlite_retry(path.clone(), false) catch { _ => return -1 }
+    defer bsqlite.Database.close(move db)
+    let build_row = db.query_params(
+        "SELECT build_id,revision,specification,state FROM build_authorizations
+         WHERE mission_id=?1 AND state='preparing'",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    ) catch { _ => return -1 }
+    if build_row.is_empty() { return 0 }
+    let .Some(build_id) = prep_opt_text(build_row, 0u64, 0u64) else { return -1 }
+    let .Some(revision_raw) = prep_opt_i64(build_row, 0u64, 1u64) else { return -1 }
+    let .Some(specification) = prep_opt_text(build_row, 0u64, 2u64) else { return -1 }
+    if revision_raw <= 0i64 { return -1 }
+    let revision = revision_raw.to_u64()
+    if !host_blood.missions.specify.valid_uuid(build_id.clone()) { return -1 }
+    let member_rows = db.query_params(
+        "SELECT project_id,base_branch,base_commit,branch,location,directory_id,path,state
+         FROM build_members WHERE build_id=?1 ORDER BY project_id",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    ) catch { _ => return -1 }
+    if member_rows.is_empty() || member_rows.len() > 8u64 { return -1 }
+    let spec = match try std.json.decode<PrepSpecification>(specification) {
+        .Ok(value) => value,
+        .Err(_) => return -1,
+    }
+    if spec.mission_id != mission_id || spec.revision != revision { return -1 }
+
+    let members: Vec<PrepMember> = []
+    for index in 0..member_rows.len() {
+        let .Some(project_id) = prep_opt_text(member_rows, index, 0u64) else { return -1 }
+        let .Some(base_branch) = prep_opt_text(member_rows, index, 1u64) else { return -1 }
+        let .Some(base_commit) = prep_opt_text(member_rows, index, 2u64) else { return -1 }
+        let .Some(branch) = prep_opt_text(member_rows, index, 3u64) else { return -1 }
+        let .Some(location_raw) = prep_opt_text(member_rows, index, 4u64) else { return -1 }
+        let directory_id = prep_opt_text(member_rows, index, 5u64)
+        let path_value = prep_opt_text(member_rows, index, 6u64)
+        let .Some(status) = prep_opt_text(member_rows, index, 7u64) else { return -1 }
+        let location = std.json.decode<PrepLocation>(location_raw.clone()) ?? return -1
+        if !host_blood.missions.specify.valid_uuid(project_id.clone())
+            || !prep_branch(base_branch.clone())
+            || !host_blood.missions.specify.valid_reference_commit(base_commit.clone())
+            || branch != "sakti/m/${mission_id}/${project_id}"
+            || !std.path.is_abs(location.root.clone())
+            || !std.path.is_abs(location.common.clone())
+        {
+            return -1
+        }
+        members.push(PrepMember {
+            project_id: project_id,
+            base_branch: base_branch,
+            base_commit: base_commit,
+            branch: branch,
+            location: location,
+            location_raw: location_raw,
+            directory_id: directory_id,
+            path: path_value,
+            status: status,
+        })
+    }
+    let data = std.path.resolve(data_dir) ?? return -1
+    for member in members.view_of() {
+        let prior_status = member.status.clone()
+        if prior_status != "ready" {
+            if prep_mark_member(
+                path.clone(), build_id.clone(), member.project_id.clone(), "creating", "",
+            ) < 0 {
+                return -1
+            }
+        }
+        let outcome = try {
+            let _ = prep_member(
+                path.clone(), data.clone(), mission_id.clone(), build_id.clone(), revision,
+                spec.content.verification_check.clone(), member.clone(),
+            )?
+            true
+        } catch {
+            error => {
+                let code = prep_failure_code(error)
+                let state = if error is .WorktreeChanged || prior_status == "ready" {
+                    "needs_attention"
+                } else {
+                    "failed"
+                }
+                if prep_mark_member(
+                    path.clone(), build_id.clone(), member.project_id.clone(), state, code,
+                ) < 0 {
+                    return -1
+                }
+                false
+            },
+        }
+        if outcome {
+            if prep_mark_member(
+                path.clone(), build_id.clone(), member.project_id.clone(), "ready", "",
+            ) < 0 {
+                return -1
+            }
+        }
+    }
+    prep_aggregate(path, build_id)
+}
+
+priv fn prep_member(
+    path: str,
+    data: str,
+    mission_id: str,
+    build_id: str,
+    revision: u64,
+    verification_check: Option<host_blood.missions.specify.VerificationCheck>,
+    member: PrepMember,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    let expected = prep_live_location(member.location.root.clone()) catch { _ => fail .ProjectUnavailable }
+    if expected != member.location {
+        fail .ProjectUnavailable
+    }
+    let parent = std.path.join(
+        std.path.join(std.path.join(data.clone(), "missions"), mission_id.clone()),
+        "worktrees",
+    )
+    let tree = std.path.join(parent.clone(), member.project_id.clone())
+    if tree.starts_with(expected.root.clone())
+        || tree.starts_with(expected.common.clone())
+        || expected.root.starts_with(tree.clone())
+        || expected.common.starts_with(tree.clone())
+    {
+        fail .PathTaken
+    }
+    prep_ensure_dir(parent.clone())?
+    let branch_ref = "refs/heads/${member.branch}"
+    let observed_base = member.base_commit.clone()
+    if member.status == "ready" {
+        let .Some(current) = prep_ref_tip(expected.root.clone(), branch_ref.clone())? else {
+            fail .WorktreeChanged
+        }
+        if current != member.base_commit {
+            if !prep_ancestor(expected.root.clone(), member.base_commit.clone(), current.clone()) {
+                fail .WorktreeChanged
+            }
+        }
+        observed_base = current
+    }
+    let reservation = member.directory_id.clone()
+    let early = prep_early_stamp(
+        data.clone(), mission_id.clone(), member.clone(), expected.clone(),
+    )?
+    if early is .Some(value) {
+        let saved = value.clone()
+        if reservation is .Some(current_stamp) && current_stamp != saved {
+            fail .WorktreeChanged
+        }
+        prep_verify_identity(expected.clone(), tree.clone(), member.clone(), saved.clone())?
+        if member.status != "ready" {
+            let commits = prep_approval(path.clone(), build_id.clone())?
+            if commits.specify_commits.lookup(member.project_id.clone()) is .Some(commit) {
+                let approved = prep_approved_documents(path.clone(), mission_id.clone(), revision)?
+                let mine: Vec<PrepDocument> = match approved.lookup(member.project_id.clone()) {
+                    .Some(value) => value,
+                    .None => [],
+                }
+                if !mine.is_empty() {
+                    prep_documents_current_at(expected.root.clone(), mine.clone())?
+                    prep_materialize(tree.clone(), mine.clone())?
+                    match verification_check.clone() {
+                        .Some(check) => {
+                            if check.source != "pinned_base" && !check.source.is_empty() {
+                                prep_include_check(
+                                    path.clone(), mission_id.clone(), revision,
+                                    member.project_id.clone(), tree.clone(), saved.clone(), check, mut mine,
+                                )?
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                let expected_commit = if mine.is_empty() {
+                    prep_snapshot_tree(data.clone(), tree.clone(), member.base_commit.clone())?
+                } else {
+                    prep_commit_documents(data.clone(), tree.clone(), member.base_commit.clone(), mine)?
+                }
+                let tip_value = prep_ref_tip(expected.root.clone(), branch_ref.clone())?
+                let .Some(current) = tip_value else { fail .GitFailed }
+                if (current != member.base_commit && current != commit.clone())
+                    || !host_blood.missions.specify.valid_reference_commit(commit.clone())
+                    || expected_commit != commit
+                {
+                    fail .WorktreeChanged
+                }
+                let base_tree = prep_git_line(
+                    tree.clone(), ["rev-parse", "--verify", "${member.base_commit}^{tree}"],
+                ) ?? fail .GitFailed
+                let new_tree = prep_git_line(
+                    tree.clone(), ["rev-parse", "--verify", "${commit}^{tree}"],
+                ) ?? fail .GitFailed
+                let staged = prep_git_line(tree.clone(), ["write-tree"]) ?? fail .GitFailed
+                if staged != base_tree && staged != new_tree {
+                    fail .WorktreeChanged
+                }
+                let registered = member.clone()
+                registered.base_commit = current.clone()
+                if !prep_registration(expected.clone(), tree.clone(), registered)? {
+                    fail .WorktreeChanged
+                }
+                let ref_text = prep_git_line(
+                    expected.root.clone(),
+                    ["for-each-ref", "--format=%(refname) %(objectname) %(symref)", branch_ref.clone()],
+                ) ?? fail .WorktreeChanged
+                if ref_text != "${branch_ref} ${current} " {
+                    fail .WorktreeChanged
+                }
+                if current != commit {
+                    let answer = prep_git_run(
+                        expected.root.clone(),
+                        ["update-ref", "--no-deref", branch_ref.clone(), commit.clone(), member.base_commit.clone()],
+                        [], PREP_GIT_OUTPUT_LIMIT,
+                    ) ?? fail .GitFailed
+                    if answer.code != 0 { fail .GitFailed }
+                }
+                if staged != new_tree {
+                    let answer = prep_git_run(
+                        tree.clone(), ["read-tree", commit.clone()], [], PREP_GIT_OUTPUT_LIMIT,
+                    ) ?? fail .GitFailed
+                    if answer.code != 0 { fail .GitFailed }
+                }
+                observed_base = commit
+            }
+        }
+        if reservation.is_none() {
+            prep_save_directory(path.clone(), build_id.clone(), member.project_id.clone(), saved.clone())?
+            reservation = .Some(saved)
+        }
+    }
+    let observed = member.clone()
+    observed.base_commit = observed_base.clone()
+    let registered = prep_registration(expected.clone(), tree.clone(), observed.clone())?
+    match reservation.clone() {
+        .None => {
+            if registered || prep_branch_exists(expected.root.clone(), branch_ref.clone()) {
+                fail .BranchTaken
+            }
+            std.sys.Fs.create_dir(tree.clone()) catch { _ => fail .PathTaken }
+            let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail .PathTaken }
+            if stat.kind != .Dir { fail .PathTaken }
+            let stamp = "${stat.dev}:${stat.inode}"
+            prep_save_directory(path.clone(), build_id.clone(), member.project_id.clone(), stamp.clone())?
+            reservation = .Some(stamp)
+        },
+        .Some(stamp) => {
+            let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail .WorktreeChanged }
+            if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != stamp {
+                fail .WorktreeChanged
+            }
+        },
+    }
+    let .Some(stamp) = reservation else { fail .WorktreeChanged }
+    if !registered {
+        if member.path.is_some() { fail .WorktreeChanged }
+        if prep_branch_exists(expected.root.clone(), branch_ref.clone()) { fail .BranchTaken }
+        let entries = std.sys.Fs.list(tree.clone()) catch { _ => fail .PathTaken }
+        if entries.len() != 0 { fail .PathTaken }
+        if !prep_no_filters(expected.root.clone()) { fail .GitFailed }
+        let answer = prep_git_run(
+            expected.root.clone(),
+            [
+                "worktree", "add", "--no-track", "-b", member.branch.clone(), "--",
+                tree.clone(), member.base_commit.clone(),
+            ],
+            [], PREP_GIT_OUTPUT_LIMIT,
+        ) ?? fail .GitFailed
+        if answer.code != 0 { fail .GitFailed }
+    }
+    prep_verify(expected.clone(), tree.clone(), observed.clone(), stamp.clone())?
+    let answer = prep_db_exec(
+        path.clone(),
+        "UPDATE build_members SET path=?1 WHERE build_id=?2 AND project_id=?3",
+        [
+            bsqlite.OwnedVal.text(tree.clone()),
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(member.project_id.clone()),
+        ],
+    )
+    if !answer { fail .GitFailed }
+    prep_verify(expected, tree, observed, stamp)?
+    ()
+}
+
+priv fn prep_aggregate(path: str, build_id: str) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path.clone(), false) catch { _ => return -1 }
+    let rows = db.query_params(
+        "SELECT state,error FROM build_members WHERE build_id=?1 ORDER BY project_id",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    ) catch { _ => { bsqlite.Database.close(move db); return -1 } }
+    let first_error: Option<str> = .None
+    let all_ready = true
+    for index in 0..rows.len() {
+        let state = prep_opt_text(rows, index, 0u64) ?? ""
+        let error = prep_opt_text(rows, index, 1u64)
+        if state != "ready" { all_ready = false }
+        if first_error.is_none() && error is .Some(_) {
+            first_error = error
+        }
+    }
+    bsqlite.Database.close(move db)
+    if first_error is .None && !all_ready { return -1 }
+    let new_state = if first_error is .Some(_) { "failed" } else { "ready" }
+    let error_value = match first_error {
+        .Some(code) => bsqlite.OwnedVal.text(code),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let changed = prep_db_exec(
+        path,
+        "UPDATE build_authorizations SET state=?1,error=?2
+         WHERE build_id=?3 AND state='preparing'",
+        [
+            bsqlite.OwnedVal.text(new_state),
+            error_value,
+            bsqlite.OwnedVal.text(build_id),
+        ],
+    )
+    if !changed { return -1 }
+    1i32
+}
+
+priv fn prep_mark_member(
+    path: str,
+    build_id: str,
+    project_id: str,
+    state: str,
+    error_code: str,
+) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let error_value = if error_code.is_empty() {
+        bsqlite.OwnedVal.Null
+    } else {
+        bsqlite.OwnedVal.text(error_code)
+    }
+    let changed = prep_db_exec(
+        path,
+        "UPDATE build_members SET state=?1,error=?2 WHERE build_id=?3 AND project_id=?4",
+        [
+            bsqlite.OwnedVal.text(state),
+            error_value,
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(project_id),
+        ],
+    )
+    if changed { 1 } else { -1 }
+}
+
+priv fn prep_save_directory(
+    path: str, build_id: str, project_id: str, stamp: str,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { PrepFailure } {
+    let changed = prep_db_exec(
+        path,
+        "UPDATE build_members SET directory_id=?1
+         WHERE build_id=?2 AND project_id=?3 AND directory_id IS NULL",
+        [
+            bsqlite.OwnedVal.text(stamp),
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(project_id),
+        ],
+    )
+    if !changed { fail .GitFailed }
+}
+
+priv fn prep_db_exec(path: str, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(sql, params) catch { _ => return false }
+    changed > 0i64
+}
+
+priv fn prep_approval(path: str, build_id: str) -> PrepApproval needs { std.sys.Fs, std.sys.Clock } fails { PrepFailure } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) catch { _ => fail .GitFailed }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT payload FROM build_operations WHERE build_id=?1 AND kind='approve' ORDER BY rowid LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) catch { _ => fail .GitFailed }
+    if rows.is_empty() { fail .GitFailed }
+    let raw = prep_opt_text(rows, 0u64, 0u64) ?? fail .GitFailed
+    std.json.decode<PrepApproval>(raw) ?? fail .WorktreeChanged
+}
+
+priv fn prep_early_stamp(
+    data: str, mission_id: str, member: PrepMember, expected: PrepLocation,
+) -> Option<str> needs { std.sys.Fs } fails { PrepFailure } {
+    let dir = std.path.join(
+        std.path.join(std.path.join(data, "missions"), mission_id.clone()),
+        "specify-reservations",
+    )
+    let dir_stat = std.sys.Fs.lstat(dir.clone()) catch { _ => return .None }
+    if dir_stat.kind != .Dir { fail .WorktreeChanged }
+    let file = std.path.join(dir, member.project_id.clone())
+    let stat = std.sys.Fs.lstat(file.clone()) catch { _ => return .None }
+    if stat.kind != .File || stat.nlink != 1 || stat.len > 16384u64 || (stat.mode & 0o077u16) != 0u16 {
+        fail .WorktreeChanged
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, 16385u64) catch { _ => fail .WorktreeChanged }
+    if raw.len() == 0u64 || raw.len() > 16384u64 { fail .WorktreeChanged }
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? fail .WorktreeChanged
+    let reservation = std.json.decode<PrepReservation>(text) ?? fail .WorktreeChanged
+    if reservation.mission != mission_id
+        || reservation.project != member.project_id
+        || reservation.branch != member.branch
+        || reservation.base != member.base_commit
+        || reservation.location.root != expected.root
+        || reservation.location.common != expected.common
+        || reservation.location.root_id != expected.root_id
+        || reservation.location.common_id != expected.common_id
+    {
+        fail .WorktreeChanged
+    }
+    .Some(reservation.directory)
+}
+
+priv fn prep_live_location(root: str) -> PrepLocation needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PrepFailure } {
+    if !std.path.is_abs(root.clone()) { fail .ProjectUnavailable }
+    let resolved = std.path.resolve(root.clone()) ?? fail .ProjectUnavailable
+    if resolved != root { fail .ProjectUnavailable }
+    let root_stat = std.sys.Fs.lstat(root.clone()) catch { _ => fail .ProjectUnavailable }
+    if root_stat.kind != .Dir { fail .ProjectUnavailable }
+    let top = prep_git_line(root.clone(), ["rev-parse", "--show-toplevel"]) ?? fail .ProjectUnavailable
+    let top_resolved = std.path.resolve(top) ?? fail .ProjectUnavailable
+    if top_resolved != root { fail .ProjectUnavailable }
+    let common_raw = prep_git_line(
+        root.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) ?? fail .ProjectUnavailable
+    if !std.path.is_abs(common_raw.clone()) { fail .ProjectUnavailable }
+    let common = std.path.resolve(common_raw) ?? fail .ProjectUnavailable
+    let common_stat = std.sys.Fs.lstat(common.clone()) catch { _ => fail .ProjectUnavailable }
+    if common_stat.kind != .Dir { fail .ProjectUnavailable }
+    PrepLocation {
+        root: resolved,
+        common: common,
+        root_id: "${root_stat.dev}:${root_stat.inode}",
+        common_id: "${common_stat.dev}:${common_stat.inode}",
+    }
+}
+
+priv fn prep_ensure_dir(path: str) -> () needs { std.sys.Fs } fails { PrepFailure } {
+    if !std.path.is_abs(path.clone()) { fail .PathTaken }
+    std.sys.Fs.make_dir_all(path.clone()) catch { _ => fail .GitFailed }
+    let resolved = std.path.resolve(path.clone()) ?? fail .PathTaken
+    if resolved != path { fail .PathTaken }
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail .PathTaken }
+    if stat.kind != .Dir { fail .PathTaken }
+    ()
+}
+
+priv fn prep_verify_identity(
+    loc: PrepLocation, tree: str, member: PrepMember, stamp: str,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PrepFailure } {
+    let resolved = std.path.resolve(tree.clone()) ?? fail .WorktreeChanged
+    if resolved != tree { fail .WorktreeChanged }
+    let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail .WorktreeChanged }
+    if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != stamp { fail .WorktreeChanged }
+    let tree_loc = prep_live_location(tree.clone()) catch { _ => fail .WorktreeChanged }
+    if tree_loc.common != loc.common { fail .WorktreeChanged }
+    let admin = prep_git_line(tree.clone(), ["rev-parse", "--path-format=absolute", "--git-dir"])
+        ?? fail .WorktreeChanged
+    let admin_resolved = std.path.resolve(admin.clone()) ?? fail .WorktreeChanged
+    if admin_resolved != admin { fail .WorktreeChanged }
+    let admin_parent = std.path.parent(admin.clone()) catch { _ => fail .WorktreeChanged }
+    if admin_parent != std.path.join(loc.common.clone(), "worktrees") { fail .WorktreeChanged }
+    let expected_git = std.path.join(tree.clone(), ".git")
+    let git_stat = std.sys.Fs.lstat(expected_git.clone()) catch { _ => fail .WorktreeChanged }
+    if git_stat.kind != .File { fail .WorktreeChanged }
+    let backlink = std.path.join(admin.clone(), "gitdir")
+    let back_stat = std.sys.Fs.lstat(backlink.clone()) catch { _ => fail .WorktreeChanged }
+    if back_stat.kind != .File || back_stat.len > 8192u64 { fail .WorktreeChanged }
+    let actual_raw = std.sys.Fs.read_regular_bounded_nofollow(backlink, 8193u64) catch { _ => fail .WorktreeChanged }
+    let actual_text = std.text.from_utf8_slice(actual_raw.view_of()) ?? fail .WorktreeChanged
+    let line = if actual_text.ends_with("\n") {
+        actual_text[0..actual_text.len() - 1u64].clone()
+    } else {
+        actual_text
+    }
+    let actual = if std.path.is_abs(line.clone()) { line } else { std.path.join(admin.clone(), line) }
+    let actual_resolved = std.path.resolve(actual) ?? fail .WorktreeChanged
+    if actual_resolved != expected_git { fail .WorktreeChanged }
+    let expected_branch = "refs/heads/${member.branch}"
+    let head_ref = prep_git_line(tree.clone(), ["symbolic-ref", "--quiet", "HEAD"])
+        ?? fail .WorktreeChanged
+    if head_ref != expected_branch { fail .WorktreeChanged }
+    ()
+}
+
+priv fn prep_registration(
+    loc: PrepLocation, tree: str, member: PrepMember,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PrepFailure } {
+    let listing = prep_git_run(
+        loc.root.clone(), ["worktree", "list", "--porcelain", "-z"], [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if listing.code != 0 { fail .GitFailed }
+    let text = std.text.from_utf8(listing.out) ?? fail .GitFailed
+    let fields = prep_fields(text)
+    let heading = "worktree ${tree}"
+    let branch = "branch refs/heads/${member.branch}"
+    let head = "HEAD ${member.base_commit}"
+    let found = false
+    let index = 0u64
+    while index < fields.len() {
+        let field = fields[index]
+        if field.is_empty() { index += 1u64; continue }
+        let here = field == heading
+        if here { found = true }
+        let branch_here = false
+        let head_here = false
+        let unsafe_state = false
+        let branch_elsewhere = false
+        index += 1u64
+        while index < fields.len() && !fields[index].is_empty() {
+            let entry = fields[index]
+            if entry == branch {
+                if here { branch_here = true } else { branch_elsewhere = true }
+            }
+            if entry == head && here { head_here = true }
+            if entry.starts_with("prunable") || entry.starts_with("locked") { unsafe_state = true }
+            index += 1u64
+        }
+        if here && (!branch_here || !head_here || unsafe_state) { fail .WorktreeChanged }
+        if branch_elsewhere { fail .BranchTaken }
+    }
+    found
+}
+
+priv fn prep_verify(
+    loc: PrepLocation, tree: str, member: PrepMember, stamp: str,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PrepFailure } {
+    prep_verify_identity(loc.clone(), tree.clone(), member.clone(), stamp)?
+    if !prep_registration(loc.clone(), tree.clone(), member.clone())? {
+        fail .WorktreeChanged
+    }
+    let head = prep_git_line(
+        tree.clone(), ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+    ) ?? fail .WorktreeChanged
+    if head != member.base_commit { fail .WorktreeChanged }
+    if !prep_no_filters(tree.clone()) { fail .GitFailed }
+    let status = prep_git_run(
+        tree.clone(),
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+        [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if status.code != 0 || status.out.len() != 0u64 { fail .WorktreeChanged }
+    ()
+}
+
+// --- Reviewed documents and checks -----------------------------------------
+
+priv fn prep_approved_documents(
+    path: str, mission_id: str, revision: u64,
+) -> Map<str, Vec<PrepDocument>> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    let projects: Map<str, Vec<PrepDocument>> = Map.new()
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) catch { _ => fail .GitFailed }
+    defer bsqlite.Database.close(move db)
+    let installed = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'",
+        [],
+    ) catch { _ => fail .GitFailed }
+    if prep_opt_i64(installed, 0u64, 0u64) == .Some(0i64) { return projects }
+    let rows = db.query_params(
+        "SELECT json_extract(metadata_json,'$.source.project_id'),
+                json_extract(metadata_json,'$.source.path'),
+                sha256, content
+           FROM specify_revision_references
+          WHERE mission_id=?1 AND revision=?2
+            AND json_extract(metadata_json,'$.source.kind')='project'
+            AND json_extract(metadata_json,'$.version.kind')='snapshot'
+          ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+    ) catch { _ => fail .GitFailed }
+    for index in 0..rows.len() {
+        let project = prep_opt_text(rows, index, 0u64) ?? fail .GitFailed
+        let doc_path = prep_opt_text(rows, index, 1u64) ?? fail .GitFailed
+        let sha = prep_opt_text(rows, index, 2u64) ?? fail .GitFailed
+        let content = prep_opt_text(rows, index, 3u64) ?? fail .GitFailed
+        let document = PrepDocument {
+            path: doc_path,
+            sha256: sha,
+            content: content,
+            executable: false,
+        }
+        if !prep_document_valid(document.clone()) { fail .GitFailed }
+        match projects.lookup(project.clone()) {
+            .Some(list) => {
+                let found = false
+                for item in list.view_of() {
+                    if item.path == document.path {
+                        found = true
+                        if item.sha256 != document.sha256 || item.content != document.content {
+                            fail .GitFailed
+                        }
+                    }
+                }
+                if !found {
+                    let grown = list
+                    grown.push(document.clone())
+                    let _ = projects.insert(project.clone(), grown)
+                }
+            },
+            .None => {
+                let list: Vec<PrepDocument> = []
+                list.push(document.clone())
+                let _ = projects.insert(project.clone(), list)
+            },
+        }
+    }
+    projects
+}
+
+priv fn prep_documents_current_at(root: str, documents: Vec<PrepDocument>) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    for document in documents.view_of() {
+        if !prep_document_valid(document.clone()) { fail .WorktreeChanged }
+        let target = std.path.join(root.clone(), document.path.clone())
+        let before = prep_lstat_beneath(root.clone(), document.path.clone()) ?? fail .WorktreeChanged
+        if before.kind != .File { fail .WorktreeChanged }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, PREP_DOCUMENT_LIMIT + 1u64) catch { _ => fail .WorktreeChanged }
+        if bytes.len() > PREP_DOCUMENT_LIMIT { fail .WorktreeChanged }
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail .WorktreeChanged
+        if host_blood.missions.specify.reference_digest(text) != document.sha256 {
+            fail .WorktreeChanged
+        }
+    }
+    ()
+}
+
+priv fn prep_materialize(tree: str, documents: Vec<PrepDocument>) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    for document in documents.view_of() {
+        if !prep_document_valid(document.clone()) { fail .WorktreeChanged }
+        let target = std.path.join(tree.clone(), document.path.clone())
+        let parent = std.path.parent(target.clone()) catch { _ => fail .WorktreeChanged }
+        let parts = document.path.split("/")
+        let directory = tree.clone()
+        for index in 0..parts.len() - 1u64 {
+            directory = std.path.join(directory, parts[index].clone())
+            if !(std.sys.Fs.exists(directory.clone()) ?? fail PrepFailure.WorktreeChanged) {
+                std.sys.Fs.create_dir(directory.clone()) catch { _ => fail .WorktreeChanged }
+            }
+            let stat = std.sys.Fs.lstat(directory.clone()) ?? fail PrepFailure.WorktreeChanged
+            if stat.kind != .Dir { fail .WorktreeChanged }
+        }
+        if directory != parent || (std.path.resolve(parent) ?? fail PrepFailure.WorktreeChanged) != directory {
+            fail .WorktreeChanged
+        }
+        match try std.sys.Fs.lstat(target.clone()) {
+            .Ok(stat) => {
+                if stat.kind == .Symlink || stat.kind != .File { fail .WorktreeChanged }
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(target.clone(), PREP_DOCUMENT_LIMIT + 1u64) catch { _ => fail .WorktreeChanged }
+                if bytes.len() <= PREP_DOCUMENT_LIMIT {
+                    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+                    if text == document.content { continue }
+                }
+            },
+            .Err(_) => (),
+        }
+        std.sys.Fs.write_atomic(target, std.bytes.of_str(document.content.clone())) catch {
+            _ => fail .GitFailed,
+        }
+    }
+    ()
+}
+
+priv fn prep_include_check(
+    path: str,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    tree: str,
+    directory: str,
+    check: host_blood.missions.specify.VerificationCheck,
+    mut documents: Vec<PrepDocument>,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    if documents.is_empty() { return () }
+    if !host_blood.missions.specify.valid_check_script(check.script.clone()) { fail .WorktreeChanged }
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) catch { _ => fail .GitFailed }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT sha256,content FROM specify_verification_check_snapshots
+         WHERE mission_id=?1 AND revision=?2 AND project_id=?3 AND path=?4",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(check.script.clone()),
+        ],
+    ) catch { _ => fail .WorktreeChanged }
+    if rows.is_empty() { fail .WorktreeChanged }
+    let sha = prep_opt_text(rows, 0u64, 0u64) ?? fail .WorktreeChanged
+    let .Some(cell) = rows.cell(0u64, 1u64) else { fail .WorktreeChanged }
+    let .Some(bytes) = cell.as_blob() else { fail .WorktreeChanged }
+    if bytes.len() == 0u64 || bytes.len() > PREP_CHECK_LIMIT { fail .WorktreeChanged }
+    let text = std.text.from_utf8_slice(bytes) ?? fail .WorktreeChanged
+    if host_blood.missions.specify.reference_digest(text.clone()) != sha { fail .WorktreeChanged }
+    let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail .WorktreeChanged }
+    if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != directory { fail .WorktreeChanged }
+    let target = std.path.join(tree.clone(), check.script.clone())
+    let before = prep_lstat_beneath(tree.clone(), check.script.clone()) ?? fail .WorktreeChanged
+    if before.kind != .File { fail .WorktreeChanged }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(target, PREP_CHECK_LIMIT + 1u64) catch { _ => fail .WorktreeChanged }
+    if raw.len() == 0u64 || raw.len() > PREP_CHECK_LIMIT { fail .WorktreeChanged }
+    let live = std.text.from_utf8_slice(raw.view_of()) ?? fail .WorktreeChanged
+    if host_blood.missions.specify.reference_digest(live) != sha { fail .WorktreeChanged }
+    let executable = (before.mode & 0o100u16) != 0u16
+    let found = false
+    for index in 0..documents.len() {
+        if documents[index].path == check.script.clone() {
+            found = true
+            if documents[index].sha256 != sha { fail .WorktreeChanged }
+            documents[index].executable = executable
+        }
+    }
+    if !found {
+        documents.push(PrepDocument {
+            path: check.script.clone(),
+            sha256: sha,
+            content: text,
+            executable: executable,
+        })
+    }
+    ()
+}
+
+priv fn prep_has_nul(text: str) -> bool {
+    for index in 0..text.len() {
+        if text.byte(index) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn prep_document_valid(document: PrepDocument) -> bool {
+    if document.sha256.len() != 64u64 || !prep_valid_sha(document.sha256.clone()) { return false }
+    if document.content.len() > PREP_DOCUMENT_LIMIT { return false }
+    if prep_has_nul(document.content.clone()) { return false }
+    if document.path.len() == 0u64 || document.path.len() > 512u64 { return false }
+    for part in document.path.split("/") {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for index in 0..part.len() {
+            let byte = part.byte(index)
+            let alpha = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+            let digit = byte >= 48u8 && byte <= 57u8
+            if !alpha && !digit && byte != '.' && byte != '-' && byte != '_' { return false }
+        }
+    }
+    host_blood.missions.specify.reference_digest(document.content) == document.sha256
+}
+
+priv fn prep_valid_sha(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for index in 0..64u64 {
+        let byte = value.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+// --- Alternate-index snapshots and commits ---------------------------------
+
+priv fn prep_snapshot_tree(data: str, tree: str, base: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    if !prep_no_filters(tree.clone()) { fail .GitFailed }
+    let scratch = prep_scratch_dir("prep-index") ?? fail .GitFailed
+    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    let index = std.path.join(scratch, "index")
+    let env: Vec<str> = ["GIT_INDEX_FILE=${index}"]
+    let read_tree = prep_git_run(tree.clone(), ["read-tree", base.clone()], env.clone(), PREP_GIT_OUTPUT_LIMIT)
+        ?? fail .GitFailed
+    if read_tree.code != 0 { fail .GitFailed }
+    let added = prep_git_run(tree.clone(), ["add", "-A", "--", "."], env.clone(), PREP_GIT_OUTPUT_LIMIT)
+        ?? fail .GitFailed
+    if added.code != 0 { fail .GitFailed }
+    let written = prep_git_run(tree.clone(), ["write-tree"], env.clone(), PREP_GIT_OUTPUT_LIMIT)
+        ?? fail .GitFailed
+    if written.code != 0 { fail .GitFailed }
+    let tree_oid = prep_line_of(written.out) ?? fail .GitFailed
+    if !host_blood.missions.specify.valid_reference_commit(tree_oid.clone()) { fail .GitFailed }
+    let base_tree_answer = prep_git_run(
+        tree.clone(), ["rev-parse", "--verify", "${base}^{tree}"], [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if base_tree_answer.code != 0 { fail .GitFailed }
+    let base_tree = prep_line_of(base_tree_answer.out) ?? fail .GitFailed
+    if tree_oid == base_tree { return base.clone() }
+    let commit = prep_git_run(
+        tree.clone(),
+        ["-c", "commit.gpgSign=false", "commit-tree", tree_oid, "-p", base.clone(), "-m", "Approved Specify worktree"],
+        env, PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if commit.code != 0 { fail .GitFailed }
+    let oid = prep_line_of(commit.out) ?? fail .GitFailed
+    if !host_blood.missions.specify.valid_reference_commit(oid.clone()) { fail .GitFailed }
+    oid
+}
+
+priv fn prep_commit_documents(
+    data: str, tree: str, base: str, documents: Vec<PrepDocument>,
+) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    if documents.is_empty() || !host_blood.missions.specify.valid_reference_commit(base.clone()) {
+        if documents.is_empty() { return base.clone() }
+        fail .GitFailed
+    }
+    if !prep_no_filters(tree.clone()) { fail .GitFailed }
+    let scratch = prep_scratch_dir("prep-docs") ?? fail .GitFailed
+    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    let index = std.path.join(scratch.clone(), "index")
+    let env: Vec<str> = ["GIT_INDEX_FILE=${index}"]
+    let read_tree = prep_git_run(tree.clone(), ["read-tree", base.clone()], env.clone(), PREP_GIT_OUTPUT_LIMIT)
+        ?? fail .GitFailed
+    if read_tree.code != 0 { fail .GitFailed }
+    let ordinal: u64 = 0
+    for document in documents.view_of() {
+        if !prep_document_valid(document.clone()) { fail .WorktreeChanged }
+        let file = std.path.join(scratch.clone(), "doc-${ordinal}")
+        std.sys.write_text(file.clone(), document.content.clone()) catch { _ => fail .GitFailed }
+        let hashed = prep_git_run(tree.clone(), ["hash-object", "-w", "--", file], env.clone(), PREP_GIT_OUTPUT_LIMIT)
+            ?? fail .GitFailed
+        if hashed.code != 0 { fail .GitFailed }
+        let blob = prep_line_of(hashed.out) ?? fail .GitFailed
+        if !host_blood.missions.specify.valid_reference_commit(blob.clone()) { fail .GitFailed }
+        let mode = if document.executable { "100755" } else { "100644" }
+        let cacheinfo = "${mode},${blob},${document.path}"
+        let updated = prep_git_run(
+            tree.clone(), ["update-index", "--add", "--cacheinfo", cacheinfo.clone()], env.clone(), PREP_GIT_OUTPUT_LIMIT,
+        ) ?? fail .GitFailed
+        if updated.code != 0 { fail .GitFailed }
+        ordinal += 1u64
+    }
+    let written = prep_git_run(tree.clone(), ["write-tree"], env.clone(), PREP_GIT_OUTPUT_LIMIT)
+        ?? fail .GitFailed
+    if written.code != 0 { fail .GitFailed }
+    let staged = prep_line_of(written.out) ?? fail .GitFailed
+    if !host_blood.missions.specify.valid_reference_commit(staged.clone()) { fail .GitFailed }
+    let base_tree_answer = prep_git_run(
+        tree.clone(), ["rev-parse", "--verify", "${base}^{tree}"], [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if base_tree_answer.code != 0 { fail .GitFailed }
+    let base_tree = prep_line_of(base_tree_answer.out) ?? fail .GitFailed
+    if staged == base_tree { return base.clone() }
+    let commit = prep_git_run(
+        tree.clone(),
+        ["-c", "commit.gpgSign=false", "commit-tree", staged, "-p", base.clone(), "-m", "Approved specification documents"],
+        env, PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if commit.code != 0 { fail .GitFailed }
+    let oid = prep_line_of(commit.out) ?? fail .GitFailed
+    if !host_blood.missions.specify.valid_reference_commit(oid.clone()) { fail .GitFailed }
+    oid
+}
+
+// --- Git and small helpers --------------------------------------------------
+
+priv fn prep_branch(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > 255u64 || !value.starts_with("refs/heads/") { return false }
+    if value.ends_with(".") || value.contains("..") || value.contains("@{") { return false }
+    for part in value.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte <= 32u8 || byte == 127u8 { return false }
+        if byte == '~' || byte == '^' || byte == ':' || byte == '?' || byte == '*'
+            || byte == '[' || byte == '\\' { return false }
+    }
+    true
+}
+
+priv fn prep_no_filters(root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args: Vec<str> = [
+        "config", "--name-only", "--get-regexp",
+        "^(filter\\.|core\\.alternaterefscommand$|extensions\\.partialclone$|remote\\..*\\.promisor$)",
+    ]
+    let answer = prep_git_run(root, args, [], PREP_GIT_OUTPUT_LIMIT) ?? return false
+    answer.code == 1
+}
+
+priv fn prep_branch_exists(root: str, branch_ref: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let answer = prep_git_run(
+        root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${branch_ref}^{commit}"],
+        [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? return false
+    answer.code == 0
+}
+
+priv fn prep_ref_tip(root: str, branch_ref: str) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { PrepFailure } {
+    let answer = prep_git_run(
+        root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${branch_ref}^{commit}"],
+        [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? fail .GitFailed
+    if answer.code != 0 { return .None }
+    let line = prep_line_of(answer.out) ?? fail .GitFailed
+    if !host_blood.missions.specify.valid_reference_commit(line.clone()) { fail .GitFailed }
+    .Some(line)
+}
+
+priv fn prep_ancestor(root: str, base: str, descendant: str) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let answer = prep_git_run(
+        root, ["merge-base", "--is-ancestor", base.clone(), descendant.clone()], [], PREP_GIT_OUTPUT_LIMIT,
+    ) ?? return false
+    answer.code == 0
+}
+
+priv fn prep_scratch_dir(prefix: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8u64 { return .None }
+        let dir = std.path.join(base, "${prefix}-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made { return .Some(dir) }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn prep_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, "git")
+        let resolved = std.path.resolve(candidate) ?? continue
+        let stat = std.sys.Fs.lstat(resolved) ?? continue
+        if stat.kind is .File { return .Some(resolved) }
+    }
+    .None
+}
+
+priv fn prep_git_args(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.untrackedCache=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.splitIndex=false")
+}
+
+priv fn prep_git_environment(extra: Vec<str>) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("PATH=/dev/null")
+    env.push("LC_ALL=C")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env.push("GIT_AUTHOR_NAME=Sakti")
+    env.push("GIT_COMMITTER_NAME=Sakti")
+    env.push("GIT_AUTHOR_EMAIL=sakti@localhost")
+    env.push("GIT_COMMITTER_EMAIL=sakti@localhost")
+    env.push("GIT_AUTHOR_DATE=@1000000000 +0000")
+    env.push("GIT_COMMITTER_DATE=@1000000000 +0000")
+    for item in extra.view_of() { env.push(item.clone()) }
+    env
+}
+
+priv fn prep_git_run(
+    where: str, args: Vec<str>, extra_env: Vec<str>, limit: u64,
+) -> Option<PrepAnswer> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(program) = prep_git_program() else { return .None }
+    let cmd = std.sys.command(program)
+    prep_git_args(mut cmd)
+    std.sys.in_dir(mut cmd, where)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
+    cmd.env = .Some(prep_git_environment(extra_env))
+    std.sys.timeout(mut cmd, PREP_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let code = match out.status {
+        .Code { code } => code.to_i64(),
+        _ => -1,
+    }
+    .Some(PrepAnswer { code: code, out: out.stdout.clone() })
+}
+
+priv fn prep_git_line(where: str, args: Vec<str>) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let answer = prep_git_run(where, args, [], PREP_GIT_OUTPUT_LIMIT) ?? return .None
+    if answer.code != 0 { return .None }
+    prep_line_of(answer.out)
+}
+
+priv fn prep_line_of(raw: Vec<u8>) -> Option<str> {
+    if raw.len() == 0u64 || raw[raw.len() - 1u64] != 10u8 { return .None }
+    for index in 0..raw.len() - 1u64 {
+        if raw[index] == 10u8 || raw[index] == 0u8 { return .None }
+    }
+    let text = std.text.from_utf8(raw) ?? return .None
+    if text.len() == 0u64 { return .None }
+    .Some(text[0..text.len() - 1u64].clone())
+}
+
+priv fn prep_fields(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0u64
+    let index: u64 = 0u64
+    while index < text.len() {
+        if text.byte(index) == 0u8 {
+            fields.push(text[start..index].clone())
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    if start < text.len() {
+        fields.push(text[start..text.len()].clone())
+    }
+    fields
+}
+
+priv fn prep_lstat_beneath(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    if parts.len() == 0u64 { return .None }
+    let current = root.clone()
+    for index in 0..parts.len() {
+        current = std.path.join(current, parts[index].clone())
+        let stat = std.sys.Fs.lstat(current.clone()) ?? return .None
+        if stat.kind is .Symlink { return .None }
+        if index + 1u64 < parts.len() && stat.kind != .Dir { return .None }
+        if index + 1u64 == parts.len() { return .Some(stat) }
+    }
+    .None
+}
+
+priv fn prep_opt_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn prep_opt_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}

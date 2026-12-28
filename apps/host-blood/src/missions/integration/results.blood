@@ -50,8 +50,8 @@ pub fn next_candidate(path: str) -> Option<Candidate> needs { std.sys.Fs, std.sy
     defer bsqlite.Database.close(move db)
     let rows = db.query(
         "SELECT s.build_id,a.mission_id,s.attempt_id,a.specification,
-                json_type(a.specification,'$.verification_check') IS NOT NULL
-                AND json_type(a.specification,'$.verification_check') <> 'null',
+                (json_extract(a.specification,'$.verification_check') IS NOT NULL
+                 OR json_extract(a.specification,'$.content.verification_check') IS NOT NULL),
                 a.revision,d.deliverable,d.base_commit,s.diff_paths,s.diff_patch,r.mission_commit
          FROM work_slices s JOIN build_authorizations a USING(build_id)
          JOIN build_admissions d USING(build_id)
@@ -268,17 +268,132 @@ pub fn open_delivery(path: str, writable: bool) -> bsqlite.Database needs { std.
         }
         match opened {
             .Ok(db) => {
-                db.set_busy_timeout(std.time.millis(500))
+                db.set_busy_timeout(std.time.millis(1000))
                 return db
             },
             .Err(bsqlite.Error.Busy) => {
-                if attempt == 24 { fail Error.StoreUnavailable }
-                std.sys.Clock.sleep(std.time.millis(20))
+                if attempt == 40 { fail Error.StoreUnavailable }
+                std.sys.Clock.sleep(std.time.millis(25))
             },
             .Err(_) => fail Error.StoreUnavailable,
         }
         continue(attempt + 1)
     }
+}
+
+/// Open SQLite with a bounded retry on `Busy` during open/WAL initialization
+/// and a 1s pager busy timeout, preserving `bsqlite.Error` for callers whose
+/// services do not declare `std.sys.Clock`.
+pub fn open_bsqlite_retry(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    loop (attempt: u64 = 0) {
+        let opened = try {
+            if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+        }
+        match opened {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.millis(1000))
+                return db
+            },
+            .Err(bsqlite.Error.Busy) => {
+                if attempt == 40 { fail bsqlite.Error.Busy }
+                std.sys.Clock.sleep(std.time.millis(25))
+            },
+            .Err(err) => fail err,
+        }
+        continue(attempt + 1)
+    }
+}
+
+/// Rust-compatible durable Verify Retry for the single-Project delivery store.
+/// Exact replay returns the recorded ack without touching the review; a
+/// changed payload under the same ID conflicts, and stale or unknown reviews
+/// are refused before any mutation.
+pub fn retry_review_command(
+    path: str,
+    mission: str,
+    request: host_blood.missions.verify.ReviewCommandRequest,
+) -> host_blood.missions.verify.ReviewCommandOutcome needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.verify.ReviewCommandError } {
+    if !host_blood.missions.specify.valid_uuid(mission.clone())
+        || !host_blood.missions.specify.valid_uuid(request.request_id.clone())
+        || !host_blood.missions.specify.valid_uuid(request.review_id.clone())
+    {
+        fail host_blood.missions.verify.ReviewCommandError.InvalidRequest
+    }
+    let payload = host_blood.missions.verify.review_retry_payload(request.review_id.clone())
+    let db = open_delivery(path, true) catch {
+        _ => fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let outcome = db.transaction_immediate(
+        |mut tx: bsqlite.Database| -> host_blood.missions.verify.ReviewCommandOutcome {
+            host_blood.missions.verify.review_command_mission_exists(mut tx, mission.clone())?
+            if host_blood.missions.verify.review_command_replay(
+                mut tx, mission.clone(), request.request_id.clone(), payload.clone(),
+            )? {
+                return host_blood.missions.verify.ReviewCommandOutcome { replayed: true }
+            }
+            let rows = tx.query_params(
+                "SELECT r.build_id,r.phase,r.review_id,r.reverify
+                 FROM blood_delivery_results r
+                 JOIN build_authorizations b USING(build_id)
+                 WHERE b.mission_id=? ORDER BY r.rowid DESC LIMIT 1",
+                [bsqlite.OwnedVal.text(mission.clone())],
+            )?
+            if delivery_optional_text(rows, 2u64) != .Some(request.review_id.clone()) {
+                let known = host_blood.missions.verify.review_id_known(
+                    mut tx, mission.clone(), request.review_id.clone(),
+                )?
+                if known { fail host_blood.missions.verify.ReviewCommandError.Stale }
+                fail host_blood.missions.verify.ReviewCommandError.ReviewNotFound
+            }
+            let .Some(phase_cell) = rows.cell(0, 1) else {
+                fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
+            }
+            let .Some(phase_text) = phase_cell.as_str() else {
+                fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
+            }
+            let .Some(build_cell) = rows.cell(0, 0) else {
+                fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
+            }
+            let .Some(build_text) = build_cell.as_str() else {
+                fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
+            }
+            let build_id = build_text.clone()
+            let phase = phase_text.clone()
+            if phase != "verify_blocked" {
+                fail host_blood.missions.verify.ReviewCommandError.Stale
+            }
+            let .Some(reverify_cell) = rows.cell(0, 3) else {
+                fail host_blood.missions.verify.ReviewCommandError.Stale
+            }
+            if (reverify_cell.as_i64() ?? 1) != 0 {
+                fail host_blood.missions.verify.ReviewCommandError.Stale
+            }
+            let changed = tx.exec_params(
+                "UPDATE blood_delivery_results SET reverify=1
+                 WHERE build_id=? AND phase='verify_blocked' AND review_id=?",
+                [
+                    bsqlite.OwnedVal.text(build_id),
+                    bsqlite.OwnedVal.text(request.review_id.clone()),
+                ],
+            )?
+            if changed != 1 {
+                fail host_blood.missions.verify.ReviewCommandError.Stale
+            }
+            host_blood.missions.verify.review_command_record(
+                mut tx, mission.clone(), request.request_id.clone(), payload.clone(),
+            )?
+            host_blood.missions.verify.ReviewCommandOutcome { replayed: false }
+        },
+    ) catch {
+        host_blood.missions.verify.ReviewCommandError.InvalidRequest => fail host_blood.missions.verify.ReviewCommandError.InvalidRequest,
+        host_blood.missions.verify.ReviewCommandError.MissionNotFound => fail host_blood.missions.verify.ReviewCommandError.MissionNotFound,
+        host_blood.missions.verify.ReviewCommandError.ReviewNotFound => fail host_blood.missions.verify.ReviewCommandError.ReviewNotFound,
+        host_blood.missions.verify.ReviewCommandError.IdempotencyConflict => fail host_blood.missions.verify.ReviewCommandError.IdempotencyConflict,
+        host_blood.missions.verify.ReviewCommandError.Stale => fail host_blood.missions.verify.ReviewCommandError.Stale,
+        _ => fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable,
+    }
+    outcome
 }
 
 /// Queue a fresh review only after a prior review was blocked.

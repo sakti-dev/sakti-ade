@@ -3,7 +3,8 @@ use std::{
     fs::File,
     io::{Read, Write},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{Connection, ConnectionError, VarInt, presets},
@@ -24,13 +25,14 @@ use tokio::{
 
 mod bootstrap_contract;
 mod bootstrap_db;
+mod bootstrap_log;
 mod bootstrap_root;
 mod endpoint_identity;
 mod peer_policy;
 mod script_process;
 mod subscription;
 
-use bootstrap_contract::{DATA_DIR_ARG, DATABASE_FILE};
+use bootstrap_contract::{DATA_DIR_ARG, DATABASE_FILE, PACKAGED_ARG};
 use bootstrap_root::DataRoot;
 use peer_policy::{PeerPolicy, TransportReport};
 
@@ -265,18 +267,29 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
         plan_tick(&library, 1)?;
     }
     let address = policy.transport_report(&endpoint)?;
+    let endpoint_id = address.endpoint_id.to_string();
+    let direct = address.direct.map(|value| value.to_string());
+    let relay = address.relay_url.map(|value| value.to_string());
     let mut startup = serde_json::json!({
         "event": "host_started",
-        "endpoint_id": address.endpoint_id.to_string(),
+        "endpoint_id": endpoint_id.clone(),
     });
-    if let Some(direct) = address.direct {
-        startup["address"] = serde_json::json!(direct.to_string());
+    if let Some(direct) = direct.as_ref() {
+        startup["address"] = serde_json::json!(direct);
     }
-    if let Some(relay) = address.relay_url {
-        startup["relay_url"] = serde_json::json!(relay.to_string());
+    if let Some(relay) = relay.as_ref() {
+        startup["relay_url"] = serde_json::json!(relay);
     }
     println!("{}", startup);
     std::io::stdout().flush()?;
+    let mut started_fields = vec![("endpoint_id", serde_json::Value::String(endpoint_id))];
+    if let Some(direct) = direct {
+        started_fields.push(("address", serde_json::Value::String(direct)));
+    }
+    if let Some(relay) = relay {
+        started_fields.push(("relay_url", serde_json::Value::String(relay)));
+    }
+    bootstrap_log::event("host_started", started_fields);
 
     let stop_plan = Arc::new(AtomicBool::new(false));
     let (plan_done, mut plan_result) = tokio::sync::oneshot::channel();
@@ -337,8 +350,14 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
     let result = loop {
         tokio::select! {
             biased;
-            _ = interrupt.recv() => break Ok(()),
-            _ = terminate.recv() => break Ok(()),
+            _ = interrupt.recv() => {
+                bootstrap_log::event("host_shutdown_requested", Vec::new());
+                break Ok(());
+            }
+            _ = terminate.recv() => {
+                bootstrap_log::event("host_shutdown_requested", Vec::new());
+                break Ok(());
+            }
             finished = &mut plan_result, if plan.is_some() => {
                 break finished.context("Plan worker stopped").and_then(|result| result);
             }
@@ -395,6 +414,9 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
             .map_err(|_| anyhow::anyhow!("Blood background worker panicked"))??;
     }
     background_stop?;
+    if result.is_ok() {
+        bootstrap_log::event("host_stopped", Vec::new());
+    }
     result
 }
 
@@ -551,21 +573,150 @@ fn read_request() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn main() -> Result<()> {
-    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let root = if args.get(1).is_some_and(|flag| flag == "--serve") && args.len() > 2 {
-        ensure!(
-            args.len() == 4 && args[2] == DATA_DIR_ARG,
-            "expected --serve [--data-dir DIR]"
+struct ServeArgs {
+    packaged: bool,
+    data_dir: Option<PathBuf>,
+}
+
+struct StoragePaths {
+    data: PathBuf,
+    log: Option<PathBuf>,
+}
+
+fn parse_serve_args(args: &mut Vec<OsString>) -> Result<Option<ServeArgs>> {
+    if !args.get(1).is_some_and(|flag| flag == "--serve") {
+        return Ok(None);
+    }
+    let mut packaged = false;
+    let mut data_dir = None;
+    let mut index = 2;
+    while index < args.len() {
+        let flag = &args[index];
+        if flag.as_os_str() == OsStr::new(PACKAGED_ARG) {
+            ensure!(!packaged, "duplicate {PACKAGED_ARG}");
+            packaged = true;
+            index += 1;
+        } else if flag.as_os_str() == OsStr::new(DATA_DIR_ARG) {
+            ensure!(data_dir.is_none(), "duplicate {DATA_DIR_ARG}");
+            let value = args
+                .get(index + 1)
+                .context("expected a directory after --data-dir")?;
+            ensure!(!value.is_empty(), "Host data directory must not be empty");
+            data_dir = Some(PathBuf::from(value));
+            index += 2;
+        } else {
+            bail!("unknown argument {flag:?}; expected --serve [--packaged] [--data-dir DIR]");
+        }
+    }
+    args.truncate(2);
+    Ok(Some(ServeArgs { packaged, data_dir }))
+}
+
+fn storage_paths(data_dir: Option<OsString>, home: Option<OsString>) -> Result<StoragePaths> {
+    if let Some(path) = data_dir {
+        if path.is_empty() {
+            bail!("SAKTI_HOST_DATA_DIR must not be empty");
+        }
+        let data = std::path::absolute(path)
+            .map_err(|error| anyhow!("Could not resolve Host data path: {error}"))?;
+        return Ok(StoragePaths { data, log: None });
+    }
+    let root = home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("Set SAKTI_HOST_DATA_DIR or an absolute HOME")?
+        .join(".sakti");
+    Ok(StoragePaths {
+        data: root.join("host"),
+        log: Some(root.join("logs").join("host.ndjson")),
+    })
+}
+
+#[cfg(test)]
+mod bootstrap_args_tests {
+    use super::*;
+
+    #[test]
+    fn packaged_launcher_and_fixture_flags_are_distinct() {
+        let mut args = ["lib.so", "--serve", "--packaged", "--data-dir", "/data"]
+            .map(OsString::from)
+            .to_vec();
+        let options = parse_serve_args(&mut args).unwrap().unwrap();
+        assert!(options.packaged);
+        assert_eq!(options.data_dir.as_deref(), Some(Path::new("/data")));
+        assert_eq!(args, ["lib.so", "--serve"]);
+
+        let mut fixture = ["lib.so", "--serve"].map(OsString::from).to_vec();
+        let options = parse_serve_args(&mut fixture).unwrap().unwrap();
+        assert!(!options.packaged);
+        assert!(options.data_dir.is_none());
+        fixture.push("--data-dir".into());
+        assert!(parse_serve_args(&mut fixture).is_err());
+    }
+
+    #[test]
+    fn storage_paths_match_rust_host_defaults_and_overrides() {
+        let defaults = storage_paths(None, Some("/home/fixture".into())).unwrap();
+        assert_eq!(defaults.data, Path::new("/home/fixture/.sakti/host"));
+        assert_eq!(
+            defaults.log.as_deref(),
+            Some(Path::new("/home/fixture/.sakti/logs/host.ndjson")),
         );
-        ensure!(!args[3].is_empty(), "Host data directory must not be empty");
-        let root = DataRoot::acquire(Path::new(&args[3]))?;
-        args.truncate(2);
-        configure_data_root(&root);
-        Some(root)
-    } else {
-        None
-    };
+        let explicit = storage_paths(Some("/custom".into()), None).unwrap();
+        assert_eq!(explicit.data, Path::new("/custom"));
+        assert!(explicit.log.is_none());
+        assert!(storage_paths(Some("".into()), Some("/home/fixture".into())).is_err());
+        assert!(storage_paths(None, Some("relative-home".into())).is_err());
+    }
+}
+
+fn main() -> ExitCode {
+    match run_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            bootstrap_log::ensure_initialized();
+            bootstrap_log::error(
+                "host_failed",
+                vec![("error", serde_json::Value::String(format!("{error:#}")))],
+            );
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_main() -> Result<()> {
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let serve = parse_serve_args(&mut args)?;
+    let mut root = None;
+    if let Some(serve) = serve {
+        let ServeArgs { packaged, data_dir } = serve;
+        let storage = if let Some(path) = data_dir {
+            Some((path, None))
+        } else if std::env::var_os("SAKTI_HOST_DATA_DIR").is_some() || packaged {
+            let StoragePaths { data, log } = storage_paths(
+                std::env::var_os("SAKTI_HOST_DATA_DIR"),
+                std::env::var_os("HOME"),
+            )?;
+            Some((data, log))
+        } else {
+            None
+        };
+        if let Some((data, log)) = storage {
+            match log {
+                Some(path) => {
+                    let file = bootstrap_log::open_log(&path).map_err(|error| {
+                        anyhow!("Could not open the production Host log: {error}")
+                    })?;
+                    bootstrap_log::initialize(Some(file));
+                }
+                None => bootstrap_log::initialize(None),
+            }
+            let acquired = DataRoot::acquire(&data)?;
+            configure_data_root(&acquired);
+            root = Some(acquired);
+        }
+    }
     // Keep native code loaded until every runtime thread has exited,
     // including blocking request threads with Blood thread-local state.
     let mut loaded_library = None;
@@ -581,7 +732,11 @@ fn configure_data_root(root: &DataRoot) {
     // SAFETY: main calls this before any runtime threads or Blood library exist.
     unsafe {
         std::env::set_var("SAKTI_BLOOD_DATA_DIR", root.path());
-        for key in ["SAKTI_BLOOD_PROJECT_DB", "SAKTI_BLOOD_PLAN_DB"] {
+        for key in [
+            "SAKTI_BLOOD_PROJECT_DB",
+            "SAKTI_BLOOD_PLAN_DB",
+            "SAKTI_BLOOD_BUILD_DB",
+        ] {
             std::env::set_var(key, root.database());
         }
         for key in [
@@ -589,6 +744,7 @@ fn configure_data_root(root: &DataRoot) {
             "SAKTI_BLOOD_BUILD",
             "SAKTI_BLOOD_MULTI_PROJECT",
             "SAKTI_BLOOD_VERIFY",
+            "SAKTI_BLOOD_MERGE",
         ] {
             std::env::set_var(key, "1");
         }

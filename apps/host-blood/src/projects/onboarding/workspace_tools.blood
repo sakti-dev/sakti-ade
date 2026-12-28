@@ -5,6 +5,20 @@ pub fn onboarding_workspace_read_tools() -> Vec<str> {
     ["read", "ls", "find", "grep"]
 }
 
+/// The canonical workspace mutations Rust grants to an Onboarding turn.
+pub fn onboarding_workspace_mutation_tools() -> Vec<str> {
+    ["write", "edit", "hashline_edit", "apply_patch"]
+}
+
+/// All canonical workspace tools for the active Onboarding draft.
+pub fn onboarding_workspace_tools() -> Vec<str> {
+    let tools: Vec<str> = onboarding_workspace_read_tools()
+    for name in onboarding_workspace_mutation_tools() {
+        tools.push(name.clone())
+    }
+    tools
+}
+
 /// Resolve the exact active Onboarding attempt and its reopened managed draft.
 ///
 /// Onboarding has one Project and one detached draft. A read from a stale
@@ -48,6 +62,215 @@ priv fn onboarding_active_session(
         fail .StaleAttempt
     }
     session
+}
+
+/// The exact active Onboarding session for approval and domain dispatch.
+pub fn onboarding_live_session(
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> Session needs { Store } fails { Error } {
+    let session = load(scope.mission_id.clone())?
+    if session.turns.is_empty() { fail .StaleAttempt }
+    let last = session.turns[session.turns.len() - 1u64]
+    if last.attempt_id != scope.attempt_id || last.status != .Running {
+        fail .StaleAttempt
+    }
+    session
+}
+
+/// Convert the durable Onboarding mode to the shared delivery vocabulary.
+pub fn onboarding_delivery_mode(
+    mode: PermissionMode,
+) -> host_blood.missions.delivery.PermissionMode {
+    match mode {
+        .AskForApproval => .AskForApproval,
+        .AcceptEdits => .AcceptEdits,
+        .FullAccess => .FullAccess,
+    }
+}
+
+/// Stable refusal code for an Onboarding tool result.
+pub fn onboarding_error_code(error: Error) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .UnknownProject => "unknown_project",
+        .UnknownMission => "unknown_mission",
+        .AgentUnavailable => "agent_unavailable",
+        .CheckoutUnavailable => "checkout_unavailable",
+        .TurnInProgress => "turn_in_progress",
+        .StaleAttempt => "stale_attempt",
+        .StaleProposal => "stale_proposal",
+        .StoreUnavailable => "store_unavailable",
+    }
+}
+
+/// Live Onboarding approval authority. The stored setup mode is the policy;
+/// an inactive attempt is retired, and Onboarding never switches mode.
+pub layer OnboardingApprovalAuthority: host_blood.toolkits.codemode.ApprovalAuthority needs {
+    Store,
+} {
+    fn generation(
+        scope: host_blood.toolkits.codemode.RunScope,
+    ) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
+        let session = match try onboarding_live_session(scope) {
+            .Ok(value) => value,
+            .Err(Error.StoreUnavailable) => fail host_blood.toolkits.codemode.ApprovalError.StoreUnavailable,
+            .Err(_) => return .None,
+        }
+        let _ = session
+        .Some(1u64)
+    }
+
+    fn persisted_mode(
+        lease: host_blood.toolkits.codemode.ApprovalLease,
+    ) -> Option<str> fails { host_blood.toolkits.codemode.ApprovalError } {
+        let session = load(lease.mission_id.clone()) catch {
+            Error.StoreUnavailable => fail host_blood.toolkits.codemode.ApprovalError.StoreUnavailable,
+            _ => return .None,
+        }
+        .Some(host_blood.toolkits.codemode.approval_mode_key(
+            onboarding_delivery_mode(session.permission_mode),
+        ))
+    }
+
+    fn persist_mode(
+        mut _tx: bsqlite.Database,
+        _lease: host_blood.toolkits.codemode.ApprovalLease,
+        _mode: str,
+    ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } {
+        false
+    }
+}
+
+/// Grant read-only Git evidence over the active Onboarding draft.
+pub layer OnboardingGitAccess: host_blood.toolkits.workspace.GitAccess needs {
+    host_blood.toolkits.workspace.Access,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.EvidenceGrant fails {
+        host_blood.toolkits.workspace.Error,
+    } {
+        let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id)?
+        host_blood.toolkits.workspace.EvidenceGrant { mount }
+    }
+}
+
+/// Grant CodeDB over the active Onboarding draft.
+pub layer OnboardingCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess needs {
+    host_blood.toolkits.workspace.Access,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails {
+        host_blood.toolkits.codemode.CodeDbError,
+    } {
+        let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id) catch {
+            host_blood.toolkits.workspace.Error.StaleAttempt => fail .StaleAttempt,
+            host_blood.toolkits.workspace.Error.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.Error.Unavailable => fail .Unavailable,
+            _ => fail .Forbidden,
+        }
+        host_blood.toolkits.codemode.CodeDbGrant { mount }
+    }
+}
+
+@derive(std.Json)
+priv struct OnboardingMainStatusOutput {
+    pub branch: str,
+    pub main_head: str,
+    pub dirty_count: u64,
+    pub dirty_entries: Vec<str>,
+    pub truncated: bool,
+}
+
+/// Read the registered main checkout status for the active Onboarding turn.
+pub fn onboarding_main_status(
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> str needs {
+    Store, MissionStore, Worktree, Review, host_blood.projects.Store,
+} fails { Error } {
+    let session = onboarding_live_session(scope.clone())?
+    let .Some(draft) = MissionStore.draft(scope.mission_id.clone())? else { fail .CheckoutUnavailable }
+    let _ = Worktree.reopen(draft.clone()) ?? fail .CheckoutUnavailable
+    let projects = host_blood.projects.Store.list() ?? fail .StoreUnavailable
+    for project in projects.projects {
+        if project.project_id != session.project_id { continue }
+        let preflight = Review.preflight(project.root_path) ?? fail .CheckoutUnavailable
+        if preflight.checkout.root_path != draft.checkout.root_path
+            || preflight.checkout.common_dir != draft.checkout.common_dir {
+            fail .CheckoutUnavailable
+        }
+        let _ = Worktree.reopen(draft) ?? fail .CheckoutUnavailable
+        let _ = onboarding_live_session(scope)?
+        let branch = preflight.checkout.target_ref.clone()
+        let dirty_count = preflight.status_entries.len()
+        if dirty_count > 512u64 { fail .CheckoutUnavailable }
+        let entries: Vec<str> = []
+        let truncated = dirty_count > 32u64
+        for entry in preflight.status_entries {
+            if entries.len() == 32u64 { break }
+            if entry.len() < 4u64 || entry.byte(2u64) != ' ' { fail .CheckoutUnavailable }
+            let path = entry[3u64..entry.len()].clone()
+            for part in path.split("/") {
+                if part.is_empty() || part == "." || part == ".." { fail .CheckoutUnavailable }
+            }
+            let display = ""
+            let count = 0u64
+            for scalar in entry.chars() {
+                if count == 240u64 {
+                    truncated = true
+                    break
+                }
+                std.text.push_scalar(mut display, scalar)
+                count += 1u64
+            }
+            entries.push(display)
+        }
+        return std.json.encode(OnboardingMainStatusOutput {
+            branch, main_head: preflight.checkout.head_oid.clone(),
+            dirty_count, dirty_entries: entries, truncated,
+        })
+    }
+    fail .UnknownProject
+}
+
+/// Execute one canonical Onboarding workspace mutation against the active draft.
+pub fn onboarding_workspace_mutation_tool(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    Store,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.workspace.ProjectNames,
+    std.sys.Fs,
+} {
+    let session = onboarding_active_session(scope.clone()) catch {
+        error => return host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+        },
+    }
+    let project = session.project_id.clone()
+    match call.name {
+        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(
+            scope, project, call.args_json, mut snapshots,
+        ),
+        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(
+            scope, project, call.args_json, mut snapshots,
+        ),
+        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(
+            scope, project, call.args_json, mut snapshots,
+        ),
+        "hashline_edit" => host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(
+            scope, project, call.args_json, mut snapshots,
+        ),
+        _ => host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":\"unknown_tool\"}".clone(),
+        },
+    }
 }
 
 /// Refuse a Project selector that does not name the Mission's one Project.

@@ -1,0 +1,216 @@
+namespace host_blood.missions.specify
+
+@derive(std.Json)
+pub struct SettledLaunchGraph {
+    pub slices: Vec<LeaderControlSlice>,
+}
+
+priv struct SettledLaunch {
+    slices: Vec<LeaderControlSlice>,
+    handoffs: Vec<LeaderControlHandoff>,
+}
+
+priv fn launch_project(
+    mut tx: bsqlite.Database, mission: str, build: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT m.project_id FROM build_members m JOIN mission_members p
+         ON p.mission_id=? AND p.project_id=m.project_id
+         WHERE m.build_id=? AND m.state='ready' ORDER BY p.ordinal LIMIT 1",
+        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(build)],
+    )?
+    lc_text(rows, 0u64, 0u64)
+}
+
+priv fn launch_freeze_matches(
+    mut tx: bsqlite.Database, build: str, steps: Vec<OrchestrationStep>, staged: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let receipts = std.json.decode<Vec<host_blood.missions.build.FreezeReceipt>>(staged) ?? return false
+    let count = 0u64
+    for step in steps.view_of() {
+        match step {
+            .ContractFreeze { id, project_id, .. } => {
+                count += 1u64
+                let rows = tx.query_params(
+                    "SELECT check_json FROM blood_leader_freeze_checks WHERE build_id=? AND step_id=?",
+                    [bsqlite.OwnedVal.text(build.clone()), bsqlite.OwnedVal.text(id.clone())],
+                )?
+                let current = lc_text(rows, 0u64, 0u64) ?? return false
+                let matched = false
+                for receipt in receipts.view_of() {
+                    if receipt.step_id == id && receipt.project_id == project_id
+                        && std.json.encode(receipt.check) == current {
+                        matched = true
+                        break
+                    }
+                }
+                if !matched { return false }
+            },
+            _ => (),
+        }
+    }
+    count > 0u64 && count == receipts.len()
+}
+
+priv fn project_launch(
+    mut tx: bsqlite.Database, mission: str, build: str, revision: u64, payload: str, freeze: Option<str>,
+) -> Option<SettledLaunch> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let projects = lc_mission_projects(mut tx, mission)?
+    let installed = lc_table_exists(mut tx, "orchestration_approvals")
+        && lc_table_exists(mut tx, "orchestration_submissions")
+    let rows = if installed { tx.query_params(
+        "SELECT a.revision,a.mode,s.payload FROM orchestration_approvals a
+         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+         WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    )? } else { tx.query("SELECT NULL WHERE 0")? }
+    if rows.is_empty() {
+        let draft = std.json.decode<LeaderControlPreLaunch>(payload) ?? return .None
+        let .Ok(normalized) = lc_validate_pre_launch(draft, projects) else { return .None }
+        return .Some(SettledLaunch { slices: normalized.slices.clone(), handoffs: [] })
+    }
+    if lc_u64(rows, 0u64, 0u64) != .Some(revision) { return .None }
+    let mode = lc_text(rows, 0u64, 1u64) ?? return .None
+    let raw = lc_text(rows, 0u64, 2u64) ?? return .None
+    let submission = std.json.decode<OrchestrationSubmission>(raw) ?? return .None
+    let launch = std.json.decode<LeaderControlLaunch>(payload) ?? return .None
+    let references = lc_references(mut tx, mission, revision)?
+    if !lc_validate_modes(submission.modes, projects)
+        || lc_validate_launch(launch, submission.modes, mode, references).is_some() { return .None }
+    let steps = lc_mode_steps(submission.modes, mode)
+    if mode == "seq" {
+        let project_id = launch_project(mut tx, mission, build)? ?? return .None
+        let handoff = launch.handoffs[0u64].clone()
+        let todos: Vec<LeaderControlHandoffTodo> = []
+        for step in steps.view_of() {
+            match step {
+                .Todo { id, title } => todos.push(LeaderControlHandoffTodo {
+                    id: id.clone(), text: title.clone(), required: true,
+                }),
+                _ => (),
+            }
+        }
+        if !handoff.todos.is_empty() {
+            if handoff.todos.len() != todos.len() { return .None }
+            for index in 0..todos.len() {
+                if handoff.todos[index].id != todos[index].id || !handoff.todos[index].required { return .None }
+            }
+        }
+        handoff.todos = todos
+        let slices: Vec<LeaderControlSlice> = [LeaderControlSlice {
+            id: "builder", title: "Build", project_id, objective: handoff.objective.clone(),
+            depends_on: [], worker: .Some(submission.modes.seq.builder.clone()),
+        }]
+        return .Some(SettledLaunch { slices, handoffs: [handoff] })
+    }
+    if mode == "max" {
+        let .Some(raw_freeze) = freeze else { return .None }
+        if !launch_freeze_matches(mut tx, build, steps, raw_freeze)? { return .None }
+    }
+    let worker_ids: Vec<str> = []
+    for step in steps.view_of() {
+        match step {
+            .WorkSlice { id, .. } => worker_ids.push(id.clone()),
+            _ => (),
+        }
+    }
+    let slices: Vec<LeaderControlSlice> = []
+    for step in steps.view_of() {
+        match step {
+            .WorkSlice { id, title, project_id, depends_on, agent } => {
+                let objective: Option<str> = .None
+                for item in launch.handoffs.view_of() {
+                    if item.step_id == id { objective = .Some(item.objective.clone()); break }
+                }
+                let .Some(objective) = objective else { return .None }
+                let edges: Vec<str> = []
+                for dependency in depends_on.view_of() {
+                    if worker_ids.contains(dependency.clone()) { edges.push(dependency.clone()) }
+                }
+                slices.push(LeaderControlSlice {
+                    id: id.clone(), title: title.clone(), project_id: project_id.clone(),
+                    objective, depends_on: edges, worker: .Some(agent.clone()),
+                })
+            },
+            _ => (),
+        }
+    }
+    .Some(SettledLaunch { slices, handoffs: launch.handoffs.clone() })
+}
+
+priv fn settle_leader_launch(
+    mut tx: bsqlite.Database, turn_id: str, completed: bool, interrupted: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lc_table_exists(mut tx, "slice_generations") { return }
+    let plan = tx.query_params(
+        "SELECT p.build_id,b.mission_id,b.revision,
+            (b.state='ready' AND g.build_id=b.build_id AND g.spec_revision=b.revision
+             AND g.approved_revision=b.revision)
+         FROM slice_generations p JOIN build_authorizations b USING(build_id)
+         JOIN mission_delivery_gate g USING(mission_id)
+         WHERE p.operation_id=? AND p.state='planning'",
+        [bsqlite.OwnedVal.text(turn_id.clone())],
+    )?
+    if plan.is_empty() { return }
+    let build = lc_text(plan, 0u64, 0u64) ?? fail bsqlite.Error.Usage
+    let mission = lc_text(plan, 0u64, 1u64) ?? fail bsqlite.Error.Usage
+    let revision = lc_u64(plan, 0u64, 2u64) ?? fail bsqlite.Error.Usage
+    let staged = lc_table_exists(mut tx, "blood_leader_launch_stages")
+    let ready: Option<SettledLaunch> = .None
+    let payload = ""
+    let reason = "planning_failed"
+    let current = lc_u64(plan, 0u64, 3u64) == .Some(1u64)
+    if current && lc_table_exists(mut tx, "lifecycle_state") {
+        let held = tx.query_params(
+            "SELECT 1 FROM lifecycle_state WHERE build_id=?
+             AND (phase!='build' OR resume_required!=0 OR review_id IS NOT NULL OR blocker IS NOT NULL)",
+            [bsqlite.OwnedVal.text(build)],
+        )?
+        current = held.is_empty()
+    }
+    if completed && current && staged {
+        let rows = tx.query_params(
+            "SELECT launch_json,freeze_json FROM blood_leader_launch_stages
+             WHERE turn_id=? AND mission_id=? AND build_id=?",
+            [bsqlite.OwnedVal.text(turn_id), bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(build)],
+        )?
+        if !rows.is_empty() {
+            payload = lc_text(rows, 0u64, 0u64) ?? fail bsqlite.Error.Usage
+            let freeze = lc_text(rows, 0u64, 1u64)
+            ready = project_launch(mut tx, mission, build, revision, payload, freeze)?
+            reason = "graph_invalid"
+        }
+    }
+    if ready is .Some(accepted) {
+        let graph = std.json.encode(SettledLaunchGraph { slices: accepted.slices.clone() })
+        let _ = tx.exec_params(
+            "UPDATE slice_generations SET state='ready',graph=? WHERE operation_id=? AND state='planning'",
+            [bsqlite.OwnedVal.text(graph), bsqlite.OwnedVal.text(turn_id)],
+        )?
+        for handoff in accepted.handoffs.view_of() {
+            let _ = tx.exec_params(
+                "INSERT INTO orchestration_handoffs(build_id,step_id,payload) VALUES(?,?,?)",
+                [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(handoff.step_id), bsqlite.OwnedVal.text(std.json.encode(handoff))],
+            )?
+        }
+        let _ = tx.exec_params(
+            "UPDATE specify_operations SET payload=json_set(
+                 CASE WHEN json_valid(payload) THEN
+                     CASE WHEN json_type(payload)='object' THEN payload ELSE '{}' END
+                 ELSE '{}' END,
+                 '$.blood_request_before_launch',payload,'$.launch',json(?))
+             WHERE kind='turn' AND result_key=? AND mission_id=?",
+            [bsqlite.OwnedVal.text(payload), bsqlite.OwnedVal.text(turn_id), bsqlite.OwnedVal.text(mission)],
+        )?
+    } else {
+        let state = if interrupted { "interrupted" } else { "failed" }
+        let code = if interrupted { "host_interrupted" } else { reason.clone() }
+        let _ = tx.exec_params(
+            "UPDATE slice_generations SET state=?,error_code=? WHERE operation_id=? AND state='planning'",
+            [bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.text(code), bsqlite.OwnedVal.text(turn_id)],
+        )?
+    }
+    if staged {
+        let _ = tx.exec_params("DELETE FROM blood_leader_launch_stages WHERE turn_id=?", [bsqlite.OwnedVal.text(turn_id)])?
+    }
+}

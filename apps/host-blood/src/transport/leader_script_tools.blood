@@ -1,0 +1,86 @@
+namespace host_blood
+
+priv fn leader_script_member(
+    grant: host_blood.missions.specify.LeaderApprovalBinding,
+) -> Option<host_blood.toolkits.workspace.WorkspaceMember> needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver, std.sys.Fs,
+} {
+    let saved = host_blood.projects.Store.list() ?? return .None
+    for project in saved.projects.view_of() {
+        if project.project_id != grant.target_project_id { continue }
+        let registered = host_blood.projects.CheckoutResolver.resolve(project.root_path) ?? return .None
+        let draft = host_blood.projects.CheckoutResolver.resolve(grant.worktree_root) ?? return .None
+        let stat = std.sys.Fs.lstat(grant.worktree_root) ?? return .None
+        if draft.root_path != grant.worktree_root || registered.common_dir != draft.common_dir
+            || "${stat.dev}:${stat.inode}" != grant.directory_id { return .None }
+        return .Some(host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: project.project_id.clone(), name: project.name.clone(), status: "ready",
+            tree: .Some(host_blood.toolkits.workspace.ViewRoot { root: draft.root_path, common_dir: draft.common_dir }),
+        })
+    }
+    .None
+}
+
+pub layer LeaderScriptTools(
+    path: str, script_id: str, conversation: str, native_session: Option<str>,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    host_blood.toolkits.scripts.ScriptDiscovery, host_blood.toolkits.scripts.ScriptRuns,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "script.manage" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
+        let .Some(request) = host_blood.toolkits.scripts.parse_canonical_script_args(call.args_json) else {
+            return leader_child_denied("invalid_request")
+        }
+        if call.call_id > std.u32.MAX.to_u64() { return leader_child_denied("invalid_request") }
+        let projects = host_blood.missions.specify.saved_members(path, scope.mission_id) ?? return leader_child_denied("store_unavailable")
+        let selected: Option<str> = if request.script_id is .Some(id) {
+            let parts = id.split(":")
+            if parts.len() < 2u64 || !projects.contains(parts[0].clone())
+                || host_blood.toolkits.scripts.parse_project_script_args(parts[0], call.args_json).is_none() {
+                return leader_child_denied("invalid_request")
+            }
+            .Some(parts[0].clone())
+        } else { .None }
+        let project = selected.clone() ?? (projects.get_cloned(0u64) ?? return leader_child_denied("worktree_not_ready"))
+        let grant = match host_blood.missions.specify.admit_leader_write(path, host_blood.missions.specify.LeaderWriteAdmission {
+            scope: scope.clone(), script_id: script_id.clone(), conversation_id: conversation.clone(),
+            lease_id: script_id.clone(), session_id: native_session.clone(), ordinal: call.call_id.to_u32(),
+            timeout_ms: deadline.remaining_ms(), project: project.clone(), tool: "script.manage",
+            normalized_json: std.json.encode(request), path: request.script_id.clone(),
+            source_line: call.source_line,
+        }) {
+            .Granted(binding) => binding,
+            .Refused { code } => return leader_child_denied(code),
+        }
+        let owner = host_blood.toolkits.scripts.leader_script_scope_key(scope.mission_id, conversation)
+        if request.action != .Status {
+            let member = leader_script_member(grant) ?? return leader_child_denied("worktree_not_ready")
+            let command = host_blood.toolkits.scripts.canonical_scoped_command(member, request) catch {
+                error => return leader_child_denied(host_blood.toolkits.scripts.script_error_code(error)),
+            }
+            if host_blood.toolkits.codemode.Cancellation.requested(scope) { return leader_child_denied("interrupted") }
+            let verified = host_blood.missions.specify.leader_approval_verify_grant(path, scope, project, grant)
+            if verified is .Err(error) { return leader_child_denied(host_blood.missions.specify.LeaderApprovalError.code(error)) }
+            return host_blood.toolkits.scripts.canonical_apply(owner, request.action, command)
+        }
+        let members: Vec<host_blood.toolkits.workspace.WorkspaceMember> = []
+        for id in projects.view_of() {
+            let binding = if id == project { grant.clone() } else {
+                match host_blood.missions.specify.leader_approval_grant(path, scope, id) {
+                    .Ok(binding) => binding,
+                    .Err(error) => return leader_child_denied(host_blood.missions.specify.LeaderApprovalError.code(error)),
+                }
+            }
+            let member = leader_script_member(binding) ?? return leader_child_denied("worktree_not_ready")
+            members.push(member)
+        }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return leader_child_denied("interrupted") }
+        host_blood.toolkits.scripts.canonical_scoped_status(members, request.script_id, owner)
+    }
+}

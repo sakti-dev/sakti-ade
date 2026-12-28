@@ -112,7 +112,7 @@
         devShells.default = shell [
           blood-nix.packages.${system}.blood
           pkgs.forge testHost buildHost fmtCheck pkgs.uv pkgs.oxfmt pkgs.oxlint
-          pkgs.util-linux pkgs.iproute2 pkgs.procps production.reylo
+          pkgs.util-linux pkgs.iproute2 pkgs.procps pkgs.nodejs production.reylo
         ] {
           CARGO = "${nshCargo}";
           SAKTI_CODEDB_BIN = "${production.codedb}/bin/codedb";

@@ -1,0 +1,981 @@
+namespace host_blood
+
+// Read-only conversation context inspector parity with
+// `apps/host/src/conversations/context/`. The routes expose the last prepared
+// input, completed tool calls (paged by ordinal), lossy raw adapter events, and
+// the ordered Worker operation generations for one attempt. Capture producers
+// use the same Host tables.
+
+@derive(std.Json)
+priv struct ContextTranscriptCaptain {
+    pub role: str,
+    pub user: str,
+    pub assistant: str,
+    pub state: str,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContextTranscriptLeaderTurn {
+    pub role: str,
+    pub user: str,
+    pub assistant: str,
+    pub state: str,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContextTranscriptLeaderAttempt {
+    pub role: str,
+    pub assistant: str,
+    pub state: str,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContextTranscriptWorker {
+    pub role: str,
+    pub attempt_id: str,
+    pub user: Option<str>,
+    pub assistant: str,
+    pub state: Option<str>,
+    pub dispatch: str,
+    pub reaped: bool,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContextTranscriptVerify {
+    pub role: str,
+    pub user: Option<str>,
+    pub assistant: str,
+    pub state: str,
+    pub dispatch: Option<str>,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContextTool {
+    pub id: i64,
+    pub name: str,
+    pub started_ms: i64,
+    pub ended_ms: Option<i64>,
+    pub status: str,
+    pub arguments: std.json.Value,
+    pub result: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct ContextPreparedInput {
+    pub purpose: str,
+    pub captured_ms: i64,
+    pub selection: std.json.Value,
+    pub effective_model: Option<str>,
+    pub host_instructions: Option<str>,
+    pub adapter_input: std.json.Value,
+    pub usage: std.json.Value,
+    pub instruction_delivery: Option<str>,
+    pub instruction_refresh_reason: Option<str>,
+    pub session_transition: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ContextActivityTool {
+    pub id: i64,
+    pub kind: str,
+    pub path: Option<str>,
+    pub status: str,
+}
+
+@derive(std.Json)
+priv struct ContextWorkerActivity {
+    pub started_ms: i64,
+    pub ended_ms: Option<i64>,
+    pub tools: Vec<ContextActivityTool>,
+}
+
+@derive(std.Json)
+priv struct ContextReply {
+    pub operation_id: str,
+    pub transcript: Option<std.json.Value>,
+    pub prepared_input: Option<ContextPreparedInput>,
+    pub sakti_tool_calls: Vec<ContextTool>,
+    pub next_after_tool: Option<i64>,
+    pub worker_activity: Option<ContextWorkerActivity>,
+}
+
+@derive(std.Json)
+priv struct ContextRawReply {
+    pub operation_id: str,
+    pub runtime: Option<str>,
+    pub capture_status: str,
+    pub events: Vec<std.json.Value>,
+    pub next_after: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct ContextWorkerOperation {
+    pub operation_id: str,
+    pub generation: i64,
+}
+
+@derive(std.Json)
+priv struct ContextWorkerOperationsReply {
+    pub operations: Vec<ContextWorkerOperation>,
+    pub next_after_generation: Option<i64>,
+}
+
+@derive(Copy, Eq)
+priv enum ContextError {
+    InvalidRequest,
+    InvalidOperationId,
+    InvalidToolCursor,
+    InvalidRawCursor,
+    InvalidAttemptId,
+    UnknownOperation,
+    UnknownAttempt,
+    Unavailable,
+}
+
+priv fn ctx_reply_error(error: ContextError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .InvalidOperationId => iroh_error(400, "invalid_operation_id"),
+        .InvalidToolCursor => iroh_error(400, "invalid_tool_cursor"),
+        .InvalidRawCursor => iroh_error(400, "invalid_raw_cursor"),
+        .InvalidAttemptId => iroh_error(400, "invalid_attempt_id"),
+        .UnknownOperation => iroh_error(404, "unknown_operation"),
+        .UnknownAttempt => iroh_error(404, "unknown_attempt"),
+        .Unavailable => iroh_error(503, "context_unavailable"),
+    }
+}
+
+priv fn ctx_db_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_BUILD_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(root) => .Some(std.path.join(root, "host.sqlite3")),
+        .None => .None,
+    }
+}
+
+priv fn ctx_open(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { ContextError } {
+    let db = match try bsqlite.Database.open(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn ctx_table(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return false }
+    (cell.as_i64() ?? 0i64) != 0i64
+}
+
+priv fn ctx_text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn ctx_opt_text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<Option<str>> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    if cell.is_null() { return .Some(.None) }
+    let .Some(text) = cell.as_str() else { return .Some(.None) }
+    .Some(.Some(text.clone()))
+}
+
+priv fn ctx_i64_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn ctx_opt_i64_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<Option<i64>> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    if cell.is_null() { return .Some(.None) }
+    .Some(cell.as_i64())
+}
+
+priv fn ctx_json_or_null(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<std.json.Value> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    if cell.is_null() { return .Some(std.json.Value.Null) }
+    let .Some(text) = cell.as_str() else { return .None }
+    match try std.json.decode<std.json.Value>(text.clone()) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ctx_json_required(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<std.json.Value> {
+    match ctx_json_or_null(rows, row, column) {
+        .Some(std.json.Value.Null) => .None,
+        .Some(value) => .Some(value),
+        .None => .None,
+    }
+}
+
+priv fn ctx_value_of<T: std.Json>(value: T) -> Option<std.json.Value> {
+    match try std.json.decode<std.json.Value>(std.json.encode(value)) {
+        .Ok(found) => .Some(found),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ctx_uuid(value: str) -> Option<str> {
+    let parsed = std.Uuid.parse(value) ?? return .None
+    .Some(std.Uuid.text(parsed))
+}
+
+priv enum ContextQuery {
+    Missing,
+    Value(str),
+    Invalid,
+}
+
+priv fn ctx_percent_decode(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index < value.len() {
+        let byte = value.byte(index)
+        if byte == 43u8 {
+            out.push_byte(32u8)
+            index += 1
+        } else if byte == 37u8 {
+            if index + 2 >= value.len() { return .None }
+            let high = ctx_hex(value.byte(index + 1)) ?? return .None
+            let low = ctx_hex(value.byte(index + 2)) ?? return .None
+            out.push_byte(high * 16u8 + low)
+            index += 3
+        } else {
+            out.push_byte(byte)
+            index += 1
+        }
+    }
+    match try out.to_str() {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ctx_hex(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    .None
+}
+
+priv fn ctx_parse_query(query: Option<str>, expected: str) -> ContextQuery {
+    let .Some(raw) = query else { return .Missing }
+    if raw.is_empty() { return .Missing }
+    let found = ""
+    let count = 0u64
+    for pair in raw.split("&") {
+        if pair.is_empty() { return .Invalid }
+        let kv = pair.split("=")
+        if kv.len() != 2u64 { return .Invalid }
+        let key = ctx_percent_decode(kv[0].clone()) ?? return .Invalid
+        let value = ctx_percent_decode(kv[1].clone()) ?? return .Invalid
+        if key != expected || count > 0u64 { return .Invalid }
+        found = value
+        count += 1u64
+    }
+    if count == 0u64 { return .Missing }
+    .Value(found)
+}
+
+priv fn ctx_parse_after_tool(query: Option<str>) -> i64 fails { ContextError } {
+    match ctx_parse_query(query, "after_tool") {
+        .Missing => 0i64,
+        .Invalid => fail .InvalidToolCursor,
+        .Value(raw) => {
+            if raw.is_empty() { fail .InvalidToolCursor }
+            let negative = raw.starts_with("-")
+            let digits = if negative { raw[1..raw.len()].clone() } else { raw.clone() }
+            if digits.is_empty() { fail .InvalidToolCursor }
+            for index in 0..digits.len() {
+                let byte = digits.byte(index)
+                if byte < 48u8 || byte > 57u8 { fail .InvalidToolCursor }
+            }
+            let parsed = std.num.parse_u64(digits) catch { _ => fail .InvalidToolCursor }
+            if negative {
+                if parsed > 9223372036854775808u64 { fail .InvalidToolCursor }
+                fail .InvalidToolCursor
+            }
+            if parsed > 9223372036854775807u64 { fail .InvalidToolCursor }
+            parsed.to_i64()
+        },
+    }
+}
+
+priv fn ctx_parse_raw_after(query: Option<str>) -> i64 fails { ContextError } {
+    match ctx_parse_query(query, "after") {
+        .Missing => 0i64,
+        .Invalid => fail .InvalidRawCursor,
+        .Value(raw) => {
+            if raw.is_empty() { fail .InvalidRawCursor }
+            for index in 0..raw.len() {
+                let byte = raw.byte(index)
+                if byte < 48u8 || byte > 57u8 { fail .InvalidRawCursor }
+            }
+            let parsed = std.num.parse_u64(raw) catch { _ => fail .InvalidRawCursor }
+            if parsed > 9007199254740991u64 { fail .InvalidRawCursor }
+            parsed.to_i64()
+        },
+    }
+}
+
+priv fn ctx_parse_after_generation(query: Option<str>) -> u32 fails { ContextError } {
+    match ctx_parse_query(query, "after_generation") {
+        .Missing => 0u32,
+        .Value(raw) => {
+            if raw.is_empty() { fail .InvalidRequest }
+            for index in 0..raw.len() {
+                let byte = raw.byte(index)
+                if byte < 48u8 || byte > 57u8 { fail .InvalidRequest }
+            }
+            let parsed = std.num.parse_u64(raw) catch { _ => fail .InvalidRequest }
+            if parsed > 4294967295u64 { fail .InvalidRequest }
+            parsed.to_u32()
+        },
+        .Invalid => fail .InvalidRequest,
+    }
+}
+
+priv fn ctx_query_parts(path: str) -> (str, Option<str>) {
+    let parts = path.split("?")
+    let base = parts[0].clone()
+    if parts.len() < 2u64 { return (base, .None) }
+    let query = parts[1].clone()
+    if parts.len() > 2u64 {
+        for index in 2..parts.len() {
+            query.push("?")
+            query.push(parts[index])
+        }
+    }
+    (base.clone(), .Some(query))
+}
+
+// --- Transcript -------------------------------------------------------------
+
+priv fn ctx_transcript(
+    mut db: bsqlite.Database, operation: str,
+) -> Option<std.json.Value> needs { std.sys.Fs } fails { ContextError } {
+    if ctx_table(mut db, "plan_turns") {
+        let rows = db.query_params(
+            "SELECT user_text,assistant_text,status,error_code FROM plan_turns
+             WHERE request_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            let value = ContextTranscriptCaptain {
+                role: "captain".clone(),
+                user: ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                assistant: ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+                state: ctx_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+                error: ctx_opt_text_cell(rows, 0u64, 3u64) ?? fail .Unavailable,
+            }
+            return ctx_value_of(value)
+        }
+    }
+    if ctx_table(mut db, "specify_turns") {
+        let rows = db.query_params(
+            "SELECT prompt,reply,state,error FROM specify_turns WHERE turn_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            let value = ContextTranscriptLeaderTurn {
+                role: "leader".clone(),
+                user: ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                assistant: ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+                state: ctx_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+                error: ctx_opt_text_cell(rows, 0u64, 3u64) ?? fail .Unavailable,
+            }
+            return ctx_value_of(value)
+        }
+    }
+    if ctx_table(mut db, "mission_attempts") {
+        let rows = db.query_params(
+            "SELECT reply,state,error_code FROM mission_attempts WHERE attempt_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            let value = ContextTranscriptLeaderAttempt {
+                role: "leader".clone(),
+                assistant: ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                state: ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+                error: ctx_opt_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+            }
+            return ctx_value_of(value)
+        }
+    }
+    if ctx_table(mut db, "blood_graph_chat_operations") {
+        let rows = db.query_params("SELECT m.attempt_id,m.text,m.reply,m.status,m.error_code
+            FROM blood_graph_chat_operations o JOIN blood_graph_chat_messages m ON m.seq=o.message_seq
+            WHERE o.operation_id=?1", [bsqlite.OwnedVal.text(operation)]) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            let status = ctx_text_cell(rows, 0u64, 3u64) ?? fail .Unavailable
+            let error = ctx_opt_text_cell(rows, 0u64, 4u64) ?? fail .Unavailable
+            let value = ContextTranscriptWorker {
+                role: "worker",
+                attempt_id: ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                user: .Some(ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable),
+                assistant: ctx_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+                state: .Some(status.clone()),
+                dispatch: if status == "replied" { "dispatched" } else { "unknown" },
+                reaped: status == "replied",
+                error,
+            }
+            return ctx_value_of(value)
+        }
+    }
+    if ctx_table(mut db, "worker_runs") && ctx_table(mut db, "worker_chat_messages") {
+        let rows = db.query_params(
+            "SELECT w.attempt_id,m.text,w.output,m.status,w.dispatch,w.reaped,w.error_code
+             FROM worker_runs w LEFT JOIN worker_chat_messages m ON m.operation_id=w.operation_id
+             WHERE w.operation_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            let reaped = (ctx_i64_cell(rows, 0u64, 5u64) ?? 0i64) != 0i64
+            let value = ContextTranscriptWorker {
+                role: "worker".clone(),
+                attempt_id: ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                user: ctx_opt_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+                assistant: ctx_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+                state: ctx_opt_text_cell(rows, 0u64, 3u64) ?? fail .Unavailable,
+                dispatch: ctx_text_cell(rows, 0u64, 4u64) ?? fail .Unavailable,
+                reaped: reaped,
+                error: ctx_opt_text_cell(rows, 0u64, 6u64) ?? fail .Unavailable,
+            }
+            return ctx_value_of(value)
+        }
+    }
+    if ctx_table(mut db, "verify_runs") {
+        let all_tables = ctx_table(mut db, "verify_chat_attempts")
+            && ctx_table(mut db, "verify_chat_messages");
+        if all_tables {
+            let rows = db.query_params(
+                "SELECT m.text,v.partial_text,v.state,v.dispatch,v.error_code
+                 FROM verify_runs v LEFT JOIN verify_chat_attempts a ON a.run_id=v.run_id
+                 LEFT JOIN verify_chat_messages m ON m.ordinal=a.ordinal
+                 WHERE v.run_id=?1 LIMIT 1",
+                [bsqlite.OwnedVal.text(operation.clone())],
+            ) catch { _ => fail .Unavailable }
+            if !rows.is_empty() {
+                let value = ContextTranscriptVerify {
+                    role: "verify".clone(),
+                    user: ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                    assistant: ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+                    state: ctx_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+                    dispatch: ctx_opt_text_cell(rows, 0u64, 3u64) ?? fail .Unavailable,
+                    error: ctx_opt_text_cell(rows, 0u64, 4u64) ?? fail .Unavailable,
+                }
+                return ctx_value_of(value)
+            }
+        } else {
+            let rows = db.query_params(
+                "SELECT v.partial_text,v.state,v.dispatch,v.error_code
+                 FROM verify_runs v WHERE v.run_id=?1 LIMIT 1",
+                [bsqlite.OwnedVal.text(operation.clone())],
+            ) catch { _ => fail .Unavailable }
+            if !rows.is_empty() {
+                let value = ContextTranscriptVerify {
+                    role: "verify".clone(),
+                    user: .None,
+                    assistant: ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable,
+                    state: ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+                    dispatch: ctx_opt_text_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+                    error: ctx_opt_text_cell(rows, 0u64, 3u64) ?? fail .Unavailable,
+                }
+                return ctx_value_of(value)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ctx_prepared_input(
+    mut db: bsqlite.Database, operation: str,
+) -> Option<ContextPreparedInput> needs { std.sys.Fs } fails { ContextError } {
+    if !ctx_table(mut db, "conversation_context_inputs") { return .None }
+    let rows = db.query_params(
+        "SELECT ordinal,purpose,captured_ms,selection,effective_model,instructions,input,usage
+         FROM conversation_context_inputs WHERE operation_id=?1
+         ORDER BY ordinal DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(operation)],
+    ) catch { _ => fail .Unavailable }
+    if rows.is_empty() { return .None }
+    let ordinal = ctx_i64_cell(rows, 0u64, 0u64) ?? fail .Unavailable
+    let selection = ctx_json_required(rows, 0u64, 3u64) ?? fail .Unavailable
+    let adapter_input = ctx_json_or_null(rows, 0u64, 6u64) ?? fail .Unavailable
+    let usage = ctx_json_or_null(rows, 0u64, 7u64) ?? fail .Unavailable
+    let delivery: Option<str> = .None
+    let refresh: Option<str> = .None
+    let transition: Option<str> = .None
+    if ctx_table(mut db, "conversation_context_delivery") {
+        let found = db.query_params(
+            "SELECT instruction_delivery,instruction_refresh_reason,session_transition
+             FROM conversation_context_delivery WHERE input_ordinal=?1",
+            [bsqlite.OwnedVal.Int(ordinal)],
+        ) catch { _ => fail .Unavailable }
+        if !found.is_empty() {
+            delivery = ctx_opt_text_cell(found, 0u64, 0u64) ?? fail .Unavailable
+            refresh = ctx_opt_text_cell(found, 0u64, 1u64) ?? fail .Unavailable
+            transition = ctx_opt_text_cell(found, 0u64, 2u64) ?? fail .Unavailable
+        }
+    }
+    .Some(ContextPreparedInput {
+        purpose: ctx_text_cell(rows, 0u64, 1u64) ?? fail .Unavailable,
+        captured_ms: ctx_i64_cell(rows, 0u64, 2u64) ?? fail .Unavailable,
+        selection: selection,
+        effective_model: ctx_opt_text_cell(rows, 0u64, 4u64) ?? fail .Unavailable,
+        host_instructions: ctx_opt_text_cell(rows, 0u64, 5u64) ?? fail .Unavailable,
+        adapter_input: adapter_input,
+        usage: usage,
+        instruction_delivery: delivery,
+        instruction_refresh_reason: refresh,
+        session_transition: transition,
+    })
+}
+
+priv fn ctx_tools(
+    mut db: bsqlite.Database, operation: str, after: i64,
+) -> (Vec<ContextTool>, Option<i64>) needs { std.sys.Fs } fails { ContextError } {
+    let out: Vec<ContextTool> = []
+    if !ctx_table(mut db, "conversation_context_inputs")
+        || !ctx_table(mut db, "conversation_context_tools")
+    {
+        return (out, .None)
+    }
+    let rows = db.query_params(
+        "SELECT t.ordinal,t.tool,t.started_ms,t.ended_ms,t.status,t.arguments,t.result
+         FROM conversation_context_inputs i
+         JOIN conversation_context_tools t ON t.input_ordinal=i.ordinal
+         WHERE i.operation_id=?1 AND t.ordinal>?2 ORDER BY t.ordinal LIMIT 17",
+        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.Int(after)],
+    ) catch { _ => fail .Unavailable }
+    let keep = if rows.len() > 16u64 { 16u64 } else { rows.len() }
+    for index in 0..keep {
+        out.push(ContextTool {
+            id: ctx_i64_cell(rows, index, 0u64) ?? fail .Unavailable,
+            name: ctx_text_cell(rows, index, 1u64) ?? fail .Unavailable,
+            started_ms: ctx_i64_cell(rows, index, 2u64) ?? fail .Unavailable,
+            ended_ms: ctx_opt_i64_cell(rows, index, 3u64) ?? fail .Unavailable,
+            status: ctx_text_cell(rows, index, 4u64) ?? fail .Unavailable,
+            arguments: ctx_json_or_null(rows, index, 5u64) ?? fail .Unavailable,
+            result: ctx_json_or_null(rows, index, 6u64) ?? fail .Unavailable,
+        })
+    }
+    let next: Option<i64> = if rows.len() > 16u64 && keep > 0u64 {
+        .Some(out[keep - 1u64].id)
+    } else {
+        .None
+    }
+    (out, next)
+}
+
+priv fn ctx_worker_activity(
+    mut db: bsqlite.Database, operation: str,
+) -> Option<ContextWorkerActivity> needs { std.sys.Fs } fails { ContextError } {
+    if !ctx_table(mut db, "worker_activity_runs") { return .None }
+    let rows = db.query_params(
+        "SELECT started_ms,ended_ms FROM worker_activity_runs WHERE operation_id=?1",
+        [bsqlite.OwnedVal.text(operation.clone())],
+    ) catch { _ => fail .Unavailable }
+    if rows.is_empty() { return .None }
+    let started = ctx_i64_cell(rows, 0u64, 0u64) ?? fail .Unavailable
+    let ended = ctx_opt_i64_cell(rows, 0u64, 1u64) ?? fail .Unavailable
+    let tools: Vec<ContextActivityTool> = []
+    if ctx_table(mut db, "worker_activity_tools") {
+        let found = db.query_params(
+            "SELECT ordinal,kind,path,status FROM worker_activity_tools
+             WHERE operation_id=?1 ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(operation)],
+        ) catch { _ => fail .Unavailable }
+        for index in 0..found.len() {
+            tools.push(ContextActivityTool {
+                id: ctx_i64_cell(found, index, 0u64) ?? fail .Unavailable,
+                kind: ctx_text_cell(found, index, 1u64) ?? fail .Unavailable,
+                path: ctx_opt_text_cell(found, index, 2u64) ?? fail .Unavailable,
+                status: ctx_text_cell(found, index, 3u64) ?? fail .Unavailable,
+            })
+        }
+    }
+    .Some(ContextWorkerActivity {
+        started_ms: started,
+        ended_ms: ended,
+        tools: tools,
+    })
+}
+
+priv fn ctx_read_context(
+    mut db: bsqlite.Database, operation: str, after: i64,
+) -> Option<ContextReply> needs { std.sys.Fs } fails { ContextError } {
+    let transcript = ctx_transcript(mut db, operation.clone())?
+    let input = ctx_prepared_input(mut db, operation.clone())?
+    if transcript is .None && input is .None { return .None }
+    let (tools, next) = ctx_tools(mut db, operation.clone(), after)?
+    let activity = ctx_worker_activity(mut db, operation.clone())?
+    .Some(ContextReply {
+        operation_id: operation.clone(),
+        transcript: transcript,
+        prepared_input: input,
+        sakti_tool_calls: tools,
+        next_after_tool: next,
+        worker_activity: activity,
+    })
+}
+
+// --- Raw adapter evidence ---------------------------------------------------
+
+priv fn ctx_known_runtime(
+    mut db: bsqlite.Database, operation: str,
+) -> Option<Option<str>> needs { std.sys.Fs } fails { ContextError } {
+    if ctx_table(mut db, "conversation_context_inputs") {
+        let rows = db.query_params(
+            "SELECT json_extract(selection,'$.agent_id') FROM conversation_context_inputs
+             WHERE operation_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "worker_runs")
+        && ctx_table(mut db, "worker_operation_models")
+        && ctx_table(mut db, "worker_control")
+    {
+        let rows = db.query_params(
+            "SELECT json_extract(coalesce(m.selection,k.selection_json),'$.configuration.agent_id')
+             FROM worker_runs w LEFT JOIN worker_operation_models m USING(operation_id)
+             LEFT JOIN worker_control k ON k.attempt_id=w.attempt_id
+             WHERE w.operation_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "specify_turns") {
+        let rows = db.query_params(
+            "SELECT json_extract(selection,'$.configuration.agent_id') FROM specify_turns
+             WHERE turn_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "mission_attempts") && ctx_table(mut db, "mission_approvals") {
+        let rows = db.query_params(
+            "SELECT json_extract(a.selection_json,'$.configuration.agent_id')
+             FROM mission_attempts m JOIN mission_approvals a USING(mission_id)
+             WHERE m.attempt_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "plan_turns") && ctx_table(mut db, "plan_answer_selections") {
+        let rows = db.query_params(
+            "SELECT json_extract(s.selection_json,'$.configuration.agent_id')
+             FROM plan_turns p LEFT JOIN plan_answer_selections s USING(request_id)
+             WHERE p.request_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "captain_attempts") && ctx_table(mut db, "plan_answer_selections") {
+        let rows = db.query_params(
+            "SELECT json_extract(s.selection_json,'$.configuration.agent_id')
+             FROM captain_attempts c LEFT JOIN plan_answer_selections s ON s.request_id=c.logical_id
+             WHERE c.attempt_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "verify_runs")
+        && ctx_table(mut db, "verify_native_attempts")
+        && ctx_table(mut db, "verify_chat_attempts")
+        && ctx_table(mut db, "verify_chat_messages")
+    {
+        let rows = db.query_params(
+            "SELECT coalesce(json_extract(n.selection,'$.configuration.agent_id'),
+                    json_extract(m.selection_json,'$.configuration.agent_id'))
+             FROM verify_runs v LEFT JOIN verify_native_attempts n USING(run_id)
+             LEFT JOIN verify_chat_attempts a USING(run_id)
+             LEFT JOIN verify_chat_messages m ON m.ordinal=a.ordinal
+             WHERE v.run_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "subagent_attempts") && ctx_table(mut db, "subagent_assignments") {
+        let rows = db.query_params(
+            "SELECT json_extract(s.selection_json,'$.configuration.agent_id')
+             FROM subagent_attempts a JOIN subagent_assignments s USING(child_id)
+             WHERE a.attempt_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "assessment_attempts") && ctx_table(mut db, "assessment_sessions") {
+        let rows = db.query_params(
+            "SELECT json_extract(s.selection,'$.configuration.agent_id')
+             FROM assessment_attempts a JOIN assessment_sessions s ON s.id=a.session
+             WHERE a.id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+    }
+    if ctx_table(mut db, "project_onboarding") {
+        let rows = db.query_params(
+            "SELECT json_extract(h.value,'$.selection.configuration.agent_id')
+             FROM project_onboarding o, json_each(o.document,'$.history') h
+             WHERE json_extract(h.value,'$.turn_id')=?1
+                OR EXISTS(SELECT 1 FROM json_each(h.value,'$.continuation_ids') ids
+                          WHERE ids.value=?1)
+             LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(operation.clone()),
+                bsqlite.OwnedVal.text(operation.clone()),
+            ],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            return .Some(ctx_opt_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable)
+        }
+        let attempts = db.query_params(
+            "SELECT NULL FROM project_onboarding
+             WHERE json_extract(document,'$.attempt')=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(operation)],
+        ) catch { _ => fail .Unavailable }
+        if !attempts.is_empty() {
+            return .Some(.None)
+        }
+    }
+    .None
+}
+
+priv fn ctx_read_raw(
+    mut db: bsqlite.Database, operation: str, after: i64,
+) -> Option<ContextRawReply> needs { std.sys.Fs } fails { ContextError } {
+    let recorded = ctx_table(mut db, "context_raw_operations")
+        && ctx_table(mut db, "context_raw_events")
+    if recorded {
+        let rows = db.query_params(
+            "SELECT runtime FROM context_raw_operations WHERE operation_id=?1",
+            [bsqlite.OwnedVal.text(operation.clone())],
+        ) catch { _ => fail .Unavailable }
+        if !rows.is_empty() {
+            let runtime = ctx_text_cell(rows, 0u64, 0u64) ?? fail .Unavailable
+            let events = db.query_params(
+                "SELECT seq,event FROM context_raw_events
+                 WHERE operation_id=?1 AND seq>?2 ORDER BY seq LIMIT 33",
+                [
+                    bsqlite.OwnedVal.text(operation.clone()),
+                    bsqlite.OwnedVal.Int(after),
+                ],
+            ) catch { _ => fail .Unavailable }
+            let keep = if events.len() > 32u64 { 32u64 } else { events.len() }
+            let out: Vec<std.json.Value> = []
+            let last_seq: Option<i64> = .None
+            for index in 0..keep {
+                let raw = ctx_text_cell(events, index, 1u64) ?? fail .Unavailable
+                let value = std.json.decode<std.json.Value>(raw) ?? fail .Unavailable
+                out.push(value)
+                if index + 1u64 == keep {
+                    last_seq = ctx_i64_cell(events, index, 0u64)
+                }
+            }
+            let next: Option<i64> = if events.len() > 32u64 { last_seq } else { .None }
+            return .Some(ContextRawReply {
+                operation_id: operation.clone(),
+                runtime: .Some(runtime),
+                capture_status: "recorded".clone(),
+                events: out,
+                next_after: next,
+            })
+        }
+    }
+    let .Some(known) = ctx_known_runtime(mut db, operation.clone())? else { return .None }
+    let runtime: Option<str> = match known.clone() {
+        .Some(name) => if name == "pi" || name == "codex" || name == "mistral-vibe" {
+            .Some(name)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    let status = match known {
+        .Some(_) => if runtime is .None { "unsupported".clone() } else { "not_recorded".clone() },
+        .None => "not_recorded".clone(),
+    }
+    .Some(ContextRawReply {
+        operation_id: operation.clone(),
+        runtime: runtime,
+        capture_status: status,
+        events: [],
+        next_after: .None,
+    })
+}
+
+priv fn ctx_read_worker_operations(
+    mut db: bsqlite.Database, attempt: str, after: u32,
+) -> Option<ContextWorkerOperationsReply> needs { std.sys.Fs } fails { ContextError } {
+    if ctx_table(mut db, "blood_graph_chat_operations") {
+        let registered = db.query_params("SELECT 1 FROM blood_graph_chat WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(attempt)]) catch { _ => fail .Unavailable }
+        if !registered.is_empty() {
+            let rows = db.query_params(
+                "SELECT o.operation_id,m.reply_generation FROM blood_graph_chat_operations o
+                 JOIN blood_graph_chat_messages m ON m.seq=o.message_seq
+                 WHERE m.attempt_id=?1 AND m.reply_generation>?2 ORDER BY m.reply_generation LIMIT 65",
+                [bsqlite.OwnedVal.text(attempt), bsqlite.OwnedVal.Int(after.to_i64())],
+            ) catch { _ => fail .Unavailable }
+            return .Some(ctx_worker_operations_page(rows)?)
+        }
+    }
+    if !ctx_table(mut db, "lifecycle_worker_attempts") { return .None }
+    let exists = db.query_params(
+        "SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=?1 LIMIT 1",
+        [bsqlite.OwnedVal.text(attempt.clone())],
+    ) catch { _ => fail .Unavailable }
+    if exists.is_empty() { return .None }
+    if !ctx_table(mut db, "worker_runs") {
+        return .Some(ContextWorkerOperationsReply {
+            operations: [],
+            next_after_generation: .None,
+        })
+    }
+    let rows = db.query_params(
+        "SELECT operation_id,generation FROM worker_runs
+         WHERE attempt_id=?1 AND generation>?2 ORDER BY generation LIMIT 65",
+        [
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.Int(after.to_i64()),
+        ],
+    ) catch { _ => fail .Unavailable }
+    .Some(ctx_worker_operations_page(rows)?)
+}
+
+priv fn ctx_worker_operations_page(rows: bsqlite.RowSet) -> ContextWorkerOperationsReply fails { ContextError } {
+    let keep = if rows.len() > 64u64 { 64u64 } else { rows.len() }
+    let out: Vec<ContextWorkerOperation> = []
+    for index in 0..keep {
+        let generation = ctx_i64_cell(rows, index, 1u64) ?? fail .Unavailable
+        if generation <= 0i64 || generation > 4294967295i64 { fail .Unavailable }
+        out.push(ContextWorkerOperation {
+            operation_id: ctx_text_cell(rows, index, 0u64) ?? fail .Unavailable,
+            generation: generation,
+        })
+    }
+    let next: Option<i64> = if rows.len() > 64u64 && keep > 0u64 {
+        .Some(out[keep - 1u64].generation)
+    } else {
+        .None
+    }
+    ContextWorkerOperationsReply {
+        operations: out,
+        next_after_generation: next,
+    }
+}
+
+priv fn ctx_handle(
+    route: IrohRoute, query: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let db_path = ctx_db_path() ?? return .Some(iroh_error(503, "context_unavailable"))
+    let db = ctx_open(db_path) catch {
+        error => return .Some(ctx_reply_error(error)),
+    }
+    defer bsqlite.Database.close(move db)
+    let parts = route.path.split("/")
+    let workers = parts.len() == 5u64 && parts[3] == "workers"
+    let raw = parts.len() == 5u64 && parts[4] == "raw" && !workers
+    let operation = parts.len() == 4u64
+    if !operation && !raw && !workers { return .None }
+    if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+    if operation || raw {
+        let .Some(id) = ctx_uuid(parts[3]) else {
+            return .Some(iroh_error(400, "invalid_operation_id"))
+        }
+        if raw {
+            let after = ctx_parse_raw_after(query) catch {
+                error => return .Some(ctx_reply_error(error)),
+            }
+            return match try ctx_read_raw(mut db, id.clone(), after) {
+                .Ok(.Some(found)) => .Some(iroh_reply(200, found)),
+                .Ok(.None) => .Some(iroh_error(404, "unknown_operation")),
+                .Err(error) => .Some(ctx_reply_error(error)),
+            }
+        }
+        let after = ctx_parse_after_tool(query) catch {
+            error => return .Some(ctx_reply_error(error)),
+        }
+        return match try ctx_read_context(mut db, id.clone(), after) {
+            .Ok(.Some(found)) => .Some(iroh_reply(200, found)),
+            .Ok(.None) => .Some(iroh_error(404, "unknown_operation")),
+            .Err(error) => .Some(ctx_reply_error(error)),
+        }
+    }
+    let .Some(attempt) = ctx_uuid(parts[4]) else {
+        return .Some(iroh_error(400, "invalid_attempt_id"))
+    }
+    let after = ctx_parse_after_generation(query) catch {
+        error => return .Some(ctx_reply_error(error)),
+    }
+    match try ctx_read_worker_operations(mut db, attempt.clone(), after) {
+        .Ok(.Some(found)) => .Some(iroh_reply(200, found)),
+        .Ok(.None) => .Some(iroh_error(404, "unknown_attempt")),
+        .Err(error) => .Some(ctx_reply_error(error)),
+    }
+}
+
+/// Route the three read-only conversation context endpoints. Returns `.None`
+/// for unowned paths so the shared dispatcher can continue.
+pub fn conversation_context_route(
+    method: str, path: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let parts = path.split("?")
+    if parts.len() < 4u64 || parts[1] != "v1" || parts[2] != "conversation-context" {
+        return .None
+    }
+    let (base, query) = ctx_query_parts(path)
+    let route = IrohRoute { method: method.clone(), path: base }
+    ctx_handle(route, query)
+}
+
+/// Focused route seam taking the raw method and path.
+pub fn conversation_context_wire(
+    method: str, path: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    conversation_context_route(method, path)
+}

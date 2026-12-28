@@ -17,6 +17,21 @@ pub layer DurableRuntime(program: str, path: str, kind: OverflowScope): Runtime 
     }
 }
 
+pub layer ContextToolDispatcher(path: str, operation: str): ToolDispatcher needs {
+    ToolDispatcher, std.sys.Fs, std.sys.Clock,
+} {
+    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply {
+        let entry = host_blood.conversations.start_context_tool(
+            path, operation, call.name, call.args_json,
+        )
+        let reply = ToolDispatcher.invoke(scope, call)
+        if entry is .Some(ordinal) {
+            host_blood.conversations.finish_context_tool(path, ordinal, reply.ok, reply.result_json)
+        }
+        reply
+    }
+}
+
 /// Admit before starting the helper. The run and its store changes settle
 /// together, after the Host has checked that the turn is still current.
 pub fn execute_durable(
@@ -41,7 +56,10 @@ pub fn execute_durable(
     let _ = admit_durable_run(path, owner, script.code, started_ms) ?? fail .Unavailable
     let state = try {
         let snapshot = load_conversation_store(path, kind, owner.conversation_id) ?? fail RuntimeError.Unavailable
-        execute_process_with_store(program, script, snapshot, kind)?
+        let operation = script.context_operation_id.clone() ?? scope.attempt_id.clone()
+        provide { ContextToolDispatcher(path.clone(), operation) } {
+            execute_process_with_store(program, script, snapshot, kind)?
+        }
     } catch {
         error => {
             finish_durable_error(path, owner, error, started_ms)?
@@ -97,8 +115,13 @@ priv fn publish_durable_outcome(
     let preview = durable_preview(state.outcome.result_json)
     let finish = DurableRunFinish {
         status,
+        console_output: match state.outcome.console_output {
+            .Some(text) => .Some(durable_preview(text)),
+            .None => .None,
+        },
         return_preview: if state.outcome.ok { .Some(preview.clone()) } else { .None },
         error_message: if state.outcome.ok { .None } else { .Some(preview) },
+        error_line: state.outcome.error_line,
         ended_ms,
     }
     if state.outcome.ok && state.status is .Completed {

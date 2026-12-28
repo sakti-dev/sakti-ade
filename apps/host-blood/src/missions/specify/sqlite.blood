@@ -156,13 +156,15 @@ priv struct StartStrings {
     pub text: str,
     pub selection_json: str,
     pub requested_json: Option<str> = .None,
+    pub graph_build: Option<str> = .None,
+    pub rework_build: Option<str> = .None,
 }
 
 priv struct AppendDelta {
     pub delta: str,
 }
 
-priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartStrings, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartStrings, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let turn_id = strings.turn_id
     let text = strings.text
     let selection_json = strings.selection_json
@@ -173,7 +175,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
         fail StoreError.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptOutcome {
         let conversation_id = mission_conversation(mut tx, mission_id.clone())?
@@ -202,6 +204,18 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
         }
         if gate.current != revision_at_submit {
             fail StoreError.StaleRevision
+        }
+        if strings.graph_build is .Some(build) {
+            if gate.build != .Some(build.clone()) {
+                fail StoreError.StaleRevision
+            }
+            begin_graph_kickoff(mut tx, mission_id, build, turn_id)?
+        }
+        if strings.rework_build is .Some(build) {
+            if gate.build != .Some(build.clone()) {
+                fail StoreError.StaleRevision
+            }
+            begin_leader_rework(mut tx, mission_id, build, turn_id)?
         }
         let _ = tx.exec_params(
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
@@ -232,13 +246,38 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
                 [bsqlite.OwnedVal.text(turn_id.clone()), bsqlite.OwnedVal.text(build_id)],
             )?
         }
+        let adjustments = tx.query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'",
+        )?
+        if !adjustments.is_empty() {
+            let _ = tx.exec_params(
+                "INSERT INTO leader_adjustment_messages
+                 SELECT ?1,b.mission_id,a.conversation_id,?2,b.build_id,b.revision,
+                        l.phase,l.round,l.version,l.review_id
+                   FROM mission_approvals a JOIN build_authorizations b USING(mission_id)
+                   JOIN mission_delivery_gate g USING(build_id,mission_id)
+                   JOIN lifecycle_state l USING(build_id)
+                  WHERE a.mission_id=?3 AND a.conversation_id=?4 AND b.revision=?5
+                    AND b.state='ready' AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+                    AND l.resume_required=0 AND l.blocker IS NULL
+                    AND ((l.phase='build' AND l.review_id IS NULL)
+                         OR (l.phase IN ('verify','in_review') AND l.review_id IS NOT NULL))",
+                [
+                    bsqlite.OwnedVal.text(turn_id.clone()),
+                    bsqlite.OwnedVal.text(request_id.clone()),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.text(conversation_id.clone()),
+                    bsqlite.OwnedVal.Int(revision_at_submit.to_i64()),
+                ],
+            )?
+        }
         append_activity(mut tx, conversation_id, turn_id.clone(), ts_ms, host_blood.conversations.Event.TurnStarted)?
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.Unavailable }
         AcceptOutcome { turn: turn, replayed: false }
     })?
 }
 
-priv fn replay_start(mut db: bsqlite.Database, mission_id: str, request_id: str, prompt: str, requested: Option<str>, effective: str) -> Option<TurnRecord> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn replay_start(mut db: bsqlite.Database, mission_id: str, request_id: str, prompt: str, requested: Option<str>, effective: str) -> Option<TurnRecord> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT t.turn_id,t.prompt,t.selection,t.mission_id,o.payload
          FROM specify_turns t JOIN specify_operations o ON o.request_id=t.request_id
@@ -249,7 +288,11 @@ priv fn replay_start(mut db: bsqlite.Database, mission_id: str, request_id: str,
     if text_cell(rows, 0, 1)? != prompt || text_cell(rows, 0, 3)? != mission_id {
         fail StoreError.RequestIdConflict
     }
-    let payload = text_cell(rows, 0, 4)?
+    let saved_payload = text_cell(rows, 0, 4)?
+    let payload = match try std.json.decode<LaunchedSpecifyOperation>(saved_payload) {
+        .Ok(saved) => saved.blood_request_before_launch.clone().unwrap_or(saved_payload),
+        .Err(_) => saved_payload.clone(),
+    }
     let matches = if requested is .Some(intent) {
         payload == intent || (payload == prompt && text_cell(rows, 0, 2)? == effective)
     } else {
@@ -257,6 +300,11 @@ priv fn replay_start(mut db: bsqlite.Database, mission_id: str, request_id: str,
     }
     if !matches { fail StoreError.RequestIdConflict }
     read_turn(mut db, mission_id, text_cell(rows, 0, 0)?)?
+}
+
+@derive(std.Json)
+priv struct LaunchedSpecifyOperation {
+    pub blood_request_before_launch: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -364,9 +412,9 @@ priv fn leader_attempt_sync_terminal(
     )?
 }
 
-priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> TurnRecord {
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
@@ -384,15 +432,18 @@ priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord need
             fail StoreError.StaleAttempt
         }
         leader_attempt_sync_claim(mut tx, mission_id.clone(), turn_id.clone())?
+        rework_sync_claim(mut tx, turn_id.clone())?
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
         turn
     })?
 }
 
-priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDelta, ts_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDelta, ts_ms: u64) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, StoreError } {
     let delta = append.delta
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
@@ -420,9 +471,11 @@ priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDel
 
 // --- Finishing and recovery -------------------------------------------------
 
-priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Terminal, ts_ms: u64) -> TurnRecord needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bsqlite.Error, StoreError } {
+priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Terminal, ts_ms: u64) -> TurnRecord needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+} fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> TurnRecord {
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
@@ -435,6 +488,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
         }
         if wanted is .Completed {
             promote_proposal(mut tx, path.clone(), mission_id, turn)?
+            publish_orchestration(mut tx, mission_id, turn)?
         } else {
             discard_pending(mut tx, turn_id.clone())?
         }
@@ -452,6 +506,8 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
         if updated != 1 {
             fail StoreError.StaleAttempt
         }
+        settle_leader_launch(mut tx, turn_id, wanted == .Completed, wanted == .Interrupted)?
+        settle_leader_rework(mut tx, turn_id, wanted == .Completed, wanted == .Interrupted, error.clone(), ts_ms)?
         let conversation_id = mission_conversation(mut tx, mission_id.clone())?
         append_activity(
             mut tx,
@@ -466,6 +522,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
                 },
             },
         )?
+        let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
         leader_attempt_sync_terminal(
             mut tx,
             mission_id.clone(),
@@ -474,14 +531,13 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
             error,
             turn.assistant_text.clone(),
         )?
-        let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
         turn
     })?
 }
 
-priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
         let rows = tx.query(
@@ -500,6 +556,8 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
             if updated == 1 {
                 count += 1
                 discard_pending(mut tx, turn_id.clone())?
+                settle_leader_launch(mut tx, turn_id, false, true)?
+                settle_leader_rework(mut tx, turn_id, false, true, .Some("host_interrupted"), ts_ms)?
                 leader_attempt_sync_terminal(
                     mut tx,
                     mission_id.clone(),
@@ -590,9 +648,9 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
 
 // --- Proposal staging, review, confirmation ---------------------------------
 
-priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Proposal, _ts_ms: u64) -> Review needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Proposal, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Review {
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
@@ -639,9 +697,9 @@ priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Propos
     })?
 }
 
-priv fn store_review(path: str, mission_id: str) -> Option<Review> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_review(path: str, mission_id: str) -> Option<Review> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> Option<Review> {
         let _ = mission_conversation(mut tx, mission_id.clone())?
@@ -654,12 +712,12 @@ priv fn store_review(path: str, mission_id: str) -> Option<Review> needs { std.s
     })?
 }
 
-priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64, _ts_ms: u64) -> Review needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     if !valid_uuid(request_id) || revision == 0 {
         fail StoreError.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Review {
         let _ = mission_conversation(mut tx, mission_id.clone())?
@@ -738,7 +796,7 @@ priv struct LeaderMemberProject {
 /// the turn row. An explicit Mission-worktree check captures its bytes from the
 /// Host-approved worktree before the revision is written; an omitted check
 /// inherits the prior saved configuration and bytes.
-priv fn promote_proposal(mut db: bsqlite.Database, path: str, mission_id: str, turn: TurnRecord) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bsqlite.Error, StoreError } {
+priv fn promote_proposal(mut db: bsqlite.Database, path: str, mission_id: str, turn: TurnRecord) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT payload FROM specify_operations
          WHERE request_id=? AND kind='save' AND result_key='pending'",
@@ -869,12 +927,13 @@ priv fn promote_proposal(mut db: bsqlite.Database, path: str, mission_id: str, t
 priv fn discard_pending(mut db: bsqlite.Database, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec_params(
         "DELETE FROM specify_operations WHERE request_id=? AND kind='save' AND result_key='pending'",
-        [bsqlite.OwnedVal.text(turn_id)],
+        [bsqlite.OwnedVal.text(turn_id.clone())],
     )?
+    discard_orchestration(mut db, turn_id)?
 }
 
 /// Read a saved revision projected into the public review contract.
-priv fn review_at(mut db: bsqlite.Database, mission_id: str, revision: u64, approved: Option<u64>) -> Review needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn review_at(mut db: bsqlite.Database, mission_id: str, revision: u64, approved: Option<u64>) -> Review needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
         [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
@@ -906,7 +965,7 @@ priv fn review_at(mut db: bsqlite.Database, mission_id: str, revision: u64, appr
     }
 }
 
-priv fn read_review(mut db: bsqlite.Database, mission_id: str, gate: Gate) -> Option<Review> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn read_review(mut db: bsqlite.Database, mission_id: str, gate: Gate) -> Option<Review> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     if gate.current == 0 {
         return .None
     }
@@ -916,9 +975,9 @@ priv fn read_review(mut db: bsqlite.Database, mission_id: str, gate: Gate) -> Op
 
 // --- Activity ---------------------------------------------------------------
 
-priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> ActivityPage {
         let conversation_id = mission_conversation(mut tx, mission_id.clone())?
@@ -953,7 +1012,7 @@ priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u
 
 /// Append one envelope at the next sequence number inside the caller's
 /// transaction, so a committed turn and its activity share one commit.
-priv fn append_activity(mut db: bsqlite.Database, conversation_id: str, turn_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn append_activity(mut db: bsqlite.Database, conversation_id: str, turn_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let seq = journal_head(mut db, conversation_id)? + 1
     let envelope = JournalEnvelope {
         seq: seq,
@@ -977,7 +1036,7 @@ priv fn append_activity(mut db: bsqlite.Database, conversation_id: str, turn_id:
     )?
 }
 
-priv fn journal_head(mut db: bsqlite.Database, conversation_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn journal_head(mut db: bsqlite.Database, conversation_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT COALESCE(max(last_seq),0) FROM chat_stream_events WHERE scope=? AND conversation=?",
         [bsqlite.OwnedVal.text(SPECIFY_SCOPE), bsqlite.OwnedVal.text(conversation_id)],
@@ -996,7 +1055,7 @@ priv struct Gate {
     pub build: Option<str> = .None,
 }
 
-priv fn mission_conversation(mut db: bsqlite.Database, mission_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn mission_conversation(mut db: bsqlite.Database, mission_id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT conversation_id FROM mission_approvals WHERE mission_id=?",
         [bsqlite.OwnedVal.text(mission_id)],
@@ -1007,7 +1066,7 @@ priv fn mission_conversation(mut db: bsqlite.Database, mission_id: str) -> str n
     text_cell(rows, 0, 0)?
 }
 
-priv fn mission_members(mut db: bsqlite.Database, mission_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn mission_members(mut db: bsqlite.Database, mission_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
         [bsqlite.OwnedVal.text(mission_id)],
@@ -1019,7 +1078,7 @@ priv fn mission_members(mut db: bsqlite.Database, mission_id: str) -> Vec<str> n
     members
 }
 
-priv fn read_gate(mut db: bsqlite.Database, mission_id: str) -> Gate needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn read_gate(mut db: bsqlite.Database, mission_id: str) -> Gate needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
         [bsqlite.OwnedVal.text(mission_id)],
@@ -1034,7 +1093,7 @@ priv fn read_gate(mut db: bsqlite.Database, mission_id: str) -> Gate needs { std
     }
 }
 
-priv fn read_turn(mut db: bsqlite.Database, mission_id: str, turn_id: str) -> Option<TurnRecord> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn read_turn(mut db: bsqlite.Database, mission_id: str, turn_id: str) -> Option<TurnRecord> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT turn_id,request_id,prompt,reply,state,error,revision_at_submit
          FROM specify_turns WHERE mission_id=? AND turn_id=?",
@@ -1102,7 +1161,7 @@ priv fn terminal_matches(turn: TurnRecord, terminal: Terminal) -> bool {
 
 // --- Cells ------------------------------------------------------------------
 
-priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { StoreError } {
+priv fn store_require_existing(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let exists = match try std.sys.Fs.exists(path) {
         .Ok(value) => value,
         .Err(_) => fail StoreError.Unavailable,
@@ -1157,8 +1216,8 @@ pub struct QueuedJob {
     pub selection: host_blood.agents.Selection,
 }
 
-pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs } fails { StoreError } {
-    let db = bsqlite.Database.open(path) ?? fail StoreError.Unavailable
+pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     let rows = db.query("SELECT mission_id, turn_id, selection FROM specify_turns WHERE state='queued' ORDER BY seq LIMIT 1") ?? fail StoreError.Unavailable
     if rows.is_empty() { return .None }
@@ -1166,16 +1225,16 @@ pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs } fails { Sto
     .Some(QueuedJob { mission_id: text_cell(rows, 0, 0)?, turn_id: text_cell(rows, 0, 1)?, selection })
 }
 
-pub fn single_project(path: str, mission_id: str) -> str needs { std.sys.Fs } fails { StoreError } {
-    let db = bsqlite.Database.open(path) ?? fail StoreError.Unavailable
+pub fn single_project(path: str, mission_id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     let members = mission_members(mut db, mission_id) ?? fail StoreError.Unavailable
     if members.len() != 1 { fail .WrongPhase }
     members[0].clone()
 }
 
-pub fn poll_activity(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) ?? return .Unavailable
+pub fn poll_activity(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_bsqlite_retry(path, false) ?? return .Unavailable
     defer bsqlite.Database.close(move db)
     let conversation = mission_conversation(mut db, mission_id) ?? return .InvalidSubscription
     let head = journal_head(mut db, conversation) ?? return .Unavailable

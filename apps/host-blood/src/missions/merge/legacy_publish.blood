@@ -1,0 +1,311 @@
+namespace host_blood.missions.merge
+
+@derive(Eq)
+pub struct LegacyMergeEffect {
+    pub project_id: str,
+    pub candidate: str,
+    pub checked_out: bool,
+}
+
+pub enum LegacyMergeEnd {
+    Await,
+    Done,
+    Stale(str),
+    Attention(str),
+    Uncertain(str),
+    Conflict(host_blood.missions.MergeConflict),
+}
+
+pub fn legacy_merge_owns_approval(
+    path: str, mission: str, request: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let installed = db.query("SELECT 1 FROM sqlite_schema WHERE name='mission_merge_operations' AND type='table'") ?? fail .Unavailable
+    if installed.is_empty() { return false }
+    let rows = db.query_params(
+        "SELECT 1 FROM mission_merge_operations WHERE mission_id=?1 AND request_id=?2
+         UNION ALL
+         SELECT 1 FROM mission_delivery_gate g JOIN lifecycle_state s USING(build_id)
+         WHERE g.mission_id=?1 LIMIT 1",
+        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(request)],
+    ) ?? fail .Unavailable
+    !rows.is_empty()
+}
+
+/// Claim a new Merge approval over the exact passing legacy Review. A
+/// resolved conflict still needs a new approval, independent of the repair.
+pub fn approve_legacy_merge(
+    path: str, mission: str, request: Request,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
+    if !maj_uuid(mission) || !maj_uuid(request.request_id) || !maj_uuid(request.review_id) { fail .InvalidRequest }
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let mission_rows = tx.query_params("SELECT 1 FROM mission_approvals WHERE mission_id=?1",
+            [bsqlite.OwnedVal.text(mission)])?
+        if mission_rows.is_empty() { fail MergeAssessmentJournalError.MissionNotFound }
+        let prior = tx.query_params("SELECT review_id,repair_project FROM mission_merge_operations
+            WHERE mission_id=?1 AND request_id=?2",
+            [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(request.request_id)])?
+        if !prior.is_empty() {
+            if maj_text(prior, 0u64, 0u64) == .Some(request.review_id.clone()) && maj_optional_text(prior, 0u64, 1u64).is_none() { return false }
+            fail MergeAssessmentJournalError.IdempotencyConflict
+        }
+        let reviewed = tx.query_params("SELECT 1 FROM lifecycle_reviews r JOIN build_authorizations b USING(build_id)
+            WHERE b.mission_id=?1 AND r.review_id=?2",
+            [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(request.review_id)])?
+        if reviewed.is_empty() { fail MergeAssessmentJournalError.ReviewNotFound }
+        let current = host_blood.missions.merge_assessment_authority(mut tx, mission, request.review_id, false) catch { error => fail maj_owner_error(error) }
+        let .Some(current) = current else { fail MergeAssessmentJournalError.Stale }
+        let input = current.authority.input
+        let receipts = host_blood.missions.merge_assessment_receipts(mut tx, current.authority) catch { error => fail maj_owner_error(error) }
+        if receipts.is_none() || current.version == 9223372036854775807i64 { fail MergeAssessmentJournalError.Stale }
+        let uncertain = tx.query_params("SELECT EXISTS(SELECT 1 FROM mission_merge_steps s JOIN mission_merge_operations o USING(operation_id)
+            WHERE o.build_id=?1 AND s.state='uncertain')", [bsqlite.OwnedVal.text(input.build.build_id)])?
+        if (maj_int(uncertain, 0u64, 0u64) ?? fail MergeAssessmentJournalError.Unavailable) != 0i64 { fail MergeAssessmentJournalError.Stale }
+        let conflict = legacy_has_conflict(mut tx, input.review_id) catch { _ => fail MergeAssessmentJournalError.Unavailable }
+        if conflict { fail MergeAssessmentJournalError.Stale }
+        let changed = tx.exec_params("UPDATE lifecycle_state SET version=version+1,blocker='merge_active'
+            WHERE build_id=?1 AND round=?2 AND version=?3 AND review_id=?4
+              AND phase='in_review' AND resume_required=0 AND blocker IS NULL",
+            [bsqlite.OwnedVal.text(input.build.build_id), bsqlite.OwnedVal.Int(input.round.to_i64()),
+             bsqlite.OwnedVal.Int(current.version), bsqlite.OwnedVal.text(input.review_id)])?
+        if changed != 1i64 { fail MergeAssessmentJournalError.Stale }
+        let operation = std.Uuid.text(std.Uuid.v4() ?? fail MergeAssessmentJournalError.Unavailable)
+        let _ = tx.exec_params("INSERT INTO mission_merge_operations(
+            operation_id,mission_id,request_id,build_id,review_id,authority,claimed_version,state)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,'queued')",
+            [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(mission),
+             bsqlite.OwnedVal.text(request.request_id), bsqlite.OwnedVal.text(input.build.build_id),
+             bsqlite.OwnedVal.text(input.review_id), bsqlite.OwnedVal.text(std.json.encode(current.authority)),
+             bsqlite.OwnedVal.Int(current.version + 1i64)])?
+        true
+    }) catch {
+        MergeAssessmentJournalError.MissionNotFound => fail .MissionNotFound,
+        MergeAssessmentJournalError.ReviewNotFound => fail .ReviewNotFound,
+        MergeAssessmentJournalError.IdempotencyConflict => fail .IdempotencyConflict,
+        MergeAssessmentJournalError.Stale => fail .Stale,
+        _ => fail .Unavailable,
+    }
+}
+
+priv fn legacy_has_conflict(mut tx: bsqlite.Database, review: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT s.project_id,s.seq FROM mission_merge_steps s
+        JOIN mission_merge_operations o ON s.operation_id=o.operation_id
+        WHERE o.review_id=?1 AND s.state='conflict'",
+        [bsqlite.OwnedVal.text(review)])?
+    for i in 0..rows.len() {
+        let .Some(project) = maj_text(rows, i, 0u64) else { return true }
+        let .Some(seq) = maj_int(rows, i, 1u64) else { return true }
+        let resolved = tx.query_params("SELECT EXISTS(SELECT 1 FROM mission_merge_steps t
+            JOIN mission_merge_operations n ON t.operation_id=n.operation_id
+            WHERE n.review_id=?1 AND t.project_id=?2 AND t.seq>?3
+              AND t.state IN ('accepted','merged'))",
+            [bsqlite.OwnedVal.text(review), bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.Int(seq)])?
+        if maj_int(resolved, 0u64, 0u64) != .Some(1i64) { return true }
+    }
+    false
+}
+
+pub fn park_legacy_merge_publications(path: str) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let installed = db.query("SELECT 1 FROM sqlite_schema WHERE name='mission_merge_operations' AND type='table'") ?? fail .Unavailable
+    if installed.is_empty() { return }
+    let _ = db.exec("UPDATE mission_merge_operations SET state='recovering'
+        WHERE repair_project IS NULL AND state IN ('queued','running')") ?? fail .Unavailable
+}
+
+pub fn claim_legacy_merge(path: str) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    maj_claim(path, 2i64)?
+}
+
+/// A live dispatcher that could not record an effect hands the same
+/// operation back to observation. Recovery may never start a new effect.
+pub fn retry_legacy_merge_observation(
+    path: str, job: MergeAssessmentJob,
+) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("UPDATE mission_merge_operations SET state='recovering'
+        WHERE operation_id=?1 AND repair_project IS NULL AND state='running' AND claimed_version=?2",
+        [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.Int(job.claimed_version)]) catch { _ => fail .Unavailable }
+}
+
+/// Quarantine a stale owner after its authority is revoked. Only its old
+/// gate can be marked uncertain, and the journal stays available for audit.
+pub fn quarantine_legacy_merge(
+    path: str, job: MergeAssessmentJob,
+) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let rows = tx.query_params("SELECT 1 FROM mission_merge_operations
+            WHERE operation_id=?1 AND state IN ('running','recovering') AND repair_project IS NULL AND claimed_version=?2",
+            [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.Int(job.claimed_version)])?
+        if rows.is_empty() { return }
+        let input = job.authority.input
+        let changed = tx.exec_params("UPDATE lifecycle_state SET blocker='merge_uncertain',version=version+1
+            WHERE build_id=?1 AND round=?2 AND review_id=?3 AND version=?4
+              AND phase='in_review' AND blocker='merge_active' AND version<9223372036854775807",
+            [bsqlite.OwnedVal.text(input.build.build_id), bsqlite.OwnedVal.Int(input.round.to_i64()),
+             bsqlite.OwnedVal.text(input.review_id), bsqlite.OwnedVal.Int(job.claimed_version)])?
+        let _ = tx.exec_params("UPDATE mission_merge_steps SET state='uncertain',error_code='authority_changed'
+            WHERE operation_id=?1 AND state='merging'", [bsqlite.OwnedVal.text(job.operation_id)])?
+        let _ = tx.exec_params("UPDATE mission_merge_operations SET state='needs_attention',reason=?1
+            WHERE operation_id=?2 AND state IN ('running','recovering')",
+            [bsqlite.OwnedVal.text(if changed == 1i64 { "authority_changed" } else { "ownership_lost" }),
+             bsqlite.OwnedVal.text(job.operation_id)])?
+    }) catch { _ => fail .Unavailable }
+}
+
+priv fn legacy_merge_receipts_in(
+    mut tx: bsqlite.Database, job: MergeAssessmentJob,
+) -> Vec<host_blood.missions.MergeReceipt> needs { std.sys.Fs } fails { bsqlite.Error, MergeAssessmentJournalError } {
+    let input = job.authority.input
+    let active = tx.query_params("SELECT 1 FROM mission_merge_operations WHERE operation_id=?1
+        AND state IN ('running','recovering') AND repair_project IS NULL AND claimed_version=?2",
+        [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.Int(job.claimed_version)])?
+    if active.is_empty() { fail .Stale }
+    let current = host_blood.missions.merge_assessment_authority(mut tx, input.build.mission_id, input.review_id, true) catch { error => fail maj_owner_error(error) }
+    let .Some(current) = current else { fail .Stale }
+    if current.authority != job.authority || current.version != job.claimed_version { fail .Stale }
+    let receipts = host_blood.missions.merge_assessment_receipts(mut tx, current.authority) catch { error => fail maj_owner_error(error) }
+    receipts ?? fail .Stale
+}
+
+pub fn legacy_merge_receipts(
+    path: str, job: MergeAssessmentJob,
+) -> Vec<host_blood.missions.MergeReceipt> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Vec<host_blood.missions.MergeReceipt> {
+        legacy_merge_receipts_in(mut tx, job)?
+    }) catch { MergeAssessmentJournalError.Stale => fail .Stale, _ => fail .Unavailable }
+}
+
+pub fn legacy_accepted_proof(
+    path: str, job: MergeAssessmentJob, project: str,
+) -> Option<host_blood.missions.MergeRepairProof> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Option<host_blood.missions.MergeRepairProof> {
+        let _ = legacy_merge_receipts_in(mut tx, job)?
+        let rows = tx.query_params("SELECT s.evidence_json FROM mission_merge_steps s JOIN mission_merge_operations o USING(operation_id)
+            WHERE o.review_id=?1 AND s.project_id=?2 AND s.state='accepted' ORDER BY s.seq DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(job.authority.input.review_id), bsqlite.OwnedVal.text(project)])?
+        if rows.is_empty() { return .None }
+        let raw = maj_text(rows, 0u64, 0u64) ?? fail MergeAssessmentJournalError.Unavailable
+        .Some(std.json.decode<host_blood.missions.MergeRepairProof>(raw) ?? fail MergeAssessmentJournalError.Unavailable)
+    }) catch { MergeAssessmentJournalError.Stale => fail .Stale, _ => fail .Unavailable }
+}
+
+pub fn legacy_begin_merge_effect(
+    path: str, job: MergeAssessmentJob, effect: LegacyMergeEffect,
+) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    if job.recovering { fail .Stale }
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let receipts = legacy_merge_receipts_in(mut tx, job)?
+        if maj_has_receipt(receipts, effect.project_id) { fail MergeAssessmentJournalError.Stale }
+        let pending = tx.query_params("SELECT 1 FROM mission_merge_steps WHERE operation_id=?1 AND state='merging' LIMIT 1",
+            [bsqlite.OwnedVal.text(job.operation_id)])?
+        if !pending.is_empty() { fail MergeAssessmentJournalError.Stale }
+        let _ = tx.exec_params("INSERT INTO mission_merge_steps(operation_id,project_id,state,candidate,checkout_json)
+            VALUES(?1,?2,'merging',?3,?4)",
+            [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.text(effect.project_id),
+             bsqlite.OwnedVal.text(effect.candidate), bsqlite.OwnedVal.text(std.json.encode(effect.checked_out))])?
+    }) catch { MergeAssessmentJournalError.Stale => fail .Stale, _ => fail .Unavailable }
+}
+
+priv fn legacy_read_effect(
+    mut tx: bsqlite.Database, operation: str,
+) -> Option<LegacyMergeEffect> needs { std.sys.Fs } fails { bsqlite.Error, MergeAssessmentJournalError } {
+    let rows = tx.query_params("SELECT project_id,candidate,checkout_json FROM mission_merge_steps
+        WHERE operation_id=?1 AND state='merging' LIMIT 2", [bsqlite.OwnedVal.text(operation)])?
+    if rows.is_empty() { return .None }
+    if rows.len() != 1u64 { fail .Unavailable }
+    let checkout = maj_text(rows, 0u64, 2u64) ?? fail .Unavailable
+    .Some(LegacyMergeEffect {
+        project_id: maj_text(rows, 0u64, 0u64) ?? fail .Unavailable,
+        candidate: maj_text(rows, 0u64, 1u64) ?? fail .Unavailable,
+        checked_out: std.json.decode<bool>(checkout) ?? fail .Unavailable,
+    })
+}
+
+pub fn legacy_outstanding_merge(
+    path: str, job: MergeAssessmentJob,
+) -> Option<LegacyMergeEffect> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Option<LegacyMergeEffect> {
+        let _ = legacy_merge_receipts_in(mut tx, job)?
+        legacy_read_effect(mut tx, job.operation_id)?
+    }) catch { MergeAssessmentJournalError.Stale => fail .Stale, _ => fail .Unavailable }
+}
+
+pub fn legacy_confirm_merge_effect(
+    path: str, job: MergeAssessmentJob, pin: host_blood.missions.MergeReviewedProject, candidate: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let _ = legacy_merge_receipts_in(mut tx, job)?
+        let changed = tx.exec_params("UPDATE mission_merge_steps SET state='merged'
+            WHERE operation_id=?1 AND project_id=?2 AND state='merging' AND candidate=?3",
+            [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.text(pin.project_id), bsqlite.OwnedVal.text(candidate)])?
+        if changed != 1i64 { fail MergeAssessmentJournalError.Stale }
+        let _ = tx.exec_params("INSERT INTO lifecycle_merged_projects(
+            build_id,project_id,review_id,target_branch,reviewed_mission_commit,merged_commit) VALUES(?1,?2,?3,?4,?5,?6)",
+            [bsqlite.OwnedVal.text(job.authority.input.build.build_id), bsqlite.OwnedVal.text(pin.project_id),
+             bsqlite.OwnedVal.text(job.authority.input.review_id), bsqlite.OwnedVal.text(pin.target_branch),
+             bsqlite.OwnedVal.text(pin.mission_commit), bsqlite.OwnedVal.text(candidate)])?
+    }) catch { MergeAssessmentJournalError.Stale => fail .Stale, _ => fail .Unavailable }
+}
+
+pub fn legacy_finish_merge(
+    path: str, job: MergeAssessmentJob, failed_project: Option<str>, end: LegacyMergeEnd,
+) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+    if job.claimed_version == 9223372036854775807i64 { fail .Stale }
+    let db = maj_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let receipts = legacy_merge_receipts_in(mut tx, job)?
+        let input = job.authority.input
+        if end is .Done && (receipts.len() != input.projects.len() || legacy_has_conflict(mut tx, input.review_id)?
+            || legacy_read_effect(mut tx, job.operation_id)?.is_some()) { fail MergeAssessmentJournalError.Stale }
+        let (state, phase, reason, blocker, step, error): (str,str,str,str,str,str) = match end {
+            .Await => ("awaiting_approval","in_review","","","aborted","not_applied"),
+            .Done => ("done","done","","","",""),
+            .Stale(code) => ("needs_attention","build",code.clone(),"","failed",code.clone()),
+            .Attention(code) => ("needs_attention","in_review",code.clone(),"","failed",code.clone()),
+            .Uncertain(code) => ("needs_attention","in_review","merge_uncertain","merge_uncertain","uncertain",code.clone()),
+            .Conflict(_) => ("needs_attention","in_review","merge_conflict","","conflict","merge_conflict"),
+        }
+        if failed_project is .Some(project) {
+            let _ = tx.exec_params("UPDATE mission_merge_steps SET state='aborted',error_code='approval_cancelled'
+                WHERE operation_id=?1 AND project_id!=?2 AND state='merging'",
+                [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.text(project)])?
+            let payload = if end is .Conflict(value) { bsqlite.OwnedVal.text(std.json.encode(value)) } else { bsqlite.OwnedVal.Null }
+            let _ = tx.exec_params("INSERT INTO mission_merge_steps(operation_id,project_id,state,error_code,evidence_json)
+                VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id,project_id) DO UPDATE SET
+                state=excluded.state,error_code=excluded.error_code,evidence_json=COALESCE(excluded.evidence_json,evidence_json)
+                WHERE state='merging'",
+                [bsqlite.OwnedVal.text(job.operation_id), bsqlite.OwnedVal.text(project),
+                 bsqlite.OwnedVal.text(step), bsqlite.OwnedVal.text(error), payload])?
+        }
+        let gate = tx.exec_params("UPDATE lifecycle_state SET phase=?1,version=version+1,blocker=NULLIF(?2,''),
+            review_id=CASE WHEN ?1='build' THEN NULL ELSE review_id END
+            WHERE build_id=?3 AND phase='in_review' AND round=?4 AND version=?5 AND review_id=?6
+              AND resume_required=0 AND blocker='merge_active'",
+            [bsqlite.OwnedVal.text(phase), bsqlite.OwnedVal.text(blocker), bsqlite.OwnedVal.text(input.build.build_id),
+             bsqlite.OwnedVal.Int(input.round.to_i64()), bsqlite.OwnedVal.Int(job.claimed_version), bsqlite.OwnedVal.text(input.review_id)])?
+        if gate != 1i64 { fail MergeAssessmentJournalError.Stale }
+        let result = tx.exec_params("UPDATE mission_merge_operations SET state=?1,reason=NULLIF(?2,'')
+            WHERE operation_id=?3 AND state IN ('running','recovering')",
+            [bsqlite.OwnedVal.text(state), bsqlite.OwnedVal.text(reason), bsqlite.OwnedVal.text(job.operation_id)])?
+        if result != 1i64 { fail MergeAssessmentJournalError.Stale }
+    }) catch { MergeAssessmentJournalError.Stale => fail .Stale, _ => fail .Unavailable }
+}

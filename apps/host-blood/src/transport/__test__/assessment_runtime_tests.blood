@@ -294,6 +294,14 @@ priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
     defer bsqlite.Database.close(move db1)
     let _ = db1.exec(AR_ASSESSMENT_SCHEMA)?
     let _ = db1.exec(AR_WORKER_SCHEMA)?
+    let _ = db1.exec("CREATE TABLE conversation_context_inputs (
+        ordinal INTEGER PRIMARY KEY, operation_id TEXT, purpose TEXT,
+        captured_ms INTEGER, selection TEXT, input TEXT
+    );
+    CREATE TABLE conversation_context_tools (
+        ordinal INTEGER PRIMARY KEY, input_ordinal INTEGER, tool TEXT,
+        started_ms INTEGER, ended_ms INTEGER, arguments TEXT, result TEXT, status TEXT
+    )")?
     let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
     let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${AR_W_PROJECT}\",\"markdown\":\"Appendix\"}]}"
     let spec = "{\"mission_id\":\"${AR_W_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
@@ -405,6 +413,9 @@ test "assessment runtime claims once, settles exact Worker result and replays wi
         assert art_text_cell(fixture.path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${AR_W_NOTICE}'")? == .Some("ready".clone())
         assert art_text_cell(fixture.path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${AR_W_NOTICE}'")? == .Some(AR_W_ADVICE.clone())
         assert art_count(fixture.path.clone(), "assessment_advisories")? == 1u64
+        assert art_text_cell(fixture.path.clone(), "SELECT purpose FROM conversation_context_inputs WHERE operation_id='${AR_W_SESSION_ATTEMPT}'")? == .Some("assessment".clone())
+        let captured = art_text_cell(fixture.path.clone(), "SELECT input FROM conversation_context_inputs WHERE operation_id='${AR_W_SESSION_ATTEMPT}'")?
+        assert (captured ?? "").contains("Assess the failed Worker turn.")
         assert art_text("${log}.launches") == "x".clone()
         assert art_text("${log}.session").contains(std.path.join(std.path.join(fixture.root.clone(), "leader-cwd"), AR_W_SESSION.clone()))
         assert art_text("${log}.list").contains("assessment.submit_worker_recovery_advice")
@@ -418,6 +429,10 @@ test "assessment runtime claims once, settles exact Worker result and replays wi
         }
         assert art_text("${log}.launches") == "x".clone()
         assert art_count(fixture.path.clone(), "assessment_advisories")? == 1u64
+        assert art_count(fixture.path.clone(), "conversation_context_inputs")? == 1u64
+        assert art_text_cell(fixture.path.clone(), "SELECT t.status FROM conversation_context_tools t
+            JOIN conversation_context_inputs i ON i.ordinal=t.input_ordinal
+            WHERE i.operation_id='${AR_W_SESSION_ATTEMPT}' AND t.tool='assessment.submit_worker_recovery_advice'")? == .Some("completed".clone())
         assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_W_SESSION_ATTEMPT}'")? == .Some("completed".clone())
     }
 }
@@ -700,6 +715,288 @@ priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
             binding: binding,
             cwd_identity: cwd_identity,
         },
+    }
+}
+
+priv fn art_repair_git(
+    repo: str, args: Vec<str>,
+) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, repo)
+    for arg in ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    for arg in args.view_of() { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim().clone()
+}
+
+priv layer ArtVerifyAdapter(result: str): host_blood.agents.Adapter {
+    let sent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        if !request.text.contains("Explain") || !request.text.contains("\"script\":\"check.sh\"")
+            || request.tool_binding.is_some() { fail .Failed }
+        sent.with { mut last => last = false }
+        request.request_id.clone()
+    }
+    fn next(_id: str, _wait: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        sent.with { mut last =>
+            if last { .Completed } else {
+                last = true
+                .TextDelta(result.clone())
+            }
+        }
+    }
+    fn close(_id: str) fails { host_blood.agents.AdapterError } {}
+}
+
+test "Merge repair waits for fresh approval and recovers a published Git witness exactly once" {
+    provide { std.sys.Host, std.os.Libc, ArtNeverCancel, ArtNeverEvidence } {
+        let tmp = std.test.TempDir.with_prefix("fresh-merge-repair")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = art_merge_fixture(tmp.path())?
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = art_repair_git(repo, ["init", "-q", "--initial-branch=main"])?
+        let json = std.path.join(repo, "state.json")
+        std.sys.write_text(json, "{\"value\":0}\n")?
+        let _ = art_repair_git(repo, ["add", "state.json"])?
+        let _ = art_repair_git(repo, ["commit", "-qm", "base"])?
+        let base = art_repair_git(repo, ["rev-parse", "HEAD"])?
+        let _ = art_repair_git(repo, ["branch", "mission"])?
+        std.sys.write_text(json, "{ \"value\": 1 }\n")?
+        let _ = art_repair_git(repo, ["commit", "-qam", "target"])?
+        let target = art_repair_git(repo, ["rev-parse", "HEAD"])?
+        let _ = art_repair_git(repo, ["checkout", "-q", "mission"])?
+        std.sys.write_text(json, "{\"value\":1}\n")?
+        let _ = art_repair_git(repo, ["commit", "-qam", "mission"])?
+        let mission = art_repair_git(repo, ["rev-parse", "HEAD"])?
+        let tree = art_repair_git(repo, ["rev-parse", "HEAD^{tree}"])?
+        let candidate = art_repair_git(repo, ["commit-tree", tree, "-p", target.clone(), "-p", mission.clone(), "-m", "proof"])?
+        let .Some(conflict) = host_blood.missions.integration.observe_repair_conflict(repo, target, mission) else { assert false; return }
+        let helper = art_install_helper(tmp.path(), "fresh-merge-helper",
+            "assessment.submit_merge_candidate", "{\"candidate_commit\":${std.json.encode(candidate)}}",
+        )?
+        let path = fixture.path
+        let raw = art_text_cell(path, "SELECT authority FROM mission_merge_operations")? ?? ""
+        let authority = std.json.decode<host_blood.missions.MergeAuthority>(raw)?
+        let input = authority.input.clone()
+        let pin = input.projects[0].clone()
+        pin.target_commit = target.clone()
+        pin.mission_commit = mission.clone()
+        input.projects = [pin]
+        authority.input = input.clone()
+        let member = authority.members[0].clone()
+        member.location.root = repo.clone()
+        member.location.common = std.path.join(repo, ".git")
+        let root_stat = std.sys.Fs.lstat(repo)?
+        let common_stat = std.sys.Fs.lstat(member.location.common)?
+        member.location.root_id = "${root_stat.dev}:${root_stat.inode}"
+        member.location.common_id = "${common_stat.dev}:${common_stat.inode}"
+        member.base = base.clone()
+        let parent = std.path.parent(member.tree)?
+        std.sys.Fs.make_dir_all(parent)?
+        let _ = art_repair_git(repo, ["worktree", "add", "-q", "-b", member.branch.clone(), member.tree.clone(), mission.clone()])?
+        let _ = art_repair_git(repo, ["checkout", "-q", "main"])?
+        let tree_stat = std.sys.Fs.lstat(member.tree)?
+        member.directory = "${tree_stat.dev}:${tree_stat.inode}"
+        let location = std.json.encode(member.location.clone())
+        authority.members = [member.clone()]
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DELETE FROM assessment_attempts; DELETE FROM assessment_sessions;
+            UPDATE lifecycle_state SET version=7,blocker='merge_active';
+            UPDATE mission_merge_operations SET state='queued',claimed_version=7;
+            UPDATE mission_merge_steps SET state='repairing',error_code=NULL;
+            CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT UNIQUE);")?
+        let _ = db.exec_params("INSERT INTO projects VALUES(?1,'repair fixture',?2,?3)",
+            [bsqlite.OwnedVal.text(AR_M_PROJECT), bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(member.location.common)],
+        )?
+        let _ = db.exec_params("UPDATE mission_merge_operations SET authority=?1", [bsqlite.OwnedVal.text(std.json.encode(authority))])?
+        let _ = db.exec_params("UPDATE mission_merge_steps SET evidence_json=?1", [bsqlite.OwnedVal.text(std.json.encode(conflict))])?
+        let _ = db.exec_params("UPDATE lifecycle_reviews SET input_json=?1", [bsqlite.OwnedVal.text(std.json.encode(input))])?
+        let _ = db.exec_params("UPDATE build_members SET location=?1,base_commit=?2,directory_id=?3",
+            [bsqlite.OwnedVal.text(location), bsqlite.OwnedVal.text(base), bsqlite.OwnedVal.text(member.directory)],
+        )?
+        let review_run = "81818181-8181-4181-8181-818181818181"
+        let question = "82828282-8282-4282-8282-828282828282"
+        let changed_question = "83838383-8383-4383-8383-838383838383"
+        let _ = db.exec("""
+            CREATE TABLE verify_inputs (review_id TEXT, seal TEXT);
+            CREATE TABLE verify_runs (seq INTEGER PRIMARY KEY,run_id TEXT,review_id TEXT,kind TEXT,state TEXT,
+                partial_text TEXT DEFAULT '',error_code TEXT,dispatch TEXT,direction TEXT);
+            CREATE TABLE verify_native_successors (successor TEXT,root_run_id TEXT);
+            CREATE TABLE verify_chat_attempts (id INTEGER PRIMARY KEY,run_id TEXT,root_run_id TEXT,ordinal INTEGER,prior_json TEXT);
+            CREATE TABLE verify_chat_messages (ordinal INTEGER PRIMARY KEY,run_id TEXT,sequence INTEGER,request_id TEXT,
+                text TEXT,seal TEXT,selection_json TEXT);
+            CREATE TABLE verify_requests(mission_id TEXT,request_id TEXT,payload TEXT);
+            CREATE TABLE verify_native_attempts(run_id TEXT);
+            CREATE TABLE verify_windows(build_id TEXT,start_round INTEGER,allowance INTEGER,direction TEXT,request_id TEXT);
+            INSERT INTO verify_inputs VALUES ('${AR_M_REVIEW}','fixture-seal');
+            INSERT INTO verify_runs(seq,run_id,review_id,kind,state) VALUES (1,'${review_run}','${AR_M_REVIEW}','review','running');
+            UPDATE lifecycle_state SET phase='verify',blocker=NULL;
+            UPDATE lifecycle_reviews SET verdict_json=NULL;
+            """)?
+        let ask = host_blood.missions.verify.verify_chat_send(path, AR_M_MISSION, AR_M_REVIEW, review_run, question, "Explain the finding") catch {
+            _ => assert false,
+        }
+        assert ask.created && ask.message.sequence == 1u64
+        let current = host_blood.missions.verify.verify_chat_transcript(path, AR_M_MISSION, AR_M_REVIEW, review_run, .None, .None)?
+        assert current.can_send
+        let _ = art_repair_git(repo, ["commit", "--allow-empty", "-qm", "Target moved"])?
+        let moved = try host_blood.missions.verify.verify_chat_send(
+            path, AR_M_MISSION, AR_M_REVIEW, review_run, changed_question, "Explain the new target",
+        )
+        assert moved is .Err(.Stale)
+        let stale = host_blood.missions.verify.verify_chat_transcript(path, AR_M_MISSION, AR_M_REVIEW, review_run, .None, .None)?
+        assert !stale.can_send && stale.messages.len() == 1u64
+        let repeated = host_blood.missions.verify.verify_chat_send(path, AR_M_MISSION, AR_M_REVIEW, review_run, question, "Explain the finding") catch {
+            _ => assert false,
+        }
+        assert !repeated.created && repeated.message.sequence == 1u64
+        assert art_count(path, "verify_chat_messages")? == 1u64
+        let _ = db.exec("UPDATE lifecycle_state SET phase='in_review',blocker=NULL")?
+        let _ = db.exec_params("UPDATE lifecycle_reviews SET verdict_json=?1",
+            [bsqlite.OwnedVal.text(std.json.encode(host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project" }))],
+        )?
+        let rework = try host_blood.missions.verify.verify_rework(path, AR_M_MISSION, changed_question, AR_M_REVIEW, "Review the change")
+        assert rework is .Err(.Stale)
+        assert art_count(path, "verify_requests")? == 0u64
+        let _ = art_repair_git(repo, ["checkout", "-q", "mission"])?
+        let _ = art_repair_git(repo, ["update-ref", "refs/heads/main", target.clone()])?
+        let _ = art_repair_git(repo, ["checkout", "-q", "main"])?
+        let _ = db.exec("UPDATE lifecycle_state SET phase='verify',blocker=NULL;
+            UPDATE lifecycle_reviews SET verdict_json=NULL")?
+        let second_question = host_blood.missions.verify.verify_chat_send(
+            path, AR_M_MISSION, AR_M_REVIEW, review_run, changed_question, "Explain the other evidence",
+        )?
+        assert second_question.created
+        let _ = db.exec("""
+            UPDATE verify_runs SET state='passed',dispatch='dispatched' WHERE run_id='${review_run}';
+            INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES ('assigned','${AR_M_REVIEW}','review','queued');
+            INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json)
+              SELECT 'assigned','${review_run}',ordinal,'{"verdict":"passed","summary":"Earlier review"}'
+              FROM verify_chat_messages WHERE request_id='${question}';
+            CREATE TABLE verify_check_receipts (run_id TEXT PRIMARY KEY, receipt_json TEXT NOT NULL);
+            UPDATE build_authorizations
+              SET specification='{"verification_check":{"script":"check.sh","source":"pinned_base"}}';
+            """)?
+        let finding = "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"${AR_M_PROJECT}\",\"summary\":\"Missing check\",\"evidence\":\"state.json:1\"}]}"
+        provide { ArtVerifyAdapter(finding.clone()) } {
+            assert host_blood.missions.verify.drive_verify_follow_up(path) == 1i32
+        }
+        assert art_text_cell(path, "SELECT error_code FROM verify_runs WHERE run_id='assigned'")? == .Some("verification_check_unavailable")
+        assert art_text_cell(path, "SELECT dispatch FROM verify_runs WHERE run_id='assigned'")? == .Some("not_dispatched")
+        let _ = db.exec("UPDATE verify_runs SET state='queued',dispatch=NULL,error_code=NULL WHERE run_id='assigned'")?
+        let receipt = "{\"project_id\":\"${AR_M_PROJECT}\",\"script\":\"check.sh\",\"script_commit\":\"$base\",\"checked_commit\":\"$mission\",\"exit_code\":0}"
+        let _ = db.exec_params("INSERT INTO verify_check_receipts VALUES(?1,?2)",
+            [bsqlite.OwnedVal.text(review_run), bsqlite.OwnedVal.text(receipt)])?
+        provide { ArtVerifyAdapter(finding) } {
+            assert host_blood.missions.verify.drive_verify_follow_up(path) == 1i32
+            assert art_count(path, "verify_chat_attempts")? == 2u64
+            assert art_text_cell(path, "SELECT phase FROM lifecycle_state")? == .Some("verify")
+        }
+        provide { ArtVerifyAdapter(r#"{"verdict":"passed","summary":"Reviewed the evidence"}"#) } {
+            assert host_blood.missions.verify.drive_verify_follow_up(path) == 1i32
+            assert host_blood.missions.verify.drive_verify_follow_up(path) == 0i32
+        }
+        let replies = host_blood.missions.verify.verify_chat_transcript(path, AR_M_MISSION, AR_M_REVIEW, review_run, .None, .None)?
+        assert replies.messages.len() == 2u64
+        assert replies.messages[0].status == "completed" && replies.messages[1].status == "completed"
+        assert art_text_cell(path, "SELECT phase FROM lifecycle_state")? == .Some("build")
+        assert art_text_cell(path, "SELECT blocker FROM lifecycle_state")? == .Some("verify_rework")
+        assert art_text_cell(path, "SELECT state FROM verify_runs WHERE kind='leader'")? == .Some("queued")
+        let preserved = art_text_cell(path, "SELECT verdict_json FROM lifecycle_reviews")? ?? ""
+        assert preserved.contains("Missing check")
+        let _ = db.exec("""
+            INSERT INTO verify_runs(run_id,review_id,kind,state,partial_text) VALUES
+                ('parked-follow-up','${AR_M_REVIEW}','review','queued',''),
+                ('lost-follow-up','${AR_M_REVIEW}','review','running','Partial answer'),
+                ('native-follow-up','${AR_M_REVIEW}','review','running','');
+            INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json)
+                SELECT r.run_id,a.root_run_id,a.ordinal,a.prior_json
+                FROM verify_runs r CROSS JOIN verify_chat_attempts a
+                WHERE r.run_id IN ('parked-follow-up','lost-follow-up','native-follow-up') AND a.run_id='assigned';
+            INSERT INTO verify_native_attempts VALUES ('native-follow-up');
+            """)?
+        host_blood.missions.verify.recover_verify_follow_ups(path)?
+        host_blood.missions.verify.recover_verify_follow_ups(path)?
+        assert art_text_cell(path, "SELECT dispatch FROM verify_runs WHERE run_id='parked-follow-up' AND state='interrupted'")? == .Some("not_dispatched")
+        assert art_text_cell(path, "SELECT dispatch FROM verify_runs WHERE run_id='lost-follow-up' AND state='interrupted' AND partial_text='Partial answer'")? == .Some("dispatched")
+        assert art_text_cell(path, "SELECT state FROM verify_runs WHERE run_id='native-follow-up'")? == .Some("running")
+        let _ = db.exec("UPDATE build_authorizations SET specification='{}'")?
+        let _ = db.exec("UPDATE lifecycle_state SET version=7")?
+        let _ = db.exec("UPDATE lifecycle_state SET phase='in_review',blocker='merge_active'")?
+        let _ = db.exec_params("UPDATE lifecycle_reviews SET verdict_json=?1",
+            [bsqlite.OwnedVal.text(std.json.encode(host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project" }))],
+        )?
+        let log = std.path.join(tmp.path(), "provider")
+        let runner = MergeRepairRunner {
+            path: path.clone(), root: fixture.root.clone(), program: "/bin/sh",
+            args: art_fake_args("accept", log), helper,
+        }
+        let .Some(job) = host_blood.missions.merge.claim_fresh_merge_repair(path)? else { assert false; return }
+        provide { host_blood.missions.MergeAssessmentEvidence.Git } {
+            assert drive_merge_repair(runner, job) == 1i32
+        }
+        assert host_blood.missions.merge.claim_fresh_merge_repair(path)?.is_none()
+        assert art_text_cell(path, "SELECT state FROM mission_merge_operations")? == .Some("awaiting_approval")
+        assert art_text_cell(path, "SELECT state FROM mission_merge_steps")? == .Some("accepted")
+        assert art_text_cell(path, "SELECT candidate FROM mission_merge_steps")? == .Some(candidate.clone())
+        let .Some(view) = host_blood.missions.merge.read_legacy_merge_snapshot(path, AR_M_MISSION)? else {
+            assert false
+            return
+        }
+        assert view.state == "awaiting_approval"
+        assert view.operation_id == AR_M_OP
+        assert view.review_id == .Some(AR_M_REVIEW)
+        assert view.projects[0].state == "pending"
+        assert view.assessment_attempts.len() == 1u64
+        assert view.assessment_attempts[0].state == "completed"
+        assert view.assessment_advice.is_none()
+        assert art_text("${log}.launches") == "x"
+        assert art_repair_git(repo, ["rev-parse", "refs/heads/main"])? == target
+        assert art_repair_git(repo, ["rev-parse", "refs/heads/mission"])? == mission
+
+        // Publish only after a distinct approval. Stop after Git has committed
+        // the target and witness to exercise startup receipt reconciliation.
+        let request = host_blood.missions.merge.Request {
+            request_id: "91919191-9191-4191-8191-919191919191", review_id: AR_M_REVIEW,
+        }
+        assert host_blood.missions.merge.approve_legacy_merge(path, AR_M_MISSION, request)?
+        assert !host_blood.missions.merge.approve_legacy_merge(path, AR_M_MISSION, request)?
+        let .Some(publication) = host_blood.missions.merge.claim_legacy_merge(path)? else { assert false; return }
+        let .Some(proof) = host_blood.missions.merge.legacy_accepted_proof(path, publication, AR_M_PROJECT)? else { assert false; return }
+        let effect = host_blood.missions.merge.LegacyMergeEffect {
+            project_id: AR_M_PROJECT, candidate: candidate.clone(), checked_out: true,
+        }
+        host_blood.missions.merge.legacy_begin_merge_effect(path, publication, effect)?
+        provide {
+            host_blood.projects.SqliteStore(path.clone()), host_blood.projects.GitCheckoutResolver,
+            host_blood.missions.MergeAssessmentEvidence.Git,
+        } {
+            let merged = host_blood.missions.merge.apply_legacy_merge(host_blood.missions.merge.LegacyGitFence {
+                path: path.clone(), job: publication.clone(), member: member.clone(),
+                project: publication.authority.input.projects[0].clone(), effect, proof: .Some(proof),
+            }) catch { _ => assert false }
+            assert merged == candidate
+            assert art_count(path, "lifecycle_merged_projects")? == 0u64
+            host_blood.missions.merge.park_legacy_merge_publications(path)?
+            let .Some(recovering) = host_blood.missions.merge.claim_legacy_merge(path)? else { assert false; return }
+            assert recovering.recovering
+            assert recovering.operation_id == publication.operation_id
+            assert drive_legacy_merge(path, fixture.root, recovering) == 1i32
+        }
+        assert art_repair_git(repo, ["rev-parse", "refs/heads/main"])? == candidate
+        assert art_repair_git(repo, ["rev-parse", "refs/sakti/mission-merge/${publication.operation_id}/${AR_M_PROJECT}"])? == candidate
+        assert art_count(path, "lifecycle_merged_projects")? == 1u64
+        assert art_text_cell(path, "SELECT phase FROM lifecycle_state")? == .Some("done")
+        assert !host_blood.missions.merge.approve_legacy_merge(path, AR_M_MISSION, request)?
+        assert host_blood.missions.merge.claim_legacy_merge(path)?.is_none()
     }
 }
 

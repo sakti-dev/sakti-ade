@@ -4,7 +4,7 @@ namespace host_blood.toolkits.codemode
 pub enum SubagentDocumentRole {
     Captain,
     Leader,
-    /// Onboarding keeps the existing declaration until its callable surface is checked.
+    Onboarding,
     Legacy,
 }
 
@@ -42,6 +42,13 @@ pub fn subagent_document(role: SubagentDocumentRole) -> ToolDeclaration {
             inline_eligible: false,
             omit_project_for_single_project: false,
         },
+        .Onboarding => ToolDeclaration {
+            name: "subagent.run", r#namespace: .Some("subagent"),
+            summary: "Delegate read-only repository exploration.",
+            guidelines: ["Only explore is granted. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection."],
+            examples: ["return text(await subagent.run({preset:'explore',task:'Identify documented test commands'}))"],
+            input_schema: r#"{"type":"object","properties":{"preset":{"enum":["explore"]},"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}},"required":["preset","task"]}"#,
+        },
         .Legacy => ToolDeclaration {
             name: "subagent.run", r#namespace: .Some("subagent"),
             summary: "Ask a General or Explore child to handle a scoped task.",
@@ -74,6 +81,13 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
             omit_project_for_single_project: false,
         },
         ToolDeclaration {
+            name: "specify.submit", r#namespace: .Some("specify"),
+            summary: """
+            Stage orchestration previews for the exact saved Specification revision. Supply all three modes and map each saved deliverable to exactly one Build step per mode. Sequential uses ordered todos and a final Verify step. DAG uses Work Slices and a Verify step that depends on all work transitively. Max adds Contract Freeze steps that every Work Slice follows. Parallel steps use saved Project IDs. Place each deliverable after its prerequisites, in the same step or a dependency.
+            """,
+            input_schema: r#"{"type":"object","additionalProperties":false,"required":["revision","modes"],"properties":{"revision":{"type":"integer","minimum":1},"modes":{"type":"object","additionalProperties":false,"required":["seq","dag","max","coverage"],"properties":{"seq":{"type":"object","additionalProperties":false,"required":["builder","steps"],"properties":{"builder":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"steps":{"type":"array","items":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id","title"],"properties":{"kind":{"const":"todo"},"id":{"type":"string"},"title":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","id","title","agent","depends_on"],"properties":{"kind":{"const":"verify"},"id":{"type":"string"},"title":{"type":"string"},"agent":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"depends_on":{"type":"array","items":{"type":"string"}}}}]}}}},"dag":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":{"type":"array","items":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id","title","agent","depends_on","project_id"],"properties":{"kind":{"const":"work_slice"},"id":{"type":"string"},"title":{"type":"string"},"agent":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"depends_on":{"type":"array","items":{"type":"string"}},"project_id":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","id","title","agent","depends_on"],"properties":{"kind":{"const":"verify"},"id":{"type":"string"},"title":{"type":"string"},"agent":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"depends_on":{"type":"array","items":{"type":"string"}}}}]}}}},"max":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"steps":{"type":"array","items":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","id","title","agent","depends_on","project_id","summary"],"properties":{"kind":{"const":"contract_freeze"},"id":{"type":"string"},"title":{"type":"string"},"agent":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"depends_on":{"type":"array","items":{"type":"string"}},"project_id":{"type":"string"},"summary":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","id","title","agent","depends_on","project_id"],"properties":{"kind":{"const":"work_slice"},"id":{"type":"string"},"title":{"type":"string"},"agent":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"depends_on":{"type":"array","items":{"type":"string"}},"project_id":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","id","title","agent","depends_on"],"properties":{"kind":{"const":"verify"},"id":{"type":"string"},"title":{"type":"string"},"agent":{"type":"object","additionalProperties":false,"required":["agent_id","model","options"],"properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},"options":{"type":"object","additionalProperties":{"type":"string"}}}},"depends_on":{"type":"array","items":{"type":"string"}}}}]}}}},"coverage":{"type":"object","additionalProperties":false,"required":["seq","dag","max"],"properties":{"seq":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"},"minItems":1}},"dag":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"},"minItems":1}},"max":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"},"minItems":1}}}}}}}}"#,
+        },
+        ToolDeclaration {
             name: "orchestration.status", r#namespace: .Some("orchestration"),
             summary: "Read the current approved Build and active slices.",
             input_schema: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
@@ -87,6 +101,61 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
             name: "work_slice.manage", r#namespace: .Some("work_slice"),
             summary: "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice.",
             input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\"},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[]}",
+        },
+        ToolDeclaration {
+            name: "orchestration.launch", r#namespace: .Some("orchestration"),
+            summary: "Start execution for the approved orchestration after this turn completes. Send {handoffs} when the Host supplies an Approved orchestration. Each handoff has step_id, objective, reference_ids, todos, acceptance_checks, and optional owned_paths. Todos have id, text, and required. Use the approved step IDs and assign one handoff to each Work Slice. For Sequential use the single builder handoff. The Host owns mode, agent selections, dependencies, and the exact revisions. Max Parallel waits for committed Contract Freeze evidence.\n\nAn existing Build with no approved orchestration uses its original {mode, slices, frozen_contracts?} shape.",
+            input_schema: r#"{"type":"object","properties":{"handoffs":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["step_id","objective","reference_ids","todos","acceptance_checks"],"properties":{"step_id":{"type":"string"},"objective":{"type":"string"},"reference_ids":{"type":"array","items":{"type":"string"}},"todos":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","text","required"],"properties":{"id":{"type":"string"},"text":{"type":"string"},"required":{"type":"boolean"}}}},"acceptance_checks":{"type":"array","items":{"type":"string"}},"owned_paths":{"type":"array","items":{"type":"string"}}}}},"mode":{"enum":["seq","dag","max"]},"slices":{"type":"array"},"frozen_contracts":{"type":"array"}}}"#,
+        },
+        ToolDeclaration {
+            name: "orchestration.freeze", r#namespace: .Some("orchestration"),
+            summary: "Check and commit the files for an approved Contract Freeze step. Use the approved step ID and exact changed paths.",
+            input_schema: r#"{"type":"object","properties":{"step_id":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}}}"#,
+        },
+        ToolDeclaration {
+            name: "build.retry_preparation", r#namespace: .Some("build"),
+            summary: "Retry only the failed Build tied to this human message.",
+            input_schema: r#"{"type":"object","properties":{},"required":[]}"#,
+        },
+        ToolDeclaration {
+            name: "work_slice.propose_adjustment", r#namespace: .Some("work_slice"),
+            summary: "Submit a correction tied to this exact accepted human message.",
+            input_schema: r#"{"type":"object","properties":{"affected_slice_ids":{"type":"array"},"explanation":{"type":"string"},"outcome":{"type":"object","properties":{"kind":{"enum":["supplemental","approval_required"]},"slices":{"type":"array"}}}}}"#,
+        },
+        ToolDeclaration {
+            name: "work_slice.propose_rework", r#namespace: .Some("work_slice"),
+            summary: "Stage additional repair slices for this frozen Verify finding.",
+            input_schema: r#"{"type":"object","properties":{"slices":{"type":"array"}}}"#,
+        },
+        ToolDeclaration {
+            name: "work_slice.report_scope_hold", r#namespace: .Some("work_slice"),
+            summary: "Report that repair needs a human to address scope.",
+            input_schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolDeclaration {
+            name: "verify.request_evidence", r#namespace: .Some("verify"),
+            summary: "Record missing verification evidence and hold the current candidate without scheduling code changes.",
+            input_schema: r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
+        },
+        ToolDeclaration {
+            name: "provider.list", r#namespace: .Some("provider"),
+            summary: "List available child providers and their selectable models.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "onboarding.main_status", r#namespace: .Some("onboarding"),
+            summary: "Read the registered main checkout status for this Onboarding turn.",
+            input_schema: "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "onboarding.commit_existing_changes", r#namespace: .Some("onboarding"),
+            summary: "Propose committing existing changes in the registered main checkout for user confirmation.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"],\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "onboarding.ready", r#namespace: .Some("onboarding"),
+            summary: "Stage the reviewed Onboarding draft for confirmation.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"},\"captain_handoff\":{\"type\":\"string\"},\"workflow_skills\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"minItems\":4,\"maxItems\":4},\"allow_no_changes\":{\"type\":\"boolean\"},\"validate_only\":{\"type\":\"boolean\"}},\"required\":[\"summary\",\"captain_handoff\"],\"additionalProperties\":false}",
         },
         ToolDeclaration {
             name: "mission.list", r#namespace: .Some("mission"),

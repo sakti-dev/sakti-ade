@@ -195,6 +195,7 @@ test "preflight reports the checkout identity and every changed path kind" {
         assert preflight.checkout.target_ref == "refs/heads/main"
         assert preflight.checkout.head_oid == base
         assert preflight.changes.len() == 5
+        assert preflight.status_entries == [" M README.md", "AM mixed.md", "A  new.md", "?? note.txt"]
         assert review_has_kind(preflight.changes, "README.md", .Unstaged)
         assert review_has_kind(preflight.changes, "mixed.md", .Staged)
         assert review_has_kind(preflight.changes, "mixed.md", .Unstaged)
@@ -224,6 +225,130 @@ test "preflight reports an unavailable checkout without running a mutation" {
         }
         assert code == "checkout_unavailable"
         assert review_git_text(tmp.path(), ["status"]) == "failed"
+    }
+}
+
+test "dirty commit seals the checkout bytes and publishes the approved candidate once" {
+    provide { std.sys.Host, std.os.Libc, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-dirty-commit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        review_init(repo)?
+        let checkout = Review.preflight(repo)?.checkout
+        let base = checkout.head_oid.clone()
+        let draft = tmp.join("draft")?
+        review_draft(repo, draft, base)?
+        review_write(repo, "README.md", "pending\n")?
+        review_write(repo, "new.md", "included\n")?
+        review_git(repo, ["add", "new.md"])?
+        let git = git_tool() ?? fail ReviewError.GitFailed
+        let pending = dirty_checkout_changes(git, checkout)?
+        assert pending.can_commit
+        assert pending.entries == [" M README.md", "A  new.md"]
+        review_write(repo, "README.md", "changed with same status\n")?
+        let refused = try dirty_candidate(git, checkout, pending.token, "Save checked out changes")
+        assert refused is .Err(.StaleProposal)
+        review_write(repo, "README.md", "pending\n")?
+        let target = dirty_candidate(git, checkout, pending.token, "Save checked out changes")?
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == checkout.head_oid
+        assert review_git_text(repo, ["show", "-s", "--format=%s", target.clone()]) == "Save checked out changes"
+        assert review_git_text(repo, ["show", "${target}:README.md"]) == "pending"
+        assert review_git_text(repo, ["status", "--porcelain=v1"]) == " M README.md\nA  new.md"
+        // A foreign lock must survive refusal intact.
+        let lock = std.path.join(checkout.common_dir, "index.lock")
+        std.sys.write_text(lock, "foreign lock")?
+        let blocked = try publish_dirty_commit(git, checkout, draft, pending.token, target)
+        assert blocked is .Err(.StaleProposal)
+        assert review_read(checkout.common_dir, "index.lock") == "foreign lock"
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == checkout.head_oid
+        std.sys.Fs.remove(lock)?
+        publish_dirty_commit(git, checkout, draft, pending.token, target)?
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == target
+        assert review_git_text(repo, ["status", "--porcelain=v1"]) == ""
+        publish_dirty_commit(git, checkout, draft, pending.token, target)?
+        repin_dirty_draft(git, checkout, draft, target)?
+        assert review_git_text(draft, ["rev-parse", "HEAD"]) == target
+        repin_dirty_draft(git, checkout, draft, target)?
+        assert review_git_text(repo, ["rev-list", "--count", "HEAD"]) == "2"
+    }
+}
+
+test "Onboarding requires a completed turn and explicit confirmation for a dirty commit" {
+    provide { std.sys.Host, std.os.Libc, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-onboarding-dirty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("host.sqlite3")?
+        let repo = tmp.join("repo")?
+        review_init(repo)?
+        let checkout = Review.preflight(repo)?.checkout
+        storage_create_fixture(path)?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec_params("INSERT INTO projects VALUES (?,'Setup',?,?)", [
+                bsqlite.OwnedVal.text(STORAGE_PROJECT), bsqlite.OwnedVal.text(checkout.root_path),
+                bsqlite.OwnedVal.text(checkout.common_dir),
+            ])?
+        }
+        provide { DraftRoot.Configured(tmp.path()), Worktree.Host, Store.Sqlite(path), MissionStore.Sqlite(path) } {
+            let _ = Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AskForApproval)?
+            let worktree = Worktree.provision(STORAGE_MISSION, checkout)?
+            let _ = MissionStore.attach_draft(worktree)?
+            let _ = Store.accept(STORAGE_MISSION, storage_turn(STORAGE_ATTEMPT_1, .Start))?
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: STORAGE_MISSION, attempt_id: STORAGE_ATTEMPT_1,
+            }
+            review_write(repo, "README.md", "existing changes\n")?
+            let offered_result = try dirty_commit_tool(path, scope, r#"{"message":"Record existing changes"}"#)
+            assert offered_result.is_ok()
+            let offered = offered_result?
+            assert offered.contains(r#""pending_confirmation":true"#)
+            let .Some(staged) = MissionStore.draft(STORAGE_MISSION)? else { assert false; return }
+            let .Some(proposal) = staged.dirty_proposal else { assert false; return }
+            let early = try confirm_dirty_commit(path, STORAGE_MISSION, proposal.id)
+            assert early is .Err(.StaleProposal)
+            assert review_git_text(repo, ["rev-parse", "HEAD"]) == checkout.head_oid
+            assert (try Store.finish(STORAGE_MISSION, STORAGE_ATTEMPT_1, .Completed, .None, STORAGE_TS + 1u64)).is_ok()
+            assert (try reject_dirty_commit(path, STORAGE_MISSION, proposal.id)).is_ok()
+            assert review_git_text(repo, ["rev-parse", "HEAD"]) == checkout.head_oid
+            assert review_read(repo, "README.md") == "existing changes\n"
+
+            assert (try Store.accept(STORAGE_MISSION, storage_turn(STORAGE_ATTEMPT_2, .Message))).is_ok()
+            scope.attempt_id = STORAGE_ATTEMPT_2
+            assert (try dirty_commit_tool(path, scope, r#"{"message":"Record existing changes"}"#)).is_ok()
+            assert (try Store.finish(STORAGE_MISSION, STORAGE_ATTEMPT_2, .Completed, .None, STORAGE_TS + 2u64)).is_ok()
+            let .Some(ready) = MissionStore.draft(STORAGE_MISSION)? else { assert false; return }
+            let .Some(approved) = ready.dirty_proposal else { assert false; return }
+            let lock = std.path.join(checkout.common_dir, "index.lock")
+            std.sys.write_text(lock, "foreign lock")?
+            let interrupted = try confirm_dirty_commit(path, STORAGE_MISSION, approved.id)
+            assert interrupted is .Err(.StaleProposal)
+            let .Some(saved) = MissionStore.draft(STORAGE_MISSION)? else { assert false; return }
+            let .Some(authorized) = saved.dirty_proposal else { assert false; return }
+            let .Some(authorized_oid) = authorized.authorized_oid else { assert false; return }
+            assert review_read(checkout.common_dir, "index.lock") == "foreign lock"
+            let reject_authorized = try reject_dirty_commit(path, STORAGE_MISSION, approved.id)
+            assert reject_authorized is .Err(.StaleProposal)
+            std.sys.Fs.remove(lock)?
+            // Simulate the previous process dying after the ref CAS while
+            // the live index still points at the old checkout.
+            let git = git_tool() ?? fail ReviewError.GitFailed
+            let journal = std.path.join(checkout.common_dir, "sakti-onboarding-${authorized_oid}.index")
+            let _ = stage_dirty_index(git, repo, journal)?
+            claim_dirty_lock(journal, lock)?
+            claim_dirty_lock(journal, std.path.join(checkout.common_dir, "HEAD.lock"))?
+            let draft_path = Worktree.reopen(saved)?
+            review_git(draft_path, ["update-ref", "refs/heads/main", authorized_oid.clone(), checkout.head_oid.clone()])?
+            assert (try confirm_dirty_commit(path, STORAGE_MISSION, approved.id)).is_ok()
+            let head = review_git_text(repo, ["rev-parse", "HEAD"])
+            assert head == authorized_oid && head != checkout.head_oid
+            assert review_git_text(repo, ["status", "--porcelain=v1"]) == ""
+            confirm_dirty_commit(path, STORAGE_MISSION, approved.id)?
+            let .Some(finished) = MissionStore.draft(STORAGE_MISSION)? else { assert false; return }
+            assert finished.dirty_proposal.is_none() && finished.base_oid == head
+            assert review_git_text(Worktree.reopen(finished)?, ["rev-parse", "HEAD"]) == head
+            assert review_git_text(repo, ["rev-list", "--count", "HEAD"]) == "2"
+        }
     }
 }
 

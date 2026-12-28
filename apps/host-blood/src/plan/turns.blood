@@ -240,6 +240,7 @@ pub struct Run {
     pub request_id: str,
     pub adapter_run_id: str,
     pub applied_bytes: u64,
+    pub prepared_input: Option<host_blood.conversations.PreparedAcpInput>,
 }
 
 /// The answer to [[begin]].
@@ -310,6 +311,7 @@ pub fn begin_with_context(request_id: str, context: str, binding: Option<str>) -
             request_id: turn.submission.request_id.clone(),
             adapter_run_id,
             applied_bytes: turn.assistant_text.len(),
+            prepared_input: .Some(host_blood.conversations.prepare_acp_input(request)),
         }),
         .Err(error) => .Finished(commit_terminal(turn.submission.request_id, adapter_failure(error))?),
     }

@@ -536,6 +536,34 @@ priv fn store_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Opti
 
 // --- Activity ---------------------------------------------------------------
 
+/// Append streamed text to the single-slice journal under the active claim.
+pub fn append_worker_text(
+    path: str, claim: Claim, delta: str, ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let rows = tx.query_params(
+            "SELECT 1 FROM work_slices s JOIN build_authorizations b USING(build_id)
+             WHERE s.build_id=? AND s.slice_id=? AND s.attempt_id=?
+               AND s.project_id=? AND b.mission_id=? AND s.state='running'",
+            [
+                bsqlite.OwnedVal.text(claim.build.build_id.clone()),
+                bsqlite.OwnedVal.text(claim.slice.slice_id.clone()),
+                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+                bsqlite.OwnedVal.text(claim.slice.project_id.clone()),
+                bsqlite.OwnedVal.text(claim.build.mission_id.clone()),
+            ],
+        )?
+        if rows.is_empty() { return false }
+        append_activity(
+            mut tx, claim.build.build_id.clone(), claim.attempt_id.clone(), ts_ms,
+            host_blood.conversations.Event.TextDelta { delta: delta.clone() },
+        )?
+        true
+    })?
+}
+
 /// Append one envelope at the next sequence number inside the caller's
 /// transaction, so a committed transition and its activity share one commit.
 priv fn append_activity(mut db: bsqlite.Database, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, Error } {

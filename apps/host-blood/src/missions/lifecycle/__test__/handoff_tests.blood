@@ -473,3 +473,75 @@ test "a second Resume All invocation resumes an interrupted converted slice" {
         assert !resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 202)?
     }
 }
+
+test "ready inherited launch adopts the accepted graph once and preserves per-slice handoff" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("handoff-ready-launch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = dir.join("host.sqlite3")?
+        ht_seed_build(path, root, true)?
+        let repo = ht_repo(root)
+        let before = ht_git_text(repo, ["for-each-ref", "--format=%(refname) %(objectname)"])
+        ht_exec(path, """
+            CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY,phase TEXT,resume_required INTEGER,review_id TEXT,blocker TEXT);
+            INSERT INTO lifecycle_state VALUES('${HT_BUILD}','build',1,NULL,'host_interrupted');
+            CREATE TABLE orchestration_handoffs(build_id TEXT,step_id TEXT,payload TEXT,PRIMARY KEY(build_id,step_id));
+            CREATE TABLE orchestration_approvals(mission_id TEXT,submission_id TEXT,revision INTEGER,mode TEXT);
+            CREATE TABLE orchestration_submissions(mission_id TEXT,submission_id TEXT,revision INTEGER,payload TEXT);
+            CREATE TABLE blood_build_agent_selections(build_id TEXT PRIMARY KEY,worker_selection TEXT,verify_selection TEXT);
+            CREATE TABLE chat_stream_events(scope TEXT,conversation TEXT,turn TEXT,seq INTEGER,last_seq INTEGER,envelope TEXT,
+              PRIMARY KEY(scope,conversation,seq));
+            UPDATE specify_turns SET state='completed',error=NULL WHERE turn_id='${HT_OPERATION}';
+        """)?
+        let graph = """
+            {"slices":[
+              {"id":"api","project_id":"${HT_PROJECT}","title":"API","objective":"Implement the contract","depends_on":[],"worker":{"agent_id":"mistral-vibe","model":"devstral","options":{}}},
+              {"id":"consumer","project_id":"${HT_PROJECT}","title":"Consumer","objective":"Consume the API","depends_on":["api"]}
+            ]}
+            """
+        ht_exec_params(path, "UPDATE slice_generations SET state='ready',error_code=NULL,graph=?", [bsqlite.OwnedVal.text(graph)])?
+        let submission = """
+            {"submission_id":"selected","revision":1,"source_turn_id":"${HT_OPERATION}","modes":{
+              "seq":{"builder":{"agent_id":"pi"},"steps":[]},
+              "dag":{"steps":[{"kind":"verify","id":"verify","title":"Verify","depends_on":["consumer"],
+                               "agent":{"agent_id":"mistral-vibe","model":"review-model","options":{}}}]},
+              "max":{"steps":[]}
+            }}
+            """
+        ht_exec_params(path, "INSERT INTO orchestration_submissions VALUES(?,'selected',1,?)",
+            [bsqlite.OwnedVal.text(HT_MISSION), bsqlite.OwnedVal.text(submission)])?
+        ht_exec_params(path, "INSERT INTO orchestration_approvals VALUES(?,'selected',1,'dag')",
+            [bsqlite.OwnedVal.text(HT_MISSION)])?
+        let handoff = r#"{"step_id":"api","objective":"Implement the contract","reference_ids":["contract-doc"],"todos":[{"id":"api","text":"Implement API","required":true}],"acceptance_checks":["Run contract tests"],"owned_paths":["src/api"]}"#
+        ht_exec_params(path, "INSERT INTO orchestration_handoffs VALUES(?,'api',?)",
+            [bsqlite.OwnedVal.text(HT_BUILD), bsqlite.OwnedVal.text(handoff)])?
+
+        assert !adopt_ready_launch(path, 100u64)
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_builds")? == 0
+        ht_exec(path, "UPDATE lifecycle_state SET resume_required=0,blocker=NULL")?
+        assert adopt_ready_launch(path, 101u64)
+        assert !adopt_ready_launch(path, 102u64)
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_handoffs")? == 1
+        assert ht_text(path, "SELECT graph FROM slice_generations")? == .Some(graph)
+        assert ht_text(path, "SELECT requires_json FROM blood_multi_slices WHERE slice_id='consumer'")? == .Some(r#"["api"]"#)
+        assert ht_text(path, "SELECT reference_ids_json FROM blood_multi_slices WHERE slice_id='api'")? == .Some(r#"["contract-doc"]"#)
+        let .Some(plan) = host_blood.missions.delivery.inherited_worker_plan(path, HT_BUILD, "api", HT_PROJECT)? else {
+            assert false
+            return
+        }
+        let .Some(worker) = plan.declaration.worker else { assert false; return }
+        let .Some(handoff) = plan.handoff else { assert false; return }
+        assert worker.agent_id == "mistral-vibe" && worker.model == .Some("devstral")
+        assert handoff.acceptance_checks[0u64] == "Run contract tests"
+        let selections = host_blood.missions.delivery.build_selections(path, HT_BUILD)?
+        assert selections.verify.configuration.agent_id == "vibe"
+        assert selections.verify.configuration.model == .Some("review-model")
+        let .Some(claim) = provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
+            host_blood.missions.delivery.Scheduler.claim_next(HT_ATTEMPT, 103u64)?
+        } else { assert false; return }
+        assert claim.slice.slice_id == "api"
+        assert claim.build.deliverable.reference_ids[0u64] == "contract-doc"
+        assert ht_git_text(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]) == before
+    }
+}

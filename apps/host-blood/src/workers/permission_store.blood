@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS blood_worker_permissions (
 );
 CREATE INDEX IF NOT EXISTS blood_worker_permissions_by_attempt
     ON blood_worker_permissions(mission_id, attempt_id, sequence);
+CREATE TABLE IF NOT EXISTS blood_worker_permission_locations (
+    permission_id TEXT PRIMARY KEY REFERENCES blood_worker_permissions(permission_id) ON DELETE CASCADE,
+    source_line INTEGER NOT NULL CHECK(source_line BETWEEN 1 AND 4294967295)
+) STRICT;
 CREATE TABLE IF NOT EXISTS blood_worker_permission_answers (
     mission_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -313,6 +317,14 @@ priv fn permission_view(mut db: bsqlite.Database, move row: PermissionRow) -> Pe
     } else {
         if live { .Pending } else { .Expired }
     }
+    let paused_line: Option<u32> = .None
+    if table_exists(mut db, "blood_worker_permission_locations")? {
+        let rows = db.query_params(
+            "SELECT source_line FROM blood_worker_permission_locations WHERE permission_id=?",
+            [bsqlite.OwnedVal.text(row.permission_id.clone())],
+        )?
+        if cell_u64(rows, 0u64, 0u64) is .Some(line) { paused_line = .Some(line.to_u32()) }
+    }
     PermissionView {
         permission_id: row.permission_id,
         attempt_id: row.attempt_id,
@@ -321,6 +333,7 @@ priv fn permission_view(mut db: bsqlite.Database, move row: PermissionRow) -> Pe
         tool: row.tool,
         path: row.path,
         status: status,
+        paused_line: paused_line,
     }
 }
 
@@ -342,6 +355,7 @@ pub fn open_permission(
         || !valid_text(action.tool, TOOL_LIMIT)
         || action.path.len() > PATH_LIMIT
         || !valid_args(action.args_json)
+        || action.source_line == .Some(0u32)
         || run.generation > MAX_I64
     {
         fail host_blood.missions.delivery.Error.InvalidRequest
@@ -410,6 +424,12 @@ pub fn open_permission(
                 bsqlite.OwnedVal.Int(now),
             ],
         )?
+        if action.source_line is .Some(line) {
+            let _ = tx.exec_params(
+                "INSERT INTO blood_worker_permission_locations(permission_id,source_line) VALUES(?,?)",
+                [bsqlite.OwnedVal.text(permission_id.clone()), bsqlite.OwnedVal.Int(line.to_i64())],
+            )?
+        }
         PermissionView {
             permission_id: permission_id.clone(),
             attempt_id: run.attempt_id.clone(),
@@ -418,6 +438,7 @@ pub fn open_permission(
             tool: action.tool.clone(),
             path: action.path.clone(),
             status: .Pending,
+            paused_line: action.source_line,
         }
     }) catch {
         host_blood.missions.delivery.Error.InvalidRequest => fail host_blood.missions.delivery.Error.InvalidRequest,
@@ -515,6 +536,7 @@ pub fn mission_permission_history(
                 tool: view.tool,
                 path: history_path(view.path),
                 status: view.status,
+                paused_line: view.paused_line,
             })
         }
         MissionPermissionHistory { entries }

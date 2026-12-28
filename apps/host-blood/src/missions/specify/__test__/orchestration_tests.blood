@@ -1,0 +1,76 @@
+namespace host_blood.missions.specify
+
+priv fn sample_modes(project: str, agent: str) -> OrchestrationModes fails { std.json.Bad } {
+    std.json.decode<OrchestrationModes>("""
+    {
+      "seq":{"builder":{"agent_id":"${agent}"},"steps":[
+        {"kind":"todo","id":"first","title":"First"},
+        {"kind":"todo","id":"second","title":"Second"},
+        {"kind":"verify","id":"review","title":"Review","depends_on":["builder"],"agent":{"agent_id":"${agent}"}}]},
+      "dag":{"steps":[
+        {"kind":"verify","id":"review","title":"Review","depends_on":["work2"],"agent":{"agent_id":"${agent}"}},
+        {"kind":"work_slice","id":"work2","title":"Work 2","project_id":"${project}","depends_on":["work1"],"agent":{"agent_id":"${agent}"}},
+        {"kind":"work_slice","id":"work1","title":"Work 1","project_id":"${project}","depends_on":[],"agent":{"agent_id":"${agent}"}}]},
+      "max":{"steps":[
+        {"kind":"contract_freeze","id":"freeze","title":"Freeze","project_id":"${project}","depends_on":[],"agent":{"agent_id":"${agent}"},"summary":"Freeze API"},
+        {"kind":"work_slice","id":"work","title":"Work","project_id":"${project}","depends_on":["freeze"],"agent":{"agent_id":"${agent}"}},
+        {"kind":"verify","id":"review","title":"Review","depends_on":["work"],"agent":{"agent_id":"${agent}"}}]},
+      "coverage":{"seq":{"first":["a"],"second":["b"]},"dag":{"work1":["a"],"work2":["b"]},"max":{"freeze":["a"],"work":["b"]}}
+    }
+    """)?
+}
+
+priv fn preview_deliverables() -> Vec<Deliverable> {
+    [
+        Deliverable { id: "a", title: "API", project_id: "p" },
+        Deliverable { id: "b", title: "Consumer", project_id: "p", r#requires: ["a"] },
+    ]
+}
+
+test "orchestration preview admits ordered seq and transitive parallel coverage" {
+    let modes = sample_modes("p", "pi")?
+    assert validate_orchestration_preview(modes, ["p"], preview_deliverables()).is_none()
+}
+
+test "orchestration preview rejects reversed deliverables and identifies prerequisite" {
+    let modes = sample_modes("p", "pi")?
+    let .Some(coverage) = modes.coverage else { assert false; return }
+    coverage.seq.insert("first", ["b"])
+    coverage.seq.insert("second", ["a"])
+    let changed = OrchestrationModes { seq: modes.seq, dag: modes.dag, max: modes.max, coverage: .Some(coverage) }
+    let .Some(issue) = validate_orchestration_preview(changed, ["p"], preview_deliverables()) else { assert false; return }
+    assert issue.error == "deliverable_prerequisite_unsatisfied"
+    assert issue.mode == .Some("seq")
+    assert issue.step_id == .Some("first")
+    assert issue.deliverable_id == .Some("b")
+    assert issue.r#requires == .Some("a")
+}
+
+test "orchestration preview rejects unknown projects and missing coverage" {
+    let modes = sample_modes("p", "pi")?
+    let .Some(project) = validate_orchestration_preview(modes.clone(), ["foreign"], preview_deliverables()) else { assert false; return }
+    assert project.error == "unknown_orchestration_project"
+    let legacy = OrchestrationModes { seq: modes.seq, dag: modes.dag, max: modes.max }
+    let .Some(coverage) = validate_orchestration_preview(legacy, ["p"], preview_deliverables()) else { assert false; return }
+    assert coverage.error == "coverage_required"
+}
+
+test "orchestration preview rejects a parallel cycle and a worker bypassing freeze" {
+    let cyclic = sample_modes("p", "pi")?
+    cyclic.dag.steps[2u64] = .WorkSlice {
+        id: "work1", title: "Work 1", project_id: "p", depends_on: ["work2"], agent: host_blood.agents.Configuration { agent_id: "pi" },
+    }
+    let .Some(cycle) = validate_orchestration_preview(cyclic, ["p"], preview_deliverables()) else { assert false; return }
+    assert cycle.error == "cycle_or_unknown_dependency"
+
+    let unfrozen = sample_modes("p", "pi")?
+    let agent = host_blood.agents.Configuration { agent_id: "pi" }
+    unfrozen.max.steps[1u64] = .WorkSlice {
+        id: "work", title: "Work", project_id: "p", depends_on: [], agent: agent.clone(),
+    }
+    unfrozen.max.steps[2u64] = .Verify {
+        id: "review", title: "Review", depends_on: ["work", "freeze"], agent,
+    }
+    let .Some(freeze) = validate_orchestration_preview(unfrozen, ["p"], preview_deliverables()) else { assert false; return }
+    assert freeze.error == "worker_must_follow_contract_freeze"
+}

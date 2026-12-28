@@ -422,6 +422,174 @@ priv fn ow_seqs(events: Vec<host_blood.conversations.Activity>) -> Vec<u64> {
     seqs
 }
 
+priv layer OwChildDraft(root: str): host_blood.projects.onboarding.Worktree {
+    fn provision(_mission: str, _checkout: host_blood.projects.onboarding.CheckoutIdentity)
+        -> host_blood.projects.onboarding.ManagedDraft fails { host_blood.projects.onboarding.ReviewError } {
+        fail .CheckoutUnavailable
+    }
+    fn reopen(_draft: host_blood.projects.onboarding.ManagedDraft) -> str fails { host_blood.projects.onboarding.ReviewError } {
+        root.clone()
+    }
+}
+
+priv layer OwChildFallback: host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(_scope: host_blood.toolkits.codemode.RunScope, _call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        onboarding_tool_refused("fixture_fallback")
+    }
+}
+
+priv layer OwBashAdmission: host_blood.toolkits.codemode.ApprovalAdmission {
+    fn wait(request: host_blood.toolkits.codemode.ApprovalWait)
+        -> host_blood.toolkits.codemode.ApprovalResolution fails { host_blood.toolkits.codemode.ApprovalError } {
+        let ticket = request.ticket
+        assert ticket.command == .Some("printf note\nFilter saved output on stdin:\nwc -c")
+        assert ticket.cwd == .Some("notes")
+        assert ticket.project == .Some(OW_PROJECT)
+        assert ticket.action.normalized_json.contains(r#""cwd":"notes""#)
+        assert ticket.action.normalized_json.contains(r#""root_identity":["#)
+        assert ticket.action.normalized_json.contains(r#""cwd_identity":["#)
+        .Denied { note: .None }
+    }
+}
+
+test "Onboarding Bash approval displays the exact command and pins its working directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("onboarding-bash-admission")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        std.sys.Fs.make_dir_all(std.path.join(root, "notes"))?
+        let path = dir.join("host.sqlite3")?
+        ow_create_fixture(path)?
+        ow_seed_project(path, OW_PROJECT, "Setup")?
+        provide {
+            host_blood.projects.onboarding.Store.Sqlite(path),
+            host_blood.projects.onboarding.MissionStore.Sqlite(path),
+            OwChildDraft(root), host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+            host_blood.projects.onboarding.OnboardingApprovalAuthority,
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root),
+            host_blood.toolkits.workspace.ProjectNames.Omitted,
+            host_blood.toolkits.codemode.NoCancellation, OwBashAdmission,
+        } {
+            let _ = host_blood.projects.onboarding.Store.prepare(OW_PROJECT, OW_MISSION, .AskForApproval)?
+            let _ = host_blood.projects.onboarding.MissionStore.attach_draft(host_blood.projects.onboarding.ManagedDraft {
+                mission_id: OW_MISSION, checkout: ow_checkout(), base_oid: OW_BASE_OID,
+            })?
+            let _ = host_blood.projects.onboarding.Store.accept(OW_MISSION, host_blood.projects.onboarding.TurnInput {
+                attempt_id: OW_ATTEMPT_1, kind: .Start, text: "Inspect notes", selection: ow_selection(), ts_ms: 1u64,
+            })?
+            let scope = host_blood.toolkits.codemode.RunScope { mission_id: OW_MISSION, attempt_id: OW_ATTEMPT_1 }
+            let reply = onboarding_bash_tool(scope, host_blood.toolkits.codemode.ToolCall {
+                name: "bash", call_id: 1u64,
+                args_json: r#"{"command":"printf note","pipe":"wc -c","cwd":"notes"}"#,
+            }, "script", OW_MISSION, .Some("session"), host_blood.toolkits.codemode.deadline_in(5000u64))
+            assert !reply.ok && reply.result_json.contains(r#""code":"denied""#)
+        }
+    }
+}
+
+test "Onboarding foreground Explore is scoped to the active draft and replays its receipt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("onboarding-explore")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let external = std.test.TempDir.with_prefix("onboarding-explore-external")?
+        defer std.test.TempDir.close_quiet(move external)
+        let outside_file = external.join("notes.txt")?
+        std.sys.write_text(outside_file, "approved external note")?
+        let path = tmp.join("host.sqlite3")?
+        let root = tmp.path()
+        let program = tmp.join("fake-vibe")?
+        let prefix = "#!/bin/sh\nset -- accept '${root}/child'\n"
+        std.sys.write_text(program, "${prefix}${AR_FAKE_SCRIPT}")?
+        let fd = std.sys.Fs.open(program, .Read)?
+        std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+        std.sys.Fs.close(fd)?
+        let helper = tmp.join("fake-codemode")?
+        let external_frame = host_blood.toolkits.codemode.tool_call_frame(
+            1u64, "read", "{\"path\":${std.json.encode(outside_file)}}",
+        )
+        let done_frame = host_blood.toolkits.codemode.finished_frame(.Completed, "{}")
+        std.sys.write_text(helper, "#!/bin/sh\nIFS= read -r eval\nprintf '%s\\n' '${external_frame}'\nIFS= read -r result\nprintf '%s' \"$$result\" > '${root}/child-read'\nprintf '%s\\n' '${done_frame}'\n")?
+        let helper_fd = std.sys.Fs.open(helper, .Read)?
+        std.os.fchmod(helper_fd.borrow().raw_fd(), 0o755) catch { _ => () }
+        std.sys.Fs.close(helper_fd)?
+        std.sys.write_text(tmp.join("README.md")?, "onboarding draft")?
+        ow_create_fixture(path)?
+        ow_seed_project(path, OW_PROJECT, "Setup")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let schemas = LB_SCHEMA.split("CREATE TABLE subagent_runs")
+        let _ = db.exec("CREATE TABLE subagent_runs${schemas[1]}")?
+        let _ = db.exec("""
+            CREATE TABLE codemode_runs (script_id TEXT PRIMARY KEY, scope TEXT, conversation_id TEXT,
+                turn_id TEXT, ordinal INTEGER, code TEXT, line_count INTEGER, status TEXT, console_output TEXT,
+                return_preview TEXT, error_message TEXT, error_line INTEGER, paused_line INTEGER,
+                overflow_artifact_id TEXT, started_ms INTEGER, ended_ms INTEGER);
+            CREATE TABLE codemode_store (scope TEXT, conversation_id TEXT, key TEXT, value_json TEXT,
+                updated_ms INTEGER, PRIMARY KEY(scope, conversation_id, key));
+            """)?
+        provide {
+            host_blood.projects.onboarding.Store.Sqlite(path), host_blood.projects.onboarding.MissionStore.Sqlite(path),
+            OwChildDraft(root), host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+            host_blood.toolkits.workspace.Scan.Host, host_blood.toolkits.workspace.ProjectNames.Host,
+            host_blood.projects.SqliteStore(path), OwChildFallback,
+        } {
+            let _ = host_blood.projects.onboarding.Store.prepare(OW_PROJECT, OW_MISSION, .AskForApproval)?
+            let _ = host_blood.projects.onboarding.MissionStore.attach_draft(host_blood.projects.onboarding.ManagedDraft {
+                mission_id: OW_MISSION, checkout: ow_checkout(), base_oid: OW_BASE_OID,
+            })?
+            let _ = host_blood.projects.onboarding.Store.accept(OW_MISSION, host_blood.projects.onboarding.TurnInput {
+                attempt_id: OW_ATTEMPT_1, kind: .Start, text: "Explore", selection: ow_selection(), ts_ms: 1u64,
+            })?
+            let scope = host_blood.toolkits.codemode.RunScope { mission_id: OW_MISSION, attempt_id: OW_ATTEMPT_1 }
+            let grant = onboarding_child_grant(path, root, scope)?
+            assert grant.projects.len() == 1u64 && grant.projects[0].project_id == OW_PROJECT
+            let doc = host_blood.toolkits.codemode.subagent_document(.Onboarding)
+            assert doc.input_schema.contains(r#""enum":["explore"]"#)
+            assert !doc.input_schema.contains("background")
+            provide {
+                host_blood.toolkits.codemode.NoCancellation,
+                OnboardingChildReads(scope, true, host_blood.toolkits.workspace.ExternalScanScope {
+                    roots: [], protected_paths: [],
+                }),
+            } {
+                let read_call = host_blood.toolkits.codemode.ToolCall {
+                    name: "read", call_id: 1u64, args_json: r#"{"path":"README.md"}"#,
+                }
+                let read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, read_call)
+                assert read.ok && read.result_json.contains("onboarding draft")
+                let edit = host_blood.toolkits.codemode.ToolCall {
+                    name: "write", call_id: 2u64, args_json: r#"{"path":"README.md","text":"mutated"}"#,
+                }
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, edit).ok
+            }
+            let call = host_blood.toolkits.codemode.ToolCall {
+                name: "subagent.run", call_id: 1u64,
+                args_json: "{\"preset\":\"explore\",\"task\":\"Read the note\",\"paths\":[${std.json.encode(outside_file)}]}",
+            }
+            provide { OnboardingSubagentTools(path, root, helper, program, root, host_blood.toolkits.codemode.deadline_in(10000u64)) } {
+                let general = call.clone()
+                general.args_json = r#"{"preset":"general","task":"Do something"}"#
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, general).ok
+                let foreign = call.clone()
+                foreign.args_json = "{\"preset\":\"explore\",\"task\":\"Read\",\"projects\":[\"$OW_OTHER_PROJECT\"]}"
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, foreign).ok
+                let first = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+                assert first.ok
+                assert first.result_json.contains("Evidence reviewed.")
+                let received = art_text(tmp.join("child-read")?)
+                assert received.contains(r#""ok":true"#) && received.contains("approved external note")
+                let replay = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+                assert replay.ok && replay.result_json == first.result_json
+                assert art_count(path, "subagent_runs")? == 1u64
+                assert art_text(tmp.join("child.launches")?) == "x"
+                host_blood.projects.onboarding.Store.finish(OW_MISSION, OW_ATTEMPT_1, .Completed, .None, 2u64)?
+                assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call).ok
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mission read
 // ---------------------------------------------------------------------------------------------

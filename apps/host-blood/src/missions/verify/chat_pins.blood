@@ -1,0 +1,81 @@
+namespace host_blood.missions.verify
+
+@derive(Eq)
+priv struct VerifyChatPins {
+    pub input: host_blood.missions.MergeReviewInput,
+    pub members: Vec<host_blood.missions.MergeMember>,
+    pub seal: str,
+    pub version: i64,
+    pub selection: str,
+    pub verdict: Option<str>,
+}
+
+/// Capture the saved review and all its worktree identities in one
+/// SQLite read. The caller verifies Git outside the writer transaction,
+/// then compares this snapshot before inserting a fresh request.
+priv fn vc_pins(
+    mut db: bsqlite.Database, mission: str, review: str,
+) -> Option<VerifyChatPins> needs { std.sys.Fs } fails { VerifyChatError } {
+    let rows = db.query_params(
+        "SELECT r.input_json,i.seal,s.version,m.project_id,m.location,m.base_commit,
+                m.branch,m.path,m.directory_id,m.base_branch,b.build_id,b.revision,r.round,a.selection_json,r.verdict_json
+         FROM lifecycle_reviews r JOIN verify_inputs i USING(review_id)
+         JOIN build_authorizations b USING(build_id) JOIN lifecycle_state s USING(build_id)
+         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+         JOIN mission_approvals a ON a.mission_id=b.mission_id
+         JOIN build_members m ON m.build_id=b.build_id AND m.state='ready'
+         WHERE b.mission_id=?1 AND r.review_id=?2 AND s.review_id=r.review_id
+           AND s.round=r.round AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+         ORDER BY m.project_id LIMIT 9",
+        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(review)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let raw = vc_text(rows, 0u64, 0u64)?
+    let input = std.json.decode<host_blood.missions.MergeReviewInput>(raw) ?? fail .Store
+    if input.build.mission_id != mission || input.review_id != review
+        || input.build.build_id != vc_text(rows, 0u64, 10u64)?
+        || input.build.spec_revision.to_i64() != vc_i64(rows, 0u64, 11u64)?
+        || input.round.to_i64() != vc_i64(rows, 0u64, 12u64)?
+        || input.projects.len() != rows.len() || rows.len() > 8u64 { return .None }
+    let members: Vec<host_blood.missions.MergeMember> = []
+    for index in 0..rows.len() {
+        let pin = input.projects[index]
+        let location = std.json.decode<host_blood.missions.MergeLocation>(vc_text(rows, index, 4u64)?) ?? fail .Store
+        let project = vc_text(rows, index, 3u64)?
+        let branch = vc_text(rows, index, 6u64)?
+        if project != pin.project_id || branch != "sakti/m/$mission/$project"
+            || vc_text(rows, index, 9u64)? != pin.target_branch { return .None }
+        members.push(host_blood.missions.MergeMember {
+            project, location, branch,
+            base: vc_text(rows, index, 5u64)?,
+            tree: vc_text(rows, index, 7u64)?,
+            directory: vc_text(rows, index, 8u64)?,
+        })
+    }
+    .Some(VerifyChatPins {
+        input, members, seal: vc_text(rows, 0u64, 1u64)?, version: vc_i64(rows, 0u64, 2u64)?,
+        selection: vc_text(rows, 0u64, 13u64)?, verdict: vc_opt_text(rows, 0u64, 14u64)?,
+    })
+}
+
+priv fn vc_inspect_pins(path: str, pins: VerifyChatPins) -> bool needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    let parent = std.path.parent(path) ?? return false
+    let root = std.path.resolve(parent) ?? return false
+    let worktrees = std.path.join(std.path.join(std.path.join(root, "missions"), pins.input.build.mission_id), "worktrees")
+    for index in 0..pins.members.len() {
+        let member = pins.members[index]
+        if member.tree != std.path.join(worktrees, member.project)
+            || !host_blood.missions.verify_review_worktree_pins(member, pins.input.projects[index]) { return false }
+    }
+    true
+}
+
+priv fn vc_inspected(path: str, pins: Option<VerifyChatPins>) -> Option<VerifyChatPins> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    let .Some(snapshot) = pins else { return .None }
+    if !vc_inspect_pins(path, snapshot) { return .None }
+    .Some(snapshot.clone())
+}

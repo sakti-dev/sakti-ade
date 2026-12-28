@@ -65,6 +65,14 @@ priv const DURABLE_RUN_INTERRUPT_SQL: str = "UPDATE codemode_runs
     SET status = 'interrupted', ended_ms = MAX(started_ms, ?), paused_line = NULL
     WHERE status = 'running'"
 
+priv const DURABLE_RUN_INTERRUPT_WITH_APPROVALS_SQL: str = "UPDATE codemode_runs
+    SET status = 'interrupted', ended_ms = MAX(started_ms, ?),
+        paused_line = CASE WHEN EXISTS(
+            SELECT 1 FROM codemode_pending_approvals p
+            WHERE p.script_id = codemode_runs.script_id AND p.status = 'pending'
+        ) THEN paused_line ELSE NULL END
+    WHERE status = 'running'"
+
 priv fn durable_int(value: u64) -> i64 fails { DurabilityError } {
     if value > DURABLE_RUN_I64_MAX { fail .LimitExceeded }
     value.to_i64()
@@ -198,8 +206,16 @@ pub fn interrupt_durable_runs(
     let db = durable_open(path, true)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let approvals = tx.query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_pending_approvals'",
+        ) catch { _ => fail .Unavailable }
+        let sql = if approvals.is_empty() {
+            DURABLE_RUN_INTERRUPT_SQL
+        } else {
+            DURABLE_RUN_INTERRUPT_WITH_APPROVALS_SQL
+        }
         let changed = tx.exec_params(
-            DURABLE_RUN_INTERRUPT_SQL,
+            sql,
             [bsqlite.OwnedVal.Int(ended)],
         ) catch { _ => fail .Unavailable }
         if changed < 0i64 { fail .Unavailable }

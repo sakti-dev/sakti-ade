@@ -1,0 +1,1702 @@
+namespace host_blood.workers
+
+// Attempt-local Worker conversation and handoff parity with
+// `apps/host/src/workers/chat/`. The scope and authorization checks read the
+// same durable lifecycle, worker control and run tables as the reference Host.
+// Messages are persisted once per request id; the normal Worker scheduler owns
+// execution and reply publication.
+
+@derive(Copy, Eq)
+pub enum ChatError {
+    Invalid,
+    MissingMission,
+    MissingSlice,
+    MissingAttempt,
+    Stale,
+    Closed,
+    Conflict,
+    Full,
+    UnsupportedModel,
+    SwitchBlocked,
+    Store,
+}
+
+pub fn chat_error_code(error: ChatError) -> str {
+    match error {
+        .Invalid => "invalid_request",
+        .MissingMission => "mission_not_found",
+        .MissingSlice => "work_slice_not_found",
+        .MissingAttempt => "attempt_not_found",
+        .Stale => "stale_attempt",
+        .Closed => "chat_closed",
+        .Conflict => "idempotency_conflict",
+        .Full => "queue_full",
+        .UnsupportedModel => "unsupported_worker_model",
+        .SwitchBlocked => "worker_switch_blocked",
+        .Store => "store_unavailable",
+    }
+}
+
+pub fn chat_error_status(error: ChatError) -> u16 {
+    match error {
+        .Invalid => 400,
+        .MissingMission | .MissingSlice | .MissingAttempt => 404,
+        .Stale | .Closed | .Conflict | .Full | .SwitchBlocked => 409,
+        .UnsupportedModel => 422,
+        .Store => 503,
+    }
+}
+
+pub struct ChatPage {
+    pub attempt_id: Option<str>,
+    pub after_message: u64,
+    pub after_reply: u64,
+    pub limit: u64,
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub sequence: u64,
+    pub attempt_id: str,
+    pub request_id: str,
+    pub text: str,
+    pub status: str,
+    pub reply_generation: Option<u64>,
+    @std.Json(omit_empty)
+    pub selection: Option<host_blood.agents.Selection> = .None,
+}
+
+@derive(std.Json)
+pub struct ModelChange {
+    pub from: host_blood.agents.Selection,
+    pub to: host_blood.agents.Selection,
+}
+
+@derive(std.Json)
+pub struct WorkerReply {
+    pub generation: u64,
+    pub operation_id: str,
+    pub message_sequence: Option<u64>,
+    pub text: str,
+    pub running: bool,
+    @std.Json(omit_empty)
+    pub context_origin: Option<str> = .None,
+    pub error_code: Option<str>,
+    @std.Json(omit_empty)
+    pub activity: Option<host_blood.missions.specify.TurnActivity> = .None,
+    @std.Json(omit_empty)
+    pub model_change: Option<ModelChange> = .None,
+}
+
+@derive(std.Json)
+pub struct UserControl {
+    pub state: str,
+    pub can_stop: bool,
+    pub can_resume: bool,
+    pub can_request_help: bool,
+    pub help_requested: bool,
+}
+
+@derive(std.Json)
+pub struct WorkerChat {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: Option<str>,
+    pub chat_state: Option<str>,
+    pub can_send: bool,
+    @std.Json(omit_empty)
+    pub user_control: Option<UserControl> = .None,
+    @std.Json(omit_empty)
+    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub messages: Vec<ChatMessage>,
+    pub replies: Vec<WorkerReply>,
+    pub next_message_cursor: Option<u64>,
+    pub next_reply_cursor: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct ChatRequirements {
+    pub constraints: Vec<str> = [],
+    pub acceptance_criteria: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ChatHandoff {
+    pub title: str,
+    pub objective: str,
+    pub project_id: str,
+    pub depends_on: Vec<str>,
+    pub requirements: ChatRequirements,
+    pub specification_revision: u64,
+    pub specification: str,
+    pub project_scope: Option<str>,
+    pub references: Vec<host_blood.missions.specify.ResolvedReference>,
+}
+
+@derive(std.Json)
+pub struct HandoffReceipt {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub handoff: Option<ChatHandoff>,
+}
+
+@derive(std.Json)
+pub struct ChatFinishReceipt {
+    pub attempt_id: str,
+    pub request_id: str,
+}
+
+pub struct ChatSendResult {
+    pub created: bool,
+    pub message: ChatMessage,
+}
+
+pub struct ChatFinishResult {
+    pub created: bool,
+    pub request: ChatFinishReceipt,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WcSliceDecl {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub objective: str,
+    pub depends_on: Vec<str> = [],
+    pub worker: Option<host_blood.agents.Configuration> = .None,
+}
+
+@derive(std.Json)
+priv struct WcGraphDoc {
+    pub slices: Vec<WcSliceDecl>,
+}
+
+@derive(std.Json)
+priv struct WcProjectJson {
+    pub project_id: str,
+    pub base_branch: str,
+}
+
+@derive(std.Json)
+priv struct WcLocation {
+    pub root: str,
+    pub common: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WcAssignment {
+    pub slice: WcSliceDecl,
+    pub specification: host_blood.missions.specify.ReferenceRevision,
+    pub requirements: ChatRequirements,
+}
+
+priv struct WcScope {
+    pub mission: str,
+    pub build: str,
+    pub slice: WcSliceDecl,
+    pub current: Option<str>,
+}
+
+priv const WC_CURRENT_WORKERS_SQL: str =
+    "SELECT attempt_id FROM lifecycle_current_workers
+     WHERE build_id=? AND slice_id=? AND project_id=?";
+
+priv const WC_OWNED_ATTEMPT_SQL: str =
+    "SELECT build_id=? AND slice_id=? AND project_id=?
+     FROM lifecycle_worker_attempts WHERE attempt_id=?";
+
+priv const WC_SPEC_REVISION_SQL: str =
+    "SELECT origin,source_turn_id,content FROM specify_revisions JOIN specify_approvals
+     USING(mission_id,revision) WHERE mission_id=? AND revision=?";
+
+priv const WC_PROJECT_MEMBER_SQL: str =
+    "SELECT m.project_json,p.root_path,p.common_dir FROM mission_members m
+     JOIN projects p USING(project_id) WHERE m.mission_id=? AND m.project_id=?";
+
+priv const WC_DEP_COMPLETED_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+     JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
+     JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+     WHERE build_id=? AND slice_id=? AND state='completed')";
+
+priv const WC_AUTHORIZED_SQL: str = "SELECT k.selection_json,h.clean_oid,r.operation_id
+             FROM lifecycle_worker_attempts w
+             JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
+             JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
+             JOIN lifecycle_state s USING(build_id)
+             JOIN worker_control k USING(attempt_id)
+             LEFT JOIN worker_modes m USING(build_id)
+             LEFT JOIN worker_chat_attempts h USING(attempt_id)
+             LEFT JOIN worker_runs r ON r.attempt_id=w.attempt_id AND r.generation=(
+                 SELECT max(generation) FROM worker_runs WHERE attempt_id=w.attempt_id)
+             WHERE w.attempt_id=? AND w.build_id=? AND w.slice_id=? AND w.project_id=?
+               AND a.state='prepared' AND w.error_code IS NULL AND k.intent IS NULL
+               AND s.phase='build' AND s.resume_required=0
+               AND w.permission_mode=coalesce(m.mode,'full_access')
+               AND (k.permission_id IS NULL OR w.state='waiting_permission' OR EXISTS(
+                    SELECT 1 FROM worker_permissions p WHERE p.attempt_id=w.attempt_id
+                     AND p.permission_id=k.permission_id AND p.decision IS NOT NULL))
+               AND NOT EXISTS (SELECT 1 FROM lifecycle_completed_attempts c WHERE c.attempt_id=w.attempt_id)
+               AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
+                    WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id)
+               AND NOT EXISTS (SELECT 1 FROM worker_chat_messages msg
+                    WHERE msg.attempt_id=w.attempt_id AND (
+                      (msg.status IN ('uncertain','undelivered','failed')
+                       AND NOT EXISTS (SELECT 1 FROM worker_stop_boundaries h WHERE h.operation_id=msg.operation_id)
+                       AND NOT (msg.status='undelivered' AND EXISTS (
+                         SELECT 1 FROM worker_operation_models models
+                         JOIN worker_runs stopped USING(operation_id)
+                         WHERE stopped.operation_id=msg.operation_id
+                           AND stopped.dispatch='not_dispatched' AND stopped.reaped=1
+                           AND models.selection!=models.previous)))
+                      OR (msg.operation_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM worker_runs bound WHERE bound.attempt_id=w.attempt_id
+                        AND bound.operation_id=msg.operation_id))))
+               AND NOT EXISTS (SELECT 1 FROM worker_runs old
+                    WHERE old.attempt_id=w.attempt_id AND old.reaped=0 AND old.generation<>w.version)
+               AND NOT EXISTS (SELECT 1 FROM worker_action_requests p
+                    WHERE p.attempt_id=w.attempt_id AND p.disposition='open'
+                    AND NOT EXISTS (SELECT 1 FROM worker_live_actions v WHERE v.permission_id=p.permission_id))
+               AND (
+                 (w.state='prepared' AND k.safe=1
+                   AND (r.generation IS NULL OR (r.reaped=1 AND (
+                     (r.dispatch='dispatched' AND (r.error_code IS NULL OR EXISTS(
+                       SELECT 1 FROM worker_stop_boundaries h WHERE h.operation_id=r.operation_id)))
+                     OR (r.dispatch='not_dispatched' AND (r.error_code IS NULL OR r.error_code='host_interrupted'
+                       OR EXISTS(SELECT 1 FROM worker_operation_models model
+                         WHERE model.operation_id=r.operation_id AND model.selection!=model.previous)))))))
+                 OR (w.state='starting' AND k.safe=1 AND r.generation=w.version
+                     AND r.dispatch='not_dispatched' AND r.reaped=0 AND r.error_code IS NULL)
+                 OR (w.state='running' AND r.generation=w.version AND r.reaped=0
+                     AND r.dispatch IN ('unknown','dispatched') AND r.error_code IS NULL)
+                 OR (w.state='waiting_permission' AND k.safe=1 AND k.checkpoint IS NOT NULL
+                     AND r.reaped=1 AND r.dispatch='dispatched' AND r.error_code IS NULL
+                     AND EXISTS (SELECT 1 FROM worker_permissions p
+                         WHERE p.attempt_id=w.attempt_id AND p.permission_id=k.permission_id
+                           AND p.operation_id=r.operation_id AND p.decision IS NULL AND p.applied_by IS NULL))
+               )";
+
+priv const WC_QUEUE_FULL_SQL: str =
+    "SELECT count(*)>=8 FROM worker_chat_messages
+     WHERE attempt_id=? AND status IN ('queued','dispatching')";
+priv const WC_CHAT_STATE_SQL: str =
+    "SELECT state FROM worker_chat_attempts WHERE attempt_id=?";
+priv const WC_EFFECTIVE_SELECTION_SQL: str =
+    "SELECT coalesce((SELECT m.selection FROM worker_runs r
+          LEFT JOIN worker_operation_models m USING(operation_id)
+          WHERE r.attempt_id=k.attempt_id AND r.dispatch='dispatched'
+          ORDER BY r.generation DESC LIMIT 1),k.selection_json)
+         FROM worker_control k WHERE attempt_id=?";
+priv const WC_EXISTING_MESSAGE_SQL: str =
+    "SELECT m.seq,m.attempt_id,m.request_id,m.text,m.status,r.generation,m.operation_id IS NOT NULL,s.selection
+         FROM worker_chat_messages m LEFT JOIN worker_runs r USING(operation_id,attempt_id)
+         LEFT JOIN worker_message_models s USING(seq)
+         WHERE m.attempt_id=? AND m.request_id=?";
+priv const WC_SWITCH_BLOCKED_SQL: str =
+    "SELECT coalesce((SELECT mode FROM worker_modes WHERE build_id=?1),'full_access')!='full_access'
+                    OR EXISTS(SELECT 1 FROM worker_chat_messages WHERE attempt_id=?2 AND status='queued')";
+priv const WC_QUEUE_SWITCH_BLOCKED_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM worker_chat_messages m JOIN worker_message_models s USING(seq)
+         WHERE m.attempt_id=?1 AND m.status IN ('queued','dispatching')
+           AND json_extract(s.selection,'$.configuration.agent_id')!=json_extract(?2,'$.configuration.agent_id'))";
+priv const WC_NATIVE_DISPATCH_TABLE_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='worker_native_dispatches')";
+priv const WC_NATIVE_MODEL_USED_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM worker_native_dispatches d JOIN worker_runs r USING(operation_id)
+         WHERE d.attempt_id=? AND r.dispatch='dispatched')";
+
+priv fn wc_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { ChatError } {
+    let db = try {
+        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    } catch {
+        _ => fail .Store,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn wc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return false }
+    (cell.as_i64() ?? 0i64) != 0i64
+}
+
+priv fn wc_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { ChatError } {
+    let .Some(cell) = rows.cell(row, col) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.clone()
+}
+
+priv fn wc_opt_text(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { ChatError } {
+    let .Some(cell) = rows.cell(row, col) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.clone())
+}
+
+priv fn wc_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { ChatError } {
+    let .Some(cell) = rows.cell(row, col) else { fail .Store }
+    cell.as_i64() ?? fail .Store
+}
+
+priv fn wc_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { ChatError } {
+    let .Some(cell) = rows.cell(row, col) else { fail .Store }
+    if cell.is_null() { return .None }
+    .Some(cell.as_i64() ?? fail .Store)
+}
+
+priv fn wc_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { ChatError } {
+    wc_i64(rows, row, col)? != 0i64
+}
+
+priv fn wc_counter(value: i64) -> u64 fails { ChatError } {
+    if value < 1i64 || value > 9007199254740991i64 { fail .Store }
+    value.to_u64()
+}
+
+priv fn wc_generation(value: i64) -> u64 fails { ChatError } {
+    if value < 1i64 { fail .Store }
+    value.to_u64()
+}
+
+priv fn wc_canonical(value: str) -> bool {
+    host_blood.workers.attempt_details.canonical_uuid(value)
+}
+
+priv fn wc_valid_text(text: str) -> bool {
+    !text.trim().is_empty() && text.len() >= 1u64 && text.len() <= 8192u64
+        && !text.contains("\0")
+}
+
+priv fn wc_valid_worker(config: host_blood.agents.Configuration) -> bool {
+    let agent = config.agent_id == "mistral-vibe" || config.agent_id == "pi"
+        || config.agent_id == "codex" || config.agent_id == "antigravity"
+    if !agent { return false }
+    if config.model is .Some(model) {
+        if !wc_selection_value(model.clone()) { return false }
+    }
+    if config.options.len() > 32u64 { return false }
+    for key in config.options.keys_view() {
+        if config.options.get_view(key.clone()) is .None { return false }
+        if !wc_option_key(key) { return false }
+        let .Some(value) = config.options.get_view(key) else { return false }
+        if !wc_selection_value(value) { return false }
+    }
+    true
+}
+
+priv fn wc_option_key(key: str) -> bool {
+    key == "thinking" || key == "reasoning" || key == "reasoning_effort"
+        || key == "reasoning-effort" || key == "thought_level"
+        || key == "thought-level" || key == "thinking_level"
+        || key == "thinkingLevel"
+}
+
+priv fn wc_selection_value(value: str) -> bool {
+    if value.len() > 256u64 || value.is_empty() || value.trim() != value { return false }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) { return false }
+    }
+    true
+}
+
+priv fn wc_switch_supported(to: host_blood.agents.Selection) -> bool {
+    let target = to.configuration
+    if to.profile_id is .Some(_) { return false }
+    if !wc_valid_worker(target.clone()) { return false }
+    if target.model is .None { return false }
+    if target.options.len() != 1u64 { return false }
+    match target.agent_id {
+        "codex" => target.options.get_view("reasoning_effort") is .Some(_),
+        "pi" => target.options.get_view("thought_level") is .Some(_),
+        "mistral-vibe" => target.options.get_view("thinking") is .Some(_),
+        _ => false,
+    }
+}
+
+priv fn wc_resolve_worker(
+    declared: Option<host_blood.agents.Configuration>,
+    approved: host_blood.agents.Selection,
+) -> host_blood.agents.Selection {
+    match declared.clone() {
+        .None => approved.clone(),
+        .Some(configuration) => host_blood.agents.Selection {
+            configuration: configuration.clone(),
+            profile_id: .None,
+        },
+    }
+}
+
+priv fn wc_runtime_enabled(mut db: bsqlite.Database, agent: str) -> bool needs { std.sys.Fs } fails { ChatError } {
+    if !wc_table_exists(mut db, "agents_disabled") { return true }
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM agents_disabled WHERE agent_id=?1)",
+        [bsqlite.OwnedVal.text(agent)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { fail .Store }
+    !wc_bool(rows, 0u64, 0u64)?
+}
+
+priv fn wc_lookup_scope(
+    mut db: bsqlite.Database, mission: str, sid: str, requested: Option<str>,
+) -> WcScope needs { std.sys.Fs } fails { ChatError } {
+    let gate = db.query_params(
+        "SELECT b.build_id,coalesce(g.state,'pending'),g.error_code,g.graph
+         FROM mission_approvals a LEFT JOIN build_authorizations b USING(mission_id)
+         LEFT JOIN slice_generations g USING(build_id) WHERE a.mission_id=?1 LIMIT 1",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    ) catch { _ => fail .Store }
+    if gate.is_empty() { fail .MissingMission }
+    let .Some(build_cell) = gate.cell(0u64, 0u64) else { fail .Store }
+    if build_cell.is_null() { fail .MissingSlice }
+    let .Some(build_text) = build_cell.as_str() else { fail .Store }
+    let build = build_text.clone()
+    let slices: Vec<WcSliceDecl> = []
+    if wc_table_exists(mut db, "slice_generations") {
+        let graph_rows = db.query_params(
+            "SELECT graph FROM slice_generations WHERE build_id=?1",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) catch { _ => fail .Store }
+        if !graph_rows.is_empty() {
+            if wc_opt_text(graph_rows, 0u64, 0u64)? is .Some(raw) {
+                let doc = std.json.decode<WcGraphDoc>(raw) ?? fail .Store
+                for item in doc.slices.view_of() { slices.push(item.clone()) }
+            }
+        }
+    }
+    if wc_table_exists(mut db, "lifecycle_rework") {
+        let patches = db.query_params(
+            "SELECT graph_json FROM lifecycle_rework WHERE build_id=?1 ORDER BY round",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) catch { _ => fail .Store }
+        for index in 0..patches.len() {
+            let raw = wc_text(patches, index, 0u64)?
+            let extra = std.json.decode<Vec<WcSliceDecl>>(raw) ?? fail .Store
+            for item in extra.view_of() { slices.push(item.clone()) }
+        }
+    }
+    let chosen: Option<WcSliceDecl> = .None
+    for item in slices.view_of() {
+        if item.id == sid {
+            chosen = .Some(item.clone())
+            break
+        }
+    }
+    let .Some(slice) = chosen else { fail .MissingSlice }
+    let reservation: Option<str> = if wc_table_exists(mut db, "slice_attempts") {
+        let rows = db.query_params(
+            "SELECT attempt_id FROM slice_attempts
+             WHERE build_id=?1 AND slice_id=?2 AND project_id=?3 LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build.clone()),
+                bsqlite.OwnedVal.text(sid.clone()),
+                bsqlite.OwnedVal.text(slice.project_id.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if rows.is_empty() { .None } else { wc_opt_text(rows, 0u64, 0u64)? }
+    } else {
+        .None
+    }
+    let current: Option<str> = .None
+    if wc_table_exists(mut db, "lifecycle_current_workers") {
+        let rows = db.query_params(
+            WC_CURRENT_WORKERS_SQL,
+            [
+                bsqlite.OwnedVal.text(build.clone()),
+                bsqlite.OwnedVal.text(sid.clone()),
+                bsqlite.OwnedVal.text(slice.project_id.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if !rows.is_empty() {
+            current = wc_opt_text(rows, 0u64, 0u64)?
+        }
+    }
+    if current is .None { current = reservation.clone() }
+    if current is .None && wc_table_exists(mut db, "blood_multi_slices") {
+        let rows = db.query_params(
+            "SELECT attempt_id FROM blood_multi_slices
+             WHERE build_id=?1 AND slice_id=?2 AND project_id=?3 LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build.clone()),
+                bsqlite.OwnedVal.text(sid.clone()),
+                bsqlite.OwnedVal.text(slice.project_id.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if !rows.is_empty() { current = wc_opt_text(rows, 0u64, 0u64)? }
+    }
+    let candidate: Option<str> = match requested {
+        .Some(value) => .Some(value.clone()),
+        .None => current.clone(),
+    }
+    match candidate {
+        .Some(aid) => {
+            if !wc_canonical(aid.clone()) { fail .MissingAttempt }
+            let owned = if wc_table_exists(mut db, "lifecycle_worker_attempts") {
+                let rows = db.query_params(
+                    WC_OWNED_ATTEMPT_SQL,
+                    [
+                        bsqlite.OwnedVal.text(build.clone()),
+                        bsqlite.OwnedVal.text(sid.clone()),
+                        bsqlite.OwnedVal.text(slice.project_id.clone()),
+                        bsqlite.OwnedVal.text(aid.clone()),
+                    ],
+                ) catch { _ => fail .Store }
+                if rows.is_empty() {
+                    reservation == .Some(aid.clone())
+                } else {
+                    wc_bool(rows, 0u64, 0u64)?
+                }
+            } else {
+                reservation == .Some(aid.clone())
+            }
+            if !owned { fail .MissingAttempt }
+        },
+        .None => (),
+    }
+    WcScope { mission: mission.clone(), build: build, slice: slice, current: current }
+}
+
+priv fn wc_approved_selection(
+    mut db: bsqlite.Database, mission: str,
+) -> Option<host_blood.agents.Selection> needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query_params(
+        "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
+        [bsqlite.OwnedVal.text(mission)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let raw = wc_text(rows, 0u64, 0u64)?
+    let decoded = std.json.decode<host_blood.agents.Selection>(raw) ?? fail .Store
+    .Some(decoded)
+}
+
+priv fn wc_ledger(
+    mut db: bsqlite.Database, build: str,
+) -> Option<(str, u64, str)> needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query_params(
+        "SELECT b.mission_id,b.revision,b.specification FROM build_authorizations b
+         JOIN mission_delivery_gate d USING(mission_id,build_id)
+         WHERE b.build_id=?1 AND b.state='ready' AND d.approved_revision=b.revision
+           AND d.spec_revision=b.revision
+           AND NOT EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=b.build_id AND m.state!='ready')
+           AND (SELECT count(*) FROM build_members m WHERE m.build_id=b.build_id) =
+               (SELECT count(*) FROM mission_members m WHERE m.mission_id=b.mission_id)",
+        [bsqlite.OwnedVal.text(build)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let mission = wc_text(rows, 0u64, 0u64)?
+    let revision_value = wc_i64(rows, 0u64, 1u64)?
+    if revision_value <= 0i64 { fail .Store }
+    let specification = wc_text(rows, 0u64, 2u64)?
+    .Some((mission, revision_value.to_u64(), specification))
+}
+
+priv fn wc_approved(
+    mut db: bsqlite.Database, scope: WcScope, selection: str,
+) -> bool needs { std.sys.Fs } fails { ChatError } {
+    let .Some((mission, revision, specification)) = wc_ledger(mut db, scope.build.clone())? else {
+        return false
+    }
+    if mission != scope.mission { return false }
+    let .Some(approved) = wc_approved_selection(mut db, scope.mission.clone())? else {
+        return false
+    }
+    let expected = wc_resolve_worker(scope.slice.worker.clone(), approved)
+    let parsed = match try std.json.decode<host_blood.agents.Selection>(selection.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    if parsed != expected { return false }
+    let spec = match try std.json.decode<host_blood.missions.specify.ReferenceRevision>(
+        specification.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let revision_rows = db.query_params(
+        WC_SPEC_REVISION_SQL,
+        [
+            bsqlite.OwnedVal.text(scope.mission.clone()),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    ) catch { _ => fail .Store }
+    if revision_rows.is_empty() { return false }
+    let origin = wc_text(revision_rows, 0u64, 0u64)?
+    let source = wc_opt_text(revision_rows, 0u64, 1u64)?
+    let content_raw = wc_text(revision_rows, 0u64, 2u64)?
+    let content = match try std.json.decode<host_blood.missions.specify.ReferenceContent>(
+        content_raw,
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    if spec.mission_id != scope.mission || spec.revision != revision
+        || spec.origin != origin || spec.source_turn_id != source
+        || std.json.encode(spec.content.clone()) != std.json.encode(content)
+    {
+        return false
+    }
+    let members = db.query_params(
+        "SELECT m.project_id,m.base_branch,m.base_commit,m.branch,m.location,m.path,m.directory_id,
+                a.project_id IS NOT NULL
+         FROM build_members m LEFT JOIN mission_members a ON a.mission_id=?1 AND a.project_id=m.project_id
+         WHERE m.build_id=?2 ORDER BY m.project_id",
+        [
+            bsqlite.OwnedVal.text(scope.mission.clone()),
+            bsqlite.OwnedVal.text(scope.build.clone()),
+        ],
+    ) catch { _ => fail .Store }
+    for index in 0..members.len() {
+        if !wc_bool(members, index, 7u64)? { return false }
+        let member_id = wc_text(members, index, 0u64)?
+        let base_branch = wc_text(members, index, 1u64)?
+        let location_raw = wc_text(members, index, 4u64)?
+        let project_rows = db.query_params(
+            WC_PROJECT_MEMBER_SQL,
+            [
+                bsqlite.OwnedVal.text(scope.mission.clone()),
+                bsqlite.OwnedVal.text(member_id.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if project_rows.is_empty() { return false }
+        let project_raw = wc_text(project_rows, 0u64, 0u64)?
+        let root = wc_text(project_rows, 0u64, 1u64)?
+        let common = wc_text(project_rows, 0u64, 2u64)?
+        let project = match try std.json.decode<WcProjectJson>(project_raw) {
+            .Ok(value) => value,
+            .Err(_) => return false,
+        }
+        let location = match try std.json.decode<WcLocation>(location_raw) {
+            .Ok(value) => value,
+            .Err(_) => return false,
+        }
+        if project.project_id != member_id || project.base_branch != base_branch
+            || location.root != root || location.common != common
+        {
+            return false
+        }
+    }
+    for dep in scope.slice.depends_on.view_of() {
+        let rows = db.query_params(
+            WC_DEP_COMPLETED_SQL,
+            [
+                bsqlite.OwnedVal.text(scope.build.clone()),
+                bsqlite.OwnedVal.text(dep.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if rows.is_empty() || !wc_bool(rows, 0u64, 0u64)? { return false }
+    }
+    true
+}
+
+priv fn wc_authorized(
+    mut db: bsqlite.Database, scope: WcScope, aid: str,
+) -> bool needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query_params(
+        WC_AUTHORIZED_SQL,
+        [
+            bsqlite.OwnedVal.text(aid),
+            bsqlite.OwnedVal.text(scope.build.clone()),
+            bsqlite.OwnedVal.text(scope.slice.id.clone()),
+            bsqlite.OwnedVal.text(scope.slice.project_id.clone()),
+        ],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return false }
+    let selection = wc_text(rows, 0u64, 0u64)?
+    let oid = wc_opt_text(rows, 0u64, 1u64)?
+    let op = wc_opt_text(rows, 0u64, 2u64)?
+    if oid is .Some(value) {
+        if !wc_full_oid(value) { return false }
+    }
+    if op is .Some(value) {
+        if !wc_canonical(value) { return false }
+    }
+    wc_approved(mut db, scope, selection)?
+}
+
+priv fn wc_full_oid(value: str) -> bool {
+    if value.len() != 40u64 && value.len() != 64u64 { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv fn wc_state(mut db: bsqlite.Database, aid: str) -> Option<str> needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query_params(
+        WC_CHAT_STATE_SQL, [bsqlite.OwnedVal.text(aid)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let state = wc_opt_text(rows, 0u64, 0u64)?
+    match state {
+        .None => .None,
+        .Some(value) => {
+            if value == "open" || value == "closing" || value == "closed" {
+                .Some(value)
+            } else {
+                fail .Store
+            }
+        },
+    }
+}
+
+priv fn wc_gate(
+    mut db: bsqlite.Database, scope: WcScope, aid: str, state: Option<str>, finish: bool,
+) -> () needs { std.sys.Fs } fails { ChatError } {
+    if scope.current != .Some(aid.clone()) { fail .Stale }
+    match state {
+        .Some(value) => if value == "closing" || value == "closed" { fail .Closed },
+        .None => (),
+    }
+    if !wc_authorized(mut db, scope.clone(), aid.clone())? { fail .Stale }
+    if finish && state != .Some("open".clone()) { fail .Closed }
+    if !finish {
+        let rows = db.query_params(
+            WC_QUEUE_FULL_SQL, [bsqlite.OwnedVal.text(aid)],
+        ) catch { _ => fail .Store }
+        if rows.is_empty() { fail .Store }
+        if wc_bool(rows, 0u64, 0u64)? { fail .Full }
+    }
+}
+
+priv fn wc_native_dispatch_installed(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query(WC_NATIVE_DISPATCH_TABLE_SQL) catch { _ => fail .Store }
+    if rows.is_empty() { fail .Store }
+    wc_bool(rows, 0u64, 0u64)?
+}
+
+priv fn wc_native_models(mut db: bsqlite.Database, aid: str) -> bool needs { std.sys.Fs } fails { ChatError } {
+    if !wc_native_dispatch_installed(mut db)? { return false }
+    let rows = db.query_params(
+        WC_NATIVE_MODEL_USED_SQL, [bsqlite.OwnedVal.text(aid)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { fail .Store }
+    wc_bool(rows, 0u64, 0u64)?
+}
+
+priv fn wc_effective_selection(
+    mut db: bsqlite.Database, aid: str,
+) -> Option<str> needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query_params(
+        WC_EFFECTIVE_SELECTION_SQL, [bsqlite.OwnedVal.text(aid)],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    wc_opt_text(rows, 0u64, 0u64)?
+}
+
+priv fn wc_selection_column(
+    rows: bsqlite.RowSet, row: u64, col: u64,
+) -> Option<host_blood.agents.Selection> fails { ChatError } {
+    let raw = wc_opt_text(rows, row, col)?
+    match raw {
+        .Some(text) => .Some(std.json.decode<host_blood.agents.Selection>(text) ?? fail .Store),
+        .None => .None,
+    }
+}
+
+priv fn wc_message_row(rows: bsqlite.RowSet, row: u64) -> ChatMessage fails { ChatError } {
+    let value = ChatMessage {
+        sequence: wc_counter(wc_i64(rows, row, 0u64)?)?,
+        attempt_id: wc_text(rows, row, 1u64)?,
+        request_id: wc_text(rows, row, 2u64)?,
+        text: wc_text(rows, row, 3u64)?,
+        status: wc_text(rows, row, 4u64)?,
+        reply_generation: match wc_opt_i64(rows, row, 5u64)? {
+            .Some(number) => .Some(wc_counter(number)?),
+            .None => .None,
+        },
+        selection: wc_selection_column(rows, row, 7u64)?,
+    }
+    let linked = wc_bool(rows, row, 6u64)?
+    if !wc_canonical(value.request_id.clone()) || !wc_valid_text(value.text.clone())
+        || !(value.status == "queued" || value.status == "dispatching"
+            || value.status == "replied" || value.status == "undelivered"
+            || value.status == "uncertain" || value.status == "failed")
+        || linked != (value.reply_generation is .Some(_))
+    {
+        fail .Store
+    }
+    value
+}
+
+priv fn wc_existing_message(
+    mut db: bsqlite.Database, aid: str, rid: str,
+) -> Option<ChatMessage> needs { std.sys.Fs } fails { ChatError } {
+    let rows = db.query_params(
+        WC_EXISTING_MESSAGE_SQL,
+        [
+            bsqlite.OwnedVal.text(aid),
+            bsqlite.OwnedVal.text(rid),
+        ],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    .Some(wc_message_row(rows, 0u64)?)
+}
+
+priv fn wc_error_code(value: str) -> str {
+    let known: Vec<str> = [
+        "auth_required", "runtime_unavailable", "index_unavailable",
+        "unsupported_configuration", "policy_unsupported", "protocol_error",
+        "runtime_timeout", "runtime_cancelled", "reply_too_large",
+        "reap_unconfirmed", "host_interrupted", "dispatch_uncertain",
+        "fresh_approval_required", "permission_action_uncertain",
+        "invalid_permission", "unproven_pause", "dirty_worktree",
+        "worktree_changed", "stale_state", "store_unavailable",
+        "user_cancelled", "preparation_failed", "project_unavailable",
+        "needs_attention",
+    ]
+    for item in known.view_of() {
+        if item == value { return value.clone() }
+    }
+    "needs_attention".clone()
+}
+
+priv fn wc_tool_kind(text: str) -> host_blood.missions.specify.ToolKind fails { ChatError } {
+    match text {
+        "read" => .Read,
+        "edit" => .Edit,
+        "write" => .Write,
+        "search" => .Search,
+        "command" => .Command,
+        "other" => .Other,
+        _ => fail .Store,
+    }
+}
+
+priv fn wc_tool_status(text: str, running: bool) -> host_blood.missions.specify.ToolStatus fails {
+    ChatError,
+} {
+    if text == "running" {
+        return if running { .Running } else { .Interrupted }
+    }
+    if text == "completed" { return .Completed }
+    if text == "failed" { return .Failed }
+    fail .Store
+}
+
+priv fn wc_activity(
+    mut db: bsqlite.Database, attempt: str, generation: u64, running: bool,
+) -> Option<host_blood.missions.specify.TurnActivity> needs { std.sys.Fs } fails { ChatError } {
+    let timing = db.query_params(
+        "SELECT a.started_ms,a.ended_ms FROM worker_activity_runs a
+         JOIN worker_runs r USING(operation_id) WHERE r.attempt_id=?1 AND r.generation=?2",
+        [
+            bsqlite.OwnedVal.text(attempt.clone()),
+            bsqlite.OwnedVal.Int(generation.to_i64()),
+        ],
+    ) catch { _ => fail .Store }
+    if timing.is_empty() { return .None }
+    let started_value = wc_i64(timing, 0u64, 0u64)?
+    if started_value < 0i64 { fail .Store }
+    let ended_value: Option<u64> = match wc_opt_i64(timing, 0u64, 1u64)? {
+        .Some(value) => if value < 0i64 { fail .Store } else { .Some(value.to_u64()) },
+        .None => .None,
+    }
+    let rows = db.query_params(
+        "SELECT t.ordinal,t.kind,t.path,t.status FROM worker_activity_tools t
+         JOIN worker_runs r USING(operation_id) WHERE r.attempt_id=?1 AND r.generation=?2
+         ORDER BY t.ordinal LIMIT 65",
+        [
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.Int(generation.to_i64()),
+        ],
+    ) catch { _ => fail .Store }
+    let truncated = rows.len() > 64u64
+    let keep = if truncated { 64u64 } else { rows.len() }
+    let calls: Vec<host_blood.missions.specify.ToolActivity> = []
+    for index in 0..keep {
+        let ordinal_value = wc_i64(rows, index, 0u64)?
+        if ordinal_value < 1i64 || ordinal_value > 512i64 { fail .Store }
+        calls.push(host_blood.missions.specify.ToolActivity {
+            ordinal: ordinal_value.to_u32(),
+            kind: wc_tool_kind(wc_text(rows, index, 1u64)?)?,
+            path: wc_opt_text(rows, index, 2u64)?,
+            status: wc_tool_status(wc_text(rows, index, 3u64)?, running)?,
+        })
+    }
+    .Some(host_blood.missions.specify.TurnActivity {
+        started_ms: started_value.to_u64(),
+        ended_ms: ended_value,
+        calls: calls,
+        truncated: truncated,
+        pending_approval: .None,
+    })
+}
+
+priv fn wc_transcript(
+    mut db: bsqlite.Database, scope: WcScope, page: ChatPage,
+) -> WorkerChat needs { std.sys.Fs } fails { ChatError } {
+    let attempt: Option<str> = match page.attempt_id.clone() {
+        .Some(value) => .Some(value),
+        .None => scope.current.clone(),
+    }
+    let chat = WorkerChat {
+        mission_id: scope.mission.clone(),
+        build_id: scope.build.clone(),
+        slice_id: scope.slice.id.clone(),
+        attempt_id: attempt.clone(),
+        chat_state: .None,
+        can_send: false,
+        user_control: .None,
+        selection: .None,
+        messages: [],
+        replies: [],
+        next_message_cursor: .None,
+        next_reply_cursor: .None,
+    }
+    let .Some(aid) = attempt else {
+        if page.after_message == 0u64 && page.after_reply == 0u64 {
+            return chat
+        }
+        fail .Invalid
+    }
+    let after_message = page.after_message.to_i64()
+    let after_reply = page.after_reply.to_i64()
+    let limit = page.limit
+    if limit < 1u64 || limit > 25u64 { fail .Invalid }
+    let valid_rows = db.query_params(
+        "SELECT (?2=0 OR EXISTS(SELECT 1 FROM worker_chat_messages WHERE attempt_id=?1 AND seq=?2))
+            AND (?3=0 OR EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=?1 AND generation=?3))",
+        [
+            bsqlite.OwnedVal.text(aid.clone()),
+            bsqlite.OwnedVal.Int(after_message),
+            bsqlite.OwnedVal.Int(after_reply),
+        ],
+    ) catch { _ => fail .Store }
+    if valid_rows.is_empty() { fail .Store }
+    if !wc_bool(valid_rows, 0u64, 0u64)? { fail .Invalid }
+    chat.chat_state = wc_state(mut db, aid.clone())?
+    if scope.current == .Some(aid.clone()) && wc_table_exists(mut db, "worker_user_pauses") {
+        if wc_native_models(mut db, aid.clone())? {
+            if wc_effective_selection(mut db, aid.clone())? is .Some(raw) {
+                chat.selection = .Some(std.json.decode<host_blood.agents.Selection>(raw) ?? fail .Store)
+            }
+        }
+        let control = db.query_params(
+            "SELECT w.state,k.safe,k.intent,k.permission_id IS NULL AND k.checkpoint IS NULL,
+                u.attempt_id IS NOT NULL,
+                s.phase='build' AND s.resume_required=0,
+                NOT EXISTS(SELECT 1 FROM worker_runs r WHERE r.attempt_id=w.attempt_id AND r.reaped=0),
+                EXISTS(SELECT 1 FROM worker_leader_notices n WHERE n.attempt_id=w.attempt_id AND n.kind='worker_help_requested')
+             FROM lifecycle_worker_attempts w JOIN worker_control k USING(attempt_id)
+             JOIN lifecycle_state s USING(build_id)
+             LEFT JOIN worker_user_pauses u USING(attempt_id) WHERE w.attempt_id=?1",
+            [bsqlite.OwnedVal.text(aid.clone())],
+        ) catch { _ => fail .Store }
+        if !control.is_empty() {
+            let state = wc_text(control, 0u64, 0u64)?
+            let safe = wc_bool(control, 0u64, 1u64)?
+            let intent = wc_opt_text(control, 0u64, 2u64)?
+            let clear = wc_bool(control, 0u64, 3u64)?
+            let paused = wc_bool(control, 0u64, 4u64)?
+            let build = wc_bool(control, 0u64, 5u64)?
+            let reaped = wc_bool(control, 0u64, 6u64)?
+            let help_requested = wc_bool(control, 0u64, 7u64)?
+            let idle = intent is .None
+            let can_stop = build && idle && !paused
+                && (state == "prepared" || state == "starting" || state == "running")
+            let can_resume = build && idle && paused && safe && clear && reaped
+                && (state == "paused" || state == "interrupted")
+            let can_request_help = build && !help_requested
+                && (state == "paused" || state == "interrupted"
+                    || state == "failed" || state == "needs_attention")
+            let control_state = if paused {
+                if state == "pausing" {
+                    "stopping".clone()
+                } else if (state == "needs_attention" || state == "interrupted") && !reaped {
+                    "stop_unconfirmed".clone()
+                } else {
+                    "stopped".clone()
+                }
+            } else {
+                "available".clone()
+            }
+            chat.user_control = .Some(UserControl {
+                state: control_state,
+                can_stop: can_stop,
+                can_resume: can_resume,
+                can_request_help: can_request_help,
+                help_requested: help_requested,
+            })
+        }
+    }
+    chat.can_send = try {
+        wc_gate(mut db, scope.clone(), aid.clone(), chat.chat_state.clone(), false)?
+        true
+    } catch {
+        ChatError.Stale => false,
+        ChatError.Full => false,
+        ChatError.Closed => false,
+        error => fail error,
+    }
+    let message_rows = db.query_params(
+        "SELECT m.seq,m.attempt_id,m.request_id,m.text,m.status,r.generation,m.operation_id IS NOT NULL,s.selection
+         FROM worker_chat_messages m LEFT JOIN worker_runs r USING(operation_id,attempt_id)
+         LEFT JOIN worker_message_models s USING(seq)
+         WHERE m.attempt_id=?1 AND m.seq>?2 ORDER BY m.seq LIMIT ?3",
+        [
+            bsqlite.OwnedVal.text(aid.clone()),
+            bsqlite.OwnedVal.Int(after_message),
+            bsqlite.OwnedVal.Int((limit + 1u64).to_i64()),
+        ],
+    ) catch { _ => fail .Store }
+    let msg_keep = if message_rows.len() > limit { limit } else { message_rows.len() }
+    let messages: Vec<ChatMessage> = []
+    for index in 0..msg_keep {
+        messages.push(wc_message_row(message_rows, index)?)
+    }
+    if message_rows.len() > limit && msg_keep > 0u64 {
+        chat.next_message_cursor = .Some(messages[msg_keep - 1u64].sequence)
+    }
+    chat.messages = messages
+    let native = wc_native_dispatch_installed(mut db)?
+    let origin = if native {
+        "(SELECT d.origin FROM worker_native_dispatches d WHERE d.operation_id=r.operation_id AND d.attempt_id=r.attempt_id AND d.generation=r.generation AND r.dispatch='dispatched' AND m.seq IS NOT NULL)".clone()
+    } else {
+        "NULL".clone()
+    }
+    let replies_sql = "SELECT r.generation,m.seq,r.output,
+                r.reaped=0 AND r.error_code IS NULL AND w.version=r.generation
+                AND w.state IN ('starting','running','pausing') AND w.error_code IS NULL,
+                r.error_code,r.reaped,r.dispatch,${origin},
+                CASE WHEN r.dispatch='dispatched' THEN model.previous END,
+                CASE WHEN r.dispatch='dispatched' THEN model.selection END,r.operation_id
+         FROM worker_runs r JOIN lifecycle_worker_attempts w USING(attempt_id)
+         LEFT JOIN worker_chat_messages m ON m.attempt_id=r.attempt_id AND m.operation_id=r.operation_id
+         LEFT JOIN worker_operation_models model USING(operation_id)
+         WHERE r.attempt_id=?1 AND r.generation>?2 ORDER BY r.generation LIMIT ?3"
+    let reply_rows = db.query_params(
+        replies_sql,
+        [
+            bsqlite.OwnedVal.text(aid.clone()),
+            bsqlite.OwnedVal.Int(after_reply),
+            bsqlite.OwnedVal.Int((limit + 1u64).to_i64()),
+        ],
+    ) catch { _ => fail .Store }
+    let reply_keep = if reply_rows.len() > limit { limit } else { reply_rows.len() }
+    let replies: Vec<WorkerReply> = []
+    for index in 0..reply_keep {
+        let running = wc_bool(reply_rows, index, 3u64)?
+        let raw_error = wc_opt_text(reply_rows, index, 4u64)?
+        let reaped = wc_bool(reply_rows, index, 5u64)?
+        let dispatch = wc_text(reply_rows, index, 6u64)?
+        let error_code: Option<str> = match raw_error {
+            .Some(value) => .Some(wc_error_code(value)),
+            .None => {
+                if !running && !reaped {
+                    .Some("reap_unconfirmed".clone())
+                } else if !running && dispatch == "unknown" {
+                    .Some("dispatch_uncertain".clone())
+                } else {
+                    .None
+                }
+            },
+        }
+        let context_origin: Option<str> = match wc_opt_text(reply_rows, index, 7u64)? {
+            .Some(value) => if value == "native_resume" { .Some("native_resume".clone()) }
+                else if value == "transcript_rebuild" { .Some("transcript_rebuild".clone()) }
+                else { .None },
+            .None => .None,
+        }
+        let model_change: Option<ModelChange> = match (
+            wc_selection_column(reply_rows, index, 8u64)?,
+            wc_selection_column(reply_rows, index, 9u64)?,
+        ) {
+            (.Some(from), .Some(to)) => if from.configuration != to.configuration {
+                .Some(ModelChange { from: from, to: to })
+            } else {
+                .None
+            },
+            _ => .None,
+        }
+        replies.push(WorkerReply {
+            generation: wc_generation(wc_i64(reply_rows, index, 0u64)?)?,
+            operation_id: wc_text(reply_rows, index, 10u64)?,
+            message_sequence: match wc_opt_i64(reply_rows, index, 1u64)? {
+                .Some(number) => .Some(wc_counter(number)?),
+                .None => .None,
+            },
+            text: wc_text(reply_rows, index, 2u64)?,
+            running: running,
+            context_origin: context_origin,
+            error_code: error_code,
+            activity: .None,
+            model_change: model_change,
+        })
+    }
+    if reply_rows.len() > limit && reply_keep > 0u64 {
+        chat.next_reply_cursor = .Some(replies[reply_keep - 1u64].generation)
+    }
+    chat.replies = replies
+    if !chat.replies.is_empty() && wc_table_exists(mut db, "worker_activity_tools") {
+        for index in 0..chat.replies.len() {
+            let generation = chat.replies[index].generation
+            let running = chat.replies[index].running
+            match wc_activity(mut db, aid.clone(), generation, running)? {
+                .Some(activity) => chat.replies[index].activity = .Some(activity),
+                .None => (),
+            }
+        }
+    }
+    chat
+}
+
+// Read one Work Slice conversation page for an exact attempt.
+pub fn read_chat(
+    path: str, mission: str, slice: str, attempt: Option<str>, page: ChatPage,
+) -> WorkerChat needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+    if !wc_canonical(mission.clone()) || !host_blood.workers.attempt_details.valid_slice_id(slice.clone()) {
+        fail .Invalid
+    }
+    match attempt.clone() {
+        .Some(value) => if !wc_canonical(value) { fail .Invalid },
+        .None => (),
+    }
+    if page.limit < 1u64 || page.limit > 25u64 { fail .Invalid }
+    let db = wc_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> WorkerChat {
+        if wc_graph_chat(mut tx, mission.clone(), slice.clone(), attempt.clone(), page.clone())? is .Some(native) {
+            return native
+        }
+        let scope = wc_lookup_scope(mut tx, mission.clone(), slice.clone(), attempt.clone())?
+        wc_transcript(mut tx, scope, page.clone())?
+    }) catch {
+        ChatError.Invalid => fail .Invalid,
+        ChatError.MissingMission => fail .MissingMission,
+        ChatError.MissingSlice => fail .MissingSlice,
+        ChatError.MissingAttempt => fail .MissingAttempt,
+        ChatError.Stale => fail .Stale,
+        ChatError.Closed => fail .Closed,
+        ChatError.Conflict => fail .Conflict,
+        ChatError.Full => fail .Full,
+        ChatError.UnsupportedModel => fail .UnsupportedModel,
+        ChatError.SwitchBlocked => fail .SwitchBlocked,
+        _ => fail .Store,
+    }
+}
+
+/// Read replies committed by the Blood graph scheduler. Inherited Worker
+/// attempts with a Rust run ledger keep their existing transcript path.
+priv fn wc_graph_chat(
+    mut db: bsqlite.Database, mission: str, slice: str, requested: Option<str>, page: ChatPage,
+) -> Option<WorkerChat> needs { std.sys.Fs } fails { ChatError } {
+    if !wc_table_exists(mut db, "blood_multi_builds") { return .None }
+    let rows = db.query_params(
+        "SELECT b.build_id,s.attempt_id FROM blood_multi_builds b
+         JOIN blood_multi_slices s USING(build_id)
+         WHERE b.mission_id=?1 AND s.slice_id=?2 ORDER BY b.sequence DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(mission.clone()), bsqlite.OwnedVal.text(slice.clone())],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let build = wc_text(rows, 0u64, 0u64)?
+    let attempt = requested.clone() ?? (wc_opt_text(rows, 0u64, 1u64)? ?? "")
+    let response = WorkerChat {
+        mission_id: mission.clone(), build_id: build.clone(), slice_id: slice.clone(),
+        attempt_id: .None, chat_state: .None, can_send: false, messages: [], replies: [],
+        next_message_cursor: .None, next_reply_cursor: .None,
+    }
+    if page.after_message > 9_223_372_036_854_775_807u64 || page.after_reply > 9_223_372_036_854_775_807u64 { fail .Invalid }
+    if attempt.is_empty() {
+        if page.after_reply != 0u64 || page.after_message != 0u64 { fail .Invalid }
+        return .Some(response)
+    }
+    let attempt_rows = db.query_params(
+        "SELECT 1 FROM blood_multi_attempts WHERE build_id=?1 AND slice_id=?2 AND attempt_id=?3",
+        [bsqlite.OwnedVal.text(build.clone()), bsqlite.OwnedVal.text(slice.clone()), bsqlite.OwnedVal.text(attempt.clone())],
+    ) catch { _ => fail .Store }
+    if attempt_rows.is_empty() { return .None }
+    if wc_table_exists(mut db, "lifecycle_worker_attempts") {
+        let inherited = db.query_params(
+            "SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) catch { _ => fail .Store }
+        if !inherited.is_empty() { return .None }
+    }
+    response.attempt_id = .Some(attempt.clone())
+    let journal = wc_graph_inbox(mut db, mission, build, slice, attempt, page)?
+    response.chat_state = journal.state.clone()
+    response.can_send = journal.state == .Some("open")
+    response.messages = journal.messages.clone()
+    response.next_message_cursor = journal.cursor
+    let replies = db.query_params(
+        "WITH frames AS (
+            SELECT seq,json_extract(envelope,'$.event.type') AS kind,
+                json_extract(envelope,'$.event.delta') AS delta,
+                json_extract(envelope,'$.event.error') AS error
+            FROM chat_stream_events WHERE scope='worker' AND conversation=?1 AND turn=?2
+         ), grouped AS (
+            SELECT *,sum(kind='turn_started') OVER (ORDER BY seq) AS generation FROM frames
+         ), replies AS (
+            SELECT generation,max(kind='turn_finished') AS finished,max(error) AS error
+            FROM grouped WHERE generation>0 GROUP BY generation
+         )
+         SELECT r.generation,coalesce((
+             SELECT group_concat(delta,'') FROM (
+                 SELECT delta FROM grouped g WHERE g.generation=r.generation ORDER BY seq
+             )
+         ),''),r.finished,r.error FROM replies r WHERE r.generation>?3
+         ORDER BY generation LIMIT ?4",
+        [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(attempt.clone()),
+         bsqlite.OwnedVal.Int(page.after_reply.to_i64()), bsqlite.OwnedVal.Int((page.limit + 1u64).to_i64())],
+    ) catch { _ => fail .Store }
+    if page.after_reply > 0u64 {
+        let starts = db.query_params(
+            "SELECT count(*) FROM chat_stream_events WHERE scope='worker'
+             AND conversation=?1 AND turn=?2 AND json_extract(envelope,'$.event.type')='turn_started'",
+            [bsqlite.OwnedVal.text(response.build_id.clone()), bsqlite.OwnedVal.text(attempt.clone())],
+        ) catch { _ => fail .Store }
+        if wc_i64(starts, 0u64, 0u64)? < page.after_reply.to_i64() { fail .Invalid }
+    }
+    let count = std.num.min(replies.len(), page.limit)
+    for i in 0..count {
+        let generation = wc_generation(wc_i64(replies, i, 0u64)?)?
+        let message: Option<GraphChatReply> = if journal.state.is_some() {
+            wc_graph_reply_message(mut db, attempt, generation)?
+        } else { .None }
+        response.replies.push(WorkerReply {
+            generation,
+            operation_id: if message is .Some(link) { graph_chat_operation(attempt, link.message.sequence) } else { attempt.clone() },
+            message_sequence: if message is .Some(link) { .Some(link.message.sequence) } else { .None },
+            text: wc_text(replies, i, 1u64)?,
+            running: if message is .Some(link) { link.message.status == "dispatching" } else { !wc_bool(replies, i, 2u64)? },
+            error_code: if message is .Some(link) { link.error.clone() } else { wc_opt_text(replies, i, 3u64)? },
+        })
+    }
+    if replies.len() > count {
+        response.next_reply_cursor = .Some(response.replies[count - 1u64].generation)
+    }
+    .Some(response)
+}
+
+// Enqueue one message for the attempt, replaying an exact request id.
+pub fn send_chat(
+    path: str, mission: str, slice: str, attempt: str, request_id: str, text: str,
+    selection: Option<host_blood.agents.Selection>,
+) -> ChatSendResult needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+    if send_graph_chat(path, mission, slice, attempt, request_id, text, selection)? is .Some(result) {
+        return result
+    }
+    if !wc_canonical(mission.clone()) || !host_blood.workers.attempt_details.valid_slice_id(slice.clone())
+        || !wc_canonical(attempt.clone()) || !wc_canonical(request_id.clone())
+        || !wc_valid_text(text.clone())
+    {
+        fail .Invalid
+    }
+    let db = wc_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> ChatSendResult {
+        let scope = wc_lookup_scope(mut tx, mission.clone(), slice.clone(), .Some(attempt.clone()))?
+        let requested: Option<str> = match selection.clone() {
+            .Some(value) => .Some(std.json.encode(value)),
+            .None => .None,
+        }
+        if wc_existing_message(mut tx, attempt.clone(), request_id.clone())? is .Some(row) {
+            let prior_rows = tx.query_params(
+                "SELECT requested FROM worker_message_models WHERE seq=?1",
+                [bsqlite.OwnedVal.Int(row.sequence.to_i64())],
+            ) catch { _ => fail .Store }
+            let prior: Option<str> = if prior_rows.is_empty() {
+                .None
+            } else {
+                wc_opt_text(prior_rows, 0u64, 0u64)?
+            }
+            if row.text == text && prior == requested {
+                return ChatSendResult { created: false, message: row }
+            }
+            fail .Conflict
+        }
+        let chat = wc_state(mut tx, attempt.clone())?
+        wc_gate(mut tx, scope.clone(), attempt.clone(), chat.clone(), false)?
+        let control_rows = tx.query_params(
+            "SELECT selection_json FROM worker_control WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) catch { _ => fail .Store }
+        if control_rows.is_empty() { fail .Store }
+        let original = wc_text(control_rows, 0u64, 0u64)?
+        let effective = match wc_effective_selection(mut tx, attempt.clone())? {
+            .Some(value) => value,
+            .None => fail .Stale,
+        }
+        match selection.clone() {
+            .Some(target) => {
+                let from = match try std.json.decode<host_blood.agents.Selection>(effective.clone()) {
+                    .Ok(value) => value,
+                    .Err(_) => fail .Store,
+                }
+                if !wc_native_models(mut tx, attempt.clone())?
+                    || !wc_switch_supported(target.clone())
+                    || !wc_runtime_enabled(mut tx, target.configuration.agent_id.clone())?
+                {
+                    fail .UnsupportedModel
+                }
+                if from.configuration.agent_id != target.configuration.agent_id {
+                    let blocked = tx.query_params(
+                        WC_SWITCH_BLOCKED_SQL,
+                        [
+                            bsqlite.OwnedVal.text(scope.build.clone()),
+                            bsqlite.OwnedVal.text(attempt.clone()),
+                        ],
+                    ) catch { _ => fail .Store }
+                    if !blocked.is_empty() && wc_bool(blocked, 0u64, 0u64)? {
+                        fail .SwitchBlocked
+                    }
+                }
+            },
+            .None => (),
+        }
+        let queue_blocked = tx.query_params(
+            WC_QUEUE_SWITCH_BLOCKED_SQL,
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(effective.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if !queue_blocked.is_empty() && wc_bool(queue_blocked, 0u64, 0u64)? {
+            fail .SwitchBlocked
+        }
+        if chat is .None {
+            let _ = tx.exec_params(
+                "INSERT INTO worker_chat_attempts(attempt_id,state) VALUES(?1,'open')",
+                [bsqlite.OwnedVal.text(attempt.clone())],
+            ) catch { _ => fail .Store }
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO worker_chat_messages(attempt_id,request_id,text,status) VALUES(?1,?2,?3,'queued')",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(text.clone()),
+            ],
+        ) catch { error => fail wc_db_error(error) }
+        let seq_rows = tx.query("SELECT last_insert_rowid()") catch { _ => fail .Store }
+        if seq_rows.is_empty() { fail .Store }
+        let rowid = wc_i64(seq_rows, 0u64, 0u64)?
+        if requested is .Some(_) || effective != original {
+            let stored_selection = match requested.clone() {
+                .Some(value) => value,
+                .None => effective.clone(),
+            }
+            let requested_bind = match requested.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO worker_message_models VALUES(?1,?2,?3)",
+                [
+                    bsqlite.OwnedVal.Int(rowid),
+                    requested_bind,
+                    bsqlite.OwnedVal.text(stored_selection),
+                ],
+            ) catch { _ => fail .Store }
+        }
+        let .Some(inserted) = wc_existing_message(mut tx, attempt.clone(), request_id.clone())? else {
+            fail .Store
+        }
+        ChatSendResult { created: true, message: inserted }
+    }) catch {
+        ChatError.Invalid => fail .Invalid,
+        ChatError.MissingMission => fail .MissingMission,
+        ChatError.MissingSlice => fail .MissingSlice,
+        ChatError.MissingAttempt => fail .MissingAttempt,
+        ChatError.Stale => fail .Stale,
+        ChatError.Closed => fail .Closed,
+        ChatError.Conflict => fail .Conflict,
+        ChatError.Full => fail .Full,
+        ChatError.UnsupportedModel => fail .UnsupportedModel,
+        ChatError.SwitchBlocked => fail .SwitchBlocked,
+        _ => fail .Store,
+    }
+}
+
+priv fn wc_db_error(error: bsqlite.Error) -> ChatError {
+    if error is .Constraint { .Conflict } else { .Store }
+}
+
+// Request closing the attempt's chat once.
+pub fn finish_chat(
+    path: str, mission: str, slice: str, attempt: str, request_id: str,
+) -> ChatFinishResult needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+    if finish_graph_chat(path, mission, slice, attempt, request_id)? is .Some(result) { return result }
+    if !wc_canonical(mission.clone()) || !host_blood.workers.attempt_details.valid_slice_id(slice.clone())
+        || !wc_canonical(attempt.clone()) || !wc_canonical(request_id.clone())
+    {
+        fail .Invalid
+    }
+    let db = wc_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> ChatFinishResult {
+        let scope = wc_lookup_scope(mut tx, mission.clone(), slice.clone(), .Some(attempt.clone()))?
+        let exists = tx.query_params(
+            "SELECT EXISTS(SELECT 1 FROM worker_chat_finish_requests WHERE attempt_id=?1 AND request_id=?2)",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if !exists.is_empty() && wc_bool(exists, 0u64, 0u64)? {
+            return ChatFinishResult {
+                created: false,
+                request: ChatFinishReceipt {
+                    attempt_id: attempt.clone(),
+                    request_id: request_id.clone(),
+                },
+            }
+        }
+        let chat = wc_state(mut tx, attempt.clone())?
+        wc_gate(mut tx, scope.clone(), attempt.clone(), chat, true)?
+        let changed = tx.exec_params(
+            "UPDATE worker_chat_attempts SET state='closing' WHERE attempt_id=?1 AND state='open'",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) catch { _ => fail .Store }
+        if changed != 1i64 { fail .Closed }
+        let inserted = tx.exec_params(
+            "INSERT INTO worker_chat_finish_requests(attempt_id,request_id) VALUES(?1,?2)",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        ) catch { _ => fail .Store }
+        if inserted != 1i64 { fail .Store }
+        ChatFinishResult {
+            created: true,
+            request: ChatFinishReceipt {
+                attempt_id: attempt.clone(),
+                request_id: request_id.clone(),
+            },
+        }
+    }) catch {
+        ChatError.Invalid => fail .Invalid,
+        ChatError.MissingMission => fail .MissingMission,
+        ChatError.MissingSlice => fail .MissingSlice,
+        ChatError.MissingAttempt => fail .MissingAttempt,
+        ChatError.Stale => fail .Stale,
+        ChatError.Closed => fail .Closed,
+        ChatError.Conflict => fail .Conflict,
+        ChatError.Full => fail .Full,
+        ChatError.UnsupportedModel => fail .UnsupportedModel,
+        ChatError.SwitchBlocked => fail .SwitchBlocked,
+        _ => fail .Store,
+    }
+}
+
+priv fn wc_handoff_refs(
+    mut db: bsqlite.Database, mission: str, revision: u64, project_id: str,
+) -> Vec<host_blood.missions.specify.ResolvedReference> needs {
+    std.sys.Fs,
+} fails { ChatError } {
+    let out: Vec<host_blood.missions.specify.ResolvedReference> = []
+    if revision == 0u64 { return out }
+    if !wc_table_exists(mut db, "specify_revision_references") { return out }
+    let rows = db.query_params(
+        "SELECT ordinal,reference_id,metadata_json,content,sha256
+         FROM main.specify_revision_references
+         WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal LIMIT 9",
+        [
+            bsqlite.OwnedVal.text(mission),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    ) catch { _ => fail .Store }
+    for index in 0..rows.len() {
+        let ordinal = wc_i64(rows, index, 0u64)?
+        if ordinal != out.len().to_i64() { fail .Store }
+        let reference_id = wc_text(rows, index, 1u64)?
+        let metadata_raw = wc_text(rows, index, 2u64)?
+        let text = wc_text(rows, index, 3u64)?
+        let digest = wc_text(rows, index, 4u64)?
+        if host_blood.missions.specify.reference_digest(text.clone()) != digest { fail .Store }
+        let metadata = match try std.json.decode<host_blood.missions.specify.ReferenceMetadata>(
+            metadata_raw,
+        ) {
+            .Ok(value) => value,
+            .Err(_) => fail .Store,
+        }
+        if metadata.id != reference_id { fail .Store }
+        if metadata.audience_project_ids.len() > 0u64
+            && !metadata.audience_project_ids.contains(project_id.clone())
+        {
+            continue
+        }
+        out.push(host_blood.missions.specify.ResolvedReference {
+            id: metadata.id,
+            source: metadata.source,
+            purpose: metadata.purpose,
+            audience_project_ids: metadata.audience_project_ids,
+            version: metadata.version,
+            text: text,
+        })
+    }
+    out
+}
+
+// Read the frozen Worker assignment and specification handoff for one attempt.
+pub fn read_handoff(
+    path: str, mission: str, slice: str, attempt: str,
+) -> HandoffReceipt needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+    if !wc_canonical(mission.clone()) || !host_blood.workers.attempt_details.valid_slice_id(slice.clone())
+        || !wc_canonical(attempt.clone())
+    {
+        fail .Invalid
+    }
+    let db = wc_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> HandoffReceipt {
+        if wc_graph_handoff(mut tx, mission.clone(), slice.clone(), attempt.clone())? is .Some(value) {
+            return value
+        }
+        let scope = wc_lookup_scope(mut tx, mission.clone(), slice.clone(), .Some(attempt.clone()))?
+        let handoff: Option<ChatHandoff> = if wc_table_exists(mut tx, "worker_handoffs") {
+            let rows = tx.query_params(
+                "SELECT slice_json,specification_json,requirements_json
+                 FROM worker_handoffs WHERE attempt_id=?1",
+                [bsqlite.OwnedVal.text(attempt.clone())],
+            ) catch { _ => fail .Store }
+            if rows.is_empty() {
+                .None
+            } else {
+                let slice_raw = wc_text(rows, 0u64, 0u64)?
+                let spec_raw = wc_text(rows, 0u64, 1u64)?
+                let req_raw = wc_text(rows, 0u64, 2u64)?
+                let slice_decl = match try std.json.decode<WcSliceDecl>(slice_raw) {
+                    .Ok(value) => value,
+                    .Err(_) => fail .Store,
+                }
+                let spec = match try std.json.decode<host_blood.missions.specify.ReferenceRevision>(
+                    spec_raw,
+                ) {
+                    .Ok(value) => value,
+                    .Err(_) => fail .Store,
+                }
+                let requirements = match try std.json.decode<ChatRequirements>(req_raw) {
+                    .Ok(value) => value,
+                    .Err(_) => fail .Store,
+                }
+                if spec.mission_id != scope.mission || slice_decl.id != slice
+                    || slice_decl.project_id != scope.slice.project_id
+                {
+                    fail .Store
+                }
+                let references = wc_handoff_refs(
+                    mut tx, scope.mission.clone(), spec.revision, slice_decl.project_id.clone(),
+                )?
+                let project_scope: Option<str> = .None
+                for project in spec.content.projects.view_of() {
+                    if project.project_id == slice_decl.project_id {
+                        project_scope = .Some(project.markdown.clone())
+                        break
+                    }
+                }
+                .Some(ChatHandoff {
+                    title: slice_decl.title.clone(),
+                    objective: slice_decl.objective.clone(),
+                    project_id: slice_decl.project_id.clone(),
+                    depends_on: slice_decl.depends_on.clone(),
+                    requirements: requirements,
+                    specification_revision: spec.revision,
+                    specification: spec.content.markdown.clone(),
+                    project_scope: project_scope,
+                    references: references,
+                })
+            }
+        } else {
+            .None
+        }
+        HandoffReceipt {
+            mission_id: scope.mission.clone(),
+            build_id: scope.build.clone(),
+            slice_id: slice.clone(),
+            attempt_id: attempt.clone(),
+            handoff: handoff,
+        }
+    }) catch {
+        ChatError.Invalid => fail .Invalid,
+        ChatError.MissingMission => fail .MissingMission,
+        ChatError.MissingSlice => fail .MissingSlice,
+        ChatError.MissingAttempt => fail .MissingAttempt,
+        ChatError.Stale => fail .Stale,
+        ChatError.Closed => fail .Closed,
+        ChatError.Conflict => fail .Conflict,
+        ChatError.Full => fail .Full,
+        ChatError.UnsupportedModel => fail .UnsupportedModel,
+        ChatError.SwitchBlocked => fail .SwitchBlocked,
+        _ => fail .Store,
+    }
+}
+
+@derive(std.Json)
+priv struct WcInheritedSpecification {
+    pub content: host_blood.missions.specify.RevisionContent,
+}
+
+priv fn wc_graph_handoff(
+    mut db: bsqlite.Database, mission: str, slice: str, attempt: str,
+) -> Option<HandoffReceipt> needs { std.sys.Fs } fails { ChatError } {
+    if !wc_table_exists(mut db, "blood_multi_builds") { return .None }
+    if wc_table_exists(mut db, "worker_handoffs") {
+        let legacy = db.query_params(
+            "SELECT 1 FROM worker_handoffs WHERE attempt_id=?1",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) catch { _ => fail .Store }
+        if !legacy.is_empty() { return .None }
+    }
+    let rows = db.query_params(
+        "SELECT b.build_id,b.revision,s.project_id,s.title,s.requires_json,s.reference_ids_json,
+                auth.specification
+         FROM blood_multi_builds b JOIN blood_multi_slices s USING(build_id)
+         JOIN blood_multi_attempts a USING(build_id,slice_id)
+         JOIN build_authorizations auth ON auth.build_id=b.build_id
+         WHERE b.mission_id=?1 AND s.slice_id=?2 AND a.attempt_id=?3",
+        [bsqlite.OwnedVal.text(mission.clone()), bsqlite.OwnedVal.text(slice.clone()), bsqlite.OwnedVal.text(attempt.clone())],
+    ) catch { _ => fail .Store }
+    if rows.is_empty() { return .None }
+    let build = wc_text(rows, 0u64, 0u64)?
+    let revision = wc_counter(wc_i64(rows, 0u64, 1u64)?)?
+    let project = wc_text(rows, 0u64, 2u64)?
+    let title = wc_text(rows, 0u64, 3u64)?
+    let dependencies = std.json.decode<Vec<str>>(wc_text(rows, 0u64, 4u64)?) ?? fail .Store
+    let reference_ids = std.json.decode<Vec<str>>(wc_text(rows, 0u64, 5u64)?) ?? fail .Store
+    let raw = wc_text(rows, 0u64, 6u64)?
+    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
+        .Ok(spec) => spec,
+        .Err(_) => {
+            let wrapped = std.json.decode<WcInheritedSpecification>(raw) ?? fail .Store
+            wrapped.content
+        },
+    }
+    let project_scope: Option<str> = .None
+    for part in content.projects.view_of() {
+        if part.project_id == project {
+            project_scope = .Some(part.markdown.clone())
+            break
+        }
+    }
+    let references: Vec<host_blood.missions.specify.ResolvedReference> = []
+    let available = wc_handoff_refs(mut db, mission, revision, project)?
+    for reference in available.view_of() {
+        if reference_ids.contains(reference.id.clone()) { references.push(reference.clone()) }
+    }
+    .Some(HandoffReceipt {
+        mission_id: mission.clone(), build_id: build, slice_id: slice.clone(), attempt_id: attempt.clone(),
+        handoff: .Some(ChatHandoff {
+            title: title.clone(), objective: title, project_id: project, depends_on: dependencies,
+            requirements: ChatRequirements {}, specification_revision: revision,
+            specification: content.markdown, project_scope: project_scope, references: references,
+        }),
+    })
+}

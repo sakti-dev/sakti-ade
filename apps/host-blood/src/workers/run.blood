@@ -12,11 +12,14 @@ pub struct RunConfig {
     pub restricted: bool = false,
     pub toolkit_tools: Option<Vec<str>> = .None,
     pub toolkit_context: str = "",
+    pub context_db: Option<str> = .None,
+    pub graph_chat: bool = false,
 }
 
 /// Rust's Worker RPC refreshes this deadline when it waits for another frame.
 priv const WORKER_IDLE_NS: u64 = 55_000_000_000u64
 priv const WORKER_MAX_FRAMES: u64 = 8192u64
+priv const WORKER_REPLY_BYTES: u64 = 32_768u64
 
 /// One bounded read from the provider stream.
 priv const READ_WAIT_MS: u64 = 100u64
@@ -38,7 +41,9 @@ pub enum RunError {
     WorktreeUnavailable,
     HarnessFailed,
     HarnessTimeout,
+    ReplyTooLarge,
     Interrupted,
+    Parked,
     DiffUnavailable,
 }
 
@@ -53,7 +58,9 @@ pub fn RunError.code(e: RunError) -> str {
         .WorktreeUnavailable => "worktree_unavailable",
         .HarnessFailed => "harness_failed",
         .HarnessTimeout => "harness_timeout",
+        .ReplyTooLarge => "reply_too_large",
         .Interrupted => "interrupted",
+        .Parked => "parked",
         .DiffUnavailable => "diff_unavailable",
     }
 }
@@ -84,6 +91,7 @@ pub layer Worker.Host(config: RunConfig): Worker needs {
     host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
 } {
@@ -91,6 +99,7 @@ pub layer Worker.Host(config: RunConfig): Worker needs {
         match worker_run(config, claim) {
             .Ok(diff) => .Finished(diff.clone()),
             .Err(.Interrupted) => .Interrupted,
+            .Err(.Parked) => .Interrupted,
             .Err(error) => .Failed { code: RunError.code(error) },
         }
     }
@@ -113,6 +122,7 @@ priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Cla
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
 } {
@@ -208,11 +218,128 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
     std.sys.Clock,
 } {
     let scope = host_blood.toolkits.codemode.RunScope {
         mission_id: claim.build.mission_id.clone(),
         attempt_id: claim.attempt_id.clone(),
+    }
+    let text = if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments.${config.toolkit_context}" } else { "${worker_prompt(claim)}${config.toolkit_context}" }
+    let request = host_blood.agents.RunRequest {
+        request_id: claim.attempt_id.clone(), effective_selection: config.selection.clone(), text,
+        history: [], tool_binding: .Some(scope.attempt_id.clone()),
+    }
+    if !config.graph_chat {
+        return match worker_exchange(config, claim, request, .None) {
+            .Ok(_) => .Ok(()),
+            .Err(error) => .Err(error),
+        }
+    }
+    let .Some(path) = config.context_db else { return .Err(.StoreUnavailable) }
+    let owner = graph_chat_owner(claim)
+    let .Some(admission) = open_graph_chat(path, owner) ?? return .Err(.StoreUnavailable) else {
+        return .Err(.Interrupted)
+    }
+    match run_graph_exchanges(config, claim, owner, path, request, admission.parked) {
+        .Ok(_) => .Ok(()),
+        .Err(.Parked) => .Err(.Parked),
+        .Err(error) => {
+            retire_graph_chat(path, owner, RunError.code(error)) ?? return .Err(.StoreUnavailable)
+            .Err(error)
+        },
+    }
+}
+
+priv fn run_graph_exchanges(
+    config: RunConfig, claim: host_blood.missions.work_slices.Claim, owner: GraphChatOwner,
+    path: str, initial: host_blood.agents.RunRequest, parked: Option<GraphChatParked>,
+) -> Result<(), RunError> needs {
+    host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+} {
+    let original = host_blood.agents.Exchange { user_text: "", assistant_text: "" }
+    let recent: Vec<host_blood.agents.Exchange> = []
+    match parked {
+        .Some(saved) => {
+            original = host_blood.agents.Exchange {
+                user_text: saved.original.user_text.clone(),
+                assistant_text: saved.original.assistant_text.clone(),
+            }
+            for item in saved.recent.view_of() {
+                recent.push(host_blood.agents.Exchange {
+                    user_text: item.user_text.clone(),
+                    assistant_text: item.assistant_text.clone(),
+                })
+            }
+        },
+        .None => {
+            let initial_reply = match worker_exchange(config, claim, initial.clone(), .None) {
+                .Ok(reply) => reply,
+                .Err(error) => return .Err(error),
+            }
+            original = host_blood.agents.Exchange {
+                user_text: worker_history_text(initial.text), assistant_text: worker_history_text(initial_reply),
+            }
+        },
+    }
+    loop {
+        let prompt = loop {
+            if host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+                mission_id: owner.mission.clone(), attempt_id: owner.attempt.clone(),
+            }) { return .Err(.Interrupted) }
+            let next = take_graph_chat(path, owner) catch {
+                ChatError.Stale => return .Err(.Interrupted),
+                _ => return .Err(.StoreUnavailable),
+            }
+            match next {
+                .Prompt(prompt) => break prompt,
+                .Sealed => return .Ok(()),
+                .Wait => {
+                    // The clean provider boundary is now idle. Park the same
+                    // attempt until a new chat message or Finish wakes it.
+                    let parked_now = park_graph_chat(path, owner, original.clone(), recent.clone()) catch {
+                        ChatError.Stale => return .Err(.Interrupted),
+                        _ => return .Err(.StoreUnavailable),
+                    }
+                    if parked_now { return .Err(.Parked) }
+                },
+            }
+        }
+        let history: Vec<host_blood.agents.Exchange> = [original.clone()]
+        for previous in recent.view_of() { history.push(previous.clone()) }
+        let request = host_blood.agents.RunRequest {
+            request_id: graph_chat_operation(owner.attempt, prompt.sequence), effective_selection: config.selection.clone(),
+            text: prompt.text.clone(), history: history.clone(), tool_binding: initial.tool_binding.clone(),
+        }
+        let reply = match worker_exchange(config, claim, request, .Some(prompt.sequence)) {
+            .Ok(reply) => reply,
+            .Err(error) => return .Err(error),
+        }
+        if !(update_graph_chat(path, owner, prompt.sequence, "", true) ?? return .Err(.StoreUnavailable)) {
+            return .Err(.Interrupted)
+        }
+        recent.push(host_blood.agents.Exchange { user_text: worker_history_text(prompt.text), assistant_text: worker_history_text(reply) })
+        if recent.len() > 3u64 { let _ = recent.remove(0u64) ?? return .Err(.StoreUnavailable) }
+    }
+}
+
+priv fn worker_history_text(text: str) -> str {
+    if text.len() <= 8192u64 { return text.clone() }
+    let boundary = 8192u64
+    while !text.is_char_boundary(boundary) { boundary -= 1u64 }
+    text[0u64..boundary].clone()
+}
+
+priv fn worker_exchange(
+    config: RunConfig, claim: host_blood.missions.work_slices.Claim, request: host_blood.agents.RunRequest,
+    message: Option<u64>,
+) -> Result<str, RunError> needs {
+    host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+} {
+    let scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: claim.build.mission_id.clone(), attempt_id: claim.attempt_id.clone(),
     }
     let tools = config.toolkit_tools.clone() ?? worker_tools()
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Worker)
@@ -221,23 +348,49 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
         tools,
         timeout_ms: WORKER_IDLE_NS / 1_000_000u64,
         shell_allowed: shell_allowed,
+        context_operation_id: .Some(request.request_id.clone()),
     }
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
-    let launched = try host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
-        request_id: claim.attempt_id.clone(),
-        effective_selection: config.selection.clone(),
-        text: if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments.${config.toolkit_context}" } else { "${worker_prompt(claim)}${config.toolkit_context}" },
-        history: [],
-        tool_binding: .Some(scope.attempt_id.clone()),
-    })
+    let launched = try host_blood.agents.Adapter.start(request)
     let run_id = match launched {
         .Ok(run_id) => run_id,
         .Err(_) => return .Err(.HarnessFailed),
     }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let trace: Option<str> = .None
+    if config.context_db is .Some(path) {
+        if host_blood.conversations.open_raw_trace(
+            path, request.request_id, request.effective_selection.configuration.agent_id,
+        ) {
+            trace = .Some(path.clone())
+        }
+    }
+    // A successful turn closes the trace before returning. On every other
+    // exit, record the gap now rather than waiting for Host restart.
+    defer {
+        if trace is .Some(path) {
+            host_blood.conversations.close_raw_trace(
+                path, request.request_id, false, "Provider turn interrupted",
+            )
+        }
+    }
+    if config.context_db is .Some(path) {
+        host_blood.conversations.record_started_acp_input(
+            path, "worker", host_blood.conversations.prepare_acp_input(request),
+        )
+    }
+    if trace is .Some(path) {
+        host_blood.conversations.record_raw_prompt(
+            path, request.request_id,
+            if config.graph_chat { "worker_chat" } else { "session/prompt" },
+            host_blood.harnesses.providers.vibe.prompt_blocks(request),
+        )
+    }
     let ledger = host_blood.agents.empty_ledger()
     let last_progress = std.sys.Clock.now()
     let frames = 0u64
+    let reply_bytes = 0u64
+    let reply = ""
     loop {
         if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
         if std.sys.Clock.now() - last_progress >= WORKER_IDLE_NS {
@@ -255,10 +408,51 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
         }
         match update {
             .Pending => (),
-            .Completed => return .Ok(()),
-            .TextDelta(_) => (),
+            .Completed => {
+                if trace is .Some(path) {
+                    host_blood.conversations.close_raw_trace(
+                        path, request.request_id.clone(), true, "Provider turn completed",
+                    )
+                }
+                return .Ok(reply)
+            },
+            .TextDelta(delta) => {
+                if config.context_db is .Some(path) {
+                    if reply_bytes + delta.len() > WORKER_REPLY_BYTES { return .Err(.ReplyTooLarge) }
+                    if !delta.is_empty() {
+                        if trace is .Some(trace_path) {
+                            host_blood.conversations.record_raw_update(
+                                trace_path, request.request_id, "text_delta", "agent_message_chunk",
+                                "{\"text\":${std.json.encode(delta)}}",
+                            )
+                        }
+                        let now = host_blood.projects.onboarding.now_ms()
+                        let appended = if message is .Some(sequence) {
+                            update_graph_chat(path, graph_chat_owner(claim), sequence, delta, false)
+                                ?? return .Err(.StoreUnavailable)
+                        } else if config.use_claim_base {
+                            host_blood.missions.delivery.append_worker_text(path, claim, delta.clone(), now) catch {
+                                _ => return .Err(.StoreUnavailable),
+                            }
+                        } else {
+                            host_blood.missions.work_slices.append_worker_text(path, claim, delta.clone(), now) catch {
+                                _ => return .Err(.StoreUnavailable),
+                            }
+                        }
+                        if !appended { return .Err(.Interrupted) }
+                        reply_bytes += delta.len()
+                        if config.graph_chat { reply.push(delta) }
+                    }
+                }
+            },
             .CodeMode(_) => return .Err(.HarnessFailed),
             .ProviderCall { session_id, frame } => {
+                if trace is .Some(path) {
+                    host_blood.conversations.record_raw_update(
+                        path, request.request_id.clone(), "provider_call", "session/request",
+                        "{\"frame\":${std.json.encode(frame.clone())}}",
+                    )
+                }
                 let transport = host_blood.agents.TurnTransport {
                     session_id,
                     binding: scope.attempt_id.clone(),
@@ -277,6 +471,11 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
                     let _ = match sent {
                         .Ok(()) => (),
                         .Err(_) => return .Err(.HarnessFailed),
+                    }
+                    if trace is .Some(path) {
+                        host_blood.conversations.record_raw_reply(
+                            path, request.request_id, .None, "session/response", result.frame,
+                        )
                     }
                 }
                 last_progress = std.sys.Clock.now()

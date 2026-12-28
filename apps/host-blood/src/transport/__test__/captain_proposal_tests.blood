@@ -1,0 +1,160 @@
+namespace host_blood
+
+priv const CAPTAIN_DRAFT_TURN: str = "11111111-1111-4111-8111-111111111111"
+priv const CAPTAIN_DRAFT_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+priv layer CaptainDraftFixture(path: str): host_blood.missions.approval.ProposalDrafts needs { std.sys.Fs } {
+    fn create(request: host_blood.missions.approval.CreateMissionProposal)
+        -> host_blood.missions.approval.AcceptedFullProposal fails { host_blood.missions.approval.ProposalWriteError } {
+        if request.origin_request_id != CAPTAIN_DRAFT_TURN || request.input.brief.title != "Draft" {
+            fail .InvalidRequest
+        }
+        let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params("INSERT INTO mission_proposals(origin_id,proposal_id) VALUES(?1,'draft-id')",
+            [bsqlite.OwnedVal.text(request.origin_request_id)],
+        ) ?? fail .StoreUnavailable
+        host_blood.missions.approval.AcceptedFullProposal {
+            created: true,
+            proposal: host_blood.missions.approval.MissionProposal {
+                proposal_id: "draft-id", origin_request_id: request.origin_request_id.clone(),
+                revision: 1u64, status: "draft",
+                brief: host_blood.missions.approval.MissionBrief {
+                    title: "Draft", objective: "Objective", constraints: [],
+                    acceptance_criteria: ["implement"], exploration_ids: [],
+                },
+                projects: [], leader_selection: .None, mission_id: .None,
+            },
+        }
+    }
+    fn revise(_id: str, _request: host_blood.missions.approval.ReviseMissionProposal)
+        -> host_blood.missions.approval.MissionProposal fails { host_blood.missions.approval.ProposalWriteError } {
+        fail .InvalidRequest
+    }
+    fn read_full(_id: str) -> Option<host_blood.missions.approval.MissionProposal> fails { host_blood.missions.approval.ProposalWriteError } {
+        .None
+    }
+}
+
+test "Captain preparation publishes only committed decisions and reconciles an existing draft" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("captain-preparation")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE plan_turns (sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE, status TEXT);
+            CREATE TABLE toolkit_plan_decisions (request_id TEXT PRIMARY KEY, proposal TEXT);
+            CREATE TABLE mission_preparations (request_id TEXT PRIMARY KEY, state TEXT);
+            CREATE TABLE mission_proposals (origin_id TEXT PRIMARY KEY, proposal_id TEXT);
+            INSERT INTO plan_turns(request_id,status) VALUES ('${CAPTAIN_DRAFT_TURN}','running')")?
+        let input = "{\"brief\":{\"title\":\"Draft\",\"objective\":\"Objective\",\"constraints\":[],
+            \"acceptance_criteria\":[\"implement\"],\"exploration_ids\":[]},
+            \"projects\":[{\"project_id\":\"${CAPTAIN_DRAFT_PROJECT}\",\"base_branch\":\"refs/heads/main\"}]}"
+        let _ = db.exec_params("INSERT INTO toolkit_plan_decisions VALUES(?1,?2)",
+            [bsqlite.OwnedVal.text(CAPTAIN_DRAFT_TURN), bsqlite.OwnedVal.text(input)],
+        )?
+        provide { CaptainDraftFixture(path.clone()) } {
+            assert prepare_captain_decision(path.clone()) == 0i32
+            assert (db.query("SELECT 1 FROM mission_preparations")?).is_empty()
+            let _ = db.exec("UPDATE plan_turns SET status='completed'")?
+            assert prepare_captain_decision(path.clone()) == 1i32
+            assert (db.query("SELECT 1 FROM mission_proposals WHERE proposal_id='draft-id'")?).len() == 1u64
+            assert prepare_captain_decision(path.clone()) == 0i32
+            let _ = db.exec("UPDATE mission_preparations SET state='running'")?
+            assert prepare_captain_decision(path.clone()) == 1i32
+            assert (db.query("SELECT 1 FROM mission_preparations WHERE state='done'")?).len() == 1u64
+        }
+    }
+}
+
+priv layer CaptainNoTools: host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(
+        _scope: host_blood.toolkits.codemode.RunScope, _call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        worker_scan_error("unknown_tool")
+    }
+}
+
+priv fn captain_fixture_git(repo: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, repo)
+    for value in ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false"] {
+        std.sys.arg(mut cmd, value)
+    }
+    for value in args.view_of() { std.sys.arg(mut cmd, value) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "Captain stages one scoped decision and the real writer publishes its frozen Project" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("captain-proposal-writer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        captain_fixture_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+        captain_fixture_git(repo, ["commit", "--quiet", "--allow-empty", "-m", "Fixture"])?
+        let path = std.path.join(root, "host.sqlite3")
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT UNIQUE);
+            CREATE TABLE plan_turns (sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE, status TEXT, user_text TEXT,
+                assistant_text TEXT DEFAULT '', error_code TEXT, error_project_id TEXT);
+            CREATE TABLE plan_index_failures (request_id TEXT PRIMARY KEY);
+            CREATE TABLE chat_stream_events (scope TEXT, conversation TEXT, turn TEXT, seq INTEGER, last_seq INTEGER, envelope TEXT);
+            CREATE TABLE toolkit_plan_decisions (request_id TEXT PRIMARY KEY, proposal TEXT);
+            CREATE TABLE mission_preparations (request_id TEXT PRIMARY KEY, state TEXT);
+            CREATE TABLE mission_proposals (proposal_id TEXT PRIMARY KEY, origin_id TEXT UNIQUE, current_revision INTEGER);
+            CREATE TABLE mission_revisions (proposal_id TEXT, revision INTEGER, draft_json TEXT, evidence_json TEXT);
+            CREATE TABLE mission_operations (request_id TEXT PRIMARY KEY, operation TEXT, target TEXT, payload TEXT, result_id TEXT)")?
+        let _ = db.exec(host_blood.plan.PLAN_SQLITE_SCHEMA)?
+        let _ = db.exec_params("INSERT INTO projects VALUES(?1,'Project',?2,?3)", [
+            bsqlite.OwnedVal.text(CAPTAIN_DRAFT_PROJECT), bsqlite.OwnedVal.text(repo),
+            bsqlite.OwnedVal.text(std.path.join(repo, ".git")),
+        ])?
+        let input = host_blood.missions.approval.ProposalInput {
+            brief: host_blood.missions.approval.ProposalBriefInput {
+                title: "Draft", objective: "Objective", constraints: [],
+                acceptance_criteria: ["Pass checks"], exploration_ids: [],
+            },
+            projects: [host_blood.missions.approval.ProposalProjectInput {
+                project_id: CAPTAIN_DRAFT_PROJECT, base_branch: "refs/heads/main",
+            }],
+        }
+        let empty: Option<host_blood.missions.approval.ProposalInput> = .None
+        let staged = std.sync.Shared.new_mutex(empty)
+        defer std.sync.Shared.release_mutex(move staged)
+        let scope = host_blood.toolkits.codemode.RunScope { mission_id: CAPTAIN_DRAFT_TURN, attempt_id: CAPTAIN_DRAFT_TURN }
+        provide {
+            host_blood.plan.Store.Sqlite(path.clone()), host_blood.projects.GitCheckoutResolver,
+            CaptainNoTools, CaptainProposalTools(path.clone(), CAPTAIN_DRAFT_TURN, staged),
+        } {
+            let _ = host_blood.plan.Store.accept(
+                host_blood.plan.Submission { request_id: CAPTAIN_DRAFT_TURN, text: "Propose", project_ids: [CAPTAIN_DRAFT_PROJECT] },
+                [host_blood.plan.ProjectScope { project_id: CAPTAIN_DRAFT_PROJECT, name: "Project" }],
+                host_blood.harnesses.providers.vibe.managed_default(), 10u64,
+            )?
+            let call = host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64, name: "mission.propose", args_json: std.json.encode(input),
+            }
+            let first = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            assert first.ok && first.result_json.contains("\"staged\":true")
+            let repeat = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            assert repeat.result_json.contains("already staged")
+            assert (db.query("SELECT 1 FROM toolkit_plan_decisions")?).is_empty()
+            let .Some(saved) = std.sync.Shared.with_mutex(staged) { current => current.clone() } else {
+                assert false
+                return
+            }
+            host_blood.plan.finish_captain_turn(path, CAPTAIN_DRAFT_TURN, .Some(saved), 20u64)?
+            assert prepare_captain_proposal(path) == 1i32
+            assert prepare_captain_proposal(path) == 0i32
+            let rows = db.query("SELECT 1 FROM mission_revisions WHERE
+                json_extract(draft_json,'$.status')='draft' AND
+                json_extract(draft_json,'$.projects[0].base_branch')='refs/heads/main' AND
+                length(json_extract(draft_json,'$.projects[0].base_commit')) IN (40,64)")?
+            assert rows.len() == 1u64
+        }
+    }
+}

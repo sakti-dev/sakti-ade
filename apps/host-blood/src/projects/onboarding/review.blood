@@ -34,6 +34,10 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
         let .Some(status) = guarded_text(git, checkout.root_path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], GIT_META_LIMIT, .None) else {
             fail .CheckoutUnavailable
         }
+        if branch_ref(git, checkout.root_path) != .Some(target_ref.clone())
+            || head_commit(git, checkout.root_path) != .Some(head_oid.clone()) {
+            fail .CheckoutUnavailable
+        }
         Preflight {
             checkout: CheckoutIdentity {
                 root_path: checkout.root_path.clone(),
@@ -41,7 +45,8 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
                 target_ref: target_ref,
                 head_oid: head_oid,
             },
-            changes: preflight_changes(status),
+            changes: preflight_changes(status.clone()),
+            status_entries: split_nul(status),
         }
     }
 
@@ -804,6 +809,10 @@ priv fn spawn(git: GitTool, where: str, args: [str], limit: u64, move env: Vec<s
 /// an index, and it is created with `0700` so no other user reads the staged tree.
 priv fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    scratch_dir_in(base)
+}
+
+priv fn scratch_dir_in(base: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let pid = std.sys.Process.pid()
     let now = std.sys.Clock.now()
     loop (attempt: u64 = 0) {

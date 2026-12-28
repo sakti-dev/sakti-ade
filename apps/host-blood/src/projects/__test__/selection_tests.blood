@@ -177,7 +177,7 @@ test "normalize enforces eight distinct Projects after deduplication" {
 }
 
 test "resolve reads the Host projects table in canonical order regardless of rowid" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-selection")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -195,7 +195,7 @@ test "resolve reads the Host projects table in canonical order regardless of row
 }
 
 test "resolve answers an empty scope when the Host has no Project database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-unscoped")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("missing.db")?

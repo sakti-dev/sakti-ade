@@ -59,7 +59,7 @@ priv fn publish_role_web_overflow(
 
 /// Route bounded web fetches admitted by the active grant. Every other call
 /// passes through the role's usual dispatcher.
-priv layer RoleWebFetchDispatcher(
+pub layer RoleWebFetchDispatcher(
     kind: host_blood.toolkits.codemode.OverflowScope,
     path: str,
     root: str,
@@ -74,6 +74,14 @@ priv layer RoleWebFetchDispatcher(
         scope: host_blood.toolkits.codemode.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
+        if kind is .Specify && external_workspace_operand(call) {
+            if host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("interrupted") }
+            match host_blood.missions.specify.turn_authority(path, scope.mission_id, scope.attempt_id) {
+                .Ok(.Specify) | .Ok(.Live { .. }) | .Ok(.Completed { .. }) => (),
+                _ => return worker_scan_error("forbidden"),
+            }
+            return external_workspace_read(path, root, call)
+        }
         if call.name != "web_fetch" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
@@ -136,6 +144,7 @@ pub layer LeaderWriteRuntime(program: str, path: str): host_blood.toolkits.codem
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     host_blood.missions.specify.Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    host_blood.toolkits.scripts.ScriptBridge,
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
 } {
     fn execute(
@@ -147,19 +156,36 @@ pub layer LeaderWriteRuntime(program: str, path: str): host_blood.toolkits.codem
         let root = data_root ?? (std.path.parent(path.clone()) ?? "".clone())
         let owner = role_web_owner(.Specify, script.scope, script_id.clone())
         defer {
-            let _ = try host_blood.toolkits.codemode.close_approval_lease(path.clone(), script_id.clone())
+            let _ = try host_blood.toolkits.codemode.close_approval_script(
+                path.clone(), .Specify, owner.conversation_id.clone(), owner.turn_id.clone(), script_id.clone(),
+            )
         }
         provide {
             host_blood.toolkits.codemode.Approvals.Sqlite(path.clone()),
             host_blood.missions.specify.LeaderApprovalAuthority(path.clone()),
             host_blood.toolkits.codemode.ApprovalDecisionWait.Sqlite(path.clone(), 100u64),
             host_blood.toolkits.codemode.ApprovalAdmission.Live,
-            host_blood.missions.specify.LeaderWriteTools(path.clone(), script_id.clone(), owner.conversation_id, deadline),
-            RoleWebFetchDispatcher(.Specify, path.clone(), root, script_id.clone(), deadline),
+            host_blood.missions.specify.LeaderWriteTools(
+                path.clone(), script_id.clone(), owner.conversation_id.clone(), script.session_id.clone(), deadline,
+            ),
+            host_blood.toolkits.workspace.WorkspaceRead.Git,
+            host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), root.clone()),
         } {
-            host_blood.toolkits.codemode.execute_durable(
-                program, path, data_root, .Specify, script_id, script,
-            )?
+            provide {
+                host_blood.toolkits.scripts.ScriptProcess.Scoped,
+                host_blood.toolkits.scripts.ScriptRuns.Sqlite(path.clone()),
+                LeaderScriptTools(path, script_id, owner.conversation_id, script.session_id, deadline),
+            } {
+                provide {
+                    LeaderBashTools(path, script_id, owner.conversation_id, script.session_id, deadline),
+                    RoleWebFetchDispatcher(.Specify, path.clone(), root, script_id.clone(), deadline),
+                } {
+                    host_blood.toolkits.codemode.execute_durable(
+                        program, path, data_root, .Specify, script_id, script,
+                    )?
+                }
+            }
         }
     }
 }

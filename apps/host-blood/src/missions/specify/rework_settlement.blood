@@ -1,0 +1,837 @@
+namespace host_blood.missions.specify
+
+priv const REWORK_KICKOFF_PROMPT_PREFIX: str =
+    "Plan rework for this verified Build round. Inspect Worker state with worker.list, worker.status, and worker.read. Choose exactly one outcome: call work_slice.propose_rework with repair slices to address the findings, call work_slice.report_scope_hold if the request exceeds approved scope, or call verify.request_evidence if the recorded evidence cannot resolve the findings."
+
+@derive(std.Json)
+priv struct ReworkKickoffOperation {
+    pub source: str = "rework",
+    pub review_id: str,
+    pub round: u64,
+    pub direction: Option<str> = .None,
+    pub prompt: str,
+    pub selection: host_blood.agents.Selection,
+}
+
+@derive(std.Json)
+priv struct ReworkCheckReceipt {
+    pub project_id: str,
+    pub script: str,
+    pub script_commit: str,
+    pub exit_code: i32,
+}
+
+priv const REWORK_KICKOFF_CANDIDATES: str = "
+    SELECT b.mission_id,b.build_id,b.revision,a.selection_json,r.run_id,r.review_id,s.round,
+           coalesce(r.direction,''),coalesce(v.verdict_json,'')
+    FROM verify_runs r
+    JOIN lifecycle_reviews v ON v.review_id=r.review_id
+    JOIN build_authorizations b ON b.build_id=v.build_id
+    JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+    JOIN mission_approvals a ON a.mission_id=b.mission_id
+    JOIN specify_approvals sa ON sa.mission_id=b.mission_id AND sa.revision=b.revision
+    JOIN lifecycle_state s ON s.build_id=b.build_id
+    WHERE r.kind='leader' AND r.state='queued'
+      AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=r.review_id)
+      AND b.state='ready' AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+      AND s.phase='build' AND s.resume_required=0 AND s.blocker='verify_rework'
+      AND s.review_id=r.review_id AND v.round=s.round
+      AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.mission_id=b.mission_id AND t.state IN ('queued','running'))
+      AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.turn_id=r.run_id)"
+
+priv fn rw_normalize_selection(raw: str) -> Option<host_blood.agents.Selection> {
+    let selection = std.json.decode<host_blood.agents.Selection>(raw) ?? return .None
+    let config = selection.configuration.clone()
+    if config.agent_id == "mistral-vibe" { config.agent_id = "vibe" }
+    .Some(host_blood.agents.Selection {
+        configuration: config,
+        profile_id: selection.profile_id.clone(),
+    })
+}
+
+priv fn rw_utf8_prefix(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let end = limit
+    let bytes = std.bytes.of_str(value)
+    while end > 0u64 && (bytes[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    value[0u64..end].clone()
+}
+
+priv fn rw_build_prompt(round: u64, direction: str, verdict_json: str) -> str {
+    let prompt = "${REWORK_KICKOFF_PROMPT_PREFIX}\nRound: ${round}."
+    let trimmed_dir = direction.trim()
+    if !trimmed_dir.is_empty() {
+        prompt.push("\nDirection: ")
+        prompt.push(trimmed_dir)
+    }
+    if !verdict_json.is_empty() {
+        let excerpt = rw_utf8_prefix(verdict_json, 2048u64)
+        prompt.push("\nReview verdict: ")
+        prompt.push(excerpt)
+    }
+    rw_utf8_prefix(prompt, TEXT_LIMIT)
+}
+
+priv fn begin_leader_rework(
+    mut tx: bsqlite.Database, mission: str, build: str, turn: str,
+) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    if !lc_table_exists(mut tx, "verify_runs")
+        || !lc_table_exists(mut tx, "lifecycle_reviews")
+        || !lc_table_exists(mut tx, "lifecycle_state")
+    {
+        fail StoreError.StaleAttempt
+    }
+    let rows = tx.query_params(
+        "${REWORK_KICKOFF_CANDIDATES} AND b.mission_id=?1 AND b.build_id=?2 AND r.run_id=?3",
+        [
+            bsqlite.OwnedVal.text(mission),
+            bsqlite.OwnedVal.text(build),
+            bsqlite.OwnedVal.text(turn),
+        ],
+    )?
+    if rows.is_empty() { fail StoreError.StaleAttempt }
+}
+
+priv fn rework_sync_claim(
+    mut tx: bsqlite.Database, turn_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lc_table_exists(mut tx, "verify_runs") { return }
+    let _ = tx.exec_params(
+        "UPDATE verify_runs SET state='running' WHERE run_id=?1 AND kind='leader' AND state='queued'",
+        [bsqlite.OwnedVal.text(turn_id)],
+    )?
+}
+
+/// Queue one Leader rework turn for the next eligible `verify_runs` row with
+/// `kind='leader' AND state='queued'`. Reuses `run_id` as `turn_id` and commits
+/// the turn, operation receipt, Build binding, and activity in one transaction.
+pub fn queue_leader_rework(path: str, ts_ms: u64) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
+    defer bsqlite.Database.close(move db)
+    if !lc_table_exists(mut db, "verify_runs")
+        || !lc_table_exists(mut db, "lifecycle_reviews")
+        || !lc_table_exists(mut db, "lifecycle_state")
+        || !lc_table_exists(mut db, "specify_approvals")
+    {
+        return false
+    }
+    let rows = db.query("${REWORK_KICKOFF_CANDIDATES} ORDER BY r.seq") ?? return false
+    for index in 0..rows.len() {
+        let mission = lc_text(rows, index, 0u64) ?? continue
+        let build = lc_text(rows, index, 1u64) ?? continue
+        let revision = lc_u64(rows, index, 2u64) ?? continue
+        let raw_selection = lc_text(rows, index, 3u64) ?? continue
+        let run_id = lc_text(rows, index, 4u64) ?? continue
+        let review_id = lc_text(rows, index, 5u64) ?? continue
+        let round = lc_u64(rows, index, 6u64) ?? continue
+        let direction = lc_text(rows, index, 7u64) ?? "".clone()
+        let verdict_json = lc_text(rows, index, 8u64) ?? "".clone()
+        let .Some(effective) = rw_normalize_selection(raw_selection) else { continue }
+        let prompt = rw_build_prompt(round, direction.clone(), verdict_json)
+        let dir_opt: Option<str> = if direction.trim().is_empty() {
+            .None
+        } else {
+            .Some(direction)
+        }
+        let receipt = std.json.encode(ReworkKickoffOperation {
+            review_id: review_id,
+            round: round,
+            direction: dir_opt,
+            prompt: prompt.clone(),
+            selection: effective.clone(),
+        })
+        let accepted = store_start(path, mission, run_id.clone(), StartStrings {
+            turn_id: run_id,
+            text: prompt,
+            selection_json: std.json.encode(effective),
+            requested_json: .Some(receipt),
+            graph_build: .None,
+            rework_build: .Some(build),
+        }, revision, ts_ms) ?? continue
+        if !accepted.replayed { return true }
+    }
+    false
+}
+
+priv fn rw_normalize_text(text: str) -> str {
+    let out = ""
+    let in_word = false
+    for byte in std.bytes.of_str(text).view_of() {
+        let is_digit = byte >= 48u8 && byte <= 57u8
+        let is_upper = byte >= 65u8 && byte <= 90u8
+        let is_lower = byte >= 97u8 && byte <= 122u8
+        if is_digit || is_upper || is_lower {
+            if !in_word && !out.is_empty() {
+                out.push(" ")
+            }
+            let lower = if is_upper { byte + 32u8 } else { byte }
+            out.push_byte(lower)
+            in_word = true
+        } else {
+            in_word = false
+        }
+    }
+    out
+}
+
+priv fn rw_encode_slice_rust(slice: LeaderControlSlice) -> str {
+    let base = "{\"id\":${std.json.encode(slice.id)},\"project_id\":${std.json.encode(slice.project_id)},\"title\":${std.json.encode(slice.title)},\"objective\":${std.json.encode(slice.objective)},\"depends_on\":${std.json.encode(slice.depends_on)}"
+    match slice.worker {
+        .Some(worker) => "${base},\"worker\":${std.json.encode(worker)}}",
+        .None => "${base}}",
+    }
+}
+
+priv fn rw_encode_rework_graph(slices: Vec<LeaderControlSlice>) -> str {
+    let out = "["
+    for index in 0..slices.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(rw_encode_slice_rust(slices[index].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn rw_pair_contains(pairs: Vec<(str, str)>, left: str, right: str) -> bool {
+    for item in pairs.view_of() {
+        let (a, b) = item.clone()
+        if a == left && b == right { return true }
+    }
+    false
+}
+
+priv fn rw_triple_contains(items: Vec<(str, str, str)>, a: str, b: str, c: str) -> bool {
+    for item in items.view_of() {
+        let (x, y, z) = item.clone()
+        if x == a && y == b && z == c { return true }
+    }
+    false
+}
+
+priv fn rw_sort_pairs(mut pairs: Vec<(str, str)>) {
+    let len = pairs.len()
+    for i in 0..len {
+        for j in (i + 1u64)..len {
+            let (ai, bi) = pairs[i].clone()
+            let (aj, bj) = pairs[j].clone()
+            if aj < ai || (aj == ai && bj < bi) {
+                pairs[i] = (aj, bj)
+                pairs[j] = (ai, bi)
+            }
+        }
+    }
+}
+
+priv fn rw_sort_triples(mut items: Vec<(str, str, str)>) {
+    let len = items.len()
+    for i in 0..len {
+        for j in (i + 1u64)..len {
+            let (ai, bi, ci) = items[i].clone()
+            let (aj, bj, cj) = items[j].clone()
+            if aj < ai || (aj == ai && bj < bi) || (aj == ai && bj == bi && cj < ci) {
+                items[i] = (aj, bj, cj)
+                items[j] = (ai, bi, ci)
+            }
+        }
+    }
+}
+
+priv fn rw_encode_pairs(pairs: Vec<(str, str)>) -> str {
+    let out = "["
+    for index in 0..pairs.len() {
+        if index > 0u64 { out.push(",") }
+        let (a, b) = pairs[index].clone()
+        out.push("[${std.json.encode(a)},${std.json.encode(b)}]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn rw_encode_triples(items: Vec<(str, str, str)>) -> str {
+    let out = "["
+    for index in 0..items.len() {
+        if index > 0u64 { out.push(",") }
+        let (a, b, c) = items[index].clone()
+        out.push("[${std.json.encode(a)},${std.json.encode(b)},${std.json.encode(c)}]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn rw_finding_signature(
+    mut tx: bsqlite.Database, review_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if lc_table_exists(mut tx, "verify_check_receipts") {
+        let receipt_rows = tx.query_params(
+            "SELECT c.receipt_json FROM verify_check_receipts c JOIN verify_runs r USING(run_id)
+             WHERE r.review_id=?1 AND r.kind='review' AND r.state='findings'
+               AND r.dispatch='not_dispatched' ORDER BY r.seq DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(review_id.clone())],
+        )?
+        if !receipt_rows.is_empty() {
+            if lc_text(receipt_rows, 0u64, 0u64) is .Some(raw) {
+                if (try std.json.decode<ReworkCheckReceipt>(raw)) is .Ok(receipt) {
+                    if receipt.exit_code != 0i32 {
+                        return .Some("{\"approved_check_failure\":[${std.json.encode(receipt.project_id)},${std.json.encode(receipt.script)},${std.json.encode(receipt.script_commit)},${receipt.exit_code}]}")
+                    }
+                }
+            }
+        }
+    }
+    let verdict_rows = tx.query_params(
+        "SELECT verdict_json FROM lifecycle_reviews WHERE review_id=?1",
+        [bsqlite.OwnedVal.text(review_id)],
+    )?
+    let .Some(raw_verdict) = lc_text(verdict_rows, 0u64, 0u64) else { return .None }
+    let .Some(verdict) = host_blood.missions.verify.parse_review_verdict_receipt(raw_verdict) else {
+        return .None
+    }
+    let .Findings { findings } = verdict else { return .None }
+    let normalized: Vec<(str, str, str)> = []
+    for finding in findings.view_of() {
+        let p = finding.project_id.clone()
+        let s = rw_normalize_text(finding.summary.clone())
+        let e = rw_normalize_text(finding.evidence.clone())
+        if !rw_triple_contains(normalized.clone(), p.clone(), s.clone(), e.clone()) {
+            normalized.push((p, s, e))
+        }
+    }
+    if normalized.is_empty() { return .None }
+    rw_sort_triples(mut normalized)
+    .Some(rw_encode_triples(normalized))
+}
+
+priv fn rw_prior_objectives(
+    mut tx: bsqlite.Database, build_id: str, start_round: i64, signature: str,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let prior: Vec<(str, str)> = []
+    if !lc_table_exists(mut tx, "verify_rounds") { return prior }
+    let rows = tx.query_params(
+        "SELECT objectives FROM verify_rounds WHERE build_id=?1 AND round>?2 AND findings=?3",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.Int(start_round),
+            bsqlite.OwnedVal.text(signature),
+        ],
+    )?
+    for index in 0..rows.len() {
+        let .Some(raw) = lc_text(rows, index, 0u64) else { continue }
+        let .Ok(entries) = try std.json.decode<Vec<Vec<str>>>(raw) else { continue }
+        for entry in entries.view_of() {
+            if entry.len() != 2u64 { continue }
+            let a = entry[0u64].clone()
+            let b = entry[1u64].clone()
+            if !rw_pair_contains(prior.clone(), a.clone(), b.clone()) {
+                prior.push((a, b))
+            }
+        }
+    }
+    prior
+}
+
+priv fn rw_delete_staged(mut tx: bsqlite.Database, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lc_table_exists(mut tx, "blood_leader_rework_outcomes") { return }
+    let _ = tx.exec_params(
+        "DELETE FROM blood_leader_rework_outcomes WHERE turn_id=?1",
+        [bsqlite.OwnedVal.text(turn_id)],
+    )?
+}
+
+priv fn rw_terminal(
+    mut tx: bsqlite.Database, run_id: str, state: str, error_code: Option<str>, dispatched: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "UPDATE verify_runs SET state=?2,error_code=?3,dispatch=?4
+         WHERE run_id=?1 AND state IN ('queued','running')",
+        [
+            bsqlite.OwnedVal.text(run_id),
+            bsqlite.OwnedVal.text(state),
+            optional_param(error_code),
+            bsqlite.OwnedVal.text(if dispatched { "dispatched" } else { "not_dispatched" }),
+        ],
+    )?
+}
+
+priv fn rw_reject_graph(
+    mut tx: bsqlite.Database,
+    build_id: str,
+    round: i64,
+    version: i64,
+    review_id: str,
+    run_id: str,
+    reason: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    rw_terminal(mut tx, run_id, "failed", .Some(reason.clone()), true)?
+    let _ = tx.exec_params(
+        "UPDATE lifecycle_state SET phase='build',blocker=?2,version=version+1
+         WHERE build_id=?1 AND round=?3 AND version=?4 AND review_id=?5
+           AND version<9223372036854775807",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(reason),
+            bsqlite.OwnedVal.Int(round),
+            bsqlite.OwnedVal.Int(version),
+            bsqlite.OwnedVal.text(review_id),
+        ],
+    )?
+}
+
+priv fn rw_validate_graph_tx(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    build_id: str,
+    slices: Vec<LeaderControlSlice>,
+) -> Result<(), str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if slices.is_empty() || slices.len() > 64u64 { return .Err("verify_invalid_graph".clone()) }
+    if rw_encode_rework_graph(slices.clone()).len() > 32768u64 {
+        return .Err("verify_invalid_graph".clone())
+    }
+    let projects = lc_mission_projects(mut tx, mission_id)?
+    let merged: Vec<str> = []
+    if lc_table_exists(mut tx, "lifecycle_merged_projects") {
+        let merged_rows = tx.query_params(
+            "SELECT project_id FROM lifecycle_merged_projects WHERE build_id=?1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        for index in 0..merged_rows.len() {
+            if lc_text(merged_rows, index, 0u64) is .Some(id) { merged.push(id) }
+        }
+    }
+    let existing_ids: Vec<str> = []
+    let retired_ids: Vec<str> = []
+    let deps: Map<str, Vec<str>> = Map.new()
+    if lc_table_exists(mut tx, "blood_multi_builds") {
+        let graph_rows = tx.query_params(
+            "SELECT graph_json FROM blood_multi_builds WHERE build_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !graph_rows.is_empty() {
+            if lc_text(graph_rows, 0u64, 0u64) is .Some(raw_graph) {
+                if (try std.json.decode<host_blood.missions.delivery.Graph>(raw_graph)) is .Ok(graph) {
+                    for slice in graph.slices.view_of() {
+                        existing_ids.push(slice.id.clone())
+                        let _ = deps.insert(slice.id.clone(), slice.r#requires.clone())
+                    }
+                }
+            }
+        }
+    }
+    if lc_table_exists(mut tx, "blood_multi_slices") {
+        let slice_rows = tx.query_params(
+            "SELECT slice_id,requires_json,coalesce(error_code,'') FROM blood_multi_slices
+             WHERE build_id=?1 ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        for index in 0..slice_rows.len() {
+            let .Some(id) = lc_text(slice_rows, index, 0u64) else { continue }
+            let err = lc_text(slice_rows, index, 2u64) ?? "".clone()
+            if err == "slice_retired" {
+                retired_ids.push(id)
+                continue
+            }
+            if !existing_ids.contains(id.clone()) {
+                let raw_requires = lc_text(slice_rows, index, 1u64) ?? "[]".clone()
+                let required = match try std.json.decode<Vec<str>>(raw_requires) {
+                    .Ok(value) => value,
+                    .Err(_) => [],
+                }
+                existing_ids.push(id.clone())
+                let _ = deps.insert(id, required)
+            }
+        }
+    }
+    if lc_table_exists(mut tx, "toolkit_slice_changes") {
+        let retired_rows = tx.query_params(
+            "SELECT slice_id FROM toolkit_slice_changes WHERE build_id=?1 AND action='cancel'",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        for index in 0..retired_rows.len() {
+            if lc_text(retired_rows, index, 0u64) is .Some(id) {
+                if !retired_ids.contains(id.clone()) { retired_ids.push(id) }
+            }
+        }
+    }
+    let extra_ids: Vec<str> = []
+    for slice in slices.view_of() {
+        if existing_ids.contains(slice.id.clone()) {
+            return .Err("verify_worker_integrated".clone())
+        }
+        if retired_ids.contains(slice.id.clone())
+            || !lc_valid_slice_id(slice.id.clone())
+            || slice.title.trim().is_empty() || slice.title.len() > 128u64
+            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || slice.depends_on.len() > 32u64
+            || !projects.contains(slice.project_id.clone())
+            || merged.contains(slice.project_id.clone())
+            || extra_ids.contains(slice.id.clone())
+        {
+            return .Err("verify_invalid_graph".clone())
+        }
+        match slice.worker.clone() {
+            .Some(worker) => if !lc_valid_worker(worker) { return .Err("verify_invalid_graph".clone()) },
+            .None => (),
+        }
+        let unique: Vec<str> = []
+        for dep in slice.depends_on.view_of() {
+            if dep.clone() == slice.id || unique.contains(dep.clone()) {
+                return .Err("verify_invalid_graph".clone())
+            }
+            unique.push(dep.clone())
+        }
+        extra_ids.push(slice.id.clone())
+    }
+    for slice in slices.view_of() {
+        let _ = deps.insert(slice.id.clone(), slice.depends_on.clone())
+    }
+    for slice in slices.view_of() {
+        for dep in slice.depends_on.view_of() {
+            if !existing_ids.contains(dep.clone()) && !extra_ids.contains(dep.clone()) {
+                return .Err("verify_invalid_graph".clone())
+            }
+        }
+    }
+    let remaining: Vec<str> = []
+    for id in existing_ids.view_of() { remaining.push(id.clone()) }
+    for id in extra_ids.view_of() { remaining.push(id.clone()) }
+    loop {
+        if remaining.is_empty() { break }
+        let chosen: Option<u64> = .None
+        for index in 0..remaining.len() {
+            let id = remaining[index].clone()
+            let .Some(required) = deps.lookup(id.clone()) else { chosen = .Some(index); break }
+            let ready = true
+            for dep in required.view_of() {
+                if remaining.contains(dep.clone()) { ready = false; break }
+            }
+            if ready { chosen = .Some(index); break }
+        }
+        let .Some(index) = chosen else { return .Err("verify_invalid_graph".clone()) }
+        let _ = remaining.remove(index) ?? return .Err("verify_invalid_graph")
+    }
+    .Ok(())
+}
+
+priv fn rw_append_multi_slices(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    build_id: str,
+    slices: Vec<LeaderControlSlice>,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lc_table_exists(mut tx, "blood_multi_builds")
+        || !lc_table_exists(mut tx, "blood_multi_slices")
+    {
+        return
+    }
+    let graph_rows = tx.query_params(
+        "SELECT graph_json FROM blood_multi_builds WHERE build_id=?1 AND mission_id=?2 LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    if graph_rows.is_empty() { return }
+    let max_rows = tx.query_params(
+        "SELECT coalesce(max(ordinal), -1) FROM blood_multi_slices WHERE build_id=?1",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    let max_ordinal: i64 = match max_rows.cell(0u64, 0u64) {
+        .Some(cell) => cell.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+    let ordinal: u64 = if max_ordinal < 0i64 { 0u64 } else { max_ordinal.to_u64() + 1u64 }
+    for slice in slices.view_of() {
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,?,?,?,?,?,'[]','queued',NULL,NULL,NULL,NULL,NULL,?,?)",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                bsqlite.OwnedVal.text(slice.id.clone()),
+                bsqlite.OwnedVal.text(slice.project_id.clone()),
+                bsqlite.OwnedVal.text(slice.title.clone()),
+                bsqlite.OwnedVal.text(std.json.encode(slice.depends_on.clone())),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        ordinal += 1u64
+    }
+    if lc_text(graph_rows, 0u64, 0u64) is .Some(raw_graph) {
+        if (try std.json.decode<host_blood.missions.delivery.Graph>(raw_graph)) is .Ok(graph) {
+            let effective = graph.slices.clone()
+            for slice in slices.view_of() {
+                effective.push(Deliverable {
+                    id: slice.id.clone(),
+                    title: slice.title.clone(),
+                    project_id: slice.project_id.clone(),
+                    r#requires: slice.depends_on.clone(),
+                    reference_ids: [],
+                })
+            }
+            let updated_graph = host_blood.missions.delivery.Graph {
+                mission_id: graph.mission_id,
+                build_id: graph.build_id,
+                revision: graph.revision,
+                projects: graph.projects,
+                slices: effective,
+            }
+            let _ = tx.exec_params(
+                "UPDATE blood_multi_builds SET graph_json=?1 WHERE build_id=?2 AND mission_id=?3",
+                [
+                    bsqlite.OwnedVal.text(std.json.encode(updated_graph)),
+                    bsqlite.OwnedVal.text(build_id),
+                    bsqlite.OwnedVal.text(mission_id),
+                ],
+            )?
+        }
+    }
+}
+
+priv fn settle_leader_rework(
+    mut tx: bsqlite.Database,
+    turn_id: str,
+    completed: bool,
+    interrupted: bool,
+    failure_code: Option<str>,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lc_table_exists(mut tx, "verify_runs")
+        || !lc_table_exists(mut tx, "lifecycle_reviews")
+        || !lc_table_exists(mut tx, "lifecycle_state")
+    {
+        return
+    }
+    let rows = tx.query_params(
+        "SELECT r.review_id,r.state,v.build_id,b.mission_id,b.state,b.revision,
+                g.spec_revision,g.approved_revision,s.phase,s.round,s.version,
+                s.review_id,s.blocker,s.resume_required,v.round,
+                r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=r.review_id)
+         FROM verify_runs r
+         JOIN lifecycle_reviews v ON v.review_id=r.review_id
+         JOIN build_authorizations b ON b.build_id=v.build_id
+         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+         JOIN lifecycle_state s ON s.build_id=b.build_id
+         WHERE r.run_id=?1 AND r.kind='leader' AND r.state IN ('queued','running')",
+        [bsqlite.OwnedVal.text(turn_id.clone())],
+    )?
+    if rows.is_empty() { return }
+    let review_id = lc_text(rows, 0u64, 0u64) ?? fail bsqlite.Error.Usage
+    let run_state = lc_text(rows, 0u64, 1u64) ?? fail bsqlite.Error.Usage
+    let build_id = lc_text(rows, 0u64, 2u64) ?? fail bsqlite.Error.Usage
+    let mission_id = lc_text(rows, 0u64, 3u64) ?? fail bsqlite.Error.Usage
+    let build_state = lc_text(rows, 0u64, 4u64) ?? fail bsqlite.Error.Usage
+    let revision = lc_u64(rows, 0u64, 5u64) ?? fail bsqlite.Error.Usage
+    let spec_revision = lc_u64(rows, 0u64, 6u64) ?? fail bsqlite.Error.Usage
+    let approved_revision = lc_u64(rows, 0u64, 7u64) ?? fail bsqlite.Error.Usage
+    let phase = lc_text(rows, 0u64, 8u64) ?? fail bsqlite.Error.Usage
+    let round: i64 = match rows.cell(0u64, 9u64) {
+        .Some(cell) => cell.as_i64() ?? fail bsqlite.Error.Usage,
+        .None => fail bsqlite.Error.Usage,
+    }
+    let version: i64 = match rows.cell(0u64, 10u64) {
+        .Some(cell) => cell.as_i64() ?? fail bsqlite.Error.Usage,
+        .None => fail bsqlite.Error.Usage,
+    }
+    let gate_review = lc_text(rows, 0u64, 11u64)
+    let blocker = lc_text(rows, 0u64, 12u64)
+    let resume_required = lc_u64(rows, 0u64, 13u64) ?? 1u64
+    let review_round: i64 = match rows.cell(0u64, 14u64) {
+        .Some(cell) => cell.as_i64() ?? fail bsqlite.Error.Usage,
+        .None => fail bsqlite.Error.Usage,
+    }
+    let is_latest = (lc_u64(rows, 0u64, 15u64) ?? 0u64) != 0u64
+    if run_state == "queued" {
+        let code = if interrupted { "host_interrupted" } else { "stale_state" }
+        rw_terminal(mut tx, turn_id.clone(), "interrupted", .Some(code), false)?
+        rw_delete_staged(mut tx, turn_id)?
+        return
+    }
+    let current = is_latest
+        && build_state == "ready"
+        && revision == spec_revision
+        && spec_revision == approved_revision
+        && phase == "build"
+        && resume_required == 0u64
+        && blocker == .Some("verify_rework".clone())
+        && gate_review == .Some(review_id.clone())
+        && review_round == round
+    if !current {
+        rw_terminal(mut tx, turn_id.clone(), "interrupted", .Some("stale_state"), true)?
+        rw_delete_staged(mut tx, turn_id)?
+        return
+    }
+    if !completed {
+        if interrupted {
+            rw_terminal(mut tx, turn_id.clone(), "interrupted", .Some("host_interrupted"), true)?
+        } else {
+            let code = failure_code.clone() ?? "planning_failed".clone()
+            rw_terminal(mut tx, turn_id.clone(), "failed", .Some(code), true)?
+        }
+        rw_delete_staged(mut tx, turn_id)?
+        return
+    }
+    if !lc_table_exists(mut tx, "blood_leader_rework_outcomes") {
+        rw_terminal(mut tx, turn_id, "failed", .Some("invalid_response"), true)?
+        return
+    }
+    let staged = tx.query_params(
+        "SELECT outcome,payload_json FROM blood_leader_rework_outcomes
+         WHERE turn_id=?1 AND mission_id=?2 AND build_id=?3 AND review_id=?4",
+        [
+            bsqlite.OwnedVal.text(turn_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(review_id.clone()),
+        ],
+    )?
+    if staged.is_empty() {
+        rw_terminal(mut tx, turn_id, "failed", .Some("invalid_response"), true)?
+        return
+    }
+    let outcome = lc_text(staged, 0u64, 0u64) ?? fail bsqlite.Error.Usage
+    let payload = lc_text(staged, 0u64, 1u64)
+    rw_delete_staged(mut tx, turn_id.clone())?
+    if outcome == "scope_hold" {
+        rw_terminal(mut tx, turn_id, "failed", .Some("scope_change_required"), true)?
+        return
+    }
+    if outcome == "evidence" {
+        let .Some(raw_summary) = payload else {
+            rw_terminal(mut tx, turn_id, "failed", .Some("invalid_response"), true)?
+            return
+        }
+        let .Ok(summary) = try std.json.decode<str>(raw_summary) else {
+            rw_terminal(mut tx, turn_id, "failed", .Some("invalid_response"), true)?
+            return
+        }
+        if summary.trim().is_empty() || summary.len() > 2048u64
+            || !host_blood.missions.verify.review_verdict_safe(summary)
+        {
+            rw_terminal(mut tx, turn_id, "failed", .Some("invalid_response"), true)?
+            return
+        }
+        rw_terminal(mut tx, turn_id, "failed", .Some("evidence_required"), true)?
+        let _ = tx.exec_params(
+            "UPDATE lifecycle_state SET phase='build',blocker='verify_evidence_required',version=version+1
+             WHERE build_id=?1 AND round=?2 AND version=?3 AND review_id=?4
+               AND version<9223372036854775807",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.Int(round),
+                bsqlite.OwnedVal.Int(version),
+                bsqlite.OwnedVal.text(review_id),
+            ],
+        )?
+        return
+    }
+    if outcome != "graph" {
+        rw_terminal(mut tx, turn_id, "failed", .Some("invalid_response"), true)?
+        return
+    }
+    let start_round: i64 = 1i64
+    let allowance: i64 = 3i64
+    if lc_table_exists(mut tx, "verify_windows") {
+        let win_rows = tx.query_params(
+            "SELECT start_round,allowance FROM verify_windows WHERE build_id=?1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !win_rows.is_empty() {
+            if win_rows.cell(0u64, 0u64) is .Some(c0) {
+                start_round = c0.as_i64() ?? 1i64
+            }
+            if win_rows.cell(0u64, 1u64) is .Some(c1) {
+                allowance = c1.as_i64() ?? 3i64
+            }
+        }
+    }
+    if round < start_round || round - start_round >= allowance {
+        rw_reject_graph(mut tx, build_id, round, version, review_id, turn_id, "verify_budget")?
+        return
+    }
+    let .Some(raw_slices) = payload else {
+        rw_reject_graph(mut tx, build_id, round, version, review_id, turn_id, "verify_invalid_graph")?
+        return
+    }
+    let .Ok(slices) = try std.json.decode<Vec<LeaderControlSlice>>(raw_slices) else {
+        rw_reject_graph(mut tx, build_id, round, version, review_id, turn_id, "verify_invalid_graph")?
+        return
+    }
+    match rw_validate_graph_tx(mut tx, mission_id.clone(), build_id.clone(), slices.clone())? {
+        .Ok(_) => (),
+        .Err(code) => {
+            rw_reject_graph(mut tx, build_id, round, version, review_id, turn_id, code)?
+            return
+        },
+    }
+    let signature = rw_finding_signature(mut tx, review_id.clone())?
+    let objectives: Vec<(str, str)> = []
+    for slice in slices.view_of() {
+        let p = slice.project_id.clone()
+        let o = rw_normalize_text(slice.objective.clone())
+        if !rw_pair_contains(objectives.clone(), p.clone(), o.clone()) {
+            objectives.push((p, o))
+        }
+    }
+    rw_sort_pairs(mut objectives)
+    if signature.clone() is .Some(sig) {
+        let prior = rw_prior_objectives(mut tx, build_id.clone(), start_round, sig)?
+        let all_prior = true
+        for pair in objectives.view_of() {
+            let (p, o) = pair.clone()
+            if !rw_pair_contains(prior.clone(), p, o) {
+                all_prior = false
+                break
+            }
+        }
+        if all_prior {
+            rw_reject_graph(mut tx, build_id, round, version, review_id, turn_id, "verify_no_progress")?
+            return
+        }
+    }
+    if round >= 9223372036854775807i64 || version >= 9223372036854775807i64 {
+        fail bsqlite.Error.Usage
+    }
+    let next_round = round + 1i64
+    let graph_json = rw_encode_rework_graph(slices.clone())
+    if lc_table_exists(mut tx, "lifecycle_rework") {
+        let _ = tx.exec_params(
+            "INSERT INTO lifecycle_rework(build_id,round,graph_json) VALUES(?1,?2,?3)",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.Int(next_round),
+                bsqlite.OwnedVal.text(graph_json),
+            ],
+        )?
+    }
+    if lc_table_exists(mut tx, "verify_rounds") {
+        let sig_text = signature ?? "[]".clone()
+        let _ = tx.exec_params(
+            "INSERT INTO verify_rounds(build_id,round,run_id,findings,objectives) VALUES(?1,?2,?3,?4,?5)",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.Int(next_round),
+                bsqlite.OwnedVal.text(turn_id.clone()),
+                bsqlite.OwnedVal.text(sig_text),
+                bsqlite.OwnedVal.text(rw_encode_pairs(objectives)),
+            ],
+        )?
+    }
+    rw_append_multi_slices(mut tx, mission_id, build_id.clone(), slices, ts_ms)?
+    rw_terminal(mut tx, turn_id, "accepted", .None, true)?
+    let _ = tx.exec_params(
+        "UPDATE lifecycle_state SET phase='build',round=?2,review_id=NULL,blocker=NULL,version=version+1
+         WHERE build_id=?1 AND round=?3 AND version=?4 AND review_id=?5
+           AND version<9223372036854775807",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.Int(next_round),
+            bsqlite.OwnedVal.Int(round),
+            bsqlite.OwnedVal.Int(version),
+            bsqlite.OwnedVal.text(review_id),
+        ],
+    )?
+}

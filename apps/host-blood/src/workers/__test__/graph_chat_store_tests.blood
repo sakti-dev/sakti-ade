@@ -1,0 +1,192 @@
+namespace host_blood.workers
+
+priv layer GraphChatFakeAcp(path: str, owner: GraphChatOwner, next_id: str): host_blood.agents.Adapter needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let sent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        if request.request_id == owner.attempt {
+            let inserted = send_chat(path, owner.mission, owner.slice, owner.attempt, next_id, "Follow up on the draft", .None)
+                ?? fail .Failed
+            if !inserted.created { fail .Failed }
+            return "initial"
+        }
+        if request.text != "Follow up on the draft" || request.history.len() != 1u64
+            || !request.history[0].user_text.contains("Implement the approved deliverable") { fail .Failed }
+        let closed = finish_chat(path, owner.mission, owner.slice, owner.attempt, "88888888-8888-4888-8888-888888888888")
+            ?? fail .Failed
+        if !closed.created { fail .Failed }
+        "follow-up"
+    }
+    fn next(run_id: str, _wait: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        if run_id == "initial" { return .Completed }
+        sent.with { mut delivered =>
+            if delivered { .Completed } else { delivered = true; .TextDelta("Review ready") }
+        }
+    }
+    fn close(_run_id: str) fails { host_blood.agents.AdapterError } {}
+}
+
+test "Graph Worker inbox fences generations and never repeats an interrupted offer" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("graph-worker-chat")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let mission = "11111111-1111-4111-8111-111111111111"
+        let attempt = "22222222-2222-4222-8222-222222222222"
+        let first_id = "33333333-3333-4333-8333-333333333333"
+        let second_id = "44444444-4444-4444-8444-444444444444"
+        let third_id = "55555555-5555-4555-8555-555555555555"
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE mission_delivery_gate(mission_id TEXT,build_id TEXT);
+            CREATE TABLE blood_multi_builds(build_id TEXT,mission_id TEXT,sequence INTEGER DEFAULT 1);
+            CREATE TABLE blood_multi_slices(build_id TEXT,slice_id TEXT,attempt_id TEXT,state TEXT,error_code TEXT,
+                diff_paths TEXT,diff_patch TEXT,updated_ms INTEGER);
+            CREATE TABLE blood_multi_attempts(attempt_id TEXT,build_id TEXT,slice_id TEXT,state TEXT);
+            CREATE TABLE blood_multi_worker_control(attempt_id TEXT,generation INTEGER,intent TEXT,requeued INTEGER DEFAULT 0,
+                updated_ms INTEGER);
+            CREATE TABLE chat_stream_events(scope TEXT,conversation TEXT,turn TEXT,seq INTEGER,last_seq INTEGER,envelope TEXT,
+              PRIMARY KEY(scope,conversation,seq));
+            CREATE TABLE conversation_context_inputs(ordinal INTEGER PRIMARY KEY,operation_id TEXT,purpose TEXT,
+                captured_ms INTEGER,selection TEXT,effective_model TEXT,instructions TEXT,input TEXT,usage TEXT);
+            INSERT INTO mission_delivery_gate VALUES('$mission','build');
+            INSERT INTO blood_multi_builds(build_id,mission_id) VALUES('build','$mission');
+            INSERT INTO blood_multi_slices(build_id,slice_id,attempt_id,state) VALUES('build','slice','$attempt','running');
+            INSERT INTO blood_multi_attempts VALUES('$attempt','build','slice','active');
+            INSERT INTO blood_multi_worker_control(attempt_id,generation,intent) VALUES('$attempt',1,NULL);
+            """)?
+        let owner = GraphChatOwner { mission: mission.clone(), build: "build", slice: "slice", attempt: attempt.clone(), generation: 1u64 }
+        let .Some(admitted) = open_graph_chat(path, owner)? else { assert false; return }
+        assert admitted.parked.is_none()
+        assert open_graph_chat(path, owner)?.is_none()
+        let .Some(first) = send_graph_chat(path, mission, "slice", attempt, first_id, "First", .None)? else { assert false; return }
+        let .Some(second) = send_graph_chat(path, mission, "slice", attempt, second_id, "Second", .None)? else { assert false; return }
+        assert first.created && second.created && first.message.sequence < second.message.sequence
+        let original = host_blood.agents.Exchange { user_text: "Draft", assistant_text: "Ready" }
+        assert !park_graph_chat(path, owner, original, [])?
+        let finishing = CoordinationRun {
+            mission_id: mission.clone(), build_id: "build", slice_id: "slice", project_id: "project",
+            attempt_id: attempt.clone(), generation: 1u64,
+        }
+        assert graph_chat_reserve_completion(mut db, finishing)? == .Some("pending")
+        let .Prompt(prompt) = take_graph_chat(path, owner)? else { assert false; return }
+        assert prompt.sequence == first.message.sequence && prompt.text == "First"
+        assert update_graph_chat(path, owner, prompt.sequence, "Partial", false)?
+        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=2")?
+        assert !update_graph_chat(path, owner, prompt.sequence, "Late delta", true)?
+        let resumed = owner.clone()
+        resumed.generation = 2u64
+        assert open_graph_chat(path, resumed)?.is_some()
+        let .Some(replayed) = send_graph_chat(path, mission, "slice", attempt, first_id, "First", .None)? else { assert false; return }
+        let .Some(undelivered) = send_graph_chat(path, mission, "slice", attempt, second_id, "Second", .None)? else { assert false; return }
+        assert !replayed.created && replayed.message.status == "uncertain"
+        assert !undelivered.created && undelivered.message.status == "undelivered"
+        let prior = db.query("SELECT reply FROM blood_graph_chat_messages WHERE status='uncertain'")?
+        assert wc_text(prior, 0u64, 0u64)? == "Partial"
+        let changed = try send_graph_chat(path, mission, "slice", attempt, first_id, "Changed", .None)
+        assert changed is .Err(.Conflict)
+        let .Some(third) = send_graph_chat(path, mission, "slice", attempt, third_id, "Third", .None)? else { assert false; return }
+        let .Prompt(follow_up) = take_graph_chat(path, resumed)? else { assert false; return }
+        assert follow_up.sequence == third.message.sequence
+        assert update_graph_chat(path, resumed, follow_up.sequence, "Done", true)?
+        assert take_graph_chat(path, resumed)? is .Wait
+        let finish_id = "99999999-9999-4999-8999-999999999999"
+        let .Some(finished) = finish_graph_chat(path, mission, "slice", attempt, finish_id)? else { assert false; return }
+        assert finished.created
+        assert take_graph_chat(path, resumed)? is .Sealed
+        let .Some(replay_finish) = finish_graph_chat(path, mission, "slice", attempt, finish_id)? else { assert false; return }
+        assert !replay_finish.created
+        let closed = try send_graph_chat(path, mission, "slice", attempt, "66666666-6666-4666-8666-666666666666", "Late", .None)
+        assert closed is .Err(.Closed)
+        let .Some(done) = send_graph_chat(path, mission, "slice", attempt, third_id, "Third", .None)? else { assert false; return }
+        assert !done.created && done.message.status == "replied"
+        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=3")?
+        let restarted = owner.clone()
+        restarted.generation = 3u64
+        assert open_graph_chat(path, restarted)?.is_some()
+        let fourth_id = "66666666-6666-4666-8666-666666666666"
+        assert send_graph_chat(path, mission, "slice", attempt, fourth_id, "Offered", .None)?.is_some()
+        assert take_graph_chat(path, restarted)? is .Prompt(_)
+        recover_graph_chat(path)?
+        recover_graph_chat(path)?
+        let .Some(interrupted) = send_graph_chat(path, mission, "slice", attempt, fourth_id, "Offered", .None)? else {
+            assert false
+            return
+        }
+        assert !interrupted.created && interrupted.message.status == "uncertain"
+
+        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=4")?
+        let claim = host_blood.missions.work_slices.Claim {
+            build: host_blood.missions.build.Authorization {
+                mission_id: mission.clone(), build_id: "build", revision: 1u64, base_commit: "fixture",
+                deliverable: host_blood.missions.specify.Deliverable { id: "slice", title: "Draft", project_id: "project", r#requires: [], reference_ids: [] },
+            },
+            slice: host_blood.missions.work_slices.Slice {
+                build_id: "build", slice_id: "slice", project_id: "project", state: .Running, attempt_id: .Some(attempt.clone()),
+            },
+            attempt_id: attempt.clone(), generation: 4u64,
+        }
+        let fifth_id = "77777777-7777-4777-8777-777777777777"
+        provide {
+            GraphChatFakeAcp(path, graph_chat_owner(claim), fifth_id), IgnoredReply, IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+        } {
+            let config = RunConfig {
+                selection: host_blood.harnesses.providers.vibe.managed_default(),
+                use_claim_base: true, context_db: .Some(path.clone()), graph_chat: true,
+            }
+            assert run_turn(config, claim).is_ok()
+        }
+        let delivered = db.query("SELECT reply FROM blood_graph_chat_messages WHERE generation=4 AND status='replied'")?
+        assert wc_text(delivered, 0u64, 0u64)? == "Review ready"
+        let latest = read_chat(path, mission, "slice", .Some(attempt.clone()), ChatPage {
+            attempt_id: .Some(attempt.clone()), after_message: third.message.sequence, after_reply: 0u64, limit: 25u64,
+        })?
+        assert !latest.can_send && latest.chat_state == .Some("closed")
+        assert latest.messages.len() == 2u64 && latest.messages[1].request_id == fifth_id
+        let reply = latest.replies[latest.replies.len() - 1u64]
+        assert reply.text == "Review ready" && reply.operation_id == graph_chat_operation(attempt, latest.messages[1].sequence) && !reply.running
+        assert reply.message_sequence == .Some(latest.messages[1].sequence)
+        assert latest.messages[1].reply_generation == .Some(reply.generation)
+        let operation = db.query_params("SELECT i.input,m.reply FROM blood_graph_chat_operations o
+            JOIN blood_graph_chat_messages m ON m.seq=o.message_seq
+            JOIN conversation_context_inputs i ON i.operation_id=o.operation_id
+            WHERE o.operation_id=?1", [bsqlite.OwnedVal.text(reply.operation_id)])?
+        assert wc_text(operation, 0u64, 0u64)?.contains("Follow up on the draft")
+        assert wc_text(operation, 0u64, 1u64)? == "Review ready"
+        assert latest.replies[0].error_code == .Some("host_interrupted")
+            || latest.replies[0].error_code == .Some("stale_attempt")
+
+        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=5")?
+        let idle = owner.clone()
+        idle.generation = 5u64
+        assert open_graph_chat(path, idle)?.is_some()
+        assert park_graph_chat(path, idle, original, [])?
+        let _ = db.exec("UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted';
+                         UPDATE blood_multi_attempts SET state='interrupted'")?
+        assert send_graph_chat(path, mission, "slice", attempt, "a1111111-1111-4111-8111-111111111111", "Wake", .None)?.is_some()
+        assert send_graph_chat(path, mission, "slice", attempt, "a2222222-2222-4222-8222-222222222222", "Also queued", .None)?.is_some()
+        assert finish_graph_chat(path, mission, "slice", attempt, "a3333333-3333-4333-8333-333333333333")?.is_some()
+        let wake = db.query("SELECT generation FROM blood_multi_worker_control")?
+        assert wc_i64(wake, 0u64, 0u64)? == 6i64
+        let _ = db.exec("UPDATE blood_multi_slices SET state='running',error_code=NULL;
+                         UPDATE blood_multi_attempts SET state='active'")?
+        idle.generation = 6u64
+        let .Some(woken) = open_graph_chat(path, idle)? else { assert false; return }
+        assert woken.parked.is_some()
+        assert open_graph_chat(path, idle)?.is_none()
+        let .Prompt(woke) = take_graph_chat(path, idle)? else { assert false; return }
+        assert woke.text == "Wake"
+        assert update_graph_chat(path, idle, woke.sequence, "First answer", true)?
+        let .Prompt(also) = take_graph_chat(path, idle)? else { assert false; return }
+        assert also.text == "Also queued"
+        assert update_graph_chat(path, idle, also.sequence, "Second answer", true)?
+        assert take_graph_chat(path, idle)? is .Sealed
+    }
+}

@@ -85,3 +85,16 @@ test "specify proposal: an absent grant filters the declaration out" {
     assert !report.contains("\"name\":\"specify.propose\"")
     assert report.contains("\"name\":\"orchestration.status\"")
 }
+
+test "specify submit: discovery shows all three modes only under its grant" {
+    let docs = leader_documents()
+    let granted: Catalog = catalog_of(["specify.propose", "specify.submit"])?
+    let submit = discover_selector(granted, docs.view_of(), "specify.submit")?
+    assert submit.len() == 1
+    assert submit[0].input_schema.contains(r#""required":["seq","dag","max","coverage"]"#)
+    assert submit[0].input_schema.contains(r#""const":"contract_freeze""#)
+    let initial: Catalog = catalog_of(["specify.propose"])?
+    let visible = discover(initial, docs.view_of())?
+    assert visible.len() == 1
+    assert visible[0].name == "specify.propose"
+}
