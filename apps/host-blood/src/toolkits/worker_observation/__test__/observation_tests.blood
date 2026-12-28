@@ -48,32 +48,35 @@ CREATE TABLE subagent_assignments (child_id TEXT PRIMARY KEY, current_attempt TE
 CREATE TABLE subagent_attempts (attempt_id TEXT PRIMARY KEY, child_id TEXT, state TEXT, reply TEXT, final_report TEXT, blocker TEXT);
 """
 
-priv fn t_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
-priv fn t_params(path: str, sql: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, args)?
+priv fn t_params(path: str, query: str, args: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(query, args)?
+    }
 }
 
-priv fn t_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn t_fixture(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     t_exec(path, T_SCHEMA)?
     t_exec(path, "INSERT INTO projects VALUES('${T_PROJECT_A}','Alpha'),('${T_PROJECT_B}','Beta')")?
     t_exec(path, "INSERT INTO plan_turns VALUES('${T_PLAN_A}','running')")?
     t_exec(path, "INSERT INTO specify_turns VALUES('${T_SPECIFY}','${T_MISSION}','running',0)")?
     let brief = "{\"title\":\"Ship API\",\"objective\":\"Ship\",\"constraints\":[],\"acceptance_criteria\":[],\"exploration_ids\":[]}"
     t_params(path, "INSERT INTO mission_approvals VALUES(1,?,?,'${T_CONVERSATION}')", [
-        bsqlite.OwnedVal.text(T_MISSION), bsqlite.OwnedVal.text(brief),
+        sql.text(T_MISSION), sql.text(brief),
     ])?
     t_params(path, "INSERT INTO mission_approvals VALUES(2,?,?,'c0000000-0000-4000-8000-000000000002')", [
-        bsqlite.OwnedVal.text(T_FOREIGN), bsqlite.OwnedVal.text("{\"title\":\"Foreign\"}"),
+        sql.text(T_FOREIGN), sql.text("{\"title\":\"Foreign\"}"),
     ])?
     t_params(path, "INSERT INTO mission_approvals VALUES(3,?,?,'c0000000-0000-4000-8000-000000000003')", [
-        bsqlite.OwnedVal.text(T_UNREGISTERED), bsqlite.OwnedVal.text("{\"title\":\"Unregistered\"}"),
+        sql.text(T_UNREGISTERED), sql.text("{\"title\":\"Unregistered\"}"),
     ])?
     t_exec(path, "INSERT INTO mission_members VALUES('${T_MISSION}',0,'${T_PROJECT_A}','{}')")?
     t_exec(path, "INSERT INTO mission_members VALUES('${T_FOREIGN}',0,'${T_PROJECT_B}','{}')")?
@@ -81,40 +84,40 @@ priv fn t_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     t_exec(path, "INSERT INTO build_authorizations VALUES('${T_BUILD}','${T_MISSION}',1)")?
     let graph = "{\"slices\":[{\"id\":\"api\",\"project_id\":\"${T_PROJECT_A}\",\"title\":\"API\",\"objective\":\"Build API\",\"depends_on\":[]}]}"
     t_params(path, "INSERT INTO slice_generations VALUES(?,?)", [
-        bsqlite.OwnedVal.text(T_BUILD), bsqlite.OwnedVal.text(graph),
+        sql.text(T_BUILD), sql.text(graph),
     ])?
     t_exec(path, "INSERT INTO slice_attempts VALUES('${T_BUILD}','api','${T_PROJECT_A}','${T_ATTEMPT}','prepared',NULL)")?
     t_exec(path, "INSERT INTO lifecycle_worker_attempts VALUES('${T_ATTEMPT}','${T_BUILD}','api','${T_PROJECT_A}','running',NULL)")?
     t_exec(path, "INSERT INTO lifecycle_current_workers VALUES('${T_BUILD}','api','${T_PROJECT_A}','${T_ATTEMPT}')")?
     let selection = "{\"profile_id\":null,\"configuration\":{\"agent_id\":\"pi\",\"model\":\"m\",\"options\":{}}}"
     t_params(path, "INSERT INTO worker_control VALUES(?,?,NULL,1)", [
-        bsqlite.OwnedVal.text(T_ATTEMPT), bsqlite.OwnedVal.text(selection),
+        sql.text(T_ATTEMPT), sql.text(selection),
     ])?
     t_exec(path, "INSERT INTO worker_runs VALUES('op-${T_ATTEMPT}','${T_ATTEMPT}',1,'dispatched',NULL,'')")?
     t_exec(path, "INSERT INTO worker_activity_runs VALUES('op-${T_ATTEMPT}',100,100)")?
     let long = "a".repeat(20000)
     let report = "{\"report\":${std.json.encode(long)}}"
     t_params(path, "INSERT INTO toolkit_worker_reports VALUES('op-${T_ATTEMPT}','${T_ATTEMPT}',?)", [
-        bsqlite.OwnedVal.text(report),
+        sql.text(report),
     ])?
     // Captain Explore run plus a linked Mission record pinned to the older attempt.
     t_params(path, "INSERT INTO subagent_runs VALUES(?,'plan',?,'explore','Trace API','running',10,NULL)", [
-        bsqlite.OwnedVal.text(T_EXPLORE), bsqlite.OwnedVal.text(T_PLAN_A),
+        sql.text(T_EXPLORE), sql.text(T_PLAN_A),
     ])?
     t_params(path, "INSERT INTO subagent_assignments VALUES(?,?,?,?)", [
-        bsqlite.OwnedVal.text(T_EXPLORE),
-        bsqlite.OwnedVal.text(T_EXPLORE_NEWER),
-        bsqlite.OwnedVal.text("captain"),
-        bsqlite.OwnedVal.text(selection.clone()),
+        sql.text(T_EXPLORE),
+        sql.text(T_EXPLORE_NEWER),
+        sql.text("captain"),
+        sql.text(selection.clone()),
     ])?
     t_params(path, "INSERT INTO subagent_attempts VALUES(?,?,'completed','old reply',?,NULL)", [
-        bsqlite.OwnedVal.text(T_EXPLORE_ATTEMPT),
-        bsqlite.OwnedVal.text(T_EXPLORE),
-        bsqlite.OwnedVal.text("Explore findings"),
+        sql.text(T_EXPLORE_ATTEMPT),
+        sql.text(T_EXPLORE),
+        sql.text("Explore findings"),
     ])?
     t_params(path, "INSERT INTO subagent_attempts VALUES(?,?,'executing','newer reply',NULL,NULL)", [
-        bsqlite.OwnedVal.text(T_EXPLORE_NEWER),
-        bsqlite.OwnedVal.text(T_EXPLORE),
+        sql.text(T_EXPLORE_NEWER),
+        sql.text(T_EXPLORE),
     ])?
     t_exec(path, "INSERT INTO mission_explore_reports VALUES('${T_MISSION}','${T_EXPLORE}','${T_EXPLORE_ATTEMPT}')")?
     // Twenty more Captain children make the deterministic list span two pages.
@@ -122,19 +125,19 @@ priv fn t_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         let child = "p${index}"
         let attempt = "pa${index}"
         t_params(path, "INSERT INTO subagent_runs VALUES(?,'plan',?,'explore',?,'running',?,NULL)", [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(T_PLAN_A),
-            bsqlite.OwnedVal.text("Task ${index}"),
-            bsqlite.OwnedVal.Int((20i64 + index.to_i64())),
+            sql.text(child.clone()),
+            sql.text(T_PLAN_A),
+            sql.text("Task ${index}"),
+            sql.int((20i64 + index.to_i64())),
         ])?
         t_params(path, "INSERT INTO subagent_assignments VALUES(?,?,'captain',?)", [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(attempt.clone()),
-            bsqlite.OwnedVal.text(selection.clone()),
+            sql.text(child.clone()),
+            sql.text(attempt.clone()),
+            sql.text(selection.clone()),
         ])?
         t_params(path, "INSERT INTO subagent_attempts VALUES(?,?,'executing','',NULL,NULL)", [
-            bsqlite.OwnedVal.text(attempt),
-            bsqlite.OwnedVal.text(child),
+            sql.text(attempt),
+            sql.text(child),
         ])?
     }
 }
@@ -252,7 +255,7 @@ test "Captain observes a scoped Mission Worker and pages one attempt" {
 
         // Changing the report source invalidates the old cursor instead of splicing.
         let changed = "{\"report\":${std.json.encode("b".repeat(20000))}}"
-        let _ = t_params(path.clone(), "UPDATE toolkit_worker_reports SET report=? WHERE attempt_id='${T_ATTEMPT}'", [bsqlite.OwnedVal.text(changed)])?
+        let _ = t_params(path.clone(), "UPDATE toolkit_worker_reports SET report=? WHERE attempt_id='${T_ATTEMPT}'", [sql.text(changed)])?
         let stale = observe(path.clone(), .Plan, T_PLAN_A.clone(), .None, [T_PROJECT_A.clone()], "worker.read".clone(), "{\"worker_id\":\"${worker}\",\"cursor\":${std.json.encode(cursor)}}".clone())?
         assert stale == "{\"error\":\"stale_cursor\"}"
 

@@ -278,36 +278,32 @@ priv fn mi_project() -> MiProject {
     }
 }
 
-priv fn mi_open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    bsqlite.Database.open_rw(path)?
+priv fn mi_create(path: str, schema: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(schema)?
+    }
 }
 
-priv fn mi_create(path: str, schema: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = mi_open(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(schema)?
+priv fn mi_exec(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, args)?
+    }
 }
 
-priv fn mi_exec(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = mi_open(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, args)?
-}
-
-priv fn mi_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mi_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     mi_exec(
         path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(name),
-            bsqlite.OwnedVal.text("/tmp/${name}"),
-            bsqlite.OwnedVal.text("/tmp/${name}/.git"),
+            sql.text(project_id),
+            sql.text(name),
+            sql.text("/tmp/${name}"),
+            sql.text("/tmp/${name}/.git"),
         ],
     )?
 }
 
-priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let draft = MiProposalDraft {
         proposal_id: proposal_id.clone(),
         origin_request_id: origin.clone(),
@@ -321,20 +317,20 @@ priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: s
     mi_exec(
         path,
         "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-        [bsqlite.OwnedVal.text(proposal_id.clone()), bsqlite.OwnedVal.text(origin.clone())],
+        [sql.text(proposal_id.clone()), sql.text(origin.clone())],
     )?
     mi_exec(
         path,
         "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,?)",
         [
-            bsqlite.OwnedVal.text(proposal_id),
-            bsqlite.OwnedVal.text(std.json.encode(draft)),
-            bsqlite.OwnedVal.text("[]"),
+            sql.text(proposal_id),
+            sql.text(std.json.encode(draft)),
+            sql.text("[]"),
         ],
     )?
 }
 
-priv fn mi_seed_blood_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mi_seed_blood_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let draft = MiBloodDraft {
         request_id: MI_ORIGIN_B,
         plan_request_id: origin.clone(),
@@ -345,15 +341,15 @@ priv fn mi_seed_blood_proposal(path: str, proposal_id: str, origin: str, title: 
     mi_exec(
         path,
         "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-        [bsqlite.OwnedVal.text(proposal_id.clone()), bsqlite.OwnedVal.text(origin.clone())],
+        [sql.text(proposal_id.clone()), sql.text(origin.clone())],
     )?
     mi_exec(
         path,
         "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,?)",
         [
-            bsqlite.OwnedVal.text(proposal_id),
-            bsqlite.OwnedVal.text(std.json.encode(draft)),
-            bsqlite.OwnedVal.text("[]"),
+            sql.text(proposal_id),
+            sql.text(std.json.encode(draft)),
+            sql.text("[]"),
         ],
     )?
 }
@@ -366,7 +362,7 @@ priv fn mi_seed_delivery(
     gate_revision: Option<u64>,
     build_id: Option<str>,
     lifecycle_phase: Option<str>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let brief = mi_brief(title)
     let brief_json = if brief_kind == 0 {
         std.json.encode(brief)
@@ -384,11 +380,11 @@ priv fn mi_seed_delivery(
         "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?,?,1,?,?,?)",
         [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.text("proposal-${mission_id}"),
-            bsqlite.OwnedVal.text("conversation-${mission_id}"),
-            bsqlite.OwnedVal.text(brief_json),
-            bsqlite.OwnedVal.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
+            sql.text(mission_id.clone()),
+            sql.text("proposal-${mission_id}"),
+            sql.text("conversation-${mission_id}"),
+            sql.text(brief_json),
+            sql.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
         ],
     )?
     let project_json = if brief_kind == 0 {
@@ -404,15 +400,15 @@ priv fn mi_seed_delivery(
         path,
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
         [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.text(MI_PROJECT_A),
-            bsqlite.OwnedVal.text(project_json),
+            sql.text(mission_id.clone()),
+            sql.text(MI_PROJECT_A),
+            sql.text(project_json),
         ],
     )?
     mi_exec(
         path,
         "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply,error_code) VALUES(?,?,'completed','',NULL)",
-        [bsqlite.OwnedVal.text("attempt-${mission_id}"), bsqlite.OwnedVal.text(mission_id.clone())],
+        [sql.text("attempt-${mission_id}"), sql.text(mission_id.clone())],
     )?
     let .Some(spec_revision) = gate_revision else {
         return
@@ -421,12 +417,12 @@ priv fn mi_seed_delivery(
         path,
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.Int(spec_revision.to_i64()),
-            bsqlite.OwnedVal.Int(1),
+            sql.text(mission_id.clone()),
+            sql.int(spec_revision.to_i64()),
+            sql.int(1),
             match build_id.clone() {
-                .Some(value) => bsqlite.OwnedVal.text(value),
-                .None => bsqlite.OwnedVal.Null,
+                .Some(value) => sql.text(value),
+                .None => sql.Val.Null,
             },
         ],
     )?
@@ -437,7 +433,7 @@ priv fn mi_seed_delivery(
         path,
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
          VALUES(?,?,1,'{}','ready',NULL)",
-        [bsqlite.OwnedVal.text(build.clone()), bsqlite.OwnedVal.text(mission_id.clone())],
+        [sql.text(build.clone()), sql.text(mission_id.clone())],
     )?
     let .Some(phase) = lifecycle_phase else {
         return
@@ -445,22 +441,22 @@ priv fn mi_seed_delivery(
     mi_exec(
         path,
         "INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,?,1,1)",
-        [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(phase)],
+        [sql.text(build), sql.text(phase)],
     )?
 }
 
-priv fn mi_seed_onboarding(path: str, mission_id: str, project_id: str, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mi_seed_onboarding(path: str, mission_id: str, project_id: str, state: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     mi_exec(
         path,
         "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
-        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(project_id.clone())],
+        [sql.text(mission_id), sql.text(project_id.clone())],
     )?
     mi_exec(
         path,
         "INSERT INTO project_onboarding(project_id,document) VALUES(?,?)",
         [
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text("{\"state\":\"${state}\"}"),
+            sql.text(project_id),
+            sql.text("{\"state\":\"${state}\"}"),
         ],
     )?
 }

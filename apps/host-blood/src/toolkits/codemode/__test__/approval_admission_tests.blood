@@ -230,42 +230,38 @@ priv layer FakeWait(
     }
 }
 
-priv fn ad_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn ad_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
-}
-
-priv fn ad_opt_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn ad_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
 }
 
-priv fn ad_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return -1
+priv fn ad_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(query, params)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
 }
 
-priv fn ad_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn ad_opt_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(query, [])?
+    }
+}
+
+priv fn ad_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
+        match loaded {
+            .Some(value) => value,
+            .None => -1i64,
+        }
+    }
+}
+
+priv fn ad_fixture(base: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root, 0o700)?
     let path = std.path.join(root, "host.sqlite3")
@@ -274,14 +270,17 @@ priv fn ad_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     path
 }
 
-priv fn ad_seed_run(path: str, script_id: str, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ad_seed_run(path: str, script_id: str, turn_id: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ad_exec_params(
         path,
         "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
          VALUES(?,'worker','chat',?,1,'',0,'running',1)",
         [
-            bsqlite.OwnedVal.text(script_id),
-            bsqlite.OwnedVal.text(turn_id),
+            sql.text(script_id),
+            sql.text(turn_id),
         ],
     )?
     ad_exec_params(
@@ -289,8 +288,8 @@ priv fn ad_seed_run(path: str, script_id: str, turn_id: str) needs { std.sys.Fs 
         "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,parent_script_id,pending_approval)
          VALUES('worker',?,1,'bash',1,?,NULL)",
         [
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.text(script_id),
+            sql.text(turn_id),
+            sql.text(script_id),
         ],
     )?
 }

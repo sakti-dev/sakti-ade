@@ -117,45 +117,37 @@ priv layer host_blood.projects.Store.MultiMergeFixture(cell: view std.sync.Share
     }
 }
 
-priv fn mm_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(MM_HOST_SCHEMA)?
-    let _ = db.exec(MERGE_SQLITE_SCHEMA)?
-}
-
-priv fn mm_seed_build(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
-        [
-            bsqlite.OwnedVal.text(MM_BUILD),
-            bsqlite.OwnedVal.text(MM_MISSION),
-            bsqlite.OwnedVal.Int(1),
-        ],
-    )?
-}
-
-priv fn mm_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn mm_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn mm_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(MM_HOST_SCHEMA)?
+        sql.exec_script(MERGE_SQLITE_SCHEMA)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+}
+
+priv fn mm_seed_build(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
+            [
+                sql.text(MM_BUILD),
+                sql.text(MM_MISSION),
+                sql.Val.Int(1),
+            ],
+        )?
+    }
+}
+
+priv fn mm_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
+}
+
+priv fn mm_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value
     }
 }
 
@@ -515,15 +507,15 @@ test "multi merge refuses an approval whose review was cleared by repair" {
         mm_create_fixture(path)?
         mm_seed_build(path)?
 
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("CREATE TABLE blood_multi_reviews(build_id TEXT PRIMARY KEY,phase TEXT,review_json TEXT)")?
         let saved = mm_review(MM_REVIEW, mm_pins())
-        let _ = db.exec_params(
-            "INSERT INTO blood_multi_reviews VALUES(?,'in_review',?)",
-            [bsqlite.OwnedVal.text(MM_BUILD), bsqlite.OwnedVal.text(std.json.encode(saved.clone()))],
-        )?
-        let _ = db.exec("UPDATE blood_multi_reviews SET phase='retry',review_json=NULL")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("CREATE TABLE blood_multi_reviews(build_id TEXT PRIMARY KEY,phase TEXT,review_json TEXT)")?
+            let _ = sql.exec(
+                "INSERT INTO blood_multi_reviews VALUES(?,'in_review',?)",
+                [sql.text(MM_BUILD), sql.text(std.json.encode(saved.clone()))],
+            )?
+            let _ = sql.exec("UPDATE blood_multi_reviews SET phase='retry',review_json=NULL", [])?
+        }
 
         provide {
             host_blood.projects.GitCheckoutResolver,

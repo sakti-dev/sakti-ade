@@ -166,34 +166,34 @@ priv struct WrtRow {
     pub reason: Option<str>,
 }
 
-priv fn wrt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wrt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn wrt_exec1(
-    path: str, sql: str, value: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, [bsqlite.OwnedVal.text(value)])?
+    path: str, statement: str, value: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, [sql.text(value)])?
+    }
 }
 
 priv fn wrt_exec_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn wrt_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+priv fn wrt_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+    }
+    value ?? -1i64
 }
 
 priv fn wrt_authority_hash() -> str {
@@ -207,7 +207,7 @@ priv fn wrt_authority_hash() -> str {
     host_blood.missions.specify.reference_digest("[${part1},${part2}]")
 }
 
-priv fn wrt_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn wrt_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let _ = wrt_exec(path.clone(), WRT_SCHEMA.clone())?
     let _ = wrt_exec1(
         path.clone(), "INSERT INTO projects VALUES(?1,'test','/repo','/repo/.git')",
@@ -217,8 +217,8 @@ priv fn wrt_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         path.clone(),
         "INSERT INTO mission_approvals VALUES(1,?1,'proposal',1,'chat','{}',?2)",
         [
-            bsqlite.OwnedVal.text(WRT_MISSION),
-            bsqlite.OwnedVal.text(WRT_SELECTION),
+            sql.text(WRT_MISSION),
+            sql.text(WRT_SELECTION),
         ],
     )?
     let member_json = "{\"project_id\":\"${WRT_PROJECT}\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRT_BASE}\"}"
@@ -226,46 +226,46 @@ priv fn wrt_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         path.clone(),
         "INSERT INTO mission_members VALUES(?1,0,?2,?3)",
         [
-            bsqlite.OwnedVal.text(WRT_MISSION),
-            bsqlite.OwnedVal.text(WRT_PROJECT),
-            bsqlite.OwnedVal.text(member_json),
+            sql.text(WRT_MISSION),
+            sql.text(WRT_PROJECT),
+            sql.text(member_json),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO mission_delivery_gate VALUES(?1,1,1,?2)",
         [
-            bsqlite.OwnedVal.text(WRT_MISSION),
-            bsqlite.OwnedVal.text(WRT_BUILD),
+            sql.text(WRT_MISSION),
+            sql.text(WRT_BUILD),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO build_authorizations VALUES(?1,?2,1,?3,'ready',NULL)",
         [
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(WRT_MISSION),
-            bsqlite.OwnedVal.text(WRT_SPEC),
+            sql.text(WRT_BUILD),
+            sql.text(WRT_MISSION),
+            sql.text(WRT_SPEC),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO build_members VALUES(?1,?2,'refs/heads/main',?3,?4,?5,?6,'/repo/tree','ready',NULL)",
         [
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(WRT_PROJECT),
-            bsqlite.OwnedVal.text(WRT_BASE),
-            bsqlite.OwnedVal.text(WRT_MEMBER_BRANCH),
-            bsqlite.OwnedVal.text(WRT_LOCATION),
-            bsqlite.OwnedVal.text(WRT_DIR),
+            sql.text(WRT_BUILD),
+            sql.text(WRT_PROJECT),
+            sql.text(WRT_BASE),
+            sql.text(WRT_MEMBER_BRANCH),
+            sql.text(WRT_LOCATION),
+            sql.text(WRT_DIR),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO specify_revisions VALUES(?1,1,'user',NULL,?2)",
         [
-            bsqlite.OwnedVal.text(WRT_MISSION),
-            bsqlite.OwnedVal.text(WRT_CONTENT),
+            sql.text(WRT_MISSION),
+            sql.text(WRT_CONTENT),
         ],
     )?
     let _ = wrt_exec1(
@@ -277,21 +277,21 @@ priv fn wrt_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         path.clone(),
         "INSERT INTO slice_generations VALUES(?1,'gen-op','ready',NULL,?2)",
         [
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(graph),
+            sql.text(WRT_BUILD),
+            sql.text(graph),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO slice_attempts VALUES(?1,'api',?2,?3,?4,?5,?6,?7,'prepared',NULL)",
         [
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(WRT_PROJECT),
-            bsqlite.OwnedVal.text(WRT_ATTEMPT),
-            bsqlite.OwnedVal.text(WRT_BASE),
-            bsqlite.OwnedVal.text(WRT_BRANCH),
-            bsqlite.OwnedVal.text(WRT_PATH),
-            bsqlite.OwnedVal.text(WRT_DIR),
+            sql.text(WRT_BUILD),
+            sql.text(WRT_PROJECT),
+            sql.text(WRT_ATTEMPT),
+            sql.text(WRT_BASE),
+            sql.text(WRT_BRANCH),
+            sql.text(WRT_PATH),
+            sql.text(WRT_DIR),
         ],
     )?
     let _ = wrt_exec1(
@@ -302,84 +302,82 @@ priv fn wrt_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         path.clone(),
         "INSERT INTO lifecycle_worker_attempts VALUES(?1,?2,'api',?3,?4,?5,?6,?7,'interrupted',2,'full_access','host_interrupted')",
         [
-            bsqlite.OwnedVal.text(WRT_ATTEMPT),
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(WRT_PROJECT),
-            bsqlite.OwnedVal.text(WRT_BASE),
-            bsqlite.OwnedVal.text(WRT_BRANCH),
-            bsqlite.OwnedVal.text(WRT_PATH),
-            bsqlite.OwnedVal.text(WRT_DIR),
+            sql.text(WRT_ATTEMPT),
+            sql.text(WRT_BUILD),
+            sql.text(WRT_PROJECT),
+            sql.text(WRT_BASE),
+            sql.text(WRT_BRANCH),
+            sql.text(WRT_PATH),
+            sql.text(WRT_DIR),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO lifecycle_current_workers VALUES(?1,'api',?2,?3)",
         [
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(WRT_PROJECT),
-            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+            sql.text(WRT_BUILD),
+            sql.text(WRT_PROJECT),
+            sql.text(WRT_ATTEMPT),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO worker_control VALUES(?1,?2,NULL,NULL,NULL,1)",
         [
-            bsqlite.OwnedVal.text(WRT_ATTEMPT),
-            bsqlite.OwnedVal.text(WRT_SELECTION),
+            sql.text(WRT_ATTEMPT),
+            sql.text(WRT_SELECTION),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO worker_runs VALUES(?1,?2,1,'not_dispatched',1,NULL,'host_interrupted','')",
         [
-            bsqlite.OwnedVal.text(WRT_OP),
-            bsqlite.OwnedVal.text(WRT_ATTEMPT),
+            sql.text(WRT_OP),
+            sql.text(WRT_ATTEMPT),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO worker_operation_models VALUES(?1,?2,?2,NULL)",
         [
-            bsqlite.OwnedVal.text(WRT_OP),
-            bsqlite.OwnedVal.text(WRT_SELECTION),
+            sql.text(WRT_OP),
+            sql.text(WRT_SELECTION),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO worker_handoffs VALUES(?1,?2,?3,'{}')",
         [
-            bsqlite.OwnedVal.text(WRT_ATTEMPT),
-            bsqlite.OwnedVal.text(WRT_SLICE),
-            bsqlite.OwnedVal.text(WRT_SPEC),
+            sql.text(WRT_ATTEMPT),
+            sql.text(WRT_SLICE),
+            sql.text(WRT_SPEC),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO worker_workspace_targets VALUES(?1,'api',?2)",
         [
-            bsqlite.OwnedVal.text(WRT_BUILD),
-            bsqlite.OwnedVal.text(WRT_TARGET),
+            sql.text(WRT_BUILD),
+            sql.text(WRT_TARGET),
         ],
     )?
     let _ = wrt_exec_params(
         path.clone(),
         "INSERT INTO worker_workspace_seals VALUES(?1,?2,1,1,0,NULL)",
         [
-            bsqlite.OwnedVal.text(WRT_OP),
-            bsqlite.OwnedVal.text(wrt_authority_hash()),
+            sql.text(WRT_OP),
+            sql.text(wrt_authority_hash()),
         ],
     )?
 }
 
-priv fn wrt_request(path: str, request_id: str, target: WrtTargetBody) needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
+priv fn wrt_request(path: str, request_id: str, target: WrtTargetBody) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let targets = "[${std.json.encode(target)}]"
     let _ = wrt_exec_params(
         path, "INSERT INTO workspace_recovery_requests VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(targets),
+            sql.text(request_id),
+            sql.text(targets),
         ],
     )?
 }
@@ -470,8 +468,8 @@ test "worker recovery blocker precedence preserves exact Rust wire text" {
             path.clone(),
             "INSERT INTO worker_workspace_seals VALUES(?1,?2,1,1,0,NULL)",
             [
-                bsqlite.OwnedVal.text(WRT_OP),
-                bsqlite.OwnedVal.text(wrt_authority_hash()),
+                sql.text(WRT_OP),
+                sql.text(wrt_authority_hash()),
             ],
         )?
         let _ = wrt_exec(path.clone(), "UPDATE worker_runs SET reaped=0".clone())?

@@ -34,67 +34,67 @@ priv layer CcCheckpoint(
 
 priv const CC_HANDOFF: str = "{\"step_id\":\"slice-1\",\"objective\":\"Write output\",\"reference_ids\":[],\"todos\":[{\"id\":\"inspect\",\"text\":\"Inspect input\",\"required\":true},{\"id\":\"optional\",\"text\":\"Optional note\",\"required\":false}],\"acceptance_checks\":[\"test -f out\"]}"
 
-priv fn cc_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(host_blood.workers.WORKER_COORDINATION_SCHEMA)?
-    let _ = db.exec(host_blood.missions.specify.LEADER_COORDINATION_SCHEMA)?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS orchestration_handoffs(build_id TEXT NOT NULL, step_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(build_id,step_id));")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL);")?
-    let _ = db.exec_params("INSERT INTO mission_approvals(mission_id) VALUES(?)", [bsqlite.OwnedVal.text(CC_MISSION)])?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,?,'{}',1)",
-        [
-            bsqlite.OwnedVal.text(CC_BUILD),
-            bsqlite.OwnedVal.text(CC_MISSION),
-            bsqlite.OwnedVal.text("cc-build-request"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,0,?,?,'Write output','[]','[]','running',?,?,'',NULL,NULL,1,1)",
-        [
-            bsqlite.OwnedVal.text(CC_BUILD),
-            bsqlite.OwnedVal.text(CC_SLICE),
-            bsqlite.OwnedVal.text(CC_PROJECT),
-            bsqlite.OwnedVal.text(CC_ATTEMPT),
-            bsqlite.OwnedVal.text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-         VALUES(?,?,?,'active',1)",
-        [
-            bsqlite.OwnedVal.text(CC_ATTEMPT),
-            bsqlite.OwnedVal.text(CC_BUILD),
-            bsqlite.OwnedVal.text(CC_SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,0,0,1)",
-        [
-            bsqlite.OwnedVal.text(CC_ATTEMPT),
-            bsqlite.OwnedVal.text(CC_BUILD),
-            bsqlite.OwnedVal.text(CC_SLICE),
-            bsqlite.OwnedVal.text(CC_MISSION),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO orchestration_handoffs(build_id,step_id,payload) VALUES(?,?,?)",
-        [
-            bsqlite.OwnedVal.text(CC_BUILD),
-            bsqlite.OwnedVal.text(CC_SLICE),
-            bsqlite.OwnedVal.text(CC_HANDOFF),
-        ],
-    )?
-    ()
+priv fn cc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        sql.exec_script(host_blood.workers.WORKER_COORDINATION_SCHEMA)?
+        sql.exec_script(host_blood.missions.specify.LEADER_COORDINATION_SCHEMA)?
+        sql.exec_script("CREATE TABLE IF NOT EXISTS orchestration_handoffs(build_id TEXT NOT NULL, step_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(build_id,step_id));")?
+        sql.exec_script("CREATE TABLE IF NOT EXISTS mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL);")?
+        let _ = sql.exec("INSERT INTO mission_approvals(mission_id) VALUES(?)", [sql.text(CC_MISSION)])?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,'{}',1)",
+            [
+                sql.text(CC_BUILD),
+                sql.text(CC_MISSION),
+                sql.text("cc-build-request"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,0,?,?,'Write output','[]','[]','running',?,?,'',NULL,NULL,1,1)",
+            [
+                sql.text(CC_BUILD),
+                sql.text(CC_SLICE),
+                sql.text(CC_PROJECT),
+                sql.text(CC_ATTEMPT),
+                sql.text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES(?,?,?,'active',1)",
+            [
+                sql.text(CC_ATTEMPT),
+                sql.text(CC_BUILD),
+                sql.text(CC_SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,1)",
+            [
+                sql.text(CC_ATTEMPT),
+                sql.text(CC_BUILD),
+                sql.text(CC_SLICE),
+                sql.text(CC_MISSION),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO orchestration_handoffs(build_id,step_id,payload) VALUES(?,?,?)",
+            [
+                sql.text(CC_BUILD),
+                sql.text(CC_SLICE),
+                sql.text(CC_HANDOFF),
+            ],
+        )?
+        ()
+    }
 }
 
 priv fn cc_run(generation: u64) -> CoordinationRun {
@@ -108,20 +108,22 @@ priv fn cc_run(generation: u64) -> CoordinationRun {
     }
 }
 
-priv fn cc_count(path: str, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return 0u64 }
-    let .Some(value) = cell.as_i64() else { return 0u64 }
-    value.to_u64()
+priv fn cc_count(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
+        let value = match loaded {
+            .Some(count) => count,
+            .None => 0i64,
+        }
+        value.to_u64()
+    }
 }
 
-priv fn cc_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-    ()
+priv fn cc_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+        ()
+    }
 }
 
 test "leader message parser enforces chat limits and strict shape" {

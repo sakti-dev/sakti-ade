@@ -360,54 +360,54 @@ priv fn bw_authorization() -> host_blood.missions.build.Authorization {
 }
 
 /// A prepared database with one durable authorization and no slice yet.
-priv fn bw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(BW_FIXTURE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
-    let _ = db.exec_params(
+priv fn bw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(BW_FIXTURE_SCHEMA)?
+    let _ = sql.exec_script(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
+    let _ = sql.exec(
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
          VALUES(?,?,1,'{}','preparing')",
         [
-            bsqlite.OwnedVal.text(BW_BUILD),
-            bsqlite.OwnedVal.text(BW_MISSION),
+            sql.text(BW_BUILD),
+            sql.text(BW_MISSION),
         ],
     )?
     let deliverable = std.json.encode(bw_authorization().deliverable)
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_admissions(build_id,project_id,deliverable,base_commit) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(BW_BUILD),
-            bsqlite.OwnedVal.text(BW_PROJECT),
-            bsqlite.OwnedVal.text(deliverable),
-            bsqlite.OwnedVal.text(BW_BASE),
+            sql.text(BW_BUILD),
+            sql.text(BW_PROJECT),
+            sql.text(deliverable),
+            sql.text(BW_BASE),
         ],
     )?
+    }
 }
 
 /// Record the operation row an accepted approval would have committed.
-priv fn bw_seed_operation(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
+priv fn bw_seed_operation(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let payload = std.json.encode(host_blood.missions.build.Request {
         request_id: BW_REQUEST, revision: 1, deliverable_id: BW_SLICE,
     })
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve',?)",
         [
-            bsqlite.OwnedVal.text(BW_REQUEST),
-            bsqlite.OwnedVal.text(BW_BUILD),
-            bsqlite.OwnedVal.text(payload),
+            sql.text(BW_REQUEST),
+            sql.text(BW_BUILD),
+            sql.text(payload),
         ],
     )?
+    }
 }
 
-priv fn bw_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn bw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
 priv fn bw_dispatch(text: str) -> str needs {
@@ -597,13 +597,13 @@ test "worker subscription resyncs a future cursor and a gap at the head" {
         }
 
         // Deleting the first frame leaves a cursor with no next event.
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("DELETE FROM chat_stream_events WHERE seq=1")?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("DELETE FROM chat_stream_events WHERE seq=1")?
         match poll_worker(path, bw_subscription("worker", BW_BUILD), 0) {
             .Resync(head) => assert head == 2,
             _ => assert false,
         }
+    }
     }
 }
 

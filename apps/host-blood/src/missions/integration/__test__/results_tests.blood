@@ -52,21 +52,21 @@ priv fn rr_old_schema() -> str {
     );"
 }
 
-priv fn rr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn rr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn rr_apply_migration(path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, std.Malformed } {
+priv fn rr_apply_migration(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.Malformed } {
     let migration = std.path.resolve(
         std.path.join("..", "host/reylo/migrations/20261227195250_single_verify_receipt.sql"),
     ) ?? "missing-receipt-migration"
-    let sql = std.sys.Fs.read_text(migration)?
-    rr_exec(path, sql)?
+    let statement = std.sys.Fs.read_text(migration)?
+    rr_exec(path, statement)?
 }
 
-priv fn rr_create(path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, std.Malformed } {
+priv fn rr_create(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.Malformed } {
     rr_exec(path.clone(), rr_old_schema())?
     rr_apply_migration(path)?
 }
@@ -79,35 +79,35 @@ priv fn rr_seed(
     result: Option<str>,
     receipt: Option<str>,
     reverify: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let commit_value = match commit {
-        .None => bsqlite.OwnedVal.Null,
-        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => sql.Val.Null,
+        .Some(value) => sql.text(value),
     }
     let result_value = match result {
-        .None => bsqlite.OwnedVal.Null,
-        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => sql.Val.Null,
+        .Some(value) => sql.text(value),
     }
     let receipt_value = match receipt {
-        .None => bsqlite.OwnedVal.Null,
-        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => sql.Val.Null,
+        .Some(value) => sql.text(value),
     }
-    let _ = db.exec_params(
-        "INSERT INTO blood_delivery_results(
-            build_id,attempt_id,revision,phase,mission_commit,result,verdict_receipt,reverify)
-         VALUES(?,?,1,?,?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(RR_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(phase),
-            commit_value,
-            result_value,
-            receipt_value,
-            bsqlite.OwnedVal.Int(reverify),
-        ],
-    )?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_delivery_results(
+                build_id,attempt_id,revision,phase,mission_commit,result,verdict_receipt,reverify)
+             VALUES(?,?,1,?,?,?,?,?)",
+            [
+                sql.text(build_id),
+                sql.text(RR_ATTEMPT.clone()),
+                sql.text(phase),
+                commit_value,
+                result_value,
+                receipt_value,
+                sql.int(reverify),
+            ],
+        )?
+    }
 }
 
 priv fn rr_job(build_id: str, attempt_id: str, revision: u64) -> Job {

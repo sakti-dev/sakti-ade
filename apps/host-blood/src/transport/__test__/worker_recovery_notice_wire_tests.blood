@@ -63,32 +63,29 @@ CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id T
 CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
 """
 
-priv fn wrnw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wrnw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn wrnw_exec_params(
     path: str,
-    sql: str,
-    params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    statement: str,
+    params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn wrnw_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails {
-    bsqlite.Error,
+priv fn wrnw_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails {
+    sql.Error,
 } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
 }
 
 priv fn wrnw_enable(path: str) needs { std.sys.Env.TestControl } {
@@ -111,10 +108,9 @@ priv fn wrnw_path(mission: str, slice_id: str, attempt_id: str) -> str {
     "/v1/missions/${mission}/work-slices/${slice_id}/attempts/${attempt_id}/recovery"
 }
 
-priv fn wrnw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WRNW_SCHEMA)?
+priv fn wrnw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(WRNW_SCHEMA)?
     let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
     let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRNW_PROJECT}\",\"markdown\":\"Appendix\"}]}"
     let spec = "{\"mission_id\":\"${WRNW_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
@@ -123,7 +119,7 @@ priv fn wrnw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let graph = "{\"slices\":[{\"id\":\"${WRNW_SLICE1}\",\"project_id\":\"${WRNW_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]},{\"id\":\"${WRNW_SLICE2}\",\"project_id\":\"${WRNW_PROJECT}\",\"title\":\"Check second\",\"objective\":\"Do more\",\"depends_on\":[]}]}"
     let worker_branch = "sakti/w/${WRNW_MISSION}/${WRNW_ATTEMPT1}"
     let builder_branch = "sakti/m/${WRNW_MISSION}/${WRNW_PROJECT}"
-    let _ = db.exec("
+    let _ = sql.exec_script("
 INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRNW_PROJECT}','Project','/tmp/wrw-project','/tmp/wrw-project/.git');
 INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRNW_MISSION}','${WRNW_PROPOSAL}',1,'conversation-1','${brief}','${WRNW_SELECTION}');
 INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(2,'${WRNW_MISSION_NO_BUILD}','cccccccc-cccc-4ccc-8ccc-cccccccccccc',1,'conversation-2','${brief}','${WRNW_SELECTION}');
@@ -141,9 +137,10 @@ INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,b
 INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRNW_ATTEMPT1}','${WRNW_SELECTION}',NULL,NULL,NULL,1);
 INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRNW_RUN_OP}','${WRNW_ATTEMPT1}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
 ")?
+    }
 }
 
-priv fn wrnw_add_foreign_attempt(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn wrnw_add_foreign_attempt(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let worker_branch = "sakti/w/${WRNW_MISSION}/${WRNW_ATTEMPT2}"
     wrnw_exec(path, "
 INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRNW_ATTEMPT2}','${WRNW_BUILD}','${WRNW_SLICE2}','${WRNW_PROJECT}','${WRNW_BASE}','${worker_branch}','/tmp/wrw-attempt-2','1:1','failed',2,'full_access','dirty_worktree');
@@ -151,21 +148,19 @@ INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,b
 ")?
 }
 
-priv fn wrnw_notice(path: str, state: str, advice: Option<str>) needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
+priv fn wrnw_notice(path: str, state: str, advice: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let value = match advice {
-        .Some(raw) => bsqlite.OwnedVal.text(raw),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(raw) => sql.text(raw),
+        .None => sql.Val.Null,
     }
     wrnw_exec_params(
         path,
         "INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state,advice_json)
          VALUES(?1,?2,2,2,'dirty_worktree',?3,?4)",
         [
-            bsqlite.OwnedVal.text(WRNW_NOTICE.clone()),
-            bsqlite.OwnedVal.text(WRNW_ATTEMPT1.clone()),
-            bsqlite.OwnedVal.text(state),
+            sql.text(WRNW_NOTICE.clone()),
+            sql.text(WRNW_ATTEMPT1.clone()),
+            sql.text(state),
             value,
         ],
     )?
@@ -284,8 +279,8 @@ test "worker recovery notice route decodes bounded advice and reports stale noti
             path.clone(),
             "UPDATE worker_recovery_notices SET advice_json=?1 WHERE notice_id=?2",
             [
-                bsqlite.OwnedVal.text(huge),
-                bsqlite.OwnedVal.text(WRNW_NOTICE.clone()),
+                sql.text(huge),
+                sql.text(WRNW_NOTICE.clone()),
             ],
         )?
         let huge_reply = wrnw_dispatch("GET", wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)) ?? ""
@@ -300,8 +295,8 @@ test "worker recovery notice route decodes bounded advice and reports stale noti
             path.clone(),
             "UPDATE worker_recovery_notices SET advice_json=?1 WHERE notice_id=?2",
             [
-                bsqlite.OwnedVal.text(WRNW_ADVICE.clone()),
-                bsqlite.OwnedVal.text(WRNW_NOTICE.clone()),
+                sql.text(WRNW_ADVICE.clone()),
+                sql.text(WRNW_NOTICE.clone()),
             ],
         )?
         wrnw_exec(path.clone(), "UPDATE lifecycle_state SET version=3")?

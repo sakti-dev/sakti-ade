@@ -16,16 +16,16 @@ CREATE TABLE codemode_overflow_artifacts (
 ) STRICT;
 """
 
-priv fn art_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn art_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
-priv fn art_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn art_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(query, params)?
+    }
 }
 
 priv struct ArtFixture {
@@ -34,7 +34,10 @@ priv struct ArtFixture {
     pub directory: str,
 }
 
-priv fn art_fixture(base: str, directory_mode: u32) -> ArtFixture needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn art_fixture(base: str, directory_mode: u32) -> ArtFixture needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
@@ -45,15 +48,18 @@ priv fn art_fixture(base: str, directory_mode: u32) -> ArtFixture needs { std.sy
     ArtFixture { root: root, database: database, directory: directory }
 }
 
-priv fn art_receipt(fixture: ArtFixture, id: str, relative_path: str, total: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn art_receipt(fixture: ArtFixture, id: str, relative_path: str, total: i64) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     art_exec_params(
         fixture.database.clone(),
         "INSERT INTO codemode_overflow_artifacts(artifact_id,scope,conversation_id,turn_id,script_id,relative_path,total_bytes,created_ms)
          VALUES(?,'worker','chat','turn',NULL,?,?,3)",
         [
-            bsqlite.OwnedVal.text(id.clone()),
-            bsqlite.OwnedVal.text(relative_path.clone()),
-            bsqlite.OwnedVal.Int(total),
+            sql.text(id.clone()),
+            sql.text(relative_path.clone()),
+            sql.int(total),
         ],
     )?
 }

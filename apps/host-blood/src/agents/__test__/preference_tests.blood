@@ -193,18 +193,17 @@ priv layer FixedProfiles(profiles: Vec<AgentProfile>, custom: Vec<str>): Profile
     }
 }
 
-priv fn pf_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(PF_SCHEMA)?
+priv fn pf_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(PF_SCHEMA)?
+    }
 }
 
-priv fn pf_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn pf_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
 test "selection precedence and policy validation with fakes" {
@@ -513,16 +512,16 @@ test "preferences decode old Rust JSON and reject exhausted revisions" {
 
         let old_default = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}"
         let old_plan = "{\"configuration\":{\"agent_id\":\"codex\",\"model\":\"codex-default\",\"options\":{}},\"profile_id\":null}"
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params(
-            "INSERT INTO agents_preferences(singleton, revision, default_selection) VALUES (1, 7, ?)",
-            [bsqlite.OwnedVal.text(old_default)],
-        )?
-        let _ = db.exec_params(
-            "INSERT INTO agent_role_preferences(role, selection_json) VALUES ('plan', ?)",
-            [bsqlite.OwnedVal.text(old_plan)],
-        )?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "INSERT INTO agents_preferences(singleton, revision, default_selection) VALUES (1, 7, ?)",
+                [sql.text(old_default)],
+            )?
+            let _ = sql.exec(
+                "INSERT INTO agent_role_preferences(role, selection_json) VALUES ('plan', ?)",
+                [sql.text(old_plan)],
+            )?
+        }
 
         let read_back = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
             Preferences.read()?
@@ -541,9 +540,9 @@ test "preferences decode old Rust JSON and reject exhausted revisions" {
         assert plan_selection.configuration.model is .Some("codex-default")
 
         // A ceiling revision cannot advance, and the failed update leaves state intact.
-        let db2 = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db2)
-        let _ = db2.exec("UPDATE agents_preferences SET revision = 4294967295 WHERE singleton = 1")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("UPDATE agents_preferences SET revision = 4294967295 WHERE singleton = 1", [])?
+        }
         let exhausted = false
         try {
             let _ = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
@@ -616,9 +615,9 @@ test "manual selection deduplicates by journal and saturates ranking" {
         assert second.agents[0].explicit_selections == 2
 
         // A seeded ceiling counter stays saturated after another manual action.
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("UPDATE agents_ranking SET explicit_selections = 4294967295 WHERE agent_id = 'vibe'")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("UPDATE agents_ranking SET explicit_selections = 4294967295 WHERE agent_id = 'vibe'", [])?
+        }
         let saturated = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
             Preferences.record(RecordAgentSelection {
                 request_id: PF_REQ_THREE,

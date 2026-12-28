@@ -39,10 +39,10 @@ priv fn bo_write_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc }
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn bo_exec(path: str, sql: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn bo_exec(path: str, query: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
 priv fn bo_count_spools(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -109,9 +109,9 @@ test "saved Bash output survives reopening and refuses a different Worktree iden
         let root = temp.path()
         let path = std.path.join(root.clone(), "host.sqlite3")
         std.sys.write_text(path, "")?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(BO_TEST_SCHEMA)?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script(BO_TEST_SCHEMA)?
+        }
         let owner = BashOutputOwner {
             scope: .Worker, conversation_id: "mission", turn_id: "turn", script_id: "script",
             ordinal: 1u64, project_id: "project", root_path: std.bytes.of_str("/disposable-worktree"),
@@ -169,9 +169,9 @@ test "saved Bash capture keeps the full stream beyond the preview" {
         std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
         let path = std.path.join(state.clone(), "host.sqlite3")
         std.sys.write_text(path, "")?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(BO_TEST_SCHEMA)?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script(BO_TEST_SCHEMA)?
+        }
         provide { BashOutputStore.Sqlite(path, state), SavedBashFixture(root.clone()), NoCancellation } {
             let scope = RunScope { mission_id: "mission", attempt_id: "attempt" }
             let mount = host_blood.toolkits.workspace.Access.mount(scope, "project")?
@@ -257,13 +257,13 @@ test "Bash output eviction preserves committed spools on rollback and reaps afte
             assert std.text.from_utf8(body)? == "first"
         }
 
-        let retired = {
-            let db = bsqlite.Database.open_rw(path.clone())?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("DROP TRIGGER bo_block_delete")?
-            let rows = db.query("SELECT id FROM codemode_bash_output WHERE state!='writing' ORDER BY ended_ms, id LIMIT 1")?
-            let retired_cell = rows.cell(0, 0) ?? assert false
-            (retired_cell.as_str() ?? assert false).clone()
+        let retired = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("DROP TRIGGER bo_block_delete")?
+            let .Some(retired_id) = sql.scalar_opt<str>(
+                "SELECT id FROM codemode_bash_output WHERE state!='writing' ORDER BY ended_ms, id LIMIT 1",
+                [],
+            )? else { assert false }
+            retired_id
         }
 
         let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
@@ -577,12 +577,12 @@ test "Bash output eviction skips a leased spool without waiting on its lock" {
             let _ = bo_seed_completed(path.clone(), root.clone(), ordinal, "script", "body")?
             continue(ordinal + 1u64)
         }
-        let oldest = {
-            let db = bsqlite.Database.open_rw(path.clone())?
-            defer bsqlite.Database.close(move db)
-            let rows = db.query("SELECT id FROM codemode_bash_output WHERE state!='writing' ORDER BY ended_ms, id LIMIT 1")?
-            let oldest_cell = rows.cell(0, 0) ?? assert false
-            (oldest_cell.as_str() ?? assert false).clone()
+        let oldest = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let .Some(oldest_id) = sql.scalar_opt<str>(
+                "SELECT id FROM codemode_bash_output WHERE state!='writing' ORDER BY ended_ms, id LIMIT 1",
+                [],
+            )? else { assert false }
+            oldest_id
         }
         let lease = std.os.open(bo_spool(root.clone(), oldest.clone()), std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32) catch { _ => assert false }
         defer std.sys.Fs.close_quiet(move lease)

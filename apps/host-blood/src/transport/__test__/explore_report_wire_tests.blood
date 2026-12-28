@@ -65,22 +65,22 @@ priv struct ErwErrorReply {
     pub body: ErwErrorBody,
 }
 
-priv fn erw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn erw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn erw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn erw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn erw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn erw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     erw_exec(path, ERW_SCHEMA)?
     erw_exec_params(path, "INSERT INTO mission_approvals(mission_id) VALUES (?)", [
-        bsqlite.OwnedVal.text(ERW_MISSION),
+        sql.text(ERW_MISSION),
     ])?
     let project = std.json.encode(host_blood.missions.approval.ProposalProject {
         project_id: ERW_PROJECT,
@@ -89,52 +89,52 @@ priv fn erw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     })
     erw_exec_params(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES (?,?,?,?)", [
-        bsqlite.OwnedVal.text(ERW_MISSION),
-        bsqlite.OwnedVal.Int(0),
-        bsqlite.OwnedVal.text(ERW_PROJECT),
-        bsqlite.OwnedVal.text(project),
+        sql.text(ERW_MISSION),
+        sql.int(0),
+        sql.text(ERW_PROJECT),
+        sql.text(project),
     ])?
     erw_exec_params(path, "INSERT INTO subagent_runs(id,parent_scope,preset,arguments,status) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(ERW_WORKER),
-        bsqlite.OwnedVal.text("plan"),
-        bsqlite.OwnedVal.text("explore"),
-        bsqlite.OwnedVal.text("{}"),
-        bsqlite.OwnedVal.text("completed"),
+        sql.text(ERW_WORKER),
+        sql.text("plan"),
+        sql.text("explore"),
+        sql.text("{}"),
+        sql.text("completed"),
     ])?
     erw_exec_params(path, "INSERT INTO subagent_attempts(attempt_id,child_id,state,reply,final_report) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(ERW_ATTEMPT),
-        bsqlite.OwnedVal.text(ERW_WORKER),
-        bsqlite.OwnedVal.text("completed"),
-        bsqlite.OwnedVal.text(""),
-        bsqlite.OwnedVal.text("Findings"),
+        sql.text(ERW_ATTEMPT),
+        sql.text(ERW_WORKER),
+        sql.text("completed"),
+        sql.text(""),
+        sql.text("Findings"),
     ])?
     erw_exec_params(path, "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,mounts,cancelled) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(ERW_WORKER),
-        bsqlite.OwnedVal.text(ERW_ATTEMPT),
-        bsqlite.OwnedVal.text("captain"),
-        bsqlite.OwnedVal.text("[{\"project_id\":\"${ERW_PROJECT}\"}]"),
-        bsqlite.OwnedVal.Int(0),
+        sql.text(ERW_WORKER),
+        sql.text(ERW_ATTEMPT),
+        sql.text("captain"),
+        sql.text("[{\"project_id\":\"${ERW_PROJECT}\"}]"),
+        sql.int(0),
     ])?
     erw_exec_params(path, "INSERT INTO subagent_runs(id,parent_scope,preset,arguments,status) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(ERW_OUTSIDE),
-        bsqlite.OwnedVal.text("plan"),
-        bsqlite.OwnedVal.text("explore"),
-        bsqlite.OwnedVal.text("{}"),
-        bsqlite.OwnedVal.text("completed"),
+        sql.text(ERW_OUTSIDE),
+        sql.text("plan"),
+        sql.text("explore"),
+        sql.text("{}"),
+        sql.text("completed"),
     ])?
     erw_exec_params(path, "INSERT INTO subagent_attempts(attempt_id,child_id,state,reply,final_report) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text("abababab-abab-4bab-8bab-abababababab"),
-        bsqlite.OwnedVal.text(ERW_OUTSIDE),
-        bsqlite.OwnedVal.text("completed"),
-        bsqlite.OwnedVal.text(""),
-        bsqlite.OwnedVal.text("Outside findings"),
+        sql.text("abababab-abab-4bab-8bab-abababababab"),
+        sql.text(ERW_OUTSIDE),
+        sql.text("completed"),
+        sql.text(""),
+        sql.text("Outside findings"),
     ])?
     erw_exec_params(path, "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,mounts,cancelled) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(ERW_OUTSIDE),
-        bsqlite.OwnedVal.text("abababab-abab-4bab-8bab-abababababab"),
-        bsqlite.OwnedVal.text("captain"),
-        bsqlite.OwnedVal.text("[{\"project_id\":\"${ERW_OUTSIDE}\"}]"),
-        bsqlite.OwnedVal.Int(0),
+        sql.text(ERW_OUTSIDE),
+        sql.text("abababab-abab-4bab-8bab-abababababab"),
+        sql.text("captain"),
+        sql.text("[{\"project_id\":\"${ERW_OUTSIDE}\"}]"),
+        sql.int(0),
     ])?
 }
 

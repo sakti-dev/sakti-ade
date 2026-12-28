@@ -41,25 +41,24 @@ priv struct PpwErrorReply {
     pub body: PpwErrorBody,
 }
 
-priv fn ppw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ppw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn ppw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn ppw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn ppw_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(text) = cell.as_str() else { return "" }
-    text.clone()
+priv fn ppw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
+    value ?? "".clone()
 }
 
 priv fn ppw_envelope(method: str, path: str, body: str) -> str {
@@ -94,12 +93,12 @@ test "Plan permission wire defaults, saves, reopens, and leaves Mission and Work
         assert ppw_reply(default)? == (200u16, .AcceptEdits)
 
         ppw_exec_params(path, "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)", [
-            bsqlite.OwnedVal.text("mission-a"),
-            bsqlite.OwnedVal.text("accept_edits"),
+            sql.text("mission-a"),
+            sql.text("accept_edits"),
         ])?
         ppw_exec_params(path, "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)", [
-            bsqlite.OwnedVal.text("build-a"),
-            bsqlite.OwnedVal.text("accept_edits"),
+            sql.text("build-a"),
+            sql.text("accept_edits"),
         ])?
 
         let pick = "{\"permission_mode\":\"ask_for_approval\"}"

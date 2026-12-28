@@ -50,35 +50,34 @@ priv fn aacp_binding() -> AssessmentBinding {
     }
 }
 
-priv fn aacp_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(AACP_SCHEMA)?
+priv fn aacp_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(AACP_SCHEMA)?
+    }
 }
 
-priv fn aacp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn aacp_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
-priv fn aacp_submission(path: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT submission FROM assessment_attempts WHERE id='attempt-1'")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+priv fn aacp_submission(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>("SELECT submission FROM assessment_attempts WHERE id='attempt-1'", [])?
+    }
 }
 
-priv fn aacp_state(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT state FROM assessment_attempts WHERE id='attempt-1'")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return "" }
-    match cell.as_str() {
-        .Some(value) => value.clone(),
-        .None => "".clone(),
+priv fn aacp_state(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<str> = sql.scalar_opt<str>(
+            "SELECT state FROM assessment_attempts WHERE id='attempt-1'",
+            [],
+        )?
+        match loaded {
+            .Some(value) => value,
+            .None => "",
+        }
     }
 }
 
@@ -278,11 +277,10 @@ test "assessment ACP fake provider discovers and accepts one bound submission" {
         }
         assert aacp_state(path.clone())? == "running"
         assert aacp_submission(path.clone())? == .Some(aacp_valid_worker_args())
-        let db = bsqlite.Database.open(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let partial = db.query("SELECT partial FROM assessment_attempts WHERE id='attempt-1'")?
-        let .Some(text) = partial.cell(0u64, 0u64) else { assert false }
-        assert text.as_str() == .Some("Evidence reviewed.")
+        let partial = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>("SELECT partial FROM assessment_attempts WHERE id='attempt-1'", [])?
+        }
+        assert partial == .Some("Evidence reviewed.")
         let list_reply = aacp_text("${log}.list")
         assert list_reply.contains("assessment.submit_worker_recovery_advice")
         assert !list_reply.contains("workspace.write_text")

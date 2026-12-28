@@ -80,24 +80,24 @@ test "publish_freeze hashes check output, refuses scope violations, replays clea
         let location_json = """
         {"root":"${repo}","common":"${common}","root_id":"${root_id}","common_id":"${common_id}"}
         """
-        let db = bsqlite.Database.open_rw(db_path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(FREEZE_SCHEMA)?
-        let _ = db.exec("""
-            CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY,spec_revision INTEGER,approved_revision INTEGER,build_id TEXT);
-            CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,specification TEXT);
-            CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_commit TEXT,branch TEXT,location TEXT,path TEXT,directory_id TEXT,state TEXT);
-            CREATE TABLE orchestration_approvals(mission_id TEXT PRIMARY KEY,submission_id TEXT,revision INTEGER,mode TEXT);
-            CREATE TABLE orchestration_submissions(mission_id TEXT,submission_id TEXT,revision INTEGER,payload TEXT,PRIMARY KEY(mission_id,submission_id,revision));
-            INSERT INTO mission_delivery_gate VALUES('${mission}',1,1,'${build}');
-            INSERT INTO build_authorizations VALUES('${build}','${mission}',1,'ready',NULL);
-            INSERT INTO build_members VALUES('${build}','${project}','${base}','mission/m1',NULL,'${worktree}','${wt_id}','ready');
-            INSERT INTO orchestration_approvals VALUES('${mission}','sub-1',1,'max');
-            INSERT INTO orchestration_submissions VALUES('${mission}','sub-1',1,NULL);
-        """)?
-        let _ = db.exec_params("UPDATE build_authorizations SET specification=?1", [bsqlite.OwnedVal.text(spec_json)])?
-        let _ = db.exec_params("UPDATE build_members SET location=?1", [bsqlite.OwnedVal.text(location_json)])?
-        let _ = db.exec_params("UPDATE orchestration_submissions SET payload=?1", [bsqlite.OwnedVal.text(submission_json)])?
+        provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script(FREEZE_SCHEMA)?
+            sql.exec_script("""
+                CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY,spec_revision INTEGER,approved_revision INTEGER,build_id TEXT);
+                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,specification TEXT);
+                CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_commit TEXT,branch TEXT,location TEXT,path TEXT,directory_id TEXT,state TEXT);
+                CREATE TABLE orchestration_approvals(mission_id TEXT PRIMARY KEY,submission_id TEXT,revision INTEGER,mode TEXT);
+                CREATE TABLE orchestration_submissions(mission_id TEXT,submission_id TEXT,revision INTEGER,payload TEXT,PRIMARY KEY(mission_id,submission_id,revision));
+                INSERT INTO mission_delivery_gate VALUES('${mission}',1,1,'${build}');
+                INSERT INTO build_authorizations VALUES('${build}','${mission}',1,'ready',NULL);
+                INSERT INTO build_members VALUES('${build}','${project}','${base}','mission/m1',NULL,'${worktree}','${wt_id}','ready');
+                INSERT INTO orchestration_approvals VALUES('${mission}','sub-1',1,'max');
+                INSERT INTO orchestration_submissions VALUES('${mission}','sub-1',1,NULL);
+            """)?
+            let _ = sql.exec("UPDATE build_authorizations SET specification=?1", [sql.text(spec_json)])?
+            let _ = sql.exec("UPDATE build_members SET location=?1", [sql.text(location_json)])?
+            let _ = sql.exec("UPDATE orchestration_submissions SET payload=?1", [sql.text(submission_json)])?
+        }
 
         // No touched files -> contract_freeze_pending.
         assert publish_freeze(db_path, mission, "freeze-1", ["contract.txt"], 1u64) is .Err("contract_freeze_pending")

@@ -17,6 +17,15 @@ CREATE TABLE codemode_overflow_artifacts (
 ) STRICT;
 """
 
+@derive(sql.Row)
+priv struct EwArtifactRow {
+    pub scope: str,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: Option<str>,
+    pub total_bytes: i64,
+}
+
 @derive(std.Json)
 priv struct EwWire {
     pub url: str,
@@ -57,13 +66,13 @@ priv layer EwCancelled: host_blood.toolkits.codemode.Cancellation {
     }
 }
 
-priv fn ew_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ew_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn ew_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn ew_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(temp.path(), "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
@@ -252,24 +261,21 @@ test "explore web: overflow publishes one subagent artifact for the child attemp
         assert std.text.char_count(decoded.content.clone()) == 256u64
         let .Some(artifact_id) = decoded.overflow_id.clone() else { assert false }
 
-        let db = bsqlite.Database.open_rw(database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-        let rows = db.query_params(
-            "SELECT scope, conversation_id, turn_id, script_id, total_bytes
-             FROM codemode_overflow_artifacts WHERE artifact_id = ?",
-            [bsqlite.OwnedVal.text(artifact_id.clone())],
-        ) catch { _ => assert false }
-        if rows.is_empty() { assert false }
-        let .Some(scope_cell) = rows.cell(0u64, 0u64) else { assert false }
-        assert (scope_cell.as_str() ?? assert false) == "subagent"
-        let .Some(conversation_cell) = rows.cell(0u64, 1u64) else { assert false }
-        assert (conversation_cell.as_str() ?? assert false) == scope.mission_id
-        let .Some(turn_cell) = rows.cell(0u64, 2u64) else { assert false }
-        assert (turn_cell.as_str() ?? assert false) == scope.attempt_id
-        let .Some(script_cell) = rows.cell(0u64, 3u64) else { assert false }
-        assert (script_cell.as_str() ?? assert false) == script_id
-        let .Some(total_cell) = rows.cell(0u64, 4u64) else { assert false }
-        assert (total_cell.as_i64() ?? assert false) == 600i64
+        let found = try {
+            provide { sql.sqlite.Open(database.clone(), host_blood.db.db_open_options()) } {
+                sql.query_opt<EwArtifactRow>(
+                    "SELECT scope, conversation_id, turn_id, script_id, total_bytes
+                     FROM codemode_overflow_artifacts WHERE artifact_id = ?",
+                    [sql.text(artifact_id.clone())],
+                )?
+            }
+        } catch { _ => assert false }
+        let .Some(row) = found else { assert false }
+        assert row.scope == "subagent"
+        assert row.conversation_id == scope.mission_id
+        assert row.turn_id == scope.attempt_id
+        assert row.script_id == .Some(script_id.clone())
+        assert row.total_bytes == 600i64
 
         let slice = match try host_blood.toolkits.codemode.read_overflow(root.clone(), artifact_id, 0u64, 1_000u64) {
             .Ok(.Some(value)) => value,

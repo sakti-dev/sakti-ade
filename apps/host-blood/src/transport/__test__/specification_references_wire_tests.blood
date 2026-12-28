@@ -162,72 +162,69 @@ priv fn rw_init(root: str, doc: str, work: str) -> str needs { std.sys.Process, 
     std.path.resolve(root) ?? root
 }
 
-priv fn rw_exec(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
-}
-
-priv fn rw_exec_plain(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn rw_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn rw_gate_approved(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT approved_revision FROM mission_delivery_gate WHERE mission_id='${RW_MISSION}'")?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    match cell.as_i64() {
-        .Some(value) => value,
-        .None => -1,
+priv fn rw_exec(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn rw_seed(path: str, repo_a: str, repo_b: str, repo_c: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn rw_exec_plain(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
+}
+
+priv fn rw_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
+}
+
+priv fn rw_gate_approved(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>("SELECT approved_revision FROM mission_delivery_gate WHERE mission_id='${RW_MISSION}'", [])?
+    }
+    value ?? -1i64
+}
+
+priv fn rw_seed(path: str, repo_a: str, repo_b: str, repo_c: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     rw_exec_plain(path, RW_SCHEMA)?
     rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'A',?,?)", [
-        bsqlite.OwnedVal.text(RW_PROJECT_A),
-        bsqlite.OwnedVal.text(repo_a.clone()),
-        bsqlite.OwnedVal.text(std.path.join(repo_a, ".git")),
+        sql.text(RW_PROJECT_A),
+        sql.text(repo_a.clone()),
+        sql.text(std.path.join(repo_a, ".git")),
     ])?
     rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'B',?,?)", [
-        bsqlite.OwnedVal.text(RW_PROJECT_B),
-        bsqlite.OwnedVal.text(repo_b.clone()),
-        bsqlite.OwnedVal.text(std.path.join(repo_b, ".git")),
+        sql.text(RW_PROJECT_B),
+        sql.text(repo_b.clone()),
+        sql.text(std.path.join(repo_b, ".git")),
     ])?
     rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'C',?,?)", [
-        bsqlite.OwnedVal.text(RW_PROJECT_C),
-        bsqlite.OwnedVal.text(repo_c.clone()),
-        bsqlite.OwnedVal.text(std.path.join(repo_c, ".git")),
+        sql.text(RW_PROJECT_C),
+        sql.text(repo_c.clone()),
+        sql.text(std.path.join(repo_c, ".git")),
     ])?
     rw_exec(path, "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,'p-1',1,'conv-1','{}','{}')", [
-        bsqlite.OwnedVal.text(RW_MISSION),
+        sql.text(RW_MISSION),
     ])?
     rw_exec(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,'{}')", [
-        bsqlite.OwnedVal.text(RW_MISSION),
-        bsqlite.OwnedVal.text(RW_PROJECT_A),
+        sql.text(RW_MISSION),
+        sql.text(RW_PROJECT_A),
     ])?
     rw_exec(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,1,?,'{}')", [
-        bsqlite.OwnedVal.text(RW_MISSION),
-        bsqlite.OwnedVal.text(RW_PROJECT_B),
+        sql.text(RW_MISSION),
+        sql.text(RW_PROJECT_B),
     ])?
     let content = "{\"markdown\":\"Approved body\",\"projects\":[{\"project_id\":\"${RW_PROJECT_A}\",\"markdown\":\"Appendix\"}]}"
     rw_exec(path, "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)", [
-        bsqlite.OwnedVal.text(RW_MISSION),
-        bsqlite.OwnedVal.text(content),
+        sql.text(RW_MISSION),
+        sql.text(content),
     ])?
     rw_exec(path, "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)", [
-        bsqlite.OwnedVal.text(RW_MISSION),
+        sql.text(RW_MISSION),
     ])?
 }
 

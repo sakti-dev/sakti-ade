@@ -43,44 +43,47 @@ CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id T
 CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
 """
 
-priv fn wrn_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wrn_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
-priv fn wrn_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WRN_SCHEMA)?
-    let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
-    let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRN_PROJECT}\",\"markdown\":\"Appendix\"}]}"
-    let spec = "{\"mission_id\":\"${WRN_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
-    let project = "{\"project_id\":\"${WRN_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRN_BASE}\"}"
-    let location = "{\"root\":\"/tmp/wrn-project\",\"common\":\"/tmp/wrn-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
-    let graph = "{\"slices\":[{\"id\":\"${WRN_SLICE1}\",\"project_id\":\"${WRN_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]},{\"id\":\"${WRN_SLICE2}\",\"project_id\":\"${WRN_PROJECT}\",\"title\":\"Check second\",\"objective\":\"Do more\",\"depends_on\":[]}]}"
-    let worker_branch = "sakti/w/${WRN_MISSION}/${WRN_ATTEMPT1}"
-    let builder_branch = "sakti/m/${WRN_MISSION}/${WRN_PROJECT}"
-    let _ = db.exec("
-INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRN_PROJECT}','Project','/tmp/wrn-project','/tmp/wrn-project/.git');
-INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRN_MISSION}','${WRN_PROPOSAL}',1,'conversation-1','${brief}','${WRN_SELECTION}');
-INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${WRN_MISSION}',0,'${WRN_PROJECT}','${project}');
-INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('${WRN_MISSION}',1,1,'${WRN_BUILD}');
-INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES('${WRN_BUILD}','${WRN_MISSION}',1,'${spec}','ready');
-INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES('${WRN_BUILD}','${WRN_PROJECT}','refs/heads/main','${WRN_BASE}','${builder_branch}','${location}','1:1','/tmp/wrn-project','ready');
-INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES('${WRN_MISSION}',1,'leader','turn-1','${content}');
-INSERT INTO specify_approvals(mission_id,revision) VALUES('${WRN_MISSION}',1);
-INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES('${WRN_BUILD}','${WRN_GRAPH_OP}','ready','${graph}');
-INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker) VALUES('${WRN_BUILD}','build',1,2,NULL,0,NULL);
-INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRN_ATTEMPT1}','${WRN_BUILD}','${WRN_SLICE1}','${WRN_PROJECT}','${WRN_BASE}','${worker_branch}','/tmp/wrn-attempt-1','1:1','failed',2,'full_access','dirty_worktree');
-INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${WRN_BUILD}','${WRN_SLICE1}','${WRN_PROJECT}','${WRN_ATTEMPT1}');
-INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRN_BUILD}','${WRN_SLICE1}','${WRN_PROJECT}','${WRN_ATTEMPT1}','${WRN_BASE}','${worker_branch}','/tmp/wrn-attempt-1','1:1','prepared',NULL);
-INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRN_ATTEMPT1}','${WRN_SELECTION}',NULL,NULL,NULL,1);
-INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRN_RUN_OP1}','${WRN_ATTEMPT1}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
-")?
+priv fn wrn_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(WRN_SCHEMA)?
+        let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
+        let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRN_PROJECT}\",\"markdown\":\"Appendix\"}]}"
+        let spec = "{\"mission_id\":\"${WRN_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
+        let project = "{\"project_id\":\"${WRN_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRN_BASE}\"}"
+        let location = "{\"root\":\"/tmp/wrn-project\",\"common\":\"/tmp/wrn-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
+        let graph = "{\"slices\":[{\"id\":\"${WRN_SLICE1}\",\"project_id\":\"${WRN_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]},{\"id\":\"${WRN_SLICE2}\",\"project_id\":\"${WRN_PROJECT}\",\"title\":\"Check second\",\"objective\":\"Do more\",\"depends_on\":[]}]}"
+        let worker_branch = "sakti/w/${WRN_MISSION}/${WRN_ATTEMPT1}"
+        let builder_branch = "sakti/m/${WRN_MISSION}/${WRN_PROJECT}"
+        sql.exec_script("
+    INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRN_PROJECT}','Project','/tmp/wrn-project','/tmp/wrn-project/.git');
+    INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRN_MISSION}','${WRN_PROPOSAL}',1,'conversation-1','${brief}','${WRN_SELECTION}');
+    INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${WRN_MISSION}',0,'${WRN_PROJECT}','${project}');
+    INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('${WRN_MISSION}',1,1,'${WRN_BUILD}');
+    INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES('${WRN_BUILD}','${WRN_MISSION}',1,'${spec}','ready');
+    INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES('${WRN_BUILD}','${WRN_PROJECT}','refs/heads/main','${WRN_BASE}','${builder_branch}','${location}','1:1','/tmp/wrn-project','ready');
+    INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES('${WRN_MISSION}',1,'leader','turn-1','${content}');
+    INSERT INTO specify_approvals(mission_id,revision) VALUES('${WRN_MISSION}',1);
+    INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES('${WRN_BUILD}','${WRN_GRAPH_OP}','ready','${graph}');
+    INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker) VALUES('${WRN_BUILD}','build',1,2,NULL,0,NULL);
+    INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRN_ATTEMPT1}','${WRN_BUILD}','${WRN_SLICE1}','${WRN_PROJECT}','${WRN_BASE}','${worker_branch}','/tmp/wrn-attempt-1','1:1','failed',2,'full_access','dirty_worktree');
+    INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${WRN_BUILD}','${WRN_SLICE1}','${WRN_PROJECT}','${WRN_ATTEMPT1}');
+    INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRN_BUILD}','${WRN_SLICE1}','${WRN_PROJECT}','${WRN_ATTEMPT1}','${WRN_BASE}','${worker_branch}','/tmp/wrn-attempt-1','1:1','prepared',NULL);
+    INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRN_ATTEMPT1}','${WRN_SELECTION}',NULL,NULL,NULL,1);
+    INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRN_RUN_OP1}','${WRN_ATTEMPT1}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
+    ")?
+    }
 }
 
-priv fn wrn_add_second_attempt(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn wrn_add_second_attempt(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     let worker_branch = "sakti/w/${WRN_MISSION}/${WRN_ATTEMPT2}"
     wrn_exec(path, "
 INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRN_ATTEMPT2}','${WRN_BUILD}','${WRN_SLICE2}','${WRN_PROJECT}','${WRN_BASE}','${worker_branch}','/tmp/wrn-attempt-2','1:1','failed',2,'full_access','reply_too_large');
@@ -91,57 +94,34 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
 ")?
 }
 
-priv fn wrn_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn wrn_text_cell(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(query, [])?
     }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
 }
 
-priv fn wrn_i64_cell(path: str, sql: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn wrn_i64_cell(path: str, query: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(query, [])?
     }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    cell.as_i64()
 }
 
-priv fn wrn_notice_state(path: str, notice_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT state FROM worker_recovery_notices WHERE notice_id=?1",
-        [bsqlite.OwnedVal.text(notice_id)],
-    )?
-    if rows.is_empty() {
-        return .None
+priv fn wrn_notice_state(path: str, notice_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT state FROM worker_recovery_notices WHERE notice_id=?1",
+            [sql.text(notice_id)],
+        )?
     }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
 }
 
-priv fn wrn_state(path: str, attempt_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT state FROM worker_recovery_notices WHERE attempt_id=?1",
-        [bsqlite.OwnedVal.text(attempt_id)],
-    )?
-    if rows.is_empty() {
-        return .None
+priv fn wrn_state(path: str, attempt_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT state FROM worker_recovery_notices WHERE attempt_id=?1",
+            [sql.text(attempt_id)],
+        )?
     }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
 }
 
 priv fn wrn_uuid_shape(value: str) -> bool {
@@ -173,18 +153,18 @@ priv fn wrn_uuid_shape(value: str) -> bool {
     true
 }
 
-priv fn wrn_queue_notice(path: str, notice_id: str, attempt_id: str, error_code: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state)
-         VALUES(?1,?2,2,2,?3,'queued')",
-        [
-            bsqlite.OwnedVal.text(notice_id),
-            bsqlite.OwnedVal.text(attempt_id),
-            bsqlite.OwnedVal.text(error_code),
-        ],
-    )?
+priv fn wrn_queue_notice(path: str, notice_id: str, attempt_id: str, error_code: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state)
+             VALUES(?1,?2,2,2,?3,'queued')",
+            [
+                sql.text(notice_id),
+                sql.text(attempt_id),
+                sql.text(error_code),
+            ],
+        )?
+    }
 }
 
 test "worker recovery eligibility predicate matches Rust error codes" {

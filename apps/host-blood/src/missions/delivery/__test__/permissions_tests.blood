@@ -49,57 +49,57 @@ CREATE TABLE blood_multi_slices (
 );
 """
 
-priv fn pm_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(PM_FIXTURE_SCHEMA)?
+priv fn pm_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(PM_FIXTURE_SCHEMA)?
+    }
 }
 
-priv fn pm_seed_mission(path: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(
-            mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
-         VALUES(?,?,1,?,'{}','{}')",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text("proposal-${mission_id}"),
-            bsqlite.OwnedVal.text("conversation-${mission_id}"),
-        ],
-    )?
+priv fn pm_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(
+                mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+             VALUES(?,?,1,?,'{}','{}')",
+            [
+                sql.text(mission_id),
+                sql.text("proposal-${mission_id}"),
+                sql.text("conversation-${mission_id}"),
+            ],
+        )?
+    }
 }
 
-priv fn pm_seed_running_slice(path: str, build_id: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(
-            build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,?,'{}',1)",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text("build-request-${build_id}"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,created_ms,updated_ms)
-         VALUES(?,0,'slice-1','project-1','Slice','[]','[]','running','attempt-1',1,1)",
-        [bsqlite.OwnedVal.text(build_id)],
-    )?
+priv fn pm_seed_running_slice(path: str, build_id: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(
+                build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,'{}',1)",
+            [
+                sql.text(build_id),
+                sql.text(mission_id),
+                sql.text("build-request-${build_id}"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,created_ms,updated_ms)
+             VALUES(?,0,'slice-1','project-1','Slice','[]','[]','running','attempt-1',1,1)",
+            [sql.text(build_id)],
+        )?
+    }
 }
 
-priv fn pm_finish_slice(path: str, build_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted',updated_ms=2
-         WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
-    )?
+priv fn pm_finish_slice(path: str, build_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted',updated_ms=2
+             WHERE build_id=?",
+            [sql.text(build_id)],
+        )?
+    }
 }
 
 priv fn pm_request(request_id: str, mode: PermissionMode) -> PermissionModeRequest {
@@ -254,21 +254,26 @@ test "permission mode changes invalidate only the affected Mission's session gra
         pm_create_fixture(path)?
         pm_seed_mission(path, PM_MISSION_A)?
         pm_seed_mission(path, PM_MISSION_B)?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(host_blood.toolkits.codemode.APPROVAL_LEASE_SCHEMA)?
         let seed = "INSERT INTO blood_codemode_approval_session_grants
             (scope,conversation_id,mission_id,native_session,mode,project,target,action_key,created_ms)
             VALUES('worker','chat',?,'session','full_access','project','target','action',1)"
-        let _ = db.exec_params(seed, [bsqlite.OwnedVal.text(PM_MISSION_A)])?
-        let _ = db.exec_params(seed, [bsqlite.OwnedVal.text(PM_MISSION_B)])?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script(host_blood.toolkits.codemode.APPROVAL_LEASE_SCHEMA)?
+            let _ = sql.exec(seed, [sql.text(PM_MISSION_A)])?
+            let _ = sql.exec(seed, [sql.text(PM_MISSION_B)])?
+        }
         assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_1, .FullAccess))?
-        assert db.query("SELECT mission_id FROM blood_codemode_approval_session_grants")?.len() == 2u64
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let count: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM blood_codemode_approval_session_grants", [])?
+            assert count == .Some(2i64)
+        }
         assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_2, .AskForApproval))?
         assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_3, .FullAccess))?
-        let remaining = db.query("SELECT mission_id FROM blood_codemode_approval_session_grants")?
-        assert remaining.len() == 1u64
-        let .Some(cell) = remaining.cell(0, 0) else { assert false; return }
-        assert (cell.as_str() ?? "") == PM_MISSION_B
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let count: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM blood_codemode_approval_session_grants", [])?
+            assert count == .Some(1i64)
+            let remaining: Option<str> = sql.scalar_opt<str>("SELECT mission_id FROM blood_codemode_approval_session_grants", [])?
+            assert remaining == .Some(PM_MISSION_B.clone())
+        }
     }
 }

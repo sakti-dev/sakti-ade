@@ -167,61 +167,54 @@ CREATE TABLE specify_verification_check_snapshots(
 );
 """
 
-priv fn ct_create(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(CT_SCHEMA)?
-}
-
-priv fn ct_seed_mission(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    ct_seed_named_mission(path, CT_MISSION, "p-ct", "o-ct", "conversation-ct")?
-}
-
-priv fn ct_seed_named_mission(path: str, mission_id: str, proposal_id: str, origin_id: str, conversation: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
-        bsqlite.OwnedVal.text(proposal_id.clone()),
-        bsqlite.OwnedVal.text(origin_id),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
-        bsqlite.OwnedVal.text(proposal_id.clone()),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
-        bsqlite.OwnedVal.text(mission_id.clone()),
-        bsqlite.OwnedVal.text(proposal_id),
-        bsqlite.OwnedVal.text(conversation),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, 0, ?, '{}')", [
-        bsqlite.OwnedVal.text(mission_id),
-        bsqlite.OwnedVal.text(CT_PROJECT),
-    ])?
-}
-
-priv fn ct_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn ct_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn ct_create(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(CT_SCHEMA)?
     }
 }
 
-priv fn ct_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ct_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    ct_seed_named_mission(path, CT_MISSION, "p-ct", "o-ct", "conversation-ct")?
+}
+
+priv fn ct_seed_named_mission(path: str, mission_id: str, proposal_id: str, origin_id: str, conversation: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
+            sql.text(proposal_id.clone()),
+            sql.text(origin_id),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
+            sql.text(proposal_id.clone()),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
+            sql.text(mission_id.clone()),
+            sql.text(proposal_id),
+            sql.text(conversation),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, 0, ?, '{}')", [
+            sql.text(mission_id),
+            sql.text(CT_PROJECT),
+        ])?
+    }
+}
+
+priv fn ct_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
+}
+
+priv fn ct_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
+}
+
+priv fn ct_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
 priv fn ct_proposal(markdown: str) -> Proposal {
@@ -599,51 +592,51 @@ test "plain save inherits references and verification snapshots atomically and r
             verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
         }
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec_params(
-                "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
-                [
-                    bsqlite.OwnedVal.text(CT_MISSION),
-                    bsqlite.OwnedVal.text(std.json.encode(first_content)),
-                ],
-            )?
-            let _ = db.exec_params(
-                "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)",
-                [bsqlite.OwnedVal.text(CT_MISSION)],
-            )?
-            // Insert higher ordinal first so inheritance must reorder by ordinal.
-            let _ = db.exec_params(
-                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,1,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(CT_MISSION),
-                    bsqlite.OwnedVal.text("a-plan"),
-                    bsqlite.OwnedVal.text(std.json.encode(second_meta)),
-                    bsqlite.OwnedVal.text(second_text),
-                    bsqlite.OwnedVal.text(reference_digest(second_text)),
-                ],
-            )?
-            let _ = db.exec_params(
-                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,0,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(CT_MISSION),
-                    bsqlite.OwnedVal.text("z-api"),
-                    bsqlite.OwnedVal.text(std.json.encode(first_meta)),
-                    bsqlite.OwnedVal.text(first_text),
-                    bsqlite.OwnedVal.text(reference_digest(first_text)),
-                ],
-            )?
-            let check_bytes = std.bytes.of_str(check_text.clone())
-            let _ = db.exec_params(
-                "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content) VALUES(?,1,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(CT_MISSION),
-                    bsqlite.OwnedVal.text(CT_PROJECT),
-                    bsqlite.OwnedVal.text("scripts/check.sh"),
-                    bsqlite.OwnedVal.text(reference_digest(check_text.clone())),
-                    bsqlite.OwnedVal.blob(check_bytes.view_of()),
-                ],
-            )?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec(
+                    "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+                    [
+                        sql.text(CT_MISSION),
+                        sql.text(std.json.encode(first_content)),
+                    ],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)",
+                    [sql.text(CT_MISSION)],
+                )?
+                // Insert higher ordinal first so inheritance must reorder by ordinal.
+                let _ = sql.exec(
+                    "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,1,?,?,?,?)",
+                    [
+                        sql.text(CT_MISSION),
+                        sql.text("a-plan"),
+                        sql.text(std.json.encode(second_meta)),
+                        sql.text(second_text),
+                        sql.text(reference_digest(second_text)),
+                    ],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,0,?,?,?,?)",
+                    [
+                        sql.text(CT_MISSION),
+                        sql.text("z-api"),
+                        sql.text(std.json.encode(first_meta)),
+                        sql.text(first_text),
+                        sql.text(reference_digest(first_text)),
+                    ],
+                )?
+                let check_bytes = std.bytes.of_str(check_text.clone())
+                let _ = sql.exec(
+                    "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content) VALUES(?,1,?,?,?,?)",
+                    [
+                        sql.text(CT_MISSION),
+                        sql.text(CT_PROJECT),
+                        sql.text("scripts/check.sh"),
+                        sql.text(reference_digest(check_text.clone())),
+                        sql.bytes(check_bytes.view_of()),
+                    ],
+                )?
+            }
         }
 
         let proposal = Proposal {
@@ -705,29 +698,29 @@ test "plain save inherits references and verification snapshots atomically and r
             version: ReferenceVersion.Snapshot { sha256: reference_digest("Foreign bytes") },
         }
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec_params(
-                "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
-                [
-                    bsqlite.OwnedVal.text(CT_MISSION_B),
-                    bsqlite.OwnedVal.text(std.json.encode(first_content.clone())),
-                ],
-            )?
-            let _ = db.exec_params(
-                "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)",
-                [bsqlite.OwnedVal.text(CT_MISSION_B)],
-            )?
-            let _ = db.exec_params(
-                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,0,?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(CT_MISSION_B),
-                    bsqlite.OwnedVal.text("foreign"),
-                    bsqlite.OwnedVal.text(std.json.encode(foreign_meta.clone())),
-                    bsqlite.OwnedVal.text("Foreign bytes"),
-                    bsqlite.OwnedVal.text(reference_digest("Foreign bytes")),
-                ],
-            )?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec(
+                    "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+                    [
+                        sql.text(CT_MISSION_B),
+                        sql.text(std.json.encode(first_content.clone())),
+                    ],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)",
+                    [sql.text(CT_MISSION_B)],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,0,?,?,?,?)",
+                    [
+                        sql.text(CT_MISSION_B),
+                        sql.text("foreign"),
+                        sql.text(std.json.encode(foreign_meta.clone())),
+                        sql.text("Foreign bytes"),
+                        sql.text(reference_digest("Foreign bytes")),
+                    ],
+                )?
+            }
         }
 
         // A missing or foreign reference_id is refused with the typed Rust error

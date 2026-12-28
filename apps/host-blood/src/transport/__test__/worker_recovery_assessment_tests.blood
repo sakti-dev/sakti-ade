@@ -175,24 +175,19 @@ priv fn wra_text(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) catch { _ => "".clone() }
 }
 
-priv fn wra_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
+priv fn wra_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn wra_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
-    let .Some(value) = cell.as_i64() else { return 1u64 }
+priv fn wra_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+    }
+    let .Some(value) = value else { return 0u64 }
     if value < 0i64 { return 0u64 }
     value.to_u64()
 }
@@ -205,9 +200,7 @@ priv fn wra_proc_alive(pid: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn wra_fixture(dir: str, helper_name: str) -> WraFixture needs {
-    std.sys.Fs, std.os.Libc,
-} fails { std.sys.IoError, bsqlite.Error } {
+priv fn wra_fixture(dir: str, helper_name: str) -> WraFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let helper = wra_install_helper(
         dir.clone(), helper_name,
         "assessment.submit_worker_recovery_advice".clone(), WRA_ADVICE.clone(),
@@ -218,17 +211,16 @@ priv fn wra_fixture(dir: str, helper_name: str) -> WraFixture needs {
     let base = std.path.join(root.clone(), "leader-cwd")
     std.sys.Fs.create_dir_mode(base, 0o700)?
     let path = std.path.join(root.clone(), "host.sqlite3")
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WRA_ASSESSMENT_SCHEMA)?
-    let _ = db.exec(WRA_WORKER_SCHEMA)?
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(WRA_ASSESSMENT_SCHEMA)?
+    let _ = sql.exec_script(WRA_WORKER_SCHEMA)?
     let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
     let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRA_PROJECT}\",\"markdown\":\"Appendix\"}]}"
     let spec = "{\"mission_id\":\"${WRA_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
     let project = "{\"project_id\":\"${WRA_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRA_BASE}\"}"
     let location = "{\"root\":\"/tmp/wra-project\",\"common\":\"/tmp/wra-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
     let graph = "{\"slices\":[{\"id\":\"slice-1\",\"project_id\":\"${WRA_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]}]}"
-    let _ = db.exec("
+    let _ = sql.exec_script("
 INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRA_PROJECT}','Project','/tmp/wra-project','/tmp/wra-project/.git');
 INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRA_MISSION}','${WRA_PROPOSAL}',1,'conversation-1','${brief}','${WRA_SELECTION}');
 INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${WRA_MISSION}',0,'${WRA_PROJECT}','${project}');
@@ -246,6 +238,7 @@ INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permissio
 INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRA_RUN_OP}','${WRA_ATTEMPT}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
 ")?
     WraFixture { path: path, root: root, helper: helper }
+    }
 }
 
 priv fn wra_claim(path: str) -> Option<host_blood.workers.WorkerRecoveryClaim> needs {

@@ -401,45 +401,45 @@ CREATE TABLE specify_verification_check_snapshots (
 );
 """
 
-priv fn mv_seed_check_db(path: str, base: str, text: str, saved_digest: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(MV_CHECK_SCHEMA)?
-    let blob: Vec<u8> = std.bytes.of_str(text.clone())
-    let sha = host_blood.missions.specify.reference_digest(text.clone())
-    let digest = match saved_digest {
-        .Some(value) => value,
-        .None => sha.clone(),
+priv fn mv_seed_check_db(path: str, base: str, text: str, saved_digest: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(MV_CHECK_SCHEMA)?
+        let blob: Vec<u8> = std.bytes.of_str(text.clone())
+        let sha = host_blood.missions.specify.reference_digest(text.clone())
+        let digest = match saved_digest {
+            .Some(value) => value,
+            .None => sha.clone(),
+        }
+        let _ = sql.exec(
+            "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+             VALUES(?,3,?,'check.sh',?,?)",
+            [
+                sql.text(MV_MISSION),
+                sql.text(MV_PROJECT_1),
+                sql.text(sha),
+                sql.bytes(blob.view_of()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
+             VALUES(?,?,3,'{}','ready',?)",
+            [
+                sql.text(MV_BUILD),
+                sql.text(MV_MISSION),
+                sql.text(digest),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+             VALUES(?,0,?,'refs/heads/main',?,?)",
+            [
+                sql.text(MV_BUILD),
+                sql.text(MV_PROJECT_1),
+                sql.text(base.clone()),
+                sql.text(base),
+            ],
+        )?
     }
-    let _ = db.exec_params(
-        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
-         VALUES(?,3,?,'check.sh',?,?)",
-        [
-            bsqlite.OwnedVal.text(MV_MISSION),
-            bsqlite.OwnedVal.text(MV_PROJECT_1),
-            bsqlite.OwnedVal.text(sha),
-            bsqlite.OwnedVal.blob(blob.view_of()),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
-         VALUES(?,?,3,'{}','ready',?)",
-        [
-            bsqlite.OwnedVal.text(MV_BUILD),
-            bsqlite.OwnedVal.text(MV_MISSION),
-            bsqlite.OwnedVal.text(digest),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-         VALUES(?,0,?,'refs/heads/main',?,?)",
-        [
-            bsqlite.OwnedVal.text(MV_BUILD),
-            bsqlite.OwnedVal.text(MV_PROJECT_1),
-            bsqlite.OwnedVal.text(base.clone()),
-            bsqlite.OwnedVal.text(base),
-        ],
-    )?
 }
 
 test "multi verify executes a frozen Mission-worktree check from the authorized snapshot" {

@@ -81,33 +81,30 @@ CREATE TABLE mission_explore_reports (
 );
 """
 
-priv fn ca_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ca_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn ca_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, args)?
+priv fn ca_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, args)?
+    }
 }
 
-priv fn ca_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn ca_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn ca_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(value) = cell.as_str() else { return "" }
-    value.clone()
+priv fn ca_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? "".clone()
+    }
 }
 
 priv fn ca_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
@@ -126,7 +123,7 @@ priv fn ca_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sy
 }
 
 priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails {
-    bsqlite.Error,
+    sql.Error,
     std.sys.IoError,
     std.sys.Nonzero,
     host_blood.plan.StoreError,
@@ -145,10 +142,10 @@ priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.
         path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(CA_PROJECT),
-            bsqlite.OwnedVal.text("Fixture Repo"),
-            bsqlite.OwnedVal.text(root),
-            bsqlite.OwnedVal.text(common),
+            sql.text(CA_PROJECT),
+            sql.text("Fixture Repo"),
+            sql.text(root),
+            sql.text(common),
         ],
     )?
     provide { host_blood.plan.Store.Sqlite(path) } {
@@ -173,9 +170,9 @@ priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.
         path,
         "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
         [
-            bsqlite.OwnedVal.text(CA_EXPLORATION),
-            bsqlite.OwnedVal.text("Pinned finding"),
-            bsqlite.OwnedVal.text(CA_PLAN_TURN),
+            sql.text(CA_EXPLORATION),
+            sql.text("Pinned finding"),
+            sql.text(CA_PLAN_TURN),
         ],
     )?
 }
@@ -292,7 +289,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
             assert ca_count(path, "SELECT count(*) FROM mission_attempts")? == 0
             assert ca_count(path, "SELECT count(*) FROM mission_revisions")? == 1
             ca_exec_params(path, "INSERT INTO proposal_explore_reports VALUES(?1,1,?2,?3)", [
-                bsqlite.OwnedVal.text(proposal_id), bsqlite.OwnedVal.text(ER_WORKER_1), bsqlite.OwnedVal.text(ER_ATTEMPT_1),
+                sql.text(proposal_id), sql.text(ER_WORKER_1), sql.text(ER_ATTEMPT_1),
             ])?
             CanonicalApproval.approve(proposal_id.clone(), request.clone())?
         }

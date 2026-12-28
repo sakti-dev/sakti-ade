@@ -83,31 +83,22 @@ priv fn ad_request(
     }
 }
 
-priv fn ad_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn ad_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn ad_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn ad_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(statement)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+}
+
+priv fn ad_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
+}
+
+priv fn ad_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
     }
 }
 
@@ -120,87 +111,87 @@ priv fn ad_seed_slice(
     state: str,
     attempt_id: Option<str>,
     error_code: Option<str>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let attempt_param = match attempt_id {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let attempt_param = match attempt_id {
+            .Some(value) => sql.text(value),
+            .None => sql.Val.Null,
+        }
+        let error_param = match error_code {
+            .Some(value) => sql.text(value),
+            .None => sql.Val.Null,
+        }
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,?,?,?,?,?,?,?,?,NULL,?,NULL,NULL,10,10)",
+            [
+                sql.text(AD_BUILD.clone()),
+                sql.int(ordinal.to_i64()),
+                sql.text(id.clone()),
+                sql.text(project_id.clone()),
+                sql.text("Tile ${id}"),
+                sql.text(std.json.encode(needs_ids.clone())),
+                sql.text("[]"),
+                sql.text(state.clone()),
+                attempt_param,
+                error_param,
+            ],
+        )?
     }
-    let error_param = match error_code {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,?,?,?,?,?,?,?,?,NULL,?,NULL,NULL,10,10)",
-        [
-            bsqlite.OwnedVal.text(AD_BUILD.clone()),
-            bsqlite.OwnedVal.Int(ordinal.to_i64()),
-            bsqlite.OwnedVal.text(id.clone()),
-            bsqlite.OwnedVal.text(project_id.clone()),
-            bsqlite.OwnedVal.text("Tile ${id}"),
-            bsqlite.OwnedVal.text(std.json.encode(needs_ids.clone())),
-            bsqlite.OwnedVal.text("[]"),
-            bsqlite.OwnedVal.text(state.clone()),
-            attempt_param,
-            error_param,
-        ],
-    )?
 }
 
-priv fn ad_fixture(path: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(AD_HOST_SCHEMA)?
-    let _ = db.exec(MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(ADJUSTMENT_SQLITE_SCHEMA)?
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
-         VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(AD_MISSION.clone()), bsqlite.OwnedVal.text(AD_BUILD.clone())],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-         VALUES(?,?,1,?,'ready')",
-        [
-            bsqlite.OwnedVal.text(AD_BUILD.clone()),
-            bsqlite.OwnedVal.text(AD_MISSION.clone()),
-            bsqlite.OwnedVal.text(AD_SPEC.clone()),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,'seed-build-request',?,1)",
-        [
-            bsqlite.OwnedVal.text(AD_BUILD.clone()),
-            bsqlite.OwnedVal.text(AD_MISSION.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(graph)),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-         VALUES(?,0,?,'refs/heads/main',?,?)",
-        [
-            bsqlite.OwnedVal.text(AD_BUILD.clone()),
-            bsqlite.OwnedVal.text(AD_PROJECT_A.clone()),
-            bsqlite.OwnedVal.text(AD_BASE_A.clone()),
-            bsqlite.OwnedVal.text(AD_TIP_A.clone()),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-         VALUES(?,1,?,'refs/heads/main',?,?)",
-        [
-            bsqlite.OwnedVal.text(AD_BUILD.clone()),
-            bsqlite.OwnedVal.text(AD_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(AD_BASE_B.clone()),
-            bsqlite.OwnedVal.text(AD_TIP_B.clone()),
-        ],
-    )?
+priv fn ad_fixture(path: str, graph: Graph) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(AD_HOST_SCHEMA)?
+        let _ = sql.exec_script(MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        let _ = sql.exec_script(MULTI_CONTROL_SCHEMA)?
+        let _ = sql.exec_script(ADJUSTMENT_SQLITE_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+             VALUES(?,1,1,?)",
+            [sql.text(AD_MISSION.clone()), sql.text(AD_BUILD.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+             VALUES(?,?,1,?,'ready')",
+            [
+                sql.text(AD_BUILD.clone()),
+                sql.text(AD_MISSION.clone()),
+                sql.text(AD_SPEC.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,'seed-build-request',?,1)",
+            [
+                sql.text(AD_BUILD.clone()),
+                sql.text(AD_MISSION.clone()),
+                sql.text(std.json.encode(graph)),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+             VALUES(?,0,?,'refs/heads/main',?,?)",
+            [
+                sql.text(AD_BUILD.clone()),
+                sql.text(AD_PROJECT_A.clone()),
+                sql.text(AD_BASE_A.clone()),
+                sql.text(AD_TIP_A.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+             VALUES(?,1,?,'refs/heads/main',?,?)",
+            [
+                sql.text(AD_BUILD.clone()),
+                sql.text(AD_PROJECT_B.clone()),
+                sql.text(AD_BASE_B.clone()),
+                sql.text(AD_TIP_B.clone()),
+            ],
+        )?
+    }
 }
 
 test "adjustment: pending dependent cannot stay behind a retired predecessor" {

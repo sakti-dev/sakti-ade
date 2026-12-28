@@ -51,71 +51,71 @@ priv const CKT_SLICE: str = "slice-1"
 priv const CKT_PROJECT: str = "project"
 priv const CKT_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
 
-priv fn cktest_seed(path: str, repo: str, base: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);")?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec_params(
-        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(CKT_PROJECT),
-            bsqlite.OwnedVal.text("Project"),
-            bsqlite.OwnedVal.text(repo.clone()),
-            bsqlite.OwnedVal.text(std.path.join(repo.clone(), ".git")),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,?,'{}',1)",
-        [
-            bsqlite.OwnedVal.text(CKT_BUILD),
-            bsqlite.OwnedVal.text(CKT_MISSION),
-            bsqlite.OwnedVal.text("ckpt-build-request"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,0,?,?,'Slice','[]','[]','running',?,?,'',NULL,NULL,1,1)",
-        [
-            bsqlite.OwnedVal.text(CKT_BUILD),
-            bsqlite.OwnedVal.text(CKT_SLICE),
-            bsqlite.OwnedVal.text(CKT_PROJECT),
-            bsqlite.OwnedVal.text(CKT_ATTEMPT),
-            bsqlite.OwnedVal.text(base),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-         VALUES(?,?,?,'active',1)",
-        [
-            bsqlite.OwnedVal.text(CKT_ATTEMPT),
-            bsqlite.OwnedVal.text(CKT_BUILD),
-            bsqlite.OwnedVal.text(CKT_SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,0,0,1)",
-        [
-            bsqlite.OwnedVal.text(CKT_ATTEMPT),
-            bsqlite.OwnedVal.text(CKT_BUILD),
-            bsqlite.OwnedVal.text(CKT_SLICE),
-            bsqlite.OwnedVal.text(CKT_MISSION),
-        ],
-    )?
-    ()
+priv fn cktest_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);")?
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                sql.text(CKT_PROJECT),
+                sql.text("Project"),
+                sql.text(repo.clone()),
+                sql.text(std.path.join(repo.clone(), ".git")),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,'{}',1)",
+            [
+                sql.text(CKT_BUILD),
+                sql.text(CKT_MISSION),
+                sql.text("ckpt-build-request"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,0,?,?,'Slice','[]','[]','running',?,?,'',NULL,NULL,1,1)",
+            [
+                sql.text(CKT_BUILD),
+                sql.text(CKT_SLICE),
+                sql.text(CKT_PROJECT),
+                sql.text(CKT_ATTEMPT),
+                sql.text(base),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES(?,?,?,'active',1)",
+            [
+                sql.text(CKT_ATTEMPT),
+                sql.text(CKT_BUILD),
+                sql.text(CKT_SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,1)",
+            [
+                sql.text(CKT_ATTEMPT),
+                sql.text(CKT_BUILD),
+                sql.text(CKT_SLICE),
+                sql.text(CKT_MISSION),
+            ],
+        )?
+        ()
+    }
 }
 
-priv fn cktest_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-    ()
+priv fn cktest_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+        ()
+    }
 }
 
 priv fn cktest_run() -> CoordinationRun {

@@ -134,53 +134,48 @@ priv layer WravPiIdentity: host_blood.harnesses.providers.pi.PiIdentityResolver 
     }
 }
 
-priv fn wrav_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wrav_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn wrav_exec_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
 priv fn wrav_int(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(sql, params)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+    path: str, statement: str, params: [sql.Val],
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, params)?
+    }
+    value ?? -1i64
 }
 
 priv fn wrav_text(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(sql, params)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+    path: str, statement: str, params: [sql.Val],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, params)?
+    }
 }
 
-priv fn wrav_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn wrav_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     wrav_exec(path.clone(), WRAV_SCHEMA)?
     wrav_exec_params(
         path.clone(),
         "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
          VALUES(?1,?2,'worker','mission-1','seal',?3,'1:1',?4)",
         [
-            bsqlite.OwnedVal.text(WRAV_SESSION.clone()),
-            bsqlite.OwnedVal.text(WRAV_PARENT.clone()),
-            bsqlite.OwnedVal.text(WRAV_SELECTION.clone()),
-            bsqlite.OwnedVal.text(WRAV_ATTEMPT.clone()),
+            sql.text(WRAV_SESSION.clone()),
+            sql.text(WRAV_PARENT.clone()),
+            sql.text(WRAV_SELECTION.clone()),
+            sql.text(WRAV_ATTEMPT.clone()),
         ],
     )?
     wrav_exec_params(
@@ -188,9 +183,9 @@ priv fn wrav_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         "INSERT INTO assessment_attempts(id,session,previous,state,witness)
          VALUES(?1,?2,NULL,'interrupted',?3)",
         [
-            bsqlite.OwnedVal.text(WRAV_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(WRAV_SESSION.clone()),
-            bsqlite.OwnedVal.text(WRAV_WITNESS.clone()),
+            sql.text(WRAV_ATTEMPT.clone()),
+            sql.text(WRAV_SESSION.clone()),
+            sql.text(WRAV_WITNESS.clone()),
         ],
     )?
 }
@@ -344,12 +339,12 @@ test "assessment recovery public resume commits one successor and replays exactl
             assert wrav_text(
                 path.clone(),
                 "SELECT previous FROM assessment_attempts WHERE id=?1",
-                [bsqlite.OwnedVal.text(active.clone())],
+                [sql.text(active.clone())],
             )? == .Some(WRAV_ATTEMPT.clone())
             assert wrav_text(
                 path.clone(),
                 "SELECT state FROM assessment_attempts WHERE id=?1",
-                [bsqlite.OwnedVal.text(active.clone())],
+                [sql.text(active.clone())],
             )? == .Some("reserved".clone())
             assert wrav_text(
                 path.clone(),

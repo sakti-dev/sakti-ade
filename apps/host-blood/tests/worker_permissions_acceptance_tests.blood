@@ -27,140 +27,140 @@ priv const REQ_SUCCESSOR: str = "55555555-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const REQ_MISMATCH: str = "66666666-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const REQ_STALE: str = "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
-priv fn acc_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(
-            build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,?,'{}',1)",
-        [
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(MISSION),
-            bsqlite.OwnedVal.text("acceptance-build-request"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,created_ms,updated_ms)
-         VALUES(?,0,?,?,'Change','[]','[]','running',?,1,1)",
-        [
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-            bsqlite.OwnedVal.text(PROJECT),
-            bsqlite.OwnedVal.text(ATTEMPT_A),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-         VALUES(?,?,?,'active',1)",
-        [
-            bsqlite.OwnedVal.text(ATTEMPT_A),
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,0,0,1)",
-        [
-            bsqlite.OwnedVal.text(ATTEMPT_A),
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-            bsqlite.OwnedVal.text(MISSION),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
-         VALUES(?,?,?,1)",
-        [
-            bsqlite.OwnedVal.text(MISSION),
-            bsqlite.OwnedVal.text("acceptance-mode-request"),
-            bsqlite.OwnedVal.text("ask_for_approval"),
-        ],
-    )?
+priv fn acc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(
+                build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,'{}',1)",
+            [
+                sql.text(BUILD),
+                sql.text(MISSION),
+                sql.text("acceptance-build-request"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,created_ms,updated_ms)
+             VALUES(?,0,?,?,'Change','[]','[]','running',?,1,1)",
+            [
+                sql.text(BUILD),
+                sql.text(SLICE),
+                sql.text(PROJECT),
+                sql.text(ATTEMPT_A),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES(?,?,?,'active',1)",
+            [
+                sql.text(ATTEMPT_A),
+                sql.text(BUILD),
+                sql.text(SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,1)",
+            [
+                sql.text(ATTEMPT_A),
+                sql.text(BUILD),
+                sql.text(SLICE),
+                sql.text(MISSION),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
+             VALUES(?,?,?,1)",
+            [
+                sql.text(MISSION),
+                sql.text("acceptance-mode-request"),
+                sql.text("ask_for_approval"),
+            ],
+        )?
+    }
 }
 
-priv fn acc_retire(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE blood_multi_slices SET state='interrupted',error_code='host_restart',updated_ms=2
-         WHERE build_id=? AND slice_id=?",
-        [
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=2 WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(ATTEMPT_A)],
-    )?
+priv fn acc_retire(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "UPDATE blood_multi_slices SET state='interrupted',error_code='host_restart',updated_ms=2
+             WHERE build_id=? AND slice_id=?",
+            [
+                sql.text(BUILD),
+                sql.text(SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=2 WHERE attempt_id=?",
+            [sql.text(ATTEMPT_A)],
+        )?
+    }
 }
 
-priv fn acc_resume(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=3
-         WHERE build_id=? AND slice_id=?",
-        [
-            bsqlite.OwnedVal.text(ATTEMPT_A),
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "UPDATE blood_multi_attempts SET state='active',ended_ms=NULL WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(ATTEMPT_A)],
-    )?
-    let _ = db.exec_params(
-        "UPDATE blood_multi_worker_control SET intent=NULL,generation=1 WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(ATTEMPT_A)],
-    )?
+priv fn acc_resume(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=3
+             WHERE build_id=? AND slice_id=?",
+            [
+                sql.text(ATTEMPT_A),
+                sql.text(BUILD),
+                sql.text(SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "UPDATE blood_multi_attempts SET state='active',ended_ms=NULL WHERE attempt_id=?",
+            [sql.text(ATTEMPT_A)],
+        )?
+        let _ = sql.exec(
+            "UPDATE blood_multi_worker_control SET intent=NULL,generation=1 WHERE attempt_id=?",
+            [sql.text(ATTEMPT_A)],
+        )?
+    }
 }
 
-priv fn acc_retry(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=4
-         WHERE build_id=? AND slice_id=?",
-        [
-            bsqlite.OwnedVal.text(ATTEMPT_B),
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "UPDATE blood_multi_attempts SET state='finished',ended_ms=4 WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(ATTEMPT_A)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-         VALUES(?,?,?,'active',4)",
-        [
-            bsqlite.OwnedVal.text(ATTEMPT_B),
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,0,0,4)",
-        [
-            bsqlite.OwnedVal.text(ATTEMPT_B),
-            bsqlite.OwnedVal.text(BUILD),
-            bsqlite.OwnedVal.text(SLICE),
-            bsqlite.OwnedVal.text(MISSION),
-        ],
-    )?
+priv fn acc_retry(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=4
+             WHERE build_id=? AND slice_id=?",
+            [
+                sql.text(ATTEMPT_B),
+                sql.text(BUILD),
+                sql.text(SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "UPDATE blood_multi_attempts SET state='finished',ended_ms=4 WHERE attempt_id=?",
+            [sql.text(ATTEMPT_A)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES(?,?,?,'active',4)",
+            [
+                sql.text(ATTEMPT_B),
+                sql.text(BUILD),
+                sql.text(SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,4)",
+            [
+                sql.text(ATTEMPT_B),
+                sql.text(BUILD),
+                sql.text(SLICE),
+                sql.text(MISSION),
+            ],
+        )?
+    }
 }
 
 priv fn acc_run(attempt: str, generation: u64) -> PermissionRun {
@@ -240,14 +240,18 @@ priv fn acc_decision(request_id: str, decision: PermissionDecision) -> Permissio
     }
 }
 
-priv fn acc_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
-    let cell = rows.cell(row, column) ?? return ""
-    let value = cell.as_str() ?? return ""
-    value.clone()
+@derive(sql.Row)
+priv struct AccSliceRow {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub error_code: Option<str>,
 }
 
 /// The slice view backed by the same SQLite rows the permission store checks.
-priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs { std.sys.Fs } {
+priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs { std.sys.Fs, std.sys.Clock } {
     fn materialize(_build: host_blood.missions.build.Authorization, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
         fail .StoreUnavailable
     }
@@ -265,18 +269,17 @@ priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs 
     }
 
     fn view(build_id: str, _after_seq: u64, _limit: u64) -> Option<host_blood.missions.work_slices.View> fails { host_blood.missions.work_slices.Error } {
-        let db = bsqlite.Database.open(db_path.clone()) catch { _ => fail .StoreUnavailable }
-        defer bsqlite.Database.close(move db)
-        let rows = db.query_params(
-            "SELECT build_id,slice_id,project_id,state,attempt_id,error_code
-             FROM blood_multi_slices WHERE build_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id)],
-        ) catch { _ => fail .StoreUnavailable }
-        if rows.is_empty() {
-            return .None
-        }
-        let state_text = acc_cell_text(rows, 0, 3)
-        let state: host_blood.missions.work_slices.State = match state_text {
+        let row: Option<AccSliceRow> = try {
+            provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+                sql.query_opt<AccSliceRow>(
+                    "SELECT build_id,slice_id,project_id,state,attempt_id,error_code
+                     FROM blood_multi_slices WHERE build_id=? LIMIT 1",
+                    [sql.text(build_id)],
+                )?
+            }
+        } catch { _ => fail .StoreUnavailable }
+        let .Some(saved) = row else { return .None }
+        let state: host_blood.missions.work_slices.State = match saved.state.clone() {
             "running" => .Running,
             "interrupted" => .Interrupted,
             "failed" => .Failed,
@@ -284,18 +287,13 @@ priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs 
             "awaiting_integration" => .AwaitingIntegration,
             _ => .Queued,
         }
-        let attempt_cell = rows.cell(0, 4) ?? return .None
-        let attempt_id: Option<str> = match attempt_cell.as_str() {
-            .Some(value) => Option<str>.Some(value.clone()),
-            .None => .None,
-        }
         .Some(host_blood.missions.work_slices.View {
             slice: host_blood.missions.work_slices.Slice {
-                build_id: acc_cell_text(rows, 0, 0),
-                slice_id: acc_cell_text(rows, 0, 1),
-                project_id: acc_cell_text(rows, 0, 2),
+                build_id: saved.build_id.clone(),
+                slice_id: saved.slice_id.clone(),
+                project_id: saved.project_id.clone(),
                 state: state,
-                attempt_id: attempt_id,
+                attempt_id: saved.attempt_id.clone(),
                 error_code: .None,
             },
             diff: .None,

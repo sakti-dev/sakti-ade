@@ -200,28 +200,30 @@ test "reviewer captures the prepared prompt under the attempt ID" {
         let tmp = std.test.TempDir.with_prefix("verify-context")?
         defer std.test.TempDir.close_quiet(move tmp)
         let path = std.path.join(tmp.path(), "host.sqlite3")
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("CREATE TABLE conversation_context_inputs (
-            ordinal INTEGER PRIMARY KEY, operation_id TEXT, purpose TEXT,
-            captured_ms INTEGER, selection TEXT, input TEXT
-        )")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("CREATE TABLE conversation_context_inputs (
+                ordinal INTEGER PRIMARY KEY, operation_id TEXT, purpose TEXT,
+                captured_ms INTEGER, selection TEXT, input TEXT
+            )")?
+        }
         let cell = rv_script(rv_reply_steps(RV_PASS.clone()))
         defer std.sync.Shared.release_mutex(move cell)
         let input = rv_input()
-        input.context_db = .Some(path)
+        input.context_db = .Some(path.clone())
         input.review_attempt_id = .Some("review-attempt")
         let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), Reviewer.Acp } {
             Reviewer.review(input).verdict
         }
         assert verdict is .Passed
-        let rows = db.query("SELECT purpose,input FROM conversation_context_inputs
-            WHERE operation_id='review-attempt'")?
-        let .Some(purpose) = rows.cell(0u64, 0u64) else { assert false; return }
-        let .Some(payload) = rows.cell(0u64, 1u64) else { assert false; return }
-        assert (purpose.as_str() ?? "") == "verify"
-        assert (payload.as_str() ?? "").contains(RV_COMMIT)
-        assert !(payload.as_str() ?? "").contains(RV_CHECKOUT)
+        let purpose = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>("SELECT purpose FROM conversation_context_inputs WHERE operation_id='review-attempt'", [])?
+        }
+        let payload = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>("SELECT input FROM conversation_context_inputs WHERE operation_id='review-attempt'", [])?
+        }
+        assert (purpose ?? "") == "verify"
+        assert (payload ?? "").contains(RV_COMMIT)
+        assert !(payload ?? "").contains(RV_CHECKOUT)
     }
 }
 

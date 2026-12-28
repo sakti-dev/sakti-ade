@@ -16,23 +16,32 @@ CREATE TABLE codemode_overflow_artifacts (
 ) STRICT;
 """
 
+@derive(sql.Row)
+priv struct ApReceiptRow {
+    pub scope: str,
+    pub script_id: str,
+    pub relative_path: str,
+    pub total_bytes: i64,
+    pub created_ms: i64,
+}
+
 priv struct ApFixture {
     pub root: str,
     pub database: str,
     pub directory: str,
 }
 
-priv fn ap_fixture(base: str, directory_mode: u32) -> ApFixture needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn ap_fixture(base: str, directory_mode: u32) -> ApFixture needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
     std.sys.write_text(database.clone(), "")?
-    let db = bsqlite.Database.open_rw(database.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(AP_SCHEMA)?
-    let directory = std.path.join(root.clone(), "codemode-artifacts")
-    std.sys.Fs.create_dir_mode(directory.clone(), directory_mode)?
-    ApFixture { root: root, database: database, directory: directory }
+    provide { sql.sqlite.Open(database.clone(), host_blood.db.db_open_options()) } {
+        sql.exec_script(AP_SCHEMA)?
+        let directory = std.path.join(root.clone(), "codemode-artifacts")
+        std.sys.Fs.create_dir_mode(directory.clone(), directory_mode)?
+        ApFixture { root: root, database: database, directory: directory }
+    }
 }
 
 priv fn ap_owner() -> OverflowOwner {
@@ -124,23 +133,19 @@ test "overflow publish reopens the store and reads the same bytes through the re
         assert slice.total_bytes == 14u64
         assert !slice.truncated
 
-        let reopened = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move reopened)
-        let rows = reopened.query_params(
-            "SELECT scope, conversation_id, turn_id, script_id, relative_path, total_bytes, created_ms
-             FROM codemode_overflow_artifacts WHERE artifact_id = ?",
-            [bsqlite.OwnedVal.text("one")],
-        ) catch { _ => assert false }
-        let .Some(scope) = rows.cell(0u64, 0u64) else { assert false }
-        assert (scope.as_str() ?? assert false) == "worker"
-        let .Some(script) = rows.cell(0u64, 3u64) else { assert false }
-        assert (script.as_str() ?? assert false) == "script"
-        let .Some(path) = rows.cell(0u64, 4u64) else { assert false }
-        assert (path.as_str() ?? assert false) == "one.txt"
-        let .Some(total) = rows.cell(0u64, 5u64) else { assert false }
-        assert (total.as_i64() ?? assert false) == 14i64
-        let .Some(created) = rows.cell(0u64, 6u64) else { assert false }
-        assert (created.as_i64() ?? assert false) == 3i64
+        let row = provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
+            sql.query_opt<ApReceiptRow>(
+                "SELECT scope, script_id, relative_path, total_bytes, created_ms
+                 FROM codemode_overflow_artifacts WHERE artifact_id = ?",
+                [sql.text("one")],
+            )?
+        }
+        let .Some(row) = row else { assert false }
+        assert row.scope == "worker"
+        assert row.script_id == "script"
+        assert row.relative_path == "one.txt"
+        assert row.total_bytes == 14i64
+        assert row.created_ms == 3i64
     }
 }
 

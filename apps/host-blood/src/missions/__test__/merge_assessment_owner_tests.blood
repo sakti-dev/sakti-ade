@@ -153,63 +153,62 @@ priv fn mat_leader() -> host_blood.agents.Selection {
     }
 }
 
-priv fn mat_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn mat_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
 priv fn mat_exec_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(MA_SCHEMA)?
+priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(MA_SCHEMA)?
     let leader = mat_leader()
     let selection_json = std.json.encode(leader.clone())
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?1,'proposal-a',1,'conv-a','{}',?2)",
-        [bsqlite.OwnedVal.text(MA_MISSION.clone()), bsqlite.OwnedVal.text(selection_json)],
+        [sql.text(MA_MISSION.clone()), sql.text(selection_json)],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?1,1,1,?2)",
-        [bsqlite.OwnedVal.text(MA_MISSION.clone()), bsqlite.OwnedVal.text(MA_BUILD.clone())],
+        [sql.text(MA_MISSION.clone()), sql.text(MA_BUILD.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
          VALUES(?1,?2,1,'spec','ready')",
-        [bsqlite.OwnedVal.text(MA_BUILD.clone()), bsqlite.OwnedVal.text(MA_MISSION.clone())],
+        [sql.text(MA_BUILD.clone()), sql.text(MA_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
          VALUES(?1,1,'user',NULL,'{}')",
-        [bsqlite.OwnedVal.text(MA_MISSION.clone())],
+        [sql.text(MA_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_approvals(mission_id,revision) VALUES(?1,1)",
-        [bsqlite.OwnedVal.text(MA_MISSION.clone())],
+        [sql.text(MA_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,0,?2,?3)",
         [
-            bsqlite.OwnedVal.text(MA_MISSION.clone()),
-            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
-            bsqlite.OwnedVal.text("{\"project_id\":\"${MA_PROJECT_A}\"}".clone()),
+            sql.text(MA_MISSION.clone()),
+            sql.text(MA_PROJECT_A.clone()),
+            sql.text("{\"project_id\":\"${MA_PROJECT_A}\"}".clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,1,?2,?3)",
         [
-            bsqlite.OwnedVal.text(MA_MISSION.clone()),
-            bsqlite.OwnedVal.text(MA_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text("{\"project_id\":\"${MA_PROJECT_B}\"}".clone()),
+            sql.text(MA_MISSION.clone()),
+            sql.text(MA_PROJECT_B.clone()),
+            sql.text("{\"project_id\":\"${MA_PROJECT_B}\"}".clone()),
         ],
     )?
     let location_a = MergeLocation {
@@ -222,30 +221,30 @@ priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs } fails { bsqlite.
     }
     let branch_a = "sakti/m/${MA_MISSION}/${MA_PROJECT_A}"
     let branch_b = "sakti/m/${MA_MISSION}/${MA_PROJECT_B}"
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
          VALUES(?1,?2,'refs/heads/main',?3,?4,?5,?6,?7,'ready')",
         [
-            bsqlite.OwnedVal.text(MA_BUILD.clone()),
-            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
-            bsqlite.OwnedVal.text(spec.a.base.clone()),
-            bsqlite.OwnedVal.text(branch_a.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(location_a.clone())),
-            bsqlite.OwnedVal.text(spec.a.directory.clone()),
-            bsqlite.OwnedVal.text(spec.a.tree.clone()),
+            sql.text(MA_BUILD.clone()),
+            sql.text(MA_PROJECT_A.clone()),
+            sql.text(spec.a.base.clone()),
+            sql.text(branch_a.clone()),
+            sql.text(std.json.encode(location_a.clone())),
+            sql.text(spec.a.directory.clone()),
+            sql.text(spec.a.tree.clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
          VALUES(?1,?2,'refs/heads/main',?3,?4,?5,?6,?7,'ready')",
         [
-            bsqlite.OwnedVal.text(MA_BUILD.clone()),
-            bsqlite.OwnedVal.text(MA_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(spec.b.base.clone()),
-            bsqlite.OwnedVal.text(branch_b.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(location_b.clone())),
-            bsqlite.OwnedVal.text(spec.b.directory.clone()),
-            bsqlite.OwnedVal.text(spec.b.tree.clone()),
+            sql.text(MA_BUILD.clone()),
+            sql.text(MA_PROJECT_B.clone()),
+            sql.text(spec.b.base.clone()),
+            sql.text(branch_b.clone()),
+            sql.text(std.json.encode(location_b.clone())),
+            sql.text(spec.b.directory.clone()),
+            sql.text(spec.b.tree.clone()),
         ],
     )?
     let review = MergeReviewInput {
@@ -294,43 +293,44 @@ priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs } fails { bsqlite.
         leader: leader.clone(),
     }
     let evidence = MergeConflict { conflict_tree: MA_CONFLICT_TREE.clone(), paths: ["conflict.txt"] }
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO lifecycle_reviews(review_id,build_id,round,input_json,verdict_json) VALUES(?1,?2,1,?3,?4)",
         [
-            bsqlite.OwnedVal.text(MA_REVIEW.clone()),
-            bsqlite.OwnedVal.text(MA_BUILD.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(review)),
-            bsqlite.OwnedVal.text(std.json.encode(verdict)),
+            sql.text(MA_REVIEW.clone()),
+            sql.text(MA_BUILD.clone()),
+            sql.text(std.json.encode(review)),
+            sql.text(std.json.encode(verdict)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
          VALUES(?1,'in_review',1,5,?2,0,'merge_active')",
-        [bsqlite.OwnedVal.text(MA_BUILD.clone()), bsqlite.OwnedVal.text(MA_REVIEW.clone())],
+        [sql.text(MA_BUILD.clone()), sql.text(MA_REVIEW.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
          VALUES(?1,?2,'request-live',?3,?4,?5,?6,5,'running')",
         [
-            bsqlite.OwnedVal.text(MA_OP.clone()),
-            bsqlite.OwnedVal.text(MA_MISSION.clone()),
-            bsqlite.OwnedVal.text(MA_BUILD.clone()),
-            bsqlite.OwnedVal.text(MA_REVIEW.clone()),
-            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(authority)),
+            sql.text(MA_OP.clone()),
+            sql.text(MA_MISSION.clone()),
+            sql.text(MA_BUILD.clone()),
+            sql.text(MA_REVIEW.clone()),
+            sql.text(MA_PROJECT_A.clone()),
+            sql.text(std.json.encode(authority)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_merge_steps(operation_id,project_id,state,evidence_json) VALUES(?1,?2,'repairing',?3)",
         [
-            bsqlite.OwnedVal.text(MA_OP.clone()),
-            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(evidence)),
+            sql.text(MA_OP.clone()),
+            sql.text(MA_PROJECT_A.clone()),
+            sql.text(std.json.encode(evidence)),
         ],
     )?
+    }
 }
 
-priv fn mat_park(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mat_park(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     mat_exec(path.clone(), "UPDATE lifecycle_state SET version=6, blocker=NULL")?
     mat_exec(path, "UPDATE mission_merge_operations SET state='awaiting_approval' WHERE operation_id='${MA_OP}'")?
     mat_exec(path, "UPDATE mission_merge_steps SET state='aborted', error_code='assessment_parked' WHERE operation_id='${MA_OP}'")?
@@ -343,18 +343,18 @@ priv fn mat_add_receipt(
     target_branch: str,
     reviewed_commit: str,
     merged_commit: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     mat_exec_params(
         path,
         "INSERT INTO lifecycle_merged_projects(build_id,project_id,review_id,target_branch,reviewed_mission_commit,merged_commit)
          VALUES(?1,?2,?3,?4,?5,?6)",
         [
-            bsqlite.OwnedVal.text(MA_BUILD.clone()),
-            bsqlite.OwnedVal.text(project),
-            bsqlite.OwnedVal.text(review_id),
-            bsqlite.OwnedVal.text(target_branch),
-            bsqlite.OwnedVal.text(reviewed_commit),
-            bsqlite.OwnedVal.text(merged_commit),
+            sql.text(MA_BUILD.clone()),
+            sql.text(project),
+            sql.text(review_id),
+            sql.text(target_branch),
+            sql.text(reviewed_commit),
+            sql.text(merged_commit),
         ],
     )?
 }
@@ -553,8 +553,6 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
         let path = std.path.join(data.clone(), "host.sqlite3")
         mat_seed(path.clone(), mat_fixture_seed(data.clone()))?
 
-        let db = bsqlite.Database.open(path.clone())?
-        defer bsqlite.Database.close(move db)
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let live = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         let .Some(live) = live else { assert false }
@@ -661,9 +659,9 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
             "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
              VALUES(?1,?2,'request-newer',?3,?4,?5,'{}',7,'done')",
             [
-                bsqlite.OwnedVal.text(MA_OP_NEWER.clone()), bsqlite.OwnedVal.text(MA_MISSION.clone()),
-                bsqlite.OwnedVal.text(MA_BUILD.clone()), bsqlite.OwnedVal.text(MA_REVIEW.clone()),
-                bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
+                sql.text(MA_OP_NEWER.clone()), sql.text(MA_MISSION.clone()),
+                sql.text(MA_BUILD.clone()), sql.text(MA_REVIEW.clone()),
+                sql.text(MA_PROJECT_A.clone()),
             ],
         )?
         let superseded = mat_current(MA_OP.clone(), true) catch { _ => assert false }
@@ -671,17 +669,22 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
         mat_exec(path.clone(), "DELETE FROM mission_merge_operations WHERE operation_id='${MA_OP_NEWER}'")?
         assert mat_current(MA_OP.clone(), true) catch { _ => assert false }
         // No Merge acceptance or step/phase change happened in any guard.
-        assert mat_db_text(mut db, "SELECT state FROM mission_merge_steps WHERE operation_id='${MA_OP}'") == .Some("aborted")
-        assert mat_db_text(mut db, "SELECT phase FROM lifecycle_state WHERE build_id='${MA_BUILD}'") == .Some("in_review")
+        assert mat_db_text(path.clone(), "SELECT state FROM mission_merge_steps WHERE operation_id='${MA_OP}'") == .Some("aborted")
+        assert mat_db_text(path.clone(), "SELECT phase FROM lifecycle_state WHERE build_id='${MA_BUILD}'") == .Some("in_review")
         }
     }
 }
 
-priv fn mat_db_text(mut db: bsqlite.Database, sql: str) -> Option<str> needs { std.sys.Fs } {
-    let rows = db.query(sql) ?? return .None
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+priv fn mat_db_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let value: Option<str> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let found: Option<str> = sql.scalar_opt<str>(statement, [])?
+            found
+        }
+    } catch {
+        _ => .None,
+    }
+    value
 }
 
 test "merge assessment rejects finished members and changed receipts" {

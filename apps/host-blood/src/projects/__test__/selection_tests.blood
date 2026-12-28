@@ -207,18 +207,18 @@ test "resolve answers an empty scope when the Host has no Project database" {
 
 /// Create an empty Host-schema database at `path`, exactly as `apps/host/reylo/schema.sql`
 /// declares the table. Fixtures prepare the schema; [[SqliteStore]] never migrates.
-priv fn selection_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(SELECTION_PROJECTS_SCHEMA)?
+priv fn selection_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(SELECTION_PROJECTS_SCHEMA)?
+    }
 }
 
 /// Seed one `projects` row the way the Host's own migrations do, including the private common
 /// directory a Plan scope must never carry.
-priv fn selection_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(root_path), bsqlite.OwnedVal.text(common_dir)])?
+priv fn selection_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [sql.text(project_id), sql.text(name), sql.text(root_path), sql.text(common_dir)])?
+    }
 }
 
 priv const SELECTION_PROJECTS_SCHEMA: str = "CREATE TABLE projects (project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL)"

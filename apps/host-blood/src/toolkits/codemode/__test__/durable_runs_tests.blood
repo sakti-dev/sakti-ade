@@ -25,21 +25,21 @@ CREATE INDEX IF NOT EXISTS codemode_runs_by_scope
     ON codemode_runs(scope, turn_id, ordinal);
 """
 
-priv fn dr_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn dr_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let path = std.path.join(root.clone(), "host.sqlite3")
     std.sys.write_text(path.clone(), "")?
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(DR_SCHEMA)?
-    path
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        sql.exec_script(DR_SCHEMA)?
+        path
+    }
 }
 
-priv fn dr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn dr_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
 priv fn dr_seed_legacy(
@@ -53,35 +53,35 @@ priv fn dr_seed_legacy(
     started_ms: u64,
     ended_ms: Option<u64>,
     paused_line: Option<u64>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let ended = match ended_ms {
-        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.int(value.to_i64()),
+        .None => sql.Val.Null,
     }
     let paused = match paused_line {
-        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.int(value.to_i64()),
+        .None => sql.Val.Null,
     }
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO codemode_runs
-         (script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,
-          console_output,return_preview,error_message,error_line,paused_line,
-          overflow_artifact_id,started_ms,ended_ms)
-         VALUES (?,?,?,?,?,'legacy',1,?,'legacy-out','legacy-preview','legacy-error',3,?,'artifact',?,?)",
-        [
-            bsqlite.OwnedVal.text(script_id),
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(conversation_id),
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.Int(ordinal.to_i64()),
-            bsqlite.OwnedVal.text(status),
-            paused,
-            bsqlite.OwnedVal.Int(started_ms.to_i64()),
-            ended,
-        ],
-    )?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO codemode_runs
+             (script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,
+              console_output,return_preview,error_message,error_line,paused_line,
+              overflow_artifact_id,started_ms,ended_ms)
+             VALUES (?,?,?,?,?,'legacy',1,?,'legacy-out','legacy-preview','legacy-error',3,?,'artifact',?,?)",
+            [
+                sql.text(script_id),
+                sql.text(scope),
+                sql.text(conversation_id),
+                sql.text(turn_id),
+                sql.int(ordinal.to_i64()),
+                sql.text(status),
+                paused,
+                sql.int(started_ms.to_i64()),
+                ended,
+            ],
+        )?
+    }
 }
 
 priv fn dr_owner(scope: OverflowScope, conversation: str, turn: str, script: str) -> DurableRunOwner {
@@ -93,35 +93,32 @@ priv fn dr_owner(scope: OverflowScope, conversation: str, turn: str, script: str
     }
 }
 
-priv fn dr_row_text(path: str, script_id: str, column: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT ${column} FROM codemode_runs WHERE script_id=?",
-        [bsqlite.OwnedVal.text(script_id)],
-    )?
-    if rows.is_empty() { return .None }
-    let cell = rows.cell(0u64, 0u64) ?? return .None
-    .Some((cell.as_str() ?? return .None).clone())
+priv fn dr_row_text(path: str, script_id: str, column: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT ${column} FROM codemode_runs WHERE script_id=?",
+            [sql.text(script_id)],
+        )?
+    }
 }
 
-priv fn dr_text(path: str, script_id: str, column: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn dr_text(path: str, script_id: str, column: str) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     match dr_row_text(path, script_id, column)? {
         .Some(text) => text,
         .None => "",
     }
 }
 
-priv fn dr_row_int(path: str, script_id: str, column: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT ${column} FROM codemode_runs WHERE script_id=?",
-        [bsqlite.OwnedVal.text(script_id)],
-    )?
-    if rows.is_empty() { return .None }
-    let cell = rows.cell(0u64, 0u64) ?? return .None
-    cell.as_i64()
+priv fn dr_row_int(path: str, script_id: str, column: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(
+            "SELECT ${column} FROM codemode_runs WHERE script_id=?",
+            [sql.text(script_id)],
+        )?
+    }
 }
 
 test "durable admission allocates ordinals per turn and counts legacy rows" {

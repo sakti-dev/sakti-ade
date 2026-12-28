@@ -9,23 +9,22 @@ priv layer AssessmentFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs,
     }
 }
 
-priv fn assessment_fixture_sql(path: str, sql: str) needs {
+priv fn assessment_fixture_sql(path: str, query: str) needs {
     std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+    std.sys.Clock,
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
 priv fn assessment_fixture_result(path: str) -> Option<str> needs {
     std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT submission FROM assessment_attempts WHERE id='attempt'")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+    std.sys.Clock,
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>("SELECT submission FROM assessment_attempts WHERE id='attempt'", [])?
+    }
 }
 
 test "assessment submission is scoped, validates before writing, and stores one result" {

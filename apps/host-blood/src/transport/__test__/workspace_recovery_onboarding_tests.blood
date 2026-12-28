@@ -193,85 +193,78 @@ priv fn obr_document(attempt: str) -> str {
     "{\"permission_mode\":\"accept_edits\",\"branch\":\"main\",\"attempt\":\"${attempt}\",\"state\":\"failed\",\"history\":[{\"turn_id\":\"${attempt}\",\"selection\":${OBR_SELECTION},\"completed\":false,\"continuation_ids\":[],\"user\":\"Setup\",\"assistant\":\"\"}],\"recovery\":{\"seal\":${obr_seal()},\"witness\":${OBR_WITNESS},\"reason\":\"Pi stopped before receiving the prompt or gaining access to tools.\"},\"restart_interrupted\":false,\"stop_requested\":false}"
 }
 
-priv fn obr_exec(path: str, sql: str) needs {
+priv fn obr_exec(path: str, statement: str) needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn obr_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
+    path: str, statement: str, params: [sql.Val],
 ) needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn obr_text(path: str, sql: str) -> Option<str> needs {
+priv fn obr_text(path: str, statement: str) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
 }
 
-priv fn obr_int(path: str, sql: str) -> i64 needs {
+priv fn obr_int(path: str, statement: str) -> i64 needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return -1i64 }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+} fails { sql.Error } {
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
 priv fn obr_set_document(path: str, _attempt: str, document: str) needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
+} fails { sql.Error } {
     obr_params(
         path,
         "UPDATE project_onboarding SET document=?1 WHERE project_id=?2",
         [
-            bsqlite.OwnedVal.text(document),
-            bsqlite.OwnedVal.text(OBR_PROJECT),
+            sql.text(document),
+            sql.text(OBR_PROJECT),
         ],
     )?
 }
 
 priv fn obr_fixture(dir: std.test.TempDir) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error, std.sys.IoError } {
+} fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     obr_exec(path.clone(), OBR_SCHEMA)?
     obr_params(
         path.clone(),
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?1,'Alpha','/repo','/repo/.git')",
-        [bsqlite.OwnedVal.text(OBR_PROJECT)],
+        [sql.text(OBR_PROJECT)],
     )?
     obr_params(
         path.clone(),
         "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(OBR_MISSION),
-            bsqlite.OwnedVal.text(OBR_PROJECT),
+            sql.text(OBR_MISSION),
+            sql.text(OBR_PROJECT),
         ],
     )?
     obr_params(
         path.clone(),
         "INSERT INTO project_onboarding(project_id,document) VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(OBR_PROJECT),
-            bsqlite.OwnedVal.text(obr_document(OBR_ATTEMPT)),
+            sql.text(OBR_PROJECT),
+            sql.text(obr_document(OBR_ATTEMPT)),
         ],
     )?
     path
@@ -287,15 +280,15 @@ priv fn obr_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
 
 priv fn obr_claim(
     path: str, request: str, mission: str, attempt: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let items: Vec<WorkspaceRecoveryTarget> = []
     items.push(obr_target(mission, attempt))
     obr_params(
         path,
         "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(request),
-            bsqlite.OwnedVal.text(std.json.encode(items)),
+            sql.text(request),
+            sql.text(std.json.encode(items)),
         ],
     )?
 }
@@ -577,9 +570,9 @@ test "onboarding local authority checks Blood turns, selection and Pi identity" 
                 path.clone(),
                 "INSERT INTO blood_onboarding(mission_id,project_id,session_json) VALUES(?1,?2,?3)",
                 [
-                    bsqlite.OwnedVal.text(OBR_MISSION),
-                    bsqlite.OwnedVal.text(OBR_PROJECT),
-                    bsqlite.OwnedVal.text("{\"turns\":[{\"status\":\"running\"}]}"),
+                    sql.text(OBR_MISSION),
+                    sql.text(OBR_PROJECT),
+                    sql.text("{\"turns\":[{\"status\":\"running\"}]}"),
                 ],
             )?
             assert OnboardingRecoveryAuthority.project_active(

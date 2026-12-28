@@ -87,59 +87,47 @@ CREATE TABLE IF NOT EXISTS chat_stream_events(
 );
 """
 
-priv fn cmappr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn cmappr_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
-}
-
-priv fn cmappr_opt_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn cmappr_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
 }
 
-priv fn cmappr_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return -1
+priv fn cmappr_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(query, params)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+}
+
+priv fn cmappr_opt_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(query, [])?
+    }
+}
+
+priv fn cmappr_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
+        match loaded {
+            .Some(value) => value,
+            .None => -1i64,
+        }
+    }
 }
 
 priv fn cmappr_activity(
     path: str,
     seq: i64,
-) -> Option<host_blood.conversations.Activity> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT envelope FROM chat_stream_events WHERE seq=?",
-        [bsqlite.OwnedVal.Int(seq)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    match try std.json.decode<host_blood.conversations.Activity>(text.clone()) {
-        .Ok(value) => .Some(value),
-        .Err(_) => .None,
+) -> Option<host_blood.conversations.Activity> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let .Some(text) = sql.scalar_opt<str>(
+            "SELECT envelope FROM chat_stream_events WHERE seq=?",
+            [sql.int(seq)],
+        )? else { return .None }
+        match try std.json.decode<host_blood.conversations.Activity>(text) {
+            .Ok(value) => .Some(value),
+            .Err(_) => .None,
+        }
     }
 }
 
@@ -149,16 +137,19 @@ priv fn cmappr_seed_run(
     scope: str,
     conversation_id: str,
     turn_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     cmappr_exec_params(
         path,
         "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
          VALUES(?,?,?,?,1,'',0,'running',1)",
         [
-            bsqlite.OwnedVal.text(script_id),
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(conversation_id),
-            bsqlite.OwnedVal.text(turn_id),
+            sql.text(script_id),
+            sql.text(scope),
+            sql.text(conversation_id),
+            sql.text(turn_id),
         ],
     )?
 }
@@ -169,16 +160,19 @@ priv fn cmappr_seed_call(
     turn_id: str,
     ordinal: i64,
     parent_script_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     cmappr_exec_params(
         path,
         "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,parent_script_id,pending_approval)
          VALUES(?,?,?,'bash',1,?,NULL)",
         [
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.Int(ordinal),
-            bsqlite.OwnedVal.text(parent_script_id),
+            sql.text(scope),
+            sql.text(turn_id),
+            sql.int(ordinal),
+            sql.text(parent_script_id),
         ],
     )?
 }
@@ -191,7 +185,10 @@ priv fn cmappr_seed_pending(
     turn_id: str,
     status: str,
     created_ms: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     cmappr_exec_params(
         path,
         "INSERT INTO codemode_pending_approvals(
@@ -200,31 +197,32 @@ priv fn cmappr_seed_pending(
             status,created_ms)
          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(approval_id),
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(conversation_id),
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.text("script-read"),
-            bsqlite.OwnedVal.text("workspace.write_text"),
-            bsqlite.OwnedVal.text("Allow workspace write?"),
-            bsqlite.OwnedVal.text("Write NOTES.md under ask_for_approval"),
-            bsqlite.OwnedVal.text("project-1"),
-            bsqlite.OwnedVal.Null,
-            bsqlite.OwnedVal.Null,
-            bsqlite.OwnedVal.text("NOTES.md"),
-            bsqlite.OwnedVal.Null,
-            bsqlite.OwnedVal.Int(7),
-            bsqlite.OwnedVal.text("ask_for_approval"),
-            bsqlite.OwnedVal.Int(1),
-            bsqlite.OwnedVal.text(status),
-            bsqlite.OwnedVal.Int(created_ms),
+            sql.text(approval_id),
+            sql.text(scope),
+            sql.text(conversation_id),
+            sql.text(turn_id),
+            sql.text("script-read"),
+            sql.text("workspace.write_text"),
+            sql.text("Allow workspace write?"),
+            sql.text("Write NOTES.md under ask_for_approval"),
+            sql.text("project-1"),
+            sql.Val.Null,
+            sql.Val.Null,
+            sql.text("NOTES.md"),
+            sql.Val.Null,
+            sql.int(7),
+            sql.text("ask_for_approval"),
+            sql.int(1),
+            sql.text(status),
+            sql.int(created_ms),
         ],
     )?
 }
 
 priv fn cmappr_fixture(base: str) -> str needs {
     std.sys.Fs,
-} fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Clock,
+} fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root, 0o700)?
     let path = std.path.join(root, "host.sqlite3")

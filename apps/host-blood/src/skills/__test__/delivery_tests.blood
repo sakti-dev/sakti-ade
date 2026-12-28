@@ -157,10 +157,10 @@ priv fn d_versions() -> Vec<SkillVersion> {
     ]
 }
 
-priv fn d_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(SKILL_DELIVERY_SQLITE_SCHEMA)?
+priv fn d_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(SKILL_DELIVERY_SQLITE_SCHEMA)?
+    }
 }
 
 test "delivery: prepare filters enabled versioned skills by role and bounded Project scope" {
@@ -437,9 +437,9 @@ test "delivery: canonical worker read_skill lists granted metadata and serves pi
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
         d_fixture(path)?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("CREATE TABLE blood_skill_files (skill_id TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(skill_id, revision, path)); INSERT INTO blood_skill_files VALUES('${D_SKILL_MATCH}',1,'references/notes.md','pinned notes');")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("CREATE TABLE blood_skill_files (skill_id TEXT NOT NULL, revision INTEGER NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(skill_id, revision, path)); INSERT INTO blood_skill_files VALUES('${D_SKILL_MATCH}',1,'references/notes.md','pinned notes');")?
+        }
         let binding = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
         let replies = provide {
             FakeRegistry(d_catalog_v1(), d_versions()),

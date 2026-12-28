@@ -175,41 +175,31 @@ priv fn lb_repo(root: str) needs { std.sys.Process, std.sys.Fs } fails {
     ()
 }
 
-priv fn lb_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn lb_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn lb_exec_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn lb_text(path: str, sql: str, params: [bsqlite.OwnedVal]) -> Option<str> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(sql, params)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+priv fn lb_text(path: str, statement: str, params: [sql.Val]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, params)?
+    }
 }
 
-priv fn lb_int(path: str, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(sql, params)?
-    if rows.is_empty() { return -1i64 }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+priv fn lb_int(path: str, statement: str, params: [sql.Val]) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, params)?
+    }
+    value ?? -1i64
 }
 
 priv fn lb_selection() -> host_blood.agents.Selection {
@@ -239,17 +229,17 @@ priv fn lb_seed(
     root: str,
     commit: str,
     state: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     lb_exec(path.clone(), LB_SCHEMA)?
     let common = std.path.join(root.clone(), ".git")
     lb_exec_params(
         path.clone(),
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(LB_PROJECT),
-            bsqlite.OwnedVal.text("Alpha"),
-            bsqlite.OwnedVal.text(root.clone()),
-            bsqlite.OwnedVal.text(common.clone()),
+            sql.text(LB_PROJECT),
+            sql.text("Alpha"),
+            sql.text(root.clone()),
+            sql.text(common.clone()),
         ],
     )?
     let selection = std.json.encode(lb_selection())
@@ -257,9 +247,9 @@ priv fn lb_seed(
         path.clone(),
         "INSERT INTO mission_approvals(mission_id,conversation_id,selection_json) VALUES(?,?,?)",
         [
-            bsqlite.OwnedVal.text(LB_MISSION),
-            bsqlite.OwnedVal.text(LB_CONVERSATION),
-            bsqlite.OwnedVal.text(selection.clone()),
+            sql.text(LB_MISSION),
+            sql.text(LB_CONVERSATION),
+            sql.text(selection.clone()),
         ],
     )?
     let member = std.json.encode(LbMember {
@@ -272,26 +262,26 @@ priv fn lb_seed(
         path.clone(),
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
         [
-            bsqlite.OwnedVal.text(LB_MISSION),
-            bsqlite.OwnedVal.text(LB_PROJECT),
-            bsqlite.OwnedVal.text(member),
+            sql.text(LB_MISSION),
+            sql.text(LB_PROJECT),
+            sql.text(member),
         ],
     )?
     lb_exec_params(
         path.clone(),
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,0,NULL,NULL)",
-        [bsqlite.OwnedVal.text(LB_MISSION)],
+        [sql.text(LB_MISSION)],
     )?
     lb_exec_params(
         path.clone(),
         "INSERT INTO specify_turns(seq,turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
          VALUES(1,?,?,?,'Explore background',?,0,?,0)",
         [
-            bsqlite.OwnedVal.text(LB_TURN),
-            bsqlite.OwnedVal.text(LB_MISSION),
-            bsqlite.OwnedVal.text(LB_TURN),
-            bsqlite.OwnedVal.text(selection),
-            bsqlite.OwnedVal.text(state),
+            sql.text(LB_TURN),
+            sql.text(LB_MISSION),
+            sql.text(LB_TURN),
+            sql.text(selection),
+            sql.text(state),
         ],
     )?
 }
@@ -382,8 +372,8 @@ test "leader background grant uses saved pins, selection and phase and denies st
             path.clone(),
             "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
             [
-                bsqlite.OwnedVal.text(LB_MISSION),
-                bsqlite.OwnedVal.text("full_access"),
+                sql.text(LB_MISSION),
+                sql.text("full_access"),
             ],
         )?
         assert lb_failed_with(
@@ -528,9 +518,9 @@ test "leader background restore preserves candidate identity and refuses changed
             path.clone(),
             "UPDATE mission_members SET project_json=? WHERE mission_id=? AND project_id=?",
             [
-                bsqlite.OwnedVal.text(member),
-                bsqlite.OwnedVal.text(LB_MISSION),
-                bsqlite.OwnedVal.text(LB_PROJECT),
+                sql.text(member),
+                sql.text(LB_MISSION),
+                sql.text(LB_PROJECT),
             ],
         )?
         let refreshed = leader_background_grant(path.clone(), candidate.clone())?
@@ -577,7 +567,7 @@ priv fn lb_seed_journal(
     attempt: str,
     state: str,
     cancelled: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     lb_exec_params(
         path.clone(),
         "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
@@ -585,8 +575,8 @@ priv fn lb_seed_journal(
                  '{\"preset\":\"explore\",\"task\":\"Explore\",\"background\":true}',
                  'Explore', 'Explore', 'running', 10)",
         [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(LB_TURN),
+            sql.text(child.clone()),
+            sql.text(LB_TURN),
         ],
     )?
     lb_exec_params(
@@ -596,19 +586,19 @@ priv fn lb_seed_journal(
             policy_stamp,selection_json,mounts,cancelled)
          VALUES(?,?,?,'parent-stamp','assignment-stamp','policy-stamp','{}','[]',?)",
         [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(attempt.clone()),
-            bsqlite.OwnedVal.text(LB_CONVERSATION),
-            bsqlite.OwnedVal.Int(cancelled),
+            sql.text(child.clone()),
+            sql.text(attempt.clone()),
+            sql.text(LB_CONVERSATION),
+            sql.int(cancelled),
         ],
     )?
     lb_exec_params(
         path.clone(),
         "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,?)",
         [
-            bsqlite.OwnedVal.text(attempt),
-            bsqlite.OwnedVal.text(child),
-            bsqlite.OwnedVal.text(state),
+            sql.text(attempt),
+            sql.text(child),
+            sql.text(state),
         ],
     )?
 }
@@ -645,17 +635,17 @@ test "leader background tick interrupts a stopped parent candidate and preserves
         assert lb_text(
             path.clone(),
             "SELECT status FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text(LB_CHILD)],
+            [sql.text(LB_CHILD)],
         )? == .Some("interrupted")
         assert lb_text(
             path.clone(),
             "SELECT state FROM subagent_attempts WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(LB_ATTEMPT)],
+            [sql.text(LB_ATTEMPT)],
         )? == .Some("cancelled")
         assert lb_int(
             path.clone(),
             "SELECT cancelled FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(LB_CHILD)],
+            [sql.text(LB_CHILD)],
         )? == 1i64
 
         // An executing attempt owned by another executor must not be settled
@@ -685,17 +675,17 @@ test "leader background tick interrupts a stopped parent candidate and preserves
         assert lb_text(
             path.clone(),
             "SELECT status FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+            [sql.text(LB_CHILD_OLD_CLAIM)],
         )? == .Some("running")
         assert lb_text(
             path.clone(),
             "SELECT state FROM subagent_attempts WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(LB_ATTEMPT_OLD_CLAIM)],
+            [sql.text(LB_ATTEMPT_OLD_CLAIM)],
         )? == .Some("executing")
         assert lb_int(
             path.clone(),
             "SELECT cancelled FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+            [sql.text(LB_CHILD_OLD_CLAIM)],
         )? == 0i64
 
         // Graceful shutdown fences only the Leader scope.
@@ -711,17 +701,17 @@ test "leader background tick interrupts a stopped parent candidate and preserves
         assert lb_text(
             path.clone(),
             "SELECT status FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+            [sql.text(LB_CHILD_OLD_CLAIM)],
         )? == .Some("interrupted")
         assert lb_int(
             path.clone(),
             "SELECT ended_ms FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+            [sql.text(LB_CHILD_OLD_CLAIM)],
         )? == 999i64
         assert lb_text(
             path.clone(),
             "SELECT status FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text("plan-child")],
+            [sql.text("plan-child")],
         )? == .Some("running")
     }
 }
@@ -799,7 +789,7 @@ test "Specify pins keep the saved selected commit after later HEAD movement" {
         assert lb_text(
             path.clone(),
             "SELECT project_json FROM mission_members WHERE mission_id=? AND project_id=?",
-            [bsqlite.OwnedVal.text(LB_MISSION), bsqlite.OwnedVal.text(LB_PROJECT)],
+            [sql.text(LB_MISSION), sql.text(LB_PROJECT)],
         )?.is_some()
     }
 }
@@ -822,9 +812,9 @@ test "Specify pins reopen the saved commit for an older member without base_comm
             path.clone(),
             "UPDATE mission_members SET project_json=? WHERE mission_id=? AND project_id=?",
             [
-                bsqlite.OwnedVal.text(old_member.clone()),
-                bsqlite.OwnedVal.text(LB_MISSION),
-                bsqlite.OwnedVal.text(LB_PROJECT),
+                sql.text(old_member.clone()),
+                sql.text(LB_MISSION),
+                sql.text(LB_PROJECT),
             ],
         )?
         let args = "{\"preset\":\"explore\",\"task\":\"Check old member\",\"background\":true}"
@@ -846,7 +836,7 @@ test "Specify pins reopen the saved commit for an older member without base_comm
         assert lb_text(
             path.clone(),
             "SELECT project_json FROM mission_members WHERE mission_id=? AND project_id=?",
-            [bsqlite.OwnedVal.text(LB_MISSION), bsqlite.OwnedVal.text(LB_PROJECT)],
+            [sql.text(LB_MISSION), sql.text(LB_PROJECT)],
         )? == .Some(old_member)
     }
 }
@@ -918,10 +908,10 @@ test "Specify Explore grants only Mission members and General has no workspace" 
             path.clone(),
             "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(outsider_id),
-                bsqlite.OwnedVal.text("Outsider"),
-                bsqlite.OwnedVal.text(outsider_root.clone()),
-                bsqlite.OwnedVal.text(std.path.join(outsider_root, ".git")),
+                sql.text(outsider_id),
+                sql.text("Outsider"),
+                sql.text(outsider_root.clone()),
+                sql.text(std.path.join(outsider_root, ".git")),
             ],
         )?
         let grant = leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())?

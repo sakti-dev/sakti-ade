@@ -298,7 +298,7 @@ priv layer SgrtAuthority(
 }
 
 priv layer SgrtMutatingAuthority(
-    path: str, sql: str,
+    path: str, statement: str,
 ): SubagentRecoveryAuthority needs { std.sys.Fs, std.sys.Clock } {
     fn plan_registry_revision(_path: str, _logical_id: str) -> Option<str> {
         .None
@@ -321,9 +321,11 @@ priv layer SgrtMutatingAuthority(
     }
 
     fn pi_witness_current(_witness_json: str, _selection_json: str) -> bool {
-        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => return false }
-        defer bsqlite.Database.close(move db)
-        match try { db.exec(sql.clone())? } {
+        match try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.exec_script(statement.clone())?
+            }
+        } {
             .Ok(_) => true,
             .Err(_) => false,
         }
@@ -336,52 +338,45 @@ priv layer SgrtMutatingAuthority(
     }
 }
 
-priv fn sgrt_exec(path: str, sql: str) needs {
+priv fn sgrt_exec(path: str, statement: str) needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn sgrt_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn sgrt_query_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    db.query_params(sql, params)?
+priv fn sgrt_text_params(
+    path: str, statement: str, params: [sql.Val],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, params)?
+    }
 }
 
-priv fn sgrt_text(path: str, sql: str) -> Option<str> needs {
+priv fn sgrt_text(path: str, statement: str) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
 }
 
-priv fn sgrt_int(path: str, sql: str) -> i64 needs {
+priv fn sgrt_int(path: str, statement: str) -> i64 needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return -1i64 }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+} fails { sql.Error } {
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
 priv const SGRT_SPECIFY_STAMP_SQL: str =
@@ -399,20 +394,18 @@ priv fn sgrt_specify_stamp_for(
     path: str, turn: str, selection: str, allow_completed: bool,
 ) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let rows = sgrt_query_params(path, SGRT_SPECIFY_STAMP_SQL, [
-        bsqlite.OwnedVal.text(turn),
-        bsqlite.OwnedVal.text(selection),
-        bsqlite.OwnedVal.Int(if allow_completed { 1i64 } else { 0i64 }),
-    ])?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return "" }
-    let .Some(raw) = cell.as_str() else { return "" }
+} fails { sql.Error } {
+    let .Some(raw) = sgrt_text_params(path, SGRT_SPECIFY_STAMP_SQL, [
+        sql.text(turn),
+        sql.text(selection),
+        sql.int(if allow_completed { 1i64 } else { 0i64 }),
+    ])? else { return "" }
     host_blood.missions.specify.reference_digest(raw.clone())
 }
 
 priv fn sgrt_specify_stamp(path: str, allow_completed: bool) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
+} fails { sql.Error } {
     sgrt_specify_stamp_for(
         path, SGRT_TURN.clone(), SGRT_SELECTION.clone(), allow_completed,
     )?
@@ -420,31 +413,29 @@ priv fn sgrt_specify_stamp(path: str, allow_completed: bool) -> str needs {
 
 priv fn sgrt_plan_stamp(path: str, parent: str) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error } {
-    let rows = sgrt_query_params(
+} fails { sql.Error } {
+    let .Some(raw) = sgrt_text_params(
         path,
         "SELECT json_array('legacy',?1,?2)",
         [
-            bsqlite.OwnedVal.text(parent),
-            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+            sql.text(parent),
+            sql.text(SGRT_SELECTION.clone()),
         ],
-    )?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return "" }
-    let .Some(raw) = cell.as_str() else { return "" }
+    )? else { return "" }
     host_blood.missions.specify.reference_digest(raw.clone())
 }
 
 priv fn sgrt_fixture(dir: std.test.TempDir) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error, std.sys.IoError } {
+} fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     sgrt_exec(path.clone(), SGRT_SCHEMA.clone())?
     sgrt_params(
         path.clone(),
         "INSERT INTO mission_approvals(sequence,mission_id,conversation_id) VALUES(1,?1,?2)",
         [
-            bsqlite.OwnedVal.text(SGRT_MISSION.clone()),
-            bsqlite.OwnedVal.text(SGRT_CONV.clone()),
+            sql.text(SGRT_MISSION.clone()),
+            sql.text(SGRT_CONV.clone()),
         ],
     )?
     sgrt_params(
@@ -452,22 +443,22 @@ priv fn sgrt_fixture(dir: std.test.TempDir) -> str needs {
         "INSERT INTO specify_turns(seq,turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
          VALUES(1,?1,?2,?1,'fixture',?3,1,'running')",
         [
-            bsqlite.OwnedVal.text(SGRT_TURN.clone()),
-            bsqlite.OwnedVal.text(SGRT_MISSION.clone()),
-            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+            sql.text(SGRT_TURN.clone()),
+            sql.text(SGRT_MISSION.clone()),
+            sql.text(SGRT_SELECTION.clone()),
         ],
     )?
     sgrt_params(
         path.clone(),
         "INSERT INTO plan_turns(sequence,request_id,status) VALUES(1,?1,'running')",
-        [bsqlite.OwnedVal.text(SGRT_PLAN_TURN.clone())],
+        [sql.text(SGRT_PLAN_TURN.clone())],
     )?
     sgrt_params(
         path.clone(),
         "INSERT INTO plan_answer_selections(request_id,selection_json,configured) VALUES(?1,?2,1)",
         [
-            bsqlite.OwnedVal.text(SGRT_PLAN_TURN.clone()),
-            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+            sql.text(SGRT_PLAN_TURN.clone()),
+            sql.text(SGRT_SELECTION.clone()),
         ],
     )?
     path
@@ -475,16 +466,16 @@ priv fn sgrt_fixture(dir: std.test.TempDir) -> str needs {
 
 priv fn sgrt_insert_child(
     path: str, child: str, old: str, scope: str, parent: str, stamp: str, args: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     sgrt_params(
         path.clone(),
         "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
          VALUES(?1,?2,?3,'general',?4,'Explore','Explore','interrupted',10)",
         [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(parent),
-            bsqlite.OwnedVal.text(args),
+            sql.text(child.clone()),
+            sql.text(scope),
+            sql.text(parent),
+            sql.text(args),
         ],
     )?
     sgrt_params(
@@ -492,26 +483,26 @@ priv fn sgrt_insert_child(
         "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
          VALUES(?1,?2,'conv-1',?3,'assignment-stamp','policy-stamp',?4,'[]')",
         [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(old.clone()),
-            bsqlite.OwnedVal.text(stamp),
-            bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+            sql.text(child.clone()),
+            sql.text(old.clone()),
+            sql.text(stamp),
+            sql.text(SGRT_SELECTION.clone()),
         ],
     )?
     sgrt_params(
         path.clone(),
         "INSERT INTO subagent_attempts(attempt_id,child_id,state,witness) VALUES(?1,?2,'pre_offer',?3)",
         [
-            bsqlite.OwnedVal.text(old),
-            bsqlite.OwnedVal.text(child),
-            bsqlite.OwnedVal.text(SGRT_WITNESS.clone()),
+            sql.text(old),
+            sql.text(child),
+            sql.text(SGRT_WITNESS.clone()),
         ],
     )?
 }
 
 priv fn sgrt_default_child(
     path: str, child: str, old: str, stamp: str, args: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     sgrt_insert_child(
         path, child, old, "specify".clone(), SGRT_TURN.clone(), stamp, args,
     )?
@@ -519,14 +510,14 @@ priv fn sgrt_default_child(
 
 priv fn sgrt_claim(
     path: str, request_id: str, mission: str, attempt: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let targets = "[{\"scope\":\"subagent\",\"mission_id\":\"${mission}\",\"attempt_id\":\"${attempt}\"}]"
     sgrt_params(
         path,
         "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(targets),
+            sql.text(request_id),
+            sql.text(targets),
         ],
     )?
 }
@@ -584,17 +575,17 @@ test "subagent recovery list keeps ambiguous candidates and filters stale parent
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET state='ambiguous' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_B.clone())],
+            [sql.text(SGRT_OLD_B.clone())],
         )?
         sgrt_params(
             path.clone(),
             "UPDATE subagent_runs SET status='failed' WHERE id=?1",
-            [bsqlite.OwnedVal.text(SGRT_CHILD_B.clone())],
+            [sql.text(SGRT_CHILD_B.clone())],
         )?
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET state='completed',reply='done' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_D.clone())],
+            [sql.text(SGRT_OLD_D.clone())],
         )?
 
         let listed = list_subagent_workspace_recovery(path.clone())?
@@ -615,7 +606,7 @@ test "subagent recovery list keeps ambiguous candidates and filters stale parent
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET blocker='Stored effect blocker' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_B.clone())],
+            [sql.text(SGRT_OLD_B.clone())],
         )?
         let stored = list_subagent_workspace_recovery(path.clone())?
         assert sgrt_row(stored[1u64].clone()).reason
@@ -653,7 +644,7 @@ test "subagent recovery blocker precedence checks effects before live channel" {
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET state='ambiguous' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+            [sql.text(SGRT_OLD_A.clone())],
         )?
         sgrt_set_live(cell, .None)
         sgrt_reset_calls(cell)
@@ -665,12 +656,12 @@ test "subagent recovery blocker precedence checks effects before live channel" {
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET state='pre_offer' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+            [sql.text(SGRT_OLD_A.clone())],
         )?
         sgrt_params(
             path.clone(),
             "INSERT INTO codemode_runs(script_id,scope,turn_id) VALUES('run-1','subagent',?1)",
-            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+            [sql.text(SGRT_OLD_A.clone())],
         )?
         sgrt_reset_calls(cell)
         let effect = list_subagent_workspace_recovery(path.clone())?
@@ -753,7 +744,7 @@ test "subagent recovery resume is stale, blocked or exact once with wake" {
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET state='ambiguous' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+            [sql.text(SGRT_OLD_A.clone())],
         )?
         sgrt_claim(
             path.clone(), SGRT_REQ_2.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
@@ -772,12 +763,12 @@ test "subagent recovery resume is stale, blocked or exact once with wake" {
         sgrt_params(
             path.clone(),
             "UPDATE subagent_attempts SET state='pre_offer' WHERE attempt_id=?1",
-            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+            [sql.text(SGRT_OLD_A.clone())],
         )?
         sgrt_params(
             path.clone(),
             "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal) VALUES('subagent',?1,1)",
-            [bsqlite.OwnedVal.text(SGRT_OLD_A.clone())],
+            [sql.text(SGRT_OLD_A.clone())],
         )?
         sgrt_claim(
             path.clone(), SGRT_REQ_3.clone(), SGRT_CHILD_A.clone(), SGRT_OLD_A.clone(),
@@ -1013,8 +1004,8 @@ test "subagent specify background recovery uses saved authority and refuses stal
             path.clone(),
             "UPDATE subagent_assignments SET selection_json=?1 WHERE child_id=?2",
             [
-                bsqlite.OwnedVal.text(SGRT_CHILD_SELECTION.clone()),
-                bsqlite.OwnedVal.text(SGRT_CHILD_A.clone()),
+                sql.text(SGRT_CHILD_SELECTION.clone()),
+                sql.text(SGRT_CHILD_A.clone()),
             ],
         )?
 
@@ -1028,8 +1019,8 @@ test "subagent specify background recovery uses saved authority and refuses stal
             path.clone(),
             "UPDATE subagent_assignments SET selection_json=?1 WHERE child_id=?2",
             [
-                bsqlite.OwnedVal.text(SGRT_CHILD_SELECTION.clone()),
-                bsqlite.OwnedVal.text(SGRT_CHILD_B.clone()),
+                sql.text(SGRT_CHILD_SELECTION.clone()),
+                sql.text(SGRT_CHILD_B.clone()),
             ],
         )?
 
@@ -1045,9 +1036,9 @@ test "subagent specify background recovery uses saved authority and refuses stal
             "INSERT INTO specify_turns(seq,turn_id,mission_id,request_id,selection,state)
              VALUES(2,?1,?2,?1,?3,'completed')",
             [
-                bsqlite.OwnedVal.text(SGRT_OTHER_TURN.clone()),
-                bsqlite.OwnedVal.text(SGRT_MISSION.clone()),
-                bsqlite.OwnedVal.text(SGRT_SELECTION.clone()),
+                sql.text(SGRT_OTHER_TURN.clone()),
+                sql.text(SGRT_MISSION.clone()),
+                sql.text(SGRT_SELECTION.clone()),
             ],
         )?
         let other_stamp = sgrt_specify_stamp_for(

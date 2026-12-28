@@ -131,10 +131,10 @@ priv fn pv_repo(root: str) needs { std.sys.Process, std.sys.Fs } fails {
     pv_git(root.clone(), ["commit", "--quiet", "-m", "baseline"])?
 }
 
-priv fn pv_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(PV_SCHEMA)?
+priv fn pv_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(PV_SCHEMA)?
+    }
 }
 
 priv fn pv_revision(check: Option<host_blood.missions.specify.VerificationCheck>) -> host_blood.missions.specify.RevisionContent {
@@ -156,55 +156,54 @@ priv fn pv_seed(
     approved: Option<u64>,
     build: Option<str>,
     check: Option<host_blood.missions.specify.VerificationCheck>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let common = std.path.resolve(std.path.join(root.clone(), ".git")) ?? std.path.join(root.clone(), ".git")
-    let _ = db.exec_params(
-        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(PV_PROJECT), bsqlite.OwnedVal.text("API"),
-            bsqlite.OwnedVal.text(root.clone()), bsqlite.OwnedVal.text(common),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
-         VALUES(?,'p-1',1,'c-1','{}','{}')",
-        [bsqlite.OwnedVal.text(PV_MISSION)],
-    )?
-    let member = "{\"project_id\":\"${PV_PROJECT}\",\"name\":\"API\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${base}\"}"
-    let _ = db.exec_params(
-        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
-        [
-            bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(PV_PROJECT),
-            bsqlite.OwnedVal.text(member),
-        ],
-    )?
-    let approved_val = match approved {
-        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
-        .None => bsqlite.OwnedVal.Null,
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let common = std.path.resolve(std.path.join(root.clone(), ".git")) ?? std.path.join(root.clone(), ".git")
+        let _ = sql.exec(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                sql.text(PV_PROJECT), sql.text("API"),
+                sql.text(root.clone()), sql.text(common),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+             VALUES(?,'p-1',1,'c-1','{}','{}')",
+            [sql.text(PV_MISSION)],
+        )?
+        let member = "{\"project_id\":\"${PV_PROJECT}\",\"name\":\"API\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${base}\"}"
+        let _ = sql.exec(
+            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
+            [
+                sql.text(PV_MISSION), sql.text(PV_PROJECT),
+                sql.text(member),
+            ],
+        )?
+        let approved_val = match approved {
+            .Some(value) => sql.int(value.to_i64()),
+            .None => sql.Val.Null,
+        }
+        let build_val = match build {
+            .Some(value) => sql.text(value),
+            .None => sql.Val.Null,
+        }
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,?,?)",
+            [sql.text(PV_MISSION), approved_val, build_val],
+        )?
+        let content = pv_revision(check.clone())
+        let _ = sql.exec(
+            "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+            [sql.text(PV_MISSION), sql.text(std.json.encode(content))],
+        )?
     }
-    let build_val = match build {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,?,?)",
-        [bsqlite.OwnedVal.text(PV_MISSION), approved_val, build_val],
-    )?
-    let content = pv_revision(check.clone())
-    let _ = db.exec_params(
-        "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
-        [bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(std.json.encode(content))],
-    )?
 }
 
-priv fn pv_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn pv_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
 priv fn pv_worktree_fixture(
@@ -214,7 +213,7 @@ priv fn pv_worktree_fixture(
     check_source: str,
 ) -> str needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { std.sys.IoError, std.sys.Nonzero, bsqlite.Error, PreviewError } {
+} fails { std.sys.IoError, std.sys.Nonzero, sql.Error, PreviewError } {
     let branch = "sakti/m/${PV_MISSION}/${PV_PROJECT}"
     let tree = worktree_path(data.clone(), PV_MISSION, PV_PROJECT)
     let tree_parent = std.path.join(std.path.join(std.path.join(data.clone(), "missions"), PV_MISSION), "worktrees")
@@ -240,17 +239,17 @@ priv fn pv_worktree_fixture(
     }
     let text = "true\n"
     let digest = sha256_of_text(text) ?? ""
-    let db = bsqlite.Database.open_rw(std.path.join(data.clone(), "host.sqlite3"))?
-    defer bsqlite.Database.close(move db)
     let blob: Vec<u8> = std.bytes.of_str(text)
-    let _ = db.exec_params(
-        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
-         VALUES(?,1,?,'check.sh',?,?)",
-        [
-            bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(PV_PROJECT),
-            bsqlite.OwnedVal.text(digest), bsqlite.OwnedVal.blob(blob.view_of()),
-        ],
-    )?
+    provide { sql.sqlite.Open(std.path.join(data.clone(), "host.sqlite3"), host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+             VALUES(?,1,?,'check.sh',?,?)",
+            [
+                sql.text(PV_MISSION), sql.text(PV_PROJECT),
+                sql.text(digest), sql.bytes(blob.view_of()),
+            ],
+        )?
+    }
     tree
 }
 
@@ -427,12 +426,12 @@ test "moved worktree is a conflict and a started Build refuses Specification cha
         }
         assert conflict
 
-        let db2 = bsqlite.Database.open_rw(db.clone())?
-        defer bsqlite.Database.close(move db2)
-        let _ = db2.exec_params(
-            "UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(PV_BUILD), bsqlite.OwnedVal.text(PV_MISSION)],
-        )?
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?",
+                [sql.text(PV_BUILD), sql.text(PV_MISSION)],
+            )?
+        }
         let started = try {
             let _ = specification_changes(db.clone(), data.clone(), PV_MISSION)?
             false
@@ -462,16 +461,16 @@ test "reviewed documents commit their snapshot and reject a live edit after revi
         std.sys.write_text(doc_path.clone(), "Reviewed\n")?
         let digest = sha256_of_text("Reviewed\n") ?? ""
         let metadata = "{\"source\":{\"kind\":\"project\",\"project_id\":\"${PV_PROJECT}\",\"path\":\"docs/plan.md\"},\"version\":{\"kind\":\"snapshot\",\"sha256\":\"${digest}\"}}"
-        let seed_db = bsqlite.Database.open_rw(db.clone())?
-        defer bsqlite.Database.close(move seed_db)
-        let _ = seed_db.exec_params(
-            "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
-             VALUES(?,1,0,'plan',?,?,?)",
-            [
-                bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(metadata),
-                bsqlite.OwnedVal.text("Reviewed\n"), bsqlite.OwnedVal.text(digest),
-            ],
-        )?
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+                 VALUES(?,1,0,'plan',?,?,?)",
+                [
+                    sql.text(PV_MISSION), sql.text(metadata),
+                    sql.text("Reviewed\n"), sql.text(digest),
+                ],
+            )?
+        }
 
         let changes = specification_changes(db.clone(), data.clone(), PV_MISSION)?
         assert changes.changes.len() == 1
@@ -503,23 +502,23 @@ test "inherited Build preparation pins one managed worktree and consumes the aut
         let build = "33333333-3333-4333-8333-333333333333"
         let branch = "sakti/m/${PV_MISSION}/${PV_PROJECT}"
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("""
-                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,
-                    specification TEXT,state TEXT,error TEXT);
-                CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_branch TEXT,base_commit TEXT,
-                    branch TEXT,location TEXT,directory_id TEXT,path TEXT,state TEXT,error TEXT);
-            """)?
-            let spec = std.json.encode(PrepSpecification { mission_id: PV_MISSION, revision: 1, content: PrepContent {} })
-            let _ = db.exec_params("INSERT INTO build_authorizations VALUES(?,?,1,?,'preparing',NULL)", [
-                bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(spec),
-            ])?
-            let location = prep_live_location(root)?
-            let _ = db.exec_params("INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,NULL,NULL,'pending',NULL)", [
-                bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(PV_PROJECT), bsqlite.OwnedVal.text(base),
-                bsqlite.OwnedVal.text(branch), bsqlite.OwnedVal.text(std.json.encode(location)),
-            ])?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.exec_script("""
+                    CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,
+                        specification TEXT,state TEXT,error TEXT);
+                    CREATE TABLE build_members(build_id TEXT,project_id TEXT,base_branch TEXT,base_commit TEXT,
+                        branch TEXT,location TEXT,directory_id TEXT,path TEXT,state TEXT,error TEXT);
+                """)?
+                let spec = std.json.encode(PrepSpecification { mission_id: PV_MISSION, revision: 1, content: PrepContent {} })
+                let _ = sql.exec("INSERT INTO build_authorizations VALUES(?,?,1,?,'preparing',NULL)", [
+                    sql.text(build), sql.text(PV_MISSION), sql.text(spec),
+                ])?
+                let location = prep_live_location(root)?
+                let _ = sql.exec("INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,NULL,NULL,'pending',NULL)", [
+                    sql.text(build), sql.text(PV_PROJECT), sql.text(base),
+                    sql.text(branch), sql.text(std.json.encode(location)),
+                ])?
+            }
         }
         assert !interrupt_started_preparing(path)
         assert next_inherited_preparing(path) == .Some(PV_MISSION)

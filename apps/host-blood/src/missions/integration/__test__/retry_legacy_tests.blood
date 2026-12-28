@@ -60,40 +60,41 @@ priv fn rl_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
     text
 }
 
-priv fn rl_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn rl_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn rl_exec_params(path: str, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn rl_exec_params(path: str, statement: str, params: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn rl_count(path: str, sql: str) -> i64 needs { std.sys.Fs } {
-    let opened = try { bsqlite.Database.open(path)? }
-    catch { _ => return -1 }
-    defer bsqlite.Database.close(move opened)
-    let rows = opened.query(sql) catch { _ => return -1 }
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn rl_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return -1i64 }
+    let value: Option<i64> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<i64>(statement, [])?
+        }
+    } catch { _ => return -1i64 }
+    value ?? -1i64
 }
 
-priv fn rl_text(path: str, sql: str) -> str needs { std.sys.Fs } {
-    let opened = try { bsqlite.Database.open(path)? }
-    catch { _ => return "" }
-    defer bsqlite.Database.close(move opened)
-    let rows = opened.query(sql) catch { _ => return "" }
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(text) = cell.as_str() else { return "" }
-    text.clone()
+priv fn rl_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return "".clone() }
+    let value: Option<str> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>(statement, [])?
+        }
+    } catch { _ => return "".clone() }
+    value ?? "".clone()
 }
 
 priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
-    std.sys.Fs, std.sys.Process,
-} fails { std.sys.IoError, std.sys.Nonzero, bsqlite.Error, std.Malformed } {
+    std.sys.Fs, std.sys.Clock, std.sys.Process,
+} fails { std.sys.IoError, std.sys.Nonzero, sql.Error, std.Malformed } {
     let repo = dir.join("repo")?
     std.sys.Fs.make_dir_all(repo.clone())?
     rl_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
@@ -130,33 +131,33 @@ priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
     rl_exec_params(path.clone(),
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text("fixture".clone()),
-            bsqlite.OwnedVal.text(root.clone()),
-            bsqlite.OwnedVal.text("${root}/.git"),
+            sql.text(RL_PROJECT.clone()),
+            sql.text("fixture".clone()),
+            sql.text(root.clone()),
+            sql.text("${root}/.git"),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(1,?,?,1,?,'{}','{}')",
         [
-            bsqlite.OwnedVal.text(RL_MISSION.clone()),
-            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
-            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
+            sql.text(RL_MISSION.clone()),
+            sql.text(RL_ORIGINAL_REQUEST.clone()),
+            sql.text(RL_ORIGINAL_REQUEST.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
          VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(RL_MISSION.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+        [sql.text(RL_MISSION.clone()), sql.text(RL_BUILD.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
          VALUES(?,?,1,?,'ready',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_MISSION.clone()),
-            bsqlite.OwnedVal.text(spec),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_MISSION.clone()),
+            sql.text(spec),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -164,22 +165,22 @@ priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
             build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state,error)
          VALUES(?,?,'refs/heads/main',?,?,?,'dir',?,'ready',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(base.clone()),
-            bsqlite.OwnedVal.text(mission_branch),
-            bsqlite.OwnedVal.text(location),
-            bsqlite.OwnedVal.text(mission_tree.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(base.clone()),
+            sql.text(mission_branch),
+            sql.text(location),
+            sql.text(mission_tree.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
-        [bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+        [sql.text(RL_ORIGINAL_REQUEST.clone()), sql.text(RL_BUILD.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required,blocker)
          VALUES(?,'build',1,1,0,NULL)",
-        [bsqlite.OwnedVal.text(RL_BUILD.clone())],
+        [sql.text(RL_BUILD.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_worker_attempts(
@@ -187,27 +188,27 @@ priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
             state,version,permission_mode,error_code)
          VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(base.clone()),
-            bsqlite.OwnedVal.text(worker_branch),
-            bsqlite.OwnedVal.text(worker_tree),
+            sql.text(RL_ATTEMPT.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(base.clone()),
+            sql.text(worker_branch),
+            sql.text(worker_tree),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(RL_ATTEMPT.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
-        [bsqlite.OwnedVal.text(RL_ATTEMPT.clone()), bsqlite.OwnedVal.text(result.clone())],
+        [sql.text(RL_ATTEMPT.clone()), sql.text(result.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO wi_operations(
@@ -215,12 +216,12 @@ priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
             evidence,state,before_oid,candidate,error_code)
          VALUES(?,?,?,?,?,'{}','conflict',?,NULL,'integration_conflict')",
         [
-            bsqlite.OwnedVal.text(RL_OPERATION.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(base.clone()),
+            sql.text(RL_OPERATION.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(RL_ATTEMPT.clone()),
+            sql.text(base.clone()),
         ],
     )?
     RlFixture { path: path.clone(), repo: repo, base: base, result: result }
@@ -371,12 +372,12 @@ test "legacy Rust retry rejects already integrated and superseded attempts" {
                 build_id,slice_id,project_id,attempt_id,previous_mission_commit,mission_commit)
              VALUES(?,?,?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(RL_BUILD.clone()),
-                bsqlite.OwnedVal.text(RL_SLICE.clone()),
-                bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-                bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
-                bsqlite.OwnedVal.text(fixture.base.clone()),
-                bsqlite.OwnedVal.text(fixture.base.clone()),
+                sql.text(RL_BUILD.clone()),
+                sql.text(RL_SLICE.clone()),
+                sql.text(RL_PROJECT.clone()),
+                sql.text(RL_ATTEMPT.clone()),
+                sql.text(fixture.base.clone()),
+                sql.text(fixture.base.clone()),
             ],
         )?
         let integrated = provide {
@@ -441,8 +442,8 @@ priv fn rl_init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { st
 }
 
 priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs {
-    std.sys.Fs, std.sys.Process,
-} fails { std.sys.IoError, std.sys.Nonzero, bsqlite.Error, std.Malformed } {
+    std.sys.Fs, std.sys.Clock, std.sys.Process,
+} fails { std.sys.IoError, std.sys.Nonzero, sql.Error, std.Malformed } {
     let repo_a = dir.join("repo-a")?
     let repo_b = dir.join("repo-b")?
     rl_init_repo(repo_a.clone())?
@@ -502,42 +503,42 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
     rl_exec_params(path.clone(),
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text("fixture-a".clone()),
-            bsqlite.OwnedVal.text(root_a.clone()),
-            bsqlite.OwnedVal.text("${root_a}/.git"),
+            sql.text(RL_PROJECT.clone()),
+            sql.text("fixture-a".clone()),
+            sql.text(root_a.clone()),
+            sql.text("${root_a}/.git"),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text("fixture-b".clone()),
-            bsqlite.OwnedVal.text(root_b.clone()),
-            bsqlite.OwnedVal.text("${root_b}/.git"),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text("fixture-b".clone()),
+            sql.text(root_b.clone()),
+            sql.text("${root_b}/.git"),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(1,?,?,1,?,'{}','{}')",
         [
-            bsqlite.OwnedVal.text(RL_MISSION.clone()),
-            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
-            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
+            sql.text(RL_MISSION.clone()),
+            sql.text(RL_ORIGINAL_REQUEST.clone()),
+            sql.text(RL_ORIGINAL_REQUEST.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
          VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(RL_MISSION.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+        [sql.text(RL_MISSION.clone()), sql.text(RL_BUILD.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
          VALUES(?,?,1,?,'ready',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_MISSION.clone()),
-            bsqlite.OwnedVal.text(spec),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_MISSION.clone()),
+            sql.text(spec),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -545,12 +546,12 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state,error)
          VALUES(?,?,'refs/heads/main',?,?,?,'dir',?,'ready',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(base_a.clone()),
-            bsqlite.OwnedVal.text(mission_branch_a.clone()),
-            bsqlite.OwnedVal.text(location_a),
-            bsqlite.OwnedVal.text(mission_tree_a.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(base_a.clone()),
+            sql.text(mission_branch_a.clone()),
+            sql.text(location_a),
+            sql.text(mission_tree_a.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -558,22 +559,22 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state,error)
          VALUES(?,?,'refs/heads/main',?,?,?,'dir',?,'ready',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(base_b.clone()),
-            bsqlite.OwnedVal.text(mission_branch_b.clone()),
-            bsqlite.OwnedVal.text(location_b),
-            bsqlite.OwnedVal.text(mission_tree_b.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(base_b.clone()),
+            sql.text(mission_branch_b.clone()),
+            sql.text(location_b),
+            sql.text(mission_tree_b.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
-        [bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+        [sql.text(RL_ORIGINAL_REQUEST.clone()), sql.text(RL_BUILD.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required,blocker)
          VALUES(?,'build',1,1,0,NULL)",
-        [bsqlite.OwnedVal.text(RL_BUILD.clone())],
+        [sql.text(RL_BUILD.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_worker_attempts(
@@ -581,28 +582,13 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             state,version,permission_mode,error_code)
          VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(base_a.clone()),
-            bsqlite.OwnedVal.text(worker_branch_a.clone()),
-            bsqlite.OwnedVal.text(worker_tree_a.clone()),
-        ],
-    )?
-    rl_exec_params(path.clone(),
-        "INSERT INTO lifecycle_worker_attempts(
-            attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
-            state,version,permission_mode,error_code)
-         VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
-        [
-            bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOLLOWUP.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(base_b.clone()),
-            bsqlite.OwnedVal.text(worker_branch_second.clone()),
-            bsqlite.OwnedVal.text(worker_tree_second.clone()),
+            sql.text(RL_ATTEMPT.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(base_a.clone()),
+            sql.text(worker_branch_a.clone()),
+            sql.text(worker_tree_a.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -611,65 +597,80 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             state,version,permission_mode,error_code)
          VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
         [
-            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(base_b.clone()),
-            bsqlite.OwnedVal.text(worker_branch_foundation.clone()),
-            bsqlite.OwnedVal.text(worker_tree_foundation.clone()),
+            sql.text(RL_ATTEMPT_SECOND.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOLLOWUP.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(base_b.clone()),
+            sql.text(worker_branch_second.clone()),
+            sql.text(worker_tree_second.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_worker_attempts(
+            attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+            state,version,permission_mode,error_code)
+         VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
+        [
+            sql.text(RL_ATTEMPT_INTEGRATED.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOUNDATION.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(base_b.clone()),
+            sql.text(worker_branch_foundation.clone()),
+            sql.text(worker_tree_foundation.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(RL_ATTEMPT.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOLLOWUP.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOLLOWUP.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(RL_ATTEMPT_SECOND.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOUNDATION.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(RL_ATTEMPT_INTEGRATED.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
-        [bsqlite.OwnedVal.text(RL_ATTEMPT.clone()), bsqlite.OwnedVal.text(result_target.clone())],
+        [sql.text(RL_ATTEMPT.clone()), sql.text(result_target.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
-        [bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()), bsqlite.OwnedVal.text(result_second.clone())],
+        [sql.text(RL_ATTEMPT_SECOND.clone()), sql.text(result_second.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
-        [bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()), bsqlite.OwnedVal.text(result_foundation.clone())],
+        [sql.text(RL_ATTEMPT_INTEGRATED.clone()), sql.text(result_foundation.clone())],
     )?
     rl_exec_params(path.clone(),
         "INSERT INTO lifecycle_integrations(
             build_id,slice_id,project_id,attempt_id,previous_mission_commit,mission_commit)
          VALUES(?,?,?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
-            bsqlite.OwnedVal.text(base_b.clone()),
-            bsqlite.OwnedVal.text(mission_tip_b.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOUNDATION.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(RL_ATTEMPT_INTEGRATED.clone()),
+            sql.text(base_b.clone()),
+            sql.text(mission_tip_b.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -678,12 +679,12 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             evidence,state,before_oid,candidate,error_code)
          VALUES(?,?,?,?,?,'{}','conflict',?,NULL,'integration_conflict')",
         [
-            bsqlite.OwnedVal.text(RL_OPERATION.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(base_a.clone()),
+            sql.text(RL_OPERATION.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE.clone()),
+            sql.text(RL_PROJECT.clone()),
+            sql.text(RL_ATTEMPT.clone()),
+            sql.text(base_a.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -692,12 +693,12 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             evidence,state,before_oid,candidate,error_code)
          VALUES(?,?,?,?,?,'{}','conflict',?,NULL,'integration_conflict')",
         [
-            bsqlite.OwnedVal.text(RL_OPERATION_SECOND.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOLLOWUP.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()),
-            bsqlite.OwnedVal.text(base_b.clone()),
+            sql.text(RL_OPERATION_SECOND.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOLLOWUP.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(RL_ATTEMPT_SECOND.clone()),
+            sql.text(base_b.clone()),
         ],
     )?
     rl_exec_params(path.clone(),
@@ -706,13 +707,13 @@ priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs 
             evidence,state,before_oid,candidate,error_code)
          VALUES(?,?,?,?,?,'{}','integrated',?,?,NULL)",
         [
-            bsqlite.OwnedVal.text(RL_OPERATION_FOUNDATION.clone()),
-            bsqlite.OwnedVal.text(RL_BUILD.clone()),
-            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
-            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
-            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
-            bsqlite.OwnedVal.text(base_b.clone()),
-            bsqlite.OwnedVal.text(mission_tip_b.clone()),
+            sql.text(RL_OPERATION_FOUNDATION.clone()),
+            sql.text(RL_BUILD.clone()),
+            sql.text(RL_SLICE_FOUNDATION.clone()),
+            sql.text(RL_PROJECT_B.clone()),
+            sql.text(RL_ATTEMPT_INTEGRATED.clone()),
+            sql.text(base_b.clone()),
+            sql.text(mission_tip_b.clone()),
         ],
     )?
     RlGraphFixture {

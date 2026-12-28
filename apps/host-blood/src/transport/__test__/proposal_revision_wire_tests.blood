@@ -116,24 +116,24 @@ priv struct WrConflictReply {
     pub body: host_blood.missions.approval.ProposalConflict,
 }
 
-priv fn wr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn wr_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, args)?
+priv fn wr_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, args)?
+    }
 }
 
-priv fn wr_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn wr_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
 priv fn wr_identity(mut cmd: std.sys.Command) {
@@ -177,7 +177,7 @@ priv fn wr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
 priv fn wr_fixture(path: str, repo: str) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process,
 } fails {
-    bsqlite.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError,
+    sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError,
 } {
     wr_exec(path, WR_HOST_SCHEMA)?
     wr_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
@@ -196,10 +196,10 @@ priv fn wr_fixture(path: str, repo: str) needs {
         path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(WR_PROJECT),
-            bsqlite.OwnedVal.text("Fixture Repo"),
-            bsqlite.OwnedVal.text(root),
-            bsqlite.OwnedVal.text(common),
+            sql.text(WR_PROJECT),
+            sql.text("Fixture Repo"),
+            sql.text(root),
+            sql.text(common),
         ],
     )?
     provide { host_blood.plan.Store.Sqlite(path) } {
@@ -296,14 +296,14 @@ test "proposal revision route serves PUT body replay conflict and stale against 
         wr_exec_params(
             path,
             "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-            [bsqlite.OwnedVal.text(WR_PROPOSAL), bsqlite.OwnedVal.text(WR_PLAN_TURN)],
+            [sql.text(WR_PROPOSAL), sql.text(WR_PLAN_TURN)],
         )?
         wr_exec_params(
             path,
             "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,'[]')",
             [
-                bsqlite.OwnedVal.text(WR_PROPOSAL),
-                bsqlite.OwnedVal.text(std.json.encode(draft)),
+                sql.text(WR_PROPOSAL),
+                sql.text(std.json.encode(draft)),
             ],
         )?
         wr_enable(path)

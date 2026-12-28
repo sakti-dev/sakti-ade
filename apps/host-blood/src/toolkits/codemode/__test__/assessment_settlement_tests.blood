@@ -67,34 +67,36 @@ priv layer SettlementCancelFor(attempt_id: str): Cancellation {
     }
 }
 
-priv fn as_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn as_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
-priv fn as_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn as_schema(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     as_exec(path.clone(), AS_SCHEMA)?
     as_exec(path, "INSERT INTO valid_assessment_parents VALUES('parent-1')")?
 }
 
-priv fn as_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+priv fn as_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(query, [])?
+    }
 }
 
-priv fn as_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
-    let .Some(value) = cell.as_i64() else { return 0u64 }
-    if value < 0i64 { return 0u64 }
-    value.to_u64()
+priv fn as_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+        let value: i64 = match loaded {
+            .Some(count) => count,
+            .None => 0i64,
+        }
+        if value < 0i64 { return 0u64 }
+        value.to_u64()
+    }
 }
 
 priv fn as_binding(
@@ -119,68 +121,68 @@ priv fn as_seed(
     parent_id: str,
     successor: bool,
     submission: Option<str>,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let kind_key = match kind {
         .Worker => "worker",
         .Merge => "merge",
     }
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
-         VALUES(?1,?2,?3,'mission','seal','{}','1:1',?4)",
-        [
-            bsqlite.OwnedVal.text(session_id.clone()),
-            bsqlite.OwnedVal.text(parent_id),
-            bsqlite.OwnedVal.text(kind_key),
-            bsqlite.OwnedVal.text(attempt_id.clone()),
-        ],
-    )?
-    let previous_value = bsqlite.OwnedVal.Null
-    if successor {
-        let prior = "prior-${attempt_id}"
-        let _ = db.exec_params(
-            "INSERT INTO assessment_attempts(id,session,state) VALUES(?1,?2,'closed')",
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
+             VALUES(?1,?2,?3,'mission','seal','{}','1:1',?4)",
             [
-                bsqlite.OwnedVal.text(prior.clone()),
-                bsqlite.OwnedVal.text(session_id.clone()),
+                sql.text(session_id.clone()),
+                sql.text(parent_id),
+                sql.text(kind_key),
+                sql.text(attempt_id.clone()),
             ],
         )?
-        previous_value = bsqlite.OwnedVal.text(prior)
+        let previous_value = sql.Val.Null
+        if successor {
+            let prior = "prior-${attempt_id}"
+            let _ = sql.exec(
+                "INSERT INTO assessment_attempts(id,session,state) VALUES(?1,?2,'closed')",
+                [
+                    sql.text(prior.clone()),
+                    sql.text(session_id.clone()),
+                ],
+            )?
+            previous_value = sql.text(prior)
+        }
+        let submission_value = match submission.clone() {
+            .Some(value) => sql.text(value),
+            .None => sql.Val.Null,
+        }
+        let _ = sql.exec(
+            "INSERT INTO assessment_attempts(id,session,previous,state,submission)
+             VALUES(?1,?2,?3,'running',?4)",
+            [
+                sql.text(attempt_id),
+                sql.text(session_id),
+                previous_value,
+                submission_value,
+            ],
+        )?
     }
-    let submission_value = match submission.clone() {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let _ = db.exec_params(
-        "INSERT INTO assessment_attempts(id,session,previous,state,submission)
-         VALUES(?1,?2,?3,'running',?4)",
-        [
-            bsqlite.OwnedVal.text(attempt_id),
-            bsqlite.OwnedVal.text(session_id),
-            previous_value,
-            submission_value,
-        ],
-    )?
 }
 
 priv fn as_rearm(
     path: str, attempt_id: str, submission: Option<str>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let submission_value = match submission.clone() {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let submission_value = match submission.clone() {
+            .Some(value) => sql.text(value),
+            .None => sql.Val.Null,
+        }
+        let _ = sql.exec(
+            "UPDATE assessment_attempts SET state='running', witness=NULL, partial='', submission=?1
+             WHERE id=?2",
+            [
+                submission_value,
+                sql.text(attempt_id),
+            ],
+        )?
     }
-    let _ = db.exec_params(
-        "UPDATE assessment_attempts SET state='running', witness=NULL, partial='', submission=?1
-         WHERE id=?2",
-        [
-            submission_value,
-            bsqlite.OwnedVal.text(attempt_id),
-        ],
-    )?
 }
 
 test "completed successor commits state, advisory and owner publication with its result path" {

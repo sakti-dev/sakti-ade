@@ -139,23 +139,23 @@ priv fn run_command(script_id: str) -> RunnableScript {
     }
 }
 
-priv fn runs_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCRIPT_RUN_SQLITE_SCHEMA)?
+priv fn runs_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(SCRIPT_RUN_SQLITE_SCHEMA)?
+    }
 }
 
-priv fn runs_seed_lease(path: str, scope_key: str, script_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_script_run_leases(scope_key,script_id,operation,run_id)
-         VALUES(?,?,'restart',NULL)",
-        [
-            bsqlite.OwnedVal.text(scope_key.clone()),
-            bsqlite.OwnedVal.text(script_id.clone()),
-        ],
-    )?
+priv fn runs_seed_lease(path: str, scope_key: str, script_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_script_run_leases(scope_key,script_id,operation,run_id)
+             VALUES(?,?,'restart',NULL)",
+            [
+                sql.text(scope_key.clone()),
+                sql.text(script_id.clone()),
+            ],
+        )?
+    }
 }
 
 test "closing Code Mode stops only the retired owner and is safe to replay" {

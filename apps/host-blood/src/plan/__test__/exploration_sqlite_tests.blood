@@ -87,21 +87,21 @@ priv const EXP_THIRD: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const EXP_COMMIT_ONE: str = "1111111111111111111111111111111111111111"
 priv const EXP_COMMIT_TWO: str = "2222222222222222222222222222222222222222"
 
-priv fn exp_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(EXP_SCHEMA)?
+priv fn exp_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(EXP_SCHEMA)?
+    }
 }
 
-priv fn exp_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(project_id),
-        bsqlite.OwnedVal.text(name),
-        bsqlite.OwnedVal.text("$name-root"),
-        bsqlite.OwnedVal.text("$name-root/.git"),
-    ])?
+priv fn exp_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+            sql.text(project_id),
+            sql.text(name),
+            sql.text("$name-root"),
+            sql.text("$name-root/.git"),
+        ])?
+    }
 }
 
 priv fn exp_selection() -> host_blood.agents.Selection {
@@ -128,30 +128,24 @@ priv fn exp_scope(ids: Vec<str>) -> Vec<ProjectScope> {
     scope
 }
 
-priv fn exp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn exp_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn exp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
     }
 }
 
-priv fn exp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn exp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value
+    }
+}
+
+priv fn exp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
 test "Exploration acceptance mints one link, replays it, and reads back pinned scope" {

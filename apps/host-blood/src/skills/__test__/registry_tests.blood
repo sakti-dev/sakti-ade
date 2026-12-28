@@ -28,39 +28,37 @@ priv const R_LEGACY: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 priv const R_PROJECT_1: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 priv const R_PROJECT_2: str = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 
-priv fn r_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(R_FIXTURE_SCHEMA)?
+priv fn r_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(R_FIXTURE_SCHEMA)?
+    }
 }
 
-priv fn r_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn r_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn r_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn r_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+        value ?? -1i64
+    }
 }
 
-priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs } {
-    let opened = try bsqlite.Database.open(path)
-    match opened {
-        .Ok(db) => {
-            defer bsqlite.Database.close(move db)
-            let rows = db.query_params(
+priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return -1i64 }
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let value: Option<i64> = sql.scalar_opt<i64>(
                 "SELECT enabled FROM managed_skills WHERE id = ?",
-                [bsqlite.OwnedVal.text(id)],
-            ) ?? return -1
-            let .Some(cell) = rows.cell(0, 0) else { return -1 }
-            cell.as_i64() ?? -1
-        },
-        .Err(_) => -1,
+                [sql.text(id)],
+            )?
+            value ?? -1i64
+        }
+    } catch {
+        _ => -1i64,
     }
 }
 

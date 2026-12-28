@@ -194,7 +194,7 @@ After Lanes 5A–5D pass:
 - Check `missions/approval/inventory.blood::inv_managed_lifecycle` — optionally move it onto the same `sql.Tx` (removes the nested WAL reader open inside an active tx).
 - Optionally remove temporary `*_sql_tx` forwarding aliases in `missions/merge_assessment_owner.blood` and update the 3 `missions/merge/*.blood` callers.
 - Delete `open_delivery` / `open_bsqlite_retry` from `src/missions/integration/results.blood` (if unused after Wave 5).
-- Remove `bsqlite` from `apps/host-blood/package.blood` and re-run `blood pkg lock` (note: `sql.sqlite` retains `bsqlite` as a transitive locked dep).
+- Remove the direct `bsqlite` dependency from `apps/host-blood/package.blood`. Add `Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }` to the root package's `grants` before running `blood pkg lock`. The pinned `sql.sqlite` package still uses `bsqlite` and the resolver requires that scoped grant once the direct dependency is gone. The lockfile should keep the existing transitive revision and hash.
 
 ### Rules specific to test migrations (Wave 5)
 1. **Use `sql.sqlite.Open` + `sql` helpers** inside test helpers (`provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } { ... }`). Ensure `std.sys.Clock.Live` is provided in any `test` block (and `std.sys.Clock` in any private helper's `needs`) that opens SQLite.

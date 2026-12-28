@@ -108,16 +108,16 @@ priv struct CanwEnvelope {
     pub body: host_blood.missions.approval.CanonicalApprovalRequest,
 }
 
-priv fn canw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn canw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn canw_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, args)?
+priv fn canw_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, args)?
+    }
 }
 
 priv fn canw_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
@@ -136,7 +136,7 @@ priv fn canw_git(where: str, args: [str]) needs { std.sys.Process } fails { std.
 }
 
 priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails {
-    bsqlite.Error,
+    sql.Error,
     std.sys.IoError,
     std.sys.Nonzero,
     host_blood.plan.StoreError,
@@ -155,10 +155,10 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
         path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(CANW_PROJECT),
-            bsqlite.OwnedVal.text("Fixture Repo"),
-            bsqlite.OwnedVal.text(root),
-            bsqlite.OwnedVal.text(common),
+            sql.text(CANW_PROJECT),
+            sql.text("Fixture Repo"),
+            sql.text(root),
+            sql.text(common),
         ],
     )?
     provide { host_blood.plan.Store.Sqlite(path) } {
@@ -183,9 +183,9 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
         path,
         "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
         [
-            bsqlite.OwnedVal.text(CANW_EXPLORATION),
-            bsqlite.OwnedVal.text("Pinned finding"),
-            bsqlite.OwnedVal.text(CANW_PLAN_TURN),
+            sql.text(CANW_EXPLORATION),
+            sql.text("Pinned finding"),
+            sql.text(CANW_PLAN_TURN),
         ],
     )?
 }

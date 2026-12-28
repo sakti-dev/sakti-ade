@@ -345,51 +345,6 @@ priv struct DeliveryRetryRow {
     pub reverify: Option<i64>,
 }
 
-/// Requests and the background tick can open the WAL at the same time. Wait
-/// only on contention, both during open and at later lock acquisition.
-pub fn open_delivery(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    loop (attempt: u64 = 0) {
-        let opened = try {
-            if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-        }
-        match opened {
-            .Ok(db) => {
-                db.set_busy_timeout(std.time.millis(1000))
-                return db
-            },
-            .Err(bsqlite.Error.Busy) => {
-                if attempt == 40 { fail Error.StoreUnavailable }
-                std.sys.Clock.sleep(std.time.millis(25))
-            },
-            .Err(_) => fail Error.StoreUnavailable,
-        }
-        continue(attempt + 1)
-    }
-}
-
-/// Open SQLite with a bounded retry on `Busy` during open/WAL initialization
-/// and a 1s pager busy timeout, preserving `bsqlite.Error` for callers whose
-/// services do not declare `std.sys.Clock`.
-pub fn open_bsqlite_retry(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    loop (attempt: u64 = 0) {
-        let opened = try {
-            if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-        }
-        match opened {
-            .Ok(db) => {
-                db.set_busy_timeout(std.time.millis(1000))
-                return db
-            },
-            .Err(bsqlite.Error.Busy) => {
-                if attempt == 40 { fail bsqlite.Error.Busy }
-                std.sys.Clock.sleep(std.time.millis(25))
-            },
-            .Err(err) => fail err,
-        }
-        continue(attempt + 1)
-    }
-}
-
 /// Rust-compatible durable Verify Retry for the single-Project delivery store.
 /// Exact replay returns the recorded ack without touching the review; a
 /// changed payload under the same ID conflicts, and stale or unknown reviews

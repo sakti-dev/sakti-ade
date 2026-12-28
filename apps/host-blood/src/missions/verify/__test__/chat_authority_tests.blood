@@ -5,13 +5,12 @@ test "Verify follow-up refuses a changed seal or reviewer assignment" {
         let dir = std.test.TempDir.with_prefix("verify-follow-up-authority")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
         let mission = "11111111-1111-4111-8111-111111111111"
         let review = "22222222-2222-4222-8222-222222222222"
         let root = "33333333-3333-4333-8333-333333333333"
         let selection = "{\"configuration\":{\"agent_id\":\"vibe\"}}"
-        let _ = db.exec("""
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("""
             CREATE TABLE mission_approvals (mission_id TEXT, selection_json TEXT);
             CREATE TABLE build_authorizations (build_id TEXT, mission_id TEXT);
             CREATE TABLE lifecycle_state (build_id TEXT, phase TEXT, review_id TEXT,
@@ -35,18 +34,23 @@ test "Verify follow-up refuses a changed seal or reviewer assignment" {
                 (2,'follow-up','${review}','review','running','',NULL);
             INSERT INTO verify_chat_attempts VALUES
                 (1,'follow-up','${root}',1,'{"verdict":"passed","summary":"Looks good"}');
-            INSERT INTO verify_chat_messages VALUES
-                (1,'${root}',1,'request','Please explain','original-seal','${selection}');
+                INSERT INTO verify_chat_messages VALUES
+                    (1,'${root}',1,'request','Please explain','original-seal','${selection}');
             """)?
+        }
         let same = vc_load_transcript(path.clone(), mission, review, root, .None, .None)?
         assert same.can_send
-        let _ = db.exec("UPDATE verify_inputs SET seal='new-seal'")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("UPDATE verify_inputs SET seal='new-seal'", [])?
+        }
         let moved = vc_load_transcript(path.clone(), mission, review, root, .None, .None)?
         assert !moved.can_send
         assert moved.messages.len() == 1u64
-        let _ = db.exec("UPDATE verify_inputs SET seal='original-seal'")?
-        let _ = db.exec("UPDATE mission_approvals SET selection_json=
-            '{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"changed\"}}'")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("UPDATE verify_inputs SET seal='original-seal'", [])?
+            let _ = sql.exec("UPDATE mission_approvals SET selection_json=
+                '{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"changed\"}}'", [])?
+        }
         let reassigned = vc_load_transcript(path, mission, review, root, .None, .None)?
         assert !reassigned.can_send
     }

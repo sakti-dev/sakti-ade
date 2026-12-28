@@ -31,24 +31,24 @@ CREATE TABLE chat_stream_events (
 );
 """
 
-priv fn ws_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WS_HOST_SCHEMA)?
-    let _ = db.exec(SLICES_SQLITE_SCHEMA)?
+priv fn ws_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(WS_HOST_SCHEMA)?
+        let _ = sql.exec_script(SLICES_SQLITE_SCHEMA)?
+    }
 }
 
-priv fn ws_seed_build(path: str, mission_id: str, build_id: str, revision: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-        ],
-    )?
+priv fn ws_seed_build(path: str, mission_id: str, build_id: str, revision: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
+            [
+                sql.text(build_id),
+                sql.text(mission_id),
+                sql.int(revision.to_i64()),
+            ],
+        )?
+    }
 }
 
 /// The Build lane's durable authorization for the one selected deliverable.
@@ -68,25 +68,16 @@ priv fn ws_auth(mission_id: str, build_id: str) -> host_blood.missions.build.Aut
     }
 }
 
-priv fn ws_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn ws_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn ws_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn ws_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
     }
 }
 

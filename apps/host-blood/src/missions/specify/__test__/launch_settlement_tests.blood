@@ -29,16 +29,16 @@ test "graph launch settlement publishes one accepted graph and drops an interrup
         let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "plan graph", 1)?
         let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("""
-                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT);
-                CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY,operation_id TEXT,state TEXT,graph TEXT,error_code TEXT);
-                INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready');
-                INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
-                UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
-                INSERT INTO slice_generations VALUES('${build}','${SP_TURN_1}','planning',NULL,NULL);
-            """)?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.exec_script("""
+                    CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT);
+                    CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY,operation_id TEXT,state TEXT,graph TEXT,error_code TEXT);
+                    INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready');
+                    INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
+                    UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
+                    INSERT INTO slice_generations VALUES('${build}','${SP_TURN_1}','planning',NULL,NULL);
+                """)?
+            }
         }
         let args = """
         {"mode":"dag","slices":[{"id":"a","project_id":"${SP_PROJECT}","title":"API","objective":"Implement API","depends_on":[]}]}
@@ -60,21 +60,21 @@ test "graph launch settlement publishes one accepted graph and drops an interrup
         let _ = sp_start(path, SP_REQUEST_2, SP_TURN_2, "plan after restart", 1)?
         let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_2)? }
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("UPDATE slice_generations SET operation_id='${SP_TURN_2}',state='planning',graph=NULL")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec("UPDATE slice_generations SET operation_id='${SP_TURN_2}',state='planning',graph=NULL", [])?
+            }
         }
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("UPDATE specify_turns SET cancel_requested=1 WHERE turn_id='${SP_TURN_2}'")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec("UPDATE specify_turns SET cancel_requested=1 WHERE turn_id='${SP_TURN_2}'", [])?
+            }
         }
         assert orchestration_launch(path, SP_MISSION, build, SP_TURN_2, args, 3u64).is_err()
         assert sp_query_int(path, "SELECT count(*) FROM blood_leader_launch_stages")? == 0
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("UPDATE specify_turns SET cancel_requested=0 WHERE turn_id='${SP_TURN_2}'")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec("UPDATE specify_turns SET cancel_requested=0 WHERE turn_id='${SP_TURN_2}'", [])?
+            }
         }
         assert orchestration_launch(path, SP_MISSION, build, SP_TURN_2, args, 3u64).is_ok()
         provide { Store.Sqlite(path) } {
@@ -97,30 +97,30 @@ test "ready inherited Build queues one Leader turn with its reserved graph ident
         sp_seed_mission(path)?
         sp_seed_legacy_revision(path)?
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("""
-                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,error TEXT,specification TEXT);
-                CREATE TABLE build_members(build_id TEXT,project_id TEXT,state TEXT);
-                CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY,operation_id TEXT,state TEXT,graph TEXT,error_code TEXT);
-                CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY,phase TEXT,resume_required INTEGER,review_id TEXT,blocker TEXT);
-                CREATE TABLE blood_multi_builds(build_id TEXT,mission_id TEXT,graph_json TEXT);
-                CREATE TABLE leader_build_recovery(turn_id TEXT,build_id TEXT);
-                INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
-                INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready',NULL,'{"content":{"markdown":"Build the API"}}');
-                INSERT INTO build_members VALUES('${build}','${SP_PROJECT}','ready');
-                INSERT INTO slice_generations VALUES('${build}','${SP_TURN_1}','planning',NULL,NULL);
-                INSERT INTO lifecycle_state VALUES('${build}','build',1,NULL,'host_interrupted');
-                UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
-                UPDATE mission_approvals SET selection_json='{"configuration":{"agent_id":"mistral-vibe","model":"leader-model","options":{}}}';
-            """)?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.exec_script("""
+                    CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,error TEXT,specification TEXT);
+                    CREATE TABLE build_members(build_id TEXT,project_id TEXT,state TEXT);
+                    CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY,operation_id TEXT,state TEXT,graph TEXT,error_code TEXT);
+                    CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY,phase TEXT,resume_required INTEGER,review_id TEXT,blocker TEXT);
+                    CREATE TABLE blood_multi_builds(build_id TEXT,mission_id TEXT,graph_json TEXT);
+                    CREATE TABLE leader_build_recovery(turn_id TEXT,build_id TEXT);
+                    INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
+                    INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready',NULL,'{"content":{"markdown":"Build the API"}}');
+                    INSERT INTO build_members VALUES('${build}','${SP_PROJECT}','ready');
+                    INSERT INTO slice_generations VALUES('${build}','${SP_TURN_1}','planning',NULL,NULL);
+                    INSERT INTO lifecycle_state VALUES('${build}','build',1,NULL,'host_interrupted');
+                    UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
+                    UPDATE mission_approvals SET selection_json='{"configuration":{"agent_id":"mistral-vibe","model":"leader-model","options":{}}}';
+                """)?
+            }
         }
         assert !queue_graph_kickoff(path, 1u64)
         assert sp_query_int(path, "SELECT count(*) FROM specify_turns")? == 0
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("UPDATE lifecycle_state SET resume_required=0,blocker=NULL")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec("UPDATE lifecycle_state SET resume_required=0,blocker=NULL", [])?
+            }
         }
         assert queue_graph_kickoff(path, 2u64)
         assert !queue_graph_kickoff(path, 3u64)

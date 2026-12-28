@@ -61,63 +61,58 @@ priv const STORAGE_RUST_DOCUMENT: str = "{\"permission_mode\":\"full_access\",\"
 priv const STORAGE_RUST_NOTES: str = "- Captain: grilling\n- Specify: openspec\n- Verify: code-review\n"
 
 /// Create an empty Host-schema database at `path`, exactly as the migration does.
-priv fn storage_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(STORAGE_HOST_SCHEMA)?
-    let _ = db.exec(ONBOARDING_SQLITE_SCHEMA)?
+priv fn storage_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(STORAGE_HOST_SCHEMA)?
+        sql.exec_script(ONBOARDING_SQLITE_SCHEMA)?
+    }
 }
 
 /// Seed one registered Project, the way the registry's own writes do.
-priv fn storage_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(project_id),
-        bsqlite.OwnedVal.text(name),
-        bsqlite.OwnedVal.text("$name-root"),
-        bsqlite.OwnedVal.text("$name-root/.git"),
-    ])?
+priv fn storage_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+            sql.text(project_id),
+            sql.text(name),
+            sql.text("$name-root"),
+            sql.text("$name-root/.git"),
+        ])?
+    }
 }
 
 /// Seed one Rust-created Onboarding Mission for `project_id`.
-priv fn storage_seed_rust_mission(path: str, project_id: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO onboarding_missions (mission_id, project_id) VALUES (?, ?)", [
-        bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(project_id),
-    ])?
-    let _ = db.exec_params("INSERT INTO project_onboarding (project_id, document) VALUES (?, ?)", [
-        bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(STORAGE_RUST_DOCUMENT),
-    ])?
+priv fn storage_seed_rust_mission(path: str, project_id: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO onboarding_missions (mission_id, project_id) VALUES (?, ?)", [
+            sql.text(mission_id), sql.text(project_id),
+        ])?
+        let _ = sql.exec("INSERT INTO project_onboarding (project_id, document) VALUES (?, ?)", [
+            sql.text(project_id), sql.text(STORAGE_RUST_DOCUMENT),
+        ])?
+    }
 }
 
-priv fn storage_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn storage_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn storage_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    match cell.as_str() {
-        .Some(text) => text.clone(),
-        .None => "",
+priv fn storage_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? ""
     }
 }
 
 /// The stored phase for the fixture Mission.
-priv fn storage_phase(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn storage_phase(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     storage_query_text(path, "SELECT phase FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
 }
 
 /// The stored completion JSON, or an empty string when there is none.
-priv fn storage_completion(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn storage_completion(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     storage_query_text(path, "SELECT coalesce(completion_json, '') FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
 }
 

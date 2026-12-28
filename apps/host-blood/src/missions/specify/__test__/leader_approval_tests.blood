@@ -108,157 +108,153 @@ priv fn lat_worktree(repo: str, data: str, base: str) -> str needs {
     path
 }
 
-priv fn lat_seed(path: str, repo: str, base: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);")?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(LEADER_COORDINATION_SCHEMA)?
-    let _ = db.exec("CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE NOT NULL,conversation_id TEXT NOT NULL DEFAULT 'lat-conversation');")?
-    let _ = db.exec("CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,revision INTEGER NOT NULL,specification TEXT NOT NULL,state TEXT NOT NULL,error TEXT);")?
-    let _ = db.exec("CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL,spec_revision INTEGER NOT NULL,approved_revision INTEGER NOT NULL,build_id TEXT);")?
-    let _ = db.exec("CREATE TABLE specify_approvals(mission_id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(mission_id,revision));")?
-    let _ = db.exec("CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY NOT NULL,phase TEXT NOT NULL,round INTEGER NOT NULL,version INTEGER NOT NULL,review_id TEXT,resume_required INTEGER NOT NULL DEFAULT 0,blocker TEXT);")?
-    let _ = db.exec("CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,prompt TEXT NOT NULL,selection TEXT NOT NULL,revision_at_submit INTEGER NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);")?
-    let _ = db.exec(LEADER_TURN_BUILD_SCHEMA)?
-    let _ = db.exec(BUILD_RECOVERY_SQLITE_SCHEMA)?
-    let _ = db.exec("CREATE TABLE worker_modes(build_id TEXT PRIMARY KEY NOT NULL,mode TEXT NOT NULL);")?
-    let _ = db.exec("CREATE TABLE lifecycle_merged_projects(build_id TEXT NOT NULL);")?
-    let _ = db.exec("CREATE TABLE mission_merge_operations(operation_id TEXT PRIMARY KEY NOT NULL,build_id TEXT NOT NULL,state TEXT NOT NULL);")?
-    let _ = db.exec("CREATE TABLE mission_merge_steps(operation_id TEXT NOT NULL,state TEXT NOT NULL);")?
-    let _ = db.exec("CREATE TABLE blood_multi_merge_operations(mission_id TEXT NOT NULL,build_id TEXT NOT NULL,revision INTEGER NOT NULL,phase TEXT NOT NULL);")?
-    let _ = db.exec(LAT_APPROVAL_SCHEMA)?
-    let _ = db.exec_params(
-        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(LAT_PROJECT),
-            bsqlite.OwnedVal.text("Project"),
-            bsqlite.OwnedVal.text(repo.clone()),
-            bsqlite.OwnedVal.text(std.path.join(repo, ".git")),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(mission_id) VALUES(?)",
-        [bsqlite.OwnedVal.text(LAT_MISSION)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-         VALUES(?,?,1,'{}','ready')",
-        [bsqlite.OwnedVal.text(LAT_BUILD), bsqlite.OwnedVal.text(LAT_MISSION)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
-         VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(LAT_MISSION), bsqlite.OwnedVal.text(LAT_BUILD)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
-        [bsqlite.OwnedVal.text(LAT_MISSION)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
-         VALUES(?,'build',1,1,NULL,0,NULL)",
-        [bsqlite.OwnedVal.text(LAT_BUILD)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
-         VALUES(?,?,?,'Coordinate Build','{}',1,'running',0)",
-        [
-            bsqlite.OwnedVal.text(LAT_TURN),
-            bsqlite.OwnedVal.text(LAT_MISSION),
-            bsqlite.OwnedVal.text(LAT_TURN),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,?,'{}',1)",
-        [
-            bsqlite.OwnedVal.text(LAT_BUILD),
-            bsqlite.OwnedVal.text(LAT_MISSION),
-            bsqlite.OwnedVal.text("lat-build-request"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
-        [bsqlite.OwnedVal.text(LAT_TURN), bsqlite.OwnedVal.text(LAT_BUILD)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,0,?,?,'Slice','[]','[]','failed',?,?,'worker_failed',NULL,NULL,1,1)",
-        [
-            bsqlite.OwnedVal.text(LAT_BUILD),
-            bsqlite.OwnedVal.text(LAT_SLICE),
-            bsqlite.OwnedVal.text(LAT_PROJECT),
-            bsqlite.OwnedVal.text(LAT_ATTEMPT),
-            bsqlite.OwnedVal.text(base.clone()),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
-         VALUES(?,?,?,'interrupted',1,2)",
-        [
-            bsqlite.OwnedVal.text(LAT_ATTEMPT),
-            bsqlite.OwnedVal.text(LAT_BUILD),
-            bsqlite.OwnedVal.text(LAT_SLICE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,1,0,1)",
-        [
-            bsqlite.OwnedVal.text(LAT_ATTEMPT),
-            bsqlite.OwnedVal.text(LAT_BUILD),
-            bsqlite.OwnedVal.text(LAT_SLICE),
-            bsqlite.OwnedVal.text(LAT_MISSION),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_work_slice_takeovers(
-            build_id,slice_id,project_id,attempt_id,prior_version,fenced_version,
-            owner_kind,reason,state,created_ms,updated_ms)
-         VALUES(?,?,?,?,0,1,'leader','Worker stopped','active',1,1)",
-        [
-            bsqlite.OwnedVal.text(LAT_BUILD),
-            bsqlite.OwnedVal.text(LAT_SLICE),
-            bsqlite.OwnedVal.text(LAT_PROJECT),
-            bsqlite.OwnedVal.text(LAT_ATTEMPT),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO worker_modes(build_id,mode) VALUES(?,'ask_for_approval')",
-        [bsqlite.OwnedVal.text(LAT_BUILD)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
-         VALUES(?,'specify',?,?,1,'()',1,'running',1)",
-        [
-            bsqlite.OwnedVal.text(LAT_SCRIPT),
-            bsqlite.OwnedVal.text(LAT_CONVERSATION),
-            bsqlite.OwnedVal.text(LAT_TURN),
-        ],
-    )?
-    ()
+priv fn lat_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);")?
+        let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        let _ = sql.exec_script(LEADER_COORDINATION_SCHEMA)?
+        let _ = sql.exec_script("CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE NOT NULL,conversation_id TEXT NOT NULL DEFAULT 'lat-conversation');")?
+        let _ = sql.exec_script("CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,revision INTEGER NOT NULL,specification TEXT NOT NULL,state TEXT NOT NULL,error TEXT);")?
+        let _ = sql.exec_script("CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL,spec_revision INTEGER NOT NULL,approved_revision INTEGER NOT NULL,build_id TEXT);")?
+        let _ = sql.exec_script("CREATE TABLE specify_approvals(mission_id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(mission_id,revision));")?
+        let _ = sql.exec_script("CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY NOT NULL,phase TEXT NOT NULL,round INTEGER NOT NULL,version INTEGER NOT NULL,review_id TEXT,resume_required INTEGER NOT NULL DEFAULT 0,blocker TEXT);")?
+        let _ = sql.exec_script("CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,prompt TEXT NOT NULL,selection TEXT NOT NULL,revision_at_submit INTEGER NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);")?
+        let _ = sql.exec_script(LEADER_TURN_BUILD_SCHEMA)?
+        let _ = sql.exec_script(BUILD_RECOVERY_SQLITE_SCHEMA)?
+        let _ = sql.exec_script("CREATE TABLE worker_modes(build_id TEXT PRIMARY KEY NOT NULL,mode TEXT NOT NULL);")?
+        let _ = sql.exec_script("CREATE TABLE lifecycle_merged_projects(build_id TEXT NOT NULL);")?
+        let _ = sql.exec_script("CREATE TABLE mission_merge_operations(operation_id TEXT PRIMARY KEY NOT NULL,build_id TEXT NOT NULL,state TEXT NOT NULL);")?
+        let _ = sql.exec_script("CREATE TABLE mission_merge_steps(operation_id TEXT NOT NULL,state TEXT NOT NULL);")?
+        let _ = sql.exec_script("CREATE TABLE blood_multi_merge_operations(mission_id TEXT NOT NULL,build_id TEXT NOT NULL,revision INTEGER NOT NULL,phase TEXT NOT NULL);")?
+        let _ = sql.exec_script(LAT_APPROVAL_SCHEMA)?
+        let _ = sql.exec(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                sql.text(LAT_PROJECT),
+                sql.text("Project"),
+                sql.text(repo.clone()),
+                sql.text(std.path.join(repo, ".git")),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(mission_id) VALUES(?)",
+            [sql.text(LAT_MISSION)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+             VALUES(?,?,1,'{}','ready')",
+            [sql.text(LAT_BUILD), sql.text(LAT_MISSION)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+             VALUES(?,1,1,?)",
+            [sql.text(LAT_MISSION), sql.text(LAT_BUILD)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
+            [sql.text(LAT_MISSION)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+             VALUES(?,'build',1,1,NULL,0,NULL)",
+            [sql.text(LAT_BUILD)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
+             VALUES(?,?,?,'Coordinate Build','{}',1,'running',0)",
+            [
+                sql.text(LAT_TURN),
+                sql.text(LAT_MISSION),
+                sql.text(LAT_TURN),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,'{}',1)",
+            [
+                sql.text(LAT_BUILD),
+                sql.text(LAT_MISSION),
+                sql.text("lat-build-request"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
+            [sql.text(LAT_TURN), sql.text(LAT_BUILD)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,0,?,?,'Slice','[]','[]','failed',?,?,'worker_failed',NULL,NULL,1,1)",
+            [
+                sql.text(LAT_BUILD),
+                sql.text(LAT_SLICE),
+                sql.text(LAT_PROJECT),
+                sql.text(LAT_ATTEMPT),
+                sql.text(base.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+             VALUES(?,?,?,'interrupted',1,2)",
+            [
+                sql.text(LAT_ATTEMPT),
+                sql.text(LAT_BUILD),
+                sql.text(LAT_SLICE),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,1,0,1)",
+            [
+                sql.text(LAT_ATTEMPT),
+                sql.text(LAT_BUILD),
+                sql.text(LAT_SLICE),
+                sql.text(LAT_MISSION),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_work_slice_takeovers(
+                build_id,slice_id,project_id,attempt_id,prior_version,fenced_version,
+                owner_kind,reason,state,created_ms,updated_ms)
+             VALUES(?,?,?,?,0,1,'leader','Worker stopped','active',1,1)",
+            [
+                sql.text(LAT_BUILD),
+                sql.text(LAT_SLICE),
+                sql.text(LAT_PROJECT),
+                sql.text(LAT_ATTEMPT),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO worker_modes(build_id,mode) VALUES(?,'ask_for_approval')",
+            [sql.text(LAT_BUILD)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
+             VALUES(?,'specify',?,?,1,'()',1,'running',1)",
+            [
+                sql.text(LAT_SCRIPT),
+                sql.text(LAT_CONVERSATION),
+                sql.text(LAT_TURN),
+            ],
+        )?
+        ()
+    }
 }
 
-priv fn lat_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-    ()
+priv fn lat_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(statement)?
+        ()
+    }
 }
 
-priv fn lat_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "".clone() }
-    match cell.as_str() {
-        .Some(value) => value.clone(),
-        .None => "".clone(),
+priv fn lat_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? "".clone()
     }
 }
 

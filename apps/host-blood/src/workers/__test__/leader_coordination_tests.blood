@@ -13,147 +13,148 @@ priv fn lc_graph() -> str {
     "{\"mission_id\":\"${LC_MISSION}\",\"build_id\":\"${LC_BUILD}\",\"revision\":1,\"projects\":[],\"slices\":[{\"id\":\"a\",\"title\":\"A\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[],\"reference_ids\":[]},{\"id\":\"b\",\"title\":\"B\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[\"a\"],\"reference_ids\":[]},{\"id\":\"c\",\"title\":\"C\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[\"b\"],\"reference_ids\":[]},{\"id\":\"d\",\"title\":\"D\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[],\"reference_ids\":[]},{\"id\":\"e\",\"title\":\"E\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[\"d\"],\"reference_ids\":[]}]}"
 }
 
-priv fn lc_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(host_blood.missions.specify.LEADER_COORDINATION_SCHEMA)?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL);")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS build_authorizations(build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL, error TEXT);")?
-    let _ = db.exec_params("INSERT INTO mission_approvals(mission_id) VALUES(?)", [bsqlite.OwnedVal.text(LC_MISSION)])?
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-         VALUES(?,?,1,'{}','ready')",
-        [
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text(LC_MISSION),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,?,?,1)",
-        [
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text(LC_MISSION),
-            bsqlite.OwnedVal.text("lc-build-request"),
-            bsqlite.OwnedVal.text(lc_graph()),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,0,'a',?,'A','[]','[]','running',?,?,'',NULL,NULL,1,1)",
-        [
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text(LC_PROJECT),
-            bsqlite.OwnedVal.text(LC_ATTEMPT_A),
-            bsqlite.OwnedVal.text(LC_BASE),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,1,'b',?,'B','[\"a\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
-        [bsqlite.OwnedVal.text(LC_BUILD), bsqlite.OwnedVal.text(LC_PROJECT)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,2,'c',?,'C','[\"b\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
-        [bsqlite.OwnedVal.text(LC_BUILD), bsqlite.OwnedVal.text(LC_PROJECT)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,3,'d',?,'D','[]','[]','failed',?,?,?,NULL,NULL,1,1)",
-        [
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text(LC_PROJECT),
-            bsqlite.OwnedVal.text(LC_ATTEMPT_D),
-            bsqlite.OwnedVal.text(LC_BASE),
-            bsqlite.OwnedVal.text("worker_failed"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,4,'e',?,'E','[\"d\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
-        [bsqlite.OwnedVal.text(LC_BUILD), bsqlite.OwnedVal.text(LC_PROJECT)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-         VALUES(?,?,?,'active',1)",
-        [
-            bsqlite.OwnedVal.text(LC_ATTEMPT_A),
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text("a"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
-         VALUES(?,?,?,'failed',1,2)",
-        [
-            bsqlite.OwnedVal.text(LC_ATTEMPT_D),
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text("d"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,0,0,1)",
-        [
-            bsqlite.OwnedVal.text(LC_ATTEMPT_A),
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text("a"),
-            bsqlite.OwnedVal.text(LC_MISSION),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,NULL,0,0,1)",
-        [
-            bsqlite.OwnedVal.text(LC_ATTEMPT_D),
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text("d"),
-            bsqlite.OwnedVal.text(LC_MISSION),
-        ],
-    )?
-    ()
-}
-
-priv fn lc_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    match cell.as_str() {
-        .Some(value) => value.clone(),
-        .None => "",
+priv fn lc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        sql.exec_script(host_blood.missions.specify.LEADER_COORDINATION_SCHEMA)?
+        sql.exec_script("CREATE TABLE IF NOT EXISTS mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL);")?
+        sql.exec_script("CREATE TABLE IF NOT EXISTS build_authorizations(build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL, error TEXT);")?
+        let _ = sql.exec("INSERT INTO mission_approvals(mission_id) VALUES(?)", [sql.text(LC_MISSION)])?
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+             VALUES(?,?,1,'{}','ready')",
+            [
+                sql.text(LC_BUILD),
+                sql.text(LC_MISSION),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,?,1)",
+            [
+                sql.text(LC_BUILD),
+                sql.text(LC_MISSION),
+                sql.text("lc-build-request"),
+                sql.text(lc_graph()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,0,'a',?,'A','[]','[]','running',?,?,'',NULL,NULL,1,1)",
+            [
+                sql.text(LC_BUILD),
+                sql.text(LC_PROJECT),
+                sql.text(LC_ATTEMPT_A),
+                sql.text(LC_BASE),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,1,'b',?,'B','[\"a\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
+            [sql.text(LC_BUILD), sql.text(LC_PROJECT)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,2,'c',?,'C','[\"b\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
+            [sql.text(LC_BUILD), sql.text(LC_PROJECT)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,3,'d',?,'D','[]','[]','failed',?,?,?,NULL,NULL,1,1)",
+            [
+                sql.text(LC_BUILD),
+                sql.text(LC_PROJECT),
+                sql.text(LC_ATTEMPT_D),
+                sql.text(LC_BASE),
+                sql.text("worker_failed"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,4,'e',?,'E','[\"d\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
+            [sql.text(LC_BUILD), sql.text(LC_PROJECT)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES(?,?,?,'active',1)",
+            [
+                sql.text(LC_ATTEMPT_A),
+                sql.text(LC_BUILD),
+                sql.text("a"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+             VALUES(?,?,?,'failed',1,2)",
+            [
+                sql.text(LC_ATTEMPT_D),
+                sql.text(LC_BUILD),
+                sql.text("d"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,1)",
+            [
+                sql.text(LC_ATTEMPT_A),
+                sql.text(LC_BUILD),
+                sql.text("a"),
+                sql.text(LC_MISSION),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,1)",
+            [
+                sql.text(LC_ATTEMPT_D),
+                sql.text(LC_BUILD),
+                sql.text("d"),
+                sql.text(LC_MISSION),
+            ],
+        )?
+        ()
     }
 }
 
-priv fn lc_query_u64(path: str, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return 0u64 }
-    let .Some(value) = cell.as_i64() else { return 0u64 }
-    value.to_u64()
+priv fn lc_query_text(path: str, query: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<str> = sql.scalar_opt<str>(query, [])?
+        match loaded {
+            .Some(value) => value,
+            .None => "",
+        }
+    }
 }
 
-priv fn lc_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-    ()
+priv fn lc_query_u64(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
+        let value = match loaded {
+            .Some(count) => count,
+            .None => 0i64,
+        }
+        value.to_u64()
+    }
+}
+
+priv fn lc_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+        ()
+    }
 }
 
 test "orchestration status observes the active slice and rejects foreign builds" {
@@ -272,17 +273,17 @@ test "work_slice manage retries through the canonical command and replays" {
     }
 }
 
-priv fn lc_seed_other_for_retry(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(
-        "UPDATE blood_multi_slices SET state='failed',attempt_id='attempt-e',error_code='worker_failed' WHERE slice_id='e';
-         INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
-         VALUES('attempt-e','22222222-2222-4222-8222-222222222222','e','failed',1,2);
-         INSERT INTO blood_multi_worker_control(attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES('attempt-e','22222222-2222-4222-8222-222222222222','e','11111111-1111-4111-8111-111111111111',NULL,0,0,1);",
-    )?
-    ()
+priv fn lc_seed_other_for_retry(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(
+            "UPDATE blood_multi_slices SET state='failed',attempt_id='attempt-e',error_code='worker_failed' WHERE slice_id='e';
+             INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+             VALUES('attempt-e','22222222-2222-4222-8222-222222222222','e','failed',1,2);
+             INSERT INTO blood_multi_worker_control(attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES('attempt-e','22222222-2222-4222-8222-222222222222','e','11111111-1111-4111-8111-111111111111',NULL,0,0,1);",
+        )?
+        ()
+    }
 }
 
 test "work_slice manage cancels the branch, fences takeover and splits with rewired edges" {

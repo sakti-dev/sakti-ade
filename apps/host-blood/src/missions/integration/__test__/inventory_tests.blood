@@ -10,10 +10,10 @@ priv const INV_BUILD_NEW: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const INV_BUILD_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const INV_BUILD_D: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 
-priv fn inv_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn inv_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
 priv fn inv_mission_schema() -> str {

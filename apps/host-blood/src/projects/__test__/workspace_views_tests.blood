@@ -67,19 +67,19 @@ priv fn wv_commit_all(dir: str, message: str) needs { std.sys.Process } fails { 
     wv_git(dir, ["commit", "--quiet", "-m", message.clone()])?
 }
 
-priv fn wv_create_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WV_SCHEMA)?
+priv fn wv_create_db(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(WV_SCHEMA)?
+    }
 }
 
-priv fn wv_seed_db(path: str, project_id: str, name: str, root: str, common: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)",
-        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(root), bsqlite.OwnedVal.text(common)],
-    )?
+priv fn wv_seed_db(path: str, project_id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)",
+            [sql.text(project_id), sql.text(name), sql.text(root), sql.text(common)],
+        )?
+    }
 }
 
 priv fn wv_has_path(paths: Vec<str>, wanted: str) -> bool {

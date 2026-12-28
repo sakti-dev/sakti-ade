@@ -46,16 +46,16 @@ priv fn rsa_init_repo(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys
     rsa_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])
 }
 
-priv fn rsa_exec(path: str, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn rsa_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn rsa_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn rsa_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
 test "leader local seal authority verifies clean mounts and current authority and fails closed on tampering" {
@@ -75,15 +75,15 @@ test "leader local seal authority verifies clean mounts and current authority an
         """)?
         rsa_exec(db_path.clone(), host_blood.skills.SKILL_WORKFLOW_SQLITE_SCHEMA)?
         rsa_exec_params(db_path.clone(), "INSERT INTO projects VALUES(?1,?2,?3,?4)", [
-            bsqlite.OwnedVal.text(RSA_PROJECT), bsqlite.OwnedVal.text("Repo"),
-            bsqlite.OwnedVal.text(wt.clone()), bsqlite.OwnedVal.text(common),
+            sql.text(RSA_PROJECT), sql.text("Repo"),
+            sql.text(wt.clone()), sql.text(common),
         ])?
         rsa_exec_params(db_path.clone(), "INSERT INTO mission_members VALUES(?1,0,?2,?3)", [
-            bsqlite.OwnedVal.text(RSA_MISSION), bsqlite.OwnedVal.text(RSA_PROJECT),
-            bsqlite.OwnedVal.text(pjson),
+            sql.text(RSA_MISSION), sql.text(RSA_PROJECT),
+            sql.text(pjson),
         ])?
         rsa_exec_params(db_path.clone(), "INSERT INTO mission_delivery_gate VALUES(?1,2,NULL)", [
-            bsqlite.OwnedVal.text(RSA_MISSION),
+            sql.text(RSA_MISSION),
         ])?
 
         let mount = ldr_inspect_mount(RSA_PROJECT, wt.clone()) ?? {
@@ -170,15 +170,15 @@ test "captain local seal authority computes registry revision and verifies pinne
         rsa_exec(db_path.clone(), host_blood.skills.SKILL_WORKFLOW_SQLITE_SCHEMA)?
         rsa_exec(db_path.clone(), host_blood.skills.SKILL_WORKFLOW_SQLITE_SCHEMA)?
         rsa_exec_params(db_path.clone(), "INSERT INTO projects VALUES(?1,?2,?3,?4)", [
-            bsqlite.OwnedVal.text(RSA_PROJECT), bsqlite.OwnedVal.text("Repo"),
-            bsqlite.OwnedVal.text(repo.clone()), bsqlite.OwnedVal.text(common),
+            sql.text(RSA_PROJECT), sql.text("Repo"),
+            sql.text(repo.clone()), sql.text(common),
         ])?
         rsa_exec_params(db_path.clone(), "INSERT INTO explorations VALUES(?1,?2)", [
-            bsqlite.OwnedVal.text(RSA_EXP), bsqlite.OwnedVal.text(RSA_LOGICAL),
+            sql.text(RSA_EXP), sql.text(RSA_LOGICAL),
         ])?
         rsa_exec_params(db_path.clone(), "INSERT INTO exploration_projects VALUES(?1,?2,?3)", [
-            bsqlite.OwnedVal.text(RSA_EXP), bsqlite.OwnedVal.text(RSA_PROJECT),
-            bsqlite.OwnedVal.text(head.clone()),
+            sql.text(RSA_EXP), sql.text(RSA_PROJECT),
+            sql.text(head.clone()),
         ])?
 
         let (revision, _) = cpt_build_registry(db_path.clone(), RSA_LOGICAL) ?? {
@@ -189,7 +189,7 @@ test "captain local seal authority computes registry revision and verifies pinne
         let checked_json = "[{\"project_id\":${std.json.encode(RSA_PROJECT)},\"branch\":\"refs/heads/main\",\"commit\":${std.json.encode(head)}}]"
         let expected_inputs = cpt_sha256_str("[${checked_json},\"\",null,${std.json.encode(revision)}]")
         rsa_exec_params(db_path.clone(), "INSERT INTO captain_attempts VALUES(?1,?2)", [
-            bsqlite.OwnedVal.text(RSA_LOGICAL), bsqlite.OwnedVal.text(expected_inputs),
+            sql.text(RSA_LOGICAL), sql.text(expected_inputs),
         ])?
         assert cpt_inputs_current(db_path.clone(), RSA_LOGICAL)
 
@@ -201,7 +201,7 @@ test "captain local seal authority computes registry revision and verifies pinne
 
         // Tampered inputs_revision fails closed even on unmoved repo.
         rsa_exec_params(db_path.clone(), "UPDATE captain_attempts SET inputs_revision='bad' WHERE logical_id=?1", [
-            bsqlite.OwnedVal.text(RSA_LOGICAL),
+            sql.text(RSA_LOGICAL),
         ])?
         assert !cpt_inputs_current(db_path, RSA_LOGICAL)
     }

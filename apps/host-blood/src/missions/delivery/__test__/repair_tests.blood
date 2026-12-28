@@ -104,159 +104,151 @@ priv fn rp_request(request_id: str, review_id: str, slices: Vec<host_blood.missi
     }
 }
 
-priv fn rp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn rp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn rp_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn rp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
     }
 }
 
-priv fn rp_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(RP_HOST_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.merge.MERGE_SQLITE_SCHEMA)?
-    let _ = db.exec(RP_REVIEW_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.REPAIR_SQLITE_SCHEMA)?
-    let graph = rp_graph()
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
-         VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(RP_MISSION), bsqlite.OwnedVal.text(RP_BUILD)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-         VALUES(?,?,1,?,'ready')",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(RP_MISSION),
-            bsqlite.OwnedVal.text(RP_SPEC),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-         VALUES(?,?,1,'seed-build-request',?,1)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(RP_MISSION),
-            bsqlite.OwnedVal.text(std.json.encode(graph)),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-         VALUES(?,0,?,'refs/heads/main',?,?)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(RP_PROJECT_A),
-            bsqlite.OwnedVal.text(RP_BASE_A),
-            bsqlite.OwnedVal.text(RP_TIP_A),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-         VALUES(?,1,?,'refs/heads/main',?,?)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(RP_PROJECT_B),
-            bsqlite.OwnedVal.text(RP_BASE_B),
-            bsqlite.OwnedVal.text(RP_TIP_B),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,0,'api',?,'API','[]','[]','integrated','attempt-a',?,'','[]','p',10,10)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(RP_PROJECT_A),
-            bsqlite.OwnedVal.text(RP_TIP_A),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,1,'desktop',?,'Desktop','[]','[]','integrated','attempt-b',?,'','[]','p',10,10)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(RP_PROJECT_B),
-            bsqlite.OwnedVal.text(RP_TIP_B),
-        ],
-    )?
+priv fn rp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn rp_seed_review(path: str, review_id: str, phase: str, passed: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_reviews(build_id,phase,review_json) VALUES(?,?,?)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(phase),
-            bsqlite.OwnedVal.text(std.json.encode(rp_review(review_id, passed))),
-        ],
-    )?
+priv fn rp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value
+    }
 }
 
-priv fn rp_seed_receipt(path: str, project_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_merge_receipts(
-            build_id,project_id,request_id,review_id,target_branch,target_commit,
-            mission_commit,merged_commit,created_ms)
-         VALUES(?,?,?,?,'refs/heads/main',?,?,?,10)",
-        [
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(RP_MERGE_REQUEST),
-            bsqlite.OwnedVal.text(RP_REVIEW_1),
-            bsqlite.OwnedVal.text(RP_TIP_A),
-            bsqlite.OwnedVal.text(RP_TIP_A),
-            bsqlite.OwnedVal.text(RP_MERGED_A),
-        ],
-    )?
+priv fn rp_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(RP_HOST_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.missions.merge.MERGE_SQLITE_SCHEMA)?
+        sql.exec_script(RP_REVIEW_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.REPAIR_SQLITE_SCHEMA)?
+        let graph = rp_graph()
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+             VALUES(?,1,1,?)",
+            [sql.text(RP_MISSION), sql.text(RP_BUILD)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+             VALUES(?,?,1,?,'ready')",
+            [
+                sql.text(RP_BUILD),
+                sql.text(RP_MISSION),
+                sql.text(RP_SPEC),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,'seed-build-request',?,1)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(RP_MISSION),
+                sql.text(std.json.encode(graph)),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+             VALUES(?,0,?,'refs/heads/main',?,?)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(RP_PROJECT_A),
+                sql.text(RP_BASE_A),
+                sql.text(RP_TIP_A),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+             VALUES(?,1,?,'refs/heads/main',?,?)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(RP_PROJECT_B),
+                sql.text(RP_BASE_B),
+                sql.text(RP_TIP_B),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,0,'api',?,'API','[]','[]','integrated','attempt-a',?,'','[]','p',10,10)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(RP_PROJECT_A),
+                sql.text(RP_TIP_A),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,1,'desktop',?,'Desktop','[]','[]','integrated','attempt-b',?,'','[]','p',10,10)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(RP_PROJECT_B),
+                sql.text(RP_TIP_B),
+            ],
+        )?
+    }
 }
 
-priv fn rp_seed_merge_op(path: str, review_id: str, phase: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_merge_operations(
-            request_id,mission_id,build_id,review_id,revision,phase,
-            pins_json,merged_json,blocked_project,error_code,created_ms,updated_ms)
-         VALUES(?,?,?,?,1,?,'[]','[]',NULL,NULL,10,10)",
-        [
-            bsqlite.OwnedVal.text(RP_MERGE_REQUEST),
-            bsqlite.OwnedVal.text(RP_MISSION),
-            bsqlite.OwnedVal.text(RP_BUILD),
-            bsqlite.OwnedVal.text(review_id),
-            bsqlite.OwnedVal.text(phase),
-        ],
-    )?
+priv fn rp_seed_review(path: str, review_id: str, phase: str, passed: bool) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_reviews(build_id,phase,review_json) VALUES(?,?,?)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(phase),
+                sql.text(std.json.encode(rp_review(review_id, passed))),
+            ],
+        )?
+    }
+}
+
+priv fn rp_seed_receipt(path: str, project_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_merge_receipts(
+                build_id,project_id,request_id,review_id,target_branch,target_commit,
+                mission_commit,merged_commit,created_ms)
+             VALUES(?,?,?,?,'refs/heads/main',?,?,?,10)",
+            [
+                sql.text(RP_BUILD),
+                sql.text(project_id),
+                sql.text(RP_MERGE_REQUEST),
+                sql.text(RP_REVIEW_1),
+                sql.text(RP_TIP_A),
+                sql.text(RP_TIP_A),
+                sql.text(RP_MERGED_A),
+            ],
+        )?
+    }
+}
+
+priv fn rp_seed_merge_op(path: str, review_id: str, phase: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_merge_operations(
+                request_id,mission_id,build_id,review_id,revision,phase,
+                pins_json,merged_json,blocked_project,error_code,created_ms,updated_ms)
+             VALUES(?,?,?,?,1,?,'[]','[]',NULL,NULL,10,10)",
+            [
+                sql.text(RP_MERGE_REQUEST),
+                sql.text(RP_MISSION),
+                sql.text(RP_BUILD),
+                sql.text(review_id),
+                sql.text(phase),
+            ],
+        )?
+    }
 }
 
 test "Verify retry replays after clearing the review and refuses other Missions' review IDs" {

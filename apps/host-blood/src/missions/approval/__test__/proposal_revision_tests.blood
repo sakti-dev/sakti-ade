@@ -79,37 +79,30 @@ CREATE TABLE build_authorizations (
 );
 """
 
-priv fn pr_open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    bsqlite.Database.open_rw(path)?
+priv fn pr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn pr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = pr_open(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn pr_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, args)?
+    }
 }
 
-priv fn pr_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = pr_open(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, args)?
+priv fn pr_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn pr_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn pr_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(value) = cell.as_str() else { return "" }
-    value.clone()
+priv fn pr_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? "".clone()
+    }
 }
 
 priv fn pr_identity(mut cmd: std.sys.Command) {
@@ -161,7 +154,7 @@ priv fn pr_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.
     pr_git(dir, ["commit", "--quiet", "-m", "fixture"])?
 }
 
-priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError } {
+priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError } {
     pr_exec(path, PR_HOST_SCHEMA)?
     pr_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
     pr_exec(path, MISSION_APPROVAL_SQLITE_SCHEMA)?
@@ -172,10 +165,10 @@ priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.
         path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(PR_PROJECT),
-            bsqlite.OwnedVal.text("Fixture Repo"),
-            bsqlite.OwnedVal.text(root),
-            bsqlite.OwnedVal.text(common),
+            sql.text(PR_PROJECT),
+            sql.text("Fixture Repo"),
+            sql.text(root),
+            sql.text(common),
         ],
     )?
     provide { host_blood.plan.Store.Sqlite(path) } {
@@ -236,18 +229,18 @@ test "full proposal create pins evidence and revision replays before revalidatio
             path,
             "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
             [
-                bsqlite.OwnedVal.text(PR_EXPLORATION),
-                bsqlite.OwnedVal.text("Pinned finding one"),
-                bsqlite.OwnedVal.text(PR_PLAN_TURN),
+                sql.text(PR_EXPLORATION),
+                sql.text("Pinned finding one"),
+                sql.text(PR_PLAN_TURN),
             ],
         )?
         pr_exec_params(
             path,
             "UPDATE exploration_projects SET exploration_id=?, commit_id=? WHERE project_id=?",
             [
-                bsqlite.OwnedVal.text(PR_EXPLORATION),
-                bsqlite.OwnedVal.text(base1.clone()),
-                bsqlite.OwnedVal.text(PR_PROJECT),
+                sql.text(PR_EXPLORATION),
+                sql.text(base1.clone()),
+                sql.text(PR_PROJECT),
             ],
         )?
 
@@ -382,12 +375,12 @@ test "full proposal create pins evidence and revision replays before revalidatio
             path,
             "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(PR_MISSION),
-                bsqlite.OwnedVal.text(proposal_id.clone()),
-                bsqlite.OwnedVal.Int(2),
-                bsqlite.OwnedVal.text(PR_CONVERSATION),
-                bsqlite.OwnedVal.text("{}"),
-                bsqlite.OwnedVal.text("{}"),
+                sql.text(PR_MISSION),
+                sql.text(proposal_id.clone()),
+                sql.int(2),
+                sql.text(PR_CONVERSATION),
+                sql.text("{}"),
+                sql.text("{}"),
             ],
         )?
         let approved = provide {

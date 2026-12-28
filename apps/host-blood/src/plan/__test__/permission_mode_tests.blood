@@ -25,25 +25,23 @@ CREATE TABLE blood_multi_permission_modes (
 );
 """
 
-priv fn pm_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn pm_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn pm_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn pm_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn pm_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(text) = cell.as_str() else { return "" }
-    text.clone()
+priv fn pm_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? ""
+    }
 }
 
 test "Captain preference defaults, persists across reopen, and leaves Mission and Worker rows alone" {
@@ -65,17 +63,17 @@ test "Captain preference defaults, persists across reopen, and leaves Mission an
 
         // Unrelated Mission and Worker permission rows must not move.
         pm_exec_params(path, "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)", [
-            bsqlite.OwnedVal.text("mission-a"),
-            bsqlite.OwnedVal.text("accept_edits"),
+            sql.text("mission-a"),
+            sql.text("accept_edits"),
         ])?
         pm_exec_params(path, "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)", [
-            bsqlite.OwnedVal.text("build-a"),
-            bsqlite.OwnedVal.text("full_access"),
+            sql.text("build-a"),
+            sql.text("full_access"),
         ])?
         pm_exec_params(path, "INSERT INTO blood_multi_permission_modes(sequence,mission_id,request_id,mode,created_ms) VALUES(1,?,?,?,1)", [
-            bsqlite.OwnedVal.text("mission-a"),
-            bsqlite.OwnedVal.text("request-a"),
-            bsqlite.OwnedVal.text("ask_for_approval"),
+            sql.text("mission-a"),
+            sql.text("request-a"),
+            sql.text("ask_for_approval"),
         ])?
 
         assert permission_preference(path, .Some(.AskForApproval))? is .AskForApproval
@@ -97,8 +95,8 @@ test "Captain preference refuses an undecodable stored mode and preserves a seed
         let path = dir.join("host.sqlite3")?
         pm_exec(path, PERMISSION_SCHEMA)?
         pm_exec_params(path, "INSERT INTO captain_identity(singleton,mission_id,permission_mode) VALUES(1,?,?)", [
-            bsqlite.OwnedVal.text("existing-captain"),
-            bsqlite.OwnedVal.text("full_access"),
+            sql.text("existing-captain"),
+            sql.text("full_access"),
         ])?
         assert permission_preference(path, .None)? is .FullAccess
         assert permission_preference(path, .Some(.AskForApproval))? is .AskForApproval

@@ -118,47 +118,47 @@ CREATE TABLE blood_merge_operations (
 );
 """
 
-priv fn lt_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(LC_FIXTURE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(LIFECYCLE_RESUME_SCHEMA)?
+priv fn lt_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(LC_FIXTURE_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        sql.exec_script(LIFECYCLE_RESUME_SCHEMA)?
+    }
 }
 
-priv fn lt_seed_mission(path: str, multi: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
-         VALUES(?,?,1,?,'{}','{}')",
-        [
-            bsqlite.OwnedVal.text(LC_MISSION),
-            bsqlite.OwnedVal.text("99999999-9999-4999-8999-999999999999"),
-            bsqlite.OwnedVal.text("88888888-8888-4888-8888-888888888888"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
-         VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(LC_MISSION), bsqlite.OwnedVal.text(LC_BUILD)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-         VALUES(?,?,1,'{}','ready')",
-        [bsqlite.OwnedVal.text(LC_BUILD), bsqlite.OwnedVal.text(LC_MISSION)],
-    )?
-    if multi {
-        let _ = db.exec_params(
-            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
-             VALUES(?,?,1,?,'{}',0)",
+priv fn lt_seed_mission(path: str, multi: bool) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+             VALUES(?,?,1,?,'{}','{}')",
             [
-                bsqlite.OwnedVal.text(LC_BUILD),
-                bsqlite.OwnedVal.text(LC_MISSION),
-                bsqlite.OwnedVal.text("aaaaaaaa-1111-4111-8111-111111111111"),
+                sql.text(LC_MISSION),
+                sql.text("99999999-9999-4999-8999-999999999999"),
+                sql.text("88888888-8888-4888-8888-888888888888"),
             ],
         )?
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+             VALUES(?,1,1,?)",
+            [sql.text(LC_MISSION), sql.text(LC_BUILD)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+             VALUES(?,?,1,'{}','ready')",
+            [sql.text(LC_BUILD), sql.text(LC_MISSION)],
+        )?
+        if multi {
+            let _ = sql.exec(
+                "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+                 VALUES(?,?,1,?,'{}',0)",
+                [
+                    sql.text(LC_BUILD),
+                    sql.text(LC_MISSION),
+                    sql.text("aaaaaaaa-1111-4111-8111-111111111111"),
+                ],
+            )?
+        }
     }
 }
 
@@ -168,20 +168,20 @@ priv fn lt_seed_pin(
     project_id: str,
     base: str,
     tip: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
-         VALUES(?,?,?,'refs/heads/main',?,?)",
-        [
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.Int(ordinal),
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(base),
-            bsqlite.OwnedVal.text(tip),
-        ],
-    )?
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+             VALUES(?,?,?,'refs/heads/main',?,?)",
+            [
+                sql.text(LC_BUILD),
+                sql.Val.Int(ordinal),
+                sql.text(project_id),
+                sql.text(base),
+                sql.text(tip),
+            ],
+        )?
+    }
 }
 
 priv fn lt_seed_slice(
@@ -193,38 +193,38 @@ priv fn lt_seed_slice(
     attempt_id: Option<str>,
     base: Option<str>,
     error_code: Option<str>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let attempt = match attempt_id {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.text(value),
+        .None => sql.Val.Null,
     }
     let base_value = match base {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.text(value),
+        .None => sql.Val.Null,
     }
     let error_value = match error_code {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.text(value),
+        .None => sql.Val.Null,
     }
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_slices(
-            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
-         VALUES(?,?,?,?,?,'[]','[]',?,?,?,?,NULL,NULL,0,0)",
-        [
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.Int(ordinal),
-            bsqlite.OwnedVal.text(slice_id),
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(slice_id),
-            bsqlite.OwnedVal.text(state),
-            attempt,
-            base_value,
-            error_value,
-        ],
-    )?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_slices(
+                build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+             VALUES(?,?,?,?,?,'[]','[]',?,?,?,?,NULL,NULL,0,0)",
+            [
+                sql.text(LC_BUILD),
+                sql.Val.Int(ordinal),
+                sql.text(slice_id),
+                sql.text(project_id),
+                sql.text(slice_id),
+                sql.text(state),
+                attempt,
+                base_value,
+                error_value,
+            ],
+        )?
+    }
 }
 
 priv fn lt_seed_attempt(
@@ -232,24 +232,24 @@ priv fn lt_seed_attempt(
     attempt_id: str,
     slice_id: str,
     state: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let ended = match state {
-        "active" => bsqlite.OwnedVal.Null,
-        _ => bsqlite.OwnedVal.Int(10),
+        "active" => sql.Val.Null,
+        _ => sql.Val.Int(10),
     }
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
-         VALUES(?,?,?,?,0,?)",
-        [
-            bsqlite.OwnedVal.text(attempt_id),
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text(slice_id),
-            bsqlite.OwnedVal.text(state),
-            ended,
-        ],
-    )?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+             VALUES(?,?,?,?,0,?)",
+            [
+                sql.text(attempt_id),
+                sql.text(LC_BUILD),
+                sql.text(slice_id),
+                sql.text(state),
+                ended,
+            ],
+        )?
+    }
 }
 
 priv fn lt_seed_control(
@@ -258,54 +258,46 @@ priv fn lt_seed_control(
     slice_id: str,
     intent: Option<str>,
     generation: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let intent_value = match intent {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.text(value),
+        .None => sql.Val.Null,
     }
-    let _ = db.exec_params(
-        "INSERT INTO blood_multi_worker_control(
-            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
-         VALUES(?,?,?,?,?,?,0,0)",
-        [
-            bsqlite.OwnedVal.text(attempt_id),
-            bsqlite.OwnedVal.text(LC_BUILD),
-            bsqlite.OwnedVal.text(slice_id),
-            bsqlite.OwnedVal.text(LC_MISSION),
-            intent_value,
-            bsqlite.OwnedVal.Int(generation),
-        ],
-    )?
-}
-
-priv fn lt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn lt_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,?,?,0,0)",
+            [
+                sql.text(attempt_id),
+                sql.text(LC_BUILD),
+                sql.text(slice_id),
+                sql.text(LC_MISSION),
+                intent_value,
+                sql.Val.Int(generation),
+            ],
+        )?
     }
 }
 
-priv fn lt_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn lt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
+}
+
+priv fn lt_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value
+    }
+}
+
+priv fn lt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
 test "Resume All resumes host-interrupted claims only and replays exactly" {

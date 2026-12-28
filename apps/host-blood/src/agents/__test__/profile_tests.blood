@@ -112,24 +112,23 @@ priv layer FakeCatalog: Catalog {
     }
 }
 
-priv fn p_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(P_SCHEMA)?
+priv fn p_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(P_SCHEMA)?
+    }
 }
 
-priv fn p_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn p_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn p_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn p_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+        value ?? -1i64
+    }
 }
 
 priv fn p_selection(agent_id: str, model: Option<str>) -> Configuration {
@@ -250,16 +249,16 @@ test "profile replay checks receipts before validation and preserves existing ro
         // still replays its stored profile: receipt check precedes validation.
         let invalid = p_request(P_REQ_BAD, "", "missing-agent", .Some("never-known"))
         let payload = std.json.encode(invalid.clone())
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params(
-            "INSERT INTO agents_operations(request_id, action, payload, profile_id) VALUES (?, 'profile', ?, ?)",
-            [
-                bsqlite.OwnedVal.text(P_REQ_BAD),
-                bsqlite.OwnedVal.text(payload),
-                bsqlite.OwnedVal.text(saved_id.clone()),
-            ],
-        )?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "INSERT INTO agents_operations(request_id, action, payload, profile_id) VALUES (?, 'profile', ?, ?)",
+                [
+                    sql.text(P_REQ_BAD),
+                    sql.text(payload),
+                    sql.text(saved_id.clone()),
+                ],
+            )?
+        }
 
         let replayed = provide { FakeCatalog, Profiles.Sqlite(path) } {
             Profiles.create(invalid)?
@@ -272,15 +271,15 @@ test "profile replay checks receipts before validation and preserves existing ro
         // unchanged; creation order follows sequence.
         let rust_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
         let rust_config = "{\"agent_id\":\"codex\",\"model\":\"codex-default\",\"options\":{\"a\":\"1\",\"b\":\"2\"}}"
-        let db2 = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db2)
-        let _ = db2.exec_params(
-            "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, 'Rust Row', ?)",
-            [
-                bsqlite.OwnedVal.text(rust_id),
-                bsqlite.OwnedVal.text(rust_config),
-            ],
-        )?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, 'Rust Row', ?)",
+                [
+                    sql.text(rust_id),
+                    sql.text(rust_config),
+                ],
+            )?
+        }
 
         let listed = provide { FakeCatalog, Profiles.Sqlite(path) } {
             Profiles.list()?
@@ -375,9 +374,9 @@ test "profile limit and custom-model support" {
 
         // A stored custom list on a provider outside the supported set must
         // not make an unadvertised model valid for creation.
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("INSERT INTO agent_model_preferences(agent_id, document) VALUES ('closed', '{\"revision\":1,\"hidden\":[],\"favorites\":[],\"order\":[],\"custom\":[\"secret-model\"]}')")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("INSERT INTO agent_model_preferences(agent_id, document) VALUES ('closed', '{\"revision\":1,\"hidden\":[],\"favorites\":[],\"order\":[],\"custom\":[\"secret-model\"]}')", [])?
+        }
         let closed = false
         try {
             let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
@@ -389,19 +388,19 @@ test "profile limit and custom-model support" {
         }
         assert closed
 
-        let db2 = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db2)
-        for index in 1..128 {
-            let id = "cccccccc-cccc-4ccc-8ccc-${index}"
-            let raw = std.json.encode(Configuration { agent_id: "vibe" })
-            let _ = db2.exec_params(
-                "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(id),
-                    bsqlite.OwnedVal.text("Seed ${index}"),
-                    bsqlite.OwnedVal.text(raw),
-                ],
-            )?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            for index in 1..128 {
+                let id = "cccccccc-cccc-4ccc-8ccc-${index}"
+                let raw = std.json.encode(Configuration { agent_id: "vibe" })
+                let _ = sql.exec(
+                    "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, ?, ?)",
+                    [
+                        sql.text(id),
+                        sql.text("Seed ${index}"),
+                        sql.text(raw),
+                    ],
+                )?
+            }
         }
 
         let limited = false
@@ -571,9 +570,9 @@ test "model preferences revision, order, stale writes and bounded ids" {
         assert pi_dash
 
         // Existing Rust revision at the u32 ceiling cannot advance.
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("INSERT INTO agent_model_preferences(agent_id, document) VALUES ('codex', '{\"revision\":4294967295,\"hidden\":[\"old\"],\"favorites\":[],\"order\":[\"codex-default\"],\"custom\":[]}')")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("INSERT INTO agent_model_preferences(agent_id, document) VALUES ('codex', '{\"revision\":4294967295,\"hidden\":[\"old\"],\"favorites\":[],\"order\":[\"codex-default\"],\"custom\":[]}')", [])?
+        }
         let ceiling_read = provide { FakeCatalog, Profiles.Sqlite(path) } {
             Profiles.model_preferences("codex")?
         }
@@ -610,13 +609,13 @@ test "provider discovery honors disabled providers and saved model preferences" 
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         p_fixture(path)?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("""
-            CREATE TABLE agents_disabled(agent_id TEXT PRIMARY KEY);
-            INSERT INTO agent_model_preferences VALUES
-                ('vibe','{"revision":1,"hidden":["vibe-default"],"custom":["configured-model"]}');
-        """)?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("""
+                CREATE TABLE agents_disabled(agent_id TEXT PRIMARY KEY);
+                INSERT INTO agent_model_preferences VALUES
+                    ('vibe','{"revision":1,"hidden":["vibe-default"],"custom":["configured-model"]}');
+            """)?
+        }
         let visible = provider_list_tool(path, "{}")
         assert visible.ok && visible.result_json.contains("configured-model")
         assert !visible.result_json.contains("vibe-default")
@@ -624,7 +623,9 @@ test "provider discovery honors disabled providers and saved model preferences" 
         assert !provider_list_tool(path, r#"{"offset":null}"#).ok
         let at_end = provider_list_tool(path, r#"{"offset":18446744073709551615}"#)
         assert at_end.ok && !at_end.result_json.contains("configured-model")
-        let _ = db.exec("INSERT INTO agents_disabled VALUES('vibe')")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("INSERT INTO agents_disabled VALUES('vibe')", [])?
+        }
         let disabled = provider_list_tool(path, "{}")
         assert disabled.ok && !disabled.result_json.contains("configured-model")
         assert !disabled.result_json.contains(r#""id":"vibe""#)

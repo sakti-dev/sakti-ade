@@ -122,16 +122,17 @@ priv layer ArMismatchVerifier: AssessmentRecoveryVerifier {
     }
 }
 
-priv layer ArMutatingVerifier(path: str, sql: str): AssessmentRecoveryVerifier needs {
-    std.sys.Fs,
+priv layer ArMutatingVerifier(path: str, query: str): AssessmentRecoveryVerifier needs {
+    std.sys.Fs, std.sys.Clock,
 } {
     fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
-        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => return .None }
-        defer bsqlite.Database.close(move db)
-        match try { db.exec(sql.clone())? } {
-            .Ok(_) => (),
-            .Err(_) => (),
-        }
+        let opened = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                let _ = sql.exec_script(query.clone()) catch { _ => () }
+                true
+            }
+        } catch { _ => return .None }
+        let _ = opened
         let .Some(witness) = candidate.witness_json.clone() else { return .None }
         .Some(AssessmentWitnessProof {
             witness_json: witness,
@@ -144,63 +145,76 @@ priv layer ArMutatingVerifier(path: str, sql: str): AssessmentRecoveryVerifier n
     }
 }
 
-priv fn ar_t_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ar_t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
 priv fn ar_t_exec_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, query: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(query, params)?
+    }
 }
 
 priv fn ar_t_rows(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    db.query_params(sql, params)?
+    path: str, query: str, params: [sql.Val],
+) -> sql.Rows needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, query, params, 0u64)? {
+            sql.BatchOut.Rows { rows } => rows,
+            _ => fail sql.Error.Usage,
+        }
+    }
 }
 
 priv fn ar_t_text(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = ar_t_rows(path, sql, params)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    path: str, query: str, params: [sql.Val],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rows = ar_t_rows(path, query, params)?
+    let .Some(record) = rows.items.get_view(0u64) else { return .None }
+    let .Some(view_cell) = record.vals.get_view(0u64) else { return .None }
+    let cell: sql.Val = view_cell.to_owned()
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+    .Some(text.to_owned())
 }
 
 priv fn ar_t_int(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = ar_t_rows(path, sql, params)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -999999i64 }
+    path: str, query: str, params: [sql.Val],
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rows = ar_t_rows(path, query, params)?
+    let .Some(record) = rows.items.get_view(0u64) else { return -999999i64 }
+    let .Some(view_cell) = record.vals.get_view(0u64) else { return -999999i64 }
+    let cell: sql.Val = view_cell.to_owned()
     cell.as_i64() ?? -999999i64
 }
 
-priv fn ar_t_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ar_t_schema(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_exec(path, ART_SCHEMA)?
 }
 
 priv fn ar_t_insert_session(
     path: str, session: str, parent: str, kind: str, active: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_exec_params(
         path,
         "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
          VALUES(?1,?2,?3,'mission-1','seal',?4,'1:1',?5)",
         [
-            bsqlite.OwnedVal.text(session),
-            bsqlite.OwnedVal.text(parent),
-            bsqlite.OwnedVal.text(kind),
-            bsqlite.OwnedVal.text(ART_SELECTION.clone()),
-            bsqlite.OwnedVal.text(active),
+            sql.text(session),
+            sql.text(parent),
+            sql.text(kind),
+            sql.text(ART_SELECTION.clone()),
+            sql.text(active),
         ],
     )?
 }
@@ -214,36 +228,42 @@ priv fn ar_t_insert_attempt(
     witness: Option<str>,
     partial: str,
     submission: Option<str>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     let previous_bind = match previous.clone() {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(text) => sql.text(text),
+        .None => sql.Val.Null,
     }
     let witness_bind = match witness.clone() {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(text) => sql.text(text),
+        .None => sql.Val.Null,
     }
     let submission_bind = match submission.clone() {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(text) => sql.text(text),
+        .None => sql.Val.Null,
     }
     ar_t_exec_params(
         path,
         "INSERT INTO assessment_attempts(id,session,previous,state,witness,partial,submission)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         [
-            bsqlite.OwnedVal.text(attempt),
-            bsqlite.OwnedVal.text(session),
+            sql.text(attempt),
+            sql.text(session),
             previous_bind,
-            bsqlite.OwnedVal.text(state),
+            sql.text(state),
             witness_bind,
-            bsqlite.OwnedVal.text(partial),
+            sql.text(partial),
             submission_bind,
         ],
     )?
 }
 
-priv fn ar_t_seed_default(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ar_t_seed_default(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_schema(path.clone())?
     ar_t_insert_session(
         path.clone(), ART_SESSION.clone(), ART_PARENT.clone(), "worker".clone(), ART_ATTEMPT.clone(),
@@ -262,14 +282,17 @@ priv fn ar_t_seed_default(path: str) needs { std.sys.Fs } fails { bsqlite.Error 
 
 priv fn ar_t_insert_request(
     path: str, request_id: str, attempt_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     let targets = "[{\"scope\":\"assessment\",\"mission_id\":\"${ART_SESSION}\",\"attempt_id\":\"${attempt_id}\"}]"
     ar_t_exec_params(
         path,
         "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(targets),
+            sql.text(request_id),
+            sql.text(targets),
         ],
     )?
 }
@@ -282,7 +305,10 @@ priv fn ar_t_request(request_id: str, attempt_id: str) -> AssessmentRecoveryRequ
     }
 }
 
-priv fn ar_t_count_attempts(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ar_t_count_attempts(path: str) -> i64 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_int(
         path,
         "SELECT count(*) FROM assessment_attempts",
@@ -290,7 +316,10 @@ priv fn ar_t_count_attempts(path: str) -> i64 needs { std.sys.Fs } fails { bsqli
     )?
 }
 
-priv fn ar_t_count_results(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ar_t_count_results(path: str) -> i64 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_int(
         path,
         "SELECT count(*) FROM workspace_recovery_results",
@@ -300,26 +329,32 @@ priv fn ar_t_count_results(path: str) -> i64 needs { std.sys.Fs } fails { bsqlit
 
 priv fn ar_t_receipt_outcome(
     path: str, request_id: str,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_text(
         path,
         "SELECT outcome FROM workspace_recovery_results WHERE request_id=?1 AND mission_id=?2",
         [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(ART_SESSION.clone()),
+            sql.text(request_id),
+            sql.text(ART_SESSION.clone()),
         ],
     )?
 }
 
 priv fn ar_t_receipt_reason(
     path: str, request_id: str,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     ar_t_text(
         path,
         "SELECT reason FROM workspace_recovery_results WHERE request_id=?1 AND mission_id=?2",
         [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(ART_SESSION.clone()),
+            sql.text(request_id),
+            sql.text(ART_SESSION.clone()),
         ],
     )?
 }
@@ -490,17 +525,17 @@ test "assessment recovery reserves one successor and replays the durable receipt
         assert ar_t_text(
             path.clone(),
             "SELECT previous FROM assessment_attempts WHERE id=?",
-            [bsqlite.OwnedVal.text(next_id.clone())],
+            [sql.text(next_id.clone())],
         )? == .Some(ART_ATTEMPT.clone())
         assert ar_t_text(
             path.clone(),
             "SELECT state FROM assessment_attempts WHERE id=?",
-            [bsqlite.OwnedVal.text(next_id.clone())],
+            [sql.text(next_id.clone())],
         )? == .Some("reserved".clone())
         assert ar_t_text(
             path.clone(),
             "SELECT witness FROM assessment_attempts WHERE id=?",
-            [bsqlite.OwnedVal.text(next_id.clone())],
+            [sql.text(next_id.clone())],
         )? == .Some(ART_WITNESS.clone())
         assert ar_t_text(
             path.clone(),
@@ -617,7 +652,7 @@ test "assessment recovery fences one successor and marks superseded attempts sta
         ar_t_exec_params(
             path.clone(),
             "UPDATE assessment_attempts SET state='interrupted' WHERE id=?",
-            [bsqlite.OwnedVal.text(next_id.clone())],
+            [sql.text(next_id.clone())],
         )?
         ar_t_insert_request(path.clone(), ART_REQUEST_D.clone(), next_id.clone())?
         let exhausted = resume_assessment_recovery(

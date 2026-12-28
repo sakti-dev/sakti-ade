@@ -63,6 +63,18 @@ priv fn ir_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sy
     } catch { _ => fail .Store }
 }
 
+priv fn ir_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
+}
+
+priv fn ir_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
+}
+
 test "drive_initial_verify dispatches Vibe review, short-circuits failed checks, queues rework, and recovers restarts" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live,
@@ -120,9 +132,7 @@ test "drive_initial_verify dispatches Vibe review, short-circuits failed checks,
         {"configuration":{"agent_id":"mistral-vibe","model":"verify-model","options":{}}}
         """
 
-        let db = bsqlite.Database.open_rw(db_path.clone())?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("""
+        ir_exec(db_path.clone(), """
             CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY,spec_revision INTEGER,approved_revision INTEGER,build_id TEXT);
             CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY,selection_json TEXT);
             CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,specification TEXT);
@@ -145,10 +155,10 @@ test "drive_initial_verify dispatches Vibe review, short-circuits failed checks,
             INSERT INTO verify_inputs VALUES('${review}','seal-1');
             INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES('${run_pass}','${review}','review','queued');
         """)?
-        let _ = db.exec_params("UPDATE mission_approvals SET selection_json=?1", [bsqlite.OwnedVal.text(selection_json)])?
-        let _ = db.exec_params("UPDATE build_authorizations SET specification=?1", [bsqlite.OwnedVal.text(spec_pass)])?
-        let _ = db.exec_params("UPDATE build_members SET location=?1", [bsqlite.OwnedVal.text(location_json)])?
-        let _ = db.exec_params("UPDATE lifecycle_reviews SET input_json=?1", [bsqlite.OwnedVal.text(input_json)])?
+        ir_exec_params(db_path.clone(), "UPDATE mission_approvals SET selection_json=?1", [sql.text(selection_json)])?
+        ir_exec_params(db_path.clone(), "UPDATE build_authorizations SET specification=?1", [sql.text(spec_pass)])?
+        ir_exec_params(db_path.clone(), "UPDATE build_members SET location=?1", [sql.text(location_json)])?
+        ir_exec_params(db_path.clone(), "UPDATE lifecycle_reviews SET input_json=?1", [sql.text(input_json)])?
 
         // 1. Check passes -> dispatches Vibe adapter -> writes verdict + in_review.
         let passed_reply = "{\"verdict\":\"passed\",\"summary\":\"Looks good\"}"
@@ -170,9 +180,9 @@ test "drive_initial_verify dispatches Vibe review, short-circuits failed checks,
         let bad_input = """
         {"review_id":"${review}","build":{"mission_id":"${mission}","build_id":"${build}","spec_revision":1},"round":1,"projects":[{"project_id":"${project}","target_branch":"refs/heads/main","target_commit":"${base}","mission_commit":"${bad_commit}"}]}
         """
-        let _ = db.exec("UPDATE lifecycle_state SET phase='verify',blocker=NULL,version=2 WHERE build_id='${build}'")?
-        let _ = db.exec_params("UPDATE lifecycle_reviews SET verdict_json=NULL,input_json=?1 WHERE review_id='${review}'", [bsqlite.OwnedVal.text(bad_input)])?
-        let _ = db.exec("INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES('${run_fail}','${review}','review','queued')")?
+        ir_exec(db_path.clone(), "UPDATE lifecycle_state SET phase='verify',blocker=NULL,version=2 WHERE build_id='${build}'")?
+        ir_exec_params(db_path.clone(), "UPDATE lifecycle_reviews SET verdict_json=NULL,input_json=?1 WHERE review_id='${review}'", [sql.text(bad_input)])?
+        ir_exec(db_path.clone(), "INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES('${run_fail}','${review}','review','queued')")?
         // Adapter would fail if started because reply is invalid JSON.
         provide { IrFakeAdapter("NOT_JSON") } {
             assert drive_initial_verify(db_path.clone()) == 1i32
@@ -185,7 +195,7 @@ test "drive_initial_verify dispatches Vibe review, short-circuits failed checks,
         assert ir_text(db_path.clone(), "SELECT receipt_json FROM verify_check_receipts WHERE run_id='${run_fail}'")?.unwrap_or("").contains("\"exit_code\":1")
 
         // 3. Recovery interrupts queued/running initial Vibe reviews, leaves native untouched.
-        let _ = db.exec("""
+        ir_exec(db_path.clone(), """
             INSERT INTO verify_runs(run_id,review_id,kind,state,partial_text) VALUES
               ('${run_q}','${review}','review','queued',''),
               ('${run_r}','${review}','review','running','partial'),

@@ -383,22 +383,22 @@ priv fn ow_saved(review: host_blood.projects.onboarding.DraftReview, confirmed: 
     }
 }
 
-priv fn ow_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(OW_HOST_SCHEMA)?
-    let _ = db.exec(host_blood.projects.onboarding.ONBOARDING_SQLITE_SCHEMA)?
+priv fn ow_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(OW_HOST_SCHEMA)?
+    let _ = sql.exec_script(host_blood.projects.onboarding.ONBOARDING_SQLITE_SCHEMA)?
+    }
 }
 
-priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(project_id),
-        bsqlite.OwnedVal.text(name),
-        bsqlite.OwnedVal.text("$name-root"),
-        bsqlite.OwnedVal.text("$name-root/.git"),
+priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+        sql.text(project_id),
+        sql.text(name),
+        sql.text("$name-root"),
+        sql.text("$name-root/.git"),
     ])?
+    }
 }
 
 priv fn ow_seed_turn(path: str, mission_id: str, attempt_id: str, kind: host_blood.projects.onboarding.TurnKind, text: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.projects.onboarding.Error } {
@@ -516,11 +516,10 @@ test "Onboarding foreground Explore is scoped to the active draft and replays it
         std.sys.write_text(tmp.join("README.md")?, "onboarding draft")?
         ow_create_fixture(path)?
         ow_seed_project(path, OW_PROJECT, "Setup")?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let schemas = LB_SCHEMA.split("CREATE TABLE subagent_runs")
-        let _ = db.exec("CREATE TABLE subagent_runs${schemas[1]}")?
-        let _ = db.exec("""
+        let _ = sql.exec_script("CREATE TABLE subagent_runs${schemas[1]}")?
+        let _ = sql.exec_script("""
             CREATE TABLE codemode_runs (script_id TEXT PRIMARY KEY, scope TEXT, conversation_id TEXT,
                 turn_id TEXT, ordinal INTEGER, code TEXT, line_count INTEGER, status TEXT, console_output TEXT,
                 return_preview TEXT, error_message TEXT, error_line INTEGER, paused_line INTEGER,
@@ -587,6 +586,7 @@ test "Onboarding foreground Explore is scoped to the active draft and replays it
                 assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call).ok
             }
         }
+    }
     }
 }
 

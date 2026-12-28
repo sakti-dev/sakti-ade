@@ -4,14 +4,14 @@ priv const WF_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const WF_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const WF_SKILL: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
-priv fn wf_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("CREATE TABLE blood_skill_registry (skill_id TEXT PRIMARY KEY NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1))) STRICT; CREATE TABLE blood_skill_versions (skill_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 1), name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128), description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024), markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768), roles_json TEXT NOT NULL CHECK(json_valid(roles_json)), project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)), PRIMARY KEY(skill_id, revision), FOREIGN KEY(skill_id) REFERENCES blood_skill_registry(skill_id)) STRICT;")?
-    let _ = db.exec(SKILL_WORKFLOW_SQLITE_SCHEMA)?
-    let _ = db.exec("CREATE TABLE project_onboarding (project_id TEXT PRIMARY KEY, document TEXT NOT NULL);")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS blood_skill_files (skill_id TEXT NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), path TEXT NOT NULL CHECK(length(CAST(path AS BLOB)) BETWEEN 1 AND 512), content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 12582912), PRIMARY KEY(skill_id, revision, path), FOREIGN KEY(skill_id, revision) REFERENCES blood_skill_versions(skill_id, revision)) STRICT;")?
-    let _ = db.exec(SKILL_DELIVERY_SQLITE_SCHEMA)?
+priv fn wf_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script("CREATE TABLE blood_skill_registry (skill_id TEXT PRIMARY KEY NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1))) STRICT; CREATE TABLE blood_skill_versions (skill_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 1), name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128), description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024), markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768), roles_json TEXT NOT NULL CHECK(json_valid(roles_json)), project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)), PRIMARY KEY(skill_id, revision), FOREIGN KEY(skill_id) REFERENCES blood_skill_registry(skill_id)) STRICT;")?
+        sql.exec_script(SKILL_WORKFLOW_SQLITE_SCHEMA)?
+        sql.exec_script("CREATE TABLE project_onboarding (project_id TEXT PRIMARY KEY, document TEXT NOT NULL);")?
+        sql.exec_script("CREATE TABLE IF NOT EXISTS blood_skill_files (skill_id TEXT NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), path TEXT NOT NULL CHECK(length(CAST(path AS BLOB)) BETWEEN 1 AND 512), content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 12582912), PRIMARY KEY(skill_id, revision, path), FOREIGN KEY(skill_id, revision) REFERENCES blood_skill_versions(skill_id, revision)) STRICT;")?
+        sql.exec_script(SKILL_DELIVERY_SQLITE_SCHEMA)?
+    }
 }
 
 priv fn wf_seed_skill(
@@ -21,30 +21,30 @@ priv fn wf_seed_skill(
     name: str,
     markdown: str,
     enabled: bool,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_skill_registry(skill_id,revision,enabled) VALUES(?,?,?)
-         ON CONFLICT(skill_id) DO UPDATE SET revision=excluded.revision, enabled=excluded.enabled",
-        [
-            bsqlite.OwnedVal.text(skill_id.clone()),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-            bsqlite.OwnedVal.Int(if enabled { 1 } else { 0 }),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT OR REPLACE INTO blood_skill_versions(
-            skill_id,revision,name,description,markdown,roles_json,project_ids_json)
-         VALUES(?,?,?,?,?,'[]','[]')",
-        [
-            bsqlite.OwnedVal.text(skill_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-            bsqlite.OwnedVal.text(name),
-            bsqlite.OwnedVal.text("Fixture description"),
-            bsqlite.OwnedVal.text(markdown),
-        ],
-    )?
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_skill_registry(skill_id,revision,enabled) VALUES(?,?,?)
+             ON CONFLICT(skill_id) DO UPDATE SET revision=excluded.revision, enabled=excluded.enabled",
+            [
+                sql.text(skill_id.clone()),
+                sql.Val.Int(revision.to_i64()),
+                sql.Val.Int(if enabled { 1 } else { 0 }),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO blood_skill_versions(
+                skill_id,revision,name,description,markdown,roles_json,project_ids_json)
+             VALUES(?,?,?,?,?,'[]','[]')",
+            [
+                sql.text(skill_id),
+                sql.Val.Int(revision.to_i64()),
+                sql.text(name),
+                sql.text("Fixture description"),
+                sql.text(markdown),
+            ],
+        )?
+    }
 }
 
 priv fn wf_groups(
@@ -145,12 +145,12 @@ test "workflow: unapproved or stale revisions fail explicitly" {
             wf_groups([], [], ["same-skill"], []),
         )?
         // Remove the frozen revision behind the approval; reads fail explicitly.
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params(
-            "DELETE FROM blood_skill_versions WHERE skill_id=? AND revision=1",
-            [bsqlite.OwnedVal.text(WF_SKILL)],
-        )?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "DELETE FROM blood_skill_versions WHERE skill_id=? AND revision=1",
+                [sql.text(WF_SKILL)],
+            )?
+        }
         let missing = try {
             let _ = required_instructions(path, .Worker, [WF_PROJECT_A])?
             false
@@ -182,31 +182,27 @@ test "workflow: Rust document approval adopts stable IDs and keeps the document"
         wf_fixture(path)?
         wf_seed_skill(path, WF_SKILL, 3u64, "same-skill", "legacy body", true)?
         let rust_doc = "{\"permission_mode\":\"full_access\",\"state\":\"ready\",\"workflow\":[[],[],[{\"id\":\"${WF_SKILL}\",\"name\":\"same-skill\"}],[]]}"
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params(
-            "INSERT INTO project_onboarding(project_id,document) VALUES(?,?)",
-            [bsqlite.OwnedVal.text(WF_PROJECT_A), bsqlite.OwnedVal.text(rust_doc.clone())],
-        )?
-        let pins = approved_pins(path, WF_PROJECT_A, .Worker)?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "INSERT INTO project_onboarding(project_id,document) VALUES(?,?)",
+                [sql.text(WF_PROJECT_A), sql.text(rust_doc.clone())],
+            )?
+        }
+        let pins = approved_pins(path.clone(), WF_PROJECT_A, .Worker)?
         assert pins.len() == 1u64
         assert pins[0].skill_id == WF_SKILL
         assert pins[0].revision == 3u64
-        let instructions = required_instructions(path, .Worker, [WF_PROJECT_A])?
+        let instructions = required_instructions(path.clone(), .Worker, [WF_PROJECT_A])?
         assert instructions[0].instructions == "legacy body"
         // Adoption writes only the new tables; the Rust document stays byte-identical.
-        let check = bsqlite.Database.open(path)?
-        defer bsqlite.Database.close(move check)
-        let rows = check.query_params(
-            "SELECT document FROM project_onboarding WHERE project_id=?",
-            [bsqlite.OwnedVal.text(WF_PROJECT_A)],
-        )?
-        let .Some(cell) = rows.cell(0, 0) else { assert false; return }
-        let saved = match cell.as_str() {
-            .Some(value) => value.clone(),
-            .None => "".clone(),
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let value: Option<str> = sql.scalar_opt<str>(
+                "SELECT document FROM project_onboarding WHERE project_id=?",
+                [sql.text(WF_PROJECT_A)],
+            )?
+            let saved = value ?? "".clone()
+            assert saved == rust_doc
         }
-        assert saved == rust_doc
     }
 }
 
@@ -216,19 +212,19 @@ priv fn wf_seed_file(
     revision: u64,
     file_path: str,
     content: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT OR REPLACE INTO blood_skill_files(skill_id,revision,path,content)
-         VALUES(?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(skill_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-            bsqlite.OwnedVal.text(file_path),
-            bsqlite.OwnedVal.text(content),
-        ],
-    )?
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO blood_skill_files(skill_id,revision,path,content)
+             VALUES(?,?,?,?)",
+            [
+                sql.text(skill_id),
+                sql.Val.Int(revision.to_i64()),
+                sql.text(file_path),
+                sql.text(content),
+            ],
+        )?
+    }
 }
 
 priv fn wf_seed_scope(
@@ -237,19 +233,19 @@ priv fn wf_seed_scope(
     revision: u64,
     roles_json: str,
     project_ids_json: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE blood_skill_versions SET roles_json=?, project_ids_json=?
-         WHERE skill_id=? AND revision=?",
-        [
-            bsqlite.OwnedVal.text(roles_json),
-            bsqlite.OwnedVal.text(project_ids_json),
-            bsqlite.OwnedVal.text(skill_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-        ],
-    )?
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "UPDATE blood_skill_versions SET roles_json=?, project_ids_json=?
+             WHERE skill_id=? AND revision=?",
+            [
+                sql.text(roles_json),
+                sql.text(project_ids_json),
+                sql.text(skill_id),
+                sql.Val.Int(revision.to_i64()),
+            ],
+        )?
+    }
 }
 
 priv layer WfAuthority(binding: host_blood.toolkits.codemode.ToolkitBinding): host_blood.toolkits.codemode.ToolkitAuthority {
@@ -386,12 +382,12 @@ test "workflow: frozen skill files follow Project pins across updates and restar
         wf_seed_file(path, WF_SKILL, 3u64, "references/notes.md", "notes three")?
         wf_seed_skill(path, other_skill.clone(), 1u64, "unrelated-skill", "unrelated v1", true)?
         wf_seed_file(path, WF_SKILL, 1u64, "references/extra.md", "extra one")?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params(
-            "DELETE FROM blood_skill_files WHERE skill_id=? AND revision=1 AND path='references/extra.md'",
-            [bsqlite.OwnedVal.text(WF_SKILL.clone())],
-        )?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "DELETE FROM blood_skill_files WHERE skill_id=? AND revision=1 AND path='references/extra.md'",
+                [sql.text(WF_SKILL.clone())],
+            )?
+        }
         let stale_file = provide { Registry.Sqlite(path) } {
             try {
                 let _ = read_workflow_skill_file(

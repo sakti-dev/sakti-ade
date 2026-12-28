@@ -335,10 +335,10 @@ priv fn mt_scope(mission_id: str, attempt_id: str) -> host_blood.toolkits.codemo
     }
 }
 
-priv fn mt_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCRIPT_RUN_SQLITE_SCHEMA)?
+priv fn mt_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(SCRIPT_RUN_SQLITE_SCHEMA)?
+    }
 }
 
 priv fn mt_invoke(

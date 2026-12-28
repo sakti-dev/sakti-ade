@@ -233,29 +233,25 @@ priv fn art_text(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) catch { _ => "".clone() }
 }
 
-priv fn art_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn art_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
+priv fn art_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn art_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
-    let .Some(value) = cell.as_i64() else { return 1u64 }
+priv fn art_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
+}
+
+priv fn art_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+    }
+    let .Some(value) = value else { return 0u64 }
     if value < 0i64 { return 0u64 }
     value.to_u64()
 }
@@ -284,7 +280,7 @@ priv fn art_worker_assignment(path: str) -> Option<host_blood.workers.WorkerAsse
 
 priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
     std.sys.Fs, std.os.Libc, std.sys.Clock,
-} fails { std.sys.IoError, bsqlite.Error } {
+} fails { std.sys.IoError, sql.Error } {
     let helper = art_install_helper(
         dir.clone(), "art-worker-helper".clone(),
         "assessment.submit_worker_recovery_advice".clone(), AR_W_ADVICE.clone(),
@@ -293,11 +289,10 @@ priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let root = std.path.resolve(root) ?? root.clone()
     let path = std.path.join(root.clone(), "host.sqlite3")
-    let db1 = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db1)
-    let _ = db1.exec(AR_ASSESSMENT_SCHEMA)?
-    let _ = db1.exec(AR_WORKER_SCHEMA)?
-    let _ = db1.exec("CREATE TABLE conversation_context_inputs (
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(AR_ASSESSMENT_SCHEMA)?
+    let _ = sql.exec_script(AR_WORKER_SCHEMA)?
+    let _ = sql.exec_script("CREATE TABLE conversation_context_inputs (
         ordinal INTEGER PRIMARY KEY, operation_id TEXT, purpose TEXT,
         captured_ms INTEGER, selection TEXT, input TEXT
     );
@@ -311,7 +306,7 @@ priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
     let project = "{\"project_id\":\"${AR_W_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${AR_W_BASE}\"}"
     let location = "{\"root\":\"/tmp/art-project\",\"common\":\"/tmp/art-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
     let graph = "{\"slices\":[{\"id\":\"slice-1\",\"project_id\":\"${AR_W_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]}]}"
-    let _ = db1.exec("
+    let _ = sql.exec_script("
 INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${AR_W_PROJECT}','Project','/tmp/art-project','/tmp/art-project/.git');
 INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${AR_W_MISSION}','${AR_W_PROPOSAL}',1,'conversation-1','${brief}','${AR_W_SELECTION}');
 INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${AR_W_MISSION}',0,'${AR_W_PROJECT}','${project}');
@@ -338,34 +333,33 @@ INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_ve
     std.sys.Fs.create_dir_mode(cwd.clone(), 0o700)?
     let stat = std.sys.Fs.lstat(cwd.clone())?
     let cwd_identity = "${stat.dev}:${stat.inode}"
-    let db2 = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db2)
-    let _ = db2.exec_params(
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+    let _ = sql.exec(
         "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
          VALUES(?1,?2,'worker',?3,?4,?5,?6,?7)",
         [
-            bsqlite.OwnedVal.text(AR_W_SESSION.clone()),
-            bsqlite.OwnedVal.text(AR_W_NOTICE.clone()),
-            bsqlite.OwnedVal.text(AR_W_MISSION.clone()),
-            bsqlite.OwnedVal.text(seal.clone()),
-            bsqlite.OwnedVal.text(selection_json.clone()),
-            bsqlite.OwnedVal.text(cwd_identity.clone()),
-            bsqlite.OwnedVal.text(AR_W_SESSION_ATTEMPT.clone()),
+            sql.text(AR_W_SESSION.clone()),
+            sql.text(AR_W_NOTICE.clone()),
+            sql.text(AR_W_MISSION.clone()),
+            sql.text(seal.clone()),
+            sql.text(selection_json.clone()),
+            sql.text(cwd_identity.clone()),
+            sql.text(AR_W_SESSION_ATTEMPT.clone()),
         ],
     )?
-    let _ = db2.exec_params(
+    let _ = sql.exec(
         "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,NULL,'interrupted')",
         [
-            bsqlite.OwnedVal.text(AR_W_PRIOR.clone()),
-            bsqlite.OwnedVal.text(AR_W_SESSION.clone()),
+            sql.text(AR_W_PRIOR.clone()),
+            sql.text(AR_W_SESSION.clone()),
         ],
     )?
-    let _ = db2.exec_params(
+    let _ = sql.exec(
         "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,?3,'reserved')",
         [
-            bsqlite.OwnedVal.text(AR_W_SESSION_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(AR_W_SESSION.clone()),
-            bsqlite.OwnedVal.text(AR_W_PRIOR.clone()),
+            sql.text(AR_W_SESSION_ATTEMPT.clone()),
+            sql.text(AR_W_SESSION.clone()),
+            sql.text(AR_W_PRIOR.clone()),
         ],
     )?
     let binding = host_blood.toolkits.codemode.AssessmentBinding {
@@ -385,6 +379,8 @@ INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_ve
             binding: binding,
             cwd_identity: cwd_identity,
         },
+    }
+    }
     }
 }
 
@@ -519,7 +515,7 @@ priv struct ArtMergeFixture {
 
 priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
     std.sys.Fs, std.os.Libc, std.sys.Clock,
-} fails { std.sys.IoError, bsqlite.Error } {
+} fails { std.sys.IoError, sql.Error } {
     let helper = art_install_helper(
         dir.clone(), "art-merge-helper".clone(),
         "assessment.submit_merge_candidate".clone(), AR_M_CANDIDATE_JSON.clone(),
@@ -580,85 +576,84 @@ priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
         conflict_tree: AR_M_CONFLICT_TREE.clone(),
         paths: ["conflict.txt".clone()],
     }
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(AR_ASSESSMENT_SCHEMA)?
-    let _ = db.exec(AR_MERGE_SCHEMA)?
-    let _ = db.exec_params(
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(AR_ASSESSMENT_SCHEMA)?
+    let _ = sql.exec_script(AR_MERGE_SCHEMA)?
+    let _ = sql.exec(
         "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?1,'proposal-m',1,'conv-m','{}',?2)",
-        [bsqlite.OwnedVal.text(AR_M_MISSION.clone()), bsqlite.OwnedVal.text(selection_json.clone())],
+        [sql.text(AR_M_MISSION.clone()), sql.text(selection_json.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?1,1,1,?2)",
-        [bsqlite.OwnedVal.text(AR_M_MISSION.clone()), bsqlite.OwnedVal.text(AR_M_BUILD.clone())],
+        [sql.text(AR_M_MISSION.clone()), sql.text(AR_M_BUILD.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
          VALUES(?1,?2,1,'{}','ready')",
-        [bsqlite.OwnedVal.text(AR_M_BUILD.clone()), bsqlite.OwnedVal.text(AR_M_MISSION.clone())],
+        [sql.text(AR_M_BUILD.clone()), sql.text(AR_M_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
          VALUES(?1,1,'user',NULL,'{}')",
-        [bsqlite.OwnedVal.text(AR_M_MISSION.clone())],
+        [sql.text(AR_M_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_approvals(mission_id,revision) VALUES(?1,1)",
-        [bsqlite.OwnedVal.text(AR_M_MISSION.clone())],
+        [sql.text(AR_M_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,0,?2,?3)",
         [
-            bsqlite.OwnedVal.text(AR_M_MISSION.clone()),
-            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text("{\"project_id\":\"${AR_M_PROJECT}\"}".clone()),
+            sql.text(AR_M_MISSION.clone()),
+            sql.text(AR_M_PROJECT.clone()),
+            sql.text("{\"project_id\":\"${AR_M_PROJECT}\"}".clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
          VALUES(?1,?2,'refs/heads/main',?3,?4,?5,'10:11',?6,'ready')",
         [
-            bsqlite.OwnedVal.text(AR_M_BUILD.clone()),
-            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text(AR_M_BASE.clone()),
-            bsqlite.OwnedVal.text(branch.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(location.clone())),
-            bsqlite.OwnedVal.text(tree.clone()),
+            sql.text(AR_M_BUILD.clone()),
+            sql.text(AR_M_PROJECT.clone()),
+            sql.text(AR_M_BASE.clone()),
+            sql.text(branch.clone()),
+            sql.text(std.json.encode(location.clone())),
+            sql.text(tree.clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO lifecycle_reviews(review_id,build_id,round,input_json,verdict_json) VALUES(?1,?2,1,?3,?4)",
         [
-            bsqlite.OwnedVal.text(AR_M_REVIEW.clone()),
-            bsqlite.OwnedVal.text(AR_M_BUILD.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(review)),
-            bsqlite.OwnedVal.text(std.json.encode(verdict)),
+            sql.text(AR_M_REVIEW.clone()),
+            sql.text(AR_M_BUILD.clone()),
+            sql.text(std.json.encode(review)),
+            sql.text(std.json.encode(verdict)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
          VALUES(?1,'in_review',1,6,?2,0,NULL)",
-        [bsqlite.OwnedVal.text(AR_M_BUILD.clone()), bsqlite.OwnedVal.text(AR_M_REVIEW.clone())],
+        [sql.text(AR_M_BUILD.clone()), sql.text(AR_M_REVIEW.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
          VALUES(?1,?2,'request-m',?3,?4,?5,?6,5,'awaiting_approval')",
         [
-            bsqlite.OwnedVal.text(AR_M_OP.clone()),
-            bsqlite.OwnedVal.text(AR_M_MISSION.clone()),
-            bsqlite.OwnedVal.text(AR_M_BUILD.clone()),
-            bsqlite.OwnedVal.text(AR_M_REVIEW.clone()),
-            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(authority)),
+            sql.text(AR_M_OP.clone()),
+            sql.text(AR_M_MISSION.clone()),
+            sql.text(AR_M_BUILD.clone()),
+            sql.text(AR_M_REVIEW.clone()),
+            sql.text(AR_M_PROJECT.clone()),
+            sql.text(std.json.encode(authority)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_merge_steps(operation_id,project_id,state,evidence_json,error_code) VALUES(?1,?2,'aborted',?3,'assessment_parked')",
         [
-            bsqlite.OwnedVal.text(AR_M_OP.clone()),
-            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(evidence)),
+            sql.text(AR_M_OP.clone()),
+            sql.text(AR_M_PROJECT.clone()),
+            sql.text(std.json.encode(evidence)),
         ],
     )?
     let assignment_opt = try {
@@ -679,32 +674,32 @@ priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
     std.sys.Fs.create_dir_mode(cwd.clone(), 0o700)?
     let cwd_stat = std.sys.Fs.lstat(cwd.clone())?
     let cwd_identity = "${cwd_stat.dev}:${cwd_stat.inode}"
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
          VALUES(?1,?2,'merge',?3,?4,?5,?6,?7)",
         [
-            bsqlite.OwnedVal.text(AR_M_SESSION.clone()),
-            bsqlite.OwnedVal.text(AR_M_OP.clone()),
-            bsqlite.OwnedVal.text(AR_M_MISSION.clone()),
-            bsqlite.OwnedVal.text(seal.clone()),
-            bsqlite.OwnedVal.text(selection.clone()),
-            bsqlite.OwnedVal.text(cwd_identity.clone()),
-            bsqlite.OwnedVal.text(AR_M_ATTEMPT.clone()),
+            sql.text(AR_M_SESSION.clone()),
+            sql.text(AR_M_OP.clone()),
+            sql.text(AR_M_MISSION.clone()),
+            sql.text(seal.clone()),
+            sql.text(selection.clone()),
+            sql.text(cwd_identity.clone()),
+            sql.text(AR_M_ATTEMPT.clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,NULL,'interrupted')",
         [
-            bsqlite.OwnedVal.text(AR_M_PRIOR.clone()),
-            bsqlite.OwnedVal.text(AR_M_SESSION.clone()),
+            sql.text(AR_M_PRIOR.clone()),
+            sql.text(AR_M_SESSION.clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,?3,'reserved')",
         [
-            bsqlite.OwnedVal.text(AR_M_ATTEMPT.clone()),
-            bsqlite.OwnedVal.text(AR_M_SESSION.clone()),
-            bsqlite.OwnedVal.text(AR_M_PRIOR.clone()),
+            sql.text(AR_M_ATTEMPT.clone()),
+            sql.text(AR_M_SESSION.clone()),
+            sql.text(AR_M_PRIOR.clone()),
         ],
     )?
     let binding = host_blood.toolkits.codemode.AssessmentBinding {
@@ -724,6 +719,7 @@ priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
             binding: binding,
             cwd_identity: cwd_identity,
         },
+    }
     }
 }
 
@@ -815,26 +811,25 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         member.directory = "${tree_stat.dev}:${tree_stat.inode}"
         let location = std.json.encode(member.location.clone())
         authority.members = [member.clone()]
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("DELETE FROM assessment_attempts; DELETE FROM assessment_sessions;
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("DELETE FROM assessment_attempts; DELETE FROM assessment_sessions;
             UPDATE lifecycle_state SET version=7,blocker='merge_active';
             UPDATE mission_merge_operations SET state='queued',claimed_version=7;
             UPDATE mission_merge_steps SET state='repairing',error_code=NULL;
             CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT UNIQUE);")?
-        let _ = db.exec_params("INSERT INTO projects VALUES(?1,'repair fixture',?2,?3)",
-            [bsqlite.OwnedVal.text(AR_M_PROJECT), bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(member.location.common)],
+        let _ = sql.exec("INSERT INTO projects VALUES(?1,'repair fixture',?2,?3)",
+            [sql.text(AR_M_PROJECT), sql.text(repo), sql.text(member.location.common)],
         )?
-        let _ = db.exec_params("UPDATE mission_merge_operations SET authority=?1", [bsqlite.OwnedVal.text(std.json.encode(authority))])?
-        let _ = db.exec_params("UPDATE mission_merge_steps SET evidence_json=?1", [bsqlite.OwnedVal.text(std.json.encode(conflict))])?
-        let _ = db.exec_params("UPDATE lifecycle_reviews SET input_json=?1", [bsqlite.OwnedVal.text(std.json.encode(input))])?
-        let _ = db.exec_params("UPDATE build_members SET location=?1,base_commit=?2,directory_id=?3",
-            [bsqlite.OwnedVal.text(location), bsqlite.OwnedVal.text(base), bsqlite.OwnedVal.text(member.directory)],
+        let _ = sql.exec("UPDATE mission_merge_operations SET authority=?1", [sql.text(std.json.encode(authority))])?
+        let _ = sql.exec("UPDATE mission_merge_steps SET evidence_json=?1", [sql.text(std.json.encode(conflict))])?
+        let _ = sql.exec("UPDATE lifecycle_reviews SET input_json=?1", [sql.text(std.json.encode(input))])?
+        let _ = sql.exec("UPDATE build_members SET location=?1,base_commit=?2,directory_id=?3",
+            [sql.text(location), sql.text(base), sql.text(member.directory)],
         )?
         let review_run = "81818181-8181-4181-8181-818181818181"
         let question = "82828282-8282-4282-8282-828282828282"
         let changed_question = "83838383-8383-4383-8383-838383838383"
-        let _ = db.exec("""
+        let _ = sql.exec_script("""
             CREATE TABLE verify_inputs (review_id TEXT, seal TEXT);
             CREATE TABLE verify_runs (seq INTEGER PRIMARY KEY,run_id TEXT,review_id TEXT,kind TEXT,state TEXT,
                 partial_text TEXT DEFAULT '',error_code TEXT,dispatch TEXT,direction TEXT);
@@ -868,9 +863,9 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         }
         assert !repeated.created && repeated.message.sequence == 1u64
         assert art_count(path, "verify_chat_messages")? == 1u64
-        let _ = db.exec("UPDATE lifecycle_state SET phase='in_review',blocker=NULL")?
-        let _ = db.exec_params("UPDATE lifecycle_reviews SET verdict_json=?1",
-            [bsqlite.OwnedVal.text(std.json.encode(host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project" }))],
+        let _ = sql.exec_script("UPDATE lifecycle_state SET phase='in_review',blocker=NULL")?
+        let _ = sql.exec("UPDATE lifecycle_reviews SET verdict_json=?1",
+            [sql.text(std.json.encode(host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project" }))],
         )?
         let rework = try host_blood.missions.verify.verify_rework(path, AR_M_MISSION, changed_question, AR_M_REVIEW, "Review the change")
         assert rework is .Err(.Stale)
@@ -878,13 +873,13 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         let _ = art_repair_git(repo, ["checkout", "-q", "mission"])?
         let _ = art_repair_git(repo, ["update-ref", "refs/heads/main", target.clone()])?
         let _ = art_repair_git(repo, ["checkout", "-q", "main"])?
-        let _ = db.exec("UPDATE lifecycle_state SET phase='verify',blocker=NULL;
+        let _ = sql.exec_script("UPDATE lifecycle_state SET phase='verify',blocker=NULL;
             UPDATE lifecycle_reviews SET verdict_json=NULL")?
         let second_question = host_blood.missions.verify.verify_chat_send(
             path, AR_M_MISSION, AR_M_REVIEW, review_run, changed_question, "Explain the other evidence",
         )?
         assert second_question.created
-        let _ = db.exec("""
+        let _ = sql.exec_script("""
             UPDATE verify_runs SET state='passed',dispatch='dispatched' WHERE run_id='${review_run}';
             INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES ('assigned','${AR_M_REVIEW}','review','queued');
             INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json)
@@ -900,10 +895,10 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         }
         assert art_text_cell(path, "SELECT error_code FROM verify_runs WHERE run_id='assigned'")? == .Some("verification_check_unavailable")
         assert art_text_cell(path, "SELECT dispatch FROM verify_runs WHERE run_id='assigned'")? == .Some("not_dispatched")
-        let _ = db.exec("UPDATE verify_runs SET state='queued',dispatch=NULL,error_code=NULL WHERE run_id='assigned'")?
+        let _ = sql.exec_script("UPDATE verify_runs SET state='queued',dispatch=NULL,error_code=NULL WHERE run_id='assigned'")?
         let receipt = "{\"project_id\":\"${AR_M_PROJECT}\",\"script\":\"check.sh\",\"script_commit\":\"$base\",\"checked_commit\":\"$mission\",\"exit_code\":0}"
-        let _ = db.exec_params("INSERT INTO verify_check_receipts VALUES(?1,?2)",
-            [bsqlite.OwnedVal.text(review_run), bsqlite.OwnedVal.text(receipt)])?
+        let _ = sql.exec("INSERT INTO verify_check_receipts VALUES(?1,?2)",
+            [sql.text(review_run), sql.text(receipt)])?
         provide { ArtVerifyAdapter(finding) } {
             assert host_blood.missions.verify.drive_verify_follow_up(path) == 1i32
             assert art_count(path, "verify_chat_attempts")? == 2u64
@@ -921,7 +916,7 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         assert art_text_cell(path, "SELECT state FROM verify_runs WHERE kind='leader'")? == .Some("queued")
         let preserved = art_text_cell(path, "SELECT verdict_json FROM lifecycle_reviews")? ?? ""
         assert preserved.contains("Missing check")
-        let _ = db.exec("""
+        let _ = sql.exec_script("""
             INSERT INTO verify_runs(run_id,review_id,kind,state,partial_text) VALUES
                 ('parked-follow-up','${AR_M_REVIEW}','review','queued',''),
                 ('lost-follow-up','${AR_M_REVIEW}','review','running','Partial answer'),
@@ -937,11 +932,11 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         assert art_text_cell(path, "SELECT dispatch FROM verify_runs WHERE run_id='parked-follow-up' AND state='interrupted'")? == .Some("not_dispatched")
         assert art_text_cell(path, "SELECT dispatch FROM verify_runs WHERE run_id='lost-follow-up' AND state='interrupted' AND partial_text='Partial answer'")? == .Some("dispatched")
         assert art_text_cell(path, "SELECT state FROM verify_runs WHERE run_id='native-follow-up'")? == .Some("running")
-        let _ = db.exec("UPDATE build_authorizations SET specification='{}'")?
-        let _ = db.exec("UPDATE lifecycle_state SET version=7")?
-        let _ = db.exec("UPDATE lifecycle_state SET phase='in_review',blocker='merge_active'")?
-        let _ = db.exec_params("UPDATE lifecycle_reviews SET verdict_json=?1",
-            [bsqlite.OwnedVal.text(std.json.encode(host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project" }))],
+        let _ = sql.exec_script("UPDATE build_authorizations SET specification='{}'")?
+        let _ = sql.exec_script("UPDATE lifecycle_state SET version=7")?
+        let _ = sql.exec_script("UPDATE lifecycle_state SET phase='in_review',blocker='merge_active'")?
+        let _ = sql.exec("UPDATE lifecycle_reviews SET verdict_json=?1",
+            [sql.text(std.json.encode(host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project" }))],
         )?
         let log = std.path.join(tmp.path(), "provider")
         let runner = MergeRepairRunner {
@@ -1006,6 +1001,7 @@ test "Merge repair waits for fresh approval and recovers a published Git witness
         assert art_text_cell(path, "SELECT phase FROM lifecycle_state")? == .Some("done")
         assert !host_blood.missions.merge.approve_legacy_merge(path, AR_M_MISSION, request)?
         assert host_blood.missions.merge.claim_legacy_merge(path)?.is_none()
+    }
     }
 }
 

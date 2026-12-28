@@ -8,6 +8,19 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **SQL migration Wave 5.** Migrated 121 remaining test files to
+  `sql` and `sql.sqlite`, retired the two legacy connection helpers, and
+  removed the direct `bsqlite` dependency. The lockfile retains the same
+  transitive revision through `sql.sqlite` with a scoped capability grant.
+  `blood pkg lock` verified all four dependencies and
+  `blood check --all-errors` passed. All 23 focused database, approval,
+  Worker inbox, Specification lifecycle, and Assessment runtime tests
+  passed. The rebuilt Blood shared library passed Iroh health and
+  unknown-request smoke checks and headless Plan-to-Delivery with fake ACP,
+  including Mission approval, Specify DAG, Build, Verify, Merge, replay,
+  and restart. Package-wide lint reports 2,782 warnings, up from 2,773
+  on the pre-wave checkout. The added diagnostics are in test helpers.
+
 - **Harness follow-ups #2–#7 (Antigravity #1 skipped):**
   - `#7` (committed as `088c7490`): switched remaining live transport Code Mode schedulers (`multi_runtime.blood`, `missions/specify/run.blood`, and related transport/test callers) from hardcoded `providers.vibe.Vibe` / `Catalog.ManagedVibe` to `ManagedProviders` / `ManagedCatalog`. Passed `blood check --all-errors` and `111/111` focused Blood tests.
   - `#2` [installation.blood](../../apps/host-blood/src/harnesses/installation.blood) + [installation_tests.blood](../../apps/host-blood/src/harnesses/__test__/installation_tests.blood): implemented via OpenCode DeepSeek worker + integration owner (tightened Codex active receipt verification on disk: `npm_tree`, Linux target SHA-256, `codex-package.json`, `CODEX_BINARIES` ownership/mode/canonicality). Manual `std.Json` map encoding/decoding for `InstallLedger` and `std.crypto.sha512` + `std.enc.base64_str` SRI.

@@ -101,29 +101,25 @@ priv struct ArpExpected {
     pub prompt: str,
 }
 
-priv fn arp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn arp_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
+priv fn arp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn arp_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT count(*) FROM ${table}")?
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
-    let .Some(value) = cell.as_i64() else { return 1u64 }
+priv fn arp_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
+}
+
+priv fn arp_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
+    }
+    let .Some(value) = value else { return 0u64 }
     if value < 0i64 { return 0u64 }
     value.to_u64()
 }
@@ -138,26 +134,23 @@ priv fn arp_is_empty(path: str) -> bool needs { std.sys.Fs } {
     entries.is_empty()
 }
 
-priv fn arp_worker_fixture(dir: str) -> ArpFixture needs {
-    std.sys.Fs, std.os.Libc,
-} fails { std.sys.IoError, bsqlite.Error } {
+priv fn arp_worker_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let raw_root = std.path.join(dir, "worker-data")
     std.sys.Fs.create_dir_mode(raw_root.clone(), 0o700)?
     let root = std.path.resolve(raw_root.clone()) ?? raw_root.clone()
     let base = std.path.join(root.clone(), "leader-cwd")
     std.sys.Fs.create_dir_mode(base, 0o700)?
     let path = std.path.join(root.clone(), "host.sqlite3")
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(ARP_ASSESSMENT_SCHEMA)?
-    let _ = db.exec(ARP_WORKER_SCHEMA)?
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(ARP_ASSESSMENT_SCHEMA)?
+    let _ = sql.exec_script(ARP_WORKER_SCHEMA)?
     let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
     let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${ARP_W_PROJECT}\",\"markdown\":\"Appendix\"}]}"
     let spec = "{\"mission_id\":\"${ARP_W_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
     let project = "{\"project_id\":\"${ARP_W_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${ARP_W_BASE}\"}"
     let location = "{\"root\":\"/tmp/arp-project\",\"common\":\"/tmp/arp-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
     let graph = "{\"slices\":[{\"id\":\"slice-1\",\"project_id\":\"${ARP_W_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]}]}"
-    let _ = db.exec("
+    let _ = sql.exec_script("
 INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${ARP_W_PROJECT}','Project','/tmp/arp-project','/tmp/arp-project/.git');
 INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${ARP_W_MISSION}','${ARP_W_PROPOSAL}',1,'conversation-1','${brief}','${ARP_W_SELECTION}');
 INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${ARP_W_MISSION}',0,'${ARP_W_PROJECT}','${project}');
@@ -176,6 +169,7 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
 INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state,advice_json) VALUES('${ARP_W_NOTICE}','${ARP_W_ATTEMPT}',2,2,'dirty_worktree','dispatching',NULL);
 ")?
     ArpFixture { path: path, root: root }
+    }
 }
 
 priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
@@ -199,9 +193,7 @@ priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs
     }
 }
 
-priv fn arp_merge_fixture(dir: str) -> ArpFixture needs {
-    std.sys.Fs, std.os.Libc,
-} fails { std.sys.IoError, bsqlite.Error } {
+priv fn arp_merge_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let raw_root = std.path.join(dir, "merge-data")
     std.sys.Fs.create_dir_mode(raw_root.clone(), 0o700)?
     let root = std.path.resolve(raw_root.clone()) ?? raw_root.clone()
@@ -260,88 +252,88 @@ priv fn arp_merge_fixture(dir: str) -> ArpFixture needs {
         conflict_tree: ARP_M_CONFLICT_TREE.clone(),
         paths: ["conflict.txt".clone()],
     }
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(ARP_ASSESSMENT_SCHEMA)?
-    let _ = db.exec(ARP_MERGE_SCHEMA)?
-    let _ = db.exec_params(
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(ARP_ASSESSMENT_SCHEMA)?
+    let _ = sql.exec_script(ARP_MERGE_SCHEMA)?
+    let _ = sql.exec(
         "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?1,'proposal-m',1,'conv-m','{}',?2)",
-        [bsqlite.OwnedVal.text(ARP_M_MISSION.clone()), bsqlite.OwnedVal.text(selection_json.clone())],
+        [sql.text(ARP_M_MISSION.clone()), sql.text(selection_json.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?1,1,1,?2)",
-        [bsqlite.OwnedVal.text(ARP_M_MISSION.clone()), bsqlite.OwnedVal.text(ARP_M_BUILD.clone())],
+        [sql.text(ARP_M_MISSION.clone()), sql.text(ARP_M_BUILD.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
          VALUES(?1,?2,1,'{}','ready')",
-        [bsqlite.OwnedVal.text(ARP_M_BUILD.clone()), bsqlite.OwnedVal.text(ARP_M_MISSION.clone())],
+        [sql.text(ARP_M_BUILD.clone()), sql.text(ARP_M_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
          VALUES(?1,1,'user',NULL,'{}')",
-        [bsqlite.OwnedVal.text(ARP_M_MISSION.clone())],
+        [sql.text(ARP_M_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_approvals(mission_id,revision) VALUES(?1,1)",
-        [bsqlite.OwnedVal.text(ARP_M_MISSION.clone())],
+        [sql.text(ARP_M_MISSION.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,0,?2,?3)",
         [
-            bsqlite.OwnedVal.text(ARP_M_MISSION.clone()),
-            bsqlite.OwnedVal.text(ARP_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text("{\"project_id\":\"${ARP_M_PROJECT}\"}".clone()),
+            sql.text(ARP_M_MISSION.clone()),
+            sql.text(ARP_M_PROJECT.clone()),
+            sql.text("{\"project_id\":\"${ARP_M_PROJECT}\"}".clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
          VALUES(?1,?2,'refs/heads/main',?3,?4,?5,'10:11',?6,'ready')",
         [
-            bsqlite.OwnedVal.text(ARP_M_BUILD.clone()),
-            bsqlite.OwnedVal.text(ARP_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text(ARP_M_BASE.clone()),
-            bsqlite.OwnedVal.text(branch.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(location.clone())),
-            bsqlite.OwnedVal.text(tree.clone()),
+            sql.text(ARP_M_BUILD.clone()),
+            sql.text(ARP_M_PROJECT.clone()),
+            sql.text(ARP_M_BASE.clone()),
+            sql.text(branch.clone()),
+            sql.text(std.json.encode(location.clone())),
+            sql.text(tree.clone()),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO lifecycle_reviews(review_id,build_id,round,input_json,verdict_json) VALUES(?1,?2,1,?3,?4)",
         [
-            bsqlite.OwnedVal.text(ARP_M_REVIEW.clone()),
-            bsqlite.OwnedVal.text(ARP_M_BUILD.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(review)),
-            bsqlite.OwnedVal.text(std.json.encode(verdict)),
+            sql.text(ARP_M_REVIEW.clone()),
+            sql.text(ARP_M_BUILD.clone()),
+            sql.text(std.json.encode(review)),
+            sql.text(std.json.encode(verdict)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
          VALUES(?1,'in_review',1,6,?2,0,'merge_active')",
-        [bsqlite.OwnedVal.text(ARP_M_BUILD.clone()), bsqlite.OwnedVal.text(ARP_M_REVIEW.clone())],
+        [sql.text(ARP_M_BUILD.clone()), sql.text(ARP_M_REVIEW.clone())],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
          VALUES(?1,?2,'request-m',?3,?4,?5,?6,6,'running')",
         [
-            bsqlite.OwnedVal.text(ARP_M_OP.clone()),
-            bsqlite.OwnedVal.text(ARP_M_MISSION.clone()),
-            bsqlite.OwnedVal.text(ARP_M_BUILD.clone()),
-            bsqlite.OwnedVal.text(ARP_M_REVIEW.clone()),
-            bsqlite.OwnedVal.text(ARP_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(authority)),
+            sql.text(ARP_M_OP.clone()),
+            sql.text(ARP_M_MISSION.clone()),
+            sql.text(ARP_M_BUILD.clone()),
+            sql.text(ARP_M_REVIEW.clone()),
+            sql.text(ARP_M_PROJECT.clone()),
+            sql.text(std.json.encode(authority)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_merge_steps(operation_id,project_id,state,evidence_json,error_code) VALUES(?1,?2,'repairing',?3,NULL)",
         [
-            bsqlite.OwnedVal.text(ARP_M_OP.clone()),
-            bsqlite.OwnedVal.text(ARP_M_PROJECT.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(evidence)),
+            sql.text(ARP_M_OP.clone()),
+            sql.text(ARP_M_PROJECT.clone()),
+            sql.text(std.json.encode(evidence)),
         ],
     )?
     ArpFixture { path: path, root: root }
+    }
 }
 
 priv fn arp_merge_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {

@@ -47,9 +47,8 @@ test "Captain register requires the exact checkout and the active owner and repl
         let repo = std.path.join(root, "repository")
         let data = std.path.join(root, "host-data")
         std.sys.Fs.make_dir_all(repo)?
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("CREATE TABLE plan_turns (request_id TEXT PRIMARY KEY, status TEXT);
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("CREATE TABLE plan_turns (request_id TEXT PRIMARY KEY, status TEXT);
             INSERT INTO plan_turns VALUES ('live-turn','running');
             CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT UNIQUE)")?
         let args = "{\"path\":${std.json.encode(repo)}}"
@@ -62,10 +61,11 @@ test "Captain register requires the exact checkout and the active owner and repl
             let invalid = captain_register_project(path, "live-turn", data, root,
                 "{\"path\":${std.json.encode(nested)}}")
             assert !invalid.ok && invalid.result_json.contains("invalid_checkout")
-            let _ = db.exec("UPDATE plan_turns SET status='completed'")?
+            let _ = sql.exec_script("UPDATE plan_turns SET status='completed'")?
             let stale = captain_register_project(path, "live-turn", data, root, args)
             assert !stale.ok && stale.result_json.contains("stale_attempt")
-            assert (db.query("SELECT project_id FROM projects")?).len() == 1u64
+            assert sql.scalar<i64>("SELECT count(*) FROM projects", [])? == 1i64
         }
+    }
     }
 }

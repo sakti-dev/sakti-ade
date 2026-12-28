@@ -122,75 +122,75 @@ priv struct MsProject {
     pub common_dir: str,
 }
 
-priv fn ms_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(MS_BASE_SCHEMA)?
-    let _ = db.exec(MULTI_SCHEDULER_SQLITE_SCHEMA)?
+priv fn ms_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(MS_BASE_SCHEMA)?
+        let _ = sql.exec_script(MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    }
 }
 
-priv fn ms_seed_mission(path: str, mission_id: str, projects: Vec<MsProject>, content: host_blood.missions.specify.RevisionContent) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let proposal = "p-${mission_id}"
-    let origin = "o-${mission_id}"
-    let conversation = "conversation-${mission_id}"
-    let _ = db.exec_params(
-        "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-        [bsqlite.OwnedVal.text(proposal), bsqlite.OwnedVal.text(origin)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,'{}','{}')",
-        [bsqlite.OwnedVal.text(proposal)],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
-         VALUES(?,?,1,?,'{}','{}')",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text(proposal),
-            bsqlite.OwnedVal.text(conversation),
-        ],
-    )?
-    let ordinal: u64 = 0
-    for project in projects.view_of() {
-        let saved = MsProjectJson {
-            project_id: project.project_id.clone(),
-            name: "project-${ordinal}",
-            base_branch: project.base_branch.clone(),
-            base_commit: project.base_commit.clone(),
+priv fn ms_seed_mission(path: str, mission_id: str, projects: Vec<MsProject>, content: host_blood.missions.specify.RevisionContent) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let proposal = "p-${mission_id}"
+        let origin = "o-${mission_id}"
+        let conversation = "conversation-${mission_id}"
+        let _ = sql.exec(
+            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+            [sql.text(proposal), sql.text(origin)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,'{}','{}')",
+            [sql.text(proposal)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+             VALUES(?,?,1,?,'{}','{}')",
+            [
+                sql.text(mission_id),
+                sql.text(proposal),
+                sql.text(conversation),
+            ],
+        )?
+        let ordinal: u64 = 0
+        for project in projects.view_of() {
+            let saved = MsProjectJson {
+                project_id: project.project_id.clone(),
+                name: "project-${ordinal}",
+                base_branch: project.base_branch.clone(),
+                base_commit: project.base_commit.clone(),
+            }
+            let _ = sql.exec(
+                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+                [
+                    sql.text(mission_id),
+                    sql.int(ordinal.to_i64()),
+                    sql.text(project.project_id),
+                    sql.text(std.json.encode(saved)),
+                ],
+            )?
+            let _ = sql.exec(
+                "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+                [
+                    sql.text(project.project_id),
+                    sql.text("project-${ordinal}"),
+                    sql.text("/tmp/project-${ordinal}"),
+                    sql.text(project.common_dir),
+                ],
+            )?
+            ordinal += 1
         }
-        let _ = db.exec_params(
-            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+        let _ = sql.exec(
+            "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.Int(ordinal.to_i64()),
-                bsqlite.OwnedVal.text(project.project_id),
-                bsqlite.OwnedVal.text(std.json.encode(saved)),
+                sql.text(mission_id),
+                sql.text(std.json.encode(content)),
             ],
         )?
-        let _ = db.exec_params(
-            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(project.project_id),
-                bsqlite.OwnedVal.text("project-${ordinal}"),
-                bsqlite.OwnedVal.text("/tmp/project-${ordinal}"),
-                bsqlite.OwnedVal.text(project.common_dir),
-            ],
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
+            [sql.text(mission_id)],
         )?
-        ordinal += 1
     }
-    let _ = db.exec_params(
-        "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text(std.json.encode(content)),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
-        [bsqlite.OwnedVal.text(mission_id)],
-    )?
 }
 
 priv fn ms_content(deliverables: Vec<host_blood.missions.specify.Deliverable>, projects: Vec<str>) -> host_blood.missions.specify.RevisionContent {
@@ -245,32 +245,23 @@ priv fn ms_project_c() -> MsProject {
     }
 }
 
-priv fn ms_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn ms_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn ms_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ms_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn ms_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn ms_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
 priv fn ms_find(views: Vec<SliceView>, slice_id: str) -> Option<SliceView> {
@@ -446,20 +437,20 @@ priv fn ms_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process }
     text
 }
 
-priv fn ms_seed_check_snapshot(path: str, text: str, digest: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let blob: Vec<u8> = std.bytes.of_str(text)
-    let _ = db.exec_params(
-        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
-         VALUES(?,1,?,'check.sh',?,?)",
-        [
-            bsqlite.OwnedVal.text(MS_MISSION),
-            bsqlite.OwnedVal.text(MS_PROJECT_A),
-            bsqlite.OwnedVal.text(digest),
-            bsqlite.OwnedVal.blob(blob.view_of()),
-        ],
-    )?
+priv fn ms_seed_check_snapshot(path: str, text: str, digest: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let blob: Vec<u8> = std.bytes.of_str(text)
+        let _ = sql.exec(
+            "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+             VALUES(?,1,?,'check.sh',?,?)",
+            [
+                sql.text(MS_MISSION),
+                sql.text(MS_PROJECT_A),
+                sql.text(digest),
+                sql.bytes(blob.view_of()),
+            ],
+        )?
+    }
 }
 
 test "graph admission freezes a single-Project worktree check and refuses changed bytes" {

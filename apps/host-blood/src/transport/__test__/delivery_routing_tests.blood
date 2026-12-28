@@ -199,12 +199,12 @@ priv fn dr_content(
     }
 }
 
-priv fn dr_create_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(DR_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
+priv fn dr_create_db(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(DR_SCHEMA)?
+    let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = sql.exec_script(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
+    }
 }
 
 priv fn dr_seed_mission(
@@ -212,16 +212,15 @@ priv fn dr_seed_mission(
     mission: str,
     projects: Vec<(str, str, str)>,
     content: host_blood.missions.specify.RevisionContent,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(
         "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?,?,1,?,'{}','{}')",
         [
-            bsqlite.OwnedVal.text(mission),
-            bsqlite.OwnedVal.text("proposal-${mission}"),
-            bsqlite.OwnedVal.text("conversation-${mission}"),
+            sql.text(mission),
+            sql.text("proposal-${mission}"),
+            sql.text("conversation-${mission}"),
         ],
     )?
     let ordinal: u64 = 0
@@ -233,54 +232,54 @@ priv fn dr_seed_mission(
             base_branch: "refs/heads/main",
             base_commit: base,
         }
-        let _ = db.exec_params(
+        let _ = sql.exec(
             "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(mission),
-                bsqlite.OwnedVal.Int(ordinal.to_i64()),
-                bsqlite.OwnedVal.text(project_id),
-                bsqlite.OwnedVal.text(std.json.encode(saved)),
+                sql.text(mission),
+                sql.int(ordinal.to_i64()),
+                sql.text(project_id),
+                sql.text(std.json.encode(saved)),
             ],
         )?
-        let _ = db.exec_params(
+        let _ = sql.exec(
             "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(project_id),
-                bsqlite.OwnedVal.text("project-${ordinal}"),
-                bsqlite.OwnedVal.text(root),
-                bsqlite.OwnedVal.text("${root}/.git"),
+                sql.text(project_id),
+                sql.text("project-${ordinal}"),
+                sql.text(root),
+                sql.text("${root}/.git"),
             ],
         )?
         ordinal += 1
     }
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
         [
-            bsqlite.OwnedVal.text(mission),
-            bsqlite.OwnedVal.text(std.json.encode(content)),
+            sql.text(mission),
+            sql.text(std.json.encode(content)),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
-        [bsqlite.OwnedVal.text(mission)],
+        [sql.text(mission)],
     )?
+    }
 }
 
-priv fn dr_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn dr_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
-priv fn dr_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(text) = cell.as_str() else { return "" }
-    text.clone()
+priv fn dr_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
+    value ?? "".clone()
 }
 
 priv fn dr_enable(path: str) needs { std.sys.Env.TestControl } {

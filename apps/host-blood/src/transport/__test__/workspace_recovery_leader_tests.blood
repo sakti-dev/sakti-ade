@@ -175,43 +175,34 @@ priv fn ldr_seal(
     "{\"mission\":\"${mission}\",\"selection\":${selection_json},\"stamp\":${ldr_stamp()},\"source\":\"${source}\",\"mounts\":[],\"mode\":null,\"registry\":\"registry\",\"position\":{\"role\":\"leader\",\"conversation_id\":\"${conversation}\",\"authority_revision\":\"a\",\"instructions_revision\":\"i\",\"context_revision\":\"c\",\"covered_exchange\":\"\"},\"workflow\":\"workflow\",\"prompt\":\"${digest}\",\"history\":\"history\",\"checkpoint\":null}"
 }
 
-priv fn ldr_open_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn ldr_open_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn ldr_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn ldr_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+priv fn ldr_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
 }
 
-priv fn ldr_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return -1i64 }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+priv fn ldr_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
-priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
-    std.sys.Fs,
-} fails { bsqlite.Error, std.sys.IoError } {
+priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     ldr_open_exec(path.clone(), LDR_SCHEMA)?
     let selection = std.json.encode(ldr_selection(agent.clone()))
@@ -219,8 +210,8 @@ priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
         path.clone(),
         "INSERT INTO mission_approvals(mission_id,conversation_id) VALUES(?,?)",
         [
-            bsqlite.OwnedVal.text(LDR_MISSION),
-            bsqlite.OwnedVal.text(LDR_CONVERSATION),
+            sql.text(LDR_MISSION),
+            sql.text(LDR_CONVERSATION),
         ],
     )?
     ldr_params(
@@ -228,11 +219,11 @@ priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
         "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,state)
          VALUES(?,?,?,?,?,'interrupted')",
         [
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
-            bsqlite.OwnedVal.text(LDR_MISSION),
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
-            bsqlite.OwnedVal.text(LDR_PROMPT),
-            bsqlite.OwnedVal.text(selection.clone()),
+            sql.text(LDR_ATTEMPT),
+            sql.text(LDR_MISSION),
+            sql.text(LDR_ATTEMPT),
+            sql.text(LDR_PROMPT),
+            sql.text(selection.clone()),
         ],
     )?
     let seal = ldr_seal(
@@ -243,9 +234,9 @@ priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
         path.clone(),
         "INSERT INTO leader_session_turns(turn_id,seal,witness) VALUES(?,?,?)",
         [
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
-            bsqlite.OwnedVal.text(seal),
-            bsqlite.OwnedVal.Null,
+            sql.text(LDR_ATTEMPT),
+            sql.text(seal),
+            sql.Val.Null,
         ],
     )?
     let payload = "{\"source\":\"human\",\"accepted\":${ldr_stamp()}}"
@@ -254,10 +245,10 @@ priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
         "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
          VALUES(?,?,'turn',?,?)",
         [
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
-            bsqlite.OwnedVal.text(LDR_MISSION),
-            bsqlite.OwnedVal.text(payload),
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            sql.text(LDR_ATTEMPT),
+            sql.text(LDR_MISSION),
+            sql.text(payload),
+            sql.text(LDR_ATTEMPT),
         ],
     )?
     path
@@ -266,7 +257,7 @@ priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs {
 priv fn ldr_reset_evidence(
     path: str, agent: str, dispatch: Option<str>, witness: Option<str>,
     reply: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let selection = std.json.encode(ldr_selection(agent.clone()))
     let seal = ldr_seal(
         LDR_MISSION.clone(), selection.clone(), "human".clone(),
@@ -276,25 +267,25 @@ priv fn ldr_reset_evidence(
         path.clone(),
         "UPDATE specify_turns SET selection=?,dispatch_evidence=?,reply=? WHERE turn_id=?",
         [
-            bsqlite.OwnedVal.text(selection),
+            sql.text(selection),
             match dispatch {
-                .Some(text) => bsqlite.OwnedVal.text(text),
-                .None => bsqlite.OwnedVal.Null,
+                .Some(text) => sql.text(text),
+                .None => sql.Val.Null,
             },
-            bsqlite.OwnedVal.text(reply),
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            sql.text(reply),
+            sql.text(LDR_ATTEMPT),
         ],
     )?
     ldr_params(
         path.clone(),
         "UPDATE leader_session_turns SET seal=?,witness=? WHERE turn_id=?",
         [
-            bsqlite.OwnedVal.text(seal),
+            sql.text(seal),
             match witness {
-                .Some(text) => bsqlite.OwnedVal.text(text),
-                .None => bsqlite.OwnedVal.Null,
+                .Some(text) => sql.text(text),
+                .None => sql.Val.Null,
             },
-            bsqlite.OwnedVal.text(LDR_ATTEMPT),
+            sql.text(LDR_ATTEMPT),
         ],
     )?
 }
@@ -307,9 +298,7 @@ priv fn ldr_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
     }
 }
 
-priv fn ldr_claim(path: str, request: str, mission: str, attempt: str) needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
+priv fn ldr_claim(path: str, request: str, mission: str, attempt: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let target = ldr_target(mission, attempt)
     let items: Vec<WorkspaceRecoveryTarget> = []
     items.push(target)
@@ -318,8 +307,8 @@ priv fn ldr_claim(path: str, request: str, mission: str, attempt: str) needs {
         path.clone(),
         "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?,?)",
         [
-            bsqlite.OwnedVal.text(request),
-            bsqlite.OwnedVal.text(targets),
+            sql.text(request),
+            sql.text(targets),
         ],
     )?
 }
@@ -353,7 +342,7 @@ test "leader recovery keeps ambiguous evidence and unresolved effects blocked" {
         ldr_params(
             path.clone(),
             "UPDATE specify_turns SET dispatch_evidence='not_dispatched' WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(LDR_ATTEMPT)],
+            [sql.text(LDR_ATTEMPT)],
         )?
         let rows = list_leader_workspace_recovery(path.clone())?
         assert rows.len() == 1u64
@@ -368,8 +357,8 @@ test "leader recovery keeps ambiguous evidence and unresolved effects blocked" {
             "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,status)
              VALUES('run-1','specify',?,?,'interrupted')",
             [
-                bsqlite.OwnedVal.text(LDR_CONVERSATION),
-                bsqlite.OwnedVal.text(LDR_ATTEMPT),
+                sql.text(LDR_CONVERSATION),
+                sql.text(LDR_ATTEMPT),
             ],
         )?
         ldr_claim(path.clone(), LDR_REQUEST_A.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
@@ -391,8 +380,8 @@ test "leader recovery keeps ambiguous evidence and unresolved effects blocked" {
             "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,status)
              VALUES('approval-1','specify',?,?,'pending')",
             [
-                bsqlite.OwnedVal.text(LDR_CONVERSATION),
-                bsqlite.OwnedVal.text(LDR_ATTEMPT),
+                sql.text(LDR_CONVERSATION),
+                sql.text(LDR_ATTEMPT),
             ],
         )?
         ldr_claim(path.clone(), LDR_REQUEST_B.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
@@ -464,7 +453,7 @@ test "leader recovery preserves stale targets and exact authority blocker text" 
         ldr_params(
             path.clone(),
             "INSERT INTO leader_build_recovery(turn_id) VALUES(?)",
-            [bsqlite.OwnedVal.text(LDR_ATTEMPT)],
+            [sql.text(LDR_ATTEMPT)],
         )?
         let granted = list_leader_workspace_recovery(path.clone())?
         assert ldr_row_reason(granted[0u64].clone())
@@ -491,8 +480,8 @@ test "leader recovery preserves stale targets and exact authority blocker text" 
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,state)
              VALUES('cccccccc-cccc-4ccc-8ccc-cccccccccccc',?,'cccccccc-cccc-4ccc-8ccc-cccccccccccc','New objective',?,'completed')",
             [
-                bsqlite.OwnedVal.text(LDR_MISSION),
-                bsqlite.OwnedVal.text(std.json.encode(ldr_selection("pi".clone()))),
+                sql.text(LDR_MISSION),
+                sql.text(std.json.encode(ldr_selection("pi".clone()))),
             ],
         )?
         ldr_claim(path.clone(), LDR_REQUEST_B.clone(), LDR_MISSION.clone(), LDR_ATTEMPT.clone())?
@@ -593,8 +582,8 @@ test "leader recovery continues a possibly offered Codex turn without replaying 
             "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,status)
              VALUES('old-run','specify',?,?,'interrupted')",
             [
-                bsqlite.OwnedVal.text(LDR_CONVERSATION),
-                bsqlite.OwnedVal.text(LDR_ATTEMPT),
+                sql.text(LDR_CONVERSATION),
+                sql.text(LDR_ATTEMPT),
             ],
         )?
 

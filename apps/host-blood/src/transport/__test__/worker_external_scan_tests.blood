@@ -43,14 +43,14 @@ test "Build Worker absolute reads require the live grant and exclude Host data, 
         let public_alias = std.path.join(root, "public-alias")
         std.os.symlink(note, public_alias)?
         let path = std.path.join(data, "host.sqlite3")
-        let db = bsqlite.Database.open_rw(path)?
         let seeded = try {
-            let _ = db.exec("CREATE TABLE projects(root_path TEXT, common_dir TEXT)")?
-            let _ = db.exec_params("INSERT INTO projects VALUES (?,?)", [
-                bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(common),
-            ])?
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                let _ = sql.exec_script("CREATE TABLE projects(root_path TEXT, common_dir TEXT)")?
+                let _ = sql.exec("INSERT INTO projects VALUES (?,?)", [
+                    sql.text(repo), sql.text(common),
+                ])?
+            }
         }
-        bsqlite.Database.close(move db)
         seeded?
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home.clone())
@@ -89,9 +89,8 @@ test "Leader external reads follow Specify Build and completed turn authority" {
         let file = std.path.join(root, "notes.txt")
         std.sys.write_text(file, "external Leader evidence")?
         let path = std.path.join(data, "host.sqlite3")
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("""
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("""
             CREATE TABLE projects(root_path TEXT, common_dir TEXT);
             CREATE TABLE specify_turns(turn_id TEXT, mission_id TEXT, state TEXT, cancel_requested INTEGER);
             CREATE TABLE mission_approvals(mission_id TEXT);
@@ -114,20 +113,21 @@ test "Leader external reads follow Specify Build and completed turn authority" {
                 let call = external_worker_read(file)
                 let specify = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
                 assert specify.ok && specify.result_json.contains("external Leader evidence")
-                let _ = db.exec("""
+                let _ = sql.exec_script("""
                     INSERT INTO mission_delivery_gate VALUES('mission-a','build-a',1,1);
                     INSERT INTO blood_leader_turn_builds VALUES('turn-a','build-a');
                     INSERT INTO build_authorizations VALUES('build-a','mission-a','ready',1);
                 """)?
                 let build = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
                 assert build.ok && build.result_json.contains("external Leader evidence")
-                let _ = db.exec("INSERT INTO lifecycle_state VALUES('build-a','done',0,NULL,NULL)")?
+                let _ = sql.exec_script("INSERT INTO lifecycle_state VALUES('build-a','done',0,NULL,NULL)")?
                 let completed = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
                 assert completed.ok && completed.result_json.contains("external Leader evidence")
-                let _ = db.exec("INSERT INTO leader_build_recovery VALUES('turn-a','build-a')")?
+                let _ = sql.exec_script("INSERT INTO leader_build_recovery VALUES('turn-a','build-a')")?
                 assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call).ok
             }
         }
+    }
     }
 }
 
@@ -154,9 +154,8 @@ test "Captain and Leader foreground Explore read only their declared external fi
         std.sys.write_text(granted, "declared evidence")?
         std.sys.write_text(other, "ungranted evidence")?
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("CREATE TABLE projects(root_path TEXT,common_dir TEXT)")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script("CREATE TABLE projects(root_path TEXT,common_dir TEXT)")?
         }
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", root)
@@ -190,5 +189,6 @@ test "Captain and Leader foreground Explore read only their declared external fi
                     is .Err(host_blood.toolkits.subagents.DispatchError.BackgroundExternalPathNotAllowed)
             }
         }
+    }
     }
 }

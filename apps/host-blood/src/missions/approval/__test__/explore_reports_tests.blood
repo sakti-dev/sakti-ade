@@ -55,29 +55,28 @@ CREATE TABLE subagent_attempts (
 );
 """
 
-priv fn er_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn er_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn er_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn er_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn er_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn er_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn er_seed_mission(path: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn er_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     er_exec_params(path, "INSERT INTO mission_approvals(mission_id) VALUES (?)", [
-        bsqlite.OwnedVal.text(mission_id),
+        sql.text(mission_id),
     ])?
     let alpha = std.json.encode(ProposalProject {
         project_id: ER_PROJECT_A,
@@ -92,16 +91,16 @@ priv fn er_seed_mission(path: str, mission_id: str) needs { std.sys.Fs } fails {
         base_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     })
     er_exec_params(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES (?,?,?,?)", [
-        bsqlite.OwnedVal.text(mission_id),
-        bsqlite.OwnedVal.Int(0),
-        bsqlite.OwnedVal.text(ER_PROJECT_A),
-        bsqlite.OwnedVal.text(alpha),
+        sql.text(mission_id),
+        sql.int(0),
+        sql.text(ER_PROJECT_A),
+        sql.text(alpha),
     ])?
     er_exec_params(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES (?,?,?,?)", [
-        bsqlite.OwnedVal.text(mission_id),
-        bsqlite.OwnedVal.Int(1),
-        bsqlite.OwnedVal.text(ER_PROJECT_B),
-        bsqlite.OwnedVal.text(beta),
+        sql.text(mission_id),
+        sql.int(1),
+        sql.text(ER_PROJECT_B),
+        sql.text(beta),
     ])?
 }
 
@@ -116,31 +115,31 @@ priv fn er_seed_run(
     attempt_state: str,
     cancelled: i64,
     arguments: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     er_exec_params(path, "INSERT OR REPLACE INTO subagent_runs(id,parent_scope,preset,arguments,status) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(worker),
-        bsqlite.OwnedVal.text("plan"),
-        bsqlite.OwnedVal.text("explore"),
-        bsqlite.OwnedVal.text(arguments),
-        bsqlite.OwnedVal.text(run_status),
+        sql.text(worker),
+        sql.text("plan"),
+        sql.text("explore"),
+        sql.text(arguments),
+        sql.text(run_status),
     ])?
     er_exec_params(path, "INSERT OR REPLACE INTO subagent_attempts(attempt_id,child_id,state,reply,final_report) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(attempt),
-        bsqlite.OwnedVal.text(worker),
-        bsqlite.OwnedVal.text(attempt_state),
-        bsqlite.OwnedVal.text(reply),
-        bsqlite.OwnedVal.text(final_report),
+        sql.text(attempt),
+        sql.text(worker),
+        sql.text(attempt_state),
+        sql.text(reply),
+        sql.text(final_report),
     ])?
     er_exec_params(path, "INSERT OR REPLACE INTO subagent_assignments(child_id,current_attempt,parent_conversation,mounts,cancelled) VALUES (?,?,?,?,?)", [
-        bsqlite.OwnedVal.text(worker),
-        bsqlite.OwnedVal.text(attempt),
-        bsqlite.OwnedVal.text("captain"),
-        bsqlite.OwnedVal.text(mounts),
-        bsqlite.OwnedVal.Int(cancelled),
+        sql.text(worker),
+        sql.text(attempt),
+        sql.text("captain"),
+        sql.text(mounts),
+        sql.int(cancelled),
     ])?
 }
 
-priv fn er_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn er_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     er_exec(path, ER_SCHEMA)?
     er_seed_mission(path, ER_MISSION)?
     er_seed_mission(path, ER_MISSION_OTHER)?
@@ -233,9 +232,9 @@ test "attach refuses invalid ids, unknown Mission, unavailable evidence and capa
             let attempt = "20000000-0000-4000-8000-00000000000${index}"
             er_seed_run(path, worker, attempt, "[{\"project_id\":\"${ER_PROJECT_A}\"}]", "Report", "", "completed", "completed", 0, "{}")?
             er_exec_params(path, "INSERT INTO mission_explore_reports VALUES (?,?,?)", [
-                bsqlite.OwnedVal.text(ER_MISSION),
-                bsqlite.OwnedVal.text(worker),
-                bsqlite.OwnedVal.text(attempt),
+                sql.text(ER_MISSION),
+                sql.text(worker),
+                sql.text(attempt),
             ])?
         }
         assert er_query_int(path, "SELECT count(*) FROM mission_explore_reports WHERE mission_id='${ER_MISSION}'")? == 8

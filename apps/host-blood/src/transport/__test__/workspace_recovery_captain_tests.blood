@@ -159,51 +159,36 @@ priv layer CptAuthority(
     }
 }
 
-priv fn cpt_exec(path: str, sql: str) needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn cpt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn cpt_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, statement: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn cpt_text(path: str, sql: str) -> Option<str> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+priv fn cpt_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
 }
 
-priv fn cpt_int(path: str, sql: str) -> i64 needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return -1i64 }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
+priv fn cpt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(statement, [])?
+    }
+    value ?? -1i64
 }
 
 priv fn cpt_fixture(dir: std.test.TempDir) -> str needs {
     std.sys.Fs, std.sys.Clock,
-} fails { bsqlite.Error, std.sys.IoError } {
+} fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     cpt_exec(path.clone(), CPT_SCHEMA)?
     cpt_exec(
@@ -229,17 +214,15 @@ priv fn cpt_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
     }
 }
 
-priv fn cpt_claim(path: str, request: str, target: WorkspaceRecoveryTarget) needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
+priv fn cpt_claim(path: str, request: str, target: WorkspaceRecoveryTarget) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let items: Vec<WorkspaceRecoveryTarget> = [target.clone()]
     let targets = std.json.encode(items)
     cpt_params(
         path.clone(),
         "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
         [
-            bsqlite.OwnedVal.text(request),
-            bsqlite.OwnedVal.text(targets),
+            sql.text(request),
+            sql.text(targets),
         ],
     )?
 }
@@ -405,10 +388,10 @@ test "captain resume handles stale targets, races and live boundary" {
             "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
              VALUES(?1,?2,?3,'stale',?4)",
             [
-                bsqlite.OwnedVal.text(CPT_REQUEST_B.clone()),
-                bsqlite.OwnedVal.text(CPT_MISSION.clone()),
-                bsqlite.OwnedVal.text(CPT_ATTEMPT.clone()),
-                bsqlite.OwnedVal.text("Already settled.".clone()),
+                sql.text(CPT_REQUEST_B.clone()),
+                sql.text(CPT_MISSION.clone()),
+                sql.text(CPT_ATTEMPT.clone()),
+                sql.text("Already settled.".clone()),
             ],
         )?
         cpt_set(cell, true, .Some("rev-1".clone()), true, true, true)

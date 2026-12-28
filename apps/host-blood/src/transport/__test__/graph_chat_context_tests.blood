@@ -5,9 +5,8 @@ test "Graph Worker context uses the offered operation for transcript and tool re
         let dir = std.test.TempDir.with_prefix("graph-worker-context")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("""
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("""
             CREATE TABLE blood_graph_chat(attempt_id TEXT, generation INTEGER, state TEXT);
             CREATE TABLE blood_graph_chat_messages(seq INTEGER,attempt_id TEXT,text TEXT,reply TEXT,status TEXT,error_code TEXT,reply_generation INTEGER);
             CREATE TABLE blood_graph_chat_operations(operation_id TEXT,message_seq INTEGER);
@@ -46,5 +45,6 @@ test "Graph Worker context uses the offered operation for transcript and tool re
         assert index.operations.len() == 1u64 && index.operations[0].operation_id == "operation"
         let .Some(after) = after_opt else { assert false; return }
         assert after.operations.is_empty()
+    }
     }
 }

@@ -85,36 +85,33 @@ CREATE TABLE chat_stream_events (
 );
 """
 
-priv fn lr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn lr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn lr_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn lr_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn lr_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn lr_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn lr_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(value) = cell.as_str() else { return "" }
-    value.clone()
+priv fn lr_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? "".clone()
+    }
 }
 
-priv fn lr_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lr_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     lr_exec(path, LR_SCHEMA)?
     let brief = MissionBrief {
         title: "Retry Mission".clone(),
@@ -130,11 +127,11 @@ priv fn lr_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
             mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?,?,1,?,?,?)",
         [
-            bsqlite.OwnedVal.text(LR_MISSION),
-            bsqlite.OwnedVal.text("proposal-${LR_MISSION}"),
-            bsqlite.OwnedVal.text(LR_CONVERSATION),
-            bsqlite.OwnedVal.text(std.json.encode(brief)),
-            bsqlite.OwnedVal.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
+            sql.text(LR_MISSION),
+            sql.text("proposal-${LR_MISSION}"),
+            sql.text(LR_CONVERSATION),
+            sql.text(std.json.encode(brief)),
+            sql.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
         ],
     )?
     let project = std.json.encode(ProposalProject {
@@ -148,9 +145,9 @@ priv fn lr_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json)
          VALUES(?,0,?,?)",
         [
-            bsqlite.OwnedVal.text(LR_MISSION),
-            bsqlite.OwnedVal.text(LR_PROJECT),
-            bsqlite.OwnedVal.text(project),
+            sql.text(LR_MISSION),
+            sql.text(LR_PROJECT),
+            sql.text(project),
         ],
     )?
     lr_exec_params(
@@ -158,8 +155,8 @@ priv fn lr_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply,error_code)
          VALUES(?,?,'failed','', 'harness_unavailable')",
         [
-            bsqlite.OwnedVal.text(LR_ATTEMPT_OLD),
-            bsqlite.OwnedVal.text(LR_MISSION),
+            sql.text(LR_ATTEMPT_OLD),
+            sql.text(LR_MISSION),
         ],
     )?
     lr_exec(
@@ -226,9 +223,9 @@ test "leader retry fences exact attempt, terminal state, active Specify and Buil
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
              VALUES(?,?,?,'Busy','{}',1,'running')",
             [
-                bsqlite.OwnedVal.text(LR_ATTEMPT_OTHER),
-                bsqlite.OwnedVal.text(LR_MISSION),
-                bsqlite.OwnedVal.text(LR_ATTEMPT_OTHER),
+                sql.text(LR_ATTEMPT_OTHER),
+                sql.text(LR_MISSION),
+                sql.text(LR_ATTEMPT_OTHER),
             ],
         )?
         let busy = try {
@@ -241,7 +238,7 @@ test "leader retry fences exact attempt, terminal state, active Specify and Buil
         lr_exec_params(
             path,
             "UPDATE mission_attempts SET state='completed',error_code=NULL WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(LR_ATTEMPT_OLD)],
+            [sql.text(LR_ATTEMPT_OLD)],
         )?
         let completed = try {
             let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, LR_ATTEMPT_OLD))?
@@ -251,7 +248,7 @@ test "leader retry fences exact attempt, terminal state, active Specify and Buil
         lr_exec_params(
             path,
             "UPDATE mission_attempts SET state='interrupted',error_code='host_interrupted' WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(LR_ATTEMPT_OLD)],
+            [sql.text(LR_ATTEMPT_OLD)],
         )?
 
         lr_exec(

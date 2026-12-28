@@ -127,64 +127,57 @@ CREATE TABLE chat_stream_events(
 );
 """
 
-priv fn sp_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(SP_SCHEMA)?
-}
-
-priv fn sp_seed_mission(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
-        bsqlite.OwnedVal.text("p-1"),
-        bsqlite.OwnedVal.text("o-1"),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
-        bsqlite.OwnedVal.text("p-1"),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
-        bsqlite.OwnedVal.text(SP_MISSION),
-        bsqlite.OwnedVal.text("p-1"),
-        bsqlite.OwnedVal.text("specify-conversation"),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, 0, ?, '{}')", [
-        bsqlite.OwnedVal.text(SP_MISSION),
-        bsqlite.OwnedVal.text(SP_PROJECT),
-    ])?
-}
-
-priv fn sp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn sp_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn sp_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(SP_SCHEMA)?
     }
 }
 
-priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let content = "{\"markdown\":\"old body\",\"projects\":[{\"project_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"markdown\":\"\"}],\"deliverables\":[]}"
-    let _ = db.exec_params("INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)", [
-        bsqlite.OwnedVal.text(SP_MISSION),
-        bsqlite.OwnedVal.text(content),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)", [
-        bsqlite.OwnedVal.text(SP_MISSION),
-    ])?
+priv fn sp_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
+            sql.text("p-1"),
+            sql.text("o-1"),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
+            sql.text("p-1"),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
+            sql.text(SP_MISSION),
+            sql.text("p-1"),
+            sql.text("specify-conversation"),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, 0, ?, '{}')", [
+            sql.text(SP_MISSION),
+            sql.text(SP_PROJECT),
+        ])?
+    }
+}
+
+priv fn sp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
+}
+
+priv fn sp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
+    }
+}
+
+priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let content = "{\"markdown\":\"old body\",\"projects\":[{\"project_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"markdown\":\"\"}],\"deliverables\":[]}"
+        let _ = sql.exec("INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)", [
+            sql.text(SP_MISSION),
+            sql.text(content),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)", [
+            sql.text(SP_MISSION),
+        ])?
+    }
 }
 
 priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
@@ -207,34 +200,34 @@ priv fn sp_proposal(markdown: str) -> Proposal {
     }
 }
 
-priv fn sp_approval_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("""
-CREATE TABLE codemode_pending_approvals (
-    approval_id TEXT PRIMARY KEY,
-    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
-    conversation_id TEXT NOT NULL,
-    turn_id TEXT NOT NULL,
-    script_id TEXT NOT NULL,
-    tool_name TEXT NOT NULL,
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    project TEXT,
-    command TEXT,
-    cwd TEXT,
-    path TEXT,
-    diff_preview TEXT,
-    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
-    current_mode TEXT,
-    can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
-    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
-    decision_note TEXT,
-    switched_mode TEXT,
-    created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
-    resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
-) STRICT;
-""")?
+priv fn sp_approval_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script("""
+    CREATE TABLE codemode_pending_approvals (
+        approval_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+        conversation_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        script_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        project TEXT,
+        command TEXT,
+        cwd TEXT,
+        path TEXT,
+        diff_preview TEXT,
+        paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+        current_mode TEXT,
+        can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
+        status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
+        decision_note TEXT,
+        switched_mode TEXT,
+        created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+        resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
+    ) STRICT;
+    """)?
+    }
 }
 
 priv fn sp_seed_approval(
@@ -245,49 +238,49 @@ priv fn sp_seed_approval(
     turn_id: str,
     status: str,
     created_ms: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO codemode_pending_approvals(
-            approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
-            project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
-            status,created_ms)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(approval_id),
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(conversation_id),
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.text("script-conversation"),
-            bsqlite.OwnedVal.text("workspace.write_text"),
-            bsqlite.OwnedVal.text("Allow workspace write?"),
-            bsqlite.OwnedVal.text("Write NOTES.md under ask_for_approval"),
-            bsqlite.OwnedVal.text("project-1"),
-            bsqlite.OwnedVal.Null,
-            bsqlite.OwnedVal.Null,
-            bsqlite.OwnedVal.text("NOTES.md"),
-            bsqlite.OwnedVal.Null,
-            bsqlite.OwnedVal.Int(7),
-            bsqlite.OwnedVal.text("ask_for_approval"),
-            bsqlite.OwnedVal.Int(1),
-            bsqlite.OwnedVal.text(status),
-            bsqlite.OwnedVal.Int(created_ms),
-        ],
-    )?
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO codemode_pending_approvals(
+                approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
+                project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
+                status,created_ms)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                sql.text(approval_id),
+                sql.text(scope),
+                sql.text(conversation_id),
+                sql.text(turn_id),
+                sql.text("script-conversation"),
+                sql.text("workspace.write_text"),
+                sql.text("Allow workspace write?"),
+                sql.text("Write NOTES.md under ask_for_approval"),
+                sql.text("project-1"),
+                sql.Val.Null,
+                sql.Val.Null,
+                sql.text("NOTES.md"),
+                sql.Val.Null,
+                sql.int(7),
+                sql.text("ask_for_approval"),
+                sql.int(1),
+                sql.text(status),
+                sql.int(created_ms),
+            ],
+        )?
+    }
 }
 
-priv fn sp_approval_status(path: str, approval_id: str, status: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE codemode_pending_approvals SET status=?, resolved_ms=created_ms
-         WHERE approval_id=?",
-        [
-            bsqlite.OwnedVal.text(status),
-            bsqlite.OwnedVal.text(approval_id),
-        ],
-    )?
+priv fn sp_approval_status(path: str, approval_id: str, status: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "UPDATE codemode_pending_approvals SET status=?, resolved_ms=created_ms
+             WHERE approval_id=?",
+            [
+                sql.text(status),
+                sql.text(approval_id),
+            ],
+        )?
+    }
 }
 
 test "Store.start keeps exact text, replays an identical request, and refuses overlap or conflict" {
@@ -598,16 +591,16 @@ test "orchestration preflight is revision-bound and publishes only completed tur
         sp_create_fixture(path)?
         sp_seed_mission(path)?
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("CREATE TABLE orchestration_submissions(
-                mission_id TEXT NOT NULL, submission_id TEXT NOT NULL, revision INTEGER NOT NULL,
-                payload TEXT NOT NULL, PRIMARY KEY(mission_id,submission_id,revision),
-                FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id,revision));
-                CREATE TABLE orchestration_approvals(mission_id TEXT PRIMARY KEY, submission_id TEXT, revision INTEGER, mode TEXT);
-                CREATE TABLE leader_build_recovery(turn_id TEXT PRIMARY KEY, build_id TEXT);
-                CREATE TABLE agents_preferences(singleton INTEGER PRIMARY KEY, revision INTEGER, default_selection TEXT);
-                CREATE TABLE agent_model_preferences(agent_id TEXT PRIMARY KEY, document TEXT)")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.exec_script("CREATE TABLE orchestration_submissions(
+                    mission_id TEXT NOT NULL, submission_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    payload TEXT NOT NULL, PRIMARY KEY(mission_id,submission_id,revision),
+                    FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id,revision));
+                    CREATE TABLE orchestration_approvals(mission_id TEXT PRIMARY KEY, submission_id TEXT, revision INTEGER, mode TEXT);
+                    CREATE TABLE leader_build_recovery(turn_id TEXT PRIMARY KEY, build_id TEXT);
+                    CREATE TABLE agents_preferences(singleton INTEGER PRIMARY KEY, revision INTEGER, default_selection TEXT);
+                    CREATE TABLE agent_model_preferences(agent_id TEXT PRIMARY KEY, document TEXT)")?
+            }
         }
         let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "draft", 0)?
         provide { Store.Sqlite(path) } {
@@ -679,9 +672,9 @@ test "orchestration preflight is revision-bound and publishes only completed tur
         assert current.max_blocker == .Some("contract_freeze_check_required")
         assert current.approved_mode.is_none()
         {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("INSERT INTO orchestration_approvals SELECT mission_id,submission_id,revision,'dag' FROM orchestration_submissions")?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                let _ = sql.exec("INSERT INTO orchestration_approvals SELECT mission_id,submission_id,revision,'dag' FROM orchestration_submissions", [])?
+            }
         }
         let .Some(approved) = read_orchestration_preview(path, SP_MISSION)? else { assert false; return }
         assert approved.submission_id == receipt.submission_id

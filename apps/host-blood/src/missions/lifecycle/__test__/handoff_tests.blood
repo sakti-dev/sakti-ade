@@ -73,37 +73,29 @@ priv fn ht_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process }
     text
 }
 
-priv fn ht_exec_params(path: str, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
-}
-
-priv fn ht_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
-}
-
-priv fn ht_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
-}
-
-priv fn ht_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() {
-        return .None
+priv fn ht_exec_params(path: str, statement: str, params: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
     }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
+}
+
+priv fn ht_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
+}
+
+priv fn ht_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
+}
+
+priv fn ht_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value
     }
 }
 
@@ -128,7 +120,7 @@ priv fn ht_seed_build(
     path: str,
     root: str,
     include_deliverables: bool,
-) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let repo = std.path.join(root.clone(), "repo")
     std.sys.Fs.make_dir_all(repo.clone())?
     assert ht_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])
@@ -199,102 +191,110 @@ priv fn ht_seed_build(
     ht_exec_params(path,
         "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
         [
-            bsqlite.OwnedVal.text(HT_MISSION.clone()),
-            bsqlite.OwnedVal.text("88888888-8888-4888-8888-888888888888"),
-            bsqlite.OwnedVal.text("98989898-9898-4898-8898-989898989898"),
+            sql.text(HT_MISSION.clone()),
+            sql.text("88888888-8888-4888-8888-888888888888"),
+            sql.text("98989898-9898-4898-8898-989898989898"),
         ],
     )?
     ht_exec_params(path,
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
         [
-            bsqlite.OwnedVal.text(HT_MISSION.clone()),
-            bsqlite.OwnedVal.text(HT_PROJECT.clone()),
-            bsqlite.OwnedVal.text(project_json),
+            sql.text(HT_MISSION.clone()),
+            sql.text(HT_PROJECT.clone()),
+            sql.text(project_json),
         ],
     )?
     ht_exec_params(path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(HT_PROJECT.clone()),
-            bsqlite.OwnedVal.text("app"),
-            bsqlite.OwnedVal.text(repo.clone()),
-            bsqlite.OwnedVal.text("${repo}/.git"),
+            sql.text(HT_PROJECT.clone()),
+            sql.text("app"),
+            sql.text(repo.clone()),
+            sql.text("${repo}/.git"),
         ],
     )?
     ht_exec_params(path,
         "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
         [
-            bsqlite.OwnedVal.text(HT_MISSION.clone()),
-            bsqlite.OwnedVal.text(std.json.encode(content)),
+            sql.text(HT_MISSION.clone()),
+            sql.text(std.json.encode(content)),
         ],
     )?
     ht_exec_params(path,
         "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
-        [bsqlite.OwnedVal.text(HT_MISSION.clone())],
+        [sql.text(HT_MISSION.clone())],
     )?
     ht_exec_params(path,
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,1,?)",
-        [bsqlite.OwnedVal.text(HT_MISSION.clone()), bsqlite.OwnedVal.text(HT_BUILD.clone())],
+        [sql.text(HT_MISSION.clone()), sql.text(HT_BUILD.clone())],
     )?
     ht_exec_params(path,
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,1,?,'ready')",
         [
-            bsqlite.OwnedVal.text(HT_BUILD.clone()),
-            bsqlite.OwnedVal.text(HT_MISSION.clone()),
-            bsqlite.OwnedVal.text(saved_spec),
+            sql.text(HT_BUILD.clone()),
+            sql.text(HT_MISSION.clone()),
+            sql.text(saved_spec),
         ],
     )?
     ht_exec_params(path,
         "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES(?,?,'refs/heads/main',?,?,?,'1:3',?,'ready')",
         [
-            bsqlite.OwnedVal.text(HT_BUILD.clone()),
-            bsqlite.OwnedVal.text(HT_PROJECT.clone()),
-            bsqlite.OwnedVal.text(base),
-            bsqlite.OwnedVal.text(branch),
-            bsqlite.OwnedVal.text(location),
-            bsqlite.OwnedVal.text(worktree),
+            sql.text(HT_BUILD.clone()),
+            sql.text(HT_PROJECT.clone()),
+            sql.text(base),
+            sql.text(branch),
+            sql.text(location),
+            sql.text(worktree),
         ],
     )?
     ht_exec_params(path,
         "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
-        [bsqlite.OwnedVal.text(HT_ORIGINAL_REQUEST.clone()), bsqlite.OwnedVal.text(HT_BUILD.clone())],
+        [sql.text(HT_ORIGINAL_REQUEST.clone()), sql.text(HT_BUILD.clone())],
     )?
     ht_exec_params(path,
         "INSERT INTO slice_generations(build_id,operation_id,state,error_code,graph) VALUES(?,?,'interrupted','host_interrupted',NULL)",
-        [bsqlite.OwnedVal.text(HT_BUILD.clone()), bsqlite.OwnedVal.text(HT_OPERATION.clone())],
+        [sql.text(HT_BUILD.clone()), sql.text(HT_OPERATION.clone())],
     )?
     ht_exec_params(path,
         "INSERT INTO specify_turns(turn_id,mission_id,state,error,dispatch_evidence,revision_at_submit) VALUES(?,?,'interrupted','host_interrupted','dispatched',1)",
-        [bsqlite.OwnedVal.text(HT_OPERATION.clone()), bsqlite.OwnedVal.text(HT_MISSION.clone())],
+        [sql.text(HT_OPERATION.clone()), sql.text(HT_MISSION.clone())],
     )?
 }
 
-priv fn exec_multi(path: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA) catch { _ => return false }
-    true
+priv fn exec_multi(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        }
+        true
+    } catch { _ => false }
 }
 
-priv fn exec_control(path: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA) catch { _ => return false }
-    true
+priv fn exec_control(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+        }
+        true
+    } catch { _ => false }
 }
 
-priv fn exec_lifecycle(path: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(LIFECYCLE_RESUME_SCHEMA) catch { _ => return false }
-    true
+priv fn exec_lifecycle(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(LIFECYCLE_RESUME_SCHEMA)?
+        }
+        true
+    } catch { _ => false }
 }
 
-priv fn exec_handoff(path: str) -> bool needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(HANDOFF_SCHEMA) catch { _ => return false }
-    true
+priv fn exec_handoff(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(HANDOFF_SCHEMA)?
+        }
+        true
+    } catch { _ => false }
 }
 
 priv fn ht_repo(root: str) -> str {
@@ -379,10 +379,10 @@ test "conflicting inherited resume receipt refuses without admission or Git effe
         ht_exec_params(path,
             "INSERT INTO blood_lifecycle_handoffs(mission_id,request_id,build_id,operation_id,created_ms) VALUES(?,?,?,?,0)",
             [
-                bsqlite.OwnedVal.text(HT_MISSION.clone()),
-                bsqlite.OwnedVal.text(HT_REQUEST_1.clone()),
-                bsqlite.OwnedVal.text(HT_OTHER_BUILD.clone()),
-                bsqlite.OwnedVal.text(HT_OPERATION.clone()),
+                sql.text(HT_MISSION.clone()),
+                sql.text(HT_REQUEST_1.clone()),
+                sql.text(HT_OTHER_BUILD.clone()),
+                sql.text(HT_OPERATION.clone()),
             ],
         )?
 
@@ -444,18 +444,18 @@ test "a second Resume All invocation resumes an interrupted converted slice" {
 
         ht_exec_params(path,
             "UPDATE blood_multi_slices SET state='interrupted',attempt_id=?,base_commit=?,error_code='host_interrupted' WHERE slice_id='notes'",
-            [bsqlite.OwnedVal.text(HT_ATTEMPT.clone()), bsqlite.OwnedVal.text(base)],
+            [sql.text(HT_ATTEMPT.clone()), sql.text(base)],
         )?
         ht_exec_params(path,
             "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms) VALUES(?,?,'notes','interrupted',0,10)",
-            [bsqlite.OwnedVal.text(HT_ATTEMPT.clone()), bsqlite.OwnedVal.text(HT_BUILD.clone())],
+            [sql.text(HT_ATTEMPT.clone()), sql.text(HT_BUILD.clone())],
         )?
         ht_exec_params(path,
             "INSERT INTO blood_multi_worker_control(attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms) VALUES(?,?,'notes',?,NULL,0,0,0)",
             [
-                bsqlite.OwnedVal.text(HT_ATTEMPT.clone()),
-                bsqlite.OwnedVal.text(HT_BUILD.clone()),
-                bsqlite.OwnedVal.text(HT_MISSION.clone()),
+                sql.text(HT_ATTEMPT.clone()),
+                sql.text(HT_BUILD.clone()),
+                sql.text(HT_MISSION.clone()),
             ],
         )?
 
@@ -500,7 +500,7 @@ test "ready inherited launch adopts the accepted graph once and preserves per-sl
               {"id":"consumer","project_id":"${HT_PROJECT}","title":"Consumer","objective":"Consume the API","depends_on":["api"]}
             ]}
             """
-        ht_exec_params(path, "UPDATE slice_generations SET state='ready',error_code=NULL,graph=?", [bsqlite.OwnedVal.text(graph)])?
+        ht_exec_params(path, "UPDATE slice_generations SET state='ready',error_code=NULL,graph=?", [sql.text(graph)])?
         let submission = """
             {"submission_id":"selected","revision":1,"source_turn_id":"${HT_OPERATION}","modes":{
               "seq":{"builder":{"agent_id":"pi"},"steps":[]},
@@ -510,12 +510,12 @@ test "ready inherited launch adopts the accepted graph once and preserves per-sl
             }}
             """
         ht_exec_params(path, "INSERT INTO orchestration_submissions VALUES(?,'selected',1,?)",
-            [bsqlite.OwnedVal.text(HT_MISSION), bsqlite.OwnedVal.text(submission)])?
+            [sql.text(HT_MISSION), sql.text(submission)])?
         ht_exec_params(path, "INSERT INTO orchestration_approvals VALUES(?,'selected',1,'dag')",
-            [bsqlite.OwnedVal.text(HT_MISSION)])?
+            [sql.text(HT_MISSION)])?
         let handoff = r#"{"step_id":"api","objective":"Implement the contract","reference_ids":["contract-doc"],"todos":[{"id":"api","text":"Implement API","required":true}],"acceptance_checks":["Run contract tests"],"owned_paths":["src/api"]}"#
         ht_exec_params(path, "INSERT INTO orchestration_handoffs VALUES(?,'api',?)",
-            [bsqlite.OwnedVal.text(HT_BUILD), bsqlite.OwnedVal.text(handoff)])?
+            [sql.text(HT_BUILD), sql.text(handoff)])?
 
         assert !adopt_ready_launch(path, 100u64)
         assert ht_int(path, "SELECT count(*) FROM blood_multi_builds")? == 0

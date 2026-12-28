@@ -6,9 +6,11 @@ Package {
         common: Link { c_sources: ["src/toolkits/scripts/process_bridge.c", "src/skills/catalog_cache.c", "src/transport/worker_recovery_stop.c", "src/harnesses/providers/pi/lifecycle_socket.c"] },
     }
     deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "regex", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]
 }

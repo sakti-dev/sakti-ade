@@ -78,23 +78,23 @@ CREATE TABLE build_authorizations (
 );
 """
 
-priv fn a_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(A_HOST_SCHEMA)?
-    let _ = db.exec(host_blood.plan.PLAN_SQLITE_SCHEMA)?
-    let _ = db.exec(MISSION_APPROVAL_SQLITE_SCHEMA)?
+priv fn a_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(A_HOST_SCHEMA)?
+        sql.exec_script(host_blood.plan.PLAN_SQLITE_SCHEMA)?
+        sql.exec_script(MISSION_APPROVAL_SQLITE_SCHEMA)?
+    }
 }
 
-priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(project_id),
-        bsqlite.OwnedVal.text(name),
-        bsqlite.OwnedVal.text("$name-root"),
-        bsqlite.OwnedVal.text("$name-root/.git"),
-    ])?
+priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+            sql.text(project_id),
+            sql.text(name),
+            sql.text("$name-root"),
+            sql.text("$name-root/.git"),
+        ])?
+    }
 }
 
 priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.plan.StoreError } {
@@ -124,21 +124,24 @@ priv fn a_request(title: str) -> ProposeRequest {
     }
 }
 
-priv fn a_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+@derive(sql.Row)
+priv struct AValueRow {
+    pub value: str,
 }
 
-priv fn a_query_text_at(path: str, sql: str, ordinal: u64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(ordinal, 0) else { return "" }
-    let .Some(text) = cell.as_str() else { return "" }
-    text.clone()
+priv fn a_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
+}
+
+priv fn a_query_text_at(path: str, statement: str, ordinal: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let rows = sql.query_as<AValueRow>(statement, [])?
+        let .Some(row) = rows.get_cloned(ordinal) else { return "".clone() }
+        row.value.clone()
+    }
 }
 
 test "two members, exact replay after restart, and refusal of changed or stale requests" {
@@ -270,14 +273,14 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert revisions == 0
         let builds = a_query_int(path, "SELECT count(*) FROM build_authorizations")?
         assert builds == 0
-        let first_member = a_query_text_at(path, "SELECT project_id FROM mission_members ORDER BY ordinal", 0)?
+        let first_member = a_query_text_at(path, "SELECT project_id AS value FROM mission_members ORDER BY ordinal", 0)?
         assert first_member == A_PROJECT_ALPHA
-        let second_member = a_query_text_at(path, "SELECT project_id FROM mission_members ORDER BY ordinal", 1)?
+        let second_member = a_query_text_at(path, "SELECT project_id AS value FROM mission_members ORDER BY ordinal", 1)?
         assert second_member == A_PROJECT_BETA
-        let conversation = a_query_text_at(path, "SELECT conversation_id FROM mission_approvals", 0)?
+        let conversation = a_query_text_at(path, "SELECT conversation_id AS value FROM mission_approvals", 0)?
         assert canonical_uuid(conversation)
         assert conversation != mission_id
-        let saved_selection = a_query_text_at(path, "SELECT selection_json FROM mission_approvals", 0)?
+        let saved_selection = a_query_text_at(path, "SELECT selection_json AS value FROM mission_approvals", 0)?
         assert saved_selection == std.json.encode(host_blood.harnesses.providers.vibe.managed_default())
     }
 }

@@ -139,97 +139,97 @@ CREATE TABLE mission_delivery_gate (
 );
 """
 
-priv fn ws_make_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WS_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+priv fn ws_make_db(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(WS_SCHEMA)?
+        sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    }
 }
 
-priv fn ws_exec(path: str, sql: str, values: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, values)?
+priv fn ws_exec(path: str, statement: str, values: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, values)?
+    }
 }
 
-priv fn ws_seed_mission(path: str, mission_id: str, build_id: Option<str>, projects: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text("proposal-${mission_id}"),
-            bsqlite.OwnedVal.text("conversation-${mission_id}"),
-        ],
-    )?
-    for ordinal in 0..projects.len() {
-        let project_id = projects[ordinal]
-        let _ = db.exec_params(
-            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+priv fn ws_seed_mission(path: str, mission_id: str, build_id: Option<str>, projects: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.Int(ordinal.to_i64()),
-                bsqlite.OwnedVal.text(project_id),
-                bsqlite.OwnedVal.text("{\"project_id\":\"$project_id\",\"name\":\"Name $project_id\"}"),
+                sql.text(mission_id),
+                sql.text("proposal-${mission_id}"),
+                sql.text("conversation-${mission_id}"),
             ],
         )?
-    }
-    match build_id {
-        .Some(id) => {
-            let _ = db.exec_params(
-                "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms) VALUES(?,?,1,?,'{}',0)",
+        for ordinal in 0..projects.len() {
+            let project_id = projects[ordinal]
+            let _ = sql.exec(
+                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
                 [
-                    bsqlite.OwnedVal.text(id),
-                    bsqlite.OwnedVal.text(mission_id),
-                    bsqlite.OwnedVal.text("request-${id}"),
+                    sql.text(mission_id),
+                    sql.Val.Int(ordinal.to_i64()),
+                    sql.text(project_id),
+                    sql.text("{\"project_id\":\"$project_id\",\"name\":\"Name $project_id\"}"),
                 ],
             )?
-            let _ = db.exec_params(
-                "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,1,?)",
-                [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(id)],
-            )?
-        },
-        .None => {
-            let _ = db.exec_params(
-                "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
-                [bsqlite.OwnedVal.text(mission_id)],
-            )?
-        },
+        }
+        match build_id {
+            .Some(id) => {
+                let _ = sql.exec(
+                    "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms) VALUES(?,?,1,?,'{}',0)",
+                    [
+                        sql.text(id),
+                        sql.text(mission_id),
+                        sql.text("request-${id}"),
+                    ],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,1,?)",
+                    [sql.text(mission_id), sql.text(id)],
+                )?
+            },
+            .None => {
+                let _ = sql.exec(
+                    "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
+                    [sql.text(mission_id)],
+                )?
+            },
+        }
     }
 }
 
-priv fn ws_seed_pin(path: str, build_id: str, ordinal: u64, project_id: str, base: str, tip: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ws_seed_pin(path: str, build_id: str, ordinal: u64, project_id: str, base: str, tip: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     ws_exec(
         path,
         "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit) VALUES(?,?,?,'refs/heads/main',?,?)",
         [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.Int(ordinal.to_i64()),
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(base),
-            bsqlite.OwnedVal.text(tip),
+            sql.text(build_id),
+            sql.Val.Int(ordinal.to_i64()),
+            sql.text(project_id),
+            sql.text(base),
+            sql.text(tip),
         ],
     )?
 }
 
-priv fn ws_seed_slice(path: str, build_id: str, ordinal: u64, slice_id: str, project_id: str, title: str, state: str, attempt_id: str, base: str, error_code: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ws_seed_slice(path: str, build_id: str, ordinal: u64, slice_id: str, project_id: str, title: str, state: str, attempt_id: str, base: str, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let code = match error_code {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.text(value),
+        .None => sql.Val.Null,
     }
     let _ = ws_exec(
         path,
         "INSERT INTO blood_multi_slices(build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,state,attempt_id,base_commit,error_code,created_ms,updated_ms) VALUES(?,?,?,?,?,'[]','[]',?,?,?,?,0,0)",
         [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.Int(ordinal.to_i64()),
-            bsqlite.OwnedVal.text(slice_id),
-            bsqlite.OwnedVal.text(project_id),
-            bsqlite.OwnedVal.text(title),
-            bsqlite.OwnedVal.text(state),
-            bsqlite.OwnedVal.text(attempt_id),
-            bsqlite.OwnedVal.text(base),
+            sql.text(build_id),
+            sql.Val.Int(ordinal.to_i64()),
+            sql.text(slice_id),
+            sql.text(project_id),
+            sql.text(title),
+            sql.text(state),
+            sql.text(attempt_id),
+            sql.text(base),
             code,
         ],
     )?
@@ -428,12 +428,12 @@ test "mission and Worker views exclude integrated and retired attempts and valid
             db,
             "INSERT INTO blood_multi_integrations(build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms) VALUES(?,?,?,?,?,?,0)",
             [
-                bsqlite.OwnedVal.text(WS_BUILD),
-                bsqlite.OwnedVal.text("integrated"),
-                bsqlite.OwnedVal.text(WS_ATTEMPT_INTEGRATED),
-                bsqlite.OwnedVal.text(WS_PROJECT_A),
-                bsqlite.OwnedVal.text(base),
-                bsqlite.OwnedVal.text(tip),
+                sql.text(WS_BUILD),
+                sql.text("integrated"),
+                sql.text(WS_ATTEMPT_INTEGRATED),
+                sql.text(WS_PROJECT_A),
+                sql.text(base),
+                sql.text(tip),
             ],
         )?
         let entries: Vec<RegisteredEntry> = [
@@ -483,22 +483,22 @@ test "onboarding projection proves the saved managed draft and keeps wrong-Missi
             db,
             "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
             [
-                bsqlite.OwnedVal.text(WS_PROJECT_A),
-                bsqlite.OwnedVal.text("Onboarding Project"),
-                bsqlite.OwnedVal.text(root),
-                bsqlite.OwnedVal.text(common),
+                sql.text(WS_PROJECT_A),
+                sql.text("Onboarding Project"),
+                sql.text(root),
+                sql.text(common),
             ],
         )?
         ws_exec(
             db,
             "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
-            [bsqlite.OwnedVal.text(WS_ONBOARDING_MISSION), bsqlite.OwnedVal.text(WS_PROJECT_A)],
+            [sql.text(WS_ONBOARDING_MISSION), sql.text(WS_PROJECT_A)],
         )?
         let draft_json = "{\"mission_id\":\"$WS_ONBOARDING_MISSION\",\"checkout\":{\"root_path\":\"$root\",\"common_dir\":\"$common\",\"target_ref\":\"HEAD\",\"head_oid\":\"$base\"},\"base_oid\":\"$base\"}"
         ws_exec(
             db,
             "INSERT INTO blood_onboarding_managed(mission_id,draft_json,phase) VALUES(?,?,'ready')",
-            [bsqlite.OwnedVal.text(WS_ONBOARDING_MISSION), bsqlite.OwnedVal.text(draft_json)],
+            [sql.text(WS_ONBOARDING_MISSION), sql.text(draft_json)],
         )?
         let entries: Vec<RegisteredEntry> = [
             RegisteredEntry { project_id: WS_PROJECT_A, name: "Onboarding Project", root: root.clone(), common_dir: common.clone() },

@@ -71,80 +71,80 @@ priv layer RbNoTools: host_blood.toolkits.codemode.ToolDispatcher {
     }
 }
 
-priv fn rb_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn rb_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     rb_seed_mode(path, "ask_for_approval")?
 }
 
-priv fn rb_seed_mode(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
-    let _ = db.exec(RB_OUTPUT_SCHEMA)?
-    let _ = db.exec_params(
+priv fn rb_seed_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = sql.exec_script(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
+    let _ = sql.exec_script(RB_OUTPUT_SCHEMA)?
+    let _ = sql.exec(
         "INSERT INTO blood_multi_builds(
             build_id,mission_id,revision,request_id,graph_json,created_ms)
          VALUES(?,?,1,?,'{}',1)",
         [
-            bsqlite.OwnedVal.text(RB_BUILD),
-            bsqlite.OwnedVal.text(RB_MISSION),
-            bsqlite.OwnedVal.text("rb-build-request"),
+            sql.text(RB_BUILD),
+            sql.text(RB_MISSION),
+            sql.text("rb-build-request"),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_slices(
             build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
             state,attempt_id,created_ms,updated_ms)
          VALUES(?,0,?,?,'Slice','[]','[]','running',?,1,1)",
         [
-            bsqlite.OwnedVal.text(RB_BUILD),
-            bsqlite.OwnedVal.text(RB_SLICE),
-            bsqlite.OwnedVal.text(RB_PROJECT),
-            bsqlite.OwnedVal.text(RB_ATTEMPT),
+            sql.text(RB_BUILD),
+            sql.text(RB_SLICE),
+            sql.text(RB_PROJECT),
+            sql.text(RB_ATTEMPT),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
          VALUES(?,?,?,'active',1)",
         [
-            bsqlite.OwnedVal.text(RB_ATTEMPT),
-            bsqlite.OwnedVal.text(RB_BUILD),
-            bsqlite.OwnedVal.text(RB_SLICE),
+            sql.text(RB_ATTEMPT),
+            sql.text(RB_BUILD),
+            sql.text(RB_SLICE),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_worker_control(
             attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
          VALUES(?,?,?,?,NULL,0,0,1)",
         [
-            bsqlite.OwnedVal.text(RB_ATTEMPT),
-            bsqlite.OwnedVal.text(RB_BUILD),
-            bsqlite.OwnedVal.text(RB_SLICE),
-            bsqlite.OwnedVal.text(RB_MISSION),
+            sql.text(RB_ATTEMPT),
+            sql.text(RB_BUILD),
+            sql.text(RB_SLICE),
+            sql.text(RB_MISSION),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
          VALUES(?,?,?,1)",
         [
-            bsqlite.OwnedVal.text(RB_MISSION),
-            bsqlite.OwnedVal.text("rb-mode-request"),
-            bsqlite.OwnedVal.text(mode),
+            sql.text(RB_MISSION),
+            sql.text("rb-mode-request"),
+            sql.text(mode),
         ],
     )?
+    }
 }
 
-priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
+priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(
         "UPDATE blood_multi_worker_control SET generation=? WHERE attempt_id=?",
         [
-            bsqlite.OwnedVal.Int(generation.to_i64()),
-            bsqlite.OwnedVal.text(RB_ATTEMPT),
+            sql.int(generation.to_i64()),
+            sql.text(RB_ATTEMPT),
         ],
     )?
+    }
 }
 
 priv fn rb_run(generation: u64) -> host_blood.workers.PermissionRun {

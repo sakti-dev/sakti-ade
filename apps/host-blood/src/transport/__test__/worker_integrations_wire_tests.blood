@@ -21,10 +21,10 @@ priv const WIR_MISSION: str = "11111111-1111-4111-8111-111111111111"
 priv const WIR_MISSING: str = "22222222-2222-4222-8222-222222222222"
 priv const WIR_PATH: str = "/v1/missions/11111111-1111-4111-8111-111111111111/worker-integrations"
 
-priv fn wir_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wir_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
 priv fn wir_enable(path: str) needs { std.sys.Env.TestControl } {

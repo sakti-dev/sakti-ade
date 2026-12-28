@@ -14,31 +14,31 @@ CREATE TABLE IF NOT EXISTS codemode_store (
 ) STRICT;
 """
 
-priv fn cs_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn cs_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     let path = std.path.join(base.clone(), "host.sqlite3")
     std.sys.write_text(path.clone(), "")?
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(CS_SCHEMA)?
-    path
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        sql.exec_script(CS_SCHEMA)?
+        path
+    }
 }
 
 priv fn cs_seed(
     path: str, scope: str, conversation_id: str, key: str, value_json: str, updated_ms: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO codemode_store(scope,conversation_id,key,value_json,updated_ms)
-         VALUES(?,?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(conversation_id),
-            bsqlite.OwnedVal.text(key),
-            bsqlite.OwnedVal.text(value_json),
-            bsqlite.OwnedVal.Int(updated_ms),
-        ],
-    )?
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO codemode_store(scope,conversation_id,key,value_json,updated_ms)
+             VALUES(?,?,?,?,?)",
+            [
+                sql.text(scope),
+                sql.text(conversation_id),
+                sql.text(key),
+                sql.text(value_json),
+                sql.int(updated_ms),
+            ],
+        )?
+    }
 }
 
 priv fn cs_entry(key: str, value_json: str) -> StoreEntry {
@@ -71,22 +71,17 @@ priv fn cs_apply_committed(
 
 priv fn cs_updated_ms(
     path: str, scope: str, conversation_id: str, key: str,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT updated_ms FROM codemode_store WHERE scope=? AND conversation_id=? AND key=?",
-        [
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(conversation_id),
-            bsqlite.OwnedVal.text(key),
-        ],
-    )?
-    if rows.is_empty() {
-        return -1i64
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(
+            "SELECT updated_ms FROM codemode_store WHERE scope=? AND conversation_id=? AND key=?",
+            [
+                sql.text(scope),
+                sql.text(conversation_id),
+                sql.text(key),
+            ],
+        )? ?? -1i64
     }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
-    cell.as_i64() ?? -1i64
 }
 
 priv fn cs_repeat(text: str, count: u64) -> str {
@@ -182,14 +177,12 @@ test "conversation store rolls back a failed delta inside the caller transaction
         defer std.test.TempDir.close_quiet(move temp)
         let path = cs_fixture(temp.path())?
         cs_seed(path.clone(), "plan", "c", "a", "1", 1i64)?
-        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(
-            "CREATE TRIGGER cs_fail_second BEFORE INSERT ON codemode_store
-             WHEN NEW.key='y' BEGIN SELECT RAISE(ABORT,'fault'); END;",
-        ) catch { _ => assert false }
-        let failed = try {
-            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script(
+                "CREATE TRIGGER cs_fail_second BEFORE INSERT ON codemode_store
+                 WHEN NEW.key='y' BEGIN SELECT RAISE(ABORT,'fault'); END;",
+            ) catch { _ => assert false }
+            let failed = try {
                 sql.tx_write(|mut tx: sql.Tx| -> Result<u64, DurabilityError> {
                     try apply_conversation_store_delta(
                         tx, .Plan, "c",
@@ -200,20 +193,26 @@ test "conversation store rolls back a failed delta inside the caller transaction
                         2u64,
                     )
                 })?
-            }
-        } catch { _ => assert false }
-        assert failed is .Err(.Unavailable)
-        let _ = db.exec("DROP TRIGGER cs_fail_second") catch { _ => assert false }
+            } catch { _ => assert false }
+            assert failed is .Err(.Unavailable)
+            sql.exec_script("DROP TRIGGER cs_fail_second") catch { _ => assert false }
 
-        let rows = db.query_params(
-            "SELECT key, value_json FROM codemode_store WHERE scope='plan' AND conversation_id='c' ORDER BY key",
-            [],
-        ) catch { _ => assert false }
-        assert rows.len() == 1u64
-        let .Some(key_cell) = rows.cell(0u64, 0u64) else { assert false }
-        assert (key_cell.as_str() ?? assert false) == "a"
-        let .Some(value_cell) = rows.cell(0u64, 1u64) else { assert false }
-        assert (value_cell.as_str() ?? assert false) == "1"
+            let count = sql.scalar<i64>(
+                "SELECT count(*) FROM codemode_store WHERE scope='plan' AND conversation_id='c'",
+                [],
+            ) catch { _ => assert false }
+            assert count == 1i64
+            let key = sql.scalar_opt<str>(
+                "SELECT key FROM codemode_store WHERE scope='plan' AND conversation_id='c' ORDER BY key LIMIT 1",
+                [],
+            ) catch { _ => assert false }
+            assert key == .Some("a")
+            let value = sql.scalar_opt<str>(
+                "SELECT value_json FROM codemode_store WHERE scope='plan' AND conversation_id='c' ORDER BY key LIMIT 1",
+                [],
+            ) catch { _ => assert false }
+            assert value == .Some("1")
+        }
     }
 }
 

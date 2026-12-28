@@ -1,12 +1,22 @@
 namespace host_blood.workers
 
-priv fn gct_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
-    let .Some(cell) = rows.cell(row, col) else { return "" }
-    (cell.as_str() ?? "").clone()
+priv fn gct_text(rows: sql.Rows, row: u64, col: u64) -> str {
+    let .Some(record) = rows.items.get_view(row) else { return "" }
+    let .Some(view_cell) = record.vals.get_view(col) else { return "" }
+    let cell: sql.Val = view_cell.to_owned()
+    (cell.as_str() ?? "").to_owned()
 }
-priv fn gct_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
-    let .Some(cell) = rows.cell(row, col) else { return -1i64 }
+priv fn gct_i64(rows: sql.Rows, row: u64, col: u64) -> i64 {
+    let .Some(record) = rows.items.get_view(row) else { return -1i64 }
+    let .Some(view_cell) = record.vals.get_view(col) else { return -1i64 }
+    let cell: sql.Val = view_cell.to_owned()
     cell.as_i64() ?? -1i64
+}
+priv fn gct_rows(query: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, query, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        _ => fail sql.Error.Usage,
+    }
 }
 
 priv layer GraphChatFakeAcp(path: str, owner: GraphChatOwner, next_id: str): host_blood.agents.Adapter needs {
@@ -45,14 +55,13 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         let dir = std.test.TempDir.with_prefix("graph-worker-chat")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let mission = "11111111-1111-4111-8111-111111111111"
         let attempt = "22222222-2222-4222-8222-222222222222"
         let first_id = "33333333-3333-4333-8333-333333333333"
         let second_id = "44444444-4444-4444-8444-444444444444"
         let third_id = "55555555-5555-4555-8555-555555555555"
-        let db = bsqlite.Database.open_rw(path)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("""
+        sql.exec_script("""
             CREATE TABLE mission_delivery_gate(mission_id TEXT,build_id TEXT);
             CREATE TABLE blood_multi_builds(build_id TEXT,mission_id TEXT,sequence INTEGER DEFAULT 1);
             CREATE TABLE blood_multi_slices(build_id TEXT,slice_id TEXT,attempt_id TEXT,state TEXT,error_code TEXT,
@@ -92,7 +101,7 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         let .Prompt(prompt) = take_graph_chat(path, owner)? else { assert false; return }
         assert prompt.sequence == first.message.sequence && prompt.text == "First"
         assert update_graph_chat(path, owner, prompt.sequence, "Partial", false)?
-        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=2")?
+        sql.exec_script("UPDATE blood_multi_worker_control SET generation=2")?
         assert !update_graph_chat(path, owner, prompt.sequence, "Late delta", true)?
         let resumed = owner.clone()
         resumed.generation = 2u64
@@ -101,9 +110,8 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         let .Some(undelivered) = send_graph_chat(path, mission, "slice", attempt, second_id, "Second", .None)? else { assert false; return }
         assert !replayed.created && replayed.message.status == "uncertain"
         assert !undelivered.created && undelivered.message.status == "undelivered"
-        let prior = db.query("SELECT reply FROM blood_graph_chat_messages WHERE status='uncertain'")?
-        let .Some(prior_cell) = prior.cell(0u64, 0u64) else { assert false; return }
-        assert (prior_cell.as_str() ?? "") == "Partial"
+        let prior = gct_rows("SELECT reply FROM blood_graph_chat_messages WHERE status='uncertain'", [])?
+        assert gct_text(prior, 0u64, 0u64) == "Partial"
         let changed = try send_graph_chat(path, mission, "slice", attempt, first_id, "Changed", .None)
         assert changed is .Err(.Conflict)
         let .Some(third) = send_graph_chat(path, mission, "slice", attempt, third_id, "Third", .None)? else { assert false; return }
@@ -121,7 +129,7 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         assert closed is .Err(.Closed)
         let .Some(done) = send_graph_chat(path, mission, "slice", attempt, third_id, "Third", .None)? else { assert false; return }
         assert !done.created && done.message.status == "replied"
-        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=3")?
+        sql.exec_script("UPDATE blood_multi_worker_control SET generation=3")?
         let restarted = owner.clone()
         restarted.generation = 3u64
         assert open_graph_chat(path, restarted)?.is_some()
@@ -136,7 +144,7 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         }
         assert !interrupted.created && interrupted.message.status == "uncertain"
 
-        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=4")?
+        sql.exec_script("UPDATE blood_multi_worker_control SET generation=4")?
         let claim = host_blood.missions.work_slices.Claim {
             build: host_blood.missions.build.Authorization {
                 mission_id: mission.clone(), build_id: "build", revision: 1u64, base_commit: "fixture",
@@ -158,7 +166,7 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
             }
             assert run_turn(config, claim).is_ok()
         }
-        let delivered = db.query("SELECT reply FROM blood_graph_chat_messages WHERE generation=4 AND status='replied'")?
+        let delivered = gct_rows("SELECT reply FROM blood_graph_chat_messages WHERE generation=4 AND status='replied'", [])?
         assert gct_text(delivered, 0u64, 0u64) == "Review ready"
         let latest = read_chat(path, mission, "slice", .Some(attempt.clone()), ChatPage {
             attempt_id: .Some(attempt.clone()), after_message: third.message.sequence, after_reply: 0u64, limit: 25u64,
@@ -169,28 +177,28 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         assert reply.text == "Review ready" && reply.operation_id == graph_chat_operation(attempt, latest.messages[1].sequence) && !reply.running
         assert reply.message_sequence == .Some(latest.messages[1].sequence)
         assert latest.messages[1].reply_generation == .Some(reply.generation)
-        let operation = db.query_params("SELECT i.input,m.reply FROM blood_graph_chat_operations o
+        let operation = gct_rows("SELECT i.input,m.reply FROM blood_graph_chat_operations o
             JOIN blood_graph_chat_messages m ON m.seq=o.message_seq
             JOIN conversation_context_inputs i ON i.operation_id=o.operation_id
-            WHERE o.operation_id=?1", [bsqlite.OwnedVal.text(reply.operation_id)])?
+            WHERE o.operation_id=?1", [sql.text(reply.operation_id)])?
         assert gct_text(operation, 0u64, 0u64).contains("Follow up on the draft")
         assert gct_text(operation, 0u64, 1u64) == "Review ready"
         assert latest.replies[0].error_code == .Some("host_interrupted")
             || latest.replies[0].error_code == .Some("stale_attempt")
 
-        let _ = db.exec("UPDATE blood_multi_worker_control SET generation=5")?
+        sql.exec_script("UPDATE blood_multi_worker_control SET generation=5")?
         let idle = owner.clone()
         idle.generation = 5u64
         assert open_graph_chat(path, idle)?.is_some()
         assert park_graph_chat(path, idle, original, [])?
-        let _ = db.exec("UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted';
+        sql.exec_script("UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted';
                          UPDATE blood_multi_attempts SET state='interrupted'")?
         assert send_graph_chat(path, mission, "slice", attempt, "a1111111-1111-4111-8111-111111111111", "Wake", .None)?.is_some()
         assert send_graph_chat(path, mission, "slice", attempt, "a2222222-2222-4222-8222-222222222222", "Also queued", .None)?.is_some()
         assert finish_graph_chat(path, mission, "slice", attempt, "a3333333-3333-4333-8333-333333333333")?.is_some()
-        let wake = db.query("SELECT generation FROM blood_multi_worker_control")?
+        let wake = gct_rows("SELECT generation FROM blood_multi_worker_control", [])?
         assert gct_i64(wake, 0u64, 0u64) == 6i64
-        let _ = db.exec("UPDATE blood_multi_slices SET state='running',error_code=NULL;
+        sql.exec_script("UPDATE blood_multi_slices SET state='running',error_code=NULL;
                          UPDATE blood_multi_attempts SET state='active'")?
         idle.generation = 6u64
         let .Some(woken) = open_graph_chat(path, idle)? else { assert false; return }
@@ -203,5 +211,6 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         assert also.text == "Also queued"
         assert update_graph_chat(path, idle, also.sequence, "Second answer", true)?
         assert take_graph_chat(path, idle)? is .Sealed
+            }
     }
 }

@@ -115,21 +115,18 @@ priv fn wt_state(mode: str) -> std.sync.Shared<std.sync.Mutex<WrState>> {
     })
 }
 
-priv fn wt_test_mutate(path: str, sql: str) -> bool needs { std.sys.Fs } {
-    match try { bsqlite.Database.open_rw(path)? } {
-        .Ok(db) => {
-            defer bsqlite.Database.close(move db)
-            match try { db.exec(sql)? } {
-                .Ok(_) => true,
-                .Err(_) => false,
-            }
-        },
-        .Err(_) => false,
-    }
+priv fn wt_test_mutate(path: str, query: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(query)?
+            true
+        }
+    } catch { _ => false }
 }
 
 priv fn wt_prove(mut state: WrState, candidate: WitnessCandidate) -> Option<WitnessProof> needs {
     std.sys.Fs,
+    std.sys.Clock,
 } {
     state.calls += 1u64
     state.last_child = candidate.child_id.clone()
@@ -166,86 +163,99 @@ priv fn wt_prove(mut state: WrState, candidate: WitnessCandidate) -> Option<Witn
 
 priv layer WrProvider(
     cell: view std.sync.Shared<std.sync.Mutex<WrState>>,
-): WitnessProvider needs { std.sys.Fs } {
+): WitnessProvider needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
     fn prove(candidate: WitnessCandidate) -> Option<WitnessProof> {
         std.sync.Shared.with_mutex(cell) { mut state => wt_prove(mut state, candidate) }
     }
 }
 
-priv fn wt_fixture(base: str) -> str needs { std.sys.Fs } fails {
-    std.sys.IoError, bsqlite.Error,
+priv fn wt_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails {
+    std.sys.IoError, sql.Error,
 } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let path = std.path.join(root.clone(), "host.sqlite3")
     std.sys.write_text(path.clone(), "")?
-    let db = bsqlite.Database.open_rw(path.clone())?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(WR_SCHEMA)?
-    path
+    provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        sql.exec_script(WR_SCHEMA)?
+        path
+    }
 }
 
-priv fn wt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn wt_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
 }
 
 priv fn wt_exec_params(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+    path: str, query: str, params: [sql.Val],
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(query, params)?
+    }
 }
 
 priv fn wt_rows(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    db.query_params(sql, params)?
+    path: str, query: str, params: [sql.Val],
+) -> sql.Rows needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, query, params, 0u64)? {
+            sql.BatchOut.Rows { rows } => rows,
+            _ => fail sql.Error.Usage,
+        }
+    }
 }
 
-priv fn wt_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
-    let .Some(cell) = rows.cell(row, column) else { return "" }
+priv fn wt_cell_text(rows: sql.Rows, row: u64, column: u64) -> str {
+    let .Some(record) = rows.items.get_view(row) else { return "" }
+    let .Some(view_cell) = record.vals.get_view(column) else { return "" }
+    let cell: sql.Val = view_cell.to_owned()
     let .Some(text) = cell.as_str() else { return "" }
-    text.clone()
+    text.to_owned()
 }
 
-priv fn wt_cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
-    let .Some(cell) = rows.cell(row, column) else { return -999999i64 }
+priv fn wt_cell_int(rows: sql.Rows, row: u64, column: u64) -> i64 {
+    let .Some(record) = rows.items.get_view(row) else { return -999999i64 }
+    let .Some(view_cell) = record.vals.get_view(column) else { return -999999i64 }
+    let cell: sql.Val = view_cell.to_owned()
     cell.as_i64() ?? -999999i64
 }
 
 priv fn wt_text(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = wt_rows(path, sql, params)?
+    path: str, query: str, params: [sql.Val],
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rows = wt_rows(path, query, params)?
     if rows.is_empty() { return .None }
     .Some(wt_cell_text(rows, 0u64, 0u64))
 }
 
 priv fn wt_int(
-    path: str, sql: str, params: [bsqlite.OwnedVal],
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = wt_rows(path, sql, params)?
+    path: str, query: str, params: [sql.Val],
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rows = wt_rows(path, query, params)?
     if rows.is_empty() { return -999999i64 }
     wt_cell_int(rows, 0u64, 0u64)
 }
 
 priv fn wt_insert_candidate(
     path: str, child: str, old: str, state: str, run_status: str, blocker: Option<str>,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     let arguments = "{\"preset\":\"explore\",\"task\":\"$child\"}"
     wt_exec_params(
         path.clone(),
         "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
          VALUES(?,'plan','turn-1','explore',?,'Explore','Explore',?,10)",
         [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(arguments),
-            bsqlite.OwnedVal.text(run_status),
+            sql.text(child.clone()),
+            sql.text(arguments),
+            sql.text(run_status),
         ],
     )?
     wt_exec_params(
@@ -253,43 +263,49 @@ priv fn wt_insert_candidate(
         "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
          VALUES(?,?,'conv-1','parent-stamp','assignment-stamp','policy-stamp',?,'[]')",
         [
-            bsqlite.OwnedVal.text(child.clone()),
-            bsqlite.OwnedVal.text(old.clone()),
-            bsqlite.OwnedVal.text(WR_SELECTION.clone()),
+            sql.text(child.clone()),
+            sql.text(old.clone()),
+            sql.text(WR_SELECTION.clone()),
         ],
     )?
     let blocker_bind = match blocker {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(text) => sql.text(text),
+        .None => sql.Val.Null,
     }
     wt_exec_params(
         path,
         "INSERT INTO subagent_attempts(attempt_id,child_id,state,witness,blocker)
          VALUES(?,?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(old),
-            bsqlite.OwnedVal.text(child),
-            bsqlite.OwnedVal.text(state),
-            bsqlite.OwnedVal.text(WR_WITNESS.clone()),
+            sql.text(old),
+            sql.text(child),
+            sql.text(state),
+            sql.text(WR_WITNESS.clone()),
             blocker_bind,
         ],
     )?
 }
 
-priv fn wt_insert_default(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn wt_insert_default(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     wt_insert_candidate(path, WR_CHILD, WR_OLD_ATTEMPT, "pre_offer", "interrupted", .None)?
 }
 
 priv fn wt_insert_request(
     path: str, request_id: str, child: str, attempt: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
     let targets = "[{\"scope\":\"subagent\",\"mission_id\":\"${child}\",\"attempt_id\":\"${attempt}\"}]"
     wt_exec_params(
         path,
         "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?,?)",
         [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(targets),
+            sql.text(request_id),
+            sql.text(targets),
         ],
     )?
 }
@@ -309,11 +325,11 @@ priv fn wt_set_mode(
 }
 
 priv fn wt_set_mutation(
-    cell: view std.sync.Shared<std.sync.Mutex<WrState>>, path: str, sql: str,
+    cell: view std.sync.Shared<std.sync.Mutex<WrState>>, path: str, query: str,
 ) {
     std.sync.Shared.with_mutex(cell) { mut state => {
         state.mutate_path = .Some(path.clone())
-        state.mutate_sql = sql.clone()
+        state.mutate_sql = query.clone()
     }}
 }
 
@@ -376,13 +392,13 @@ test "witness recovery provider proof installs a replacement attempt with lineag
                 let assignment = wt_rows(
                     path.clone(),
                     "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-                    [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+                    [sql.text(WR_CHILD.clone())],
                 )?
                 assert wt_cell_text(assignment, 0u64, 0u64) == attempt_id
                 let new_attempt = wt_rows(
                     path.clone(),
                     "SELECT child_id,prior,state FROM subagent_attempts WHERE attempt_id=?",
-                    [bsqlite.OwnedVal.text(attempt_id.clone())],
+                    [sql.text(attempt_id.clone())],
                 )?
                 assert new_attempt.len() == 1u64
                 assert wt_cell_text(new_attempt, 0u64, 0u64) == WR_CHILD
@@ -391,13 +407,13 @@ test "witness recovery provider proof installs a replacement attempt with lineag
                 let old_attempt = wt_rows(
                     path.clone(),
                     "SELECT state FROM subagent_attempts WHERE attempt_id=?",
-                    [bsqlite.OwnedVal.text(WR_OLD_ATTEMPT.clone())],
+                    [sql.text(WR_OLD_ATTEMPT.clone())],
                 )?
                 assert wt_cell_text(old_attempt, 0u64, 0u64) == "pre_offer"
                 let run = wt_rows(
                     path.clone(),
                     "SELECT status,ended_ms IS NULL FROM subagent_runs WHERE id=?",
-                    [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+                    [sql.text(WR_CHILD.clone())],
                 )?
                 assert wt_cell_text(run, 0u64, 0u64) == "running"
                 assert wt_cell_int(run, 0u64, 1u64) == 1i64
@@ -459,17 +475,17 @@ test "witness recovery refuses a missing or mismatched provider proof without ch
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
         assert wt_text(
             path.clone(),
             "SELECT status FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some("interrupted")
         let calls = std.sync.Shared.with_mutex(cell) { state => state.calls }
         assert calls == 3u64
@@ -496,7 +512,7 @@ test "witness recovery blocks tool and reply effects and records the stored bloc
         wt_exec_params(
             path.clone(),
             "UPDATE subagent_attempts SET reply='partial',blocker='Stored effect blocker' WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(WR_OLD_ATTEMPT.clone())],
+            [sql.text(WR_OLD_ATTEMPT.clone())],
         )?
         let reply_effect = replace_witness_attempt(
             path.clone(), WR_CHILD.clone(), WR_OLD_ATTEMPT.clone(),
@@ -508,12 +524,12 @@ test "witness recovery blocks tool and reply effects and records the stored bloc
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
     }
 }
@@ -535,12 +551,12 @@ test "witness recovery rechecks witness and selection inside the writer transact
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
 
         // Restore the witness and change the assignment selection instead.
@@ -548,8 +564,8 @@ test "witness recovery rechecks witness and selection inside the writer transact
             path.clone(),
             "UPDATE subagent_attempts SET witness=? WHERE attempt_id=?",
             [
-                bsqlite.OwnedVal.text(WR_WITNESS.clone()),
-                bsqlite.OwnedVal.text(WR_OLD_ATTEMPT.clone()),
+                sql.text(WR_WITNESS.clone()),
+                sql.text(WR_OLD_ATTEMPT.clone()),
             ],
         )?
         let selection_sql = "UPDATE subagent_assignments SET selection_json='{\"configuration\":{\"agent_id\":\"codex\",\"model\":\"other\",\"options\":{}},\"profile_id\":null}' WHERE child_id='${WR_CHILD}'"
@@ -561,12 +577,12 @@ test "witness recovery rechecks witness and selection inside the writer transact
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
     }
 }
@@ -591,12 +607,12 @@ test "witness recovery never retries ambiguous dispatch" {
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
     }
 }
@@ -623,17 +639,17 @@ test "witness recovery rolls back the CAS when a later statement fails" {
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
         assert wt_text(
             path.clone(),
             "SELECT status FROM subagent_runs WHERE id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some("interrupted")
     }
 }
@@ -683,22 +699,22 @@ test "witness recovery request stores blocked receipt and replays without launch
         assert wt_text(
             path.clone(),
             "SELECT attempt_id FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_text(
             path.clone(),
             "SELECT outcome FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some("blocked")
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
 
         // Even with a positive provider proof a replay returns the durable
@@ -714,7 +730,7 @@ test "witness recovery request stores blocked receipt and replays without launch
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
     }
 }
@@ -741,22 +757,22 @@ test "witness recovery request stores stale receipt when the observation changes
         assert wt_text(
             path.clone(),
             "SELECT attempt_id FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_text(
             path.clone(),
             "SELECT outcome FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some("stale")
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
         let calls = std.sync.Shared.with_mutex(cell) { state => state.calls }
         assert calls == 1u64
@@ -792,27 +808,27 @@ test "witness recovery request stores resumed receipt and replays without a seco
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(next.clone())
         assert wt_text(
             path.clone(),
             "SELECT prior FROM subagent_attempts WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(next.clone())],
+            [sql.text(next.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_text(
             path.clone(),
             "SELECT attempt_id FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_text(
             path.clone(),
             "SELECT outcome FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some("resumed")
         assert wt_int(
             path.clone(),
             "SELECT reason IS NULL FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_A.clone()), sql.text(WR_CHILD.clone())],
         )? == 1i64
 
         wt_set_mode(cell, "deny")
@@ -826,12 +842,12 @@ test "witness recovery request stores resumed receipt and replays without a seco
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 2i64
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(next)
     }
 }
@@ -862,17 +878,17 @@ test "witness recovery requests racing for one old attempt issue one launch" {
         assert wt_text(
             path.clone(),
             "SELECT attempt_id FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_B.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_B.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_text(
             path.clone(),
             "SELECT outcome FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_B.clone()), bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_REQUEST_B.clone()), sql.text(WR_CHILD.clone())],
         )? == .Some("stale")
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 2i64
         let calls = std.sync.Shared.with_mutex(cell) { state => state.calls }
         assert calls == 1u64
@@ -903,17 +919,17 @@ test "witness recovery request rechecks membership inside the writer transaction
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM workspace_recovery_results WHERE request_id=?",
-            [bsqlite.OwnedVal.text(WR_REQUEST_A.clone())],
+            [sql.text(WR_REQUEST_A.clone())],
         )? == 0i64
         assert wt_text(
             path.clone(),
             "SELECT current_attempt FROM subagent_assignments WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == .Some(WR_OLD_ATTEMPT)
         assert wt_int(
             path.clone(),
             "SELECT count(*) FROM subagent_attempts WHERE child_id=?",
-            [bsqlite.OwnedVal.text(WR_CHILD.clone())],
+            [sql.text(WR_CHILD.clone())],
         )? == 1i64
     }
 }

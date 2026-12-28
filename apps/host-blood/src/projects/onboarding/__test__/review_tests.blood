@@ -282,12 +282,10 @@ test "Onboarding requires a completed turn and explicit confirmation for a dirty
         review_init(repo)?
         let checkout = Review.preflight(repo)?.checkout
         storage_create_fixture(path)?
-        {
-            let db = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec_params("INSERT INTO projects VALUES (?,'Setup',?,?)", [
-                bsqlite.OwnedVal.text(STORAGE_PROJECT), bsqlite.OwnedVal.text(checkout.root_path),
-                bsqlite.OwnedVal.text(checkout.common_dir),
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("INSERT INTO projects VALUES (?,'Setup',?,?)", [
+                sql.text(STORAGE_PROJECT), sql.text(checkout.root_path),
+                sql.text(checkout.common_dir),
             ])?
         }
         provide { DraftRoot.Configured(tmp.path()), Worktree.Host, Store.Sqlite(path), MissionStore.Sqlite(path) } {

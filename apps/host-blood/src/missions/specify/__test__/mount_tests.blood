@@ -111,78 +111,78 @@ priv fn mm_repo(dir: str, text: str) needs { std.sys.Process, std.sys.Fs } fails
     mm_git(dir, ["commit", "--quiet", "-m", "fixture"])?
 }
 
-priv fn mm_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(MM_SCHEMA)?
-}
-
-priv fn mm_project(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(id),
-            bsqlite.OwnedVal.text(name),
-            bsqlite.OwnedVal.text(root),
-            bsqlite.OwnedVal.text(common),
-        ],
-    )?
-}
-
-priv fn mm_mission(path: str, members: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)", [
-        bsqlite.OwnedVal.text("p-mm"),
-        bsqlite.OwnedVal.text("o-mm"),
-    ])?
-    let _ = db.exec_params("INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,'{}','{}')", [
-        bsqlite.OwnedVal.text("p-mm"),
-    ])?
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
-        [
-            bsqlite.OwnedVal.text(MM_MISSION),
-            bsqlite.OwnedVal.text("p-mm"),
-            bsqlite.OwnedVal.text("conversation-mm"),
-        ],
-    )?
-    let ordinal: u64 = 0u64
-    for member in members.view_of() {
-        let _ = db.exec_params(
-            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,'{}')",
-            [
-                bsqlite.OwnedVal.text(MM_MISSION),
-                bsqlite.OwnedVal.Int(ordinal.to_i64()),
-                bsqlite.OwnedVal.text(member),
-            ],
-        )?
-        ordinal += 1u64
+priv fn mm_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec_script(MM_SCHEMA)?
     }
 }
 
-priv fn mm_turn(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
-         VALUES(?,?,?,'inspect','{}',0,'running')",
-        [
-            bsqlite.OwnedVal.text(MM_TURN),
-            bsqlite.OwnedVal.text(MM_MISSION),
-            bsqlite.OwnedVal.text(MM_REQUEST),
-        ],
-    )?
+priv fn mm_project(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                sql.text(id),
+                sql.text(name),
+                sql.text(root),
+                sql.text(common),
+            ],
+        )?
+    }
 }
 
-priv fn mm_finish_turn(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("UPDATE specify_turns SET state='completed' WHERE turn_id=?", [
-        bsqlite.OwnedVal.text(MM_TURN),
-    ])?
+priv fn mm_mission(path: str, members: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)", [
+            sql.text("p-mm"),
+            sql.text("o-mm"),
+        ])?
+        let _ = sql.exec("INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,'{}','{}')", [
+            sql.text("p-mm"),
+        ])?
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
+            [
+                sql.text(MM_MISSION),
+                sql.text("p-mm"),
+                sql.text("conversation-mm"),
+            ],
+        )?
+        let ordinal: u64 = 0u64
+        for member in members.view_of() {
+            let _ = sql.exec(
+                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,'{}')",
+                [
+                    sql.text(MM_MISSION),
+                    sql.int(ordinal.to_i64()),
+                    sql.text(member),
+                ],
+            )?
+            ordinal += 1u64
+        }
+    }
+}
+
+priv fn mm_turn(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
+             VALUES(?,?,?,'inspect','{}',0,'running')",
+            [
+                sql.text(MM_TURN),
+                sql.text(MM_MISSION),
+                sql.text(MM_REQUEST),
+            ],
+        )?
+    }
+}
+
+priv fn mm_finish_turn(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("UPDATE specify_turns SET state='completed' WHERE turn_id=?", [
+            sql.text(MM_TURN),
+        ])?
+    }
 }
 
 priv fn mm_scope(attempt_id: str) -> host_blood.toolkits.codemode.RunScope {

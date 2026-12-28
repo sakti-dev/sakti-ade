@@ -60,64 +60,64 @@ priv fn wcr_inner_calls(cell: std.sync.Shared<std.sync.Mutex<WcrInnerState>>) ->
     std.sync.Shared.with_mutex(cell) { state => state.calls }
 }
 
-priv fn wcr_seed(path: str, repo: str, base: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);")?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
-    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
-    let _ = db.exec_params(
+priv fn wcr_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);")?
+    let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = sql.exec(
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
         [
-            bsqlite.OwnedVal.text(WCR_PROJECT),
-            bsqlite.OwnedVal.text("Live Project"),
-            bsqlite.OwnedVal.text(repo.clone()),
-            bsqlite.OwnedVal.text(std.path.join(repo, ".git")),
+            sql.text(WCR_PROJECT),
+            sql.text("Live Project"),
+            sql.text(repo.clone()),
+            sql.text(std.path.join(repo, ".git")),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
          VALUES(?,?,1,?,'{}',1)",
         [
-            bsqlite.OwnedVal.text(WCR_BUILD),
-            bsqlite.OwnedVal.text(WCR_MISSION),
-            bsqlite.OwnedVal.text("wcr-build-request"),
+            sql.text(WCR_BUILD),
+            sql.text(WCR_MISSION),
+            sql.text("wcr-build-request"),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_slices(
             build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
             state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
          VALUES(?,0,?,?,'Live Worker','[]','[]','running',?,?,'',NULL,NULL,1,1)",
         [
-            bsqlite.OwnedVal.text(WCR_BUILD),
-            bsqlite.OwnedVal.text(WCR_SLICE),
-            bsqlite.OwnedVal.text(WCR_PROJECT),
-            bsqlite.OwnedVal.text(WCR_ATTEMPT),
-            bsqlite.OwnedVal.text(base),
+            sql.text(WCR_BUILD),
+            sql.text(WCR_SLICE),
+            sql.text(WCR_PROJECT),
+            sql.text(WCR_ATTEMPT),
+            sql.text(base),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
          VALUES(?,?,?,'active',1)",
         [
-            bsqlite.OwnedVal.text(WCR_ATTEMPT),
-            bsqlite.OwnedVal.text(WCR_BUILD),
-            bsqlite.OwnedVal.text(WCR_SLICE),
+            sql.text(WCR_ATTEMPT),
+            sql.text(WCR_BUILD),
+            sql.text(WCR_SLICE),
         ],
     )?
-    let _ = db.exec_params(
+    let _ = sql.exec(
         "INSERT INTO blood_multi_worker_control(
             attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
          VALUES(?,?,?,?,NULL,0,0,1)",
         [
-            bsqlite.OwnedVal.text(WCR_ATTEMPT),
-            bsqlite.OwnedVal.text(WCR_BUILD),
-            bsqlite.OwnedVal.text(WCR_SLICE),
-            bsqlite.OwnedVal.text(WCR_MISSION),
+            sql.text(WCR_ATTEMPT),
+            sql.text(WCR_BUILD),
+            sql.text(WCR_SLICE),
+            sql.text(WCR_MISSION),
         ],
     )?
     ()
+    }
 }
 
 priv fn wcr_claim(base: str) -> host_blood.missions.work_slices.Claim {

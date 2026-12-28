@@ -66,30 +66,30 @@ CREATE TABLE IF NOT EXISTS conversation_tool_calls (
 ) STRICT;
 """
 
-priv fn cw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn cw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn cw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn cw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
 priv fn cw_seed_run(
     path: str,
     script_id: str,
     turn_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     cw_exec_params(
         path,
         "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
          VALUES(?,'worker','chat',?,1,'',0,'running',1)",
         [
-            bsqlite.OwnedVal.text(script_id),
-            bsqlite.OwnedVal.text(turn_id),
+            sql.text(script_id),
+            sql.text(turn_id),
         ],
     )?
     cw_exec_params(
@@ -97,8 +97,8 @@ priv fn cw_seed_run(
         "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,parent_script_id,pending_approval)
          VALUES('worker',?,1,'bash',1,?,NULL)",
         [
-            bsqlite.OwnedVal.text(turn_id),
-            bsqlite.OwnedVal.text(script_id),
+            sql.text(turn_id),
+            sql.text(script_id),
         ],
     )?
 }
@@ -286,12 +286,10 @@ test "approval route refuses stale leases and closed turns, and reports unavaila
         )?
         let path4 = "/v1/codemode/approvals/${card4.approval_id}"
         assert cw_reply("POST", path4, "{\"decision\":\"approve_once\"}") == iroh_error(409, "conflict")
-        let db = bsqlite.Database.open(path)?
-        defer bsqlite.Database.close(move db)
-        let rows = db.query("SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4.approval_id}'")?
-        let .Some(cell) = rows.cell(0, 0) else { assert false }
-        let .Some(status) = cell.as_str() else { assert false }
-        assert status.clone() == "interrupted"
+        let status = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.scalar_opt<str>("SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4.approval_id}'", [])?
+        }
+        assert status == .Some("interrupted".clone())
 
         cw_seed_run(path, "script-w5", "turn-w5")?
         assert host_blood.toolkits.codemode.open_approval_lease(
@@ -401,14 +399,14 @@ priv fn cw_seed_leader(
     path: str,
     tree_root: str,
     directory_id: str,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     cw_exec(path, CW_LEADER_SCHEMA)?
     cw_exec_params(
         path,
         "INSERT INTO mission_approvals(mission_id,conversation_id) VALUES(?,?)",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
-            bsqlite.OwnedVal.text(CW_LEADER_CONVERSATION),
+            sql.text(CW_LEADER_MISSION),
+            sql.text(CW_LEADER_CONVERSATION),
         ],
     )?
     cw_exec_params(
@@ -416,9 +414,9 @@ priv fn cw_seed_leader(
         "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
          VALUES(?,?,?,'Coordinate Build','{}',1,'running',0)",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_TURN),
-            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
-            bsqlite.OwnedVal.text(CW_LEADER_TURN),
+            sql.text(CW_LEADER_TURN),
+            sql.text(CW_LEADER_MISSION),
+            sql.text(CW_LEADER_TURN),
         ],
     )?
     cw_exec_params(
@@ -426,8 +424,8 @@ priv fn cw_seed_leader(
         "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
          VALUES(?,?,1,'{}','ready')",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
-            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
+            sql.text(CW_LEADER_BUILD),
+            sql.text(CW_LEADER_MISSION),
         ],
     )?
     cw_exec_params(
@@ -435,43 +433,43 @@ priv fn cw_seed_leader(
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
          VALUES(?,1,1,?)",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
-            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
+            sql.text(CW_LEADER_MISSION),
+            sql.text(CW_LEADER_BUILD),
         ],
     )?
     cw_exec_params(
         path,
         "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
-        [bsqlite.OwnedVal.text(CW_LEADER_MISSION)],
+        [sql.text(CW_LEADER_MISSION)],
     )?
     cw_exec_params(
         path,
         "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
          VALUES(?,'build',1,1,NULL,0,NULL)",
-        [bsqlite.OwnedVal.text(CW_LEADER_BUILD)],
+        [sql.text(CW_LEADER_BUILD)],
     )?
     cw_exec_params(
         path,
         "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_TURN),
-            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
+            sql.text(CW_LEADER_TURN),
+            sql.text(CW_LEADER_BUILD),
         ],
     )?
     cw_exec_params(
         path,
         "INSERT INTO worker_modes(build_id,mode) VALUES(?,'ask_for_approval')",
-        [bsqlite.OwnedVal.text(CW_LEADER_BUILD)],
+        [sql.text(CW_LEADER_BUILD)],
     )?
     cw_exec_params(
         path,
         "INSERT INTO build_members(build_id,project_id,base_commit,directory_id,path,state)
          VALUES(?,?,'base-commit',?,?,'ready')",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
-            bsqlite.OwnedVal.text(CW_LEADER_PROJECT),
-            bsqlite.OwnedVal.text(directory_id),
-            bsqlite.OwnedVal.text(tree_root),
+            sql.text(CW_LEADER_BUILD),
+            sql.text(CW_LEADER_PROJECT),
+            sql.text(directory_id),
+            sql.text(tree_root),
         ],
     )?
     cw_exec_params(
@@ -479,9 +477,9 @@ priv fn cw_seed_leader(
         "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
          VALUES(?,'specify',?,?,1,'()',1,'running',1)",
         [
-            bsqlite.OwnedVal.text(CW_LEADER_SCRIPT),
-            bsqlite.OwnedVal.text(CW_LEADER_CONVERSATION),
-            bsqlite.OwnedVal.text(CW_LEADER_TURN),
+            sql.text(CW_LEADER_SCRIPT),
+            sql.text(CW_LEADER_CONVERSATION),
+            sql.text(CW_LEADER_TURN),
         ],
     )?
     ()
@@ -508,15 +506,12 @@ priv fn cw_leader_binding(
     }
 }
 
-priv fn cw_scalar(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    match cell.as_str() {
-        .Some(value) => value.clone(),
-        .None => "",
+priv fn cw_scalar(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
+    let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(statement, [])?
     }
+    value ?? "".clone()
 }
 
 test "approval wire routes Build Leader switch mode and preserves Worker refusal" {

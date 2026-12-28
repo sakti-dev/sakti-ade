@@ -78,22 +78,22 @@ priv const FIRST_ID: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const SECOND_ID: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
 /// Create an empty Host-schema database at `path`.
-priv fn plan_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(PLAN_FIXTURE_SCHEMA)?
+priv fn plan_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(PLAN_FIXTURE_SCHEMA)?
+    }
 }
 
 /// Seed one registered Project, the way the registry's own writes do.
-priv fn plan_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
-        bsqlite.OwnedVal.text(project_id),
-        bsqlite.OwnedVal.text(name),
-        bsqlite.OwnedVal.text("$name-root"),
-        bsqlite.OwnedVal.text("$name-root/.git"),
-    ])?
+priv fn plan_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+            sql.text(project_id),
+            sql.text(name),
+            sql.text("$name-root"),
+            sql.text("$name-root/.git"),
+        ])?
+    }
 }
 
 priv fn plan_selection(agent_id: str, model: Option<str>) -> host_blood.agents.Selection {
@@ -147,24 +147,18 @@ priv fn plan_test_event(entry: host_blood.conversations.JournalEntry) -> str {
 }
 
 /// Run one read statement and return its first cell as `i64`, or `-1`.
-priv fn plan_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    cell.as_i64() ?? -1
+priv fn plan_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
 /// Run one read statement and return its only TEXT cell, or `None`.
-priv fn plan_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    if rows.is_empty() { return .None }
-    let .Some(cell) = rows.cell(0, 0) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
+priv fn plan_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value
     }
 }
 
@@ -405,8 +399,6 @@ test "Captain proposal decision and completed turn commit together" {
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
         plan_create_fixture(path)?
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
         let _ = provide { Store.Sqlite(path) } {
             Store.accept(plan_submission(FIRST_ID, "stage a proposal", [], .None),
                 [], plan_selection("vibe", .None), 10u64)?
@@ -424,9 +416,11 @@ test "Captain proposal decision and completed turn commit together" {
         assert rolled_back
         assert plan_query_text(path, "SELECT status FROM plan_turns")? == .Some("running")
         assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
-        let _ = db.exec("CREATE TABLE toolkit_plan_decisions (
-            request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id), proposal TEXT NOT NULL CHECK(json_valid(proposal))
-        )")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("CREATE TABLE toolkit_plan_decisions (
+                request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id), proposal TEXT NOT NULL CHECK(json_valid(proposal))
+            )")?
+        }
         finish_captain_turn(path, FIRST_ID, .Some(input.clone()), 21u64)?
         assert plan_query_text(path, "SELECT status FROM plan_turns")? == .Some("completed")
         assert plan_query_text(path, "SELECT json_extract(proposal,'$.brief.title') FROM toolkit_plan_decisions")? == .Some("Change")
@@ -437,9 +431,11 @@ test "Captain proposal decision and completed turn commit together" {
         }
         assert stale
         assert plan_query_int(path, "SELECT count(*) FROM toolkit_plan_decisions")? == 1
-        let _ = db.exec("CREATE TABLE mission_preparations (
-            request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id), state TEXT NOT NULL
-        )")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("CREATE TABLE mission_preparations (
+                request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id), state TEXT NOT NULL
+            )")?
+        }
         let _ = provide { Store.Sqlite(path) } {
             Store.accept(plan_submission(SECOND_ID, "answer without a proposal", [], .None),
                 [], plan_selection("vibe", .None), 23u64)?
@@ -580,10 +576,10 @@ test "Store reports an unavailable database instead of creating one" {
 }
 
 /// Run one write statement the Host's own code would have run.
-priv fn plan_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn plan_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
 test "Store reads a turn the Rust Host wrote before this adapter existed" {
@@ -677,10 +673,10 @@ BEGIN
 END;
 """
 
-priv fn plan_trigger_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(PLAN_TRIGGER_SCHEMA)?
+priv fn plan_trigger_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(PLAN_TRIGGER_SCHEMA)?
+    }
 }
 
 test "candidate Worker-mode trigger inserts a new mode, keeps an existing one, and propagates a check failure" {
@@ -693,8 +689,9 @@ test "candidate Worker-mode trigger inserts a new mode, keeps an existing one, a
         plan_exec(path, "INSERT INTO build_authorizations (build_id, mission_id) VALUES ('build-new', 'mission-new')")?
         plan_exec(path, "INSERT INTO mission_permission_modes (mission_id, mode) VALUES ('mission-new', 'accept_edits')")?
         // A database carrying the candidate trigger opens for writing under Blood.
-        let reopened = bsqlite.Database.open_rw(path)?
-        bsqlite.Database.close(move reopened)
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.scalar<i64>("SELECT 1", [])?
+        }
         // 1. A new Worker mode is inserted from the Mission permission mode.
         plan_exec(path, "INSERT INTO lifecycle_state (build_id, phase) VALUES ('build-new', 'build')")?
         assert plan_query_text(path, "SELECT mode FROM worker_modes WHERE build_id = 'build-new'")? == .Some("accept_edits")
@@ -710,7 +707,7 @@ test "candidate Worker-mode trigger inserts a new mode, keeps an existing one, a
         let rejected = try {
             plan_exec(path, "INSERT INTO lifecycle_state (build_id, phase) VALUES ('build-bad', 'build')")?
             false
-        } catch { bsqlite.Error.Constraint => true, _ => ? }
+        } catch { sql.Error.Constraint => true, _ => ? }
         assert rejected
         assert plan_query_int(path, "SELECT count(*) FROM lifecycle_state WHERE build_id = 'build-bad'")? == 0
         assert plan_query_int(path, "SELECT count(*) FROM worker_modes WHERE build_id = 'build-bad'")? == 0
@@ -730,7 +727,7 @@ test "Blood refuses the production UPSERT trigger at creation" {
             plan_exec(path, PLAN_TRIGGER_UPSERT)?
             false
         } catch {
-            bsqlite.Error.Sql { .. } => true,
+            sql.Error.Syntax { .. } => true,
             _ => ?,
         }
         assert refused

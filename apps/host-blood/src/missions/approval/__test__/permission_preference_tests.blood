@@ -53,97 +53,93 @@ CREATE TABLE blood_codemode_approval_session_grants (
 );
 """
 
-priv fn pp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn pp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(statement)?
+    }
 }
 
-priv fn pp_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn pp_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn pp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return -1 }
-    let .Some(value) = cell.as_i64() else { return -1 }
-    value
+priv fn pp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        value ?? -1i64
+    }
 }
 
-priv fn pp_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query(sql)?
-    let .Some(cell) = rows.cell(0, 0) else { return "" }
-    let .Some(value) = cell.as_str() else { return "" }
-    value.clone()
+priv fn pp_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<str> = sql.scalar_opt<str>(statement, [])?
+        value ?? "".clone()
+    }
 }
 
-priv fn pp_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO mission_approvals(
-            mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
-         VALUES(?,?,1,?,'{}','{}')",
-        [
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.text("proposal-${mission_id}"),
-            bsqlite.OwnedVal.text("conversation-${mission_id}"),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text(mode),
-        ],
-    )?
+priv fn pp_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO mission_approvals(
+                mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+             VALUES(?,?,1,?,'{}','{}')",
+            [
+                sql.text(mission_id.clone()),
+                sql.text("proposal-${mission_id}"),
+                sql.text("conversation-${mission_id}"),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
+            [
+                sql.text(mission_id),
+                sql.text(mode),
+            ],
+        )?
+    }
 }
 
-priv fn pp_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
-         VALUES(?,1,1,?)",
-        [
-            bsqlite.OwnedVal.text(mission_id),
-            bsqlite.OwnedVal.text(build_id.clone()),
-        ],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO lifecycle_state(build_id,phase) VALUES(?,'build')",
-        [bsqlite.OwnedVal.text(build_id.clone())],
-    )?
-    let _ = db.exec_params(
-        "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(mode),
-        ],
-    )?
+priv fn pp_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+             VALUES(?,1,1,?)",
+            [
+                sql.text(mission_id),
+                sql.text(build_id.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO lifecycle_state(build_id,phase) VALUES(?,'build')",
+            [sql.text(build_id.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)",
+            [
+                sql.text(build_id),
+                sql.text(mode),
+            ],
+        )?
+    }
 }
 
-priv fn pp_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO blood_codemode_approval_session_grants(
-            sequence,scope,conversation_id,mission_id,native_session,mode,action_key,created_ms)
-         VALUES(?,?,?,?,?,'accept_edits','key',1)",
-        [
-            bsqlite.OwnedVal.Int(sequence),
-            bsqlite.OwnedVal.text("specify"),
-            bsqlite.OwnedVal.text("conversation-${mission_id}"),
-            bsqlite.OwnedVal.text(mission_id.clone()),
-            bsqlite.OwnedVal.text("native-${mission_id}"),
-        ],
-    )?
+priv fn pp_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO blood_codemode_approval_session_grants(
+                sequence,scope,conversation_id,mission_id,native_session,mode,action_key,created_ms)
+             VALUES(?,?,?,?,?,'accept_edits','key',1)",
+            [
+                sql.int(sequence),
+                sql.text("specify"),
+                sql.text("conversation-${mission_id}"),
+                sql.text(mission_id.clone()),
+                sql.text("native-${mission_id}"),
+            ],
+        )?
+    }
 }
 
 test "mission permission: before Build preserves initial mode, scopes Mission, and retires grants" {
@@ -230,9 +226,9 @@ test "mission permission: during Build updates worker_modes in one write and kee
             CREATE TABLE mission_permission_overrides (mission_id TEXT PRIMARY KEY, mode TEXT NOT NULL);
         """)?
         pp_exec_params(legacy, "INSERT INTO mission_approvals VALUES(1,?,?,1,?,'{}','{}')", [
-            bsqlite.OwnedVal.text(PP_MISSION_A),
-            bsqlite.OwnedVal.text("proposal-a"),
-            bsqlite.OwnedVal.text("conversation-a"),
+            sql.text(PP_MISSION_A),
+            sql.text("proposal-a"),
+            sql.text("conversation-a"),
         ])?
         set_permission_mode(legacy, PP_MISSION_A, .FullAccess)?
         assert effective_permission_mode(legacy, PP_MISSION_A)? is .Some(.FullAccess)

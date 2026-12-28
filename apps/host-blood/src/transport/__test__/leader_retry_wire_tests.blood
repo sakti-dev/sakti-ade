@@ -96,19 +96,19 @@ priv struct LrwError {
     pub body: LrwErrorBody,
 }
 
-priv fn lrw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(sql, params)?
+priv fn lrw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec(statement, params)?
+    }
 }
 
-priv fn lrw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(sql)?
+priv fn lrw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+    let _ = sql.exec_script(statement)?
+    }
 }
 
-priv fn lrw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lrw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     lrw_exec(path, LRW_SCHEMA)?
     let brief = host_blood.missions.approval.MissionBrief {
         title: "Wire Retry".clone(),
@@ -124,11 +124,11 @@ priv fn lrw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
             mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
          VALUES(?,?,1,?,?,?)",
         [
-            bsqlite.OwnedVal.text(LRW_MISSION),
-            bsqlite.OwnedVal.text("proposal-${LRW_MISSION}"),
-            bsqlite.OwnedVal.text("77777777-7777-4777-8777-777777777777"),
-            bsqlite.OwnedVal.text(std.json.encode(brief)),
-            bsqlite.OwnedVal.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
+            sql.text(LRW_MISSION),
+            sql.text("proposal-${LRW_MISSION}"),
+            sql.text("77777777-7777-4777-8777-777777777777"),
+            sql.text(std.json.encode(brief)),
+            sql.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
         ],
     )?
     let project = std.json.encode(host_blood.missions.approval.ProposalProject {
@@ -142,9 +142,9 @@ priv fn lrw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json)
          VALUES(?,0,?,?)",
         [
-            bsqlite.OwnedVal.text(LRW_MISSION),
-            bsqlite.OwnedVal.text(LRW_PROJECT),
-            bsqlite.OwnedVal.text(project),
+            sql.text(LRW_MISSION),
+            sql.text(LRW_PROJECT),
+            sql.text(project),
         ],
     )?
     lrw_exec_params(
@@ -152,8 +152,8 @@ priv fn lrw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply,error_code)
          VALUES(?,?,'failed','','harness_unavailable')",
         [
-            bsqlite.OwnedVal.text(LRW_ATTEMPT),
-            bsqlite.OwnedVal.text(LRW_MISSION),
+            sql.text(LRW_ATTEMPT),
+            sql.text(LRW_MISSION),
         ],
     )?
     lrw_exec(path, "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES('${LRW_MISSION}',1)")?
