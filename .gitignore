@@ -4,6 +4,7 @@
 .direnv/
 .agent-sources/
 /.agents/skills/*
+!/.agents/skills/blood/
 !/.agents/skills/blood-rewrite-e2e/
 !/.agents/skills/blood-rewrite-wave/
 !/.agents/skills/blood-troubleshoot/
