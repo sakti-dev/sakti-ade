@@ -83,7 +83,9 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
 ///
 /// Admission stays on the read/approve seams: an approval is durable before
 /// the reply and never runs a Worker on the request path.
-priv fn build_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn build_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let route = ctx.to_iroh_route()
+    let text = ctx.body
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
     provide {
         host_blood.missions.build.Store.Sqlite(path),
@@ -95,9 +97,9 @@ priv fn build_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, s
         host_blood.projects.GitCheckoutResolver,
         host_blood.missions.work_slices.Slices.Sqlite(path),
     } {
-        if route.path.ends_with("/work-slices") {
+        if ctx.path.ends_with("/work-slices") {
             if delivery_enabled() {
-                return delivery_work_slice_request(path, route)
+                return delivery_work_slice_request_ctx(path, ctx)
             }
             return work_slice_read_wire(route.method, route.path)
         }

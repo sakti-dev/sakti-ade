@@ -66,41 +66,29 @@ priv fn wad_page(query: Option<str>) -> Option<(Option<str>, u64)> {
 }
 
 // The parent attaches this dispatcher to Iroh after the domain implementation binds.
-priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
+priv fn worker_attempt_details_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
-    let query_parts = route.path.split("?")
-    let base = query_parts[0]
-    let query: Option<str> = if query_parts.len() == 2 {
-        .Some(query_parts[1].clone())
-    } else {
-        .None
-    }
-    let parts = base.split("/")
-    if parts.len() < 5 || parts[1] != "v1" || parts[2] != "missions" {
-        return .None
-    }
-    let blockers = parts.len() == 5 && parts[4] == "worker-blockers"
-    let history = parts.len() == 7
-        && parts[4] == "work-slices"
-        && parts[6] == "attempts"
-    let detail_route = parts.len() == 8
-        && parts[4] == "work-slices"
-        && parts[6] == "attempts"
+    let mission = ctx.param("mission_id") ?? return .None
+    let blockers = ctx.path.ends_with("/worker-blockers")
+    let history = ctx.param("slice_id") is .Some(_) && ctx.param("attempt_id") is .None
+    let detail_route = ctx.param("slice_id") is .Some(_) && ctx.param("attempt_id") is .Some(_)
     if !blockers && !history && !detail_route {
         return .None
     }
-    if route.method != "GET" {
+    if ctx.raw_method != "GET" {
         return .Some(iroh_error(405, "method_not_allowed"))
     }
-    if query_parts.len() > 2 {
-        return .Some(iroh_error(400, "invalid_request"))
+    if ctx.query is .Some(raw_q) {
+        if raw_q.contains("?") {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
     }
+    let query = ctx.query.clone()
     if blockers {
         if query is .Some(_) {
             return .Some(iroh_error(400, "invalid_request"))
         }
-        let mission = parts[3]
         if !host_blood.workers.attempt_details.canonical_uuid(mission.clone()) {
             return .Some(iroh_error(400, "invalid_request"))
         }
@@ -110,9 +98,8 @@ priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
         }
         return .Some(iroh_reply(200, reply))
     }
+    let slice_id = ctx.param("slice_id") ?? return .None
     if history {
-        let mission = parts[3]
-        let slice_id = parts[5]
         if !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
             || !host_blood.workers.attempt_details.valid_slice_id(slice_id.clone()) {
             return .Some(iroh_error(400, "invalid_request"))
@@ -126,9 +113,7 @@ priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
         }
         return .Some(iroh_reply(200, reply))
     }
-    let mission = parts[3]
-    let slice_id = parts[5]
-    let attempt_id = parts[7]
+    let attempt_id = ctx.param("attempt_id") ?? return .None
     if query is .Some(_)
         || !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
         || !host_blood.workers.attempt_details.valid_slice_id(slice_id.clone())
@@ -140,4 +125,22 @@ priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
         error => return .Some(wad_error(error)),
     }
     .Some(iroh_reply(200, reply))
+}
+
+priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_MISSION_WORKER_BLOCKERS
+                && id != ROUTE_MISSION_ATTEMPTS
+                && id != ROUTE_MISSION_ATTEMPT_DETAIL
+            {
+                return .None
+            }
+            worker_attempt_details_route_ctx(ctx)
+        },
+        _ => .None,
+    }
 }

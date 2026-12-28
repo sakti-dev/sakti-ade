@@ -18,30 +18,28 @@ pub fn skills_router() -> Router {
         .any("/local/*rest", ROUTE_SKILL_LOCAL)
 }
 
-priv fn dispatch_skill_registry(route: IrohRoute, text: str) -> str needs {
+priv fn dispatch_skill_registry_ctx(ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.skills.Registry.Sqlite(path) } {
-        skill_registry_wire(route, text) ?? iroh_error(404, "unknown_request")
+        skill_registry_wire_ctx(ctx) ?? iroh_error(404, "unknown_request")
     }
 }
 
 priv fn skills_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
-    let route = ctx.to_iroh_route()
-    let text = ctx.body
     match id {
-        ROUTE_SKILL_SOURCE_INSTALL | ROUTE_SKILL_LOCAL => .Some(skill_source_request(route, text)),
+        ROUTE_SKILL_SOURCE_INSTALL | ROUTE_SKILL_LOCAL => .Some(skill_source_request_ctx(ctx)),
         ROUTE_SKILL_MANAGED_ROOT => {
-            if route.method == "POST" && skill_collection_install_body(text) {
-                .Some(skill_source_request(route, text))
+            if ctx.raw_method == "POST" && skill_collection_install_body(ctx.body) {
+                .Some(skill_source_request_ctx(ctx))
             } else {
-                .Some(dispatch_skill_registry(route, text))
+                .Some(dispatch_skill_registry_ctx(ctx))
             }
         },
-        ROUTE_SKILL_MANAGED_SUB => .Some(dispatch_skill_registry(route, text)),
+        ROUTE_SKILL_MANAGED_SUB => .Some(dispatch_skill_registry_ctx(ctx)),
         _ => .None,
     }
 }

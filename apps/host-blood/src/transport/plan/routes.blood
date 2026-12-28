@@ -22,7 +22,7 @@ priv fn plan_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
     match id {
         ROUTE_PLAN_ROOT | ROUTE_PLAN_TURNS => .Some(plan_request(route, text)),
         ROUTE_PLAN_TURN_CANCEL | ROUTE_EXPLORATION => {
-            .Some(plan_exploration_route(route, text) ?? iroh_error(404, "unknown_request"))
+            .Some(plan_exploration_route_ctx(ctx) ?? iroh_error(404, "unknown_request"))
         },
         ROUTE_PLAN_PERMISSION_MODE => {
             .Some(plan_permission_route(route, text) ?? iroh_error(404, "unknown_request"))

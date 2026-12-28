@@ -78,28 +78,44 @@ priv fn workspace_dispatch(request: [u8]) -> Option<str> needs {
     workspace_route(route, text)
 }
 
-priv fn workspace_route(route: IrohRoute, text: str) -> Option<str> needs {
+priv fn workspace_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     host_blood.toolkits.scripts.ScriptBridge,
 } {
-    let query = route.path.split("?")
-    let parts = query[0].split("/")
-    if parts.len() != 5 && parts.len() != 7 { return .None }
-    if parts[1] != "v1" { return .None }
-    let mission = parts[2] == "missions"
-    if !mission && parts[2] != "projects" { return .None }
-    let action = parts[parts.len() - 1]
-    let member = parts.len() == 7
+    let mission = ctx.param("mission_id") is .Some(_)
+    let member = ctx.param("project_id") is .Some(_)
+    let raw_id = if mission {
+        ctx.param("mission_id") ?? return .None
+    } else {
+        ctx.param("id") ?? return .None
+    }
+    let action = if ctx.path.ends_with("/files") {
+        "files"
+    } else if ctx.path.ends_with("/diff") {
+        "diff"
+    } else if ctx.path.ends_with("/git") {
+        "git"
+    } else if ctx.path.ends_with("/scripts") {
+        "scripts"
+    } else {
+        return .None
+    }
     if member {
-        if !mission || parts[4] != "projects" || (action != "files" && action != "diff") { return .None }
+        if !mission || (action != "files" && action != "diff") { return .None }
     } else {
         if action != "git" && action != "scripts" && !(action == "files" && !mission) { return .None }
     }
-    let id = host_blood.plan.request_uuid(parts[3]) ?? return .Some(iroh_error(400, "invalid_request"))
-    if route.method != "GET" && !(action == "scripts" && route.method == "POST") {
+    let id = host_blood.plan.request_uuid(raw_id) ?? return .Some(iroh_error(400, "invalid_request"))
+    let method = ctx.raw_method
+    let text = ctx.body
+    if method != "GET" && !(action == "scripts" && method == "POST") {
         return .Some(iroh_error(405, "method_not_allowed"))
     }
-    if query.len() > 2 || (query.len() == 2 && action != "files") { return .Some(iroh_error(400, "invalid_request")) }
+    if ctx.query is .Some(raw_q) {
+        if raw_q.contains("?") || action != "files" {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+    }
     let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
     let data = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? (std.path.parent(path) ?? "")
     provide {
@@ -125,10 +141,11 @@ priv fn workspace_route(route: IrohRoute, text: str) -> Option<str> needs {
                 [host_blood.toolkits.workspace.RegisteredWorkspace.find(id) catch { error => return .Some(workspace_view_error(error)) }]
             }
             let scope = if mission { "mission:${id}" } else { "project:${id}" }
-            return .Some(workspace_scripts(scope, members, route.method, text))
+            return .Some(workspace_scripts(scope, members, method, text))
         }
         let target = if member {
-            let project = host_blood.plan.request_uuid(parts[5]) ?? return .Some(iroh_error(400, "invalid_request"))
+            let raw_project = ctx.param("project_id") ?? return .None
+            let project = host_blood.plan.request_uuid(raw_project) ?? return .Some(iroh_error(400, "invalid_request"))
             host_blood.toolkits.workspace.MissionWorkspace.project(id, project) catch {
                 host_blood.toolkits.workspace.ViewError.BuildNotFound => {
                     if action == "diff" && delivery_enabled() { return .None }
@@ -144,13 +161,33 @@ priv fn workspace_route(route: IrohRoute, text: str) -> Option<str> needs {
             let value = host_blood.toolkits.workspace.WorkspaceRead.changes(tree) catch { error => return .Some(workspace_view_error(error)) }
             return .Some(iroh_reply(200, value))
         }
-        if query.len() == 2 {
-            let relative = workspace_query_path(query[1]) catch { error => return .Some(workspace_view_error(error)) }
+        if ctx.query is .Some(raw_q) {
+            let relative = workspace_query_path(raw_q) catch { error => return .Some(workspace_view_error(error)) }
             let value = host_blood.toolkits.workspace.WorkspaceRead.preview(tree, relative) catch { error => return .Some(workspace_view_error(error)) }
             return .Some(iroh_reply(200, value))
         }
         let value = host_blood.toolkits.workspace.WorkspaceRead.files(tree) catch { error => return .Some(workspace_view_error(error)) }
         .Some(iroh_reply(200, value))
+    }
+}
+
+priv fn workspace_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_PROJECT_WORKSPACE
+                && id != ROUTE_MISSION_GIT
+                && id != ROUTE_MISSION_SCRIPTS
+                && id != ROUTE_MISSION_MEMBER_WORKSPACE
+            {
+                return .None
+            }
+            workspace_route_ctx(ctx)
+        },
+        _ => .None,
     }
 }
 

@@ -30,7 +30,7 @@ priv fn projects_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs
     match id {
         ROUTE_PROJECT_LIST_OR_REGISTER => .Some(dispatch_project_request(text)),
         ROUTE_PROJECT_CLONE => .Some(project_clone_request(route, text)),
-        ROUTE_PROJECT_ONBOARDING => .Some(onboarding_request(route, text)),
+        ROUTE_PROJECT_ONBOARDING => .Some(onboarding_request_ctx(ctx)),
         _ => .None,
     }
 }
@@ -41,7 +41,7 @@ priv fn projects_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
 } {
     match id {
         ROUTE_PROJECT_WORKSPACE => {
-            .Some(workspace_route(ctx.to_iroh_route(), ctx.body) ?? iroh_error(404, "unknown_request"))
+            .Some(workspace_route_ctx(ctx) ?? iroh_error(404, "unknown_request"))
         },
         _ => .None,
     }

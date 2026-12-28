@@ -20,39 +20,41 @@ priv struct RepairEnvelope {
     pub body: host_blood.missions.delivery.RepairRequest,
 }
 
-priv fn recovery_route(route: IrohRoute, text: str) -> Option<str> needs {
+priv fn recovery_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
-    if conversation_context_route(route.method.clone(), route.path.clone()) is .Some(reply) {
-        return .Some(reply)
-    }
-    if worker_chat_route(route.method.clone(), route.path.clone(), text.clone()) is .Some(reply) {
-        return .Some(reply)
-    }
-    if verify_follow_route(route.method.clone(), route.path.clone(), text.clone()) is .Some(reply) {
-        return .Some(reply)
-    }
-    if chat_stream_snapshot_route(route.method.clone(), route.path.clone()) is .Some(reply) {
-        return .Some(reply)
-    }
     if !multi_enabled() { return .None }
-    let parts = route.path.split("/")
-    if parts.len() < 6 || parts[1] != "v1" || parts[2] != "missions" { return .None }
     let path = build_db() ?? return .None
-    let mission = parts[3]
-    if parts.len() == 6 && parts[4] == "workers" && parts[5] == "permissions" {
-        if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+    let mission = ctx.param("mission_id") ?? return .None
+    let method = ctx.raw_method
+    let text = ctx.body
+    if ctx.path.ends_with("/workers/permissions") {
+        if method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
         let history = host_blood.workers.mission_permission_history(path, mission) catch {
             error => return .Some(multi_error(error)),
         }
         return .Some(iroh_reply(200, history))
     }
-    if (parts.len() == 7 || parts.len() == 8) && parts[4] == "workers" && parts[6] == "permissions" {
-        let permission: Option<str> = if parts.len() == 8 { .Some(parts[7].clone()) } else { .None }
-        return .Some(worker_permission_wire(path, route.method, mission, parts[5], permission, text))
+    if ctx.param("worker_id") is .Some(worker_id) {
+        if ctx.param("permission_id") is .Some(perm_id) {
+            return .Some(worker_permission_wire(path, method, mission, worker_id, .Some(perm_id), text))
+        }
+        if ctx.path.ends_with("/permissions") {
+            return .Some(worker_permission_wire(path, method, mission, worker_id, .None, text))
+        }
+        if ctx.param("command") is .Some(raw_command) {
+            if method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+            let command = host_blood.missions.delivery.worker_command(raw_command) ?? return .Some(iroh_error(400, "invalid_request"))
+            let input = std.json.decode<WorkerCommandEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+            let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+            let fresh = host_blood.missions.delivery.control_worker(
+                path, mission, worker_id, command, input.body, host_blood.projects.onboarding.now_ms(),
+            ) catch { error => return .Some(multi_error(error)) }
+            return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
+        }
     }
-    if parts.len() == 6 && parts[4] == "workers" && parts[5] == "permission-mode" {
-        if route.method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
+    if ctx.path.ends_with("/workers/permission-mode") {
+        if method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
         let input = std.json.decode<PermissionModeEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
         let fresh = host_blood.missions.delivery.set_permission_mode(path, mission, input.body) catch {
@@ -60,18 +62,8 @@ priv fn recovery_route(route: IrohRoute, text: str) -> Option<str> needs {
         }
         return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
     }
-    if parts.len() == 7 && parts[4] == "workers" {
-        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
-        let command = host_blood.missions.delivery.worker_command(parts[6]) ?? return .Some(iroh_error(400, "invalid_request"))
-        let input = std.json.decode<WorkerCommandEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
-        let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
-        let fresh = host_blood.missions.delivery.control_worker(
-            path, mission, parts[5], command, input.body, host_blood.projects.onboarding.now_ms(),
-        ) catch { error => return .Some(multi_error(error)) }
-        return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
-    }
-    if parts.len() == 6 && parts[4] == "verify" && parts[5] == "repair" {
-        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+    if ctx.path.ends_with("/verify/repair") {
+        if method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
         let input = std.json.decode<RepairEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
             let current = host_blood.missions.delivery.Scheduler.current(mission) catch {

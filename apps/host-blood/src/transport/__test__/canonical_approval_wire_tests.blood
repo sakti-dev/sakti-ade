@@ -181,11 +181,25 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
     }
     canw_exec_params(
         path,
+        "DELETE FROM exploration_projects WHERE exploration_id IN (SELECT exploration_id FROM explorations WHERE request_id=?)",
+        [sql.text(CANW_PLAN_TURN)],
+    )?
+    canw_exec_params(
+        path,
         "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
         [
             sql.text(CANW_EXPLORATION),
             sql.text("Pinned finding"),
             sql.text(CANW_PLAN_TURN),
+        ],
+    )?
+    canw_exec_params(
+        path,
+        "INSERT INTO exploration_projects(exploration_id,project_id,name,commit_id) VALUES(?,?,?,NULL)",
+        [
+            sql.text(CANW_EXPLORATION),
+            sql.text(CANW_PROJECT),
+            sql.text("Fixture Repo"),
         ],
     )?
 }

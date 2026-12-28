@@ -202,14 +202,14 @@ priv fn inv_missions_body(page: host_blood.missions.approval.MissionListPage) ->
 ///
 /// Returns `.None` for every other path and for non-GET proposal requests so
 /// the existing proposal write handler keeps ownership of commands.
-priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
+priv fn mission_inventory_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
-    let path_parts = route.path.split("?")
-    let base = path_parts[0]
+    let base = ctx.path
+    let raw_query = ctx.query.clone() ?? ""
     if base == "/v1/mission-proposals" {
-        if route.method != "GET" { return .None }
-        let .Some(query) = inv_parse_query(inv_query_text(route.path.clone()), true) else {
+        if ctx.raw_method != "GET" { return .None }
+        let .Some(query) = inv_parse_query(raw_query, true) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
@@ -225,8 +225,8 @@ priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
         return .Some(iroh_reply(200, page))
     }
     if base == "/v1/missions" {
-        if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
-        let .Some(query) = inv_parse_query(inv_query_text(route.path.clone()), false) else {
+        if ctx.raw_method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let .Some(query) = inv_parse_query(raw_query, false) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
@@ -252,6 +252,19 @@ priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
         return .Some(inv_reply_raw(200, inv_missions_body(page)))
     }
     .None
+}
+
+priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_PROPOSALS_ROOT && id != ROUTE_MISSIONS_ROOT { return .None }
+            mission_inventory_route_ctx(ctx)
+        },
+        _ => .None,
+    }
 }
 
 /// Test and dispatch seam for the collection routes.

@@ -13,13 +13,15 @@ namespace host_blood
 // The integration owner registers the routes in `iroh_dispatch` and the
 // `worker` activity subscription; the seams below are `pub` for that.
 
-priv fn build_mission_id(path: str, tail: str) -> Option<str> {
-    let parts = path.split("/")
-    if parts.len() != 5 { return .None }
-    if parts[1] != "v1" || parts[2] != "missions" || parts[4] != tail || parts[3].is_empty() {
-        return .None
+priv fn build_mission_id_via_router(path: str, expected_id: u32) -> Option<str> {
+    let (matched, ctx) = iroh_host_router().dispatch("GET", path, "")
+    match matched {
+        .Matched { id, .. } => {
+            if id != expected_id { return .None }
+            ctx.param("mission_id")
+        },
+        _ => .None,
     }
-    .Some(parts[3].clone())
 }
 
 priv fn build_wire_error(error: host_blood.missions.build.Error) -> str {
@@ -69,7 +71,7 @@ priv struct BuildWireRequest {
 
 /// `GET /v1/missions/{id}/build`: the durable authorization for the approved revision.
 pub fn build_read_wire(method: str, path: str) -> str needs { host_blood.missions.build.Builds } {
-    let mission_id = build_mission_id(path, "build") ?? return iroh_error(404, "unknown_request")
+    let mission_id = build_mission_id_via_router(path, ROUTE_MISSION_BUILD) ?? return iroh_error(404, "unknown_request")
     if method != "GET" { return iroh_error(405, "method_not_allowed") }
     let saved = host_blood.missions.build.Builds.current(mission_id) catch {
         error => return build_wire_error(error),
@@ -85,7 +87,7 @@ pub fn build_read_wire(method: str, path: str) -> str needs { host_blood.mission
 /// repeating the same body: the same request id returns the same Build with
 /// `200` and changes under that id stay a request-id conflict.
 pub fn build_approve_wire(method: str, path: str, body: str) -> str needs { host_blood.missions.build.Builds } {
-    let mission_id = build_mission_id(path, "build") ?? return iroh_error(404, "unknown_request")
+    let mission_id = build_mission_id_via_router(path, ROUTE_MISSION_BUILD) ?? return iroh_error(404, "unknown_request")
     if method != "POST" { return iroh_error(405, "method_not_allowed") }
     let input = std.json.decode<BuildWireRequest>(body) ?? return iroh_error(400, "invalid_request")
     if input.request_id.is_empty() || input.revision == 0 || input.deliverable_id.is_empty() {
@@ -202,7 +204,7 @@ priv fn work_slice_wire_diff(diff: host_blood.missions.work_slices.ResultDiff) -
 /// The page is the store default; this route takes no cursor because the
 /// reply's `cursor` is the head a subscription replays from.
 pub fn work_slice_read_wire(method: str, path: str) -> str needs { host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices } {
-    let mission_id = build_mission_id(path, "work-slices") ?? return iroh_error(404, "unknown_request")
+    let mission_id = build_mission_id_via_router(path, ROUTE_MISSION_WORK_SLICES) ?? return iroh_error(404, "unknown_request")
     if method != "GET" { return iroh_error(405, "method_not_allowed") }
     let saved = host_blood.missions.build.Builds.current(mission_id) catch {
         error => return build_wire_error(error),

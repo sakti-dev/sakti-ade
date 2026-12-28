@@ -5,11 +5,23 @@ namespace host_blood
 
 priv const ROUTE_CHAT_STREAM_ONBOARDING: u32 = 50u32
 priv const ROUTE_CHAT_STREAM_SPECIFY: u32 = 51u32
+priv const ROUTE_CHAT_STREAM_SNAPSHOT: u32 = 52u32
+priv const ROUTE_CONVERSATION_CONTEXT_WORKERS: u32 = 53u32
+priv const ROUTE_CONVERSATION_CONTEXT_OP: u32 = 54u32
+priv const ROUTE_CONVERSATION_CONTEXT_RAW: u32 = 55u32
+
+priv fn conversation_context_router() -> Router {
+    Router.new()
+        .any("/workers/{id}", ROUTE_CONVERSATION_CONTEXT_WORKERS)
+        .any("/{id}/raw", ROUTE_CONVERSATION_CONTEXT_RAW)
+        .any("/{id}", ROUTE_CONVERSATION_CONTEXT_OP)
+}
 
 priv fn chat_stream_router() -> Router {
     Router.new()
         .any("/onboarding/{id}", ROUTE_CHAT_STREAM_ONBOARDING)
         .any("/specify/{id}", ROUTE_CHAT_STREAM_SPECIFY)
+        .any("/{scope}/{id}", ROUTE_CHAT_STREAM_SNAPSHOT)
 }
 
 /// Complete declarative route table for the Blood Host over Iroh.
@@ -22,6 +34,7 @@ pub fn iroh_host_router() -> Router {
         .any("/v1/explorations/{exploration_id}", ROUTE_EXPLORATION)
         .nest("/v1/mission-proposals", proposals_router())
         .nest("/v1/chat-stream", chat_stream_router())
+        .nest("/v1/conversation-context", conversation_context_router())
         .nest("/v1/codemode", codemode_router())
         .nest("/v1/workspace", workspace_recovery_router())
         .nest("/v1/missions", missions_router())
@@ -31,8 +44,14 @@ priv fn dispatch_core_iroh_id(id: u32, ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     match id {
-        ROUTE_CHAT_STREAM_ONBOARDING => return activity_request(ctx.to_iroh_route()),
-        ROUTE_CHAT_STREAM_SPECIFY => return specify_request(ctx.to_iroh_route(), ctx.body),
+        ROUTE_CHAT_STREAM_ONBOARDING => return activity_request_ctx(ctx),
+        ROUTE_CHAT_STREAM_SPECIFY => return specify_request_ctx(ctx),
+        ROUTE_CHAT_STREAM_SNAPSHOT => {
+            return chat_stream_snapshot_route(ctx.raw_method, ctx.raw_path) ?? iroh_error(404, "unknown_request")
+        },
+        ROUTE_CONVERSATION_CONTEXT_WORKERS | ROUTE_CONVERSATION_CONTEXT_OP | ROUTE_CONVERSATION_CONTEXT_RAW => {
+            return conversation_context_route_ctx(id, ctx) ?? iroh_error(404, "unknown_request")
+        },
         _ => (),
     }
     projects_dispatch_core_id(id, ctx.clone())

@@ -123,5 +123,17 @@ test "iroh_host_router validates cleanly and resolves core routes" {
     assert_route_id(router, .Get, "/v1/missions/m1/work-slices/s1/attempts/a1/recovery", ROUTE_MISSION_ATTEMPT_RECOVERY)
     assert_route_id(router, .Post, "/v1/missions/m1/workers/w1/stop", ROUTE_MISSION_WORKER_COMMAND)
     assert_route_id(router, .Post, "/v1/missions/m1/workers/w1/permissions/perm1", ROUTE_MISSION_WORKER_PERM)
+    assert_route_id(router, .Post, "/v1/missions/m1/resume-all", ROUTE_MISSION_LIFECYCLE)
+    assert_route_id(router, .Post, "/v1/missions/m1/work-slices/adjust", ROUTE_MISSION_LIFECYCLE)
+    assert_route_id(router, .Post, "/v1/missions/m1/turns/cancel", ROUTE_MISSION_LIFECYCLE)
+    assert_route_id(router, .Post, "/v1/missions/m1/turns/recovery", ROUTE_MISSION_LIFECYCLE)
+    assert_route_id(router, .Post, "/v1/missions/m1/verify/rework", ROUTE_MISSION_VERIFY_FOLLOW)
+    assert_route_id(router, .Get, "/v1/missions/m1/verify/reviews/r1/runs/u1/chat", ROUTE_MISSION_VERIFY_FOLLOW)
+    assert_route_id(router, .Post, "/v1/missions/m1/work-slices/s1/chat/messages", ROUTE_MISSION_SLICE_CHAT)
+    assert_route_id(router, .Get, "/v1/chat-stream/worker/id1", ROUTE_CHAT_STREAM_SNAPSHOT)
+    assert_route_id(router, .Get, "/v1/chat-stream/onboarding/id1", ROUTE_CHAT_STREAM_ONBOARDING)
+    assert_route_id(router, .Get, "/v1/conversation-context/op1", ROUTE_CONVERSATION_CONTEXT_OP)
+    assert_route_id(router, .Get, "/v1/conversation-context/op1/raw", ROUTE_CONVERSATION_CONTEXT_RAW)
+    assert_route_id(router, .Get, "/v1/conversation-context/workers/w1", ROUTE_CONVERSATION_CONTEXT_WORKERS)
     assert router.resolve(.Get, "/v1/missions/m1/nonexistent") is .NotFound
 }

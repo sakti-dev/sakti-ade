@@ -33,18 +33,18 @@ priv fn proposal_revision_error(error: host_blood.missions.approval.ProposalWrit
     }
 }
 
-priv fn proposal_revision_dispatch(route: IrohRoute, text: str) -> str needs {
+priv fn proposal_revision_dispatch_ctx(ctx: RequestCtx) -> str needs {
     host_blood.missions.approval.ProposalDrafts,
 } {
-    if route.path == "/v1/mission-proposals" {
+    let text = ctx.body
+    if ctx.path == "/v1/mission-proposals" {
         let input = std.json.decode<ProposalCreateEnvelope>(text) ?? return iroh_error(400, "invalid_request")
         let accepted = host_blood.missions.approval.ProposalDrafts.create(input.body) catch {
             error => return proposal_revision_error(error),
         }
         return iroh_reply(if accepted.created { 201 } else { 200 }, accepted.proposal)
     }
-    let parts = route.path.split("/")
-    let proposal_id = parts[3]
+    let proposal_id = ctx.param("proposal_id") ?? return iroh_error(404, "unknown_request")
     let input = std.json.decode<ProposalReviseEnvelope>(text) ?? return iroh_error(400, "invalid_request")
     if input.body.expected_revision == 0 || input.body.expected_revision > 4294967295 {
         return iroh_error(400, "invalid_request")
@@ -55,7 +55,7 @@ priv fn proposal_revision_dispatch(route: IrohRoute, text: str) -> str needs {
     iroh_reply(200, revised)
 }
 
-priv fn proposal_revision_request(route: IrohRoute, text: str) -> str needs {
+priv fn proposal_revision_request_ctx(ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return iroh_error(503, "store_unavailable")
@@ -68,7 +68,7 @@ priv fn proposal_revision_request(route: IrohRoute, text: str) -> str needs {
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path),
     } {
-        proposal_revision_dispatch(route, text)
+        proposal_revision_dispatch_ctx(ctx)
     }
 }
 
@@ -95,30 +95,39 @@ priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
     }
 }
 
-// The parent connects this handler after the domain implementation binds.
-priv fn proposal_revision_route(route: IrohRoute, text: str) -> Option<str> needs {
+priv fn proposal_revision_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    if route.path == "/v1/mission-proposals" {
-        if route.method != "POST" {
+    if ctx.path == "/v1/mission-proposals" {
+        if ctx.raw_method != "POST" {
             return .None
         }
-        let _decoded = std.json.decode<ProposalCreateEnvelope>(text) ?? return .None
-        return .Some(proposal_revision_request(route, text))
+        let _decoded = std.json.decode<ProposalCreateEnvelope>(ctx.body) ?? return .None
+        return .Some(proposal_revision_request_ctx(ctx))
     }
-    let parts = route.path.split("/")
-    if parts.len() != 4 || parts[1] != "v1" || parts[2] != "mission-proposals" {
-        return .None
+    let proposal_id = ctx.param("proposal_id") ?? return .None
+    if ctx.raw_method == "PUT" {
+        return .Some(proposal_revision_request_ctx(ctx))
     }
-    if route.method == "PUT" {
-        return .Some(proposal_revision_request(route, text))
-    }
-    if route.method == "GET" {
-        let proposal_id = parts[3].clone()
+    if ctx.raw_method == "GET" {
         if !host_blood.missions.specify.valid_uuid(proposal_id.clone()) {
             return .None
         }
         return proposal_revision_get(proposal_id)
     }
     .None
+}
+
+// The parent connects this handler after the domain implementation binds.
+priv fn proposal_revision_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_PROPOSALS_ROOT && id != ROUTE_PROPOSAL_ITEM { return .None }
+            proposal_revision_route_ctx(ctx)
+        },
+        _ => .None,
+    }
 }

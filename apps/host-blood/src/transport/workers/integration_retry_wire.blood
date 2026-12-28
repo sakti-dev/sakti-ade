@@ -34,23 +34,15 @@ priv fn integration_retry_request_id(text: str) -> Option<str> {
 }
 
 // The parent connects this handler after the domain implementation binds.
-priv fn integration_retry_route(route: IrohRoute, text: str) -> Option<str> needs {
+priv fn integration_retry_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
-    let parts = route.path.split("/")
-    if parts.len() != 7
-        || parts[1] != "v1"
-        || parts[2] != "missions"
-        || parts[4] != "worker-integrations"
-        || parts[6] != "retry"
-    {
-        return .None
-    }
-    if route.method != "POST" {
+    let mission = ctx.param("mission_id") ?? return .None
+    let attempt = ctx.param("integration_id") ?? return .None
+    if ctx.raw_method != "POST" {
         return .Some(iroh_error(405, "invalid_request"))
     }
-    let mission = parts[3]
-    let attempt = parts[5]
+    let text = ctx.body
     if !host_blood.missions.specify.valid_uuid(mission)
         || !host_blood.missions.specify.valid_uuid(attempt)
     {
@@ -78,4 +70,17 @@ priv fn integration_retry_route(route: IrohRoute, text: str) -> Option<str> need
         if fresh { 202 } else { 200 },
         IntegrationRetryAck { request_id: request_id },
     ))
+}
+
+priv fn integration_retry_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_MISSION_WORKER_INTEGRATION_RETRY { return .None }
+            integration_retry_route_ctx(ctx)
+        },
+        _ => .None,
+    }
 }

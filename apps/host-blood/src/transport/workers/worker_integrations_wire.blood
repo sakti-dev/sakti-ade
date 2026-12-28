@@ -9,17 +9,13 @@ priv fn worker_integrations_error(error: host_blood.missions.integration.Invento
 }
 
 // The parent attaches this dispatcher to Iroh after the domain implementation binds.
-priv fn worker_integrations_route(route: IrohRoute) -> Option<str> needs {
+priv fn worker_integrations_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
-    let parts = route.path.split("/")
-    if parts.len() != 5 || parts[1] != "v1" || parts[2] != "missions" || parts[4] != "worker-integrations" {
-        return .None
-    }
-    if route.method != "GET" {
+    let mission = ctx.param("mission_id") ?? return .None
+    if ctx.raw_method != "GET" {
         return .Some(iroh_error(405, "invalid_request"))
     }
-    let mission = parts[3]
     if !host_blood.missions.specify.valid_uuid(mission) {
         return .Some(iroh_error(400, "invalid_request"))
     }
@@ -28,4 +24,17 @@ priv fn worker_integrations_route(route: IrohRoute) -> Option<str> needs {
         error => return .Some(worker_integrations_error(error)),
     }
     .Some(iroh_reply(200, reply))
+}
+
+priv fn worker_integrations_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_MISSION_WORKER_INTEGRATIONS { return .None }
+            worker_integrations_route_ctx(ctx)
+        },
+        _ => .None,
+    }
 }

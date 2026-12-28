@@ -37,11 +37,11 @@ priv fn delivery_tick(path: str, recover: bool) -> i32 needs {
     }
 }
 
-priv fn delivery_work_slice_request(path: str, route: IrohRoute) -> str needs {
+priv fn delivery_work_slice_request_ctx(path: str, ctx: RequestCtx) -> str needs {
     host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices, std.sys.Fs, std.sys.Clock
 } {
-    let mission = build_mission_id(route.path, "work-slices") ?? return iroh_error(404, "unknown_request")
-    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
+    if ctx.raw_method != "GET" { return iroh_error(405, "method_not_allowed") }
     let saved = host_blood.missions.build.Builds.current(mission) catch {
         error => return build_wire_error(error),
     }
@@ -54,23 +54,20 @@ priv fn delivery_work_slice_request(path: str, route: IrohRoute) -> str needs {
     work_slice_snapshot_wire(build.build_id, integrated)
 }
 
-priv fn delivery_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn delivery_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
-    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
-    let parts = route.path.split("/")
-    let mission = if route.path.ends_with("/verify") {
-        build_mission_id(route.path, "verify") ?? return iroh_error(404, "unknown_request")
-    } else {
-        if parts.len() != 7 || parts[4] != "projects" || parts[6] != "diff" {
-            return iroh_error(404, "unknown_request")
-        }
-        parts[3].clone()
+    if ctx.raw_method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
+    let is_verify = ctx.path.ends_with("/verify")
+    if !is_verify && !ctx.path.ends_with("/diff") {
+        return iroh_error(404, "unknown_request")
     }
     let loaded = host_blood.missions.integration.read_snapshot(path, mission) ?? return iroh_error(503, "store_unavailable")
     let .Some(snapshot) = loaded else { return iroh_error(404, "unknown_build") }
-    if route.path.ends_with("/verify") { return iroh_reply(200, snapshot.result) }
-    if parts[5] != snapshot.project_id { return iroh_error(404, "unknown_project") }
+    if is_verify { return iroh_reply(200, snapshot.result) }
+    let project_id = ctx.param("project_id") ?? return iroh_error(404, "unknown_request")
+    if project_id != snapshot.project_id { return iroh_error(404, "unknown_project") }
     let .Some(diff) = snapshot.diff else { return iroh_error(409, "integration_pending") }
     iroh_reply(200, diff)
 }
@@ -92,15 +89,14 @@ priv struct VerifyRetryAck {
     pub request_id: str,
 }
 
-priv fn retry_verify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn retry_verify_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
-    if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
-    let parts = route.path.split("/")
-    if parts.len() != 6 || !host_blood.missions.specify.valid_uuid(parts[3]) {
+    if ctx.raw_method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let mission = ctx.param("mission_id") ?? return iroh_error(400, "invalid_request")
+    if !host_blood.missions.specify.valid_uuid(mission) {
         return iroh_error(400, "invalid_request")
     }
-    if parts[4] != "verify" || parts[5] != "retry" { return iroh_error(404, "unknown_request") }
-    let mission = parts[3].clone()
+    let text = ctx.body
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
     let parsed = match try std.json.decode<VerifyRetryEnvelope>(text) {
         .Ok(value) => value,

@@ -180,23 +180,16 @@ priv layer CodemodeLeaderReceiptAuthority: host_blood.toolkits.codemode.Approval
 /// `note` is only valid with `deny` and at most 4096 bytes; `mode` is present
 /// exactly with `switch_mode` and names a known permission mode. A decision
 /// updates receipts and bindings but never executes a tool action.
-priv fn codemode_approval_route(
-    route: IrohRoute,
-    text: str,
+priv fn codemode_approval_route_ctx(
+    ctx: RequestCtx,
 ) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
 } {
-    let parts = route.path.split("/")
-    if parts.len() != 5u64 || parts[1] != "v1" || parts[2] != "codemode" || parts[3] != "approvals" {
-        return .None
-    }
-    if route.path.ends_with("/") || parts[4].is_empty() {
-        return .None
-    }
-    if route.method != "POST" {
+    let approval_id = ctx.param("approval_id") ?? return .None
+    if ctx.raw_method != "POST" {
         return .Some(iroh_error(405, "method_not_allowed"))
     }
-    let approval_id = parts[4].clone()
+    let text = ctx.body
     let valid_id = match try std.Uuid.parse(approval_id) {
         .Ok(_) => true,
         .Err(_) => false,
@@ -244,6 +237,22 @@ priv fn codemode_approval_route(
         _ => return .Some(iroh_error(503, "store_unavailable")),
     }
     .Some(iroh_reply(200, response))
+}
+
+priv fn codemode_approval_route(
+    route: IrohRoute,
+    text: str,
+) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
+    match matched {
+        .Matched { id, .. } => {
+            if id != ROUTE_CODEMODE_APPROVAL { return .None }
+            codemode_approval_route_ctx(ctx)
+        },
+        _ => .None,
+    }
 }
 
 priv fn codemode_approval_dispatch(request: [u8]) -> Option<str> needs {
