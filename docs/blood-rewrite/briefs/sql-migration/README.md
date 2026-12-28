@@ -118,6 +118,15 @@ Always alias computed expressions with `AS <field_name>` (e.g., `coalesce(..., 0
 - `bsqlite.OwnedVal.Null` → `sql.Val.Null`
 - nullable `Option<str>` → `host_blood.db.sql_opt_text(opt)`
 
+### 10. Lexical `needs { sql.Db }` on layers — NO nested `sql.sqlite.Open`
+- **Trap:** `sql.Tx` is only a transaction token (`{ id, dialect }`), not a connection handle. Any service layer whose method runs SQL on a caller's `tx: sql.Tx` (e.g., `ApprovalAuthority.persist_mode`, `AssessmentSubmissionOwner.current`, `AssessmentOwnerPublisher.publish`) must declare `needs { ..., sql.Db }`.
+- Blood resolves a layer's `needs { sql.Db }` **lexically at the `provide { Layer }` construction site**, NOT dynamically at the call site inside a callee's `provide { sql.sqlite.Open(path, ...) }`.
+- Opening a nested `provide { sql.sqlite.Open(path, ...) }` inside a function that invokes that layer will cause the layer to execute against the *outer* `sql.Db` while the callee holds a write lock on the *inner* `sql.Db` (`SQLITE_BUSY` deadlock / wrong transaction).
+- **Rule:**
+  1. Add `sql.Db` to the callee's `needs` (e.g., `decide_live_approval`) and drop its inner `provide { sql.sqlite.Open(...) }` so it runs `sql.tx_write(...)` on the ambient `sql.Db`.
+  2. Provide `provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) }` **OUTSIDE** `provide { <Layer> }` at the caller/test boundary so the caller, layer, and callee all share the exact same `sql.Db` connection and `sql.Tx`.
+  3. Keep a convenience wrapper (like `decide_approval` using `ReceiptOnlyApprovalAuthority`) owning `provide { sql.sqlite.Open(...) }` only when the layer it provides does **not** touch `sql.Db`.
+
 ---
 
 ## Remaining work inventory (after `b49b3d19`)
