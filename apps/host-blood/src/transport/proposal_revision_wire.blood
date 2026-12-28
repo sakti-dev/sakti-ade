@@ -56,7 +56,7 @@ priv fn proposal_revision_dispatch(route: IrohRoute, text: str) -> str needs {
 }
 
 priv fn proposal_revision_request(route: IrohRoute, text: str) -> str needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return iroh_error(503, "store_unavailable")
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
@@ -64,7 +64,7 @@ priv fn proposal_revision_request(route: IrohRoute, text: str) -> str needs {
     provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path),
     } {
@@ -73,7 +73,7 @@ priv fn proposal_revision_request(route: IrohRoute, text: str) -> str needs {
 }
 
 priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
@@ -81,7 +81,7 @@ priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
     provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path),
     } {
@@ -97,7 +97,7 @@ priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
 
 // The parent connects this handler after the domain implementation binds.
 priv fn proposal_revision_route(route: IrohRoute, text: str) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     if route.path == "/v1/mission-proposals" {
         if route.method != "POST" {

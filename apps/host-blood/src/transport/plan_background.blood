@@ -93,10 +93,11 @@ priv fn captain_background_tick(path: str) -> i32 needs {
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return 0
     let next = host_blood.toolkits.subagents.background_candidate_for(path, .Some("plan")) ?? return -1
     let .Some(candidate) = next else { return 0 }
+    let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
         PlanSubagentAuthority(candidate.parent.turn_id, candidate.parent_stamp, .Some(path.clone())),
     } {
         let resolved = captain_background_grant(path, candidate) catch {

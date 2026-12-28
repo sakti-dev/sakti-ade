@@ -72,7 +72,7 @@ priv fn run_merge_repair_assessment(
     runner: MergeRepairRunner, operation: str,
 ) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
     host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let bundle = produce_assessment_reservation(AssessmentReservationRequest {
         path: runner.path.clone(), root: runner.root.clone(), kind: .Merge, parent_id: operation.clone(),

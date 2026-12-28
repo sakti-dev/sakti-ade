@@ -97,8 +97,9 @@ priv layer PlanCaptainTools(
         let allowed_parent = foreground_external_parent(path, grant, spec) catch {
             error => return captain_tool_error(host_blood.toolkits.subagents.error_code(error)),
         }
+        let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         let reply = provide {
-            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
             PlanSubagentAuthority(request_id, request_id, .None),
             PlanChildCancellation(request_id),
             PlanChildTools(selected),

@@ -1,17 +1,18 @@
 namespace host_blood
 
 priv fn dispatch_verify_follow_up(path: str) -> i32 needs {
-    WorkerRecoveryStop, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    WorkerRecoveryStop, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     if !(delivery_enabled() || multi_enabled()) || WorkerRecoveryStop.requested() != 0u8 { return 0 }
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return 0
     if program.is_empty() || cwd.is_empty() { return 0 }
+    let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide {
         WorkerRecoveryCancellation,
         host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git,
-        host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
     } {
         let ran = host_blood.missions.verify.drive_verify_follow_up(path)
         if ran != 0 { return ran }

@@ -54,7 +54,7 @@ pub fn mission_approval_wire(route: IrohRoute, text: str) -> str needs { host_bl
     iroh_reply(if accepted.replayed { 200 } else { 202 }, accepted.mission)
 }
 
-priv fn mission_approval_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn mission_approval_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
     if canonical_approval_route(route.clone(), text.clone()) is .Some(reply) {
         return reply
     }
@@ -142,6 +142,7 @@ priv fn canonical_approval_route(route: IrohRoute, text: str) -> Option<str> nee
     std.sys.Clock,
     std.sys.Process,
     std.sys.Random,
+    std.os.Libc,
 } {
     let parts = route.path.split("/")
     if parts.len() != 5
@@ -167,7 +168,7 @@ priv fn canonical_approval_route(route: IrohRoute, text: str) -> Option<str> nee
     let reply = provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.CanonicalApproval.Sqlite(path),
     } {

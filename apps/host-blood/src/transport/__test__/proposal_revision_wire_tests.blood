@@ -257,7 +257,7 @@ priv fn wr_disable() needs { std.sys.Env.TestControl } {
 test "proposal revision route serves PUT body replay conflict and stale against one durable proposal" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
-        std.sys.SystemProcess, std.sys.Random.Live,
+        std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
     } {
         let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
         std.sys.Env.Test.set("PATH", shell_path)
@@ -384,7 +384,7 @@ test "proposal revision route serves PUT body replay conflict and stale against 
 test "proposal create route accepts full input and leaves the narrow create route unowned" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
-        std.sys.SystemProcess, std.sys.Random.Live,
+        std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
     } {
         let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
         std.sys.Env.Test.set("PATH", shell_path)

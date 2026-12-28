@@ -242,6 +242,7 @@ test "canonical approval wire keeps legacy approve separate and enforces strict 
         std.sys.Clock.Live,
         std.sys.SystemProcess,
         std.sys.Random.Live,
+        std.os.Libc,
     } {
         let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
         std.sys.Env.Test.set("PATH", shell_path)

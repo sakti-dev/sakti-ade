@@ -991,8 +991,8 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
                 for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
             }
             provide {
-                host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
-                host_blood.agents.Catalog.ManagedVibe(config.program.clone(), config.cwd.clone()),
+                host_blood.harnesses.providers.ManagedProviders(config.program, ["acp"], config.cwd.clone(), config.data_dir.clone(), config.cwd),
+                host_blood.harnesses.providers.ManagedCatalog(config.program.clone(), config.cwd.clone(), config.cwd.clone()),
                 TurnAccess(mount), host_blood.toolkits.workspace.Files.Host,
                 host_blood.toolkits.workspace.Scan.Host, host_blood.toolkits.workspace.ProjectNames.Host,
                 host_blood.skills.Registry.Sqlite(config.db),
@@ -1071,7 +1071,7 @@ priv fn run_leader_job(
     let live = active || grant is .Some(_)
     let build_projects = saved_members(config.db.clone(), job.mission_id.clone()) ?? []
     provide {
-        host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
+        host_blood.harnesses.providers.ManagedProviders(config.program, ["acp"], config.cwd.clone(), config.data_dir.clone(), config.cwd),
         host_blood.workers.WorkerDraftRoot(config.data_dir.clone()),
         TakeoverAccess(config.db.clone()), host_blood.toolkits.workspace.Files.Host,
         host_blood.workers.Checkpoint.Takeover(config.db.clone(), job.turn_id.clone()),
@@ -1081,7 +1081,7 @@ priv fn run_leader_job(
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
         host_blood.skills.SkillInstall.Sqlite(config.db.clone()),
-        host_blood.agents.Catalog.ManagedVibe(config.program.clone(), config.cwd.clone()),
+        host_blood.harnesses.providers.ManagedCatalog(config.program.clone(), config.cwd.clone(), config.cwd.clone()),
         host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
             config.program.clone(), config.cwd.clone(), config.helper.clone()),
         SpecifyCancellation, host_blood.LeaderWriteRuntime(config.helper, config.db), host_blood.agents.Granted
@@ -1122,7 +1122,7 @@ priv fn run_completed_leader_job(
         tools.push("web_fetch")
     }
     provide {
-        host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
+        host_blood.harnesses.providers.ManagedProviders(config.program, ["acp"], config.cwd.clone(), config.data_dir.clone(), config.cwd),
         host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(config.db.clone()),
         host_blood.toolkits.workspace.WorkspaceRead.Git,
         host_blood.toolkits.workspace.MissionWorkspace.Sqlite(config.db.clone(), config.data_dir.clone()),

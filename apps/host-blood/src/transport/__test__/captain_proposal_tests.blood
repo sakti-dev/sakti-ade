@@ -87,7 +87,7 @@ priv fn captain_fixture_git(repo: str, args: Vec<str>) needs { std.sys.Process }
 }
 
 test "Captain stages one scoped decision and the real writer publishes its frozen Project" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("captain-proposal-writer")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.path.resolve(dir.path())?

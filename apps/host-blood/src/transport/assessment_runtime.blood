@@ -21,7 +21,7 @@ pub struct AssessmentRuntimeRequest {
 pub fn run_reserved_assessment_attempt(
     request: AssessmentRuntimeRequest,
 ) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
     host_blood.toolkits.codemode.Cancellation,
     host_blood.missions.MergeAssessmentEvidence,
 } {
@@ -43,7 +43,7 @@ pub fn run_reserved_assessment_attempt(
             host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(program, args, cwd.clone()),
+            host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
         } {
             ar_execute_selected(request, cwd, false)
         },
@@ -54,7 +54,7 @@ pub fn run_reserved_assessment_attempt(
             host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(program, args, cwd.clone()),
+            host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
         } {
             ar_execute_selected(request, cwd, true)
         },

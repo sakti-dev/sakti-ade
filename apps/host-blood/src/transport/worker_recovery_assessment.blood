@@ -52,7 +52,7 @@ priv fn worker_recovery_prompt(bundle: AssessmentReservationBundle) -> str {
 pub layer WorkerRecoveryAdviser(
     runner: WorkerRecoveryRunner,
 ): host_blood.workers.WorkerRecoveryAdviser needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
     host_blood.toolkits.codemode.Cancellation,
     host_blood.missions.MergeAssessmentEvidence,
 } {

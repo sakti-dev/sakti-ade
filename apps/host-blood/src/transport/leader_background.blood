@@ -72,8 +72,9 @@ pub layer LeaderSubagentTools(
         let allowed_parent = foreground_external_parent(path, resolved.grant, spec) catch {
             error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
         }
+        let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         let reply = provide {
-            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
             LeaderParentAuthority(path.clone(), turn.clone(), stamp.clone(), false),
             LeaderChildCancellation(path.clone(), resolved.grant.parent.clone(), stamp),
             PlanChildTools(selected),
@@ -856,9 +857,10 @@ pub fn leader_background_tick(path: str) -> i32 needs {
     let next = host_blood.toolkits.subagents.background_candidate_for(path, .Some("specify"))
         ?? return -1
     let .Some(candidate) = next else { return 0 }
+    let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide {
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
         LeaderParentAuthority(
             path.clone(), candidate.parent.turn_id.clone(), candidate.parent_stamp.clone(), true,
         ),

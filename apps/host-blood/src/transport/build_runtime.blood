@@ -62,7 +62,7 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.Host,
-            host_blood.harnesses.providers.vibe.Vibe(program, ["acp"], cwd),
+            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), data_dir.clone(), cwd),
             host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
             host_blood.workers.WorkerTools, host_blood.toolkits.codemode.NoCancellation,
             host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,

@@ -15,7 +15,7 @@ priv fn specify_db() -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var("SAKTI_BLOOD_PLAN_DB")
 }
 
-priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
     let path = specify_db() ?? return iroh_error(503, "store_unavailable")
     if route.path.ends_with("/orchestration/submission") {
         if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
@@ -50,7 +50,7 @@ priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env,
             let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
             let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
             provide {
-                host_blood.agents.Catalog.ManagedVibe(program, cwd),
+                host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
                 host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
                 host_blood.agents.Selections.Live,
             } {

@@ -862,9 +862,10 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
         let .Some((mission, attempt)) = next else { return 0 }
         let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
         let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+        let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         provide {
-            host_blood.harnesses.providers.vibe.Vibe(program.clone(), ["acp"], cwd.clone()),
-            host_blood.agents.Catalog.ManagedVibe(program.clone(), cwd.clone()),
+            host_blood.harnesses.providers.ManagedProviders(program.clone(), ["acp"], cwd.clone(), pi_root, cwd.clone()),
+            host_blood.harnesses.providers.ManagedCatalog(program.clone(), cwd.clone(), cwd.clone()),
         } {
             let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? ""
             let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
@@ -876,7 +877,12 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
             let started = host_blood.projects.onboarding.begin_bound(mission, attempt, binding.clone()) ?? return -1
             let .Running(run) = started else { return 1 }
             host_blood.conversations.record_started_acp_input(path, "onboarding", run.prepared_input)
-            let tracing = host_blood.conversations.open_raw_trace(path, attempt.clone(), "vibe")
+            let runtime_id = match run.prepared_input.selection.agent_id {
+                "pi" => "pi",
+                "codex" => "codex",
+                _ => "vibe",
+            }
+            let tracing = host_blood.conversations.open_raw_trace(path, attempt.clone(), runtime_id)
             let raw_completed = false
             defer {
                 if tracing && !raw_completed {

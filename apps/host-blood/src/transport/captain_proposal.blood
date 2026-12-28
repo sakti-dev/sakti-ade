@@ -70,13 +70,13 @@ priv layer CaptainProposalTools(
 /// writer. The origin is unique, so restart after the draft commits only
 /// needs to settle the journal, even if the writer response was lost.
 priv fn prepare_captain_proposal(path: str) -> i32 needs {
-    host_blood.plan.Store, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.plan.Store, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide {
         host_blood.projects.GitCheckoutResolver,
-        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path.clone()),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path.clone()),
     } {
