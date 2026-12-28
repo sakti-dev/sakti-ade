@@ -1,0 +1,207 @@
+namespace host_blood
+
+// Focused positive and tampered-Seal checks for `LeaderRecoveryAuthority.LocalAt`
+// and `CaptainRecoveryAuthority.Local` using disposable Git repositories and SQLite DBs.
+
+priv const RSA_MISSION: str = "22222222-2222-4222-8222-222222222222"
+priv const RSA_PROJECT: str = "55555555-5555-4555-8555-555555555555"
+priv const RSA_CONVERSATION: str = "66666666-6666-4666-8666-666666666666"
+priv const RSA_LOGICAL: str = "11111111-1111-4111-8111-111111111111"
+priv const RSA_EXP: str = "77777777-7777-4777-8777-777777777777"
+
+priv fn rsa_git(repo: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let git = ldr_git_program() ?? {
+        assert false
+        return ""
+    }
+    let cmd = std.sys.command(git)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some([
+        "GIT_AUTHOR_NAME=Test",
+        "GIT_AUTHOR_EMAIL=test@example.invalid",
+        "GIT_COMMITTER_NAME=Test",
+        "GIT_COMMITTER_EMAIL=test@example.invalid",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "LC_ALL=C",
+    ])
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out = std.sys.run_bytes(cmd, 65536u64) ?? {
+        assert false
+        return ""
+    }
+    assert out.status is .Code { code: 0u8 }
+    (std.text.from_utf8_slice(out.stdout.view_of()) ?? "").trim().clone()
+}
+
+priv fn rsa_init_repo(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo.clone())?
+    let _ = rsa_git(repo.clone(), ["init", "-b", "main"])
+    std.sys.Fs.write(std.path.join(repo.clone(), "README.md"), std.bytes.of_str("hello\n"))?
+    let _ = rsa_git(repo.clone(), ["add", "README.md"])
+    let _ = rsa_git(repo.clone(), ["commit", "-m", "init"])
+    rsa_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+priv fn rsa_exec(path: str, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn rsa_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+test "leader local seal authority verifies clean mounts and current authority and fails closed on tampering" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("rsa-leader-seal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let wt = "${root}/missions/${RSA_MISSION}/worktrees/${RSA_PROJECT}"
+        let _ = rsa_init_repo(wt.clone())?
+        let common = std.path.resolve(std.path.join(wt.clone(), ".git"))?
+        let db_path = std.path.join(root.clone(), "host.sqlite3")
+        let pjson = "{\"project_id\":\"${RSA_PROJECT}\",\"name\":\"Repo\",\"root_path\":${std.json.encode(wt.clone())}}"
+        rsa_exec(db_path.clone(), """
+            CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT NOT NULL);
+            CREATE TABLE mission_members (mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, project_json TEXT NOT NULL);
+            CREATE TABLE mission_delivery_gate (mission_id TEXT PRIMARY KEY, spec_revision INTEGER NOT NULL, build_id TEXT);
+        """)?
+        rsa_exec(db_path.clone(), host_blood.skills.SKILL_WORKFLOW_SQLITE_SCHEMA)?
+        rsa_exec_params(db_path.clone(), "INSERT INTO projects VALUES(?1,?2,?3,?4)", [
+            bsqlite.OwnedVal.text(RSA_PROJECT), bsqlite.OwnedVal.text("Repo"),
+            bsqlite.OwnedVal.text(wt.clone()), bsqlite.OwnedVal.text(common),
+        ])?
+        rsa_exec_params(db_path.clone(), "INSERT INTO mission_members VALUES(?1,0,?2,?3)", [
+            bsqlite.OwnedVal.text(RSA_MISSION), bsqlite.OwnedVal.text(RSA_PROJECT),
+            bsqlite.OwnedVal.text(pjson),
+        ])?
+        rsa_exec_params(db_path.clone(), "INSERT INTO mission_delivery_gate VALUES(?1,2,NULL)", [
+            bsqlite.OwnedVal.text(RSA_MISSION),
+        ])?
+
+        let mount = ldr_inspect_mount(RSA_PROJECT, wt.clone()) ?? {
+            assert false
+            return
+        }
+        assert mount.clean
+        let db = bsqlite.Database.open(db_path.clone())?
+        let stamp = ldr_compute_stamp(mut db, RSA_MISSION) ?? {
+            bsqlite.Database.close(move db)
+            assert false
+            return
+        }
+        let registry = ldr_registry_digest(mut db, RSA_MISSION) ?? {
+            bsqlite.Database.close(move db)
+            assert false
+            return
+        }
+        bsqlite.Database.close(move db)
+        let workflow = ldr_sha256_str("")
+        let selection = host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration {
+                agent_id: "pi", model: .Some("fixture/model"), options: [],
+            },
+            profile_id: .None,
+        }
+        let seal = LeaderSeal {
+            mission: RSA_MISSION,
+            selection: selection,
+            stamp: stamp,
+            source: "specify",
+            mounts: [mount],
+            mode: .None,
+            registry: registry,
+            position: LeaderPosition {
+                role: "leader", conversation_id: RSA_CONVERSATION,
+                authority_revision: "a", instructions_revision: "b",
+                context_revision: "c", covered_exchange: "d",
+            },
+            workflow: workflow,
+            prompt: "prompt",
+            history: "history",
+            checkpoint: .None,
+        }
+        let seal_json = std.json.encode(seal.clone())
+        assert ldr_clean_mounts_at(root.clone(), seal_json.clone())
+        assert ldr_current_authority_at(db_path.clone(), seal_json.clone())
+
+        // Tampered registry fails current_authority.
+        let bad_seal = LeaderSeal {
+            mission: seal.mission.clone(), selection: seal.selection.clone(),
+            stamp: seal.stamp.clone(), source: seal.source.clone(),
+            mounts: seal.mounts.clone(), mode: seal.mode.clone(),
+            registry: "0000000000000000000000000000000000000000000000000000000000000000",
+            position: seal.position.clone(), workflow: seal.workflow.clone(),
+            prompt: seal.prompt.clone(), history: seal.history.clone(),
+            checkpoint: seal.checkpoint.clone(),
+        }
+        assert !ldr_current_authority_at(db_path.clone(), std.json.encode(bad_seal))
+        assert !ldr_current_authority_at(std.path.join(root.clone(), "missing.sqlite3"), seal_json.clone())
+
+        // Dirty worktree fails clean_mounts.
+        std.sys.Fs.write(std.path.join(wt, "README.md"), std.bytes.of_str("dirty\n"))?
+        assert !ldr_clean_mounts_at(root, seal_json)
+    }
+}
+
+test "captain local seal authority computes registry revision and verifies pinned inputs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("rsa-captain-seal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path())?
+        let repo = std.path.join(root.clone(), "repo")
+        let head = rsa_init_repo(repo.clone())?
+        let common = std.path.resolve(std.path.join(repo.clone(), ".git"))?
+        let db_path = std.path.join(root, "host.sqlite3")
+        rsa_exec(db_path.clone(), """
+            CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT NOT NULL);
+            CREATE TABLE explorations (exploration_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE);
+            CREATE TABLE exploration_projects (exploration_id TEXT NOT NULL, project_id TEXT NOT NULL, commit_id TEXT);
+            CREATE TABLE captain_attempts (logical_id TEXT PRIMARY KEY, inputs_revision TEXT);
+        """)?
+        rsa_exec(db_path.clone(), host_blood.skills.SKILL_WORKFLOW_SQLITE_SCHEMA)?
+        rsa_exec(db_path.clone(), host_blood.skills.SKILL_WORKFLOW_SQLITE_SCHEMA)?
+        rsa_exec_params(db_path.clone(), "INSERT INTO projects VALUES(?1,?2,?3,?4)", [
+            bsqlite.OwnedVal.text(RSA_PROJECT), bsqlite.OwnedVal.text("Repo"),
+            bsqlite.OwnedVal.text(repo.clone()), bsqlite.OwnedVal.text(common),
+        ])?
+        rsa_exec_params(db_path.clone(), "INSERT INTO explorations VALUES(?1,?2)", [
+            bsqlite.OwnedVal.text(RSA_EXP), bsqlite.OwnedVal.text(RSA_LOGICAL),
+        ])?
+        rsa_exec_params(db_path.clone(), "INSERT INTO exploration_projects VALUES(?1,?2,?3)", [
+            bsqlite.OwnedVal.text(RSA_EXP), bsqlite.OwnedVal.text(RSA_PROJECT),
+            bsqlite.OwnedVal.text(head.clone()),
+        ])?
+
+        let (revision, _) = cpt_build_registry(db_path.clone(), RSA_LOGICAL) ?? {
+            assert false
+            return
+        }
+        assert revision.len() == 64u64
+        let checked_json = "[{\"project_id\":${std.json.encode(RSA_PROJECT)},\"branch\":\"refs/heads/main\",\"commit\":${std.json.encode(head)}}]"
+        let expected_inputs = cpt_sha256_str("[${checked_json},\"\",null,${std.json.encode(revision)}]")
+        rsa_exec_params(db_path.clone(), "INSERT INTO captain_attempts VALUES(?1,?2)", [
+            bsqlite.OwnedVal.text(RSA_LOGICAL), bsqlite.OwnedVal.text(expected_inputs),
+        ])?
+        assert cpt_inputs_current(db_path.clone(), RSA_LOGICAL)
+
+        // Advance HEAD past the pinned commit -> inputs_current fails closed.
+        std.sys.Fs.write(std.path.join(repo.clone(), "README.md"), std.bytes.of_str("moved\n"))?
+        let _ = rsa_git(repo.clone(), ["add", "README.md"])
+        let _ = rsa_git(repo, ["commit", "-m", "move"])
+        assert !cpt_inputs_current(db_path.clone(), RSA_LOGICAL)
+
+        // Tampered inputs_revision fails closed even on unmoved repo.
+        rsa_exec_params(db_path.clone(), "UPDATE captain_attempts SET inputs_revision='bad' WHERE logical_id=?1", [
+            bsqlite.OwnedVal.text(RSA_LOGICAL),
+        ])?
+        assert !cpt_inputs_current(db_path, RSA_LOGICAL)
+    }
+}

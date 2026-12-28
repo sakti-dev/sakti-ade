@@ -479,7 +479,7 @@ priv layer CptPiIdentity: host_blood.harnesses.providers.pi.PiIdentityResolver {
 test "captain local authority uses selection and Pi identity checks" {
     provide {
         CptSelections, CptPiIdentity, std.sys.SystemFs, std.sys.Env.Test,
-        std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
     } {
         provide { CaptainRecoveryAuthority.Local } {
             assert CaptainRecoveryAuthority.selection_available("unused", CPT_SELECTION.clone())?

@@ -1,0 +1,538 @@
+namespace host_blood.harnesses.providers.vibe
+
+// Attempt-owned Vibe Worker snapshot validation, settled-result verification,
+// and continuity helpers mirroring `apps/host/src/harnesses/providers/vibe/worker_session.rs`.
+// Preserves Rust's empty `CONFORMANT_PINS = &[]` safety boundary.
+
+pub const VIBE_WORKER_ADAPTER: str = "mistral-vibe"
+pub const VIBE_WORKER_OPTION: str = "thinking"
+pub const VIBE_WORKER_SNAPSHOT_FILE: str = "vibe-checkpoint.json"
+pub const VIBE_WORKER_SERIALIZED_LIMIT: u64 = 16 * 1024 * 1024
+pub const VIBE_WORKER_CONFORMANT_PINS: [str; 0] = []
+
+// --- JSON duplicate-key rejection (mirrors codex transport's Cursor helper) --
+
+priv fn vw_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    match try c.next_field() {
+        .Ok(field) => field,
+        .Err(_) => .None,
+    }
+}
+
+priv fn vw_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match try c.next_elem() {
+        .Ok(elem) => elem,
+        .Err(_) => .None,
+    }
+}
+
+/// Reject duplicate object keys at every depth, matching the Rust `Unique` reader.
+priv fn vw_json_unique(c: std.json.Cursor) -> bool {
+    let kind = match try c.kind() {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    match kind {
+        .Object => {
+            let seen: Set<str> = Set.new()
+            let it = c
+            loop {
+                match vw_next_field(mut it) {
+                    .Some(field) => {
+                        let key = match try field.key_str() {
+                            .Ok(text) => text,
+                            .Err(_) => return false,
+                        }
+                        if !seen.insert(key) {
+                            return false
+                        }
+                        if !vw_json_unique(field.value) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        .Array => {
+            let it = c
+            loop {
+                match vw_next_elem(mut it) {
+                    .Some(elem) => {
+                        if !vw_json_unique(elem) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn vibe_worker_decode_unique(raw: str) -> Option<std.json.Value> {
+    let decoded = std.json.decode<std.json.Value>(raw.clone()) ?? return .None
+    let bytes = std.bytes.of_str(raw.clone())
+    if !vw_json_unique(std.json.Cursor.new(bytes)) {
+        return .None
+    }
+    .Some(decoded)
+}
+
+priv fn vibe_worker_file(files: [(str, str)], path: str) -> Option<str> {
+    for index in 0..files.len() {
+        let key = files[index].0.clone()
+        if key == path {
+            return .Some(files[index].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn vibe_worker_files_from_value(value: std.json.Value) -> Option<Vec<(str, str)>> {
+    let owned = value.clone()
+    match owned {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            let files: Vec<(str, str)> = []
+            for index in 0..n {
+                let item = vs[index].clone()
+                let .Some(body) = item.as_str() else { return .None }
+                files.push((ks[index].clone(), body))
+            }
+            .Some(files)
+        },
+        _ => .None,
+    }
+}
+
+priv fn vibe_worker_token(id: str) -> bool {
+    if id.is_empty() || id.len() > 256u64 || id == "." || id == ".." {
+        return false
+    }
+    let bytes: [u8] = id
+    for byte in bytes {
+        let alnum = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+        if !alnum && byte != 95u8 && byte != 45u8 && byte != 46u8 && byte != 58u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vibe_worker_profile_ok(profile: str) -> bool {
+    if profile.len() != 64u64 {
+        return false
+    }
+    let bytes: [u8] = profile
+    for byte in bytes {
+        let hex = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 97u8 && byte <= 102u8)
+            || (byte >= 65u8 && byte <= 70u8)
+        if !hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Non-nil canonical lowercase hyphenated UUIDv4/UUID string.
+pub fn vibe_worker_valid_id(id: str) -> bool {
+    vibe_continuity_valid_id(id.clone())
+        && id != "00000000-0000-0000-0000-000000000000"
+}
+
+/// Always false while `VIBE_WORKER_CONFORMANT_PINS` stays empty.
+pub fn vibe_worker_is_pinned(version: str) -> bool {
+    let _ = version
+    false
+}
+
+/// Validate snapshot file paths, uniqueness, count, and aggregate byte limits.
+pub fn vibe_worker_snapshot_path_set_valid(files: Vec<(str, str)>) -> bool {
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    for index in 0..files.len() {
+        let key = files[index].0.clone()
+        let body = files[index].1.clone()
+        if !vibe_plan_snapshot_path_valid(key.clone()) {
+            return false
+        }
+        if !seen.insert(key) {
+            return false
+        }
+        let .Some(next) = vibe_plan_snapshot_size_ok(count, total, body.len()) else {
+            return false
+        }
+        total = next
+        count += 1u64
+    }
+    true
+}
+
+/// Validate `CURRENT` and `generations/<gen>/runtime-state.json` configuration
+/// with duplicate-key rejection.
+pub fn vibe_worker_snapshot_configuration_ok(
+    files: Vec<(str, str)>,
+    model: str,
+    thinking: str,
+) -> bool {
+    let .Some(current_raw) = vibe_worker_file(files.view_of(), "CURRENT".clone()) else {
+        return false
+    }
+    let .Some(current) = vibe_worker_decode_unique(current_raw) else { return false }
+    let .Some(generation_value) = current.get_view("generation") else { return false }
+    let .Some(generation) = generation_value.as_str() else { return false }
+    let runtime_path = "generations/${generation}/runtime-state.json"
+    let .Some(runtime_raw) = vibe_worker_file(files.view_of(), runtime_path.clone()) else {
+        return false
+    }
+    let .Some(runtime) = vibe_worker_decode_unique(runtime_raw) else { return false }
+    let lifetime: Option<str> = match runtime.get_view("storage_lifetime") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if lifetime != .Some("persistent".clone()) {
+        return false
+    }
+    let .Some(metadata) = runtime.get_view("session_metadata") else { return false }
+    let active_model: Option<str> = match metadata.get_view("active_model") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if active_model != .Some(model.clone()) {
+        return false
+    }
+    let reasoning_effort: Option<str> = match metadata.get_view("reasoning_effort") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    reasoning_effort == .Some(thinking.clone())
+}
+
+/// Verify completed single-turn `sakti_codemode` tool-call/result pairs and
+/// return the sorted/unique completed `script_id` list.
+pub fn vibe_worker_settled_results(
+    files: Vec<(str, str)>,
+    session_id: str,
+) -> Option<Vec<str>> {
+    let .Some(current_raw) = vibe_worker_file(files.view_of(), "CURRENT".clone()) else {
+        return .None
+    }
+    let .Some(current) = vibe_worker_decode_unique(current_raw) else { return .None }
+    let .Some(generation_value) = current.get_view("generation") else { return .None }
+    let .Some(generation) = generation_value.as_str() else { return .None }
+    let manifest_path = "generations/${generation}/manifest.json"
+    let .Some(manifest_raw) = vibe_worker_file(files.view_of(), manifest_path.clone()) else {
+        return .None
+    }
+    let .Some(manifest) = vibe_worker_decode_unique(manifest_raw) else { return .None }
+    let checkpoint_path = "generations/${generation}/checkpoint.json"
+    let .Some(checkpoint_raw) = vibe_worker_file(files.view_of(), checkpoint_path.clone()) else {
+        return .None
+    }
+    let .Some(checkpoint) = vibe_worker_decode_unique(checkpoint_raw) else { return .None }
+
+    let .Some(turn) = checkpoint.get_view("turn") else { return .None }
+    let turn_type: Option<str> = match turn.get_view("type") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if turn_type != .Some("terminal".clone()) {
+        return .None
+    }
+    let .Some(outcome) = turn.get_view("outcome") else { return .None }
+    let outcome_type: Option<str> = match outcome.get_view("type") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if outcome_type != .Some("completed".clone()) {
+        return .None
+    }
+    let manifest_session: Option<str> = match manifest.get_view("session_id") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if manifest_session != .Some(session_id.clone()) {
+        return .None
+    }
+    let .Some(turn_id_value) = turn.get_view("turn_id") else { return .None }
+    let .Some(turn_id) = turn_id_value.as_str() else { return .None }
+
+    let context = match try checkpoint.get("context") {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let messages = match try context.get("messages") {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let messages_owned = messages.clone()
+    let entries: Vec<std.json.Value> = match messages_owned {
+        .List { items } => {
+            let n = items.len()
+            let elems: [std.json.Value] = items.slice(0, n)
+            let out: Vec<std.json.Value> = []
+            for index in 0..n {
+                out.push(elems[index].clone())
+            }
+            out
+        },
+        _ => return .None,
+    }
+
+    let all: Vec<std.json.Value> = []
+    match manifest.get_view("checkpoint") {
+        .Some(manifest_checkpoint) => {
+            match manifest_checkpoint.get_view("chunks") {
+                .Some(chunks_value) => {
+                    if chunks_value.kind() == .Array {
+                        let chunk_count = chunks_value.len()
+                        for chunk_index in 0..chunk_count {
+                            let .Some(digest_value) = chunks_value.at_view(chunk_index) else {
+                                return .None
+                            }
+                            let .Some(digest) = digest_value.as_str() else { return .None }
+                            let chunk_path = "chunks/${digest}.json"
+                            let .Some(chunk_raw) = vibe_worker_file(files.view_of(), chunk_path.clone()) else {
+                                return .None
+                            }
+                            let .Some(chunk) = vibe_worker_decode_unique(chunk_raw) else {
+                                return .None
+                            }
+                            let chunk_owned = chunk.clone()
+                            match chunk_owned {
+                                .List { items } => {
+                                    let n = items.len()
+                                    let elems: [std.json.Value] = items.slice(0, n)
+                                    for row_index in 0..n {
+                                        all.push(elems[row_index].clone())
+                                    }
+                                },
+                                _ => return .None,
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    for index in 0..entries.len() {
+        all.push(entries[index].clone())
+    }
+
+    let offered = false
+    let pending: Vec<str> = []
+    let finished: Vec<str> = []
+    let scripts: Vec<str> = []
+    for row_index in 0..all.len() {
+        let row = all[row_index].clone()
+        let row_turn: Option<str> = match row.get_view("turn_id") {
+            .Some(value) => value.as_str(),
+            .None => .None,
+        }
+        if row_turn != .Some(turn_id.clone()) {
+            return .None
+        }
+        let .Some(message) = row.get_view("message") else { return .None }
+        let .Some(content) = message.get_view("content") else { return .None }
+        if content.kind() != .Array {
+            return .None
+        }
+        let role: Option<str> = match message.get_view("role") {
+            .Some(value) => value.as_str(),
+            .None => .None,
+        }
+        let .Some(role_text) = role else { return .None }
+        if role_text == "user" {
+            if offered {
+                return .None
+            }
+            offered = true
+        } else if role_text == "assistant" {
+            if !offered {
+                return .None
+            }
+            let part_count = content.len()
+            for part_index in 0..part_count {
+                let .Some(part) = content.at_view(part_index) else { return .None }
+                let part_type: Option<str> = match part.get_view("type") {
+                    .Some(value) => value.as_str(),
+                    .None => .None,
+                }
+                if part_type != .Some("tool_call".clone()) {
+                    continue
+                }
+                let .Some(id_value) = part.get_view("id") else { return .None }
+                let .Some(id) = id_value.as_str() else { return .None }
+                if !vibe_worker_token(id.clone()) {
+                    return .None
+                }
+                let part_name: Option<str> = match part.get_view("name") {
+                    .Some(value) => value.as_str(),
+                    .None => .None,
+                }
+                if part_name != .Some("sakti_codemode".clone()) {
+                    return .None
+                }
+                if finished.contains(id.clone()) || pending.contains(id.clone()) {
+                    return .None
+                }
+                pending.push(id.clone())
+            }
+        } else if role_text == "tool" {
+            if !offered {
+                return .None
+            }
+            let .Some(tool_call_id_value) = message.get_view("tool_call_id") else {
+                return .None
+            }
+            let .Some(tool_call_id) = tool_call_id_value.as_str() else { return .None }
+            let name: Option<str> = match message.get_view("name") {
+                .Some(value) => value.as_str(),
+                .None => .None,
+            }
+            let outcome: Option<str> = match message.get_view("outcome") {
+                .Some(value) => value.as_str(),
+                .None => .None,
+            }
+            if name != .Some("sakti_codemode".clone()) || outcome != .Some("success".clone()) {
+                return .None
+            }
+            let pending_index: Option<u64> = .None
+            for pending_i in 0..pending.len() {
+                if pending[pending_i].clone() == tool_call_id {
+                    pending_index = .Some(pending_i)
+                    break
+                }
+            }
+            let .Some(remove_index) = pending_index else { return .None }
+            let _ = pending.remove(remove_index) ?? return .None
+            if finished.contains(tool_call_id.clone()) {
+                return .None
+            }
+            finished.push(tool_call_id.clone())
+            if content.len() != 1u64 {
+                return .None
+            }
+            let .Some(body) = content.at_view(0) else { return .None }
+            let .Some(text_value) = body.get_view("text") else { return .None }
+            let .Some(text) = text_value.as_str() else { return .None }
+            let .Some(receipt) = vibe_worker_decode_unique(text) else { return .None }
+            let .Some(script_value) = receipt.get_view("script_id") else { return .None }
+            let .Some(script) = script_value.as_str() else { return .None }
+            if !vibe_worker_valid_id(script.clone()) {
+                return .None
+            }
+            let receipt_status: Option<str> = match receipt.get_view("status") {
+                .Some(value) => value.as_str(),
+                .None => .None,
+            }
+            if receipt_status != .Some("completed".clone()) {
+                return .None
+            }
+            if scripts.contains(script.clone()) {
+                return .None
+            }
+            scripts.push(script.clone())
+        } else {
+            return .None
+        }
+    }
+    if !offered || pending.len() != 0u64 {
+        return .None
+    }
+    scripts.sort()
+    .Some(scripts)
+}
+
+/// Validate a serialized Vibe Worker checkpoint JSON string against expected
+/// session ID, model, thinking option, and selection JSON.
+pub fn vibe_worker_checkpoint_valid(
+    raw_json: str,
+    session_id: str,
+    expected_model: str,
+    expected_thinking: str,
+    expected_selection_json: str,
+) -> bool {
+    if raw_json.len() > VIBE_WORKER_SERIALIZED_LIMIT {
+        return false
+    }
+    if !vibe_worker_valid_id(session_id.clone()) {
+        return false
+    }
+    let .Some(saved) = vibe_worker_decode_unique(raw_json) else { return false }
+    let saved_session: Option<str> = match saved.get_view("session_id") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if saved_session != .Some(session_id.clone()) {
+        return false
+    }
+    let effective_model: Option<str> = match saved.get_view("effective_model") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if effective_model != .Some(expected_model.clone()) {
+        return false
+    }
+    let .Some(profile_value) = saved.get_view("profile") else { return false }
+    let .Some(profile) = profile_value.as_str() else { return false }
+    if !vibe_worker_profile_ok(profile) {
+        return false
+    }
+    let selection_value = match try saved.get("selection") {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let selection_json = std.json.encode(selection_value)
+    let saved_selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? {
+        return false
+    }
+    let expected_selection = std.json.decode<host_blood.agents.Selection>(expected_selection_json.clone()) ?? return false
+    if saved_selection != expected_selection {
+        return false
+    }
+    let vibe_session = match try saved.get("vibe_session") {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let files_value = match try vibe_session.get("files") {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let .Some(files) = vibe_worker_files_from_value(files_value) else { return false }
+    if !vibe_worker_snapshot_path_set_valid(files.clone()) {
+        return false
+    }
+    vibe_worker_snapshot_configuration_ok(files, expected_model, expected_thinking)
+}
+
+/// Build the Vibe Worker account identity domain JSON array.
+pub fn vibe_worker_account_domain(domain_json: str, profile_stamp: str) -> str {
+    "[\"sakti.vibe.worker.v1\",${domain_json.clone()},${std.json.encode(profile_stamp.clone())}]"
+}
+
+/// Determine `SAKTI_VIBE_CONTINUITY_SESSION` marker for a Worker run.
+pub fn vibe_worker_continuity_marker(snapshot_session_id: Option<str>) -> Option<str> {
+    match snapshot_session_id {
+        .None => .Some("new".clone()),
+        .Some(id) => {
+            if vibe_worker_valid_id(id.clone()) {
+                .Some(id.clone())
+            } else {
+                .None
+            }
+        },
+    }
+}

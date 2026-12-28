@@ -1,0 +1,141 @@
+namespace host_blood.harnesses
+
+// Focused tests for provider installer helpers, ledger recovery, URL/platform
+// validation, active receipt checks, and request replay (`installation.blood`).
+
+test "harness install relative, blank status, url, not_platform, uuid, and sha512 sri" {
+    assert harness_install_relative("codex", "codex", false) == "runtime/bin/codex"
+    assert harness_install_relative("mistral-vibe", "vibe-acp", false) == ".venv/bin/vibe-acp"
+    assert harness_install_relative("other", "tool", true) == "node_modules/.bin/tool"
+    assert harness_install_relative("other", "tool", false) == "tool"
+
+    let codex_rec = InstallRecord {
+        agent_id: "codex", version: host_blood.harnesses.providers.codex.CODEX_VERSION,
+        command: "codex", has_binary: true, has_npx: false,
+    }
+    assert harness_install_blank_status(codex_rec.clone(), "linux", "x86_64").state is .NotInstalled
+    assert harness_install_blank_status(codex_rec.clone(), "darwin", "aarch64").state is .UnsupportedPlatform
+    assert harness_install_blank_status(codex_rec, "linux", "riscv64").state is .UnsupportedPlatform
+
+    assert harness_install_url_allowed("https://registry.npmjs.org/@scope/pkg", "registry.npmjs.org")
+    assert !harness_install_url_allowed("http://registry.npmjs.org/pkg", "registry.npmjs.org")
+    assert !harness_install_url_allowed("https://user@registry.npmjs.org/pkg", "registry.npmjs.org")
+    assert !harness_install_url_allowed("https://registry.npmjs.org/pkg#frag", "registry.npmjs.org")
+    assert !harness_install_url_allowed("https://REGISTRY.npmjs.org/pkg", "registry.npmjs.org")
+    assert !harness_install_url_allowed("https://evil.example/pkg", "registry.npmjs.org")
+
+    assert harness_install_not_platform("[\"!linux\"]", "linux")
+    assert !harness_install_not_platform("[\"!darwin\"]", "linux")
+    assert harness_install_not_platform("[\"darwin\"]", "linux")
+    assert !harness_install_not_platform("[\"any\"]", "linux")
+    assert !harness_install_not_platform("[]", "linux")
+
+    let v4 = "11111111-1111-4111-8111-111111111111"
+    assert harness_install_valid_v4_uuid(v4)
+    assert !harness_install_valid_v4_uuid("11111111-1111-1111-8111-111111111111")
+    assert !harness_install_valid_v4_uuid("11111111-1111-4111-C111-111111111111")
+    assert !harness_install_valid_v4_uuid("11111111-1111-4111-0111-111111111111")
+
+    let sri = harness_install_sha512_sri(std.bytes.of_str("abc").view_of())
+    assert sri.starts_with("sha512-")
+    assert sri.len() == 95u64
+}
+
+test "harness install request validation enforces pi native-only, version, replay, and exclusivity" {
+    let id_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    let id_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    let rec = InstallRecord {
+        agent_id: "mistral-vibe", version: "3.2.1", command: "vibe-acp",
+        has_binary: true, has_npx: false,
+    }
+    let pi_rec = InstallRecord {
+        agent_id: "pi", version: "0.99.0", command: "pi",
+        has_binary: false, has_npx: true,
+    }
+    let empty = InstallLedger { by_id: [], latest: [] }
+
+    assert harness_install_check_request(
+        pi_rec, InstallRequest { request_id: id_a.clone(), expected_version: "0.99.0" }, empty.clone(), "linux", "x86_64",
+    ) is .Rejected("unsupported_platform")
+    assert harness_install_check_request(
+        rec.clone(), InstallRequest { request_id: "bad", expected_version: "3.2.1" }, empty.clone(), "linux", "x86_64",
+    ) is .Rejected("invalid_request")
+    assert harness_install_check_request(
+        rec.clone(), InstallRequest { request_id: id_a.clone(), expected_version: "9.9.9" }, empty.clone(), "linux", "x86_64",
+    ) is .Rejected("registry_version_conflict")
+    assert harness_install_check_request(
+        rec.clone(), InstallRequest { request_id: id_a.clone(), expected_version: "3.2.1" }, empty, "linux", "x86_64",
+    ) is .Start
+
+    let installing = InstallStatus {
+        agent_id: "mistral-vibe", requested_version: "3.2.1", request_id: .Some(id_a.clone()),
+        active_version: .None, state: .Installing, error_code: .None,
+    }
+    let busy_ledger = InstallLedger {
+        by_id: [(id_a.clone(), installing)],
+        latest: [("mistral-vibe", id_a.clone())],
+    }
+    assert harness_install_check_request(
+        rec.clone(), InstallRequest { request_id: id_a.clone(), expected_version: "3.2.1" }, busy_ledger.clone(), "linux", "x86_64",
+    ) is .Replay(_)
+    assert harness_install_check_request(
+        rec.clone(), InstallRequest { request_id: id_a, expected_version: "9.9.9" }, busy_ledger.clone(), "linux", "x86_64",
+    ) is .Rejected("request_id_conflict")
+    assert harness_install_check_request(
+        rec, InstallRequest { request_id: id_b, expected_version: "3.2.1" }, busy_ledger, "linux", "x86_64",
+    ) is .Rejected("installation_in_progress")
+}
+
+test "harness install activates valid receipt, recovers interrupted install, and detects tampered binary" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("harness-install")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let op = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let rec = InstallRecord {
+            agent_id: "mistral-vibe", version: "3.2.1", command: "vibe-acp",
+            has_binary: true, has_npx: false,
+        }
+        let bin_dir = std.path.join(root, "harnesses/mistral-vibe/versions/${op}/.venv/bin")
+        harness_ensure_dir_private(bin_dir.clone())?
+        let bin_path = std.path.join(bin_dir, "vibe-acp")
+        let payload = std.bytes.of_str("#!/bin/sh\nexit 0\n")
+        harness_write_private(bin_path.clone(), payload.view_of())?
+        let fd = std.os.open(bin_path.clone(), std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0u32) catch {
+            std.os.Errno { .. } => {
+                assert false
+                return
+            },
+        }
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o700u32)?
+        let sha = harness_archive_sha(payload.view_of())
+        let active = InstallActiveReceipt {
+            op: op.clone(), version: "3.2.1", relative: ".venv/bin/vibe-acp",
+            sha256: sha, integrity: "sha256:${sha}", npm_tree: .None,
+        }
+        let installed = harness_install_activate(root, rec.clone(), op.clone(), active.clone())?
+        assert installed.state is .Installed
+        assert installed.active_version == .Some("3.2.1")
+
+        // Round-trip ledger JSON and simulate restart recovery from Installing -> Installed.
+        let ledger = harness_install_read_ledger(root)?
+        let installing = InstallStatus {
+            agent_id: "mistral-vibe", requested_version: "3.2.1", request_id: .Some(op.clone()),
+            active_version: .None, state: .Installing, error_code: .None,
+        }
+        ledger.by_id = [(op.clone(), installing)]
+        harness_install_save_ledger(root, ledger)?
+        assert harness_install_recover(root, [rec.clone()])?
+        let after = harness_install_status(root, rec.clone(), "linux", "x86_64")?
+        assert after.state is .Installed
+        assert after.active_version == .Some("3.2.1")
+
+        // Tamper binary and verify status fails closed.
+        harness_write_private(bin_path, std.bytes.of_str("#!/bin/sh\nexit 1\n").view_of())?
+        let tampered = harness_install_status(root, rec, "linux", "x86_64")?
+        assert tampered.state is .Failed
+        assert tampered.active_version is .None
+        assert tampered.error_code is .Some(.InvalidManifest)
+    }
+}

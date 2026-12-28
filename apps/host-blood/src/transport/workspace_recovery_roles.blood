@@ -202,7 +202,7 @@ priv fn live_workspace_recovery_route(
         host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
         OnboardingRecoveryAuthority.Local,
         CaptainRecoveryAuthority.Local,
-        LeaderRecoveryAuthority.Local,
+        LeaderRecoveryAuthority.LocalAt(root.clone()),
         SubagentRecoveryAuthority.Local,
         AssessmentRecoveryOwner,
         host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),

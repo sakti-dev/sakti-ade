@@ -1,0 +1,727 @@
+namespace host_blood.harnesses
+
+// Provider installer registry, active receipt validation, ledger recovery,
+// URL/platform checks, and activation helpers mirroring
+// `apps/host/src/harnesses/installation/mod.rs`.
+
+pub const HARNESS_INSTALL_LEDGER_LIMIT: u64 = 32 * 1024 * 1024
+pub const HARNESS_INSTALL_ACTIVE_LIMIT: u64 = 16384
+
+@derive(Copy, Eq, std.Json)
+pub enum InstallState {
+    NotInstalled,
+    Installing,
+    Installed,
+    Failed,
+    UnsupportedPlatform,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum InstallErrorCode {
+    UnavailableToolchain,
+    PrerequisiteMissing,
+    DownloadFailed,
+    ChecksumMismatch,
+    ExtractionFailed,
+    InvalidManifest,
+    PreflightFailed,
+    StoreUnavailable,
+    Interrupted,
+}
+
+@derive(Eq, std.Json)
+pub struct InstallRecord {
+    pub agent_id: str,
+    pub version: str,
+    pub command: str,
+    pub has_binary: bool,
+    pub has_npx: bool,
+}
+
+@derive(Eq, std.Json)
+pub struct InstallStatus {
+    pub agent_id: str,
+    pub requested_version: str,
+    pub request_id: Option<str> = .None,
+    pub active_version: Option<str> = .None,
+    pub state: InstallState,
+    pub error_code: Option<InstallErrorCode> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct InstallActiveReceipt {
+    pub op: str,
+    pub version: str,
+    pub relative: str,
+    pub sha256: str,
+    pub integrity: str,
+    pub npm_tree: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+pub struct InstallRequest {
+    pub request_id: str,
+    pub expected_version: str,
+}
+
+@derive(Eq)
+pub struct InstallLedger {
+    pub by_id: Vec<(str, InstallStatus)> = [],
+    pub latest: Vec<(str, str)> = [],
+}
+
+pub enum InstallRequestCheck {
+    Start,
+    Replay(InstallStatus),
+    Rejected(str),
+}
+
+priv fn install_ledger_bad() -> std.json.Bad {
+    std.json.Bad {
+        at: 0u64,
+        field: .None,
+        expected: "InstallLedger",
+        found: .Other,
+    }
+}
+
+priv fn install_ledger_parse_by_id(value: std.json.Value) -> Vec<(str, InstallStatus)> fails { std.json.Bad } {
+    let out: Vec<(str, InstallStatus)> = []
+    let owned = value.clone()
+    match owned {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            for i in 0..n {
+                let id = ks[i].clone()
+                let status_value = vs[i].clone()
+                let status = std.json.decode<InstallStatus>(std.json.encode(status_value))?
+                out.push((id, status))
+            }
+        },
+        .List { items } => {
+            let n = items.len()
+            let elems: [std.json.Value] = items.slice(0, n)
+            for i in 0..n {
+                let item = elems[i].clone()
+                match item {
+                    .List { items: pair } => {
+                        if pair.len() != 2u64 { fail install_ledger_bad() }
+                        let ps: [std.json.Value] = pair.slice(0, 2u64)
+                        let key_value = ps[0].clone()
+                        let .Some(id) = key_value.as_str() else { fail install_ledger_bad() }
+                        let status_value = ps[1].clone()
+                        let status = std.json.decode<InstallStatus>(std.json.encode(status_value))?
+                        out.push((id, status))
+                    },
+                    _ => fail install_ledger_bad(),
+                }
+            }
+        },
+        _ => fail install_ledger_bad(),
+    }
+    out
+}
+
+priv fn install_ledger_parse_latest(value: std.json.Value) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let owned = value.clone()
+    match owned {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            for i in 0..n {
+                let value_item = vs[i].clone()
+                let .Some(id) = value_item.as_str() else { fail install_ledger_bad() }
+                out.push((ks[i].clone(), id))
+            }
+        },
+        .List { items } => {
+            let n = items.len()
+            let elems: [std.json.Value] = items.slice(0, n)
+            for i in 0..n {
+                let item = elems[i].clone()
+                match item {
+                    .List { items: pair } => {
+                        if pair.len() != 2u64 { fail install_ledger_bad() }
+                        let ps: [std.json.Value] = pair.slice(0, 2u64)
+                        let key_value = ps[0].clone()
+                        let .Some(key) = key_value.as_str() else { fail install_ledger_bad() }
+                        let id_value = ps[1].clone()
+                        let .Some(id) = id_value.as_str() else { fail install_ledger_bad() }
+                        out.push((key, id))
+                    },
+                    _ => fail install_ledger_bad(),
+                }
+            }
+        },
+        _ => fail install_ledger_bad(),
+    }
+    out
+}
+
+priv fn install_ledger_from_value(value: std.json.Value) -> InstallLedger fails { std.json.Bad } {
+    let by_id: Vec<(str, InstallStatus)> = []
+    let latest: Vec<(str, str)> = []
+    let owned = value.clone()
+    match owned {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            for i in 0..n {
+                if ks[i] == "by_id" {
+                    by_id = install_ledger_parse_by_id(vs[i].clone())?
+                } else if ks[i] == "latest" {
+                    latest = install_ledger_parse_latest(vs[i].clone())?
+                }
+            }
+        },
+        _ => fail install_ledger_bad(),
+    }
+    InstallLedger { by_id: by_id, latest: latest }
+}
+
+impl std.Json for InstallLedger {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let text = "{\"by_id\":{"
+        let first = true
+        for pair in x.by_id.view_of() {
+            if !first { text.push(",") }
+            first = false
+            text.push(std.json.encode(pair.0.clone()))
+            text.push(":")
+            text.push(std.json.encode(pair.1.clone()))
+        }
+        text.push("},\"latest\":{")
+        let first_latest = true
+        for pair in x.latest.view_of() {
+            if !first_latest { text.push(",") }
+            first_latest = false
+            text.push(std.json.encode(pair.0.clone()))
+            text.push(":")
+            text.push(std.json.encode(pair.1.clone()))
+        }
+        text.push("}}")
+        let bytes = std.bytes.of_str(text)
+        let i = 0u64
+        while i < bytes.len() {
+            if at + i < out.len { out[at + i] = bytes.byte(i) }
+            i += 1u64
+        }
+        at += bytes.len()
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> InstallLedger fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> InstallLedger fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        let value = std.json.decode<std.json.Value>(raw)?
+        install_ledger_from_value(value)?
+    }
+    fn absent() -> InstallLedger fails { std.json.Bad } {
+        InstallLedger { by_id: [], latest: [] }
+    }
+}
+
+priv fn install_path_within(root: str, path: str) -> bool {
+    if path == root { return true }
+    if !path.starts_with(root.clone()) { return false }
+    if root.ends_with("/") { return true }
+    path.len() > root.len() && path.byte(root.len()) == '/'
+}
+
+priv fn install_read_optional_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } fails { HarnessError } {
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { .. } => fail .StoreUnavailable,
+    }
+    let stat = std.sys.Fs.stat_fd(fd) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .StoreUnavailable
+        },
+    }
+    if stat.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        fail .StoreUnavailable
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes + 1u64) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .StoreUnavailable
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > max_bytes { fail .StoreUnavailable }
+    .Some(std.text.from_utf8_slice(bytes.view_of()) ?? fail .StoreUnavailable)
+}
+
+priv fn install_read_active(base: str) -> Option<InstallActiveReceipt> needs { std.sys.Fs } {
+    let path = std.path.join(base.clone(), "active.json")
+    let loaded: Option<str> = install_read_optional_bounded(path, HARNESS_INSTALL_ACTIVE_LIMIT) catch { _ => .None }
+    let .Some(text) = loaded else { return .None }
+    let active = std.json.decode<InstallActiveReceipt>(text) ?? return .None
+    .Some(active)
+}
+
+priv fn install_validate_active_fs(
+    base: str,
+    record: InstallRecord,
+    active: InstallActiveReceipt,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if active.version.is_empty() || active.integrity.is_empty() {
+        return .None
+    }
+    let expected = harness_install_relative(record.agent_id.clone(), record.command.clone(), record.has_npx)
+    if active.relative != expected {
+        return .None
+    }
+    if !harness_install_valid_v4_uuid(active.op) {
+        return .None
+    }
+    let versions = std.path.join(base.clone(), "versions")
+    let dir = std.path.join(versions, active.op.clone())
+    if record.agent_id == "codex" {
+        if active.version != record.version || active.npm_tree.is_some() {
+            return .None
+        }
+        if active.relative != host_blood.harnesses.providers.codex.CODEX_ENTRY {
+            return .None
+        }
+        let target = ""
+        let x64 = host_blood.harnesses.providers.codex.codex_release_asset("linux", "x86_64")
+        let arm = host_blood.harnesses.providers.codex.codex_release_asset("linux", "aarch64")
+        if x64 is .Some(asset) && active.integrity == "sha256:${asset.sha256}" {
+            target = asset.target.clone()
+        } else if arm is .Some(asset) && active.integrity == "sha256:${asset.sha256}" {
+            target = asset.target.clone()
+        } else {
+            return .None
+        }
+        let runtime = std.path.join(dir.clone(), "runtime")
+        let runtime_real = std.path.resolve(runtime.clone()) catch { _ => return .None }
+        if runtime_real != runtime {
+            return .None
+        }
+        let manifest_path = std.path.join(runtime.clone(), "codex-package.json")
+        let manifest_opt: Option<str> = install_read_optional_bounded(manifest_path, 65536u64) catch { _ => .None }
+        let .Some(manifest_text) = manifest_opt else { return .None }
+        if !host_blood.harnesses.providers.codex.codex_validate_package_manifest(manifest_text, target) {
+            return .None
+        }
+        for bin in host_blood.harnesses.providers.codex.CODEX_BINARIES {
+            let bin_path = std.path.join(runtime.clone(), bin)
+            let raw = std.os.lstat(bin_path.clone()) catch { std.os.Errno { .. } => return .None }
+            let meta = std.sys.stat_meta(raw)
+            let mode = std.sys.stat_mode(raw)
+            if meta.kind != .File
+                || std.sys.stat_nlink(raw) != 1u64
+                || (mode & 0o6022u16) != 0u16
+                || (mode & 0o111u16) == 0u16 {
+                return .None
+            }
+            let bin_real = std.path.resolve(bin_path.clone()) catch { _ => return .None }
+            if bin_real != bin_path {
+                return .None
+            }
+        }
+        return .Some(std.path.join(dir, active.relative.clone()))
+    }
+    let path = std.path.join(dir.clone(), active.relative.clone())
+    let real = std.path.resolve(path.clone()) catch { _ => return .None }
+    let dir_real = std.path.resolve(dir.clone()) catch { _ => return .None }
+    if !install_path_within(dir_real, real.clone()) {
+        return .None
+    }
+    let stat = std.sys.Fs.lstat(real.clone()) catch { _ => return .None }
+    if stat.kind != .File || (stat.mode & 0o111u16) == 0u16 {
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(real.clone(), HARNESS_ARCHIVE_LIMIT) catch { _ => return .None }
+    if harness_archive_sha(bytes.view_of()) != active.sha256 {
+        return .None
+    }
+    .Some(path)
+}
+
+/// Relative executable path inside `<base>/versions/<op>/`.
+pub fn harness_install_relative(agent_id: str, command: str, is_npx: bool) -> str {
+    if agent_id == "codex" {
+        return host_blood.harnesses.providers.codex.CODEX_ENTRY
+    }
+    if agent_id == "mistral-vibe" {
+        return ".venv/bin/vibe-acp"
+    }
+    if is_npx {
+        return "node_modules/.bin/${command}"
+    }
+    command.clone()
+}
+
+/// Validate a canonical lowercase RFC4122 UUIDv4 string.
+pub fn harness_install_valid_v4_uuid(value: str) -> bool {
+    if value.len() != 36u64 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value.clone()) ?? return false
+    if std.Uuid.version(parsed) != 4u8 {
+        return false
+    }
+    if std.Uuid.text(parsed) != value {
+        return false
+    }
+    if value.byte(14u64) != '4' {
+        return false
+    }
+    let variant = value.byte(19u64)
+    variant == '8' || variant == '9' || variant == 'a' || variant == 'b'
+}
+
+/// Initial status for a record before any install operation exists.
+pub fn harness_install_blank_status(
+    record: InstallRecord,
+    os: str,
+    arch: str,
+) -> InstallStatus {
+    let unsupported = os != "linux"
+        || (record.agent_id == "codex"
+            && host_blood.harnesses.providers.codex.codex_release_asset(os, arch).is_none())
+        || (!record.has_binary && !record.has_npx)
+    InstallStatus {
+        agent_id: record.agent_id.clone(),
+        requested_version: record.version.clone(),
+        request_id: .None,
+        active_version: .None,
+        state: if unsupported { .UnsupportedPlatform } else { .NotInstalled },
+        error_code: .None,
+    }
+}
+
+/// Require an `https://` URL matching `expected_host` with no credentials,
+/// fragments, or control characters.
+pub fn harness_install_url_allowed(url: str, expected_host: str) -> bool {
+    if url.len() <= 8u64 || !url.starts_with("https://") {
+        return false
+    }
+    if expected_host.is_empty() {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '#' {
+            return false
+        }
+    }
+    let end = url.len()
+    let i = 8u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    if end <= 8u64 {
+        return false
+    }
+    let authority = url[8u64..end].clone()
+    if authority.contains("@") {
+        return false
+    }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            return false
+        }
+    }
+    authority == expected_host
+}
+
+/// Compute RFC 4648 base64 `sha512-...` Subresource Integrity digest.
+pub fn harness_install_sha512_sri(bytes: [u8]) -> str {
+    let digest = std.crypto.sha512(bytes)
+    let encoded = std.enc.base64_str(digest[0u64..64u64], .Standard)
+    "sha512-${encoded}"
+}
+
+/// Mirror `installation/mod.rs::not_platform(values, host)`.
+pub fn harness_install_not_platform(values_json: str, host: str) -> bool {
+    let values = std.json.decode<std.json.Value>(values_json) ?? return false
+    if values.kind() != .Array {
+        return false
+    }
+    let negated_match = false
+    let has_positive = false
+    let has_host_or_any = false
+    let n = values.len()
+    for i in 0..n {
+        let .Some(item) = values.at_view(i) else { continue }
+        let .Some(text) = item.as_str() else { continue }
+        if text.starts_with("!") {
+            if text[1u64..].clone() == host {
+                negated_match = true
+            }
+        } else {
+            has_positive = true
+            if text == host || text == "any" {
+                has_host_or_any = true
+            }
+        }
+    }
+    negated_match || (has_positive && !has_host_or_any)
+}
+
+/// Validate an active installation receipt against the on-disk prefix.
+pub fn harness_install_validate_active(
+    base: str,
+    record: InstallRecord,
+    active: InstallActiveReceipt,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    install_validate_active_fs(base, record, active)
+}
+
+/// Read `<root>/harnesses/operations.json`, returning an empty ledger if absent.
+pub fn harness_install_read_ledger(root: str) -> InstallLedger needs { std.sys.Fs } fails { HarnessError } {
+    let path = std.path.join(root, "harnesses/operations.json")
+    let loaded = install_read_optional_bounded(path, HARNESS_INSTALL_LEDGER_LIMIT)?
+    let .Some(text) = loaded else {
+        return InstallLedger { by_id: [], latest: [] }
+    }
+    std.json.decode<InstallLedger>(text) ?? fail .StoreUnavailable
+}
+
+/// Persist `<root>/harnesses/operations.json` atomically (`0o600`).
+pub fn harness_install_save_ledger(
+    root: str,
+    ledger: InstallLedger,
+) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { HarnessError } {
+    let text = std.json.encode(ledger)
+    if text.len() > HARNESS_INSTALL_LEDGER_LIMIT {
+        fail .StoreUnavailable
+    }
+    let path = std.path.join(root, "harnesses/operations.json")
+    let bytes = std.bytes.of_str(text)
+    harness_write_private(path, bytes.view_of())?
+}
+
+/// Recover interrupted `Installing` entries in the ledger on Host startup.
+pub fn harness_install_recover(
+    root: str,
+    records: Vec<InstallRecord>,
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { HarnessError } {
+    let ledger = harness_install_read_ledger(root)?
+    let updated: Vec<(str, InstallStatus)> = []
+    let changed = false
+    for pair in ledger.by_id.view_of() {
+        let id = pair.0.clone()
+        let status = pair.1.clone()
+        if status.state is .Installing {
+            changed = true
+            let matched: Option<InstallRecord> = .None
+            for record in records.view_of() {
+                if record.agent_id == status.agent_id {
+                    matched = .Some(record.clone())
+                    break
+                }
+            }
+            let .Some(found_record) = matched else { fail .StoreUnavailable }
+            let base = std.path.join(std.path.join(root, "harnesses"), found_record.agent_id.clone())
+            let active = install_read_active(base.clone())
+            let recovered = false
+            if active is .Some(receipt) {
+                let request_matches = match status.request_id.clone() {
+                    .Some(request_id) => request_id == receipt.op,
+                    .None => false,
+                }
+                if request_matches
+                    && install_validate_active_fs(base.clone(), found_record, receipt.clone()).is_some()
+                {
+                    status.state = .Installed
+                    status.active_version = .Some(receipt.version)
+                    status.error_code = .None
+                    recovered = true
+                }
+            }
+            if !recovered {
+                status.state = .Failed
+                status.error_code = .Some(.Interrupted)
+            }
+        }
+        updated.push((id, status))
+    }
+    if changed {
+        ledger.by_id = updated
+        harness_install_save_ledger(root, ledger)?
+    }
+    changed
+}
+
+/// Project the current installation status for `record`, re-verifying `active.json`.
+pub fn harness_install_status(
+    root: str,
+    record: InstallRecord,
+    os: str,
+    arch: str,
+) -> InstallStatus needs { std.sys.Fs, std.os.Libc } fails { HarnessError } {
+    let ledger = harness_install_read_ledger(root)?
+    let key = record.agent_id.clone()
+    let latest_id = ""
+    let has_latest = false
+    for pair in ledger.latest.view_of() {
+        if pair.0 == key {
+            latest_id = pair.1.clone()
+            has_latest = true
+        }
+    }
+    let status = harness_install_blank_status(record, os, arch)
+    if has_latest {
+        for pair in ledger.by_id.view_of() {
+            if pair.0 == latest_id {
+                status = pair.1.clone()
+            }
+        }
+    }
+    if status.active_version.is_some() {
+        let base = std.path.join(std.path.join(root, "harnesses"), key.clone())
+        let active = install_read_active(base.clone())
+        let active_ok = false
+        if active is .Some(receipt) {
+            if install_validate_active_fs(base.clone(), record, receipt).is_some() {
+                active_ok = true
+            }
+        }
+        if !active_ok {
+            status.active_version = .None
+            if status.state is .Installed {
+                status.state = .Failed
+                status.error_code = .Some(.InvalidManifest)
+            }
+        }
+    }
+    status
+}
+
+/// Validate an install request against registry version, platform support,
+/// Pi native-only rule, idempotent replay, and in-progress exclusivity.
+pub fn harness_install_check_request(
+    record: InstallRecord,
+    req: InstallRequest,
+    ledger: InstallLedger,
+    os: str,
+    arch: str,
+) -> InstallRequestCheck {
+    if !harness_install_valid_v4_uuid(req.request_id) {
+        return .Rejected("invalid_request")
+    }
+    let id = req.request_id.clone()
+    for pair in ledger.by_id.view_of() {
+        if pair.0 == id {
+            if pair.1.agent_id == record.agent_id
+                && pair.1.requested_version == req.expected_version
+            {
+                return .Replay(pair.1.clone())
+            }
+            return .Rejected("request_id_conflict")
+        }
+    }
+    if req.expected_version != record.version {
+        return .Rejected("registry_version_conflict")
+    }
+    if record.agent_id == "pi" {
+        // Keep existing receipts replayable. Native Pi setup uses the
+        // user's CLI and must never download the retired ACP bridge.
+        return .Rejected("unsupported_platform")
+    }
+    let blank = harness_install_blank_status(record, os, arch)
+    if blank.state is .UnsupportedPlatform {
+        return .Rejected("unsupported_platform")
+    }
+    let latest_id = ""
+    let has_latest = false
+    for pair in ledger.latest.view_of() {
+        if pair.0 == record.agent_id {
+            latest_id = pair.1.clone()
+            has_latest = true
+        }
+    }
+    if has_latest {
+        for pair in ledger.by_id.view_of() {
+            if pair.0 == latest_id && pair.1.state is .Installing {
+                return .Rejected("installation_in_progress")
+            }
+        }
+    }
+    .Start
+}
+
+/// Atomically persist `<base>/active.json` and update ledger status to `Installed`.
+pub fn harness_install_activate(
+    root: str,
+    record: InstallRecord,
+    request_id: str,
+    active: InstallActiveReceipt,
+) -> InstallStatus needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { HarnessError } {
+    if !harness_install_valid_v4_uuid(request_id) || active.op != request_id {
+        fail .InvalidManifest
+    }
+    let base = std.path.join(std.path.join(root, "harnesses"), record.agent_id.clone())
+    if install_validate_active_fs(base.clone(), record, active.clone()).is_none() {
+        fail .InvalidManifest
+    }
+    let active_text = std.json.encode(active)
+    if active_text.len() > HARNESS_INSTALL_ACTIVE_LIMIT {
+        fail .InvalidManifest
+    }
+    let active_path = std.path.join(base, "active.json")
+    let active_bytes = std.bytes.of_str(active_text)
+    harness_write_private(active_path, active_bytes.view_of())?
+
+    let ledger = harness_install_read_ledger(root)?
+    let status = InstallStatus {
+        agent_id: record.agent_id.clone(),
+        requested_version: record.version.clone(),
+        request_id: .Some(request_id.clone()),
+        active_version: .Some(active.version.clone()),
+        state: .Installed,
+        error_code: .None,
+    }
+    let existed = false
+    let updated_by_id: Vec<(str, InstallStatus)> = []
+    for pair in ledger.by_id.view_of() {
+        if pair.0 == request_id {
+            let existing = pair.1.clone()
+            existing.request_id = .Some(request_id.clone())
+            existing.active_version = .Some(active.version.clone())
+            existing.state = .Installed
+            existing.error_code = .None
+            updated_by_id.push((pair.0.clone(), existing))
+            existed = true
+        } else {
+            updated_by_id.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    if !existed {
+        updated_by_id.push((request_id.clone(), status.clone()))
+    }
+    let latest_found = false
+    let updated_latest: Vec<(str, str)> = []
+    for pair in ledger.latest.view_of() {
+        if pair.0 == record.agent_id {
+            updated_latest.push((pair.0.clone(), request_id.clone()))
+            latest_found = true
+        } else {
+            updated_latest.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    if !latest_found {
+        updated_latest.push((record.agent_id.clone(), request_id.clone()))
+    }
+    ledger.by_id = updated_by_id
+    ledger.latest = updated_latest
+    harness_install_save_ledger(root, ledger)?
+    status
+}

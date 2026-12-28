@@ -48,11 +48,12 @@ pub service CaptainRecoveryAuthority {
     fn continuation_available() -> bool
 }
 
-/// Production checks that exist in the Blood Host. Registry/input revision
-/// authority and the native Pi launcher remain unavailable, so live
-/// continuation stays explicitly blocked.
+/// Production checks backed by the Blood Host store, filesystem, and Git.
+/// Fails closed whenever registry metadata, Git state, or saved Seal revisions
+/// are missing or altered.
 pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
     host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn selection_available(
         _path: str, selection_json: str,
@@ -68,12 +69,15 @@ pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
         true
     }
 
-    fn registry_revision(_path: str, _logical_id: str) -> Option<str> {
-        .None
+    fn registry_revision(path: str, logical_id: str) -> Option<str> {
+        match cpt_build_registry(path, logical_id) {
+            .Some((revision, _)) => .Some(revision),
+            .None => .None,
+        }
     }
 
-    fn inputs_current(_path: str, _logical_id: str) -> bool {
-        false
+    fn inputs_current(path: str, logical_id: str) -> bool {
+        cpt_inputs_current(path, logical_id)
     }
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
@@ -440,4 +444,221 @@ pub fn resume_captain_workspace_recovery(
         _ => fail .Store,
     }
     result
+}
+
+priv const CPT_REGISTRY_SQL: str =
+    "SELECT p.project_id,p.name,p.root_path,p.common_dir,
+      x.commit_id, (x.project_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1))
+      FROM projects p LEFT JOIN exploration_projects x ON x.project_id=p.project_id
+      AND x.exploration_id=(SELECT exploration_id FROM explorations WHERE request_id=?1) ORDER BY p.project_id LIMIT 129"
+
+priv fn cpt_sha256_str(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+priv fn cpt_fsid(path: str) -> Option<(u64, u64)> needs { std.sys.Fs, std.os.Libc } {
+    let resolved = match try std.path.resolve(path.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if resolved != path { return .None }
+    let stat = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    if std.sys.stat_meta(stat).kind != .Dir { return .None }
+    .Some((std.sys.stat_dev(stat), std.sys.stat_ino(stat)))
+}
+
+priv fn cpt_dotgit_stamp(root_path: str) -> Option<(u64, u64, Option<str>)> needs { std.sys.Fs, std.os.Libc } {
+    let dotgit = std.path.join(root_path, ".git")
+    let stat = std.os.lstat(dotgit.clone()) catch { std.os.Errno { .. } => return .None }
+    let meta = std.sys.stat_meta(stat)
+    let dev = std.sys.stat_dev(stat)
+    let ino = std.sys.stat_ino(stat)
+    if meta.kind == .Dir {
+        return .Some((dev, ino, .None))
+    }
+    if meta.kind != .File || meta.len > 8192u64 {
+        return .None
+    }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(dotgit), .ReadNonBlockNoFollow) catch {
+        _ => return .None,
+    }
+    let fstat = std.sys.Fs.stat_fd(fd) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    if fstat.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 8193u64) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > 8192u64 { return .None }
+    .Some((dev, ino, .Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))))
+}
+
+priv fn cpt_build_registry(
+    path: str, logical_id: str,
+) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let db = match try cp_open(path, false) {
+        .Ok(conn) => conn,
+        .Err(_) => return .None,
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = match try db.query_params(
+        CPT_REGISTRY_SQL,
+        [bsqlite.OwnedVal.text(logical_id.clone())],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.len() > 128u64 { return .None }
+    let kind_rows = match try db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1)",
+        [bsqlite.OwnedVal.text(logical_id)],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let kind = if kind_rows.is_empty() {
+        false
+    } else {
+        (kind_rows.cell(0u64, 0u64)?.as_i64() ?? return .None) != 0i64
+    }
+    let ids: Vec<str> = []
+    let stamp_json = "["
+    for i in 0..rows.len() {
+        if i > 0u64 { stamp_json.push(",") }
+        let pid = (rows.cell(i, 0u64)?.as_str() ?? return .None).clone()
+        let name = (rows.cell(i, 1u64)?.as_str() ?? return .None).clone()
+        let root_path = (rows.cell(i, 2u64)?.as_str() ?? return .None).clone()
+        let common = (rows.cell(i, 3u64)?.as_str() ?? return .None).clone()
+        let pin_cell = rows.cell(i, 4u64) ?? return .None
+        let pin_json = if pin_cell.is_null() {
+            "null"
+        } else {
+            std.json.encode((pin_cell.as_str() ?? return .None).clone())
+        }
+        let active = (rows.cell(i, 5u64)?.as_i64() ?? return .None) != 0i64
+        if active {
+            ids.push(pid.clone())
+            let (rdev, rino) = cpt_fsid(root_path.clone()) ?? return .None
+            let (cdev, cino) = cpt_fsid(common.clone()) ?? return .None
+            let (gdev, gino, glink) = cpt_dotgit_stamp(root_path.clone()) ?? return .None
+            let link_json = match glink {
+                .Some(hex) => std.json.encode(hex),
+                .None => "null",
+            }
+            let proj_json = "{\"project_id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"root_path\":${std.json.encode(root_path)}}"
+            stamp_json.push("[${proj_json},${std.json.encode(common)},[${rdev},${rino}],[${cdev},${cino}],[${gdev},${gino},${link_json}],${pin_json}]")
+        } else {
+            stamp_json.push("[\"excluded\",${std.json.encode(pid)},${std.json.encode(root_path)}]")
+        }
+    }
+    stamp_json.push("]")
+    let home_json = match std.sys.Env.var("HOME") {
+        .Some(h) => std.json.encode(cpt_sha256_str(h)),
+        .None => "null",
+    }
+    let kind_json = if kind { "true" } else { "false" }
+    let encoded = "[\"captain-mounts-v1\",${kind_json},${home_json},${stamp_json}]"
+    .Some((cpt_sha256_str(encoded), ids))
+}
+
+priv fn cpt_git_text(
+    root: str, args: [str],
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let git = match ldr_git_program() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let cmd = std.sys.command(git)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(["GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"])
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out = std.sys.run_bytes(cmd, 16384u64) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return .None
+            .Some(text.trim().clone())
+        },
+        _ => .None,
+    }
+}
+
+priv fn cpt_inputs_current(
+    path: str, logical_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let (revision, ids) = cpt_build_registry(path.clone(), logical_id.clone()) ?? return false
+    let db = match try cp_open(path.clone(), false) {
+        .Ok(conn) => conn,
+        .Err(_) => return false,
+    }
+    defer bsqlite.Database.close(move db)
+    let saved_rows = match try db.query_params(
+        "SELECT inputs_revision FROM captain_attempts WHERE logical_id=?1",
+        [bsqlite.OwnedVal.text(logical_id.clone())],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    if saved_rows.is_empty() { return false }
+    let saved_cell = saved_rows.cell(0u64, 0u64) ?? return false
+    if saved_cell.is_null() { return false }
+    let saved = (saved_cell.as_str() ?? return false).clone()
+    let checked_json = "["
+    let scoped: Vec<str> = []
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let p_rows = match try db.query_params(
+            "SELECT root_path FROM projects WHERE project_id=?1",
+            [bsqlite.OwnedVal.text(id.clone())],
+        ) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if p_rows.is_empty() { return false }
+        let root_path_cell = p_rows.cell(0u64, 0u64) ?? return false
+        let root_path = (root_path_cell.as_str() ?? return false).clone()
+        let head = cpt_git_text(root_path.clone(), ["rev-parse", "--verify", "HEAD^{commit}"]) ?? return false
+        let branch = cpt_git_text(root_path, ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? return false
+        let pin_rows = match try db.query_params(
+            "SELECT x.commit_id FROM exploration_projects x JOIN explorations e USING(exploration_id)
+             WHERE e.request_id=?1 AND x.project_id=?2",
+            [bsqlite.OwnedVal.text(logical_id.clone()), bsqlite.OwnedVal.text(id.clone())],
+        ) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if !pin_rows.is_empty() {
+            let pin_cell = pin_rows.cell(0u64, 0u64) ?? return false
+            if !pin_cell.is_null() {
+                let pin = (pin_cell.as_str() ?? return false).clone()
+                if pin != head { return false }
+                scoped.push(id.clone())
+            }
+        }
+        if i > 0u64 { checked_json.push(",") }
+        checked_json.push("{\"project_id\":${std.json.encode(id)},\"branch\":${std.json.encode(branch)},\"commit\":${std.json.encode(head)}}")
+    }
+    checked_json.push("]")
+    let rules = match try host_blood.skills.required_prompt(path, .Plan, scoped) {
+        .Ok(text) => text,
+        .Err(_) => return false,
+    }
+    let fingerprint = cpt_sha256_str("[${checked_json},${std.json.encode(rules)},null,${std.json.encode(revision)}]")
+    fingerprint == saved
 }

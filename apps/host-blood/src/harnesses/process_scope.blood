@@ -1,0 +1,347 @@
+namespace host_blood.harnesses
+
+// Systemd transient scope receipt model, cgroup/D-Bus property parsers,
+// trusted tool lookup, and argv builders mirroring
+// `apps/host/src/harnesses/process/{systemd,scopes,gate,cleanup,adopted}.rs`.
+
+@derive(Eq, std.Json)
+pub struct ScopeReceipt {
+    pub owner: str,
+    pub boot: str,
+    pub launch: str,
+    pub operation: Option<str> = .None,
+    pub required: bool = false,
+    pub unit: str,
+    pub invocation: Option<str> = .None,
+    pub group: Option<str> = .None,
+    pub empty: bool = false,
+}
+
+@derive(Eq)
+pub struct ScopeLive {
+    pub invocation: str,
+    pub group: str,
+    pub populated: bool,
+}
+
+@derive(Eq)
+pub struct ScopeUnitProps {
+    pub id: str,
+    pub load_state: str,
+    pub active_state: str,
+    pub transient: bool,
+    pub invocation: str,
+}
+
+@derive(Eq)
+pub struct ScopeProps {
+    pub slice: str,
+    pub control_group: str,
+    pub delegate: bool,
+}
+
+/// Find a root-owned non-group/world-writable tool under `/run/current-system/sw/bin` or `/usr/bin`.
+pub fn harness_systemd_tool(name: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    for dir in ["/run/current-system/sw/bin", "/usr/bin"] {
+        let candidate = std.path.join(dir, name.clone())
+        let stat = std.os.stat_bytes(std.bytes.of_str(candidate.clone()).view_of()) catch {
+            std.os.Errno { .. } => continue,
+        }
+        if std.sys.stat_meta(stat).kind != .File {
+            continue
+        }
+        if std.sys.stat_uid(stat) != 0u32 {
+            continue
+        }
+        if (std.sys.stat_mode(stat) & 0o022u16) != 0u16 {
+            continue
+        }
+        return .Some(candidate)
+    }
+    .None
+}
+
+/// Pure syntax check for a cgroup v2 relative path.
+pub fn harness_systemd_cgroup_syntax_ok(path: str) -> bool {
+    if !path.starts_with("/") || path == "/" || path.contains("..") || path.contains("//") {
+        return false
+    }
+    true
+}
+
+/// Validate cgroup path syntax and canonical `/sys/fs/cgroup<path>` target.
+pub fn harness_systemd_cgroup_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !harness_systemd_cgroup_syntax_ok(path.clone()) {
+        return .None
+    }
+    let target = "/sys/fs/cgroup${path}"
+    let _ = std.sys.Fs.lstat(target.clone()) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let canonical = std.path.resolve(target.clone()) ?? return .None
+    if canonical != target {
+        return .None
+    }
+    .Some(target)
+}
+
+/// Escape a systemd unit name to its D-Bus object path.
+pub fn harness_systemd_unit_object_path(unit: str) -> Option<str> {
+    if unit.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(unit.clone())
+    for byte in bytes.view_of() {
+        let ok = (byte >= 97u8 && byte <= 122u8)
+            || (byte >= 48u8 && byte <= 57u8)
+            || byte == 45u8
+            || byte == 46u8
+        if !ok {
+            return .None
+        }
+    }
+    let escaped = unit.replace("-", "_2d").replace(".", "_2e")
+    .Some("/org/freedesktop/systemd1/unit/${escaped}")
+}
+
+/// Parse a `busctl get-property` string line (`s "..."`).
+pub fn harness_systemd_bus_string(line: str) -> Option<str> {
+    if line.len() < 4u64 || !line.starts_with("s \"") || !line.ends_with("\"") {
+        return .None
+    }
+    let value = line[3u64..line.len() - 1u64].clone()
+    if value.is_empty() || value.contains("\\") || value.contains("\"") {
+        return .None
+    }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+/// Parse a `busctl get-property` boolean line (`b true` / `b false`).
+pub fn harness_systemd_bus_bool(line: str) -> Option<bool> {
+    match line {
+        "b true" => .Some(true),
+        "b false" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Parse a `busctl get-property` InvocationID line (`ay 16 ...`) to 32-hex.
+pub fn harness_systemd_bus_invocation(line: str) -> Option<str> {
+    if !line.starts_with("ay ") {
+        return .None
+    }
+    let rest = line[3u64..line.len()].clone()
+    let parts = std.text.split_whitespace(rest)
+    if parts.is_empty() || parts[0u64] != "16" {
+        return .None
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let count: u64 = 0u64
+    let nonzero = false
+    let index: u64 = 1u64
+    while index < parts.len() {
+        let part = parts[index].clone()
+        let byte = std.num.parse_u8(part) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if byte != 0u8 {
+            nonzero = true
+        }
+        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
+        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
+        count += 1u64
+        index += 1u64
+    }
+    if count != 16u64 || !nonzero {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Parse `cgroup.events` contents for `populated 0` / `populated 1`.
+pub fn harness_systemd_populated(events_text: str) -> Option<bool> {
+    for line in events_text.lines() {
+        if line.starts_with("populated ") {
+            let value = line[10u64..line.len()].clone()
+            match value {
+                "0" => return .Some(false),
+                "1" => return .Some(true),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Check exact live `/proc/<pid>/cgroup` membership line.
+pub fn harness_scope_proc_cgroup_matches(proc_cgroup_text: str, group: str) -> bool {
+    proc_cgroup_text.trim() == "0::${group}"
+}
+
+/// Check adopted-drain `/proc/<pid>/cgroup` match (`0::<group>\n` or ` (deleted)\n`).
+pub fn harness_scope_proc_cgroup_drain_matches(proc_cgroup_text: str, group: str) -> bool {
+    let expected = "0::${group}\n"
+    let removed = "0::${group} (deleted)\n"
+    proc_cgroup_text == expected || proc_cgroup_text == removed
+}
+
+pub fn harness_scope_unit_name(owner: str, launch: str) -> str {
+    "sakti-${owner}-${launch}.scope"
+}
+
+pub fn harness_scope_slice_name(owner: str) -> str {
+    "sakti${owner.replace("-", "")}.slice"
+}
+
+pub fn harness_scope_receipt_file(receipt: ScopeReceipt) -> str {
+    match receipt.operation.clone() {
+        .Some(op) => "worker-${op}.json",
+        .None => "launch-${receipt.launch}.json",
+    }
+}
+
+pub fn harness_scope_is_scratch_name(name: str) -> bool {
+    if !name.starts_with(".") {
+        return false
+    }
+    let inner = name[1u64..name.len()].clone()
+    if !inner.ends_with(".tmp") {
+        return false
+    }
+    let candidate = inner[0u64..inner.len() - 4u64].clone()
+    scope_uuid_v4(candidate)
+}
+
+pub fn harness_scope_valid_binding(receipt: ScopeReceipt) -> bool {
+    match (receipt.invocation.clone(), receipt.group.clone()) {
+        (.None, .None) => true,
+        (.Some(inv), .Some(group)) => {
+            if inv.len() != 32u64 {
+                return false
+            }
+            let bytes = std.bytes.of_str(inv.clone())
+            let nonzero = false
+            for byte in bytes.view_of() {
+                let hex = (byte >= 48u8 && byte <= 57u8)
+                    || (byte >= 97u8 && byte <= 102u8)
+                    || (byte >= 65u8 && byte <= 70u8)
+                if !hex {
+                    return false
+                }
+                if byte != 48u8 {
+                    nonzero = true
+                }
+            }
+            if !nonzero {
+                return false
+            }
+            let slice = harness_scope_slice_name(receipt.owner.clone())
+            let suffix = "/${slice}/${receipt.unit}"
+            group.starts_with("/")
+                && !group.contains("..")
+                && !group.contains("//")
+                && group.ends_with(suffix)
+        },
+        _ => false,
+    }
+}
+
+pub fn harness_scope_matches_live(receipt: ScopeReceipt, live: ScopeLive) -> bool {
+    receipt.invocation == .Some(live.invocation.clone()) && receipt.group == .Some(live.group.clone())
+}
+
+/// Build `busctl` argv to inspect `org.freedesktop.systemd1.Unit` properties.
+pub fn harness_scope_unit_argv(unit: str) -> Option<Vec<str>> {
+    let obj = harness_systemd_unit_object_path(unit) ?? return .None
+    let argv: Vec<str> = [
+        "busctl",
+        "--user",
+        "--no-pager",
+        "--timeout=1",
+        "get-property",
+        "org.freedesktop.systemd1",
+        obj,
+        "org.freedesktop.systemd1.Unit",
+        "Id",
+        "LoadState",
+        "ActiveState",
+        "Transient",
+        "InvocationID",
+    ]
+    .Some(argv)
+}
+
+/// Build `busctl` argv to inspect `org.freedesktop.systemd1.Scope` properties.
+pub fn harness_scope_props_argv(unit: str) -> Option<Vec<str>> {
+    let obj = harness_systemd_unit_object_path(unit) ?? return .None
+    let argv: Vec<str> = [
+        "busctl",
+        "--user",
+        "--no-pager",
+        "--timeout=1",
+        "get-property",
+        "org.freedesktop.systemd1",
+        obj,
+        "org.freedesktop.systemd1.Scope",
+        "Slice",
+        "ControlGroup",
+        "Delegate",
+    ]
+    .Some(argv)
+}
+
+/// Parse the 5-line `busctl` reply for `org.freedesktop.systemd1.Unit`.
+pub fn harness_scope_parse_unit_props(text: str) -> Option<ScopeUnitProps> {
+    let lines = text.lines()
+    if lines.len() != 5u64 {
+        return .None
+    }
+    let id = harness_systemd_bus_string(lines[0u64].clone()) ?? return .None
+    let load_state = harness_systemd_bus_string(lines[1u64].clone()) ?? return .None
+    let active_state = harness_systemd_bus_string(lines[2u64].clone()) ?? return .None
+    let transient = harness_systemd_bus_bool(lines[3u64].clone()) ?? return .None
+    let invocation = harness_systemd_bus_invocation(lines[4u64].clone()) ?? return .None
+    .Some(ScopeUnitProps {
+        id: id,
+        load_state: load_state,
+        active_state: active_state,
+        transient: transient,
+        invocation: invocation,
+    })
+}
+
+/// Parse the 3-line `busctl` reply for `org.freedesktop.systemd1.Scope`.
+pub fn harness_scope_parse_scope_props(text: str) -> Option<ScopeProps> {
+    let lines = text.lines()
+    if lines.len() != 3u64 {
+        return .None
+    }
+    let slice = harness_systemd_bus_string(lines[0u64].clone()) ?? return .None
+    let control_group = harness_systemd_bus_string(lines[1u64].clone()) ?? return .None
+    let delegate = harness_systemd_bus_bool(lines[2u64].clone()) ?? return .None
+    .Some(ScopeProps {
+        slice: slice,
+        control_group: control_group,
+        delegate: delegate,
+    })
+}
+
+/// Canonical lowercase RFC 4122 version 4 UUID text.
+priv fn scope_uuid_v4(value: str) -> bool {
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4u8 {
+        return false
+    }
+    let canonical = std.Uuid.text(parsed)
+    if canonical != value {
+        return false
+    }
+    let variant = canonical.byte(19u64)
+    (variant >= 56u8 && variant <= 57u8) || variant == 97u8 || variant == 98u8
+}

@@ -46,11 +46,12 @@ pub service LeaderRecoveryAuthority {
     fn continuation_available() -> bool
 }
 
-/// Production checks that exist in the Blood Host. The Leader Seal writer,
-/// exact workflow/mount authority and native Pi/Codex launcher are not ported,
-/// so those boundaries stay explicitly false.
+/// Production checks backed by the Blood Host store, filesystem, and Git.
+/// Uses `SAKTI_BLOOD_DATA_DIR` for mount-root verification; fails closed when
+/// unset or when any evidence is missing or altered.
 pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
     host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn selection_available(
         _path: str, selection_json: str,
@@ -69,12 +70,57 @@ pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
         resolved == selection
     }
 
-    fn clean_mounts(_path: str, _seal_json: str) -> bool {
-        false
+    fn clean_mounts(_path: str, seal_json: str) -> bool {
+        let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
+        ldr_clean_mounts_at(root, seal_json)
     }
 
-    fn current_authority(_path: str, _seal_json: str) -> bool {
-        false
+    fn current_authority(path: str, seal_json: str) -> bool {
+        ldr_current_authority_at(path, seal_json)
+    }
+
+    fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
+        match try {
+            host_blood.harnesses.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "leader")?
+        } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn continuation_available() -> bool {
+        host_blood.harnesses.providers.pi.pi_native_launcher_available()
+    }
+}
+
+/// Explicit-root variant of [[LeaderRecoveryAuthority.Local]].
+pub layer LeaderRecoveryAuthority.LocalAt(root: str): LeaderRecoveryAuthority needs {
+    host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
+} {
+    fn selection_available(
+        _path: str, selection_json: str,
+    ) -> bool fails { WorkspaceRecoveryError } {
+        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let resolved = try {
+            host_blood.agents.Selections.resolve(.Specify, .Some(selection.clone()), .None)?
+        } catch {
+            host_blood.agents.ConfigError.UnknownAgent => return false,
+            host_blood.agents.ConfigError.AgentUnavailable => return false,
+            host_blood.agents.ConfigError.UnsupportedConfiguration => return false,
+            host_blood.agents.ConfigError.ProfileMismatch => return false,
+            host_blood.agents.ConfigError.StoreUnavailable => fail .Store,
+            _ => fail .Store,
+        }
+        resolved == selection
+    }
+
+    fn clean_mounts(_path: str, seal_json: str) -> bool {
+        ldr_clean_mounts_at(root.clone(), seal_json)
+    }
+
+    fn current_authority(path: str, seal_json: str) -> bool {
+        ldr_current_authority_at(path, seal_json)
     }
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
@@ -765,4 +811,452 @@ pub fn resume_leader_workspace_recovery(
         _ => fail .Store,
     }
     result
+}
+
+priv fn ldr_sha256_str(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+priv fn ldr_git_exact(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") { return false }
+    let resolved = match try std.path.resolve(path.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    resolved == path
+}
+
+priv fn ldr_git_stamp(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let stat = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    if std.sys.stat_meta(stat).kind != .Dir { return .None }
+    .Some("${std.sys.stat_dev(stat)}:${std.sys.stat_ino(stat)}")
+}
+
+priv fn ldr_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path) {
+        let dirs = std.path.split_paths(path)
+        for i in 0..dirs.len() {
+            let dir = dirs[i].clone()
+            if !std.path.is_abs(dir.clone()) { continue }
+            let candidate = std.path.join(dir, "git")
+            let program = std.path.resolve(candidate) ?? continue
+            let meta = try { std.sys.Fs.lstat(program.clone())? }
+            if meta is .Ok(info) && info.kind == .File {
+                return .Some(program)
+            }
+        }
+    }
+    for candidate in ["/run/current-system/sw/bin/git", "/usr/bin/git", "/bin/git"] {
+        let meta = try { std.sys.Fs.lstat(candidate)? }
+        if meta is .Ok(info) && info.kind == .File {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+priv fn ldr_git_run(
+    path: str, args: [str], limit: u64,
+) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let git = ldr_git_program() ?? return .None
+    let cmd = std.sys.command(git)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, path)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(["GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"])
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => .Some(out.stdout.clone()),
+        _ => .None,
+    }
+}
+
+priv fn ldr_git_text(
+    path: str, args: [str],
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bytes = ldr_git_run(path, args, 16384u64) ?? return .None
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    .Some(text.trim().clone())
+}
+
+priv fn ldr_valid_oid(value: str) -> bool {
+    if value.len() != 40u64 && value.len() != 64u64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let hex = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn ldr_inspect_mount(
+    project: str, path: str,
+) -> Option<LeaderMount> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !ldr_git_exact(path.clone()) { return .None }
+    let inode = ldr_git_stamp(path.clone()) ?? return .None
+    let head = ldr_git_text(path.clone(), ["rev-parse", "--verify", "HEAD^{commit}"]) ?? return .None
+    if !ldr_valid_oid(head.clone()) { return .None }
+    let branch = ldr_git_text(path.clone(), ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? return .None
+    let stage_bytes = ldr_git_run(path.clone(), ["ls-files", "--stage", "-v", "-z"], 4u64 * 1024u64 * 1024u64)
+    let index: Option<str> = match stage_bytes {
+        .Some(raw) => {
+            let text: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+            match text {
+                .Some(content) => {
+                    let ok = true
+                    for row in content.split("\0") {
+                        if row.is_empty() { continue }
+                        if !row.starts_with("H 100644 ") && !row.starts_with("H 100755 ") {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok { .Some(std.enc.hex_32(std.crypto.sha256(raw.view_of()))) } else { .None }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let cfg_bytes = ldr_git_run(path.clone(), ["config", "--name-only", "--list", "-z"], 1024u64 * 1024u64)
+    let no_filters = match cfg_bytes {
+        .Some(raw) => {
+            let text: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+            match text {
+                .Some(content) => {
+                    let ok = true
+                    for key in content.split("\0") {
+                        if key.starts_with("filter.") {
+                            ok = false
+                            break
+                        }
+                    }
+                    ok
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+    let status_bytes = ldr_git_run(
+        path.clone(),
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all"],
+        1024u64 * 1024u64,
+    )
+    let status_empty = match status_bytes {
+        .Some(raw) => raw.is_empty(),
+        .None => false,
+    }
+    .Some(LeaderMount {
+        project: project.clone(),
+        path: path.clone(),
+        inode: inode,
+        head: head,
+        branch: branch,
+        index: index,
+        clean: index.is_some() && no_filters && status_empty,
+    })
+}
+
+priv fn ldr_clean_mounts_at(
+    root: str, seal_json: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if root.is_empty() { return false }
+    let seal = std.json.decode<LeaderSeal>(seal_json) ?? return false
+    if seal.mounts.is_empty() || seal.mounts.len() > 8u64 { return false }
+    if !host_blood.missions.specify.valid_uuid(seal.mission.clone()) { return false }
+    for m in seal.mounts.view_of() {
+        if !m.clean { return false }
+        if !host_blood.missions.specify.valid_uuid(m.project.clone()) { return false }
+        let expected_path = "${root}/missions/${seal.mission}/worktrees/${m.project}"
+        if m.path != expected_path { return false }
+        let actual = ldr_inspect_mount(m.project.clone(), m.path.clone()) ?? return false
+        if actual != m.clone() { return false }
+    }
+    true
+}
+
+priv fn ldr_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(result) => result,
+        .Err(_) => return false,
+    }
+    !rows.is_empty()
+}
+
+priv fn ldr_bool_query(
+    mut db: bsqlite.Database, sql: str, param: str,
+) -> Option<bool> needs { std.sys.Fs } {
+    let rows = match try db.query_params(sql, [bsqlite.OwnedVal.text(param)]) {
+        .Ok(result) => result,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .Some(false) }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    .Some((cell.as_i64() ?? return .None) != 0i64)
+}
+
+priv fn ldr_compute_stamp(
+    mut db: bsqlite.Database, mission_id: str,
+) -> Option<LeaderStamp> needs { std.sys.Fs } {
+    if !ldr_table_exists(mut db, "mission_delivery_gate") { return .None }
+    let gate_rows = match try db.query_params(
+        "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?1",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .None,
+    }
+    let revision: u64 = if gate_rows.is_empty() {
+        0u64
+    } else {
+        let .Some(cell) = gate_rows.cell(0u64, 0u64) else { return .None }
+        let raw = cell.as_i64() ?? return .None
+        if raw < 0i64 { return .None }
+        raw.to_u64()
+    }
+    let build: Option<str> = if gate_rows.is_empty() {
+        .None
+    } else {
+        let .Some(cell) = gate_rows.cell(0u64, 1u64) else { return .None }
+        if cell.is_null() { .None } else { .Some((cell.as_str() ?? return .None).clone()) }
+    }
+    let .Some(build_id) = build else {
+        return .Some(LeaderStamp {
+            phase: "specify",
+            revision: revision,
+            build: .None,
+            version: 0u64,
+            review: .None,
+            active: true,
+            merge_fenced: false,
+            preparation: "",
+            delivery_phase: "specify",
+        })
+    }
+    let rows = match try db.query_params(
+        "SELECT coalesce(s.phase,'build'),coalesce(s.version,1),s.review_id,coalesce(s.resume_required,0),s.blocker,b.state
+         FROM build_authorizations b JOIN mission_delivery_gate g USING(build_id,mission_id)
+         JOIN specify_approvals a ON a.mission_id=b.mission_id AND a.revision=b.revision
+         LEFT JOIN lifecycle_state s USING(build_id)
+         WHERE b.build_id=?1 AND b.mission_id=?2 AND b.revision=g.approved_revision AND b.revision=g.spec_revision",
+        [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id)],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .None }
+    let raw_phase = (rows.cell(0u64, 0u64)?.as_str() ?? return .None).clone()
+    let raw_version = rows.cell(0u64, 1u64)?.as_i64() ?? return .None
+    if raw_version < 0i64 { return .None }
+    let review_cell = rows.cell(0u64, 2u64) ?? return .None
+    let review: Option<str> = if review_cell.is_null() {
+        .None
+    } else {
+        .Some((review_cell.as_str() ?? return .None).clone())
+    }
+    let parked = (rows.cell(0u64, 3u64)?.as_i64() ?? return .None) != 0i64
+    let blocker_cell = rows.cell(0u64, 4u64) ?? return .None
+    let blocker: Option<str> = if blocker_cell.is_null() {
+        .None
+    } else {
+        .Some((blocker_cell.as_str() ?? return .None).clone())
+    }
+    let prep = (rows.cell(0u64, 5u64)?.as_str() ?? return .None).clone()
+    let conflict = if raw_phase == "build" && ldr_table_exists(mut db, "wi_operations") {
+        ldr_bool_query(
+            mut db,
+            "SELECT EXISTS(SELECT 1 FROM wi_operations o
+             JOIN lifecycle_current_workers w USING(build_id,attempt_id,slice_id,project_id)
+             WHERE o.build_id=?1 AND o.state='conflict'
+               AND NOT EXISTS(SELECT 1 FROM wi_operations n WHERE n.attempt_id=o.attempt_id AND n.seq>o.seq))",
+            build_id.clone(),
+        ) ?? return .None
+    } else {
+        false
+    }
+    let merged = ldr_bool_query(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=?1)",
+        build_id.clone(),
+    ) ?? return .None
+    let has_merge_blocker = match blocker.clone() {
+        .Some(text) => text.starts_with("merge_"),
+        .None => false,
+    }
+    let merge_in_flight = if ldr_table_exists(mut db, "mission_merge_operations") {
+        ldr_bool_query(
+            mut db,
+            "SELECT EXISTS(SELECT 1 FROM mission_merge_operations WHERE build_id=?1 AND state IN ('queued','running','recovering'))
+             OR EXISTS(SELECT 1 FROM mission_merge_steps JOIN mission_merge_operations USING(operation_id)
+                       WHERE build_id=?1 AND mission_merge_steps.state IN ('merging','repairing','uncertain'))",
+            build_id.clone(),
+        ) ?? return .None
+    } else {
+        false
+    }
+    let merge_fenced = merged || has_merge_blocker || merge_in_flight
+    let phase: str = match raw_phase {
+        "build" if conflict => "conflict_recovery",
+        "build" => "build",
+        "verify" | "in_review" | "done" => "done",
+        _ => return .None,
+    }
+    let active = raw_phase == "build"
+        && !merge_fenced
+        && !parked
+        && review.is_none()
+        && blocker.is_none()
+        && prep == "ready"
+    .Some(LeaderStamp {
+        phase: phase,
+        revision: revision,
+        build: .Some(build_id),
+        version: raw_version.to_u64(),
+        review: review,
+        active: active,
+        merge_fenced: merge_fenced,
+        preparation: prep,
+        delivery_phase: raw_phase,
+    })
+}
+
+priv fn ldr_registry_digest(
+    mut db: bsqlite.Database, mission_id: str,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let deny_rows = match try db.query(
+        "SELECT project_id,root_path,common_dir FROM projects ORDER BY project_id",
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let deny_json = "["
+    for i in 0..deny_rows.len() {
+        if i > 0u64 { deny_json.push(",") }
+        let pid = (deny_rows.cell(i, 0u64)?.as_str() ?? return .None).clone()
+        let root_path = (deny_rows.cell(i, 1u64)?.as_str() ?? return .None).clone()
+        let common = (deny_rows.cell(i, 2u64)?.as_str() ?? return .None).clone()
+        deny_json.push("[${std.json.encode(pid)},${std.json.encode(root_path)},${std.json.encode(common)}]")
+    }
+    deny_json.push("]")
+    let mem_rows = match try db.query_params(
+        "SELECT m.project_id,m.project_json,p.root_path,p.common_dir FROM mission_members m
+         JOIN projects p USING(project_id) WHERE m.mission_id=?1 ORDER BY m.ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let owned_json = "["
+    for i in 0..mem_rows.len() {
+        if i > 0u64 { owned_json.push(",") }
+        let pid = (mem_rows.cell(i, 0u64)?.as_str() ?? return .None).clone()
+        let pjson = (mem_rows.cell(i, 1u64)?.as_str() ?? return .None).clone()
+        let root_path = (mem_rows.cell(i, 2u64)?.as_str() ?? return .None).clone()
+        let common = (mem_rows.cell(i, 3u64)?.as_str() ?? return .None).clone()
+        let rstamp = match ldr_git_stamp(root_path) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        }
+        let cstamp = match ldr_git_stamp(common) {
+            .Some(v) => std.json.encode(v),
+            .None => "null",
+        }
+        owned_json.push("[${std.json.encode(pid)},${std.json.encode(pjson)},${rstamp},${cstamp}]")
+    }
+    owned_json.push("]")
+    .Some(ldr_sha256_str("[${owned_json},${deny_json}]"))
+}
+
+priv fn ldr_current_authority_at(
+    path: str, seal_json: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let seal = std.json.decode<LeaderSeal>(seal_json) ?? return false
+    let db = match try leader_open(path.clone(), false) {
+        .Ok(conn) => conn,
+        .Err(_) => return false,
+    }
+    defer bsqlite.Database.close(move db)
+    let stamp = ldr_compute_stamp(mut db, seal.mission.clone()) ?? return false
+    if stamp != seal.stamp { return false }
+    let current_mode: Option<str> = match seal.stamp.build.clone() {
+        .Some(build_id) => {
+            if ldr_table_exists(mut db, "worker_modes") {
+                let rows = match try db.query_params(
+                    "SELECT mode FROM worker_modes WHERE build_id=?1",
+                    [bsqlite.OwnedVal.text(build_id)],
+                ) {
+                    .Ok(r) => r,
+                    .Err(_) => return false,
+                }
+                if !rows.is_empty() {
+                    let row_cell = rows.cell(0u64, 0u64) ?? return false
+                    .Some((row_cell.as_str() ?? return false).clone())
+                } else {
+                    let eff: Option<Option<host_blood.workers.CapabilityMode>> = try host_blood.missions.approval.effective_mode_in_db(mut db, seal.mission.clone())
+                    match eff {
+                        .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
+                        .Some(.None) => .None,
+                        .None => return false,
+                    }
+                }
+            } else {
+                let eff: Option<Option<host_blood.workers.CapabilityMode>> = try host_blood.missions.approval.effective_mode_in_db(mut db, seal.mission.clone())
+                match eff {
+                    .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
+                    .Some(.None) => .None,
+                    .None => return false,
+                }
+            }
+        },
+        .None => {
+            let eff: Option<Option<host_blood.workers.CapabilityMode>> = try host_blood.missions.approval.effective_mode_in_db(mut db, seal.mission.clone())
+            match eff {
+                .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
+                .Some(.None) => .None,
+                .None => return false,
+            }
+        },
+    }
+    if current_mode != seal.mode { return false }
+    let digest = ldr_registry_digest(mut db, seal.mission.clone()) ?? return false
+    if digest != seal.registry { return false }
+    let ids: Vec<str> = []
+    let mem_rows = match try db.query_params(
+        "SELECT project_id FROM mission_members WHERE mission_id=?1 ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(seal.mission.clone())],
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    for i in 0..mem_rows.len() {
+        let id_cell = mem_rows.cell(i, 0u64) ?? return false
+        ids.push((id_cell.as_str() ?? return false).clone())
+    }
+    let skills = if seal.stamp.delivery_phase == "specify" {
+        match try host_blood.skills.required_prompt(path, .Specify, ids) {
+            .Ok(text) => text,
+            .Err(_) => return false,
+        }
+    } else {
+        ""
+    }
+    if ldr_sha256_str(skills) != seal.workflow { return false }
+    for m in seal.mounts.view_of() {
+        if !ldr_git_exact(m.path.clone()) { return false }
+        let actual_inode = ldr_git_stamp(m.path.clone()) ?? return false
+        if actual_inode != m.inode { return false }
+    }
+    true
 }

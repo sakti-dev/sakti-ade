@@ -8,6 +8,27 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **Harness follow-ups #2–#7 (Antigravity #1 skipped):**
+  - `#7` (committed as `088c7490`): switched remaining live transport Code Mode schedulers (`multi_runtime.blood`, `missions/specify/run.blood`, and related transport/test callers) from hardcoded `providers.vibe.Vibe` / `Catalog.ManagedVibe` to `ManagedProviders` / `ManagedCatalog`. Passed `blood check --all-errors` and `111/111` focused Blood tests.
+  - `#2` [installation.blood](../../apps/host-blood/src/harnesses/installation.blood) + [installation_tests.blood](../../apps/host-blood/src/harnesses/__test__/installation_tests.blood): implemented via OpenCode DeepSeek worker + integration owner (tightened Codex active receipt verification on disk: `npm_tree`, Linux target SHA-256, `codex-package.json`, `CODEX_BINARIES` ownership/mode/canonicality). Manual `std.Json` map encoding/decoding for `InstallLedger` and `std.crypto.sha512` + `std.enc.base64_str` SRI.
+  - `#3` [credential_store.blood](../../apps/host-blood/src/harnesses/credential_store.blood) + [credential_store_tests.blood](../../apps/host-blood/src/harnesses/__test__/credential_store_tests.blood): 8-slot `SLOTS` table, descriptor-relative owner-private read/replace/delete (`O_NOFOLLOW`, `0o400`/`0o600`, `nlink == 1`, size `<= 16384`, atomic tmp write + fsync + rename), fixed-endpoint HTTPS probe specs, status mapping, SHA-256 evidence generation tracking, and `/v1/worker-credentials` route parsing.
+  - `#4` [process_scope.blood](../../apps/host-blood/src/harnesses/process_scope.blood) + [process_scope_tests.blood](../../apps/host-blood/src/harnesses/__test__/process_scope_tests.blood): root-owned trusted systemd tool lookup, cgroup v2 syntax/path/membership/drain matching, D-Bus unit object-path escaping, `busctl` property parsers, `cgroup.events` populated parsing, scope receipt naming/scratch/binding validation, and `busctl` argv builders.
+  - `#5` [workspace_recovery_leader.blood](../../apps/host-blood/src/transport/workspace_recovery_leader.blood), [workspace_recovery_captain.blood](../../apps/host-blood/src/transport/workspace_recovery_captain.blood), [workspace_recovery_roles.blood](../../apps/host-blood/src/transport/workspace_recovery_roles.blood) + [recovery_seal_authority_tests.blood](../../apps/host-blood/src/transport/__test__/recovery_seal_authority_tests.blood): replaced fail-closed stubs on `LeaderRecoveryAuthority.Local` / `LocalAt` and `CaptainRecoveryAuthority.Local` with real SQLite, Git (`PATH`-aware matching `missions/integration/git.blood`), workflow-skill, and inode checks that fail closed when tables/evidence are missing or tampered.
+  - `#6` [worker_session.blood](../../apps/host-blood/src/harnesses/providers/vibe/worker_session.blood) + [vibe_worker_session_tests.blood](../../apps/host-blood/src/harnesses/providers/vibe/__test__/vibe_worker_session_tests.blood): non-nil UUID validation, snapshot path/size bounds, duplicate-key-rejecting `CURRENT`/`runtime-state.json` configuration checks, single-turn `sakti_codemode` settled-result verification, checkpoint validation, continuity marker handling, and account domain formatting while preserving Rust's empty `VIBE_WORKER_CONFORMANT_PINS = []`.
+  - **Verification:**
+    - `blood check --all-errors` → `ok: check`
+    - `blood test host_blood -k 'managed providers' -k 'canonical approval wire' -k 'proposal revision route' -k 'proposal create route' -k 'Captain stages' -k 'codex' -k 'pi ' -k 'vibe' -k 'catalog '` → `111/111` passed
+    - `blood test host_blood -k 'harness ' -k 'vibe worker' -k 'captain local authority' -k 'Leader recovery' -k 'Captain recovery'` → `18/18` passed
+    - `blood test host_blood -k 'harness install'` (after Codex receipt hardening) → `3/3` passed
+    - `blood test host_blood -k 'local seal authority'` → `2/2` passed
+    - `blood build host_blood --emit cdylib --emit-header target/iroh_abi.h -o target/libhost_blood.so` → `ok`
+    - `./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so` → passed
+    - `plan_to_delivery.py --agent-configuration` → passed
+    - `plan_to_delivery.py --toolkits` → passed
+    - `workspace_recovery_parity.py` → passed
+    - `permission_preferences.py` → passed
+  - **Remaining boundaries (by design):** Antigravity (`#1`) skipped per user decision; `VIBE_WORKER_CONFORMANT_PINS` stays empty matching Rust; online release download/extraction daemons (`reqwest`/`tar`/`flate2` HTTP client loop) and live `systemd-run`/`busctl` execution remain library-backed policy/validation modules.
+
 - **Wave 4 — Shared harness lifecycle (`5d` & parent Checklist `5` closed, Antigravity skipped):**
   - Added under `apps/host-blood/src/harnesses/`:
     - [roles.blood](../../apps/host-blood/src/harnesses/roles.blood) (`harness_codemode_ready`, `harness_private_empty_dir`, `harness_runtime_stamp`).
