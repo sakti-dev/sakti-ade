@@ -1,0 +1,96 @@
+namespace host_blood.db
+
+// Tests for the Spatter-style `.sql` migration loader (`migrations.blood`),
+// including applying the real `apps/host-blood/migrations/0001_baseline.sql`
+// against a fresh disposable SQLite database.
+
+test "migration filename parsing rejects invalid names and sorts ascending" {
+    assert parse_migration_filename("0001_baseline.sql") == .Some((1i64, "baseline"))
+    assert parse_migration_filename("0042_add_user_roles.sql") == .Some((42i64, "add_user_roles"))
+    assert parse_migration_filename("0000_zero.sql") is .None
+    assert parse_migration_filename("abc_bad.sql") is .None
+    assert parse_migration_filename("0001_.sql") is .None
+    assert parse_migration_filename("0001_bad.txt") is .None
+    assert parse_migration_filename("no_version.sql") is .None
+}
+
+test "migration loader rejects duplicate versions, applies sql.migrate idempotently, and catches tampering" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("host-blood-migrations")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let mig_dir = dir.join("migrations")?
+        std.sys.Fs.make_dir_all(mig_dir.clone())?
+        let db_path = dir.join("host.sqlite3")?
+
+        std.sys.Fs.write(
+            std.path.join(mig_dir.clone(), "0002_seed.sql"),
+            std.bytes.of_str("INSERT INTO notes(id, body) VALUES(1, 'hello');\n"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(mig_dir.clone(), "0001_init.sql"),
+            std.bytes.of_str("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"),
+        )?
+
+        let loaded = load_migrations_dir(mig_dir.clone())?
+        assert loaded.len() == 2u64
+        assert loaded[0].version == 1i64
+        assert loaded[1].version == 2i64
+
+        let applied_first = migrate_dir(db_path.clone(), mig_dir.clone())?
+        assert applied_first == 2u64
+        let applied_second = migrate_dir(db_path.clone(), mig_dir.clone())?
+        assert applied_second == 0u64
+
+        // Tampering with an already-applied migration must fail with MigrationMismatch.
+        std.sys.Fs.write(
+            std.path.join(mig_dir.clone(), "0002_seed.sql"),
+            std.bytes.of_str("INSERT INTO notes(id, body) VALUES(1, 'tampered');\n"),
+        )?
+        let mismatch = try {
+            let _ = migrate_dir(db_path.clone(), mig_dir.clone())?
+            false
+        } catch {
+            MigrationError.Sql { err: sql.Error.MigrationMismatch { version: 2i64 } } => true,
+            _ => false,
+        }
+        assert mismatch
+
+        // Duplicate versions fail cleanly during loading.
+        std.sys.Fs.write(
+            std.path.join(mig_dir.clone(), "1_dup.sql"),
+            std.bytes.of_str("SELECT 1;\n"),
+        )?
+        let dup = try {
+            let _ = load_migrations_dir(mig_dir)?
+            false
+        } catch {
+            MigrationError.DuplicateVersion { version: 1i64 } => true,
+            _ => false,
+        }
+        assert dup
+    }
+}
+
+test "0001_baseline.sql applies cleanly onto a fresh SQLite database via sql.migrate" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("host-blood-baseline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("fresh.sqlite3")?
+        let baseline_dir = "migrations"
+        let loaded = load_migrations_dir(baseline_dir)?
+        assert loaded.len() >= 1u64
+        assert loaded[0].version == 1i64
+        assert loaded[0].name == "baseline"
+        let applied = migrate_dir(db_path.clone(), baseline_dir)?
+        assert applied == loaded.len()
+        let rerun = migrate_dir(db_path.clone(), baseline_dir)?
+        assert rerun == 0u64
+        provide { sql.sqlite.Open(db_path, db_open_options()) } {
+            let projects_table = sql.scalar<i64>(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='projects'",
+                [],
+            )?
+            assert projects_table == 1i64
+        }
+    }
+}

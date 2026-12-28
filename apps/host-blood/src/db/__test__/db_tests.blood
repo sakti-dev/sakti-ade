@@ -1,0 +1,42 @@
+namespace host_blood.db
+
+// Smoke tests for shared `host_blood.db` connection options and error helpers.
+
+@derive(sql.Row, Eq, Show)
+priv struct DbTestItem {
+    pub id: i64,
+    pub label: str,
+    pub note: Option<str>,
+}
+
+test "db open options, error helpers, and nullable text bindings work with sql.sqlite" {
+    provide { std.sys.Clock.Live } {
+        let opts = db_open_options()
+        assert opts.readers == 0u64
+        assert opts.busy_ms == DB_DEFAULT_BUSY_MS
+        assert sql_error_retryable(.Busy)
+        assert sql_error_retryable(.Timeout)
+        assert !sql_error_retryable(.Constraint)
+        assert sql_error_label(.UniqueViolation) == "unique_violation"
+        assert sql_error_label(.NotFound) == "not_found"
+
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT NOT NULL, note TEXT)")?
+            let inserted = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                let note1 = sql_opt_text(.Some("hi"))
+                let note2 = sql_opt_text(.None)
+                let _ = tx.exec(sql"INSERT INTO items(id, label, note) VALUES(${1i64}, ${"alpha"}, $note1)")?
+                let _ = tx.exec(sql"INSERT INTO items(id, label, note) VALUES(${2i64}, ${"beta"}, $note2)")?
+                sql.sqlite.Sqlite.last_insert_rowid()?
+            })?
+            assert inserted == 2i64
+            let rows = sql.query_as<DbTestItem>(
+                "SELECT id, label, note FROM items ORDER BY id",
+                [],
+            )?
+            assert rows.len() == 2u64
+            assert rows[0] == DbTestItem { id: 1, label: "alpha", note: .Some("hi") }
+            assert rows[1] == DbTestItem { id: 2, label: "beta", note: .None }
+        }
+    }
+}

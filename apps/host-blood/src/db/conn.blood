@@ -1,0 +1,51 @@
+namespace host_blood.db
+
+// Shared SQLite connection options and error helpers for Blood Host's `sql` +
+// `sql.sqlite` migration. Keeps public `path: str` signatures stable while
+// domains move off direct `bsqlite` calls one directory at a time.
+
+pub const DB_DEFAULT_BUSY_MS: u64 = 5_000u64
+
+/// Standard single-writer SQLite open options matching the Host's existing
+/// `busy_timeout` behavior without spawning background reader connections.
+pub fn db_open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: 0u64,
+        busy_ms: DB_DEFAULT_BUSY_MS,
+        stmt_cache: .Lru { cap: sql.sqlite.DEFAULT_STMT_CACHE_CAP },
+        trusted: false,
+        scratch: .None,
+    }
+}
+
+/// True when `err` is transient lock/checkout contention safe to retry.
+pub fn sql_error_retryable(err: sql.Error) -> bool {
+    err is .Busy || err is .Timeout
+}
+
+/// Stable short label for `sql.Error` logging and refusal mapping.
+pub fn sql_error_label(err: sql.Error) -> str {
+    match err {
+        .Connection => "connection",
+        .Busy => "busy",
+        .Timeout => "timeout",
+        .UniqueViolation => "unique_violation",
+        .ForeignKeyViolation => "foreign_key_violation",
+        .Constraint => "constraint",
+        .Syntax { .. } => "syntax",
+        .NotFound => "not_found",
+        .Decode => "decode",
+        .Transaction => "transaction",
+        .MigrationMismatch { .. } => "migration_mismatch",
+        .Usage => "usage",
+        .Internal => "internal",
+    }
+}
+
+/// Helper to bind a nullable `str` as a `sql.Val`.
+pub fn sql_opt_text(value: Option<str>) -> sql.Val {
+    match value {
+        .Some(text) => sql.text(text),
+        .None => sql.Val.Null,
+    }
+}

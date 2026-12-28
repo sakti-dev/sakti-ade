@@ -1,0 +1,147 @@
+namespace host_blood.db
+
+// Numbered `.sql` migration file loader and runner mirroring Spatter's
+// `cli/src/migrations.blood` pattern (`NNNN_<name>.sql` -> sort -> dedup ->
+// `sql.Migration.checksum` -> `sql.migrate`).
+//
+// NOTE: Do NOT call `migrate_dir` against a Rust/Reylo-managed database until
+// Blood takes over schema ownership; Reylo and `sql.migrate` maintain separate
+// migration ledgers.
+
+@derive(Eq, Show)
+pub enum MigrationError {
+    InvalidFilename { filename: str },
+    DuplicateVersion { version: i64 },
+    Io { path: str },
+    InvalidUtf8 { path: str },
+    Sql { err: sql.Error },
+}
+
+@derive(Eq, Show)
+pub struct LoadedMigration {
+    pub version: i64,
+    pub name: str,
+    pub filename: str,
+    pub path: str,
+    pub up: str,
+    pub checksum: str,
+}
+
+/// Parse a migration filename of the form `NNNN_name.sql` into `(version, name)`.
+pub fn parse_migration_filename(filename: str) -> Option<(i64, str)> {
+    if !filename.ends_with(".sql") || filename.len() <= 6u64 {
+        return .None
+    }
+    let stem = filename[0u64..filename.len() - 4u64].clone()
+    let sep: Option<u64> = .None
+    for i in 0..stem.len() {
+        if stem.byte(i) == '_' {
+            sep = .Some(i)
+            break
+        }
+    }
+    let .Some(us_idx) = sep else { return .None }
+    if us_idx == 0u64 || us_idx + 1u64 >= stem.len() {
+        return .None
+    }
+    let ver: i64 = 0i64
+    for i in 0..us_idx {
+        let b = stem.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        ver = ver * 10i64 + (b - '0').to_i64()
+    }
+    if ver <= 0i64 {
+        return .None
+    }
+    let name = stem[us_idx + 1u64..stem.len()].clone()
+    if name.trim().is_empty() {
+        return .None
+    }
+    .Some((ver, name))
+}
+
+/// Load and validate all numbered `.sql` migration files from `dir`, sorted
+/// ascending by version. Returns an empty list if `dir` does not exist.
+pub fn load_migrations_dir(dir: str) -> Vec<LoadedMigration> needs { std.sys.Fs } fails { MigrationError } {
+    let exists = std.sys.Fs.exists(dir.clone()) catch {
+        std.sys.IoError { path, .. } => fail .Io { path },
+    }
+    if !exists {
+        return []
+    }
+    let entries = std.sys.Fs.list(dir.clone()) catch {
+        std.sys.IoError { path, .. } => fail .Io { path },
+    }
+    let loaded: Vec<LoadedMigration> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if !(entry.kind is .File) || !entry.name.ends_with(".sql") {
+            continue
+        }
+        let .Some((version, name)) = parse_migration_filename(entry.name.clone()) else {
+            fail .InvalidFilename { filename: entry.name.clone() }
+        }
+        let path = std.path.join(dir.clone(), entry.name.clone())
+        let up = std.sys.Fs.read_text(path.clone()) catch {
+            std.sys.IoError { path: p, .. } => fail .Io { path: p },
+            std.Malformed { .. } => fail .InvalidUtf8 { path: path.clone() },
+        }
+        let checksum = sql.Migration.checksum(up.clone())
+        loaded.push(LoadedMigration {
+            version: version,
+            name: name,
+            filename: entry.name.clone(),
+            path: path,
+            up: up,
+            checksum: checksum,
+        })
+    }
+    // Insertion sort ascending by version.
+    for i in 1..loaded.len() {
+        let j = i
+        while j > 0u64 && loaded[j - 1u64].version > loaded[j].version {
+            let tmp = loaded[j].clone()
+            loaded[j] = loaded[j - 1u64].clone()
+            loaded[j - 1u64] = move tmp
+            j -= 1u64
+        }
+    }
+    for i in 1..loaded.len() {
+        if loaded[i].version == loaded[i - 1u64].version {
+            fail .DuplicateVersion { version: loaded[i].version }
+        }
+    }
+    loaded
+}
+
+/// Convert loaded migration files into Blood `sql.Migration` values.
+pub fn to_sql_migrations(loaded: [LoadedMigration]) -> Vec<sql.Migration> {
+    let out: Vec<sql.Migration> = []
+    for i in 0..loaded.len() {
+        out.push(sql.Migration {
+            version: loaded[i].version,
+            name: loaded[i].name.clone(),
+            up: loaded[i].up.clone(),
+        })
+    }
+    out
+}
+
+/// Apply all pending migrations from `dir` to the SQLite database at `db_path`.
+/// Returns the number of newly applied migrations.
+pub fn migrate_dir(
+    db_path: str,
+    dir: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { MigrationError } {
+    let loaded = load_migrations_dir(dir)?
+    let migrations = to_sql_migrations(loaded.view_of())
+    try {
+        provide { sql.sqlite.Open(db_path, db_open_options()) } {
+            sql.migrate(migrations.view_of())?
+        }
+    } catch {
+        err => fail .Sql { err },
+    }
+}

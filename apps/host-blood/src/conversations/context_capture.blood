@@ -1,9 +1,20 @@
 namespace host_blood.conversations
 
+// Golden reference migration from direct `bsqlite` to `sql` + `sql.sqlite`
+// using `host_blood.db.db_open_options()` and `host_blood.db.sql_opt_text()`.
+// Keeps every public `path: str` signature intact so callers outside this
+// module require zero signature churn.
+
 pub struct PreparedAcpInput {
     pub operation: str,
     pub selection: host_blood.agents.Configuration,
     pub blocks: str,
+}
+
+@derive(sql.Row)
+priv struct RawTraceState {
+    pub closed: i64,
+    pub last_seq: i64,
 }
 
 pub fn prepare_acp_input(request: host_blood.agents.RunRequest) -> PreparedAcpInput {
@@ -30,30 +41,35 @@ pub fn record_started_acp_input(
 
 priv fn record_fresh_vibe_input(
     path: str, purpose: str, input: PreparedAcpInput, captured_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    let installed = db.query("SELECT 1 FROM sqlite_schema
-        WHERE type='table' AND name='conversation_context_delivery'")?
-    if installed.is_empty() { return false }
-    // Explicit Vibe selections require a matching set_model response.
-    // The adapter does not resolve the provider's implicit default model.
-    let model = if input.selection.model is .Some(value) { bsqlite.OwnedVal.text(value) } else { bsqlite.OwnedVal.Null }
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let changed = tx.exec_params("INSERT INTO conversation_context_inputs
-            (operation_id,purpose,captured_ms,selection,input,effective_model) VALUES (?,?,?,?,?,?)",
-            [bsqlite.OwnedVal.text(input.operation), bsqlite.OwnedVal.text(purpose),
-             bsqlite.OwnedVal.Int(captured_ms.to_i64()), bsqlite.OwnedVal.text(std.json.encode(input.selection)),
-             prepared_payload(input.blocks), model.clone()])?
-        if changed != 1i64 { fail bsqlite.Error.Usage }
-        let _ = tx.exec("INSERT INTO conversation_context_delivery
-            (input_ordinal,instruction_delivery,session_transition) VALUES(last_insert_rowid(),'fallback_initial','started')")?
-        true
-    })?
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let installed = sql.scalar_opt<i64>(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversation_context_delivery'",
+            [],
+        )?
+        if installed is .None { return false }
+        // Explicit Vibe selections require a matching set_model response.
+        // The adapter does not resolve the provider's implicit default model.
+        let operation = input.operation.clone()
+        let selection_json = std.json.encode(input.selection)
+        let captured_i64 = captured_ms.to_i64()
+        let payload = prepared_payload(input.blocks)
+        let model = host_blood.db.sql_opt_text(input.selection.model.clone())
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let changed = tx.exec(sql"INSERT INTO conversation_context_inputs
+                (operation_id,purpose,captured_ms,selection,input,effective_model)
+                VALUES ($operation,$purpose,$captured_i64,$selection_json,$payload,$model)")?
+            if changed != 1i64 { fail sql.Error.Usage }
+            let _ = tx.exec(sql"INSERT INTO conversation_context_delivery
+                (input_ordinal,instruction_delivery,session_transition)
+                VALUES(last_insert_rowid(),'fallback_initial','started')")?
+            true
+        })?
+    }
 }
 
-priv fn prepared_payload(input: str) -> bsqlite.OwnedVal {
-    if input.len() <= 1_572_866u64 { bsqlite.OwnedVal.text(input) } else { .Null }
+priv fn prepared_payload(input: str) -> sql.Val {
+    if input.len() <= 1_572_866u64 { sql.text(input) } else { sql.Val.Null }
 }
 
 /// Save the user-channel input for an operation without storing ACP framing,
@@ -61,22 +77,26 @@ priv fn prepared_payload(input: str) -> bsqlite.OwnedVal {
 pub fn record_prepared_input(
     path: str, operation: str, purpose: str, selection: host_blood.agents.Configuration,
     input: str, captured_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "INSERT INTO conversation_context_inputs
-         (operation_id,purpose,captured_ms,selection,input) VALUES (?,?,?,?,?)",
-        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(purpose),
-         bsqlite.OwnedVal.Int(captured_ms.to_i64()),
-         bsqlite.OwnedVal.text(std.json.encode(selection)), prepared_payload(input)],
-    )?
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let _ = sql.exec(
+            "INSERT INTO conversation_context_inputs
+             (operation_id,purpose,captured_ms,selection,input) VALUES (?1,?2,?3,?4,?5)",
+            [
+                sql.text(operation),
+                sql.text(purpose),
+                sql.int(captured_ms.to_i64()),
+                sql.text(std.json.encode(selection)),
+                prepared_payload(input),
+            ],
+        )?
+    }
 }
 
-priv fn bounded_tool_payload(payload: str) -> bsqlite.OwnedVal {
-    if payload.len() > 32_768u64 { return .Null }
-    let value = std.json.decode<std.json.Value>(payload) ?? return .Null
-    bsqlite.OwnedVal.text(std.json.encode(value))
+priv fn bounded_tool_payload(payload: str) -> sql.Val {
+    if payload.len() > 32_768u64 { return sql.Val.Null }
+    let value = std.json.decode<std.json.Value>(payload) ?? return sql.Val.Null
+    sql.text(std.json.encode(value))
 }
 
 /// Attach a dispatched domain call to the most recent input for this
@@ -84,35 +104,46 @@ priv fn bounded_tool_payload(payload: str) -> bsqlite.OwnedVal {
 pub fn start_context_tool(
     path: str, operation: str, tool: str, arguments: str,
 ) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return .None
-    defer bsqlite.Database.close(move db)
-    let inserted = db.exec_params(
-        "INSERT INTO conversation_context_tools (input_ordinal,tool,started_ms,arguments,status)
-         SELECT ordinal,?2,?3,?4,'running' FROM conversation_context_inputs
-         WHERE operation_id=?1 ORDER BY ordinal DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(tool),
-         bsqlite.OwnedVal.Int(host_blood.projects.onboarding.now_ms().to_i64()),
-         bounded_tool_payload(arguments)],
-    ) ?? return .None
-    if inserted != 1i64 { return .None }
-    let rows = db.query("SELECT last_insert_rowid()") ?? return .None
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
-    cell.as_i64()
+    let inserted: Option<Option<i64>> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let changed = sql.exec(
+                "INSERT INTO conversation_context_tools (input_ordinal,tool,started_ms,arguments,status)
+                 SELECT ordinal,?2,?3,?4,'running' FROM conversation_context_inputs
+                 WHERE operation_id=?1 ORDER BY ordinal DESC LIMIT 1",
+                [
+                    sql.text(operation),
+                    sql.text(tool),
+                    sql.int(host_blood.projects.onboarding.now_ms().to_i64()),
+                    bounded_tool_payload(arguments),
+                ],
+            )?
+            if changed != 1i64 { return .None }
+            .Some(sql.sqlite.Sqlite.last_insert_rowid()?)
+        }
+    }
+    match inserted {
+        .Some(id) => id,
+        .None => .None,
+    }
 }
 
 pub fn finish_context_tool(
     path: str, ordinal: i64, ok: bool, payload: str,
 ) -> () needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec_params(
-        "UPDATE conversation_context_tools SET ended_ms=max(started_ms,?2),status=?3,result=?4
-         WHERE ordinal=?1 AND status='running'",
-        [bsqlite.OwnedVal.Int(ordinal),
-         bsqlite.OwnedVal.Int(host_blood.projects.onboarding.now_ms().to_i64()),
-         bsqlite.OwnedVal.text(if ok { "completed" } else { "failed" }),
-         bounded_tool_payload(payload)],
-    ) ?? 0i64
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec(
+                "UPDATE conversation_context_tools SET ended_ms=max(started_ms,?2),status=?3,result=?4
+                 WHERE ordinal=?1 AND status='running'",
+                [
+                    sql.int(ordinal),
+                    sql.int(host_blood.projects.onboarding.now_ms().to_i64()),
+                    sql.text(if ok { "completed" } else { "failed" }),
+                    bounded_tool_payload(payload),
+                ],
+            )?
+        }
+    }
 }
 
 // --- Raw adapter evidence ----------------------------------------------------
@@ -211,13 +242,19 @@ pub fn open_raw_trace(path: str, operation: str, runtime: str) -> bool needs {
 } {
     if !raw_uuid(operation.clone()) { return false }
     let .Some(runtime_name) = raw_runtime(runtime) else { return false }
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return false
-    defer bsqlite.Database.close(move db)
-    let changed = db.exec_params(
-        "INSERT INTO context_raw_operations(operation_id,runtime,closed) VALUES(?1,?2,0)",
-        [bsqlite.OwnedVal.text(operation), bsqlite.OwnedVal.text(runtime_name)],
-    ) ?? return false
-    changed == 1i64
+    let opened = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let changed = sql.exec(
+                "INSERT INTO context_raw_operations(operation_id,runtime,closed) VALUES(?1,?2,0)",
+                [sql.text(operation), sql.text(runtime_name)],
+            )?
+            changed == 1i64
+        }
+    }
+    match opened {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
 }
 
 /// Append one sanitized raw event while preserving one contiguous sequence and
@@ -226,8 +263,6 @@ fn record_raw_event(
     path: str, operation: str, channel: str, direction: Option<str>, kind: str,
     label: str, script_id: Option<str>, call_id: Option<str>, raw_payload_json: str,
 ) -> () needs { std.sys.Fs, std.sys.Clock } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return
-    defer bsqlite.Database.close(move db)
     let safe_label = if raw_safe_id(label.clone()) { label } else { "runtime event".clone() }
     let safe_script: Option<str> = match script_id {
         .Some(value) if raw_safe_id(value.clone()) => .Some(value.clone()),
@@ -238,54 +273,40 @@ fn record_raw_event(
         _ => .None,
     }
     let (payload, redacted, truncated) = raw_payload(raw_payload_json)
-    let saved = db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let state = tx.query_params(
-            "SELECT o.closed,coalesce((SELECT max(e.seq) FROM context_raw_events e
-                WHERE e.operation_id=o.operation_id),0)
-             FROM context_raw_operations o WHERE o.operation_id=?1",
-            [bsqlite.OwnedVal.text(operation.clone())],
-        ) catch { _ => return () }
-        if state.is_empty() { return () }
-        let closed = match state.cell(0u64, 0u64) {
-            .Some(cell) => cell.as_i64() ?? 0i64,
-            .None => 0i64,
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let .Some(state) = tx.query_opt<RawTraceState>(sql"SELECT o.closed AS closed,
+                    coalesce((SELECT max(e.seq) FROM context_raw_events e
+                        WHERE e.operation_id=o.operation_id),0) AS last_seq
+                    FROM context_raw_operations o WHERE o.operation_id=${operation.clone()}")?
+                    else { return () }
+                if state.closed != 0i64 { return () }
+                let next_seq = state.last_seq + 1i64
+                if next_seq >= RAW_MAX_SEQ {
+                    let gap = raw_gap_json(
+                        next_seq,
+                        "Observation interrupted or capacity reached".clone(),
+                    )
+                    let _ = tx.exec(sql"INSERT INTO context_raw_events(operation_id,seq,event)
+                        VALUES(${operation.clone()},$next_seq,$gap)")?
+                    let _ = tx.exec(sql"UPDATE context_raw_operations SET closed=1
+                        WHERE operation_id=${operation.clone()}")?
+                    return ()
+                }
+                let event = raw_event_json(
+                    next_seq, channel, direction, kind, safe_label,
+                    safe_script, safe_call, payload, redacted, truncated,
+                )
+                let _ = tx.exec(sql"INSERT INTO context_raw_events(operation_id,seq,event)
+                    VALUES(${operation.clone()},$next_seq,$event)")?
+                if kind == "turn_end" {
+                    let _ = tx.exec(sql"UPDATE context_raw_operations SET closed=1
+                        WHERE operation_id=${operation.clone()}")?
+                }
+            })?
         }
-        let last = match state.cell(0u64, 1u64) {
-            .Some(cell) => cell.as_i64() ?? 0i64,
-            .None => 0i64,
-        }
-        if closed != 0i64 { return () }
-        if last + 1i64 >= RAW_MAX_SEQ {
-            let gap = raw_gap_json(last + 1i64, "Observation interrupted or capacity reached".clone())
-            let _ = tx.exec_params(
-                "INSERT INTO context_raw_events(operation_id,seq,event) VALUES(?1,?2,?3)",
-                [bsqlite.OwnedVal.text(operation.clone()), bsqlite.OwnedVal.Int(last + 1i64),
-                 bsqlite.OwnedVal.text(gap)],
-            ) catch { _ => return () }
-            let _ = tx.exec_params(
-                "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?1",
-                [bsqlite.OwnedVal.text(operation.clone())],
-            ) catch { _ => return () }
-            return ()
-        }
-        let event = raw_event_json(
-            last + 1i64, channel, direction, kind, safe_label, safe_script, safe_call,
-            payload,
-            redacted, truncated,
-        )
-        let _ = tx.exec_params(
-            "INSERT INTO context_raw_events(operation_id,seq,event) VALUES(?1,?2,?3)",
-            [bsqlite.OwnedVal.text(operation.clone()), bsqlite.OwnedVal.Int(last + 1i64),
-             bsqlite.OwnedVal.text(event)],
-        ) catch { _ => return () }
-        if kind == "turn_end" {
-            let _ = tx.exec_params(
-                "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?1",
-                [bsqlite.OwnedVal.text(operation.clone())],
-            ) catch { _ => return () }
-        }
-    }) catch { _ => () }
-    let _ = saved
+    }
 }
 
 /// Record a raw prompt event for one operation.
@@ -330,61 +351,52 @@ pub fn close_raw_trace(path: str, operation: str, completed: bool, reason: str) 
         )
         return
     }
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true) ?? return
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let state = tx.query_params(
-            "SELECT o.closed,coalesce((SELECT max(e.seq) FROM context_raw_events e
-                WHERE e.operation_id=o.operation_id),0)
-             FROM context_raw_operations o WHERE o.operation_id=?1",
-            [bsqlite.OwnedVal.text(operation.clone())],
-        ) catch { _ => return () }
-        if state.is_empty() { return () }
-        let closed = match state.cell(0u64, 0u64) {
-            .Some(cell) => cell.as_i64() ?? 0i64,
-            .None => 0i64,
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let .Some(state) = tx.query_opt<RawTraceState>(sql"SELECT o.closed AS closed,
+                    coalesce((SELECT max(e.seq) FROM context_raw_events e
+                        WHERE e.operation_id=o.operation_id),0) AS last_seq
+                    FROM context_raw_operations o WHERE o.operation_id=${operation.clone()}")?
+                    else { return () }
+                if state.closed != 0i64 || state.last_seq >= RAW_MAX_SEQ { return () }
+                let next_seq = state.last_seq + 1i64
+                let gap = raw_gap_json(next_seq, reason)
+                let _ = tx.exec(sql"INSERT INTO context_raw_events(operation_id,seq,event)
+                    VALUES(${operation.clone()},$next_seq,$gap)")?
+                let _ = tx.exec(sql"UPDATE context_raw_operations SET closed=1
+                    WHERE operation_id=${operation.clone()}")?
+            })?
         }
-        let last = match state.cell(0u64, 1u64) {
-            .Some(cell) => cell.as_i64() ?? 0i64,
-            .None => 0i64,
-        }
-        if closed != 0i64 || last >= RAW_MAX_SEQ { return () }
-        let gap = raw_gap_json(last + 1i64, reason)
-        let _ = tx.exec_params(
-            "INSERT INTO context_raw_events(operation_id,seq,event) VALUES(?1,?2,?3)",
-            [bsqlite.OwnedVal.text(operation.clone()), bsqlite.OwnedVal.Int(last + 1i64),
-             bsqlite.OwnedVal.text(gap)],
-        ) catch { _ => return () }
-        let _ = tx.exec_params(
-            "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?1",
-            [bsqlite.OwnedVal.text(operation.clone())],
-        ) catch { _ => return () }
-    }) catch { _ => () }
+    }
 }
 
 /// Retire unfinished context records under the Host startup lock.
 /// An interrupted raw trace records a gap before closing its operation.
-pub fn recover_context_capture(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let tool_table = tx.query("SELECT 1 FROM sqlite_schema
-            WHERE type='table' AND name='conversation_context_tools'")?
-        if !tool_table.is_empty() {
-            let _ = tx.exec("UPDATE conversation_context_tools SET status='interrupted' WHERE status='running'")?
-        }
-        let raw_tables = tx.query("SELECT 1 FROM sqlite_schema
-            WHERE type='table' AND name IN ('context_raw_operations','context_raw_events')")?
-        if raw_tables.len() != 2u64 { return }
-        let _ = tx.exec("""
-            INSERT INTO context_raw_events(operation_id,seq,event)
-            SELECT o.operation_id,coalesce(max(e.seq),0)+1,
-             json_object('seq',coalesce(max(e.seq),0)+1,'observed_ms',max(1,unixepoch()*1000),
-             'channel','adapter','direction',NULL,'kind','capture_gap','label','Host interrupted capture',
-             'script_id',NULL,'call_id',NULL,'payload',NULL,'redacted',json('false'),'truncated',json('false'))
-            FROM context_raw_operations o LEFT JOIN context_raw_events e USING(operation_id)
-            WHERE o.closed=0 GROUP BY o.operation_id HAVING coalesce(max(e.seq),0)<4096;
-        """)?
-        let _ = tx.exec("UPDATE context_raw_operations SET closed=1 WHERE closed=0")?
-    })?
+pub fn recover_context_capture(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let tool_table = tx.scalar_opt<i64>(
+                sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversation_context_tools'",
+            )?
+            if tool_table is .Some(_) {
+                let _ = tx.exec(
+                    sql"UPDATE conversation_context_tools SET status='interrupted' WHERE status='running'",
+                )?
+            }
+            let raw_tables = tx.scalar<i64>(
+                sql"SELECT count(*) FROM sqlite_schema
+                    WHERE type='table' AND name IN ('context_raw_operations','context_raw_events')",
+            )?
+            if raw_tables != 2i64 { return () }
+            let _ = tx.exec(sql"INSERT INTO context_raw_events(operation_id,seq,event)
+                SELECT o.operation_id,coalesce(max(e.seq),0)+1,
+                json_object('seq',coalesce(max(e.seq),0)+1,'observed_ms',max(1,unixepoch()*1000),
+                'channel','adapter','direction',NULL,'kind','capture_gap','label','Host interrupted capture',
+                'script_id',NULL,'call_id',NULL,'payload',NULL,'redacted',json('false'),'truncated',json('false'))
+                FROM context_raw_operations o LEFT JOIN context_raw_events e USING(operation_id)
+                WHERE o.closed=0 GROUP BY o.operation_id HAVING coalesce(max(e.seq),0)<4096")?
+            let _ = tx.exec(sql"UPDATE context_raw_operations SET closed=1 WHERE closed=0")?
+        })?
+    }
 }
