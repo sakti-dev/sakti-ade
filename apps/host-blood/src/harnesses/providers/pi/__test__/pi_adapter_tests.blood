@@ -175,8 +175,25 @@ test "managed providers router and catalog expose pi alongside vibe and keep cod
             )?
             std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir)
             defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+            let codex_peer = std.path.join(tmp.path(), "fake-codex")
+            pa_test_write_exec(codex_peer.clone(), r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        print(json.dumps({"id": m["id"], "result": {"platformOs": "linux", "platformFamily": "unix"}}), flush=True)
+    elif m.get("method") == "thread/start":
+        print(json.dumps({"id": m["id"], "result": {"thread": {"id": "thr-r1"}}}), flush=True)
+    elif m.get("method") == "turn/start":
+        t = m["params"]["input"][0]["text"]
+        print(json.dumps({"id": m["id"], "result": {"turn": {"id": "turn-r1", "status": "inProgress"}}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"delta": f"cx:{t}"}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn-r1", "status": "completed"}}}), flush=True)
+"#)?
             std.sys.Env.Test.set("SAKTI_PI_BIN", peer.clone())
             defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+            std.sys.Env.Test.set("SAKTI_CODEX_BIN", codex_peer)
+            defer std.sys.Env.Test.unset("SAKTI_CODEX_BIN")
 
             provide {
                 host_blood.harnesses.providers.ManagedCatalog("/nonexistent/vibe", cwd.clone(), cwd.clone()),
@@ -185,7 +202,8 @@ test "managed providers router and catalog expose pi alongside vibe and keep cod
                 let catalog = host_blood.agents.Catalog.list()?
                 assert catalog.agents.len() == 4u64
                 assert catalog.agents[0].availability is .Unsupported
-                assert catalog.agents[1].availability is .Unsupported
+                assert catalog.agents[1].agent_id == "codex"
+                assert catalog.agents[1].availability is .Available
                 assert catalog.agents[2].availability is .Unavailable
                 assert catalog.agents[3].agent_id == "pi"
                 assert catalog.agents[3].availability is .Available
@@ -193,14 +211,47 @@ test "managed providers router and catalog expose pi alongside vibe and keep cod
                 assert catalog.agents[3].models[0].model_id == "kei/glm-5.3-flash"
 
                 let caps = host_blood.agents.Catalog.capabilities()?
+                assert caps.agents[1].agent_id == "codex"
+                assert caps.agents[1].plan is .AuthenticationUnverified
+                assert caps.agents[1].verify is .AuthenticationUnverified
                 assert caps.agents[3].agent_id == "pi"
                 assert caps.agents[3].plan is .AuthenticationUnverified
                 assert caps.agents[3].verify is .AuthenticationUnverified
 
                 host_blood.agents.Catalog.validate(host_blood.agents.Configuration {
+                    agent_id: "codex",
+                    model: .Some("gpt-5"),
+                }, [], true)?
+                host_blood.agents.Catalog.validate(host_blood.agents.Configuration {
                     agent_id: "pi",
                     model: .Some("kei/glm-5.3-flash"),
                 }, [], true)?
+
+                // Route a Codex turn through ManagedProviders.
+                let cx_run = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+                    request_id: "req-codex-routed",
+                    effective_selection: host_blood.agents.Selection {
+                        configuration: host_blood.agents.Configuration {
+                            agent_id: "codex",
+                            model: .Some("gpt-5"),
+                        },
+                    },
+                    text: "ping",
+                    history: [],
+                })?
+                assert cx_run.starts_with("codex-run-")
+                let cx_text = ""
+                for _ in 0..16 {
+                    let u = host_blood.agents.Adapter.next(cx_run.clone(), 2000u64)?
+                    match u {
+                        .TextDelta(d) => cx_text.push(d),
+                        .Completed => break,
+                        .Pending => (),
+                        _ => assert false,
+                    }
+                }
+                assert cx_text == "cx:ping"
+                host_blood.agents.Adapter.close(cx_run)?
 
                 let sel = host_blood.agents.Selection {
                     configuration: host_blood.agents.Configuration {

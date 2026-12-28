@@ -1,9 +1,10 @@
 namespace host_blood.harnesses.providers
 
-/// Routing layer dispatching `agent_id == "pi"` / `"pi-run-..."` to the native
-/// Pi RPC adapter and `agent_id == "vibe"` / `"vibe-run-..."` to managed Vibe
-/// ACP. Each provider holds its own single-run mutex for the lifetime of the
-/// `provide` block.
+/// Routing layer dispatching:
+/// - `agent_id == "pi"` / `"pi-run-..."` → native Pi RPC adapter
+/// - `agent_id == "codex"` / `"codex-run-..."` → stock Codex app-server adapter
+/// - `agent_id == "vibe"` / `"vibe-run-..."` → managed Vibe ACP adapter
+/// Each provider holds its own single-run mutex for the lifetime of the `provide` block.
 pub layer ManagedProviders(
     vibe_program: str,
     vibe_args: Vec<str>,
@@ -21,9 +22,16 @@ pub layer ManagedProviders(
         std.sync.Mutex.new(host_blood.harnesses.providers.pi.pi_adapter_new())
     defer host_blood.harnesses.providers.pi.pi_adapter_release(move pi_state)
 
+    let codex_state: std.sync.Mutex<host_blood.harnesses.providers.codex.CodexAdapterState> =
+        std.sync.Mutex.new(host_blood.harnesses.providers.codex.codex_adapter_new())
+    defer host_blood.harnesses.providers.codex.codex_adapter_release(move codex_state)
+
     fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
         if selection.configuration.agent_id == "pi" {
             return host_blood.harnesses.providers.pi.pi_adapter_resolve(selection)?
+        }
+        if selection.configuration.agent_id == "codex" {
+            return host_blood.harnesses.providers.codex.codex_adapter_resolve(selection)?
         }
         host_blood.harnesses.providers.vibe.vibe_adapter_resolve(selection)?
     }
@@ -34,6 +42,26 @@ pub layer ManagedProviders(
                 try {
                     host_blood.harnesses.providers.pi.pi_adapter_start(
                         mut st, request, .None, pi_root.clone(), pi_cwd.clone(),
+                    )?
+                }
+            }
+            return match outcome {
+                .Ok(run_id) => run_id,
+                .Err(err) => fail err,
+            }
+        }
+        if request.effective_selection.configuration.agent_id == "codex" {
+            let executable = host_blood.harnesses.providers.codex.codex_rpc_program() catch {
+                _ => fail .Unavailable,
+            }
+            let outcome: Result<str, host_blood.agents.AdapterError> = codex_state.with { mut st =>
+                try {
+                    host_blood.harnesses.providers.codex.codex_adapter_start(
+                        mut st,
+                        request,
+                        executable,
+                        host_blood.harnesses.providers.codex.codex_app_server_args(),
+                        pi_cwd.clone(),
                     )?
                 }
             }
@@ -65,6 +93,15 @@ pub layer ManagedProviders(
                 .Err(err) => fail err,
             }
         }
+        if run_id.starts_with("codex-run-") {
+            let outcome: Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError> = codex_state.with { mut st =>
+                try { host_blood.harnesses.providers.codex.codex_adapter_next(mut st, run_id, wait_ms)? }
+            }
+            return match outcome {
+                .Ok(update) => update,
+                .Err(err) => fail err,
+            }
+        }
         let outcome: Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError> = vibe_state.with { mut st =>
             try { host_blood.harnesses.providers.vibe.vibe_adapter_next(mut st, run_id, wait_ms)? }
         }
@@ -75,7 +112,7 @@ pub layer ManagedProviders(
     }
 
     fn reply(run_id: str, frame: str) fails { host_blood.agents.AdapterError } {
-        if run_id.starts_with("pi-run-") {
+        if run_id.starts_with("pi-run-") || run_id.starts_with("codex-run-") {
             fail .Failed
         }
         let outcome: Result<(), host_blood.agents.AdapterError> = vibe_state.with { mut st =>
@@ -94,18 +131,33 @@ pub layer ManagedProviders(
             }
             return
         }
+        if run_id.starts_with("codex-run-") {
+            codex_state.with { mut st =>
+                host_blood.harnesses.providers.codex.codex_adapter_close(mut st, run_id)
+            }
+            return
+        }
         vibe_state.with { mut st =>
             host_blood.harnesses.providers.vibe.vibe_adapter_close(mut st, run_id)
         }
     }
 }
 
-priv fn mp_pi_available(pi_cwd: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    if pi_cwd.trim().is_empty() { return false }
-    let resolved = std.path.resolve(pi_cwd) ?? return false
+priv fn mp_dir_ok(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.trim().is_empty() { return false }
+    let resolved = std.path.resolve(dir) ?? return false
     let stat = std.sys.Fs.lstat(resolved) ?? return false
-    if !(stat.kind is .Dir) { return false }
+    stat.kind is .Dir
+}
+
+priv fn mp_pi_available(pi_cwd: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !mp_dir_ok(pi_cwd) { return false }
     (try host_blood.harnesses.providers.pi.pi_rpc_program()) is .Ok(_)
+}
+
+priv fn mp_codex_available(cwd: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if !mp_dir_ok(cwd) { return false }
+    (try host_blood.harnesses.providers.codex.codex_rpc_program()) is .Ok(_)
 }
 
 priv fn mp_pi_descriptor(pi_cwd: str) -> host_blood.agents.AgentDescriptor needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
@@ -130,6 +182,23 @@ priv fn mp_pi_descriptor(pi_cwd: str) -> host_blood.agents.AgentDescriptor needs
     }
 }
 
+priv fn mp_codex_descriptor(cwd: str) -> host_blood.agents.AgentDescriptor needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let available = mp_codex_available(cwd)
+    host_blood.agents.AgentDescriptor {
+        agent_id: "codex",
+        name: "Codex",
+        availability: if available { .Available } else { .Unavailable },
+        models: [],
+        options: [
+            host_blood.agents.AgentOption {
+                option_id: "reasoning_effort",
+                name: "Reasoning",
+                values: ["minimal", "low", "medium", "high", "xhigh"],
+            },
+        ],
+    }
+}
+
 priv fn mp_catalog_list(
     vibe_program: str, vibe_cwd: str, pi_cwd: str,
 ) -> host_blood.agents.AgentCatalog needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { host_blood.agents.ConfigError } {
@@ -140,6 +209,8 @@ priv fn mp_catalog_list(
     for agent in base.agents {
         if agent.agent_id == "pi" {
             agents.push(mp_pi_descriptor(pi_cwd.clone()))
+        } else if agent.agent_id == "codex" {
+            agents.push(mp_codex_descriptor(pi_cwd.clone()))
         } else {
             agents.push(agent.clone())
         }
@@ -181,8 +252,35 @@ priv fn mp_validate_pi(
     }
 }
 
-/// Catalog covering managed Vibe ACP and native Pi RPC (keeping Codex and
-/// Antigravity unsupported). `agents.Catalog.ManagedVibe` remains unchanged.
+priv fn mp_validate_codex(
+    configuration: host_blood.agents.Configuration,
+    execution: bool,
+    cwd: str,
+) -> () needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { host_blood.agents.ConfigError } {
+    if configuration.model is .Some(model) {
+        if model.len() > 256u64 { fail .RequestTooLarge }
+        if !host_blood.harnesses.providers.codex.codex_valid_token(model.clone()) {
+            fail .UnsupportedConfiguration
+        }
+    }
+    if configuration.options.len() > 1u64 { fail .UnsupportedConfiguration }
+    for key in configuration.options.keys_view() {
+        if !host_blood.harnesses.providers.codex.codex_option_key_valid(key.clone()) {
+            fail .UnsupportedConfiguration
+        }
+        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
+        if value.len() > 256u64 { fail .RequestTooLarge }
+        if !host_blood.harnesses.providers.codex.codex_valid_token(value.to_owned()) {
+            fail .UnsupportedConfiguration
+        }
+    }
+    if execution && !mp_codex_available(cwd) {
+        fail .AgentUnavailable
+    }
+}
+
+/// Catalog covering managed Vibe ACP, native Pi RPC, and stock Codex app-server
+/// (keeping Antigravity unsupported). `agents.Catalog.ManagedVibe` remains unchanged.
 pub layer ManagedCatalog(
     vibe_program: str, vibe_cwd: str, pi_cwd: str,
 ): host_blood.agents.Catalog needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
@@ -199,6 +297,11 @@ pub layer ManagedCatalog(
         } else {
             host_blood.agents.RoleReadiness.RuntimeUnavailable
         }
+        let codex_ready = if mp_codex_available(pi_cwd.clone()) {
+            host_blood.agents.RoleReadiness.AuthenticationUnverified
+        } else {
+            host_blood.agents.RoleReadiness.RuntimeUnavailable
+        }
         let out: Vec<host_blood.agents.RoleCapability> = []
         for item in base.agents {
             if item.agent_id == "pi" {
@@ -206,6 +309,12 @@ pub layer ManagedCatalog(
                     agent_id: "pi",
                     plan: pi_ready,
                     verify: pi_ready,
+                })
+            } else if item.agent_id == "codex" {
+                out.push(host_blood.agents.RoleCapability {
+                    agent_id: "codex",
+                    plan: codex_ready,
+                    verify: codex_ready,
                 })
             } else {
                 out.push(item.clone())
@@ -221,6 +330,10 @@ pub layer ManagedCatalog(
     ) -> () fails { host_blood.agents.ConfigError } {
         if configuration.agent_id == "pi" {
             mp_validate_pi(configuration, custom_models, execution, pi_cwd.clone())?
+            return
+        }
+        if configuration.agent_id == "codex" {
+            mp_validate_codex(configuration, execution, pi_cwd.clone())?
             return
         }
         provide { host_blood.agents.Catalog.ManagedVibe(vibe_program.clone(), vibe_cwd.clone()) } {

@@ -1,0 +1,157 @@
+namespace host_blood.harnesses.providers.codex
+
+priv const CT_UUID: str = "11111111-2222-4333-8444-555555555555"
+priv const CT_CWD: str = "/tmp/codex-cwd"
+
+test "codex release validates linux assets, manifests, archive bounds and preflight version" {
+    let .Some(x86) = codex_release_asset("linux", "x86_64") else { assert false }
+    assert x86.target == "x86_64-unknown-linux-musl"
+    let .Some(arm) = codex_release_asset("linux", "aarch64") else { assert false }
+    assert arm.target == "aarch64-unknown-linux-musl"
+    assert codex_release_asset("darwin", "aarch64") is .None
+    assert codex_release_asset("linux", "riscv64") is .None
+
+    let bad_sha = try { codex_verify_archive_sha(b"fixture", x86.sha256)? }
+    assert bad_sha is .Err(.ChecksumMismatch)
+
+    let good_manifest = "{\"version\":\"0.176.0\",\"target\":\"x86_64-unknown-linux-musl\",\"entrypoint\":\"bin/codex\"}"
+    assert codex_validate_package_manifest(good_manifest, "x86_64-unknown-linux-musl")
+    assert !codex_validate_package_manifest(good_manifest, "aarch64-unknown-linux-musl")
+    assert !codex_validate_package_manifest("{\"version\":\"0.175.0\",\"target\":\"x86_64-unknown-linux-musl\",\"entrypoint\":\"bin/codex\"}", "x86_64-unknown-linux-musl")
+
+    assert codex_archive_entry_allowed(0u64, "bin/codex", false, true, 100u64, 50u64) == .Some(150u64)
+    assert codex_archive_entry_allowed(1u64, "bin/", true, false, 0u64, 150u64) == .Some(150u64)
+    assert codex_archive_entry_allowed(2u64, "bin/codex/", false, true, 10u64, 0u64) is .None
+    assert codex_archive_entry_allowed(3u64, "../escape", false, true, 10u64, 0u64) is .None
+    assert codex_archive_entry_allowed(4u64, "/abs", false, true, 10u64, 0u64) is .None
+    assert codex_archive_entry_allowed(5u64, "a\\b", false, true, 10u64, 0u64) is .None
+    assert codex_archive_entry_allowed(6u64, "a:b", false, true, 10u64, 0u64) is .None
+    assert codex_archive_entry_allowed(7u64, "link", false, false, 0u64, 0u64) is .None
+    assert codex_archive_entry_allowed(8192u64, "ok", false, true, 1u64, 0u64) is .None
+    assert codex_archive_entry_allowed(0u64, "huge", false, true, 384u64 * 1024u64 * 1024u64 + 1u64, 0u64) is .None
+    assert codex_archive_entry_allowed(0u64, "overflow", false, true, 10u64, CODEX_EXPANDED_LIMIT - 5u64) is .None
+
+    assert codex_preflight_version_ok("codex-cli 0.176.0\n")
+    assert !codex_preflight_version_ok("codex-cli 0.175.0\n")
+    assert !codex_preflight_version_ok("   ")
+}
+
+test "codex plan validates rollout paths, headers, continuity lines and duplicate keys" {
+    let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"${CT_UUID}\",\"model_provider\":\"openai\",\"cwd\":\"${CT_CWD}\",\"forked_from_id\":null}}"
+    let row = "{\"type\":\"turn_context\",\"payload\":{\"cwd\":\"${CT_CWD}\",\"session_id\":\"${CT_UUID}\",\"thread_id\":\"${CT_UUID}\",\"model_provider\":\"openai\"}}"
+    let path = "sessions/2026/12/29/rollout-2026-12-29T00-00-00-${CT_UUID}.jsonl"
+    let good = CodexRollout { path: path.clone(), text: "${header}\n${row}\n" }
+
+    assert codex_rollout_valid(good.clone(), CT_CWD, CT_UUID)
+    assert codex_rollout_continuity_valid(good, CT_CWD, CT_UUID)
+
+    // Header only fails continuity (requires at least one event row).
+    let header_only = CodexRollout { path: path.clone(), text: "${header}\n" }
+    assert codex_rollout_valid(header_only.clone(), CT_CWD, CT_UUID)
+    assert !codex_rollout_continuity_valid(header_only, CT_CWD, CT_UUID)
+
+    // Bad path / wrong cwd / uppercase UUID / missing newline fail rollout validation.
+    assert !codex_rollout_valid(CodexRollout { path: "sessions/2026/12/29/other-${CT_UUID}.jsonl", text: "${header}\n" }, CT_CWD, CT_UUID)
+    assert !codex_rollout_valid(CodexRollout { path: path.clone(), text: "${header}\n" }, "/other", CT_UUID)
+    assert !codex_rollout_valid(CodexRollout { path: path.clone(), text: "${header}" }, CT_CWD, CT_UUID)
+
+    // Duplicate JSON key rejected in continuity.
+    let dup_row = "{\"type\":\"event_msg\",\"type\":\"event_msg\",\"payload\":{}}"
+    assert !codex_rollout_continuity_valid(CodexRollout { path: path.clone(), text: "${header}\n${dup_row}\n" }, CT_CWD, CT_UUID)
+
+    // Second session_meta / wrong provider / forked_from_id rejected.
+    let second_meta = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"${CT_CWD}\"}}"
+    assert !codex_rollout_continuity_valid(CodexRollout { path: path.clone(), text: "${header}\n${second_meta}\n" }, CT_CWD, CT_UUID)
+    let forked = "{\"type\":\"event_msg\",\"payload\":{\"forked_from_id\":\"other\"}}"
+    assert !codex_rollout_continuity_valid(CodexRollout { path, text: "${header}\n${forked}\n" }, CT_CWD, CT_UUID)
+
+    // Role domain and replacement policy.
+    assert codex_binding_domain(.Some("leader"), true)? == "codex-codemode-leader-v2"
+    assert codex_binding_domain(.None, false)? == "codex-plan-v1"
+    assert (try codex_binding_domain(.Some("leader"), false)) is .Err(.PolicyUnsupported)
+    assert (try codex_binding_domain(.None, true)) is .Err(.PolicyUnsupported)
+    assert codex_role_allows_replacement(.Some("leader"))
+    assert codex_role_allows_replacement(.Some("onboarding"))
+    assert !codex_role_allows_replacement(.Some("verify"))
+}
+
+test "codex transport classifies frames, denies requests, maps errors and reasons" {
+    assert codex_classify_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"item/tool/call\"}")? == .Request
+    assert codex_classify_frame("{\"id\":\"abc\",\"method\":\"turn/started\"}")? == .Request
+    assert codex_classify_frame("{\"method\":\"turn/completed\",\"params\":{}}")? == .Notice
+    assert codex_classify_frame("{\"id\":1,\"result\":{}}")? == .Reply
+    assert codex_classify_frame("{\"id\":\"r-1\",\"error\":{\"code\":-32601}}")? == .Reply
+
+    // Reject duplicate keys, params on reply, result+error, result on request, bad version.
+    assert (try codex_classify_frame("{\"id\":1,\"id\":2,\"result\":{}}")) is .Err(.Protocol)
+    assert (try codex_classify_frame("{\"id\":1,\"result\":{},\"params\":{}}")) is .Err(.Protocol)
+    assert (try codex_classify_frame("{\"id\":1,\"result\":{},\"error\":{}}")) is .Err(.Protocol)
+    assert (try codex_classify_frame("{\"id\":1,\"method\":\"m\",\"result\":{}}")) is .Err(.Protocol)
+    assert (try codex_classify_frame("{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}")) is .Err(.Protocol)
+    assert (try codex_classify_frame("{\"id\":1.5,\"result\":{}}")) is .Err(.Protocol)
+
+    assert codex_deny_response_json("7", "item/commandExecution/requestApproval") == "{\"id\":7,\"result\":{\"decision\":\"decline\"}}"
+    assert codex_deny_response_json("8", "execCommandApproval") == "{\"id\":8,\"result\":{\"decision\":\"abort\"}}"
+    assert codex_deny_response_json("9", "item/permissions/requestApproval") == "{\"id\":9,\"result\":{\"permissions\":{},\"scope\":\"turn\"}}"
+    assert codex_deny_response_json("10", "mcpServer/elicitation/request") == "{\"id\":10,\"result\":{\"action\":\"decline\",\"content\":null,\"_meta\":null}}"
+    assert codex_deny_response_json("11", "item/tool/call").contains("sakti_codemode")
+    assert codex_deny_response_json("12", "unknown/method").contains("-32601")
+
+    assert codex_map_rpc_error_code(401i64) == .AuthRequired
+    assert codex_map_rpc_error_code(-32000i64) == .AuthRequired
+    assert codex_map_rpc_error_code(-32602i64) == .UnsupportedConfiguration
+    assert codex_map_rpc_error_code(-32099i64) == .Protocol
+
+    assert codex_resume_error_reason("thr-1", "thread thr-1 is archived") == "resume_archived"
+    assert codex_resume_error_reason("thr-1", "thread THR-1 is closing") == "resume_closing"
+    assert codex_resume_error_reason("thr-1", "thread thr-1 already in use") == "resume_active_writer"
+    assert codex_resume_error_reason("thr-1", "no rollout for thr-1") == "resume_history_missing"
+    assert codex_resume_error_reason("thr-1", "unrelated archived error") == "resume_unconfirmed"
+}
+
+test "codex turn classifies errors, parses retry counts and admits allowed items" {
+    assert codex_turn_failure("{\"codexErrorInfo\":\"unauthorized\"}") == .AuthRequired
+    assert codex_turn_failure("{\"codexErrorInfo\":\"authenticationFailed\"}") == .AuthRequired
+    assert codex_turn_failure("{\"codexErrorInfo\":{\"httpConnectionFailed\":{\"httpStatusCode\":403}}}") == .AuthRequired
+    assert codex_turn_failure("{\"codexErrorInfo\":\"modelCap\"}") == .UnsupportedConfiguration
+    assert codex_turn_failure("{\"codexErrorInfo\":\"badRequest\"}") == .UnsupportedConfiguration
+    assert codex_turn_failure("{\"codexErrorInfo\":{\"httpConnectionFailed\":{\"httpStatusCode\":502}}}") == .ProviderFailed
+
+    let (a1, l1) = codex_retry_counts("Retrying request (2 / 5)", 0u32)
+    assert a1 == 2u32 && l1 == .Some(5u32)
+    let (a2, l2) = codex_retry_counts("retry 6/5 invalid", 2u32)
+    assert a2 == 3u32 && l2 is .None
+    let (a3, l3) = codex_retry_counts("retrying soon", 4u32)
+    assert a3 == 5u32 && l3 is .None
+
+    assert codex_allowed_item_type("agentMessage")
+    assert codex_allowed_item_type("reasoning")
+    assert !codex_allowed_item_type("commandExecution")
+}
+
+test "codex client verifies owner, account updates, inventory and item admission" {
+    let owner = CodexOwner { user: "user-1", workspace: "ws-1" }
+    let good_reply = "{\"requiresOpenaiAuth\":true,\"account\":{\"type\":\"chatgpt\"},\"userId\":\"user-1\",\"workspaceRouting\":{\"chatgptAccountId\":\"ws-1\"}}"
+    assert codex_owner_matches(owner.clone(), good_reply)
+    assert codex_owner_matches(owner.clone(), "{\"requiresOpenaiAuth\":true,\"account\":{\"type\":\"chatgpt\"},\"userId\":\"user-1\",\"workspaceRouting\":null}")
+    assert !codex_owner_matches(owner.clone(), "{\"requiresOpenaiAuth\":true,\"account\":{\"type\":\"chatgpt\"},\"userId\":\"user-2\"}")
+    assert !codex_owner_matches(owner.clone(), "{\"requiresOpenaiAuth\":false,\"account\":{\"type\":\"chatgpt\"},\"userId\":\"user-1\"}")
+
+    assert codex_owner_update_ok(owner.clone(), "{\"authMode\":\"chatgpt\",\"userId\":\"user-1\",\"chatgptAccountId\":\"ws-1\",\"reason\":\"workspaceRoutingReady\"}", true)
+    assert !codex_owner_update_ok(owner.clone(), "{\"authMode\":\"chatgpt\",\"userId\":\"user-1\",\"reason\":\"other\"}", true)
+    assert !codex_owner_update_ok(owner, "{\"authMode\":\"apiKey\",\"userId\":\"user-1\"}", false)
+
+    let good_inv = "{\"nextCursor\":null,\"data\":[{\"name\":\"sakti\",\"toolsError\":null,\"tools\":{\"sakti_codemode\":{\"name\":\"sakti_codemode\"}}}]}"
+    codex_verify_sakti_codemode_inventory(good_inv)?
+    assert (try codex_verify_sakti_codemode_inventory("{\"nextCursor\":\"more\",\"data\":[]}")) is .Err(.PolicyUnsupported)
+    assert (try codex_verify_sakti_codemode_inventory("{\"nextCursor\":null,\"data\":[{\"name\":\"sakti\",\"toolsError\":null,\"tools\":{\"sakti_codemode\":{},\"extra\":{}}}]}")) is .Err(.PolicyUnsupported)
+    assert (try codex_verify_sakti_codemode_inventory("{\"nextCursor\":null,\"data\":[{\"name\":\"other\",\"toolsError\":null,\"tools\":{\"sakti_codemode\":{}}}]}")) is .Err(.PolicyUnsupported)
+
+    assert codex_admit_codemode_item("mcpToolCall", "sakti", "sakti_codemode", false)
+    assert !codex_admit_codemode_item("mcpToolCall", "sakti", "bash", true)
+    assert codex_admit_codemode_item("webSearch", "", "", true)
+    assert !codex_admit_codemode_item("webSearch", "", "", false)
+    assert codex_policy_is_strict(.Restricted)
+    assert !codex_policy_is_strict(.Unrestricted)
+    assert codex_policy_is_codemode(.Codemode { allow_web_search: false })
+}

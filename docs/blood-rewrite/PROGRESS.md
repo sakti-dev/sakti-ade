@@ -8,6 +8,51 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **Wave 2b/3 Host wiring, rebuild & acceptance (`5b` & `5c` closed):**
+  - Added `CODEX_APP_SERVER_ARGS`, `codex_app_server_args`, `codex_rpc_program` (`SAKTI_CODEX_BIN` or trusted `PATH`), `codex_option_key_valid`, and `layer Codex(cwd)` in [session.blood](../../apps/host-blood/src/harnesses/providers/codex/session.blood).
+  - Wired Codex into [managed_adapter.blood](../../apps/host-blood/src/harnesses/providers/managed_adapter.blood) (`ManagedProviders` routing `pi`, `codex`, and `vibe` over separate mutexes; `ManagedCatalog` exposing `codex` with `reasoning_effort` while keeping `antigravity` unsupported) and [plan_wire.blood](../../apps/host-blood/src/transport/plan_wire.blood) (raw trace runtime id `"codex"`).
+  - Extended [pi_adapter_tests.blood](../../apps/host-blood/src/harnesses/providers/pi/__test__/pi_adapter_tests.blood) to verify `codex` discovery, capabilities, validation, and routed fake-peer execution alongside `pi` and `vibe`.
+  - **Verification:**
+    - `blood check --all-errors` → `ok: check`
+    - `blood test -k "managed providers"` → `1/1` passed
+    - `blood test -k "codex"` → `10/10` passed
+    - `blood test -k "catalog "` → `17/17` passed
+    - `blood build host_blood --emit cdylib --emit-header target/iroh_abi.h -o target/libhost_blood.so` → `ok`
+    - `./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so` → passed
+    - `plan_to_delivery.py --agent-configuration` → passed
+    - `workspace_recovery_parity.py` → failed once transiently in chained run, passed on diagnostic and immediate reruns
+    - `permission_preferences.py` → passed
+
+- **Wave 2b — Codex `5b` live session adapter (worker: `opencode` `wireloop/deepseek-v4.1-flash-1214`):**
+  - Brief: [briefs/codex/live.md](briefs/codex/live.md).
+  - Implemented [session.blood](../../apps/host-blood/src/harnesses/providers/codex/session.blood) (`codex_adapter_resolve`, `codex_idle_notice_ok`, `codex_adapter_start`, `codex_adapter_next`, `codex_adapter_close`, `Codex.WithProgram`). Integration fix: reordered `st.child = .Some(move child)` before consuming `old` in `cdx_sess_install_child`.
+  - Integration-owner test: [codex_session_tests.blood](../../apps/host-blood/src/harnesses/providers/codex/__test__/codex_session_tests.blood).
+  - **Verification:** `blood check --all-errors` → `ok: check`; `blood test -k "codex"` → `10/10` passed.
+  - **Still open for 5b:** Wire Codex into `ManagedProviders`/`ManagedCatalog` with executable discovery, rebuild `libhost_blood.so`, and run headless Iroh check.
+
+- **Wave 3 — Vibe `5c` parity helpers (worker: `opencode` `wireloop/deepseek-v4.1-flash-1214`):**
+  - Brief: [briefs/vibe/README.md](briefs/vibe/README.md).
+  - Implemented (keeping `acp.blood` untouched):
+    - [continuity.blood](../../apps/host-blood/src/harnesses/providers/vibe/continuity.blood): canonical UUID `vibe_continuity_valid_id`, delivery transitions, env/domain builders.
+    - [plan.blood](../../apps/host-blood/src/harnesses/providers/vibe/plan.blood): `vibe_plan_identity`, `vibe_plan_snapshot_path_valid` (exact `allowed_file` allowlist), `vibe_plan_snapshot_size_ok`.
+    - [codedb.blood](../../apps/host-blood/src/harnesses/providers/vibe/codedb.blood): `vibe_codedb_registration_json`, `VIBE_CODEDB_TOOLS`, `vibe_codedb_guided`, closed `vibe_codedb_version_supported`.
+    - [command.blood](../../apps/host-blood/src/harnesses/providers/vibe/command.blood): `vibe_command_descriptor_valid`, `vibe_command_request_valid` (strict closed schema + duplicate-key rejection), `vibe_command_socket_path_fits`; tightened `VIBE_COMMAND_MAX_REQUEST_BYTES` to `16 * 1024` matching Rust `terminal::REQUEST`.
+  - Integration-owner test: [vibe_parity_tests.blood](../../apps/host-blood/src/harnesses/providers/vibe/__test__/vibe_parity_tests.blood).
+  - **Verification:** `blood check --all-errors` → `ok: check`; `blood test -k "vibe"` → `36/36` passed.
+  - **Still open for 5c:** Wire helpers into live `worker_session` / `acp.blood` flows as needed.
+
+- **Wave 2 — Codex `5b` pure modules (worker: `opencode` `wireloop/deepseek-v4.1-flash-1214`):**
+  - Brief: [briefs/codex/README.md](briefs/codex/README.md).
+  - Implemented and reviewed:
+    - [release.blood](../../apps/host-blood/src/harnesses/providers/codex/release.blood): asset table, SHA-256 verification, manifest validation, archive entry bounds (integration fix: allow single trailing `/` for directories only), and preflight version check.
+    - [plan.blood](../../apps/host-blood/src/harnesses/providers/codex/plan.blood): `codex_rollout_valid`, `codex_rollout_continuity_valid` with recursive duplicate-key rejection, `codex_binding_domain`, `codex_role_allows_replacement`.
+    - [transport.blood](../../apps/host-blood/src/harnesses/providers/codex/transport.blood): `codex_classify_frame` (strict envelope + duplicate-key rejection), `codex_deny_response_json`, `codex_map_rpc_error_code`, `codex_resume_error_reason`.
+    - [turn.blood](../../apps/host-blood/src/harnesses/providers/codex/turn.blood): `codex_turn_failure`, `codex_retry_counts`, `codex_allowed_item_type`.
+    - [client.blood](../../apps/host-blood/src/harnesses/providers/codex/client.blood): `codex_owner_matches`, `codex_owner_update_ok`, `codex_verify_sakti_codemode_inventory`, `codex_admit_codemode_item`, `CodexPolicy`.
+  - Integration-owner test: [codex_tests.blood](../../apps/host-blood/src/harnesses/providers/codex/__test__/codex_tests.blood).
+  - **Verification:** `blood check --all-errors` → `ok: check` (first try); `blood test -k "codex"` → `8/8` passed.
+  - **Still open for 5b:** Live app-server subprocess/IO loop (`mod.rs`), `ManagedProviders`/`ManagedCatalog` wiring, and fake-peer tests porting `apps/host/src/harnesses/providers/codex/client/tests.rs`.
+
 - **Wave 0 + Wave 1 (Pi native RPC module, Antigravity skipped):**
   - Split [MAP.md](MAP.md) Checklist 5 into `5a` (Pi), `5b` (Codex),
     `5c` (Vibe parity), and `5d` (shared harness lifecycle), noting

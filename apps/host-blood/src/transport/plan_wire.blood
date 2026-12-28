@@ -163,7 +163,11 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
             host_blood.conversations.record_started_acp_input(path, "captain", input)
         }
         let runtime_id = match run.prepared_input {
-            .Some(input) => if input.selection.agent_id == "pi" { "pi" } else { "vibe" },
+            .Some(input) => match input.selection.agent_id {
+                "pi" => "pi",
+                "codex" => "codex",
+                _ => "vibe",
+            },
             .None => "vibe",
         }
         let tracing = host_blood.conversations.open_raw_trace(path, request_id.clone(), runtime_id)

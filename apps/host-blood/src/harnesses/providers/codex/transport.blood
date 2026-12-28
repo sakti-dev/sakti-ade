@@ -1,0 +1,233 @@
+namespace host_blood.harnesses.providers.codex
+
+// Starter draft for apps/host/src/harnesses/providers/codex/client/transport.rs
+// NDJSON frame classification, ID validation, fail-closed request denials, and
+// resume error diagnostics.
+
+pub const CODEX_MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq)
+pub enum CodexClientError {
+    AuthRequired,
+    PolicyUnsupported,
+    UnsupportedConfiguration,
+    ProviderFailed,
+    Protocol,
+    Timeout,
+}
+
+@derive(Eq)
+pub enum CodexFrameKind {
+    Reply,
+    Request,
+    Notice,
+}
+
+/// Validate a Codex JSON-RPC string token: non-empty, <= 256 bytes, trimmed, no control chars.
+pub fn codex_valid_token(value: str) -> bool {
+    if value.is_empty() || value.len() > 256u64 || value.trim() != value {
+        return false
+    }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cdx_tr_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    match try c.next_field() {
+        .Ok(field) => field,
+        .Err(_) => .None,
+    }
+}
+
+priv fn cdx_tr_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match try c.next_elem() {
+        .Ok(elem) => elem,
+        .Err(_) => .None,
+    }
+}
+
+/// Reject duplicate object keys at every depth, matching the Rust `Unique` reader.
+priv fn cdx_tr_json_unique(c: std.json.Cursor) -> bool {
+    let kind = match try c.kind() {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    match kind {
+        .Object => {
+            let seen: Set<str> = Set.new()
+            let it = c
+            loop {
+                match cdx_tr_next_field(mut it) {
+                    .Some(field) => {
+                        let key = match try field.key_str() {
+                            .Ok(text) => text,
+                            .Err(_) => return false,
+                        }
+                        if !seen.insert(key) {
+                            return false
+                        }
+                        if !cdx_tr_json_unique(field.value) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        .Array => {
+            let it = c
+            loop {
+                match cdx_tr_next_elem(mut it) {
+                    .Some(elem) => {
+                        if !cdx_tr_json_unique(elem) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// Classify a decoded JSON-RPC frame envelope into Reply, Request, or Notice.
+/// Port from `client/transport.rs:28-49`.
+pub fn codex_classify_frame(frame_json: str) -> CodexFrameKind fails { CodexClientError } {
+    if frame_json.len() > CODEX_MAX_FRAME_BYTES {
+        fail .Protocol
+    }
+    let frame = std.json.decode<std.json.Value>(frame_json.clone()) ?? fail .Protocol
+    let frame_bytes = std.bytes.of_str(frame_json)
+    if !cdx_tr_json_unique(std.json.Cursor.new(frame_bytes)) {
+        fail .Protocol
+    }
+    if frame.kind() != .Object {
+        fail .Protocol
+    }
+    match frame.get_view("jsonrpc") {
+        .Some(version_value) => {
+            let version: Option<str> = version_value.as_str()
+            if version != .Some("2.0") {
+                fail .Protocol
+            }
+        },
+        .None => (),
+    }
+    let has_result = frame.get_view("result") is .Some(_)
+    let has_error = frame.get_view("error") is .Some(_)
+    let has_params = frame.get_view("params") is .Some(_)
+    if frame.get_view("method") is .Some(method_value) {
+        if has_result || has_error {
+            fail .Protocol
+        }
+        let method: Option<str> = method_value.as_str()
+        let .Some(method_text) = method else { fail .Protocol }
+        if !codex_valid_token(method_text) {
+            fail .Protocol
+        }
+        match frame.get_view("id") {
+            .Some(id_value) => {
+                let valid_id = match id_value.kind() {
+                    .Number => id_value.as_i64() is .Some(_),
+                    .Str => {
+                        let id_text: Option<str> = id_value.as_str()
+                        match id_text {
+                            .Some(text) => codex_valid_token(text),
+                            .None => false,
+                        }
+                    },
+                    _ => false,
+                }
+                if valid_id {
+                    return .Request
+                }
+                fail .Protocol
+            },
+            .None => return .Notice,
+        }
+    }
+    if !has_params && has_result != has_error {
+        match frame.get_view("id") {
+            .Some(id_value) => {
+                let valid_id = match id_value.kind() {
+                    .Number => id_value.as_i64() is .Some(_),
+                    .Str => {
+                        let id_text: Option<str> = id_value.as_str()
+                        match id_text {
+                            .Some(text) => codex_valid_token(text),
+                            .None => false,
+                        }
+                    },
+                    _ => false,
+                }
+                if valid_id {
+                    return .Reply
+                }
+            },
+            .None => (),
+        }
+    }
+    fail .Protocol
+}
+
+/// Build the fail-closed JSON-RPC response declining a server-initiated request.
+/// Port from `client/transport.rs:92-120`.
+pub fn codex_deny_response_json(id_raw: str, method: str) -> str {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            "{\"id\":${id_raw},\"result\":{\"decision\":\"decline\"}}"
+        },
+        "item/permissions/requestApproval" => {
+            "{\"id\":${id_raw},\"result\":{\"permissions\":{},\"scope\":\"turn\"}}"
+        },
+        "item/tool/call" => {
+            "{\"id\":${id_raw},\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"This tool is unavailable. Call sakti_codemode to use the tools available for this turn.\"}],\"success\":false}}"
+        },
+        "mcpServer/elicitation/request" => {
+            "{\"id\":${id_raw},\"result\":{\"action\":\"decline\",\"content\":null,\"_meta\":null}}"
+        },
+        "execCommandApproval" | "applyPatchApproval" => {
+            "{\"id\":${id_raw},\"result\":{\"decision\":\"abort\"}}"
+        },
+        _ => "{\"id\":${id_raw},\"error\":{\"code\":-32601,\"message\":\"Unsupported request\"}}",
+    }
+}
+
+/// Map a JSON-RPC error code to `CodexClientError` (client/transport.rs:268-272).
+pub fn codex_map_rpc_error_code(code: i64) -> CodexClientError {
+    match code {
+        401i64 | 403i64 | -32000i64 => .AuthRequired,
+        -32601i64 | -32602i64 => .UnsupportedConfiguration,
+        _ => .Protocol,
+    }
+}
+
+/// Classify a failed resume diagnostic string (always returns a static tag).
+/// Port from `client/transport.rs:300-318`.
+pub fn codex_resume_error_reason(thread: str, message: str) -> str {
+    let text = std.text.ascii_lower_str(message)
+    let wanted = std.text.ascii_lower_str(thread)
+    if !text.contains(wanted) {
+        return "resume_unconfirmed"
+    }
+    if text.contains("archived") {
+        return "resume_archived"
+    }
+    if text.contains("closing") {
+        return "resume_closing"
+    }
+    if text.contains("writer") || text.contains("already in use") {
+        return "resume_active_writer"
+    }
+    if text.contains("not found") || text.contains("no rollout") {
+        return "resume_history_missing"
+    }
+    "resume_unconfirmed"
+}
