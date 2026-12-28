@@ -669,22 +669,17 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
         mat_exec(path.clone(), "DELETE FROM mission_merge_operations WHERE operation_id='${MA_OP_NEWER}'")?
         assert mat_current(MA_OP.clone(), true) catch { _ => assert false }
         // No Merge acceptance or step/phase change happened in any guard.
-        assert mat_db_text(path.clone(), "SELECT state FROM mission_merge_steps WHERE operation_id='${MA_OP}'") == .Some("aborted")
-        assert mat_db_text(path.clone(), "SELECT phase FROM lifecycle_state WHERE build_id='${MA_BUILD}'") == .Some("in_review")
+        assert mat_db_text(path.clone(), "SELECT state FROM mission_merge_steps WHERE operation_id='${MA_OP}'")? == .Some("aborted")
+        assert mat_db_text(path.clone(), "SELECT phase FROM lifecycle_state WHERE build_id='${MA_BUILD}'")? == .Some("in_review")
         }
     }
 }
 
-priv fn mat_db_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let value: Option<str> = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            let found: Option<str> = sql.scalar_opt<str>(statement, [])?
-            found
-        }
-    } catch {
-        _ => .None,
+priv fn mat_db_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let found: Option<str> = sql.scalar_opt<str>(statement, [])?
+        found
     }
-    value
 }
 
 test "merge assessment rejects finished members and changed receipts" {

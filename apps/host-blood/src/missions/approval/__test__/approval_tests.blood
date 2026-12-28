@@ -139,7 +139,7 @@ priv fn a_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sy
 priv fn a_query_text_at(path: str, statement: str, ordinal: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let rows = sql.query_as<AValueRow>(statement, [])?
-        let .Some(row) = rows.get_cloned(ordinal) else { return "".clone() }
+        let .Some(row) = rows.get_cloned(ordinal) else { return "" }
         row.value.clone()
     }
 }

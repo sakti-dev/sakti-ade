@@ -95,7 +95,7 @@ priv fn mpw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
-    value ?? "".clone()
+    value ?? ""
 }
 
 priv fn mpw_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {

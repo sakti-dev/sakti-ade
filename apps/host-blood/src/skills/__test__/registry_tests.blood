@@ -47,18 +47,14 @@ priv fn r_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock 
     }
 }
 
-priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return -1i64 }
-    try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            let value: Option<i64> = sql.scalar_opt<i64>(
-                "SELECT enabled FROM managed_skills WHERE id = ?",
-                [sql.text(id)],
-            )?
-            value ?? -1i64
-        }
-    } catch {
-        _ => -1i64,
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let value: Option<i64> = sql.scalar_opt<i64>(
+            "SELECT enabled FROM managed_skills WHERE id = ?",
+            [sql.text(id)],
+        )?
+        value ?? -1i64
     }
 }
 
@@ -704,7 +700,7 @@ test "registry lists legacy managed skills as read-only metadata and never edits
             error => fail error,
         }
         assert legacy
-        assert r_legacy_enabled(path, R_LEGACY) == 1
+        assert r_legacy_enabled(path, R_LEGACY)? == 1
     }
 }
 

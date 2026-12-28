@@ -18,8 +18,12 @@ cases. Older entries below preserve the results of each wave.
   passed. The rebuilt Blood shared library passed Iroh health and
   unknown-request smoke checks and headless Plan-to-Delivery with fake ACP,
   including Mission approval, Specify DAG, Build, Verify, Merge, replay,
-  and restart. Package-wide lint reports 2,782 warnings, up from 2,773
-  on the pre-wave checkout. The added diagnostics are in test helpers.
+  and restart. A follow-up removed the migration's added lint warnings
+  by dropping redundant string clones and surfacing unexpected SQL
+  failures in test helpers. Package-wide lint still exits nonzero with
+  2,759 warnings. The pre-wave checkout had 2,773, and comparing warning
+  messages by file shows no additions relative to that baseline. The
+  package check and all 37 focused tests passed after the cleanup.
 
 - **Harness follow-ups #2–#7 (Antigravity #1 skipped):**
   - `#7` (committed as `088c7490`): switched remaining live transport Code Mode schedulers (`multi_runtime.blood`, `missions/specify/run.blood`, and related transport/test callers) from hardcoded `providers.vibe.Vibe` / `Catalog.ManagedVibe` to `ManagedProviders` / `ManagedCatalog`. Passed `blood check --all-errors` and `111/111` focused Blood tests.

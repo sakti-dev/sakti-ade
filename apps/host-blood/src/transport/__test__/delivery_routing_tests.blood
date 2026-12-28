@@ -279,7 +279,7 @@ priv fn dr_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Cl
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
-    value ?? "".clone()
+    value ?? ""
 }
 
 priv fn dr_enable(path: str) needs { std.sys.Env.TestControl } {

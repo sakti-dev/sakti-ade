@@ -289,7 +289,7 @@ test "approval route refuses stale leases and closed turns, and reports unavaila
         let status = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
             sql.scalar_opt<str>("SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4.approval_id}'", [])?
         }
-        assert status == .Some("interrupted".clone())
+        assert status == .Some("interrupted")
 
         cw_seed_run(path, "script-w5", "turn-w5")?
         assert host_blood.toolkits.codemode.open_approval_lease(
@@ -511,7 +511,7 @@ priv fn cw_scalar(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
-    value ?? "".clone()
+    value ?? ""
 }
 
 test "approval wire routes Build Leader switch mode and preserves Worker refusal" {

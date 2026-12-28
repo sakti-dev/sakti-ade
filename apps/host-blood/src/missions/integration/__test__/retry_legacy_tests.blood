@@ -83,13 +83,13 @@ priv fn rl_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.C
 }
 
 priv fn rl_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    if !(std.sys.Fs.exists(path) ?? false) { return "".clone() }
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
     let value: Option<str> = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.scalar_opt<str>(statement, [])?
         }
-    } catch { _ => return "".clone() }
-    value ?? "".clone()
+    } catch { _ => return "" }
+    value ?? ""
 }
 
 priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {

@@ -103,7 +103,7 @@ priv fn ca_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.C
 priv fn ca_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
-        value ?? "".clone()
+        value ?? ""
     }
 }
 

@@ -58,7 +58,7 @@ priv fn ppw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
-    value ?? "".clone()
+    value ?? ""
 }
 
 priv fn ppw_envelope(method: str, path: str, body: str) -> str {

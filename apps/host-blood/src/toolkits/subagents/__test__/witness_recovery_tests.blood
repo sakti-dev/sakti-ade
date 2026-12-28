@@ -115,15 +115,6 @@ priv fn wt_state(mode: str) -> std.sync.Shared<std.sync.Mutex<WrState>> {
     })
 }
 
-priv fn wt_test_mutate(path: str, query: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.exec_script(query)?
-            true
-        }
-    } catch { _ => false }
-}
-
 priv fn wt_prove(mut state: WrState, candidate: WitnessCandidate) -> Option<WitnessProof> needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -140,7 +131,16 @@ priv fn wt_prove(mut state: WrState, candidate: WitnessCandidate) -> Option<Witn
     state.last_witness = candidate.witness.clone()
     match state.mutate_path.clone() {
         .Some(path) => {
-            if !wt_test_mutate(path, state.mutate_sql.clone()) { return .None }
+            try {
+                provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                    sql.exec_script(state.mutate_sql.clone())?
+                }
+            } catch {
+                _ => {
+                    assert false
+                    return .None
+                },
+            }
         },
         .None => {},
     }

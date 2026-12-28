@@ -114,30 +114,20 @@ priv fn maj_exec_params(
     }
 }
 
-priv fn maj_int_text(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn maj_int_text(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return -1i64 }
-    let value: i64 = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            let found: Option<i64> = sql.scalar_opt<i64>(statement, [])?
-            found ?? -1i64
-        }
-    } catch {
-        _ => -1i64,
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let found: Option<i64> = sql.scalar_opt<i64>(statement, [])?
+        found ?? -1i64
     }
-    value
 }
 
-priv fn maj_text_value(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn maj_text_value(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return .None }
-    let value: Option<str> = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            let found: Option<str> = sql.scalar_opt<str>(statement, [])?
-            found
-        }
-    } catch {
-        _ => .None,
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let found: Option<str> = sql.scalar_opt<str>(statement, [])?
+        found
     }
-    value
 }
 
 priv fn maj_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
@@ -314,8 +304,8 @@ test "merge assessment journal authorizes repair once and fences stale or confli
             false
         } catch { MergeAssessmentJournalError.InvalidRequest => true, _ => false }
         assert invalid
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 5i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 1i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 5i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 1i64
 
         // A lifecycle version at the i64 ceiling cannot advance for a new operation.
         maj_exec(path.clone(), "UPDATE lifecycle_state SET version=9223372036854775807")?
@@ -327,8 +317,8 @@ test "merge assessment journal authorizes repair once and fences stale or confli
             false
         } catch { MergeAssessmentJournalError.Stale => true, _ => false }
         assert overflow
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 9223372036854775807i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 1i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 9223372036854775807i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 1i64
         maj_exec(path.clone(), "UPDATE lifecycle_state SET version=5")?
 
         // A blocked Build and a non-conflict repair member are stale too.
@@ -350,8 +340,8 @@ test "merge assessment journal authorizes repair once and fences stale or confli
             false
         } catch { MergeAssessmentJournalError.Stale => true, _ => false }
         assert wrong_member
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 1i64
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 5i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 1i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 5i64
 
         // An uncertain earlier step blocks authorization.
         maj_exec_params(
@@ -430,35 +420,35 @@ test "merge assessment journal authorizes repair once and fences stale or confli
             MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
         ) catch { _ => assert false }
         assert fresh
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
-        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .Some("merge_active")
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 6i64
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state")? == .Some("merge_active")
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 2i64
         let operation_id = maj_text_value(
             path.clone(),
             "SELECT operation_id FROM mission_merge_operations WHERE request_id='${MAJ_REQUEST}'",
-        ) ?? assert false
+        )? ?? assert false
         assert operation_id != MAJ_OLD_OP
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("queued")
+        )? == .Some("queued")
         assert maj_int_text(
             path.clone(),
             "SELECT claimed_version FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == 6i64
+        )? == 6i64
         assert maj_text_value(
             path.clone(),
             "SELECT repair_project FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some(MAJ_PROJECT_A)
+        )? == .Some(MAJ_PROJECT_A)
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some("repairing")
+        )? == .Some("repairing")
         assert maj_text_value(
             path.clone(),
             "SELECT evidence_json FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some(maj_evidence_json())
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps") == 2i64
+        )? == .Some(maj_evidence_json())
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps")? == 2i64
 
         // Exact replay does not duplicate or advance anything.
         let replay = merge_assessment_authorize_repair(
@@ -466,9 +456,9 @@ test "merge assessment journal authorizes repair once and fences stale or confli
             MAJ_REVIEW.clone(), MAJ_PROJECT_A.clone(),
         ) catch { _ => assert false }
         assert !replay
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps") == 2i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 6i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 2i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps")? == 2i64
 
         // Reusing the request ID for another Project is an idempotency conflict.
         let conflict = try {
@@ -479,7 +469,7 @@ test "merge assessment journal authorizes repair once and fences stale or confli
             false
         } catch { MergeAssessmentJournalError.IdempotencyConflict => true, _ => false }
         assert conflict
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 2i64
     }
 }
 
@@ -498,7 +488,7 @@ test "merge assessment journal produces live and parked rows accepted by the own
         let operation_id = maj_text_value(
             path.clone(),
             "SELECT operation_id FROM mission_merge_operations WHERE request_id='${MAJ_REQUEST}'",
-        ) ?? assert false
+        )? ?? assert false
 
         let claimed = merge_assessment_claim(path.clone()) catch { _ => assert false }
         let .Some(job) = claimed else { assert false }
@@ -510,7 +500,7 @@ test "merge assessment journal produces live and parked rows accepted by the own
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("running")
+        )? == .Some("running")
         // Claiming again has no second effect.
         let again = merge_assessment_claim(path.clone()) catch { _ => assert false }
         assert again.is_none()
@@ -536,32 +526,32 @@ test "merge assessment journal produces live and parked rows accepted by the own
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("running")
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        )? == .Some("running")
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 7i64
         maj_exec(path.clone(), "UPDATE lifecycle_state SET version=6")?
 
         // Parking moves the exact live row to the parked owner contract.
         let parked_fresh = merge_assessment_park(path.clone(), operation_id.clone()) catch { _ => assert false }
         assert parked_fresh
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
-        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .None
-        assert maj_text_value(path.clone(), "SELECT phase FROM lifecycle_state") == .Some("in_review")
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 7i64
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state")? == .None
+        assert maj_text_value(path.clone(), "SELECT phase FROM lifecycle_state")? == .Some("in_review")
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("awaiting_approval")
+        )? == .Some("awaiting_approval")
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some("aborted")
+        )? == .Some("aborted")
         assert maj_text_value(
             path.clone(),
             "SELECT error_code FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some("assessment_parked")
+        )? == .Some("assessment_parked")
         assert maj_text_value(
             path.clone(),
             "SELECT evidence_json FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some(maj_evidence_json())
+        )? == .Some(maj_evidence_json())
 
         let live_after = maj_owner_input(operation_id.clone(), false) catch { _ => assert false }
         assert live_after.is_none()
@@ -576,9 +566,9 @@ test "merge assessment journal produces live and parked rows accepted by the own
         // Replaying park leaves the parked version and rows untouched.
         let replay = merge_assessment_park(path.clone(), operation_id.clone()) catch { _ => assert false }
         assert !replay
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps") == 2i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 7i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 2i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_steps")? == 2i64
 
         // A later approval version makes the parked authority stale for the owner.
         maj_exec(path.clone(), "UPDATE lifecycle_state SET version=8")?
@@ -628,16 +618,16 @@ test "Merge repair settles one accepted or unproven result under its original gr
                 _ => false,
             }
             assert stale
-            assert maj_text_value(path, "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}'") == .Some("repairing")
+            assert maj_text_value(path, "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}'")? == .Some("repairing")
             maj_exec(path, "UPDATE lifecycle_state SET version=6")?
             finish_merge_repair(path, job, snapshot, outcome)?
-            assert maj_int_text(path, "SELECT version FROM lifecycle_state") == 7i64
-            assert maj_text_value(path, "SELECT candidate FROM mission_merge_steps WHERE operation_id='${job.operation_id}'") == .Some(MAJ_MISSION_A)
-            assert maj_text_value(path, "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}'") ==
+            assert maj_int_text(path, "SELECT version FROM lifecycle_state")? == 7i64
+            assert maj_text_value(path, "SELECT candidate FROM mission_merge_steps WHERE operation_id='${job.operation_id}'")? == .Some(MAJ_MISSION_A)
+            assert maj_text_value(path, "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}'")? ==
                 .Some(if accepted { "accepted" } else { "failed" })
-            assert maj_text_value(path, "SELECT phase FROM lifecycle_state") == .Some(if accepted { "in_review" } else { "build" })
-            assert maj_text_value(path, "SELECT review_id FROM lifecycle_state") == (if accepted { .Some(MAJ_REVIEW) } else { .None })
-            assert maj_text_value(path, "SELECT blocker FROM lifecycle_state") == .None
+            assert maj_text_value(path, "SELECT phase FROM lifecycle_state")? == .Some(if accepted { "in_review" } else { "build" })
+            assert maj_text_value(path, "SELECT review_id FROM lifecycle_state")? == (if accepted { .Some(MAJ_REVIEW) } else { .None })
+            assert maj_text_value(path, "SELECT blocker FROM lifecycle_state")? == .None
         }
     }
 }
@@ -656,13 +646,13 @@ test "merge assessment journal startup park fences recovering claims and replay"
         let operation_id = maj_text_value(
             path.clone(),
             "SELECT operation_id FROM mission_merge_operations WHERE request_id='${MAJ_REQUEST}'",
-        ) ?? assert false
+        )? ?? assert false
         let first_park = merge_assessment_startup_park(path.clone()) catch { _ => -1i64 }
         assert first_park == 1i64
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("recovering")
+        )? == .Some("recovering")
         let second_park = merge_assessment_startup_park(path.clone()) catch { _ => -1i64 }
         assert second_park == 0i64
 
@@ -674,35 +664,35 @@ test "merge assessment journal startup park fences recovering claims and replay"
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("recovering")
+        )? == .Some("recovering")
         // A recovering operation keeps its state and may be re-observed; no
         // second row or version advance appears.
         let again = merge_assessment_claim(path.clone()) catch { _ => assert false }
         let .Some(retry) = again else { assert false }
         assert retry.operation_id == operation_id
         assert retry.recovering
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 6i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 2i64
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${operation_id}'",
-        ) == .Some("recovering")
+        )? == .Some("recovering")
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some("repairing")
+        )? == .Some("repairing")
         reconcile_interrupted_merge_repairs(path.clone()) catch { _ => assert false }
         assert maj_text_value(path.clone(),
             "SELECT error_code FROM mission_merge_steps WHERE operation_id='${operation_id}' AND state='uncertain'",
-        ) == .Some("repair_interrupted")
+        )? == .Some("repair_interrupted")
         assert maj_text_value(path.clone(),
             "SELECT reason FROM mission_merge_operations WHERE operation_id='${operation_id}' AND state='needs_attention'",
-        ) == .Some("merge_uncertain")
-        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .Some("merge_uncertain")
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
+        )? == .Some("merge_uncertain")
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state")? == .Some("merge_uncertain")
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 7i64
         reconcile_interrupted_merge_repairs(path.clone()) catch { _ => assert false }
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 7i64
-        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations") == 2i64
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 7i64
+        assert maj_int_text(path.clone(), "SELECT count(*) FROM mission_merge_operations")? == 2i64
     }
 }
 
@@ -728,20 +718,20 @@ test "merge assessment journal park rolls back a late transition failure" {
             false
         } catch { _ => true }
         assert failed
-        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state") == 6i64
-        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state") == .Some("merge_active")
+        assert maj_int_text(path.clone(), "SELECT version FROM lifecycle_state")? == 6i64
+        assert maj_text_value(path.clone(), "SELECT blocker FROM lifecycle_state")? == .Some("merge_active")
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_operations WHERE operation_id='${job.operation_id}'",
-        ) == .Some("running")
+        )? == .Some("running")
         assert maj_text_value(
             path.clone(),
             "SELECT state FROM mission_merge_steps WHERE operation_id='${job.operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .Some("repairing")
+        )? == .Some("repairing")
         assert maj_text_value(
             path.clone(),
             "SELECT error_code FROM mission_merge_steps WHERE operation_id='${job.operation_id}' AND project_id='${MAJ_PROJECT_A}'",
-        ) == .None
+        )? == .None
     }
 }
 

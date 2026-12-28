@@ -126,13 +126,16 @@ priv layer ArMutatingVerifier(path: str, query: str): AssessmentRecoveryVerifier
     std.sys.Fs, std.sys.Clock,
 } {
     fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
-        let opened = try {
+        try {
             provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
-                let _ = sql.exec_script(query.clone()) catch { _ => () }
-                true
+                sql.exec_script(query)?
             }
-        } catch { _ => return .None }
-        let _ = opened
+        } catch {
+            _ => {
+                assert false
+                return .None
+            },
+        }
         let .Some(witness) = candidate.witness_json.clone() else { return .None }
         .Some(AssessmentWitnessProof {
             witness_json: witness,
