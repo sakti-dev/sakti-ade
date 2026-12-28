@@ -293,82 +293,84 @@ priv fn dirty_draft_pristine(git: GitTool, root: str) -> bool needs { std.sys.Pr
 
 priv fn save_dirty_proposal(
     path: str, scope: host_blood.toolkits.codemode.RunScope, witnessed: ManagedDraft, proposal: DirtyCommitProposal,
-) -> () needs { std.sys.Fs } fails { Error } {
-    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let session = by_mission(mut tx, scope.mission_id.clone())?
-        let _ = last_running(session, scope.attempt_id.clone())?
-        let draft = read_managed_draft(mut tx, scope.mission_id.clone())? ?? fail Error.CheckoutUnavailable
-        if session.pending_proposal_id.is_some() || draft.dirty_proposal.is_some() || !same_draft(draft, witnessed) {
-            fail Error.StaleProposal
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let session = by_mission(tx, scope.mission_id.clone())?
+                let _ = last_running(session, scope.attempt_id.clone())?
+                let draft = read_managed_draft(tx, scope.mission_id.clone())? ?? fail Error.CheckoutUnavailable
+                if session.pending_proposal_id.is_some() || draft.dirty_proposal.is_some() || !same_draft(draft, witnessed) {
+                    fail Error.StaleProposal
+                }
+                check_dirty_registration(tx, session, draft)?
+                draft.dirty_proposal = .Some(proposal.clone())
+                save_dirty_draft(tx, draft)?
+            })?
         }
-        check_dirty_registration(mut tx, session, draft)?
-        draft.dirty_proposal = .Some(proposal.clone())
-        save_dirty_draft(mut tx, draft)?
-    }) catch {
+    } catch {
         Error.StaleAttempt => fail .StaleAttempt,
         Error.StaleProposal => fail .StaleProposal,
         Error.CheckoutUnavailable => fail .CheckoutUnavailable,
         _ => fail .StoreUnavailable,
     }
+    result
 }
 
-priv fn check_dirty_registration(mut tx: bsqlite.Database, session: Session, draft: ManagedDraft) -> () needs {
-    std.sys.Fs,
-} fails { bsqlite.Error, Error } {
-    let rows = tx.query_params(
-        "SELECT 1 FROM projects WHERE project_id=? AND root_path=? AND common_dir=?",
-        [bsqlite.OwnedVal.text(session.project_id), bsqlite.OwnedVal.text(draft.checkout.root_path),
-         bsqlite.OwnedVal.text(draft.checkout.common_dir)],
+priv fn check_dirty_registration(tx: sql.Tx, session: Session, draft: ManagedDraft) -> () needs { sql.Db } fails { sql.Error, Error } {
+    let registered = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM projects WHERE project_id=${session.project_id.clone()} AND root_path=${draft.checkout.root_path.clone()} AND common_dir=${draft.checkout.common_dir.clone()}",
     )?
-    if rows.is_empty() { fail Error.CheckoutUnavailable }
+    if registered is .None { fail Error.CheckoutUnavailable }
 }
 
-priv fn save_dirty_draft(mut tx: bsqlite.Database, draft: ManagedDraft) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = tx.exec_params("UPDATE blood_onboarding_managed SET draft_json=? WHERE mission_id=?", [
-        bsqlite.OwnedVal.text(std.json.encode(draft)), bsqlite.OwnedVal.text(draft.mission_id),
-    ])?
+priv fn save_dirty_draft(tx: sql.Tx, draft: ManagedDraft) -> () needs { sql.Db } fails { sql.Error } {
+    let encoded = std.json.encode(draft)
+    let _ = tx.exec(sql"UPDATE blood_onboarding_managed SET draft_json=${encoded} WHERE mission_id=${draft.mission_id.clone()}")?
 }
 
 /// Only a completed ACP proposal in a discussing Mission can be confirmed or
 /// rejected. An already authorized OID remains recoverable after restart.
 priv fn dirty_decision_draft(
-    mut tx: bsqlite.Database, mission: str, proposal_id: str,
-) -> ManagedDraft needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let session = by_mission(mut tx, mission)?
-    let draft = read_managed_draft(mut tx, mission)? ?? fail Error.StaleProposal
-    check_dirty_registration(mut tx, session, draft)?
+    tx: sql.Tx, mission: str, proposal_id: str,
+) -> ManagedDraft needs { sql.Db } fails { sql.Error, Error } {
+    let session = by_mission(tx, mission.clone())?
+    let draft = read_managed_draft(tx, mission.clone())? ?? fail Error.StaleProposal
+    check_dirty_registration(tx, session, draft)?
     if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return draft }
     let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
     if proposal.id != proposal_id || session.pending_proposal_id.is_some()
         || session.turns.is_empty() || session.turns[session.turns.len() - 1u64].status == .Running {
         fail Error.StaleProposal
     }
-    let rows = tx.query_params(
-        "SELECT 1 FROM blood_onboarding_managed WHERE mission_id=? AND phase='discussing'",
-        [bsqlite.OwnedVal.text(mission)],
+    let discussing = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_onboarding_managed WHERE mission_id=${mission.clone()} AND phase='discussing'",
     )?
-    if rows.is_empty() { fail Error.StaleProposal }
+    if discussing is .None { fail Error.StaleProposal }
     draft
 }
 
 /// Reject the exact proposal while the checkout is still untouched.
-pub fn reject_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs { std.sys.Fs } fails { Error } {
-    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let draft = dirty_decision_draft(mut tx, mission, proposal_id)?
-        let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
-        if proposal.id != proposal_id || proposal.authorized_oid.is_some() { fail Error.StaleProposal }
-        draft.dirty_proposal = .None
-        draft.dirty_notice = .Some("Existing checkout changes were left untouched.")
-        save_dirty_draft(mut tx, draft)?
-    }) catch {
+pub fn reject_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let draft = dirty_decision_draft(tx, mission.clone(), proposal_id.clone())?
+                let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+                if proposal.id != proposal_id || proposal.authorized_oid.is_some() { fail Error.StaleProposal }
+                draft.dirty_proposal = .None
+                draft.dirty_notice = .Some("Existing checkout changes were left untouched.".clone())
+                save_dirty_draft(tx, draft)?
+            })?
+        }
+    } catch {
         Error.StaleProposal => fail .StaleProposal,
         Error.CheckoutUnavailable => fail .CheckoutUnavailable,
         _ => fail .StoreUnavailable,
     }
+    result
 }
 
 /// Confirm through two transactions. The first records one candidate before
@@ -382,50 +384,51 @@ pub fn confirm_dirty_commit(path: str, mission: str, proposal_id: str) -> () nee
     let git = git_tool() ?? fail .CheckoutUnavailable
     let directory = draft_directory() ?? fail .CheckoutUnavailable
     let draft_root = std.path.join(directory, mission)
-    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    let applied = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let draft = dirty_decision_draft(mut tx, mission, proposal_id)?
-        if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return true }
-        let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
-        if proposal.authorized_oid.is_none() {
-            let _ = draft_at(git, draft.checkout, draft_root, draft.base_oid) ?? fail Error.StaleProposal
-            if !dirty_draft_pristine(git, draft_root) { fail Error.StaleProposal }
-            let target = dirty_candidate(git, draft.checkout, proposal.changes.token, proposal.message)
-                ?? fail Error.StaleProposal
-            proposal.authorized_oid = .Some(target)
-            draft.dirty_proposal = .Some(proposal)
-            save_dirty_draft(mut tx, draft)?
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let repinned = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let applied = sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let draft = dirty_decision_draft(tx, mission.clone(), proposal_id.clone())?
+                if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return true }
+                let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+                if proposal.authorized_oid.is_none() {
+                    let _ = draft_at(git, draft.checkout, draft_root.clone(), draft.base_oid.clone()) ?? fail Error.StaleProposal
+                    if !dirty_draft_pristine(git, draft_root.clone()) { fail Error.StaleProposal }
+                    let target = dirty_candidate(git, draft.checkout, proposal.changes.token.clone(), proposal.message.clone())
+                        ?? fail Error.StaleProposal
+                    proposal.authorized_oid = .Some(target)
+                    draft.dirty_proposal = .Some(proposal)
+                    save_dirty_draft(tx, draft)?
+                }
+                false
+            })?
+            if applied {
+                true
+            } else {
+                sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    let draft = dirty_decision_draft(tx, mission.clone(), proposal_id.clone())?
+                    if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return true }
+                    let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
+                    let target = proposal.authorized_oid ?? fail Error.StaleProposal
+                    publish_dirty_commit(git, draft.checkout, draft_root.clone(), proposal.changes.token.clone(), target.clone())
+                        ?? fail Error.StaleProposal
+                    let updated = try repin_dirty_draft(git, draft.checkout, draft_root.clone(), target.clone())
+                    if updated.is_err() {
+                        draft.dirty_notice = .Some("Your confirmed main-checkout commit succeeded. Resolve edits in the isolated draft before retrying confirmation.")
+                        save_dirty_draft(tx, draft)?
+                        return false
+                    }
+                    draft.checkout.head_oid = target.clone()
+                    draft.base_oid = target.clone()
+                    draft.confirmed_dirty_id = .Some(proposal_id.clone())
+                    draft.dirty_notice = .Some("Committed the confirmed existing changes: ${proposal.message}")
+                    draft.dirty_proposal = .None
+                    save_dirty_draft(tx, draft)?
+                    true
+                })?
+            }
         }
-        false
-    }) catch {
-        Error.StaleProposal => fail .StaleProposal,
-        Error.CheckoutUnavailable => fail .CheckoutUnavailable,
-        _ => fail .StoreUnavailable,
-    }
-    if applied { return }
-    let repinned = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let draft = dirty_decision_draft(mut tx, mission, proposal_id)?
-        if draft.confirmed_dirty_id == .Some(proposal_id.clone()) { return true }
-        let proposal = draft.dirty_proposal ?? fail Error.StaleProposal
-        let target = proposal.authorized_oid ?? fail Error.StaleProposal
-        publish_dirty_commit(git, draft.checkout, draft_root, proposal.changes.token, target)
-            ?? fail Error.StaleProposal
-        let updated = try repin_dirty_draft(git, draft.checkout, draft_root, target)
-        if updated.is_err() {
-            draft.dirty_notice = .Some("Your confirmed main-checkout commit succeeded. Resolve edits in the isolated draft before retrying confirmation.")
-            save_dirty_draft(mut tx, draft)?
-            return false
-        }
-        draft.checkout.head_oid = target.clone()
-        draft.base_oid = target.clone()
-        draft.confirmed_dirty_id = .Some(proposal_id.clone())
-        draft.dirty_notice = .Some("Committed the confirmed existing changes: ${proposal.message}")
-        draft.dirty_proposal = .None
-        save_dirty_draft(mut tx, draft)?
-        true
-    }) catch {
+    } catch {
         Error.StaleProposal => fail .StaleProposal,
         Error.CheckoutUnavailable => fail .CheckoutUnavailable,
         _ => fail .StoreUnavailable,

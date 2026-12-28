@@ -68,6 +68,42 @@ priv struct LegacyRef {
     pub name: str,
 }
 
+@derive(sql.Row)
+priv struct WorkflowCatalogRow {
+    pub skill_id: str,
+    pub revision: i64,
+    pub enabled: i64,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct WorkflowItemRow {
+    pub position: i64,
+    pub skill_id: str,
+    pub revision: i64,
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct WorkflowDocumentRow {
+    pub document: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct WorkflowVersionRow {
+    pub name: str,
+    pub markdown: str,
+}
+
+@derive(sql.Row)
+priv struct WorkflowPinDbRow {
+    pub project_id: str,
+    pub role: str,
+    pub skill_id: str,
+    pub revision: i64,
+    pub name: str,
+}
+
 priv fn workflow_uuid(value: str) -> Option<str> {
     if value.len() != 36 {
         return .None
@@ -201,6 +237,45 @@ priv fn workflow_catalog(mut db: bsqlite.Database) -> Vec<CatalogSkill> needs { 
             revision: revision_value.to_u64(),
             enabled: enabled_value != 0,
             name: name,
+        })
+    }
+    items
+}
+
+priv fn workflow_table_exists_db(name: str) -> bool needs { sql.Db } fails { SkillError } {
+    let count = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+            [sql.text(name)],
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    count != 0i64
+}
+
+priv fn workflow_catalog_db() -> Vec<CatalogSkill> needs { sql.Db } fails { SkillError } {
+    let rows = try {
+        sql.query_as<WorkflowCatalogRow>(
+            "SELECT r.skill_id, r.revision, r.enabled, v.name
+             FROM blood_skill_registry r
+             JOIN blood_skill_versions v ON v.skill_id=r.skill_id AND v.revision=r.revision
+             ORDER BY v.name, r.skill_id",
+            [],
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    let items: Vec<CatalogSkill> = []
+    for row in rows.view_of() {
+        if row.revision < 1i64 {
+            fail .Unavailable
+        }
+        items.push(CatalogSkill {
+            skill_id: row.skill_id.clone(),
+            revision: row.revision.to_u64(),
+            enabled: row.enabled != 0i64,
+            name: row.name.clone(),
         })
     }
     items
@@ -345,42 +420,37 @@ priv fn wdb_same_key(mut tx: bsqlite.Database, project: str, approval_key: str) 
 }
 
 priv fn workflow_items_db(
-    mut db: bsqlite.Database,
     project: str,
     role_index: u64,
-) -> Vec<ProjectSkillPin> needs { std.sys.Fs } fails { SkillError } {
+) -> Vec<ProjectSkillPin> needs { sql.Db } fails { SkillError } {
     let role_key = workflow_role_key(role_index) ?? fail .InvalidRequest
     let role = workflow_role_for_index(role_index) ?? fail .InvalidRequest
     let rows = try {
-        db.query_params(
+        sql.query_as<WorkflowItemRow>(
             "SELECT position,skill_id,revision,name
              FROM blood_project_workflow_items
              WHERE project_id=? AND role=?
              ORDER BY position",
-            [bsqlite.OwnedVal.text(project.clone()), bsqlite.OwnedVal.text(role_key)],
+            [sql.text(project), sql.text(role_key)],
         )?
     } catch {
         _ => fail .Unavailable,
     }
     let pins: Vec<ProjectSkillPin> = []
-    for index in 0..rows.len() {
-        let position_value = workflow_cell_i64(rows, index, 0) ?? fail .Unavailable
-        if position_value < 0 {
+    for row in rows.view_of() {
+        if row.position < 0i64 {
             fail .Unavailable
         }
-        let skill_id = workflow_cell_text(rows, index, 1) ?? fail .Unavailable
-        let revision_value = workflow_cell_i64(rows, index, 2) ?? fail .Unavailable
-        if revision_value < 1 {
+        if row.revision < 1i64 {
             fail .Unavailable
         }
-        let name = workflow_cell_text(rows, index, 3) ?? fail .Unavailable
         pins.push(ProjectSkillPin {
             project_id: project.clone(),
             role: role.clone(),
-            position: position_value.to_u64(),
-            skill_id: skill_id,
-            revision: revision_value.to_u64(),
-            name: name,
+            position: row.position.to_u64(),
+            skill_id: row.skill_id.clone(),
+            revision: row.revision.to_u64(),
+            name: row.name.clone(),
         })
     }
     pins
@@ -468,97 +538,97 @@ priv fn workflow_catalog_by_id(catalog: Vec<CatalogSkill>, skill_id: str) -> Opt
 /// Rust had no revision field, so the adopted binding freezes the current
 /// enabled head version of each stable skill ID. A missing or unversioned ID is
 /// an explicit failure instead of silently approving a replacement.
-priv fn workflow_materialize_legacy(path: str, project: str) -> bool needs { std.sys.Fs } fails { SkillError } {
-    let rdb = workflow_open(path, false)?
-    defer bsqlite.Database.close(move rdb)
-    if !workflow_table_exists(mut rdb, "project_onboarding")? {
-        return false
+priv fn workflow_materialize_legacy(path: str, project: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail .Unavailable
     }
-    let docs = try {
-        rdb.query_params(
-            "SELECT document FROM project_onboarding WHERE project_id=?",
-            [bsqlite.OwnedVal.text(project.clone())],
-        )?
+    let resolved = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            if !workflow_table_exists_db("project_onboarding")? {
+                return false
+            }
+            let queried = try {
+                sql.query_opt<WorkflowDocumentRow>(
+                    "SELECT document FROM project_onboarding WHERE project_id=?",
+                    [sql.text(project)],
+                )?
+            } catch {
+                _ => fail .Unavailable,
+            }
+            let .Some(row) = queried else { return false }
+            let .Some(document) = row.document else { return false }
+            let groups = match workflow_parse_legacy_document(document) {
+                .Some(value) => value,
+                .None => fail .Unavailable,
+            }
+            let catalog = workflow_catalog_db()?
+
+            let resolved: Vec<ResolvedSkill> = []
+            for role_index in 0..4u64 {
+                let role = workflow_role_key(role_index) ?? fail .InvalidRequest
+                let group = groups[role_index]
+                if group.len() > 4u64 {
+                    fail .InvalidRequest
+                }
+                let seen: Vec<str> = []
+                let position: u64 = 0u64
+                for ref in group.view_of() {
+                    let skill_id = workflow_uuid(ref.id.clone()) ?? local_skill_uuid(ref.id.clone())
+                    if seen.contains(skill_id.clone()) {
+                        fail .InvalidRequest
+                    }
+                    let _ = seen.push(skill_id.clone())
+                    let .Some(item) = workflow_catalog_by_id(catalog.clone(), skill_id.clone()) else {
+                        fail .UnknownSkill
+                    }
+                    if !item.enabled || item.revision < 1u64 {
+                        fail .StaleRevision
+                    }
+                    resolved.push(ResolvedSkill {
+                        role: role.clone(),
+                        position: position,
+                        skill_id: skill_id,
+                        revision: item.revision,
+                        name: item.name,
+                    })
+                    position += 1u64
+                }
+            }
+            resolved
+        }
     } catch {
+        SkillError.InvalidRequest => fail .InvalidRequest,
+        SkillError.UnknownSkill => fail .UnknownSkill,
+        SkillError.RequestIdConflict => fail .RequestIdConflict,
+        SkillError.StaleRevision => fail .StaleRevision,
+        SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
+        SkillError.Unavailable => fail .Unavailable,
         _ => fail .Unavailable,
     }
-    if docs.is_empty() {
-        return false
-    }
-    let .Some(document) = workflow_cell_text(docs, 0, 0) else { return false }
-    let groups = match workflow_parse_legacy_document(document) {
-        .Some(value) => value,
-        .None => fail .Unavailable,
-    }
-    let catalog = workflow_catalog(mut rdb) catch {
-        error => fail error,
-    }
 
-    let resolved: Vec<ResolvedSkill> = []
-    for role_index in 0..4u64 {
-        let role = workflow_role_key(role_index) ?? fail .InvalidRequest
-        let group = groups[role_index]
-        if group.len() > 4u64 {
-            fail .InvalidRequest
-        }
-        let seen: Vec<str> = []
-        let position: u64 = 0u64
-        for ref in group.view_of() {
-            let skill_id = workflow_uuid(ref.id.clone()) ?? local_skill_uuid(ref.id.clone())
-            if seen.contains(skill_id.clone()) {
-                fail .InvalidRequest
-            }
-            let _ = seen.push(skill_id.clone())
-            let .Some(item) = workflow_catalog_by_id(catalog.clone(), skill_id.clone()) else {
-                fail .UnknownSkill
-            }
-            if !item.enabled || item.revision < 1u64 {
-                fail .StaleRevision
-            }
-            resolved.push(ResolvedSkill {
-                role: role.clone(),
-                position: position,
-                skill_id: skill_id,
-                revision: item.revision,
-                name: item.name,
-            })
-            position += 1u64
-        }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail .Unavailable
     }
-
-    let wdb = workflow_open(path, true)?
-    defer bsqlite.Database.close(move wdb)
-    try {
-        wdb.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-            let rows = tx.query_params(
-                "SELECT 1 FROM blood_project_workflow_approvals WHERE project_id=?",
-                [bsqlite.OwnedVal.text(project.clone())],
-            )?
-            if !rows.is_empty() {
-                return ()
-            }
-            let key = "legacy:${project}"
-            let _ = tx.exec_params(
-                "INSERT INTO blood_project_workflow_approvals(project_id,approval_key,legacy) VALUES(?,?,1)",
-                [bsqlite.OwnedVal.text(project.clone()), bsqlite.OwnedVal.text(key)],
-            )?
-            for item in resolved.view_of() {
-                let _ = tx.exec_params(
-                    "INSERT INTO blood_project_workflow_items(
-                        project_id,role,position,skill_id,revision,name)
-                     VALUES(?,?,?,?,?,?)",
-                    [
-                        bsqlite.OwnedVal.text(project.clone()),
-                        bsqlite.OwnedVal.text(item.role.clone()),
-                        bsqlite.OwnedVal.Int(item.position.to_i64()),
-                        bsqlite.OwnedVal.text(item.skill_id.clone()),
-                        bsqlite.OwnedVal.Int(item.revision.to_i64()),
-                        bsqlite.OwnedVal.text(item.name.clone()),
-                    ],
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let existing = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_project_workflow_approvals WHERE project_id=${project.clone()}",
                 )?
-            }
-            ()
-        })?
+                if existing is .Some(_) {
+                    return ()
+                }
+                let key = "legacy:${project}"
+                let _ = tx.exec(sql"INSERT INTO blood_project_workflow_approvals(project_id,approval_key,legacy)
+                    VALUES(${project.clone()},${key.clone()},1)")?
+                for item in resolved.view_of() {
+                    let _ = tx.exec(sql"INSERT INTO blood_project_workflow_items(
+                            project_id,role,position,skill_id,revision,name)
+                         VALUES(${project.clone()},${item.role.clone()},${item.position.to_i64()},${item.skill_id.clone()},${item.revision.to_i64()},${item.name.clone()})")?
+                }
+            })?
+        }
     } catch {
         _ => fail .Unavailable,
     }
@@ -573,29 +643,42 @@ pub fn approved_pins(
     path: str,
     project_id: str,
     role: host_blood.toolkits.codemode.ToolkitRole,
-) -> Vec<ProjectSkillPin> needs { std.sys.Fs } fails { SkillError } {
-    let .Some(project) = workflow_uuid(project_id) else { fail .InvalidRequest }
-    let role_index = workflow_role_index(role)
-    let rdb = workflow_open(path, false)?
-    defer bsqlite.Database.close(move rdb)
-    if !workflow_table_exists(mut rdb, "blood_project_workflow_items")? {
-        fail .Unavailable
-    }
-    let approvals = try {
-        rdb.query_params(
-            "SELECT 1 FROM blood_project_workflow_approvals WHERE project_id=?",
-            [bsqlite.OwnedVal.text(project.clone())],
-        )?
-    } catch {
-        _ => fail .Unavailable,
-    }
-    if approvals.is_empty() {
-        let adopted = workflow_materialize_legacy(path, project.clone())?
-        if !adopted {
-            return []
+) -> Vec<ProjectSkillPin> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+        let .Some(project) = workflow_uuid(project_id) else { fail .InvalidRequest }
+        let role_index = workflow_role_index(role)
+        if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+        let needs_adopt = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                if !workflow_table_exists_db("blood_project_workflow_items")? {
+                    fail .Unavailable
+                }
+                let approvals = try {
+                    sql.scalar_opt<i64>(
+                        "SELECT 1 FROM blood_project_workflow_approvals WHERE project_id=?",
+                        [sql.text(project)],
+                    )?
+                } catch {
+                    _ => fail .Unavailable,
+                }
+                approvals is .None
+            }
+        } catch {
+            _ => fail .Unavailable,
         }
-    }
-    workflow_items_db(mut rdb, project, role_index)?
+        if needs_adopt {
+            let adopted = workflow_materialize_legacy(path, project.clone())?
+            if !adopted {
+                return []
+            }
+        }
+        let pins = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                workflow_items_db(project, role_index)?
+            }
+        } catch {
+            _ => fail .Unavailable,
+        }
+        pins
 }
 
 /// Collect exact-revision required instructions for each Project independently.
@@ -606,50 +689,51 @@ pub fn required_instructions(
     path: str,
     role: host_blood.toolkits.codemode.ToolkitRole,
     projects: Vec<str>,
-) -> Vec<RequiredSkillInstruction> needs { std.sys.Fs } fails { SkillError } {
-    let records: Vec<RequiredSkillInstruction> = []
-    for project_raw in projects.view_of() {
-        let .Some(project) = workflow_uuid(project_raw.clone()) else { fail .InvalidRequest }
-        let pins = approved_pins(path, project.clone(), role)?
-        for pin in pins.view_of() {
-            let db = workflow_open(path, false)?
-            let rows = try {
-                db.query_params(
-                    "SELECT name, markdown FROM blood_skill_versions WHERE skill_id=? AND revision=?",
-                    [
-                        bsqlite.OwnedVal.text(pin.skill_id.clone()),
-                        bsqlite.OwnedVal.Int(pin.revision.to_i64()),
-                    ],
-                )?
-            } catch {
-                _ => {
-                    bsqlite.Database.close(move db)
-                    fail .Unavailable
-                },
+) -> Vec<RequiredSkillInstruction> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+        let records: Vec<RequiredSkillInstruction> = []
+        for project_raw in projects.view_of() {
+            let .Some(project) = workflow_uuid(project_raw.clone()) else { fail .InvalidRequest }
+            let pins = approved_pins(path, project.clone(), role)?
+            for pin in pins.view_of() {
+                if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+                let loaded = try {
+                    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                        let queried = try {
+                            sql.query_opt<WorkflowVersionRow>(
+                                "SELECT name, markdown FROM blood_skill_versions WHERE skill_id=? AND revision=?",
+                                [
+                                    sql.text(pin.skill_id.clone()),
+                                    sql.int(pin.revision.to_i64()),
+                                ],
+                            )?
+                        } catch {
+                            _ => fail .Unavailable,
+                        }
+                        let .Some(row) = queried else { fail .StaleRevision }
+                        row
+                    }
+                } catch {
+                    SkillError.StaleRevision => fail .StaleRevision,
+                    SkillError.Unavailable => fail .Unavailable,
+                    _ => fail .Unavailable,
+                }
+                records.push(RequiredSkillInstruction {
+                    project_id: pin.project_id.clone(),
+                    role: role,
+                    skill_id: pin.skill_id.clone(),
+                    revision: pin.revision,
+                    name: loaded.name,
+                    instructions: loaded.markdown,
+                })
             }
-            bsqlite.Database.close(move db)
-            if rows.is_empty() {
-                fail .StaleRevision
-            }
-            let name = workflow_cell_text(rows, 0, 0) ?? fail .Unavailable
-            let markdown = workflow_cell_text(rows, 0, 1) ?? fail .Unavailable
-            records.push(RequiredSkillInstruction {
-                project_id: pin.project_id.clone(),
-                role: role,
-                skill_id: pin.skill_id.clone(),
-                revision: pin.revision,
-                name: name,
-                instructions: markdown,
-            })
         }
-    }
-    records
+        records
 }
 
 /// Add approved instructions without truncating a required document.
 pub fn required_prompt(
     path: str, role: host_blood.toolkits.codemode.ToolkitRole, projects: Vec<str>,
-) -> str needs { std.sys.Fs } fails { SkillError } {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
     let records = required_instructions(path, role, projects)?
     if records.is_empty() { return "" }
     let context = "\n\nApproved Project workflow instructions (JSON records):\n"
@@ -670,10 +754,16 @@ priv struct WorkflowPinRow {
     pub name: str,
 }
 
-priv fn workflow_items_ready(path: str) -> bool needs { std.sys.Fs } fails { SkillError } {
-    let db = workflow_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    workflow_table_exists(mut db, "blood_project_workflow_items")?
+priv fn workflow_items_ready(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let ready = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            workflow_table_exists_db("blood_project_workflow_items")?
+        }
+    } catch {
+        _ => fail .Unavailable,
+    }
+    ready
 }
 
 priv fn workflow_bound_projects(projects: Vec<str>) -> Vec<str> fails { SkillError } {
@@ -687,32 +777,29 @@ priv fn workflow_bound_projects(projects: Vec<str>) -> Vec<str> fails { SkillErr
     out
 }
 
-priv fn workflow_pin_rows(path: str) -> Vec<WorkflowPinRow> needs { std.sys.Fs } fails { SkillError } {
-    let db = workflow_open(path, false)?
-    defer bsqlite.Database.close(move db)
+priv fn workflow_pin_rows(path: str) -> Vec<WorkflowPinRow> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let rows = try {
-        db.query(
-            "SELECT project_id,role,skill_id,revision,name
-             FROM blood_project_workflow_items
-             ORDER BY project_id,role,position",
-        )?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<WorkflowPinDbRow>(
+                "SELECT project_id,role,skill_id,revision,name
+                 FROM blood_project_workflow_items
+                 ORDER BY project_id,role,position",
+                [],
+            )?
+        }
     } catch {
         _ => fail .Unavailable,
     }
     let out: Vec<WorkflowPinRow> = []
-    for index in 0..rows.len() {
-        let project_id = workflow_cell_text(rows, index, 0) ?? fail .Unavailable
-        let role = workflow_cell_text(rows, index, 1) ?? fail .Unavailable
-        let skill_id = workflow_cell_text(rows, index, 2) ?? fail .Unavailable
-        let revision_value = workflow_cell_i64(rows, index, 3) ?? fail .Unavailable
-        if revision_value < 1i64 { fail .Unavailable }
-        let name = workflow_cell_text(rows, index, 4) ?? fail .Unavailable
+    for row in rows.view_of() {
+        if row.revision < 1i64 { fail .Unavailable }
         out.push(WorkflowPinRow {
-            project_id: project_id,
-            role: role,
-            skill_id: skill_id,
-            revision: revision_value.to_u64(),
-            name: name,
+            project_id: row.project_id.clone(),
+            role: row.role.clone(),
+            skill_id: row.skill_id.clone(),
+            revision: row.revision.to_u64(),
+            name: row.name.clone(),
         })
     }
     out

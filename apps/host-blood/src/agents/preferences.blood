@@ -148,18 +148,47 @@ priv fn preferences_supports_custom(agent_id: str) -> bool {
 
 // --- SQLite plumbing ---------------------------------------------------------
 
-priv fn preferences_open(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .StoreUnavailable,
-    }
-    if !exists {
-        fail .StoreUnavailable
-    }
-    let opened = host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .StoreUnavailable,
-    }
-    opened
+@derive(sql.Row)
+priv struct PreferencesReceiptRow {
+    pub action: str,
+    pub payload: str,
+}
+
+@derive(sql.Row)
+priv struct PreferencesRevisionRow {
+    pub revision: i64,
+}
+
+@derive(sql.Row)
+priv struct PreferencesDefaultsRow {
+    pub default_selection: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct PreferencesSelectionRow {
+    pub selection_json: str,
+}
+
+@derive(sql.Row)
+priv struct PreferencesRankingRow {
+    pub agent_id: str,
+    pub pinned: i64,
+    pub explicit_selections: i64,
+}
+
+@derive(sql.Row)
+priv struct PreferencesDisabledRow {
+    pub agent_id: str,
+}
+
+@derive(sql.Row)
+priv struct PreferencesDocumentRow {
+    pub document: str,
+}
+
+@derive(sql.Row)
+priv struct PreferencesConfigurationRow {
+    pub configuration: str,
 }
 
 priv fn preferences_require_existing(path: str) needs { std.sys.Fs } fails { ConfigError } {
@@ -172,29 +201,19 @@ priv fn preferences_require_existing(path: str) needs { std.sys.Fs } fails { Con
     }
 }
 
-priv fn preferences_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { ConfigError } {
-    let cell = rows.cell(index, column) ?? fail .StoreUnavailable
-    let value = cell.as_str() ?? fail .StoreUnavailable
-    value.clone()
-}
-
-priv fn preferences_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
-    let cell = rows.cell(index, column) ?? return .None
-    let value = cell.as_str() ?? return .None
-    .Some(value.clone())
-}
-
-priv fn preferences_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
+priv fn preferences_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
     )?
-    if rows.is_empty() {
-        return false
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return false }
-    let .Some(value) = cell.as_i64() else { return false }
-    value > 0
+    found is .Some(_)
+}
+
+priv fn preferences_table_exists_sql(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = sql.scalar_opt<i64>(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [sql.text(name)],
+    )?
+    found is .Some(_)
 }
 
 priv fn preferences_decode_selection(raw: str) -> Selection fails { ConfigError } {
@@ -266,126 +285,105 @@ priv struct PreferencesReceipt {
     pub payload: str,
 }
 
-priv fn preferences_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<PreferencesReceipt> needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query_params(
-        "SELECT action, payload FROM agents_operations WHERE request_id = ?",
-        [bsqlite.OwnedVal.text(request_id)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
+priv fn preferences_receipt_tx(tx: sql.Tx, request_id: str) -> Option<PreferencesReceipt> needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = tx.query_opt<PreferencesReceiptRow>(
+        sql"SELECT action, payload FROM agents_operations WHERE request_id = ${request_id.clone()}",
+    )? else { return .None }
     .Some(PreferencesReceipt {
-        action: preferences_text(rows, 0, 0)?,
-        payload: preferences_text(rows, 0, 1)?,
+        action: row.action.clone(),
+        payload: row.payload.clone(),
     })
 }
 
-priv fn preferences_record_tx(mut db: bsqlite.Database, request_id: str, action: str, payload: str) needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let inserted = db.exec_params(
-        "INSERT INTO agents_operations (request_id, action, payload, profile_id) VALUES (?, ?, ?, NULL)",
-        [
-            bsqlite.OwnedVal.text(request_id),
-            bsqlite.OwnedVal.text(action),
-            bsqlite.OwnedVal.text(payload),
-        ],
+priv fn preferences_record_tx(tx: sql.Tx, request_id: str, action: str, payload: str) -> () needs { sql.Db } fails { sql.Error, ConfigError } {
+    let inserted = tx.exec(
+        sql"INSERT INTO agents_operations (request_id, action, payload, profile_id) VALUES (${request_id.clone()}, ${action.clone()}, ${payload.clone()}, NULL)",
     )?
-    if inserted != 1 { fail .StoreUnavailable }
+    if inserted != 1i64 { fail .StoreUnavailable }
 }
 
-priv fn preferences_revision_tx(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query("SELECT revision FROM agents_preferences WHERE singleton = 1")?
-    if rows.is_empty() {
-        return 0
-    }
-    let .Some(cell) = rows.cell(0, 0) else { fail .StoreUnavailable }
-    let .Some(value) = cell.as_i64() else { fail .StoreUnavailable }
-    if value < 0 || value.to_u64() > PREFERENCES_REVISION_LIMIT {
+priv fn preferences_revision_tx(tx: sql.Tx) -> u64 needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = tx.query_opt<PreferencesRevisionRow>(
+        sql"SELECT revision FROM agents_preferences WHERE singleton = 1",
+    )? else { return 0u64 }
+    if row.revision < 0i64 || row.revision.to_u64() > PREFERENCES_REVISION_LIMIT {
         fail .StoreUnavailable
     }
-    value.to_u64()
+    row.revision.to_u64()
 }
 
-priv fn preferences_bump_tx(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let changed = db.exec_params(
-        "UPDATE agents_preferences SET revision = revision + 1 WHERE singleton = 1 AND revision < ?",
-        [bsqlite.OwnedVal.Int(PREFERENCES_REVISION_LIMIT.to_i64())],
+priv fn preferences_bump_tx(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error, ConfigError } {
+    let limit = PREFERENCES_REVISION_LIMIT.to_i64()
+    let changed = tx.exec(
+        sql"UPDATE agents_preferences SET revision = revision + 1 WHERE singleton = 1 AND revision < $limit",
     )?
-    if changed == 1 {
+    if changed == 1i64 {
         return
     }
-    let rows = db.query("SELECT count(*) FROM agents_preferences WHERE singleton = 1")?
-    let .Some(cell) = rows.cell(0, 0) else { fail .StoreUnavailable }
-    let .Some(count) = cell.as_i64() else { fail .StoreUnavailable }
-    if count == 0 {
-        let inserted = db.exec_params(
-            "INSERT INTO agents_preferences (singleton, revision, default_selection) VALUES (1, 1, NULL)",
-            [],
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM agents_preferences WHERE singleton = 1",
+    )?
+    if count == 0i64 {
+        let inserted = tx.exec(
+            sql"INSERT INTO agents_preferences (singleton, revision, default_selection) VALUES (1, 1, NULL)",
         )?
-        if inserted != 1 { fail .StoreUnavailable }
+        if inserted != 1i64 { fail .StoreUnavailable }
         return
     }
     fail .RevisionExhausted
 }
 
-priv fn preferences_role_tx(mut db: bsqlite.Database, role: str) -> Option<Selection> needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    if !preferences_table_exists(mut db, "agent_role_preferences")? {
+priv fn preferences_role_tx(tx: sql.Tx, role: str) -> Option<Selection> needs { sql.Db } fails { sql.Error, ConfigError } {
+    if !preferences_table_exists(tx, "agent_role_preferences")? {
         return .None
     }
-    let rows = db.query_params(
-        "SELECT selection_json FROM agent_role_preferences WHERE role = ?",
-        [bsqlite.OwnedVal.text(role)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
-    let raw = preferences_text(rows, 0, 0)?
-    .Some(preferences_decode_selection(raw)?)
+    let .Some(row) = tx.query_opt<PreferencesSelectionRow>(
+        sql"SELECT selection_json FROM agent_role_preferences WHERE role = ${role.clone()}",
+    )? else { return .None }
+    .Some(preferences_decode_selection(row.selection_json.clone())?)
 }
 
-priv fn preferences_read_tx(mut db: bsqlite.Database) -> AgentPreferences needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query("SELECT revision, default_selection FROM agents_preferences WHERE singleton = 1")?
-    let revision = preferences_revision_tx(mut db)?
-    let default_selection: Option<Selection> = if rows.is_empty() {
-        Option.None
-    } else {
-        let raw = preferences_optional_text(rows, 0, 1)
-        match raw {
-            Option.None => Option.None,
-            Option.Some(text) => Option.Some(preferences_decode_selection(text)?),
-        }
+priv fn preferences_read_tx(tx: sql.Tx) -> AgentPreferences needs { sql.Db } fails { sql.Error, ConfigError } {
+    let default_row = tx.query_opt<PreferencesDefaultsRow>(
+        sql"SELECT default_selection FROM agents_preferences WHERE singleton = 1",
+    )?
+    let revision = preferences_revision_tx(tx)?
+    let default_selection: Option<Selection> = match default_row {
+        .Some(row) => match row.default_selection.clone() {
+            .Some(text) => .Some(preferences_decode_selection(text)?),
+            .None => .None,
+        },
+        .None => .None,
     }
-    let plan_selection = preferences_role_tx(mut db, "plan")?
-    let verify_selection = preferences_role_tx(mut db, "verify")?
+    let plan_selection = preferences_role_tx(tx, "plan")?
+    let verify_selection = preferences_role_tx(tx, "verify")?
 
     let agents: Vec<AgentPreference> = []
-    if preferences_table_exists(mut db, "agents_ranking")? {
-        let ranking = db.query(
-            "SELECT agent_id, pinned, explicit_selections FROM agents_ranking
-             WHERE pinned = 1 OR explicit_selections > 0
-             ORDER BY pinned DESC, explicit_selections DESC, agent_id ASC",
+    if preferences_table_exists(tx, "agents_ranking")? {
+        let ranking = tx.query_as<PreferencesRankingRow>(
+            sql"SELECT agent_id, pinned, explicit_selections FROM agents_ranking
+                WHERE pinned = 1 OR explicit_selections > 0
+                ORDER BY pinned DESC, explicit_selections DESC, agent_id ASC",
         )?
-        for index in 0..ranking.len() {
-            let agent_id = preferences_text(ranking, index, 0)?
-            let pinned_cell = ranking.cell(index, 1) ?? fail .StoreUnavailable
-            let pinned_value = pinned_cell.as_i64() ?? fail .StoreUnavailable
-            let count_cell = ranking.cell(index, 2) ?? fail .StoreUnavailable
-            let count_value = count_cell.as_i64() ?? fail .StoreUnavailable
-            if count_value < 0 || count_value.to_u64() > PREFERENCES_REVISION_LIMIT {
+        for row in ranking.view_of() {
+            if row.explicit_selections < 0i64 || row.explicit_selections.to_u64() > PREFERENCES_REVISION_LIMIT {
                 fail .StoreUnavailable
             }
             agents.push(AgentPreference {
-                agent_id: agent_id,
-                pinned: pinned_value != 0,
-                explicit_selections: count_value.to_u64(),
+                agent_id: row.agent_id.clone(),
+                pinned: row.pinned != 0i64,
+                explicit_selections: row.explicit_selections.to_u64(),
             })
         }
     }
 
     let disabled_agent_ids: Vec<str> = []
-    if preferences_table_exists(mut db, "agents_disabled")? {
-        let disabled = db.query("SELECT agent_id FROM agents_disabled ORDER BY agent_id")?
-        for index in 0..disabled.len() {
-            disabled_agent_ids.push(preferences_text(disabled, index, 0)?)
+    if preferences_table_exists(tx, "agents_disabled")? {
+        let disabled = tx.query_as<PreferencesDisabledRow>(
+            sql"SELECT agent_id FROM agents_disabled ORDER BY agent_id",
+        )?
+        for row in disabled.view_of() {
+            disabled_agent_ids.push(row.agent_id.clone())
         }
     }
 
@@ -399,66 +397,52 @@ priv fn preferences_read_tx(mut db: bsqlite.Database) -> AgentPreferences needs 
     }
 }
 
-priv fn preferences_custom_models_tx(mut db: bsqlite.Database, agent_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
+priv fn preferences_custom_models_tx(tx: sql.Tx, agent_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, ConfigError } {
     if !preferences_supports_custom(agent_id.clone()) {
         return []
     }
-    let rows = db.query_params(
-        "SELECT document FROM agent_model_preferences WHERE agent_id = ?",
-        [bsqlite.OwnedVal.text(agent_id)],
-    )?
-    if rows.is_empty() {
-        return []
-    }
-    let document = preferences_text(rows, 0, 0)?
-    let saved = std.json.decode<ModelPreferences>(document) ?? fail .StoreUnavailable
+    let .Some(row) = tx.query_opt<PreferencesDocumentRow>(
+        sql"SELECT document FROM agent_model_preferences WHERE agent_id = ${agent_id.clone()}",
+    )? else { return [] }
+    let saved = std.json.decode<ModelPreferences>(row.document.clone()) ?? fail .StoreUnavailable
     saved.custom
 }
 
-priv fn preferences_profile_matches_tx(mut db: bsqlite.Database, profile_id: str, configuration: Configuration) needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query_params(
-        "SELECT configuration FROM agents_profiles WHERE profile_id = ?",
-        [bsqlite.OwnedVal.text(profile_id)],
-    )?
-    if rows.is_empty() {
-        fail .ProfileMismatch
-    }
-    let raw = preferences_text(rows, 0, 0)?
-    let stored = preferences_decode_configuration(raw)?
+priv fn preferences_profile_matches_tx(tx: sql.Tx, profile_id: str, configuration: Configuration) -> () needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = tx.query_opt<PreferencesConfigurationRow>(
+        sql"SELECT configuration FROM agents_profiles WHERE profile_id = ${profile_id.clone()}",
+    )? else { fail .ProfileMismatch }
+    let stored = preferences_decode_configuration(row.configuration.clone())?
     if stored != configuration {
         fail .ProfileMismatch
     }
 }
 
-priv fn preferences_validate_selection_tx(mut db: bsqlite.Database, selection: Selection) needs { Catalog, std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let custom = preferences_custom_models_tx(mut db, selection.configuration.agent_id.clone())?
+priv fn preferences_validate_selection_tx(tx: sql.Tx, selection: Selection) -> () needs { Catalog, sql.Db } fails { sql.Error, ConfigError } {
+    let custom = preferences_custom_models_tx(tx, selection.configuration.agent_id.clone())?
     Catalog.validate(selection.configuration.clone(), custom, false)?
     if selection.profile_id is .Some(profile_id) {
-        preferences_profile_matches_tx(mut db, profile_id.clone(), selection.configuration.clone())?
+        preferences_profile_matches_tx(tx, profile_id.clone(), selection.configuration.clone())?
     }
 }
 
-priv fn preferences_pin_was_pinned_tx(mut db: bsqlite.Database, agent_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query_params(
-        "SELECT EXISTS(SELECT 1 FROM agents_ranking WHERE agent_id = ? AND pinned = 1)",
-        [bsqlite.OwnedVal.text(agent_id)],
+priv fn preferences_pin_was_pinned_tx(tx: sql.Tx, agent_id: str) -> bool needs { sql.Db } fails { sql.Error, ConfigError } {
+    let pinned = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM agents_ranking WHERE agent_id = ${agent_id.clone()} AND pinned = 1",
     )?
-    if rows.is_empty() {
-        return false
-    }
-    let .Some(cell) = rows.cell(0, 0) else { return false }
-    let .Some(value) = cell.as_i64() else { fail .StoreUnavailable }
-    value != 0
+    pinned is .Some(_)
 }
 
 // --- Preferences operations --------------------------------------------------
 
 priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
     preferences_require_existing(path)?
-    let db = preferences_open(path, false)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        preferences_read_tx(mut db)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> AgentPreferences {
+                preferences_read_tx(tx)?
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.StoreUnavailable => fail .StoreUnavailable,
@@ -471,149 +455,144 @@ priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferenc
     let request = preferences_canonical_update(input)?
     let body = std.json.encode(request.clone())
     preferences_require_existing(path)?
-    let db = preferences_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> AgentPreferences {
-            let existing = preferences_receipt_tx(mut tx, request.request_id.clone())?
-            if existing is .Some(receipt) {
-                if receipt.action != "preferences" || receipt.payload != body {
-                    fail .RequestIdConflict
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> AgentPreferences {
+                let existing = preferences_receipt_tx(tx, request.request_id.clone())?
+                if existing is .Some(receipt) {
+                    if receipt.action != "preferences" || receipt.payload != body {
+                        fail .RequestIdConflict
+                    }
+                    return preferences_read_tx(tx)?
                 }
-                return preferences_read_tx(mut tx)?
-            }
-            let current_revision = preferences_revision_tx(mut tx)?
-            if request.expected_revision != current_revision {
-                fail .StaleRevision
-            }
-            let catalog = Catalog.list()?
+                let current_revision = preferences_revision_tx(tx)?
+                if request.expected_revision != current_revision {
+                    fail .StaleRevision
+                }
+                let catalog = Catalog.list()?
 
-            if request.runtime_enablement is .Some(change) {
-                if !valid_agent_id(change.agent_id.clone()) {
-                    fail .InvalidRequest
+                if request.runtime_enablement is .Some(change) {
+                    if !valid_agent_id(change.agent_id.clone()) {
+                        fail .InvalidRequest
+                    }
+                    let known = false
+                    for agent in catalog.agents.view_of() {
+                        if agent.agent_id == change.agent_id {
+                            known = true
+                        }
+                    }
+                    if !known {
+                        fail .UnknownAgent
+                    }
+                    if change.enabled {
+                        let _ = tx.exec(
+                            sql"DELETE FROM agents_disabled WHERE agent_id = ${change.agent_id.clone()}",
+                        )?
+                    } else {
+                        let _ = tx.exec(
+                            sql"INSERT OR IGNORE INTO agents_disabled (agent_id) VALUES (${change.agent_id.clone()})",
+                        )?
+                    }
+                    preferences_bump_tx(tx)?
+                    preferences_record_tx(tx, request.request_id.clone(), "preferences", body.clone())?
+                    return preferences_read_tx(tx)?
                 }
-                let known = false
-                for agent in catalog.agents.view_of() {
-                    if agent.agent_id == change.agent_id {
-                        known = true
+
+                if request.default_selection is .Some(selection) {
+                    preferences_validate_selection_tx(tx, selection.clone())?
+                }
+                if request.plan_selection is .Set(selection) {
+                    preferences_validate_selection_tx(tx, selection.clone())?
+                    if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
+                        fail .UnsupportedConfiguration
                     }
                 }
-                if !known {
-                    fail .UnknownAgent
-                }
-                if change.enabled {
-                    let _ = tx.exec_params(
-                        "DELETE FROM agents_disabled WHERE agent_id = ?",
-                        [bsqlite.OwnedVal.text(change.agent_id.clone())],
-                    )?
-                } else {
-                    let _ = tx.exec_params(
-                        "INSERT OR IGNORE INTO agents_disabled (agent_id) VALUES (?)",
-                        [bsqlite.OwnedVal.text(change.agent_id.clone())],
-                    )?
-                }
-                preferences_bump_tx(mut tx)?
-                preferences_record_tx(mut tx, request.request_id.clone(), "preferences", body.clone())?
-                return preferences_read_tx(mut tx)?
-            }
-
-            if request.default_selection is .Some(selection) {
-                preferences_validate_selection_tx(mut tx, selection.clone())?
-            }
-            if request.plan_selection is .Set(selection) {
-                preferences_validate_selection_tx(mut tx, selection.clone())?
-                if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
-                    fail .UnsupportedConfiguration
-                }
-            }
-            if request.verify_selection is .Set(selection) {
-                preferences_validate_selection_tx(mut tx, selection.clone())?
-                if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
-                    fail .UnsupportedConfiguration
-                }
-            }
-
-            if request.pinned_agent_ids.len() > PREFERENCES_PIN_LIMIT {
-                fail .InvalidRequest
-            }
-            let pins_seen: Set<str> = Set.new()
-            for id in request.pinned_agent_ids.view_of() {
-                if !valid_agent_id(id.clone()) {
-                    fail .InvalidRequest
-                }
-                if !pins_seen.insert(id.clone()) {
-                    fail .InvalidRequest
-                }
-                let known = false
-                for agent in catalog.agents.view_of() {
-                    if agent.agent_id == id.clone() {
-                        known = true
+                if request.verify_selection is .Set(selection) {
+                    preferences_validate_selection_tx(tx, selection.clone())?
+                    if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
+                        fail .UnsupportedConfiguration
                     }
                 }
-                if !known && !preferences_pin_was_pinned_tx(mut tx, id.clone())? {
-                    fail .UnknownAgent
+
+                if request.pinned_agent_ids.len() > PREFERENCES_PIN_LIMIT {
+                    fail .InvalidRequest
                 }
-            }
+                let pins_seen: Set<str> = Set.new()
+                for id in request.pinned_agent_ids.view_of() {
+                    if !valid_agent_id(id.clone()) {
+                        fail .InvalidRequest
+                    }
+                    if !pins_seen.insert(id.clone()) {
+                        fail .InvalidRequest
+                    }
+                    let known = false
+                    for agent in catalog.agents.view_of() {
+                        if agent.agent_id == id.clone() {
+                            known = true
+                        }
+                    }
+                    if !known && !preferences_pin_was_pinned_tx(tx, id.clone())? {
+                        fail .UnknownAgent
+                    }
+                }
 
-            preferences_bump_tx(mut tx)?
+                preferences_bump_tx(tx)?
 
-            let default_value = match request.default_selection {
-                .None => bsqlite.OwnedVal.Null,
-                .Some(selection) => bsqlite.OwnedVal.text(std.json.encode(selection)),
-            }
-            let _ = tx.exec_params(
-                "UPDATE agents_preferences SET default_selection = ? WHERE singleton = 1",
-                [default_value],
-            )?
-
-            let plan_update = request.plan_selection.clone()
-            match plan_update {
-                .Preserve => (),
-                .Clear => {
-                    let _ = tx.exec_params(
-                        "DELETE FROM agent_role_preferences WHERE role = 'plan'",
-                        [],
-                    )?
-                },
-                .Set(selection) => {
-                    let _ = tx.exec_params(
-                        "INSERT INTO agent_role_preferences (role, selection_json) VALUES ('plan', ?)
-                         ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
-                        [bsqlite.OwnedVal.text(std.json.encode(selection))],
-                    )?
-                },
-            }
-            let verify_update = request.verify_selection.clone()
-            match verify_update {
-                .Preserve => (),
-                .Clear => {
-                    let _ = tx.exec_params(
-                        "DELETE FROM agent_role_preferences WHERE role = 'verify'",
-                        [],
-                    )?
-                },
-                .Set(selection) => {
-                    let _ = tx.exec_params(
-                        "INSERT INTO agent_role_preferences (role, selection_json) VALUES ('verify', ?)
-                         ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
-                        [bsqlite.OwnedVal.text(std.json.encode(selection))],
-                    )?
-                },
-            }
-
-            let _ = tx.exec_params("UPDATE agents_ranking SET pinned = 0 WHERE pinned = 1", [])?
-            for id in request.pinned_agent_ids.view_of() {
-                let _ = tx.exec_params(
-                    "INSERT INTO agents_ranking (agent_id, pinned) VALUES (?, 1)
-                     ON CONFLICT(agent_id) DO UPDATE SET pinned = 1",
-                    [bsqlite.OwnedVal.text(id.clone())],
+                let default_selection_json: Option<str> = match request.default_selection.clone() {
+                    .Some(selection) => .Some(std.json.encode(selection)),
+                    .None => .None,
+                }
+                let default_value = host_blood.db.sql_opt_text(default_selection_json)
+                let _ = tx.exec(
+                    sql"UPDATE agents_preferences SET default_selection = $default_value WHERE singleton = 1",
                 )?
-            }
-            let _ = tx.exec_params("DELETE FROM agents_ranking WHERE pinned = 0 AND explicit_selections = 0", [])?
 
-            preferences_record_tx(mut tx, request.request_id.clone(), "preferences", body.clone())?
-            preferences_read_tx(mut tx)?
-        })?
+                let plan_update = request.plan_selection.clone()
+                match plan_update {
+                    .Preserve => (),
+                    .Clear => {
+                        let _ = tx.exec(
+                            sql"DELETE FROM agent_role_preferences WHERE role = 'plan'",
+                        )?
+                    },
+                    .Set(selection) => {
+                        let selection_json = std.json.encode(selection)
+                        let _ = tx.exec(
+                            sql"INSERT INTO agent_role_preferences (role, selection_json) VALUES ('plan', $selection_json)
+                             ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
+                        )?
+                    },
+                }
+                let verify_update = request.verify_selection.clone()
+                match verify_update {
+                    .Preserve => (),
+                    .Clear => {
+                        let _ = tx.exec(
+                            sql"DELETE FROM agent_role_preferences WHERE role = 'verify'",
+                        )?
+                    },
+                    .Set(selection) => {
+                        let selection_json = std.json.encode(selection)
+                        let _ = tx.exec(
+                            sql"INSERT INTO agent_role_preferences (role, selection_json) VALUES ('verify', $selection_json)
+                             ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
+                        )?
+                    },
+                }
+
+                let _ = tx.exec(sql"UPDATE agents_ranking SET pinned = 0 WHERE pinned = 1")?
+                for id in request.pinned_agent_ids.view_of() {
+                    let _ = tx.exec(
+                        sql"INSERT INTO agents_ranking (agent_id, pinned) VALUES (${id.clone()}, 1)
+                         ON CONFLICT(agent_id) DO UPDATE SET pinned = 1",
+                    )?
+                }
+                let _ = tx.exec(sql"DELETE FROM agents_ranking WHERE pinned = 0 AND explicit_selections = 0")?
+
+                preferences_record_tx(tx, request.request_id.clone(), "preferences", body.clone())?
+                preferences_read_tx(tx)?
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.RequestTooLarge => fail .RequestTooLarge,
@@ -634,28 +613,27 @@ priv fn preferences_record(path: str, input: RecordAgentSelection) -> AgentPrefe
     let request = preferences_canonical_record(input)?
     let body = std.json.encode(request.clone())
     preferences_require_existing(path)?
-    let db = preferences_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> AgentPreferences {
-            let existing = preferences_receipt_tx(mut tx, request.request_id.clone())?
-            if existing is .Some(receipt) {
-                if receipt.action != "selection" || receipt.payload != body {
-                    fail .RequestIdConflict
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> AgentPreferences {
+                let existing = preferences_receipt_tx(tx, request.request_id.clone())?
+                if existing is .Some(receipt) {
+                    if receipt.action != "selection" || receipt.payload != body {
+                        fail .RequestIdConflict
+                    }
+                    return preferences_read_tx(tx)?
                 }
-                return preferences_read_tx(mut tx)?
-            }
-            preferences_validate_selection_tx(mut tx, request.selection.clone())?
-            preferences_bump_tx(mut tx)?
-            let incremented = tx.exec_params(
-                "INSERT INTO agents_ranking (agent_id, explicit_selections) VALUES (?, 1)
-                 ON CONFLICT(agent_id) DO UPDATE SET explicit_selections = min(explicit_selections + 1, 4294967295)",
-                [bsqlite.OwnedVal.text(request.selection.configuration.agent_id.clone())],
-            )?
-            if incremented != 1 { fail .StoreUnavailable }
-            preferences_record_tx(mut tx, request.request_id.clone(), "selection", body.clone())?
-            preferences_read_tx(mut tx)?
-        })?
+                preferences_validate_selection_tx(tx, request.selection.clone())?
+                preferences_bump_tx(tx)?
+                let incremented = tx.exec(
+                    sql"INSERT INTO agents_ranking (agent_id, explicit_selections) VALUES (${request.selection.configuration.agent_id.clone()}, 1)
+                     ON CONFLICT(agent_id) DO UPDATE SET explicit_selections = min(explicit_selections + 1, 4294967295)",
+                )?
+                if incremented != 1i64 { fail .StoreUnavailable }
+                preferences_record_tx(tx, request.request_id.clone(), "selection", body.clone())?
+                preferences_read_tx(tx)?
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.RequestTooLarge => fail .RequestTooLarge,

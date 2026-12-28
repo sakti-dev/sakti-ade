@@ -191,7 +191,7 @@ priv fn storage_completed_turn(mission_id: str, attempt_id: str) needs { Store }
 }
 
 /// Confirm one saved review the way the coordinator does.
-priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs } fails { Error } {
+priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     save_confirmation(path, ApprovedReview {
         review: review.clone(),
         confirmed_proposal_id: review.key.proposal_id.clone(),
@@ -203,7 +203,7 @@ priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs } fai
 // ---------------------------------------------------------------------------------------------
 
 test "prepare creates one durable Mission for a Project and reopens it on a new connection" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-prepare")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -239,7 +239,7 @@ test "prepare creates one durable Mission for a Project and reopens it on a new 
 }
 
 test "prepare adopts a Rust Mission and keeps its workflow, phase, and permission" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-adopt")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -264,7 +264,7 @@ test "prepare adopts a Rust Mission and keeps its workflow, phase, and permissio
 }
 
 test "prepare refuses an unregistered Project without writing a Mission" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-unknown")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -286,7 +286,7 @@ test "prepare refuses an unregistered Project without writing a Mission" {
 // ---------------------------------------------------------------------------------------------
 
 test "the Host-owned draft is saved once and read back after reopen" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-draft")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -318,7 +318,7 @@ test "the Host-owned draft is saved once and read back after reopen" {
 }
 
 test "stage_review rejects a stale attempt and saves the exact review" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-stage")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -374,7 +374,7 @@ test "stage_review rejects a stale attempt and saves the exact review" {
 }
 
 test "record_completion refuses an unconfirmed review and replays the applied commit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-complete")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -441,7 +441,7 @@ test "record_completion refuses an unconfirmed review and replays the applied co
 }
 
 test "a Git apply that outran SQLite recovers its commit and records it once" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-gap")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -480,7 +480,7 @@ test "a Git apply that outran SQLite recovers its commit and records it once" {
 // ---------------------------------------------------------------------------------------------
 
 test "transcript changes and their journal events commit together" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-journal")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -525,7 +525,7 @@ test "transcript changes and their journal events commit together" {
 }
 
 test "restart recovery interrupts the active attempt and keeps committed text" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

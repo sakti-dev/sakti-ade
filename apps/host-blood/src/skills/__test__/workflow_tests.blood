@@ -73,7 +73,7 @@ priv fn wf_code(error: SkillError) -> str {
 }
 
 test "workflow: two Projects keep independent role grants for one skill" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-projects")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -123,7 +123,7 @@ test "workflow: two Projects keep independent role grants for one skill" {
 }
 
 test "workflow: unapproved or stale revisions fail explicitly" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-stale")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -175,7 +175,7 @@ test "workflow: unapproved or stale revisions fail explicitly" {
 }
 
 test "workflow: Rust document approval adopts stable IDs and keeps the document" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

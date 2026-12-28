@@ -120,7 +120,7 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
 }
 
 priv fn ready_from_draft(path: str, scope: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> str needs {
-    Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random
+    Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Clock, std.sys.Random
 } fails { Error } {
     let session = load(scope.mission_id)?
     if session.turns.is_empty() { fail .StaleAttempt }

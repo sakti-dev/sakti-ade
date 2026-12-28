@@ -6,6 +6,11 @@ pub struct PermissionPick {
     pub permission_mode: host_blood.workers.CapabilityMode,
 }
 
+@derive(sql.Row)
+priv struct PermissionModeRow {
+    pub permission_mode: str,
+}
+
 /// The stored `captain_identity.permission_mode` spelling from the Rust Host.
 pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
     match mode {
@@ -33,60 +38,52 @@ priv fn permission_require_existing(path: str) needs { std.sys.Fs } fails { Stor
     if !exists { fail .Unavailable }
 }
 
-priv fn permission_decode_rows(rows: bsqlite.RowSet) -> host_blood.workers.CapabilityMode fails { StoreError } {
-    let .Some(cell) = rows.cell(0, 0) else { fail .Unavailable }
-    let .Some(raw) = cell.as_str() else { fail .Unavailable }
-    let .Some(mode) = permission_mode_from_label(raw) else { fail .Unavailable }
-    mode
-}
-
 priv fn permission_preference_io(
     path: str,
     mode: Option<host_blood.workers.CapabilityMode>,
-) -> host_blood.workers.CapabilityMode needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+) -> host_blood.workers.CapabilityMode needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
     permission_require_existing(path)?
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    match mode {
-        .None => {
-            let rows = db.query_params(
-                "SELECT permission_mode FROM captain_identity WHERE singleton=1",
-                [],
-            )?
-            if rows.is_empty() {
-                // A migrated database starts without the singleton row until
-                // the Host seeds it; its column default is `accept_edits`.
-                return .AcceptEdits
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        match mode {
+                .None => {
+                    let rows = sql.query_opt<PermissionModeRow>(
+                        "SELECT permission_mode FROM captain_identity WHERE singleton=1",
+                        [],
+                    )?
+                    let .Some(row) = rows else {
+                        // A migrated database starts without the singleton row until
+                        // the Host seeds it; its column default is `accept_edits`.
+                        return .AcceptEdits
+                    }
+                    let .Some(decoded) = permission_mode_from_label(row.permission_mode.clone()) else { fail StoreError.Unavailable }
+                    decoded
+                },
+                .Some(requested) => {
+                    let label = permission_mode_label(requested)
+                    let stored = sql.tx_write(|mut tx: sql.Tx| -> str {
+                        let table = tx.scalar_opt<i64>(
+                            sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='captain_identity'",
+                        )?
+                        if table is .None { fail StoreError.Unavailable }
+                        // Match Store::initialize's singleton seed for a fresh
+                        // migrated store without changing an existing captain row.
+                        let _ = tx.exec(
+                            sql"INSERT OR IGNORE INTO captain_identity (singleton, mission_id) VALUES (1, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-8' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))",
+                        )?
+                        let updated = tx.exec(
+                            sql"UPDATE captain_identity SET permission_mode=${label.clone()} WHERE singleton=1",
+                        )?
+                        if updated != 1i64 { fail StoreError.Unavailable }
+                        let rows = tx.query_opt<PermissionModeRow>(
+                            sql"SELECT permission_mode FROM captain_identity WHERE singleton=1",
+                        )?
+                        let .Some(row) = rows else { fail StoreError.Unavailable }
+                        row.permission_mode.clone()
+                    })?
+                    let .Some(decoded) = permission_mode_from_label(stored) else { fail StoreError.Unavailable }
+                    decoded
+                },
             }
-            permission_decode_rows(rows)?
-        },
-        .Some(requested) => {
-            let label = permission_mode_label(requested)
-            let stored = db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
-                let table = tx.query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='captain_identity'",
-                )?
-                if table.is_empty() { fail StoreError.Unavailable }
-                // Match Store::initialize's singleton seed for a fresh
-                // migrated store without changing an existing captain row.
-                let _ = tx.exec(
-                    "INSERT OR IGNORE INTO captain_identity (singleton, mission_id) VALUES (1, lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-8' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))",
-                )?
-                let updated = tx.exec_params(
-                    "UPDATE captain_identity SET permission_mode=? WHERE singleton=1",
-                    [bsqlite.OwnedVal.text(label.clone())],
-                )?
-                if updated != 1 { fail StoreError.Unavailable }
-                let rows = tx.query(
-                    "SELECT permission_mode FROM captain_identity WHERE singleton=1",
-                )?
-                let .Some(cell) = rows.cell(0, 0) else { fail StoreError.Unavailable }
-                let .Some(raw) = cell.as_str() else { fail StoreError.Unavailable }
-                raw.clone()
-            })?
-            let .Some(decoded) = permission_mode_from_label(stored) else { fail StoreError.Unavailable }
-            decoded
-        },
     }
 }
 
@@ -96,7 +93,7 @@ priv fn permission_preference_io(
 pub fn permission_preference(
     path: str,
     mode: Option<host_blood.workers.CapabilityMode>,
-) -> host_blood.workers.CapabilityMode needs { std.sys.Fs } fails { StoreError } {
+) -> host_blood.workers.CapabilityMode needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     permission_preference_io(path, mode) catch {
         _ => fail .Unavailable,
     }

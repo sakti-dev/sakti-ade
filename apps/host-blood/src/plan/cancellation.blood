@@ -8,6 +8,16 @@ CREATE TABLE IF NOT EXISTS blood_plan_cancellations (
 );
 """
 
+@derive(sql.Row)
+priv struct CancelReceiptRow {
+    pub turn_request_id: str,
+}
+
+@derive(sql.Row)
+priv struct CancelTargetRow {
+    pub status: str,
+}
+
 /// Cancel one running Plan turn and its matching Exploration, if any.
 ///
 /// Returns `true` for a fresh cancellation and `false` for an exact replay of
@@ -26,53 +36,46 @@ pub fn cancel_plan_turn(path: str, turn_request_id: str, request: PlanCancelRequ
         fail .InvalidRequest
     }
     plan_require_existing(path) catch { _ => fail .StoreUnavailable }
-    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let existing = tx.query_params(
-            "SELECT turn_request_id FROM blood_plan_cancellations WHERE request_id = ?",
-            [bsqlite.OwnedVal.text(request_id)],
-        )?
-        if !existing.is_empty() {
-            let receipt_turn = cancel_text_cell(existing, 0, 0)?
-            if receipt_turn != turn_id {
-                fail .RequestIdConflict
-            }
-            return false
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let existing = tx.query_opt<CancelReceiptRow>(
+                    sql"SELECT turn_request_id FROM blood_plan_cancellations WHERE request_id = ${request_id.clone()}",
+                )?
+                if existing is .Some(receipt) {
+                    if receipt.turn_request_id != turn_id {
+                        fail .RequestIdConflict
+                    }
+                    return false
+                }
+                let target = tx.query_opt<CancelTargetRow>(
+                    sql"SELECT status FROM plan_turns WHERE request_id = ${turn_id.clone()}",
+                )?
+                let .Some(target_row) = target else {
+                    fail .UnknownTurn
+                }
+                if target_row.status != "running" {
+                    fail .StaleTurn
+                }
+                let created_ms = ts_ms.to_i64()
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_plan_cancellations (request_id, turn_request_id, created_ms) VALUES (${request_id.clone()}, ${turn_id.clone()}, $created_ms)",
+                )?
+                let updated = tx.exec(
+                    sql"UPDATE plan_turns SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE request_id = ${turn_id.clone()} AND status = 'running'",
+                )?
+                if updated != 1i64 {
+                    fail .StaleTurn
+                }
+                cancel_exploration(tx, turn_id.clone())?
+                plan_append_journal(tx, turn_id.clone(), ts_ms, host_blood.conversations.JournalEvent.TurnFinished {
+                    status: "interrupted",
+                    error: .Some("host_interrupted"),
+                }) catch { _ => fail .StoreUnavailable }
+                true
+            })?
         }
-        let target = tx.query_params(
-            "SELECT status FROM plan_turns WHERE request_id = ?",
-            [bsqlite.OwnedVal.text(turn_id)],
-        )?
-        if target.is_empty() {
-            fail .UnknownTurn
-        }
-        let status = cancel_text_cell(target, 0, 0)?
-        if status != "running" {
-            fail .StaleTurn
-        }
-        let _ = tx.exec_params(
-            "INSERT INTO blood_plan_cancellations (request_id, turn_request_id, created_ms) VALUES (?, ?, ?)",
-            [
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(turn_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            ],
-        )?
-        let updated = tx.exec_params(
-            "UPDATE plan_turns SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE request_id = ? AND status = 'running'",
-            [bsqlite.OwnedVal.text(turn_id)],
-        )?
-        if updated != 1 {
-            fail .StaleTurn
-        }
-        cancel_exploration(mut tx, turn_id)?
-        plan_append_journal(mut tx, turn_id, ts_ms, host_blood.conversations.JournalEvent.TurnFinished {
-            status: "interrupted",
-            error: .Some("host_interrupted"),
-        }) catch { _ => fail .StoreUnavailable }
-        true
-    }) catch {
+    } catch {
         PlanCancelError.InvalidRequest => fail .InvalidRequest,
         PlanCancelError.UnknownTurn => fail .UnknownTurn,
         PlanCancelError.StaleTurn => fail .StaleTurn,
@@ -82,21 +85,14 @@ pub fn cancel_plan_turn(path: str, turn_request_id: str, request: PlanCancelRequ
 }
 
 /// End the matching Exploration row when its adopted Host table has one.
-priv fn cancel_exploration(mut db: bsqlite.Database, request_id: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let table = db.query(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'explorations'",
+priv fn cancel_exploration(tx: sql.Tx, request_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let table = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'explorations'",
     )?
-    if table.is_empty() {
+    if table is .None {
         return
     }
-    let _ = db.exec_params(
-        "UPDATE explorations SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE request_id = ?",
-        [bsqlite.OwnedVal.text(request_id)],
+    let _ = tx.exec(
+        sql"UPDATE explorations SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE request_id = ${request_id.clone()}",
     )?
-}
-
-priv fn cancel_text_cell(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { PlanCancelError } {
-    let .Some(cell) = rows.cell(index, column) else { fail .StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
-    text.clone()
 }

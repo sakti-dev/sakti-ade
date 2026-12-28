@@ -50,29 +50,37 @@ priv struct CheckoutStamp {
     pub common_hi: u64,
 }
 
+@derive(sql.Row)
+priv struct RegisteredProjectRow {
+    pub name: str,
+    pub root_path: str,
+    pub common_dir: str,
+}
+
 /// The registered Project checkout and proof it still names the saved canonical identity.
 pub layer host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path: str): host_blood.toolkits.workspace.RegisteredWorkspace needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Fs,
+    std.sys.Clock,
 } {
     fn find(project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { host_blood.toolkits.workspace.ViewError } {
-        let db = bsqlite.Database.open(path) catch {
-            _ => fail .StoreUnavailable,
-        }
-        defer bsqlite.Database.close(move db)
-        db.set_busy_timeout(std.time.millis(1000))
-        let rows = db.query_params(
-            "SELECT name, root_path, common_dir FROM projects WHERE project_id = ?",
-            [bsqlite.OwnedVal.text(project_id.clone())],
-        ) catch {
+        if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+        let rows = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.query_as<RegisteredProjectRow>(
+                    "SELECT name, root_path, common_dir FROM projects WHERE project_id = ?",
+                    [sql.text(project_id.clone())],
+                )?
+            }
+        } catch {
             _ => fail .StoreUnavailable,
         }
         if rows.is_empty() {
             fail .UnknownProject
         }
-        let name = view_cell_text(rows, 0u64, 0u64)?
-        let root = view_cell_text(rows, 0u64, 1u64)?
-        let common = view_cell_text(rows, 0u64, 2u64)?
+        let name = rows[0u64].name.clone()
+        let root = rows[0u64].root_path.clone()
+        let common = rows[0u64].common_dir.clone()
         let checkout = CheckoutResolver.resolve(root.clone()) catch {
             _ => fail .CheckoutUnavailable,
         }
@@ -92,16 +100,6 @@ pub layer host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path: str): h
             workers: [],
         }
     }
-}
-
-priv fn view_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { host_blood.toolkits.workspace.ViewError } {
-    let .Some(cell) = rows.cell(row, column) else {
-        fail .StoreUnavailable
-    }
-    let .Some(text) = cell.as_str() else {
-        fail .StoreUnavailable
-    }
-    text.clone()
 }
 
 /// The read-only Git workspace reader. Every operation re-proves the saved checkout root and

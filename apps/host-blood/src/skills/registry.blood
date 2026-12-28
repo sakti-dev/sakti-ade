@@ -211,37 +211,68 @@ priv fn registry_enabled_payload(request: SetSkillEnabled) -> str {
 
 // --- SQLite plumbing ---------------------------------------------------------
 
-priv fn registry_open(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .Unavailable,
-    }
-    if !exists {
-        fail .Unavailable
-    }
-    let opened = host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .Unavailable,
-    }
-    opened
-}
-
-priv fn registry_cell_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { SkillError } {
-    let cell = rows.cell(index, column) ?? fail .Unavailable
-    let value = cell.as_str() ?? fail .Unavailable
-    value.clone()
-}
-
-priv fn registry_cell_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> i64 fails { SkillError } {
-    let cell = rows.cell(index, column) ?? fail .Unavailable
-    cell.as_i64() ?? fail .Unavailable
-}
-
 priv fn registry_decode_roles(raw: str) -> Vec<host_blood.toolkits.codemode.ToolkitRole> fails { SkillError } {
     std.json.decode<Vec<host_blood.toolkits.codemode.ToolkitRole>>(raw) ?? fail .Unavailable
 }
 
 priv fn registry_decode_projects(raw: str) -> Vec<str> fails { SkillError } {
     std.json.decode<Vec<str>>(raw) ?? fail .Unavailable
+}
+
+@derive(sql.Row)
+priv struct RegistryReceiptRow {
+    pub action: str,
+    pub payload: str,
+    pub skill_id: str,
+    pub revision: i64,
+    pub enabled: i64,
+}
+
+@derive(sql.Row)
+priv struct RegistryHeadRow {
+    pub revision: i64,
+    pub enabled: i64,
+}
+
+@derive(sql.Row)
+priv struct RegistryItemRow {
+    pub name: str,
+    pub description: str,
+    pub roles_json: str,
+    pub project_ids_json: str,
+}
+
+@derive(sql.Row)
+priv struct RegistryVersionRow {
+    pub name: str,
+    pub description: str,
+    pub markdown: str,
+}
+
+@derive(sql.Row)
+priv struct RegistryViewRow {
+    pub skill_id: str,
+    pub revision: i64,
+    pub enabled: i64,
+    pub name: str,
+    pub description: str,
+    pub roles_json: str,
+    pub project_ids_json: str,
+}
+
+@derive(sql.Row)
+priv struct RegistryLegacyRow {
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: i64,
+}
+
+@derive(sql.Row)
+priv struct RegistryOriginRow {
+    pub source: str,
+    pub slug: str,
 }
 
 // --- Receipts and rows -------------------------------------------------------
@@ -260,90 +291,73 @@ priv struct RegistryHead {
     pub enabled: bool,
 }
 
-priv fn registry_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<RegistryReceipt> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
-    let rows = db.query_params(
-        "SELECT action, payload, skill_id, revision, enabled FROM blood_skill_operations WHERE request_id = ?",
-        [bsqlite.OwnedVal.text(request_id)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
-    let action = registry_cell_text(rows, 0, 0)?
-    let payload = registry_cell_text(rows, 0, 1)?
-    let skill_id = registry_cell_text(rows, 0, 2)?
-    let revision_value = registry_cell_i64(rows, 0, 3)?
-    if revision_value < 1 {
+priv fn registry_receipt_tx(tx: sql.Tx, request_id: str) -> Option<RegistryReceipt> needs { sql.Db } fails { sql.Error, SkillError } {
+    let row = tx.query_opt<RegistryReceiptRow>(sql"SELECT action, payload, skill_id, revision, enabled
+        FROM blood_skill_operations WHERE request_id = ${request_id.clone()}")?
+    let .Some(row) = row else { return .None }
+    if row.revision < 1i64 {
         fail .Unavailable
     }
-    let enabled_value = registry_cell_i64(rows, 0, 4)?
     .Some(RegistryReceipt {
-        action: action,
-        payload: payload,
-        skill_id: skill_id,
-        revision: revision_value.to_u64(),
-        enabled: enabled_value != 0,
+        action: row.action,
+        payload: row.payload,
+        skill_id: row.skill_id,
+        revision: row.revision.to_u64(),
+        enabled: row.enabled != 0i64,
     })
 }
 
-priv fn registry_head_tx(mut db: bsqlite.Database, skill_id: str) -> Option<RegistryHead> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
-    let rows = db.query_params(
-        "SELECT revision, enabled FROM blood_skill_registry WHERE skill_id = ?",
-        [bsqlite.OwnedVal.text(skill_id)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
-    let revision_value = registry_cell_i64(rows, 0, 0)?
-    if revision_value < 1 {
+priv fn registry_head_tx(tx: sql.Tx, skill_id: str) -> Option<RegistryHead> needs { sql.Db } fails { sql.Error, SkillError } {
+    let row = tx.query_opt<RegistryHeadRow>(sql"SELECT revision, enabled FROM blood_skill_registry
+        WHERE skill_id = ${skill_id.clone()}")?
+    let .Some(row) = row else { return .None }
+    if row.revision < 1i64 {
         fail .Unavailable
     }
-    let enabled_value = registry_cell_i64(rows, 0, 1)?
     .Some(RegistryHead {
-        revision: revision_value.to_u64(),
-        enabled: enabled_value != 0,
+        revision: row.revision.to_u64(),
+        enabled: row.enabled != 0i64,
     })
 }
 
-priv fn registry_item_tx(mut db: bsqlite.Database, skill_id: str, revision: u64, enabled: bool) -> SkillItem needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
+priv fn registry_item_tx(tx: sql.Tx, skill_id: str, revision: u64, enabled: bool) -> SkillItem needs { sql.Db } fails { sql.Error, SkillError } {
     if revision < 1 || revision > 9223372036854775807 {
         fail .Unavailable
     }
-    let rows = db.query_params(
-        "SELECT name, description, roles_json, project_ids_json FROM blood_skill_versions WHERE skill_id = ? AND revision = ?",
-        [
-            bsqlite.OwnedVal.text(skill_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
-        ],
-    )?
-    if rows.is_empty() {
+    let row = tx.query_opt<RegistryItemRow>(sql"SELECT name, description, roles_json, project_ids_json
+        FROM blood_skill_versions WHERE skill_id = ${skill_id.clone()} AND revision = ${revision.to_i64()}")?
+    let .Some(row) = row else {
         fail .Unavailable
     }
-    let name = registry_cell_text(rows, 0, 0)?
-    let description = registry_cell_text(rows, 0, 1)?
-    let roles_json = registry_cell_text(rows, 0, 2)?
-    let projects_json = registry_cell_text(rows, 0, 3)?
     SkillItem {
         skill_id: skill_id.clone(),
         revision: revision,
-        name: name,
-        description: description,
+        name: row.name,
+        description: row.description,
         enabled: enabled,
-        roles: registry_decode_roles(roles_json)?,
-        project_ids: registry_decode_projects(projects_json)?,
+        roles: registry_decode_roles(row.roles_json)?,
+        project_ids: registry_decode_projects(row.project_ids_json)?,
     }
 }
 
-priv fn registry_replay_item_tx(mut db: bsqlite.Database, receipt: RegistryReceipt) -> SkillItem needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
-    registry_item_tx(mut db, receipt.skill_id, receipt.revision, receipt.enabled)?
+priv fn registry_replay_item_tx(tx: sql.Tx, receipt: RegistryReceipt) -> SkillItem needs { sql.Db } fails { sql.Error, SkillError } {
+    registry_item_tx(tx, receipt.skill_id, receipt.revision, receipt.enabled)?
 }
 
 // --- Registry operations -----------------------------------------------------
 
+priv fn registry_require_exists(path: str) needs { std.sys.Fs } fails { SkillError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail .Unavailable
+    }
+}
+
 priv fn registry_views(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
-    let db = registry_open(path, false)?
-    defer bsqlite.Database.close(move db)
+    registry_require_exists(path)?
     try {
-        registry_list_views_db(mut db)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            registry_list_views_db()?
+        }
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
@@ -381,93 +395,94 @@ priv fn registry_view_order(left: ManagedSkillView, right: ManagedSkillView) -> 
     .Equal
 }
 
-priv fn registry_origin_source(mut db: bsqlite.Database, skill_id: str) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
-    let table_rows = db.query(
+priv fn registry_origin_source(skill_id: str) -> (str, str) needs { sql.Db } fails { sql.Error, SkillError } {
+    let table_count = sql.scalar<i64>(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'blood_skill_origins'",
+        [],
     )?
-    let table_count = registry_cell_i64(table_rows, 0, 0)?
-    if table_count != 0 {
-        let rows = db.query_params(
+    if table_count != 0i64 {
+        let row = sql.query_opt<RegistryOriginRow>(
             "SELECT source, slug FROM blood_skill_origins WHERE skill_id = ?
              ORDER BY CASE kind WHEN 'managed' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, external_id LIMIT 1",
-            [bsqlite.OwnedVal.text(skill_id)],
+            [sql.text(skill_id)],
         )?
-        if !rows.is_empty() {
-            let source = registry_cell_text(rows, 0, 0)?
-            let slug = registry_cell_text(rows, 0, 1)?
-            return (source, slug)
-        }
+        let .Some(row) = row else { return ("", "") }
+        return (row.source, row.slug)
     }
     ("", "")
 }
 
-priv fn registry_list_views_db(mut db: bsqlite.Database) -> Vec<ManagedSkillView> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
-    let rows = db.query(
+priv fn registry_origin_source_tx(tx: sql.Tx, skill_id: str) -> (str, str) needs { sql.Db } fails { sql.Error, SkillError } {
+    let table_count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'blood_skill_origins'",
+    )?
+    if table_count != 0i64 {
+        let row = tx.query_opt<RegistryOriginRow>(sql"SELECT source, slug FROM blood_skill_origins WHERE skill_id = ${skill_id.clone()}
+             ORDER BY CASE kind WHEN 'managed' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, external_id LIMIT 1")?
+        let .Some(row) = row else { return ("", "") }
+        return (row.source, row.slug)
+    }
+    ("", "")
+}
+
+priv fn registry_list_views_db() -> Vec<ManagedSkillView> needs { sql.Db } fails { sql.Error, SkillError } {
+    let rows = sql.query_as<RegistryViewRow>(
         "SELECT r.skill_id, r.revision, r.enabled, v.name, v.description, v.roles_json, v.project_ids_json
          FROM blood_skill_registry r
          JOIN blood_skill_versions v ON v.skill_id = r.skill_id AND v.revision = r.revision
          ORDER BY r.skill_id",
+        [],
     )?
     let items: Vec<ManagedSkillView> = []
     let versioned: Set<str> = Set.new()
-    for index in 0..rows.len() {
-        let skill_id = registry_cell_text(rows, index, 0)?
-        let revision_value = registry_cell_i64(rows, index, 1)?
-        if revision_value < 1 {
+    for row in rows.view_of() {
+        if row.revision < 1i64 {
             fail .Unavailable
         }
-        let enabled_value = registry_cell_i64(rows, index, 2)?
-        let name = registry_cell_text(rows, index, 3)?
-        let description = registry_cell_text(rows, index, 4)?
-        let roles_json = registry_cell_text(rows, index, 5)?
-        let projects_json = registry_cell_text(rows, index, 6)?
-        let (source, slug) = registry_origin_source(mut db, skill_id)?
+        let skill_id = row.skill_id.clone()
+        let (source, slug) = registry_origin_source(skill_id.clone())?
         let _ = versioned.insert(skill_id.clone())
         items.push(ManagedSkillView {
             item: SkillItem {
                 skill_id: skill_id,
-                revision: revision_value.to_u64(),
-                name: name,
-                description: description,
-                enabled: enabled_value != 0,
-                roles: registry_decode_roles(roles_json)?,
-                project_ids: registry_decode_projects(projects_json)?,
+                revision: row.revision.to_u64(),
+                name: row.name.clone(),
+                description: row.description.clone(),
+                enabled: row.enabled != 0i64,
+                roles: registry_decode_roles(row.roles_json.clone())?,
+                project_ids: registry_decode_projects(row.project_ids_json.clone())?,
             },
             source: source,
             slug: slug,
         })
     }
-    let legacy_table = db.query(
+    let legacy_count = sql.scalar<i64>(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'",
+        [],
     )?
-    let legacy_count = registry_cell_i64(legacy_table, 0, 0)?
-    if legacy_count != 0 {
-        let legacy = db.query(
+    if legacy_count != 0i64 {
+        let legacy = sql.query_as<RegistryLegacyRow>(
             "SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id",
+            [],
         )?
-        for index in 0..legacy.len() {
-            let raw_id = registry_cell_text(legacy, index, 0)?
-            let .Some(skill_id) = registry_uuid(raw_id) else { continue }
+        for row in legacy.view_of() {
+            let .Some(skill_id) = registry_uuid(row.id.clone()) else { continue }
             if versioned.contains(skill_id.clone()) {
                 continue
             }
             let _ = versioned.insert(skill_id.clone())
-            let source = registry_cell_text(legacy, index, 1)?
-            let slug = registry_cell_text(legacy, index, 2)?
-            let name = registry_cell_text(legacy, index, 3)?
-            let enabled_value = registry_cell_i64(legacy, index, 4)?
             items.push(ManagedSkillView {
                 item: SkillItem {
                     skill_id: skill_id,
                     revision: 0,
-                    name: name,
+                    name: row.name.clone(),
                     description: "",
-                    enabled: enabled_value != 0,
+                    enabled: row.enabled != 0i64,
                     roles: [],
                     project_ids: [],
                 },
-                source: source,
-                slug: slug,
+                source: row.source.clone(),
+                slug: row.slug.clone(),
             })
         }
     }
@@ -477,99 +492,72 @@ priv fn registry_list_views_db(mut db: bsqlite.Database) -> Vec<ManagedSkillView
 priv fn registry_publish(path: str, request: PublishSkill) -> SkillItem needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
     let .Some(request_id) = registry_uuid(request.request_id) else { fail .InvalidRequest }
     let payload = registry_publish_payload(request)
-    let db = registry_open(path, true)?
-    defer bsqlite.Database.close(move db)
+    registry_require_exists(path)?
     let saved = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> SkillItem {
-            let existing_receipt = registry_receipt_tx(mut tx, request_id.clone())?
-            if existing_receipt is .Some(receipt) {
-                if receipt.action != "publish" || receipt.payload != payload {
-                    fail .RequestIdConflict
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> SkillItem {
+                let existing_receipt = registry_receipt_tx(tx, request_id.clone())?
+                if existing_receipt is .Some(receipt) {
+                    if receipt.action != "publish" || receipt.payload != payload {
+                        fail .RequestIdConflict
+                    }
+                    return registry_replay_item_tx(tx, receipt)?
                 }
-                return registry_replay_item_tx(mut tx, receipt)?
-            }
-            let canonical = registry_validate_publish(request.clone())?
-            let canonical_payload = std.json.encode(canonical.clone())
-            let head = registry_head_tx(mut tx, canonical.skill_id)?
-            let revision: u64 = 0
-            let enabled = false
-            if head is .Some(current) {
-                if canonical.expected_revision != current.revision {
-                    fail .StaleRevision
+                let canonical = registry_validate_publish(request.clone())?
+                let canonical_payload = std.json.encode(canonical.clone())
+                let head = registry_head_tx(tx, canonical.skill_id.clone())?
+                let revision: u64 = 0
+                let enabled = false
+                if head is .Some(current) {
+                    if canonical.expected_revision != current.revision {
+                        fail .StaleRevision
+                    }
+                    if current.revision >= 9223372036854775807 {
+                        fail .Unavailable
+                    }
+                    revision = current.revision + 1
+                    enabled = current.enabled
+                    let changed = tx.exec(sql"UPDATE blood_skill_registry SET revision = ${revision.to_i64()}
+                        WHERE skill_id = ${canonical.skill_id.clone()} AND revision = ${current.revision.to_i64()}")?
+                    if changed != 1i64 {
+                        fail .StaleRevision
+                    }
+                } else {
+                    if canonical.expected_revision != 0 {
+                        fail .StaleRevision
+                    }
+                    revision = 1
+                    enabled = false
+                    let inserted = tx.exec(sql"INSERT INTO blood_skill_registry (skill_id, revision, enabled)
+                        VALUES (${canonical.skill_id.clone()}, 1, 0)")?
+                    if inserted != 1i64 {
+                        fail .Unavailable
+                    }
                 }
-                if current.revision >= 9223372036854775807 {
+                let roles_json = std.json.encode(canonical.roles.clone())
+                let projects_json = std.json.encode(canonical.project_ids.clone())
+                let version_inserted = tx.exec(sql"INSERT INTO blood_skill_versions (skill_id, revision, name, description, markdown, roles_json, project_ids_json)
+                     VALUES (${canonical.skill_id.clone()}, ${revision.to_i64()}, ${canonical.name.clone()}, ${canonical.description.clone()}, ${canonical.markdown.clone()}, ${roles_json.clone()}, ${projects_json.clone()})")?
+                if version_inserted != 1i64 {
                     fail .Unavailable
                 }
-                revision = current.revision + 1
-                enabled = current.enabled
-                let changed = tx.exec_params(
-                    "UPDATE blood_skill_registry SET revision = ? WHERE skill_id = ? AND revision = ?",
-                    [
-                        bsqlite.OwnedVal.Int(revision.to_i64()),
-                        bsqlite.OwnedVal.text(canonical.skill_id),
-                        bsqlite.OwnedVal.Int(current.revision.to_i64()),
-                    ],
-                )?
-                if changed != 1 {
-                    fail .StaleRevision
-                }
-            } else {
-                if canonical.expected_revision != 0 {
-                    fail .StaleRevision
-                }
-                revision = 1
-                enabled = false
-                let inserted = tx.exec_params(
-                    "INSERT INTO blood_skill_registry (skill_id, revision, enabled) VALUES (?, 1, 0)",
-                    [bsqlite.OwnedVal.text(canonical.skill_id)],
-                )?
-                if inserted != 1 {
+                let enabled_flag: i64 = if enabled { 1i64 } else { 0i64 }
+                let receipt_inserted = tx.exec(sql"INSERT INTO blood_skill_operations (request_id, action, payload, skill_id, revision, enabled)
+                     VALUES (${request_id.clone()}, 'publish', ${canonical_payload.clone()}, ${canonical.skill_id.clone()}, ${revision.to_i64()}, ${enabled_flag})")?
+                if receipt_inserted != 1i64 {
                     fail .Unavailable
                 }
-            }
-            let roles_json = std.json.encode(canonical.roles.clone())
-            let projects_json = std.json.encode(canonical.project_ids.clone())
-            let version_inserted = tx.exec_params(
-                "INSERT INTO blood_skill_versions (skill_id, revision, name, description, markdown, roles_json, project_ids_json)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(canonical.skill_id),
-                    bsqlite.OwnedVal.Int(revision.to_i64()),
-                    bsqlite.OwnedVal.text(canonical.name),
-                    bsqlite.OwnedVal.text(canonical.description),
-                    bsqlite.OwnedVal.text(canonical.markdown),
-                    bsqlite.OwnedVal.text(roles_json),
-                    bsqlite.OwnedVal.text(projects_json),
-                ],
-            )?
-            if version_inserted != 1 {
-                fail .Unavailable
-            }
-            let enabled_flag: i64 = if enabled { 1 } else { 0 }
-            let receipt_inserted = tx.exec_params(
-                "INSERT INTO blood_skill_operations (request_id, action, payload, skill_id, revision, enabled)
-                 VALUES (?, 'publish', ?, ?, ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                    bsqlite.OwnedVal.text(canonical_payload),
-                    bsqlite.OwnedVal.text(canonical.skill_id),
-                    bsqlite.OwnedVal.Int(revision.to_i64()),
-                    bsqlite.OwnedVal.Int(enabled_flag),
-                ],
-            )?
-            if receipt_inserted != 1 {
-                fail .Unavailable
-            }
-            SkillItem {
-                skill_id: canonical.skill_id.clone(),
-                revision: revision,
-                name: canonical.name.clone(),
-                description: canonical.description.clone(),
-                enabled: enabled,
-                roles: canonical.roles.clone(),
-                project_ids: canonical.project_ids.clone(),
-            }
-        })?
+                SkillItem {
+                    skill_id: canonical.skill_id.clone(),
+                    revision: revision,
+                    name: canonical.name.clone(),
+                    description: canonical.description.clone(),
+                    enabled: enabled,
+                    roles: canonical.roles.clone(),
+                    project_ids: canonical.project_ids.clone(),
+                }
+            })?
+        }
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
@@ -586,50 +574,36 @@ priv fn registry_publish(path: str, request: PublishSkill) -> SkillItem needs { 
 priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
     let .Some(request_id) = registry_uuid(request.request_id) else { fail .InvalidRequest }
     let payload = registry_enabled_payload(request)
-    let db = registry_open(path, true)?
-    defer bsqlite.Database.close(move db)
+    registry_require_exists(path)?
     let saved = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> SkillItem {
-            let existing_receipt = registry_receipt_tx(mut tx, request_id.clone())?
-            if existing_receipt is .Some(receipt) {
-                if receipt.action != "set_enabled" || receipt.payload != payload {
-                    fail .RequestIdConflict
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> SkillItem {
+                let existing_receipt = registry_receipt_tx(tx, request_id.clone())?
+                if existing_receipt is .Some(receipt) {
+                    if receipt.action != "set_enabled" || receipt.payload != payload {
+                        fail .RequestIdConflict
+                    }
+                    return registry_replay_item_tx(tx, receipt)?
                 }
-                return registry_replay_item_tx(mut tx, receipt)?
-            }
-            let .Some(skill_id) = registry_uuid(request.skill_id) else { fail .InvalidRequest }
-            let .Some(head) = registry_head_tx(mut tx, skill_id)? else { fail .UnknownSkill }
-            if request.expected_revision != head.revision {
-                fail .StaleRevision
-            }
-            let enabled_flag: i64 = if request.enabled { 1 } else { 0 }
-            let changed = tx.exec_params(
-                "UPDATE blood_skill_registry SET enabled = ? WHERE skill_id = ? AND revision = ?",
-                [
-                    bsqlite.OwnedVal.Int(enabled_flag),
-                    bsqlite.OwnedVal.text(skill_id),
-                    bsqlite.OwnedVal.Int(head.revision.to_i64()),
-                ],
-            )?
-            if changed != 1 {
-                fail .Unavailable
-            }
-            let receipt_inserted = tx.exec_params(
-                "INSERT INTO blood_skill_operations (request_id, action, payload, skill_id, revision, enabled)
-                 VALUES (?, 'set_enabled', ?, ?, ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                    bsqlite.OwnedVal.text(payload.clone()),
-                    bsqlite.OwnedVal.text(skill_id),
-                    bsqlite.OwnedVal.Int(head.revision.to_i64()),
-                    bsqlite.OwnedVal.Int(enabled_flag),
-                ],
-            )?
-            if receipt_inserted != 1 {
-                fail .Unavailable
-            }
-            registry_item_tx(mut tx, skill_id, head.revision, request.enabled)?
-        })?
+                let .Some(skill_id) = registry_uuid(request.skill_id) else { fail .InvalidRequest }
+                let .Some(head) = registry_head_tx(tx, skill_id.clone())? else { fail .UnknownSkill }
+                if request.expected_revision != head.revision {
+                    fail .StaleRevision
+                }
+                let enabled_flag: i64 = if request.enabled { 1i64 } else { 0i64 }
+                let changed = tx.exec(sql"UPDATE blood_skill_registry SET enabled = ${enabled_flag}
+                    WHERE skill_id = ${skill_id.clone()} AND revision = ${head.revision.to_i64()}")?
+                if changed != 1i64 {
+                    fail .Unavailable
+                }
+                let receipt_inserted = tx.exec(sql"INSERT INTO blood_skill_operations (request_id, action, payload, skill_id, revision, enabled)
+                     VALUES (${request_id.clone()}, 'set_enabled', ${payload.clone()}, ${skill_id.clone()}, ${head.revision.to_i64()}, ${enabled_flag})")?
+                if receipt_inserted != 1i64 {
+                    fail .Unavailable
+                }
+                registry_item_tx(tx, skill_id, head.revision, request.enabled)?
+            })?
+        }
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
@@ -648,27 +622,22 @@ priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem n
 /// concurrent publishes cannot make the write land on a stale revision.
 priv fn registry_set_enabled_current(path: str, skill_id: str, enabled: bool) -> ManagedSkillView needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
     let .Some(canonical_id) = registry_uuid(skill_id) else { fail .InvalidRequest }
-    let db = registry_open(path, true)?
-    defer bsqlite.Database.close(move db)
+    registry_require_exists(path)?
     let saved = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> ManagedSkillView {
-            let .Some(head) = registry_head_tx(mut tx, canonical_id.clone())? else { fail .UnknownSkill }
-            let enabled_flag: i64 = if enabled { 1 } else { 0 }
-            let changed = tx.exec_params(
-                "UPDATE blood_skill_registry SET enabled = ? WHERE skill_id = ? AND revision = ?",
-                [
-                    bsqlite.OwnedVal.Int(enabled_flag),
-                    bsqlite.OwnedVal.text(canonical_id.clone()),
-                    bsqlite.OwnedVal.Int(head.revision.to_i64()),
-                ],
-            )?
-            if changed != 1 {
-                fail .Unavailable
-            }
-            let item = registry_item_tx(mut tx, canonical_id.clone(), head.revision, enabled)?
-            let (source, slug) = registry_origin_source(mut tx, canonical_id)?
-            ManagedSkillView { item: item, source: source, slug: slug }
-        })?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> ManagedSkillView {
+                let .Some(head) = registry_head_tx(tx, canonical_id.clone())? else { fail .UnknownSkill }
+                let enabled_flag: i64 = if enabled { 1i64 } else { 0i64 }
+                let changed = tx.exec(sql"UPDATE blood_skill_registry SET enabled = ${enabled_flag}
+                    WHERE skill_id = ${canonical_id.clone()} AND revision = ${head.revision.to_i64()}")?
+                if changed != 1i64 {
+                    fail .Unavailable
+                }
+                let item = registry_item_tx(tx, canonical_id.clone(), head.revision, enabled)?
+                let (source, slug) = registry_origin_source_tx(tx, canonical_id)?
+                ManagedSkillView { item: item, source: source, slug: slug }
+            })?
+        }
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
@@ -687,10 +656,11 @@ priv fn registry_version(path: str, skill_id: str, revision: u64) -> SkillVersio
     if revision < 1 || revision > 9223372036854775807 {
         fail .UnknownSkill
     }
-    let db = registry_open(path, false)?
-    defer bsqlite.Database.close(move db)
+    registry_require_exists(path)?
     let loaded = try {
-        registry_version_db(mut db, canonical_id, revision)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            registry_version_db(canonical_id, revision)?
+        }
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
@@ -704,25 +674,22 @@ priv fn registry_version(path: str, skill_id: str, revision: u64) -> SkillVersio
     loaded
 }
 
-priv fn registry_version_db(mut db: bsqlite.Database, skill_id: str, revision: u64) -> SkillVersion needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
-    let rows = db.query_params(
+priv fn registry_version_db(skill_id: str, revision: u64) -> SkillVersion needs { sql.Db } fails { sql.Error, SkillError } {
+    let row = sql.query_opt<RegistryVersionRow>(
         "SELECT name, description, markdown FROM blood_skill_versions WHERE skill_id = ? AND revision = ?",
         [
-            bsqlite.OwnedVal.text(skill_id),
-            bsqlite.OwnedVal.Int(revision.to_i64()),
+            sql.text(skill_id),
+            sql.int(revision.to_i64()),
         ],
     )?
-    if rows.is_empty() {
+    let .Some(row) = row else {
         fail .UnknownSkill
     }
-    let name = registry_cell_text(rows, 0, 0)?
-    let description = registry_cell_text(rows, 0, 1)?
-    let markdown = registry_cell_text(rows, 0, 2)?
     SkillVersion {
         skill_id: skill_id.clone(),
         revision: revision,
-        name: name,
-        description: description,
-        markdown: markdown,
+        name: row.name,
+        description: row.description,
+        markdown: row.markdown,
     }
 }

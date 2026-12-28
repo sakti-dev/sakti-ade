@@ -334,41 +334,55 @@ priv fn vr_managed_views(root: str) -> Option<Vec<VrManagedView>> needs {
     .Some(managed)
 }
 
+@derive(sql.Row)
+priv struct VrLegacyRow {
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: i64,
+}
+
+@derive(sql.Row)
+priv struct VrLocalIdRow {
+    pub id: str,
+}
+
 priv fn vr_legacy_managed(path: str) -> Option<Vec<VrManagedView>> needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(db) = vr_open(path) else { return .None }
-    defer bsqlite.Database.close(move db)
-    let table_rows = try {
-        db.query("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'")?
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let managed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let count = try {
+                sql.scalar<i64>(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'",
+                    [],
+                )?
+            } catch {
+                _ => return .None,
+            }
+            if count == 0i64 { return .Some([]) }
+            let rows = try {
+                sql.query_as<VrLegacyRow>(
+                    "SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id",
+                    [],
+                )?
+            } catch {
+                _ => return .None,
+            }
+            let managed: Vec<VrManagedView> = []
+            for row in rows.view_of() {
+                let .Some(id) = canonical_uuid_text(row.id.clone()) else { continue }
+                managed.push(VrManagedView {
+                    id: id, revision: 0u64, enabled: row.enabled != 0i64,
+                    name: row.name.clone(), description: "", source: row.source.clone(), slug: row.slug.clone(),
+                })
+            }
+            .Some(managed)
+        }
     } catch {
         _ => return .None,
     }
-    let .Some(count_cell) = table_rows.cell(0, 0) else { return .None }
-    let count = count_cell.as_i64() ?? 0i64
-    if count == 0i64 { return .Some([]) }
-    let rows = try {
-        db.query("SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id")?
-    } catch {
-        _ => return .None,
-    }
-    let managed: Vec<VrManagedView> = []
-    for index in 0..rows.len() {
-        let .Some(id_cell) = rows.cell(index, 0) else { return .None }
-        let .Some(raw_id) = id_cell.as_str() else { return .None }
-        let .Some(id) = canonical_uuid_text(raw_id.clone()) else { continue }
-        let .Some(source_cell) = rows.cell(index, 1) else { return .None }
-        let .Some(source) = source_cell.as_str() else { return .None }
-        let .Some(slug_cell) = rows.cell(index, 2) else { return .None }
-        let .Some(slug) = slug_cell.as_str() else { return .None }
-        let .Some(name_cell) = rows.cell(index, 3) else { return .None }
-        let .Some(name) = name_cell.as_str() else { return .None }
-        let .Some(enabled_cell) = rows.cell(index, 4) else { return .None }
-        let enabled_value = enabled_cell.as_i64() ?? 0i64
-        managed.push(VrManagedView {
-            id: id, revision: 0u64, enabled: enabled_value != 0i64,
-            name: name.clone(), description: "", source: source.clone(), slug: slug.clone(),
-        })
-    }
-    .Some(managed)
+    managed
 }
 
 priv fn vr_regular_file(path: str) -> bool needs { SkillFs } {
@@ -378,40 +392,47 @@ priv fn vr_regular_file(path: str) -> bool needs { SkillFs } {
     }
 }
 
-priv fn vr_open(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => return .None,
-    }
-    if !exists { return .None }
-    let opened = host_blood.missions.integration.open_delivery(path, false) catch { _ => return .None }
-    .Some(opened)
-}
-
 /// Rust `list_local_skill_enablement`.
 priv fn vr_local_enablement(path: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(db) = vr_open(path) else { return .None }
-    defer bsqlite.Database.close(move db)
-    let rows = try { db.query("SELECT id FROM local_skill_enablement")? } catch { _ => return .None }
-    let ids: Vec<str> = []
-    for index in 0..rows.len() {
-        let .Some(cell) = rows.cell(index, 0) else { return .None }
-        let .Some(id) = cell.as_str() else { return .None }
-        ids.push(id.clone())
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let ids = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let rows = try {
+                sql.query_as<VrLocalIdRow>("SELECT id FROM local_skill_enablement", [])?
+            } catch {
+                _ => return .None,
+            }
+            let ids: Vec<str> = []
+            for row in rows.view_of() {
+                ids.push(row.id.clone())
+            }
+            .Some(ids)
+        }
+    } catch {
+        _ => return .None,
     }
-    .Some(ids)
+    ids
 }
 
 /// Rust `local_skill_enabled`.
 priv fn vr_local_enabled(path: str, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(db) = vr_open(path) else { return .None }
-    defer bsqlite.Database.close(move db)
-    let rows = try {
-        db.query_params("SELECT 1 FROM local_skill_enablement WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let enabled = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let found = try {
+                sql.scalar_opt<i64>(
+                    "SELECT 1 FROM local_skill_enablement WHERE id = ?",
+                    [sql.text(id)],
+                )?
+            } catch {
+                _ => return .None,
+            }
+            .Some(found is .Some(_))
+        }
     } catch {
         _ => return .None,
     }
-    .Some(!rows.is_empty())
+    enabled
 }
 
 priv struct VrLocalSkill {

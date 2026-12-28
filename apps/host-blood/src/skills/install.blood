@@ -43,6 +43,7 @@ priv struct CandidateState {
     pub found: Vec<Candidate>,
 }
 
+@derive(sql.Row)
 priv struct OriginRow {
     pub kind: str,
     pub external_id: str,
@@ -53,6 +54,15 @@ priv struct OriginRow {
     pub skill_id: str,
     pub revision: u64,
     pub fingerprint: str,
+}
+
+@derive(sql.Row)
+priv struct LegacyManagedRow {
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: i64,
 }
 
 priv struct LegacyManaged {
@@ -321,85 +331,53 @@ priv fn acquire_collected(slug: str, root: str) -> CollectedSkill needs { SkillF
 
 // --- SQLite helpers ----------------------------------------------------------
 
-priv fn open_install(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .Unavailable,
-    }
-    if !exists { fail .Unavailable }
-    let opened = host_blood.missions.integration.open_delivery(path, writable) catch { _ => fail .Unavailable }
-    opened
+priv fn install_require_exists(path: str) needs { std.sys.Fs } fails { InstallError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
 }
 
-priv fn cell_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { InstallError } {
-    let cell = rows.cell(index, column) ?? fail .Unavailable
-    let value = cell.as_str() ?? fail .Unavailable
-    value.clone()
+priv fn origin_checked(row: Option<OriginRow>) -> Option<OriginRow> fails { InstallError } {
+    let .Some(origin) = row else { return .None }
+    if origin.revision < 1u64 { fail .Unavailable }
+    .Some(origin.clone())
 }
 
-priv fn cell_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> i64 fails { InstallError } {
-    let cell = rows.cell(index, column) ?? fail .Unavailable
-    cell.as_i64() ?? fail .Unavailable
-}
-
-priv fn origin_from_row(rows: bsqlite.RowSet, index: u64) -> OriginRow fails { InstallError } {
-    let kind = cell_text(rows, index, 0)?
-    let external_id = cell_text(rows, index, 1)?
-    let request_id = cell_text(rows, index, 2)?
-    let source = cell_text(rows, index, 3)?
-    let slug = cell_text(rows, index, 4)?
-    let expected = cell_i64(rows, index, 5)?
-    let skill_id = cell_text(rows, index, 6)?
-    let revision = cell_i64(rows, index, 7)?
-    let fingerprint = cell_text(rows, index, 8)?
-    if expected < 0 || revision < 1 { fail .Unavailable }
-    OriginRow {
-        kind: kind, external_id: external_id, request_id: request_id, source: source, slug: slug,
-        expected_revision: expected.to_u64(), skill_id: skill_id, revision: revision.to_u64(),
-        fingerprint: fingerprint,
-    }
-}
-
-priv fn origin_by_request(mut db: bsqlite.Database, request_id: str) -> Option<OriginRow> needs { std.sys.Fs } fails { InstallError } {
-    let rows = try {
-        db.query_params(
+priv fn origin_by_request(request_id: str) -> Option<OriginRow> needs { sql.Db } fails { InstallError } {
+    let row = try {
+        sql.query_opt<OriginRow>(
             "SELECT kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint
              FROM blood_skill_origins WHERE request_id = ? LIMIT 1",
-            [bsqlite.OwnedVal.text(request_id)],
+            [sql.text(request_id)],
         )?
     } catch {
         _ => fail .Unavailable,
     }
-    if rows.is_empty() { return .None }
-    .Some(origin_from_row(rows, 0)?)
+    origin_checked(row)?
 }
 
-priv fn origin_by_source(mut db: bsqlite.Database, kind: str, source: str, slug: str) -> Option<OriginRow> needs { std.sys.Fs } fails { InstallError } {
-    let rows = try {
-        db.query_params(
+priv fn origin_by_source(kind: str, source: str, slug: str) -> Option<OriginRow> needs { sql.Db } fails { InstallError } {
+    let row = try {
+        sql.query_opt<OriginRow>(
             "SELECT kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint
              FROM blood_skill_origins WHERE kind = ? AND source = ? AND slug = ? LIMIT 1",
-            [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(source), bsqlite.OwnedVal.text(slug)],
+            [sql.text(kind), sql.text(source), sql.text(slug)],
         )?
     } catch {
         _ => fail .Unavailable,
     }
-    if rows.is_empty() { return .None }
-    .Some(origin_from_row(rows, 0)?)
+    origin_checked(row)?
 }
 
-priv fn origin_by_external(mut db: bsqlite.Database, kind: str, external_id: str) -> Option<OriginRow> needs { std.sys.Fs } fails { InstallError } {
-    let rows = try {
-        db.query_params(
+priv fn origin_by_external(kind: str, external_id: str) -> Option<OriginRow> needs { sql.Db } fails { InstallError } {
+    let row = try {
+        sql.query_opt<OriginRow>(
             "SELECT kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint
              FROM blood_skill_origins WHERE kind = ? AND external_id = ? LIMIT 1",
-            [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(external_id)],
+            [sql.text(kind), sql.text(external_id)],
         )?
     } catch {
         _ => fail .Unavailable,
     }
-    if rows.is_empty() { return .None }
-    .Some(origin_from_row(rows, 0)?)
+    origin_checked(row)?
 }
 
 priv fn save_origin(
@@ -414,32 +392,30 @@ priv fn save_origin(
     revision: u64,
     fingerprint: str,
 ) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let db = open_install(path, true)?
+    install_require_exists(path)?
     let changed = try {
-        db.exec_params(
-            "INSERT OR REPLACE INTO blood_skill_origins(
-                kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint)
-             VALUES (?,?,?,?,?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(kind),
-                bsqlite.OwnedVal.text(external_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(source),
-                bsqlite.OwnedVal.text(slug),
-                bsqlite.OwnedVal.Int(expected_revision.to_i64()),
-                bsqlite.OwnedVal.text(skill_id),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-                bsqlite.OwnedVal.text(fingerprint),
-            ],
-        )?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "INSERT OR REPLACE INTO blood_skill_origins(
+                    kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint)
+                 VALUES (?,?,?,?,?,?,?,?,?)",
+                [
+                    sql.text(kind),
+                    sql.text(external_id),
+                    sql.text(request_id),
+                    sql.text(source),
+                    sql.text(slug),
+                    sql.int(expected_revision.to_i64()),
+                    sql.text(skill_id),
+                    sql.int(revision.to_i64()),
+                    sql.text(fingerprint),
+                ],
+            )?
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .Unavailable
-        },
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
-    if changed != 1 { fail .Unavailable }
+    if changed != 1i64 { fail .Unavailable }
     ()
 }
 
@@ -452,29 +428,27 @@ priv fn save_install_request(
     skill_id: str,
     revision: u64,
 ) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let db = open_install(path, true)?
+    install_require_exists(path)?
     let changed = try {
-        db.exec_params(
-            "INSERT OR REPLACE INTO blood_skill_install_requests(
-                request_id, payload, kind, external_id, skill_id, revision)
-             VALUES (?,?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(payload),
-                bsqlite.OwnedVal.text(kind),
-                bsqlite.OwnedVal.text(external_id),
-                bsqlite.OwnedVal.text(skill_id),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-            ],
-        )?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "INSERT OR REPLACE INTO blood_skill_install_requests(
+                    request_id, payload, kind, external_id, skill_id, revision)
+                 VALUES (?,?,?,?,?,?)",
+                [
+                    sql.text(request_id),
+                    sql.text(payload),
+                    sql.text(kind),
+                    sql.text(external_id),
+                    sql.text(skill_id),
+                    sql.int(revision.to_i64()),
+                ],
+            )?
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .Unavailable
-        },
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
-    if changed != 1 { fail .Unavailable }
+    if changed != 1i64 { fail .Unavailable }
     ()
 }
 
@@ -485,50 +459,44 @@ priv fn insert_files(
     files: Vec<CollectedFile>,
 ) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
     if files.is_empty() { return () }
-    let db = open_install(path, true)?
-    for file in files.view_of() {
-        let result = try {
-            db.exec_params(
-                "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content) VALUES (?,?,?,?)",
-                [
-                    bsqlite.OwnedVal.text(skill_id.clone()),
-                    bsqlite.OwnedVal.Int(revision.to_i64()),
-                    bsqlite.OwnedVal.text(file.path.clone()),
-                    bsqlite.OwnedVal.text(file.content.clone()),
-                ],
-            )?
-        } catch {
-            _ => {
-                bsqlite.Database.close(move db)
-                fail .Unavailable
-            },
+    install_require_exists(path)?
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            for file in files.view_of() {
+                let _ = sql.exec(
+                    "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content) VALUES (?,?,?,?)",
+                    [
+                        sql.text(skill_id),
+                        sql.int(revision.to_i64()),
+                        sql.text(file.path.clone()),
+                        sql.text(file.content.clone()),
+                    ],
+                )?
+            }
         }
-        let _ = result
+    } catch {
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
     ()
 }
 
 priv fn copy_files(path: str, skill_id: str, from_revision: u64, to_revision: u64) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let db = open_install(path, true)?
-    let copied = try {
-        db.exec_params(
-            "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content)
-             SELECT skill_id, ?, path, content FROM blood_skill_files WHERE skill_id = ? AND revision = ?",
-            [
-                bsqlite.OwnedVal.Int(to_revision.to_i64()),
-                bsqlite.OwnedVal.text(skill_id),
-                bsqlite.OwnedVal.Int(from_revision.to_i64()),
-            ],
-        )?
+    install_require_exists(path)?
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec(
+                "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content)
+                 SELECT skill_id, ?, path, content FROM blood_skill_files WHERE skill_id = ? AND revision = ?",
+                [
+                    sql.int(to_revision.to_i64()),
+                    sql.text(skill_id),
+                    sql.int(from_revision.to_i64()),
+                ],
+            )?
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .Unavailable
-        },
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
-    let _ = copied
     ()
 }
 
@@ -541,62 +509,55 @@ priv fn registry_item(skill_id: str) -> SkillItem needs { Registry } fails { Ins
 }
 
 priv fn head_revision(path: str, skill_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let db = open_install(path, false)?
-    let rows = try {
-        db.query_params(
-            "SELECT revision FROM blood_skill_registry WHERE skill_id = ?",
-            [bsqlite.OwnedVal.text(skill_id)],
-        )?
+    install_require_exists(path)?
+    let loaded = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let queried = try {
+                sql.scalar_opt<i64>(
+                    "SELECT revision FROM blood_skill_registry WHERE skill_id = ?",
+                    [sql.text(skill_id)],
+                )?
+            } catch {
+                sql.Error.Decode => fail .Unavailable,
+                _ => fail .NotFound,
+            }
+            let .Some(revision) = queried else { return .None }
+            if revision < 1i64 { return .None }
+            .Some(revision.to_u64())
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .NotFound
-        },
+        InstallError.Unavailable => fail .Unavailable,
+        InstallError.NotFound => fail .NotFound,
+        _ => fail .Unavailable,
     }
-    if rows.is_empty() {
-        bsqlite.Database.close(move db)
-        return .None
-    }
-    let revision = cell_i64(rows, 0, 0) catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .Unavailable
-        },
-    }
-    bsqlite.Database.close(move db)
-    if revision < 1i64 { return .None }
-    .Some(revision.to_u64())
+    loaded
 }
 
 priv fn file_content(path: str, skill_id: str, revision: u64, file_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let db = open_install(path, false)?
-    let rows = try {
-        db.query_params(
-            "SELECT content FROM blood_skill_files WHERE skill_id = ? AND revision = ? AND path = ?",
-            [
-                bsqlite.OwnedVal.text(skill_id),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-                bsqlite.OwnedVal.text(file_path),
-            ],
-        )?
+    install_require_exists(path)?
+    let loaded = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let queried = try {
+                sql.scalar_opt<Option<str>>(
+                    "SELECT content FROM blood_skill_files WHERE skill_id = ? AND revision = ? AND path = ?",
+                    [
+                        sql.text(skill_id),
+                        sql.int(revision.to_i64()),
+                        sql.text(file_path),
+                    ],
+                )?
+            } catch {
+                sql.Error.Decode => fail .Unavailable,
+                _ => return .None,
+            }
+            let .Some(value) = queried else { return .None }
+            let .Some(content) = value else { fail .Unavailable }
+            .Some(content)
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            return .None
-        },
+        _ => fail .Unavailable,
     }
-    if rows.is_empty() {
-        bsqlite.Database.close(move db)
-        return .None
-    }
-    let content = cell_text(rows, 0, 0) catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .Unavailable
-        },
-    }
-    bsqlite.Database.close(move db)
-    .Some(content)
+    loaded
 }
 
 priv fn first_hex_flip(id: str) -> str {
@@ -631,27 +592,27 @@ priv fn install_skill_outcome(path: str, request: InstallSkillSource) -> Install
         request_id: request_id.clone(), source: source.clone(), slug: slug.clone(),
         expected_revision: request.expected_revision,
     })
-    let db = open_install(path, true)?
-    let existing_request = origin_by_request(mut db, request_id.clone()) catch {
-        error => {
-            bsqlite.Database.close(move db)
-            fail error
-        },
+    install_require_exists(path)?
+    let existing_request = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            origin_by_request(request_id.clone())?
+        }
+    } catch {
+        _ => fail .Unavailable,
     }
     if existing_request is .Some(origin) {
         let matches = origin.kind == "managed" && origin.source == source && origin.slug == slug
             && origin.expected_revision == request.expected_revision
-        bsqlite.Database.close(move db)
         if !matches { fail .RequestIdConflict }
         return InstallOutcome { item: registry_item(origin.skill_id)?, created: false }
     }
-    let existing_origin = origin_by_source(mut db, "managed", source.clone(), slug.clone()) catch {
-        error => {
-            bsqlite.Database.close(move db)
-            fail error
-        },
+    let existing_origin = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            origin_by_source("managed", source.clone(), slug.clone())?
+        }
+    } catch {
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
     if existing_origin is .Some(origin) {
         if request.expected_revision != 0u64 && request.expected_revision != origin.revision {
             fail .StaleRevision
@@ -710,48 +671,41 @@ priv fn install_source_skill(path: str, source: str, slug: str) -> InstallOutcom
 // --- Adoption of existing Rust managed skills --------------------------------
 
 priv fn legacy_managed_rows(path: str) -> Vec<LegacyManaged> needs { std.sys.Fs, std.sys.Clock } {
-    let db = match try open_install(path, false) {
-        .Ok(db) => db,
-        .Err(_) => return [],
-    }
-    let table_rows = try {
-        db.query("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'")?
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let legacy = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let table_count = try {
+                sql.scalar<i64>(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'",
+                    [],
+                )?
+            } catch {
+                _ => return [],
+            }
+            if table_count == 0i64 { return [] }
+            let rows = try {
+                sql.query_as<LegacyManagedRow>(
+                    "SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id",
+                    [],
+                )?
+            } catch {
+                _ => return [],
+            }
+            let out: Vec<LegacyManaged> = Vec.with_capacity<LegacyManaged>(rows.len())
+            for row in rows.view_of() {
+                out.push(LegacyManaged {
+                    id: row.id.clone(),
+                    source: row.source.clone(),
+                    slug: row.slug.clone(),
+                    name: row.name.clone(),
+                    enabled: row.enabled != 0i64,
+                })
+            }
+            out
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            return []
-        },
+        _ => return [],
     }
-    if table_rows.is_empty() {
-        bsqlite.Database.close(move db)
-        return []
-    }
-    let table_count = match table_rows.cell(0, 0) {
-        .Some(cell) => cell.as_i64() ?? 0,
-        .None => 0,
-    }
-    if table_count == 0 {
-        bsqlite.Database.close(move db)
-        return []
-    }
-    let rows = try {
-        db.query("SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id")?
-    } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            return []
-        },
-    }
-    let legacy: Vec<LegacyManaged> = Vec.with_capacity<LegacyManaged>(rows.len())
-    for index in 0..rows.len() {
-        let id = cell_text(rows, index, 0) catch { _ => continue }
-        let source = cell_text(rows, index, 1) catch { _ => continue }
-        let slug = cell_text(rows, index, 2) catch { _ => continue }
-        let name = cell_text(rows, index, 3) catch { _ => continue }
-        let enabled = cell_i64(rows, index, 4) catch { _ => 0i64 }
-        legacy.push(LegacyManaged { id: id, source: source, slug: slug, name: name, enabled: enabled != 0 })
-    }
-    bsqlite.Database.close(move db)
     legacy
 }
 
@@ -768,24 +722,24 @@ priv fn adopt_one(path: str, data_dir: str, legacy: LegacyManaged) needs {
 } fails { InstallError } {
     let .Some(skill_id) = canonical_uuid_text(legacy.id) else { return () }
     let source = ascii_lower(legacy.source)
-    let db = open_install(path, false)?
-    let by_source = origin_by_source(mut db, "managed", source.clone(), legacy.slug.clone()) catch {
-        error => {
-            bsqlite.Database.close(move db)
-            fail error
-        },
+    install_require_exists(path)?
+    let by_source = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            origin_by_source("managed", source.clone(), legacy.slug.clone())?
+        }
+    } catch {
+        _ => fail .Unavailable,
     }
     if by_source is .Some(_) {
-        bsqlite.Database.close(move db)
         return ()
     }
-    let by_id = origin_by_external(mut db, "managed", skill_id.clone()) catch {
-        error => {
-            bsqlite.Database.close(move db)
-            fail error
-        },
+    let by_id = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            origin_by_external("managed", skill_id.clone())?
+        }
+    } catch {
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
     if by_id is .Some(_) { return () }
     let root = std.path.join(std.path.join(data_dir, "skills"), skill_id.clone())
     let manifest = std.path.join(root.clone(), "SKILL.md")
@@ -910,20 +864,22 @@ priv fn local_has_control(value: str) -> bool {
 }
 
 priv fn local_enabled(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let db = match try open_install(path, false) {
-        .Ok(db) => db,
-        .Err(_) => return false,
-    }
-    let rows = try {
-        db.query_params("SELECT 1 FROM local_skill_enablement WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let present = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let found = try {
+                sql.scalar_opt<i64>(
+                    "SELECT 1 FROM local_skill_enablement WHERE id = ?",
+                    [sql.text(id)],
+                )?
+            } catch {
+                _ => return false,
+            }
+            found is .Some(_)
+        }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            return false
-        },
+        _ => return false,
     }
-    let present = !rows.is_empty()
-    bsqlite.Database.close(move db)
     present
 }
 
@@ -987,17 +943,14 @@ priv fn local_item(entry: LocalEntry, enabled: bool) -> LocalSkillItem {
 }
 
 priv fn local_origin(path: str, id: str) -> Option<OriginRow> needs { std.sys.Fs, std.sys.Clock } {
-    let db = match try open_install(path, false) {
-        .Ok(db) => db,
-        .Err(_) => return .None,
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let origin = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            origin_by_external("local", id)?
+        }
+    } catch {
+        _ => return .None,
     }
-    let origin = origin_by_external(mut db, "local", id) catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            return .None
-        },
-    }
-    bsqlite.Database.close(move db)
     origin
 }
 
@@ -1078,21 +1031,24 @@ priv fn set_local_enabled_skill(
         if entry.id == id { found = .Some(entry.clone()) }
     }
     let .Some(entry) = found else { fail .NotFound }
-    let db = open_install(path, true)?
-    let changed = try {
-        if enabled {
-            db.exec_params("INSERT OR IGNORE INTO local_skill_enablement(id) VALUES (?)", [bsqlite.OwnedVal.text(id.clone())])?
-        } else {
-            db.exec_params("DELETE FROM local_skill_enablement WHERE id = ?", [bsqlite.OwnedVal.text(id.clone())])?
+    install_require_exists(path)?
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            if enabled {
+                sql.exec(
+                    "INSERT OR IGNORE INTO local_skill_enablement(id) VALUES (?)",
+                    [sql.text(id.clone())],
+                )?
+            } else {
+                sql.exec(
+                    "DELETE FROM local_skill_enablement WHERE id = ?",
+                    [sql.text(id.clone())],
+                )?
+            }
         }
     } catch {
-        _ => {
-            bsqlite.Database.close(move db)
-            fail .Unavailable
-        },
+        _ => fail .Unavailable,
     }
-    bsqlite.Database.close(move db)
-    let _ = changed
     let skill_id = local_skill_uuid(entry.id.clone())
     if local_origin(path, id.clone()) is .Some(origin) {
         sync_enabled(skill_id, origin.revision, enabled, "local") catch { _ => () }
@@ -1138,14 +1094,14 @@ pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
     fn installed(source: str, slug: str) -> bool fails { InstallError } {
         let .Some(canonical) = canonical_repository(source) else { return false }
         if !valid_skill_slug(slug.clone()) { return false }
-        let db = open_install(path, true)?
-        let origin = origin_by_source(mut db, "managed", canonical, slug) catch {
-            error => {
-                bsqlite.Database.close(move db)
-                fail error
-            },
+        install_require_exists(path)?
+        let origin = try {
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                origin_by_source("managed", canonical, slug)?
+            }
+        } catch {
+            _ => fail .Unavailable,
         }
-        bsqlite.Database.close(move db)
         origin is .Some(_)
     }
 

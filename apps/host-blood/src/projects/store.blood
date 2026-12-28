@@ -2,11 +2,11 @@ namespace host_blood.projects
 
 /// File-backed [[Store]] over the Host's `projects` table.
 ///
-/// A thin adapter over `pkg/bsqlite`: each operation opens the database, uses
-/// bound parameters, and closes it again. The store never creates or migrates
-/// schema — the database is prepared by the Host (`apps/host/reylo/schema.sql`)
-/// or by a test fixture — and every engine failure maps to
-/// [[ProjectError.StoreUnavailable]].
+/// A thin adapter over `pkg/sql` and `sql.sqlite`: each operation opens the
+/// database, uses bound parameters, and closes it again. The store never
+/// creates or migrates schema — the database is prepared by the Host
+/// (`apps/host/reylo/schema.sql`) or by a test fixture — and every engine
+/// failure maps to [[ProjectError.StoreUnavailable]].
 ///
 /// Reads follow `apps/host/src/plan/queries/list_projects.sql` and
 /// `find_project_by_common_dir.sql`; `register` runs the
@@ -24,41 +24,62 @@ pub layer SqliteStore(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
+@derive(sql.Row)
+priv struct StoreProjectRow {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+}
+
 /// Read every project in insertion order, matching `list_projects.sql`.
-priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProjectError } {
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT project_id, name, root_path FROM projects ORDER BY rowid")?
-    let projects: Vec<Project> = []
-    for index in 0..rows.len() {
-        projects.push(store_project_at(rows, index)?)
+priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProjectError } {
+    store_require_existing(path)?
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        let rows = sql.query_as<StoreProjectRow>("SELECT project_id, name, root_path FROM projects ORDER BY rowid", [])?
+        let projects: Vec<Project> = []
+        for row in rows.view_of() {
+            projects.push(Project {
+                project_id: row.project_id.clone(),
+                name: row.name.clone(),
+                root_path: row.root_path.clone(),
+            })
+        }
+        Snapshot { projects }
     }
-    Snapshot { projects }
 }
 
 /// Register `checkout` once: an existing `common_dir` wins over the requested
 /// `project_id`, `name`, and `root_path`.
-priv fn store_write_registration(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProjectError } {
+priv fn store_write_registration(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProjectError } {
     store_require_existing(path)?
-    let db = host_blood.missions.integration.open_bsqlite_retry(path, true)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    let existing = db.query_params("SELECT project_id, name, root_path FROM projects WHERE common_dir = ?", [bsqlite.OwnedVal.text(checkout.common_dir)])?
-    if !existing.is_empty() {
-        let stored = store_project_at(existing, 0)?
-        let _ = db.exec("ROLLBACK")?
-        return Registration { created: false, project: stored }
-    }
-    let inserted = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(checkout.name), bsqlite.OwnedVal.text(checkout.root_path), bsqlite.OwnedVal.text(checkout.common_dir)])?
-    if inserted != 1 { fail .StoreUnavailable }
-    let _ = db.exec("COMMIT")?
-    Registration {
-        created: true,
-        project: Project {
-            project_id: project_id.clone(),
-            name: checkout.name.clone(),
-            root_path: checkout.root_path.clone(),
-        },
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx_write(|mut tx: sql.Tx| -> Registration {
+            let existing = tx.query_opt<StoreProjectRow>(
+                sql"SELECT project_id, name, root_path FROM projects WHERE common_dir = ${checkout.common_dir.clone()}",
+            )?
+            if existing is .Some(stored) {
+                return Registration {
+                    created: false,
+                    project: Project {
+                        project_id: stored.project_id.clone(),
+                        name: stored.name.clone(),
+                        root_path: stored.root_path.clone(),
+                    },
+                }
+            }
+            let inserted = tx.exec(
+                sql"INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (${project_id.clone()}, ${checkout.name.clone()}, ${checkout.root_path.clone()}, ${checkout.common_dir.clone()})",
+            )?
+            if inserted != 1i64 { fail ProjectError.StoreUnavailable }
+            Registration {
+                created: true,
+                project: Project {
+                    project_id: project_id.clone(),
+                    name: checkout.name.clone(),
+                    root_path: checkout.root_path.clone(),
+                },
+            }
+        })?
     }
 }
 
@@ -66,19 +87,4 @@ priv fn store_write_registration(path: str, checkout: Checkout, project_id: str)
 priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { ProjectError } {
     let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail .StoreUnavailable }
     if !exists { fail .StoreUnavailable }
-}
-
-/// Decode one `projects` row (project_id, name, root_path) at `index`.
-priv fn store_project_at(rows: bsqlite.RowSet, index: u64) -> Project fails { ProjectError } {
-    let project_id = store_text_at(rows, index, 0)?
-    let name = store_text_at(rows, index, 1)?
-    let root_path = store_text_at(rows, index, 2)?
-    Project { project_id, name, root_path }
-}
-
-/// Own the TEXT content of one cell; missing or non-TEXT cells are unavailable.
-priv fn store_text_at(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { ProjectError } {
-    let .Some(cell) = rows.cell(index, column) else { fail .StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
-    text.clone()
 }

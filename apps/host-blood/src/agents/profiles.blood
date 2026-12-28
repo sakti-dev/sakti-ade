@@ -170,53 +170,57 @@ priv fn profiles_pi_custom_valid(id: str) -> bool {
 
 // --- SQLite plumbing ---------------------------------------------------------
 
-/// Open a prepared Host database using the delivery WAL retry pattern.
-priv fn profiles_open(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .StoreUnavailable,
-    }
-    if !exists {
-        fail .StoreUnavailable
-    }
-    let opened = host_blood.missions.integration.open_delivery(path, writable) catch {
-        _ => fail .StoreUnavailable,
-    }
-    opened
+@derive(sql.Row)
+priv struct ProfilesRow {
+    pub profile_id: str,
+    pub name: str,
+    pub configuration: str,
 }
 
-priv fn profiles_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { ConfigError } {
-    let cell = rows.cell(index, column) ?? fail .StoreUnavailable
-    let value = cell.as_str() ?? fail .StoreUnavailable
-    value.clone()
+@derive(sql.Row)
+priv struct ProfilesReceiptRow {
+    pub action: str,
+    pub payload: str,
+    pub profile_id: Option<str>,
 }
 
-priv fn profiles_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
-    let cell = rows.cell(index, column) ?? return .None
-    let value = cell.as_str() ?? return .None
-    .Some(value.clone())
+@derive(sql.Row)
+priv struct ProfilesDocumentRow {
+    pub document: str,
 }
 
 priv fn profiles_decode_configuration(raw: str) -> Configuration fails { ConfigError } {
     std.json.decode<Configuration>(raw) ?? fail .StoreUnavailable
 }
 
+priv fn profiles_decode_preferences(document: str) -> ModelPreferences fails { ConfigError } {
+    let saved = std.json.decode<ModelPreferences>(document) ?? fail .StoreUnavailable
+    if saved.revision > REVISION_LIMIT {
+        fail .StoreUnavailable
+    }
+    saved
+}
+
 // --- Profiles ----------------------------------------------------------------
 
 priv fn profiles_list(path: str) -> AgentProfiles needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
     profiles_require_existing(path)?
-    let db = profiles_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query("SELECT profile_id, name, configuration FROM agents_profiles ORDER BY sequence") ?? fail .StoreUnavailable
+    let rows = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<ProfilesRow>(
+                "SELECT profile_id, name, configuration FROM agents_profiles ORDER BY sequence",
+                [],
+            )?
+        }
+    } catch {
+        _ => fail .StoreUnavailable,
+    }
     let profiles: Vec<AgentProfile> = []
-    for index in 0..rows.len() {
-        let profile_id = profiles_text(rows, index, 0)?
-        let name = profiles_text(rows, index, 1)?
-        let configuration = profiles_text(rows, index, 2)?
+    for row in rows.view_of() {
         profiles.push(AgentProfile {
-            profile_id: profile_id,
-            name: name,
-            selection: profiles_decode_configuration(configuration)?,
+            profile_id: row.profile_id.clone(),
+            name: row.name.clone(),
+            selection: profiles_decode_configuration(row.configuration.clone())?,
         })
     }
     AgentProfiles { profiles: profiles }
@@ -225,10 +229,12 @@ priv fn profiles_list(path: str) -> AgentProfiles needs { std.sys.Fs, std.sys.Cl
 priv fn profiles_find(path: str, profile_id: str) -> Option<AgentProfile> needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
     let .Some(canonical) = profiles_uuid(profile_id) else { fail .InvalidRequest }
     profiles_require_existing(path)?
-    let db = profiles_open(path, false)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        profiles_find_tx(mut db, canonical)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<AgentProfile> {
+                profiles_find_tx(tx, canonical)?
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.StoreUnavailable => fail .StoreUnavailable,
@@ -237,29 +243,22 @@ priv fn profiles_find(path: str, profile_id: str) -> Option<AgentProfile> needs 
     result
 }
 
-priv fn profiles_find_tx(mut db: bsqlite.Database, profile_id: str) -> Option<AgentProfile> needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query_params(
-        "SELECT profile_id, name, configuration FROM agents_profiles WHERE profile_id = ?",
-        [bsqlite.OwnedVal.text(profile_id)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
-    let saved_id = profiles_text(rows, 0, 0)?
-    let name = profiles_text(rows, 0, 1)?
-    let configuration = profiles_text(rows, 0, 2)?
+priv fn profiles_find_tx(tx: sql.Tx, profile_id: str) -> Option<AgentProfile> needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = tx.query_opt<ProfilesRow>(
+        sql"SELECT profile_id, name, configuration FROM agents_profiles WHERE profile_id = ${profile_id.clone()}",
+    )? else { return .None }
     .Some(AgentProfile {
-        profile_id: saved_id,
-        name: name,
-        selection: profiles_decode_configuration(configuration)?,
+        profile_id: row.profile_id.clone(),
+        name: row.name.clone(),
+        selection: profiles_decode_configuration(row.configuration.clone())?,
     })
 }
 
-priv fn profiles_custom_models_tx(mut db: bsqlite.Database, agent_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
+priv fn profiles_custom_models_tx(tx: sql.Tx, agent_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, ConfigError } {
     if !supports_custom_models(agent_id.clone()) {
         return []
     }
-    let saved = profiles_preferences_tx(mut db, agent_id)?
+    let saved = profiles_preferences_tx(tx, agent_id)?
     saved.custom
 }
 
@@ -276,9 +275,11 @@ priv fn profiles_create(path: str, input: CreateAgentProfile) -> ProfileAccepted
     // Receipts are checked before any configuration or name validation so an
     // exact retry keeps returning its saved profile even if catalog state moved.
     let saved = try {
-        let db = profiles_open(path, false)?
-        defer bsqlite.Database.close(move db)
-        profiles_receipt_tx(mut db, request_id.clone())?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<ProfileReceipt> {
+                profiles_receipt_tx(tx, request_id.clone())?
+            })?
+        }
     } catch {
         ConfigError.StoreUnavailable => fail .StoreUnavailable,
         _ => fail .StoreUnavailable,
@@ -289,9 +290,11 @@ priv fn profiles_create(path: str, input: CreateAgentProfile) -> ProfileAccepted
         }
         let .Some(profile_id) = receipt.profile_id else { fail .StoreUnavailable }
         let existing = try {
-            let db = profiles_open(path, false)?
-            defer bsqlite.Database.close(move db)
-            profiles_find_tx(mut db, profile_id)?
+            provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> Option<AgentProfile> {
+                    profiles_find_tx(tx, profile_id)?
+                })?
+            }
         } catch {
             ConfigError.StoreUnavailable => fail .StoreUnavailable,
             _ => fail .StoreUnavailable,
@@ -300,63 +303,53 @@ priv fn profiles_create(path: str, input: CreateAgentProfile) -> ProfileAccepted
         return ProfileAccepted { profile: profile, replayed: true }
     }
 
-    let db = profiles_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let accepted = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> ProfileAccepted {
-            let again = profiles_receipt_tx(mut tx, request_id.clone())?
-            if again is .Some(receipt) {
-                if receipt.action != "profile" || receipt.payload != body {
-                    fail .RequestIdConflict
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> ProfileAccepted {
+                let again = profiles_receipt_tx(tx, request_id.clone())?
+                if again is .Some(receipt) {
+                    if receipt.action != "profile" || receipt.payload != body {
+                        fail .RequestIdConflict
+                    }
+                    let .Some(profile_id) = receipt.profile_id else { fail .StoreUnavailable }
+                    let .Some(profile) = profiles_find_tx(tx, profile_id)? else { fail .StoreUnavailable }
+                    return ProfileAccepted { profile: profile, replayed: true }
                 }
-                let .Some(profile_id) = receipt.profile_id else { fail .StoreUnavailable }
-                let .Some(profile) = profiles_find_tx(mut tx, profile_id)? else { fail .StoreUnavailable }
-                return ProfileAccepted { profile: profile, replayed: true }
-            }
-            if request.name.len() > PROFILE_NAME_LIMIT {
-                fail .RequestTooLarge
-            }
-            if request.name.trim().is_empty() || profiles_has_control(request.name.clone()) {
-                fail .InvalidRequest
-            }
-            let custom = profiles_custom_models_tx(mut tx, request.selection.agent_id.clone())?
-            Catalog.validate(request.selection.clone(), custom, false)?
-            let count_rows = tx.query("SELECT count(*) AS total FROM agents_profiles")?
-            let .Some(count_cell) = count_rows.cell(0, 0) else { fail .StoreUnavailable }
-            let count = count_cell.as_i64() ?? fail .StoreUnavailable
-            if count >= 128 {
-                fail .ProfileLimitReached
-            }
-            let profile_uuid = std.Uuid.v4() ?? fail .StoreUnavailable
-            let profile_id = std.Uuid.text(profile_uuid)
-            let configuration = std.json.encode(request.selection.clone())
-            let inserted = tx.exec_params(
-                "INSERT INTO agents_profiles (profile_id, name, configuration) VALUES (?, ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(profile_id.clone()),
-                    bsqlite.OwnedVal.text(request.name.clone()),
-                    bsqlite.OwnedVal.text(configuration),
-                ],
-            )?
-            if inserted != 1 { fail .StoreUnavailable }
-            let recorded = tx.exec_params(
-                "INSERT INTO agents_operations (request_id, action, payload, profile_id) VALUES (?, 'profile', ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(request_id.clone()),
-                    bsqlite.OwnedVal.text(body.clone()),
-                    bsqlite.OwnedVal.text(profile_id.clone()),
-                ],
-            )?
-            if recorded != 1 { fail .StoreUnavailable }
-            ProfileAccepted {
-                profile: AgentProfile {
-                    profile_id: profile_id,
-                    name: request.name.clone(),
-                    selection: request.selection.clone(),
-                },
-                replayed: false,
-            }
-        })?
+                if request.name.len() > PROFILE_NAME_LIMIT {
+                    fail .RequestTooLarge
+                }
+                if request.name.trim().is_empty() || profiles_has_control(request.name.clone()) {
+                    fail .InvalidRequest
+                }
+                let custom = profiles_custom_models_tx(tx, request.selection.agent_id.clone())?
+                Catalog.validate(request.selection.clone(), custom, false)?
+                let count = tx.scalar<i64>(
+                    sql"SELECT count(*) FROM agents_profiles",
+                )?
+                if count >= 128i64 {
+                    fail .ProfileLimitReached
+                }
+                let profile_uuid = std.Uuid.v4() ?? fail .StoreUnavailable
+                let profile_id = std.Uuid.text(profile_uuid)
+                let configuration = std.json.encode(request.selection.clone())
+                let inserted = tx.exec(
+                    sql"INSERT INTO agents_profiles (profile_id, name, configuration) VALUES (${profile_id.clone()}, ${request.name.clone()}, ${configuration.clone()})",
+                )?
+                if inserted != 1i64 { fail .StoreUnavailable }
+                let recorded = tx.exec(
+                    sql"INSERT INTO agents_operations (request_id, action, payload, profile_id) VALUES (${request_id.clone()}, 'profile', ${body.clone()}, ${profile_id.clone()})",
+                )?
+                if recorded != 1i64 { fail .StoreUnavailable }
+                ProfileAccepted {
+                    profile: AgentProfile {
+                        profile_id: profile_id,
+                        name: request.name.clone(),
+                        selection: request.selection.clone(),
+                    },
+                    replayed: false,
+                }
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.RequestTooLarge => fail .RequestTooLarge,
@@ -380,18 +373,14 @@ priv struct ProfileReceipt {
     pub profile_id: Option<str>,
 }
 
-priv fn profiles_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<ProfileReceipt> needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query_params(
-        "SELECT action, payload, profile_id FROM agents_operations WHERE request_id = ?",
-        [bsqlite.OwnedVal.text(request_id)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
+priv fn profiles_receipt_tx(tx: sql.Tx, request_id: str) -> Option<ProfileReceipt> needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = tx.query_opt<ProfilesReceiptRow>(
+        sql"SELECT action, payload, profile_id FROM agents_operations WHERE request_id = ${request_id.clone()}",
+    )? else { return .None }
     .Some(ProfileReceipt {
-        action: profiles_text(rows, 0, 0)?,
-        payload: profiles_text(rows, 0, 1)?,
-        profile_id: profiles_optional_text(rows, 0, 2),
+        action: row.action.clone(),
+        payload: row.payload.clone(),
+        profile_id: row.profile_id.clone(),
     })
 }
 
@@ -403,10 +392,12 @@ priv fn profiles_model_preferences(path: str, agent_id: str) -> ModelPreferences
     }
     profiles_known_agent(agent_id.clone())?
     profiles_require_existing(path)?
-    let db = profiles_open(path, false)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        profiles_preferences_tx(mut db, agent_id)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> ModelPreferences {
+                profiles_preferences_tx(tx, agent_id.clone())?
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.UnknownAgent => fail .UnknownAgent,
@@ -443,41 +434,37 @@ priv fn profiles_save_model_preferences(path: str, agent_id: str, request: Model
     }
 
     profiles_require_existing(path)?
-    let db = profiles_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> ModelPreferences {
-            let previous = profiles_preferences_tx(mut tx, agent_id.clone())?
-            if previous.revision != request.revision {
-                fail .StaleRevision
-            }
-            for id in request.custom.view_of() {
-                if !previous.custom.contains(id.clone()) && advertised.contains(id.clone()) {
-                    fail .InvalidRequest
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> ModelPreferences {
+                let previous = profiles_preferences_tx(tx, agent_id.clone())?
+                if previous.revision != request.revision {
+                    fail .StaleRevision
                 }
-            }
-            if previous.revision >= REVISION_LIMIT {
-                fail .RevisionExhausted
-            }
-            let next = ModelPreferences {
-                revision: previous.revision + 1,
-                hidden: request.hidden.clone(),
-                favorites: request.favorites.clone(),
-                order: request.order.clone(),
-                custom: request.custom.clone(),
-            }
-            let document = std.json.encode(next.clone())
-            let changed = tx.exec_params(
-                "INSERT INTO agent_model_preferences (agent_id, document) VALUES (?, ?)
-                 ON CONFLICT(agent_id) DO UPDATE SET document = excluded.document",
-                [
-                    bsqlite.OwnedVal.text(agent_id.clone()),
-                    bsqlite.OwnedVal.text(document),
-                ],
-            )?
-            if changed != 1 { fail .StoreUnavailable }
-            next
-        })?
+                for id in request.custom.view_of() {
+                    if !previous.custom.contains(id.clone()) && advertised.contains(id.clone()) {
+                        fail .InvalidRequest
+                    }
+                }
+                if previous.revision >= REVISION_LIMIT {
+                    fail .RevisionExhausted
+                }
+                let next = ModelPreferences {
+                    revision: previous.revision + 1,
+                    hidden: request.hidden.clone(),
+                    favorites: request.favorites.clone(),
+                    order: request.order.clone(),
+                    custom: request.custom.clone(),
+                }
+                let document = std.json.encode(next.clone())
+                let changed = tx.exec(
+                    sql"INSERT INTO agent_model_preferences (agent_id, document) VALUES (${agent_id.clone()}, ${document.clone()})
+                     ON CONFLICT(agent_id) DO UPDATE SET document = excluded.document",
+                )?
+                if changed != 1i64 { fail .StoreUnavailable }
+                next
+            })?
+        }
     } catch {
         ConfigError.InvalidRequest => fail .InvalidRequest,
         ConfigError.RequestTooLarge => fail .RequestTooLarge,
@@ -514,12 +501,10 @@ priv fn profiles_known_agent(agent_id: str) -> Vec<str> needs { Catalog } fails 
     models
 }
 
-priv fn profiles_preferences_tx(mut db: bsqlite.Database, agent_id: str) -> ModelPreferences needs { std.sys.Fs } fails { bsqlite.Error, ConfigError } {
-    let rows = db.query_params(
-        "SELECT document FROM agent_model_preferences WHERE agent_id = ?",
-        [bsqlite.OwnedVal.text(agent_id)],
-    )?
-    if rows.is_empty() {
+priv fn profiles_preferences_tx(tx: sql.Tx, agent_id: str) -> ModelPreferences needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = tx.query_opt<ProfilesDocumentRow>(
+        sql"SELECT document FROM agent_model_preferences WHERE agent_id = ${agent_id.clone()}",
+    )? else {
         return ModelPreferences {
             revision: 0,
             hidden: [],
@@ -528,12 +513,23 @@ priv fn profiles_preferences_tx(mut db: bsqlite.Database, agent_id: str) -> Mode
             custom: [],
         }
     }
-    let document = profiles_text(rows, 0, 0)?
-    let saved = std.json.decode<ModelPreferences>(document) ?? fail .StoreUnavailable
-    if saved.revision > REVISION_LIMIT {
-        fail .StoreUnavailable
+    profiles_decode_preferences(row.document.clone())?
+}
+
+priv fn profiles_preferences_sql(agent_id: str) -> ModelPreferences needs { sql.Db } fails { sql.Error, ConfigError } {
+    let .Some(row) = sql.query_opt<ProfilesDocumentRow>(
+        "SELECT document FROM agent_model_preferences WHERE agent_id = ?",
+        [sql.text(agent_id)],
+    )? else {
+        return ModelPreferences {
+            revision: 0,
+            hidden: [],
+            favorites: [],
+            order: [],
+            custom: [],
+        }
     }
-    saved
+    profiles_decode_preferences(row.document.clone())?
 }
 
 priv fn profiles_require_existing(path: str) needs { std.sys.Fs } fails { ConfigError } {

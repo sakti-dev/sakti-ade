@@ -47,7 +47,7 @@ priv fn pm_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { b
 }
 
 test "Captain preference defaults, persists across reopen, and leaves Mission and Worker rows alone" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-permission-mode")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -91,7 +91,7 @@ test "Captain preference defaults, persists across reopen, and leaves Mission an
 }
 
 test "Captain preference refuses an undecodable stored mode and preserves a seeded identity" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("plan-permission-seeded")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

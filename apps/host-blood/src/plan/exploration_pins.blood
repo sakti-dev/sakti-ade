@@ -10,6 +10,7 @@ pub fn valid_commit_id(id: str) -> bool {
 }
 
 /// One Project's durable registry identity, including the private Git common directory.
+@derive(sql.Row)
 priv struct RegisteredProject {
     pub project_id: str,
     pub name: str,
@@ -21,33 +22,22 @@ priv struct RegisteredProject {
 ///
 /// A missing row is [[Option.None]] so the caller can report ProjectUnavailable. Opening or
 /// querying an unprepared/unavailable database remains a storage error.
-priv fn pins_lookup(db_path: str, project_id: str) -> Option<RegisteredProject> needs { std.sys.Fs } fails { bsqlite.Error, PinError } {
-    let db = bsqlite.Database.open(db_path)?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT project_id, name, root_path, common_dir FROM projects WHERE project_id = ?",
-        [bsqlite.OwnedVal.text(project_id)],
-    )?
-    if rows.is_empty() {
-        return .None
+priv fn pins_lookup(db_path: str, project_id: str) -> Option<RegisteredProject> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PinError } {
+    let exists = match (try std.sys.Fs.exists(db_path)) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
     }
-    .Some(RegisteredProject {
-        project_id: pins_text(rows, 0, 0)?,
-        name: pins_text(rows, 0, 1)?,
-        root_path: pins_text(rows, 0, 2)?,
-        common_dir: pins_text(rows, 0, 3)?,
-    })
-}
-
-/// One required TEXT cell of the registry row; malformed storage is StoreUnavailable.
-priv fn pins_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { PinError } {
-    let .Some(cell) = rows.cell(index, column) else { fail .StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
-    text.clone()
+    if !exists { fail .StoreUnavailable }
+    provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+        sql.query_opt<RegisteredProject>(
+            "SELECT project_id, name, root_path, common_dir FROM projects WHERE project_id = ?",
+            [sql.text(project_id)],
+        )?
+    }
 }
 
 priv fn resolve_pin_checkout(db_path: str, project_id: str) -> RegisteredProject needs {
-    host_blood.projects.CheckoutResolver, std.sys.Fs,
+    host_blood.projects.CheckoutResolver, std.sys.Fs, std.sys.Clock,
 } fails { PinError } {
     let found = try { pins_lookup(db_path, project_id)? } catch { _ => fail .StoreUnavailable }
     let .Some(saved) = found else { fail .ProjectUnavailable }
@@ -67,8 +57,8 @@ pub layer ExplorationPins.Git(db_path: str): ExplorationPins needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Process,
     std.sys.Fs,
-    std.sys.Env,
     std.sys.Clock,
+    std.sys.Env,
 } {
     fn pin(project: ProjectScope) -> EvidencePin fails { PinError } {
         let saved = resolve_pin_checkout(db_path, project.project_id)?
