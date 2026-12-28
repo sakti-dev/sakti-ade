@@ -18,37 +18,10 @@ pub enum AssessmentAdmission {
     AlreadyRunning,
 }
 
-priv const RESERVE_ASSESSMENT_SESSION: str = """
-INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
-VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-"""
-
-priv const RESERVE_ASSESSMENT_ATTEMPT: str = """
-INSERT INTO assessment_attempts(id,session,state) VALUES(?1,?2,'reserved')
-"""
-
-priv const ASSESSMENT_SESSION_CONFLICT: str = """
-SELECT 1 FROM assessment_sessions WHERE id=?1 OR parent=?2 OR active=?3
-UNION ALL SELECT 1 FROM assessment_attempts WHERE id=?1 LIMIT 1
-"""
-
-priv const LOAD_ASSESSMENT_ADMISSION: str = """
-SELECT a.state FROM assessment_sessions s
-JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
-WHERE s.id=?1 AND s.active=?2 AND s.parent=?3 AND s.mission=?4
-  AND s.kind=?5 AND s.seal=?6 AND s.selection=?7 AND s.cwd_identity=?8
-  AND a.session=?1
-"""
-
-priv const CLAIM_ASSESSMENT_ATTEMPT: str = """
-UPDATE assessment_attempts SET state='running'
-WHERE id=?1 AND session=?2 AND state='reserved'
-AND EXISTS (
-    SELECT 1 FROM assessment_sessions
-    WHERE id=?2 AND active=?1 AND parent=?3 AND mission=?4
-      AND kind=?5 AND seal=?6 AND selection=?7 AND cwd_identity=?8
-)
-"""
+@derive(sql.Row)
+priv struct AaStateRow {
+    pub state: str,
+}
 
 priv fn assessment_attempt_kind_key(kind: AssessmentKind) -> str {
     match kind {
@@ -63,51 +36,38 @@ priv fn assessment_attempt_kind_key(kind: AssessmentKind) -> str {
 pub fn reserve_assessment_attempt(
     path: str, binding: AssessmentBinding, cwd_identity: str,
 ) -> AssessmentReservation needs {
-    std.sys.Fs, AssessmentSubmissionOwner,
+    std.sys.Fs, sql.Db, AssessmentSubmissionOwner,
 } fails { AssessmentAttemptError } {
-    let db = bsqlite.Database.open_rw(path) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let current = AssessmentSubmissionOwner.current(mut tx, binding.clone()) catch {
+    let _ = path
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let current = AssessmentSubmissionOwner.current(tx, binding.clone()) catch {
             _ => fail AssessmentAttemptError.Unavailable,
         }
         if !current {
             fail AssessmentAttemptError.Stale
         }
-        let existing = tx.query_params(
-            ASSESSMENT_SESSION_CONFLICT,
-            [
-                bsqlite.OwnedVal.text(binding.session_id.clone()),
-                bsqlite.OwnedVal.text(binding.parent_id.clone()),
-                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-            ],
+        let existing = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM assessment_sessions
+                WHERE id=${binding.session_id.clone()} OR parent=${binding.parent_id.clone()}
+                  OR active=${binding.attempt_id.clone()}
+                UNION ALL SELECT 1 FROM assessment_attempts WHERE id=${binding.attempt_id.clone()} LIMIT 1",
         ) catch { _ => fail AssessmentAttemptError.Unavailable }
-        if !existing.is_empty() {
+        if existing is .Some(_) {
             fail AssessmentAttemptError.Stale
         }
-        let session_inserted = tx.exec_params(
-            RESERVE_ASSESSMENT_SESSION,
-            [
-                bsqlite.OwnedVal.text(binding.session_id.clone()),
-                bsqlite.OwnedVal.text(binding.parent_id.clone()),
-                bsqlite.OwnedVal.text(assessment_attempt_kind_key(binding.kind)),
-                bsqlite.OwnedVal.text(binding.mission_id.clone()),
-                bsqlite.OwnedVal.text(binding.seal.clone()),
-                bsqlite.OwnedVal.text(binding.selection_json.clone()),
-                bsqlite.OwnedVal.text(cwd_identity.clone()),
-                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-            ],
+        let session_inserted = tx.exec(
+            sql"INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
+                VALUES(${binding.session_id.clone()},${binding.parent_id.clone()},
+                  ${assessment_attempt_kind_key(binding.kind)},${binding.mission_id.clone()},
+                  ${binding.seal.clone()},${binding.selection_json.clone()},
+                  ${cwd_identity.clone()},${binding.attempt_id.clone()})",
         ) catch { _ => fail AssessmentAttemptError.Unavailable }
         if session_inserted != 1i64 {
             fail AssessmentAttemptError.Stale
         }
-        let attempt_inserted = tx.exec_params(
-            RESERVE_ASSESSMENT_ATTEMPT,
-            [
-                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-                bsqlite.OwnedVal.text(binding.session_id.clone()),
-            ],
+        let attempt_inserted = tx.exec(
+            sql"INSERT INTO assessment_attempts(id,session,state)
+                VALUES(${binding.attempt_id.clone()},${binding.session_id.clone()},'reserved')",
         ) catch { _ => fail AssessmentAttemptError.Unavailable }
         if attempt_inserted != 1i64 {
             fail AssessmentAttemptError.Stale
@@ -129,57 +89,49 @@ pub fn reserve_assessment_attempt(
 pub fn admit_assessment_attempt(
     path: str, reservation: AssessmentReservation,
 ) -> AssessmentAdmission needs {
-    std.sys.Fs, AssessmentSubmissionOwner,
+    std.sys.Fs, sql.Db, AssessmentSubmissionOwner,
 } fails { AssessmentAttemptError } {
+    let _ = path
     let binding = reservation.binding.clone()
-    let db = bsqlite.Database.open_rw(path) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AssessmentAdmission {
-        let current = AssessmentSubmissionOwner.current(mut tx, binding.clone()) catch {
+    sql.tx_write(|mut tx: sql.Tx| -> AssessmentAdmission {
+        let current = AssessmentSubmissionOwner.current(tx, binding.clone()) catch {
             _ => fail AssessmentAttemptError.Unavailable,
         }
         if !current {
             fail AssessmentAttemptError.Stale
         }
-        let rows = tx.query_params(
-            LOAD_ASSESSMENT_ADMISSION,
-            [
-                bsqlite.OwnedVal.text(binding.session_id.clone()),
-                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-                bsqlite.OwnedVal.text(binding.parent_id.clone()),
-                bsqlite.OwnedVal.text(binding.mission_id.clone()),
-                bsqlite.OwnedVal.text(assessment_attempt_kind_key(binding.kind)),
-                bsqlite.OwnedVal.text(binding.seal.clone()),
-                bsqlite.OwnedVal.text(binding.selection_json.clone()),
-                bsqlite.OwnedVal.text(reservation.cwd_identity.clone()),
-            ],
+        let row = tx.query_opt<AaStateRow>(
+            sql"SELECT a.state AS state FROM assessment_sessions s
+                JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+                WHERE s.id=${binding.session_id.clone()} AND s.active=${binding.attempt_id.clone()}
+                  AND s.parent=${binding.parent_id.clone()} AND s.mission=${binding.mission_id.clone()}
+                  AND s.kind=${assessment_attempt_kind_key(binding.kind)}
+                  AND s.seal=${binding.seal.clone()} AND s.selection=${binding.selection_json.clone()}
+                  AND s.cwd_identity=${reservation.cwd_identity.clone()}
+                  AND a.session=${binding.session_id.clone()}",
         ) catch { _ => fail AssessmentAttemptError.Unavailable }
-        let .Some(cell) = rows.cell(0u64, 0u64) else {
+        let .Some(row) = row else {
             fail AssessmentAttemptError.Stale
         }
-        let .Some(value) = cell.as_str() else {
-            fail AssessmentAttemptError.Stale
-        }
-        let state = value.clone()
+        let state = row.state.clone()
         if state == "running" {
             return .AlreadyRunning
         }
         if state != "reserved" {
             fail AssessmentAttemptError.Stale
         }
-        let claimed = tx.exec_params(
-            CLAIM_ASSESSMENT_ATTEMPT,
-            [
-                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-                bsqlite.OwnedVal.text(binding.session_id.clone()),
-                bsqlite.OwnedVal.text(binding.parent_id.clone()),
-                bsqlite.OwnedVal.text(binding.mission_id.clone()),
-                bsqlite.OwnedVal.text(assessment_attempt_kind_key(binding.kind)),
-                bsqlite.OwnedVal.text(binding.seal.clone()),
-                bsqlite.OwnedVal.text(binding.selection_json.clone()),
-                bsqlite.OwnedVal.text(reservation.cwd_identity.clone()),
-            ],
+        let claimed = tx.exec(
+            sql"UPDATE assessment_attempts SET state='running'
+                WHERE id=${binding.attempt_id.clone()} AND session=${binding.session_id.clone()}
+                  AND state='reserved'
+                AND EXISTS (
+                    SELECT 1 FROM assessment_sessions
+                    WHERE id=${binding.session_id.clone()} AND active=${binding.attempt_id.clone()}
+                      AND parent=${binding.parent_id.clone()} AND mission=${binding.mission_id.clone()}
+                      AND kind=${assessment_attempt_kind_key(binding.kind)}
+                      AND seal=${binding.seal.clone()} AND selection=${binding.selection_json.clone()}
+                      AND cwd_identity=${reservation.cwd_identity.clone()}
+                )",
         ) catch { _ => fail AssessmentAttemptError.Unavailable }
         if claimed != 1i64 {
             fail AssessmentAttemptError.Stale

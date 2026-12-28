@@ -46,126 +46,15 @@ priv fn er_canonical_uuid(value: str) -> bool {
     std.Uuid.text(parsed) == value
 }
 
-priv fn er_optional_text(
-    rows: bsqlite.RowSet,
-    ordinal: u64,
-    column: u64,
-) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
-}
-
-priv fn er_optional_i64(
-    rows: bsqlite.RowSet,
-    ordinal: u64,
-    column: u64,
-) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    .Some(value)
-}
-
 /// Resolve the completed Captain Explore attempt for one worker inside the
 /// caller's transaction. The evidence must be completed, readable, mounted
 /// only inside the Mission's Projects, and have no explicit path restriction.
 pub fn completed_attempt_in_db(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     worker_id: str,
     project_ids: Vec<str>,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT t.attempt_id, r.parent_scope, a.parent_conversation, r.preset,
-                r.status, t.state, a.cancelled, t.final_report, t.reply,
-                a.mounts, r.arguments
-         FROM subagent_runs r
-         JOIN subagent_assignments a ON a.child_id=r.id
-         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
-         WHERE r.id=?",
-        [bsqlite.OwnedVal.text(worker_id)],
-    )?
-    if rows.is_empty() {
-        return .None
-    }
-    let attempt_id = er_optional_text(rows, 0, 0)
-    let parent_scope = er_optional_text(rows, 0, 1)
-    let parent_conversation = er_optional_text(rows, 0, 2)
-    let preset = er_optional_text(rows, 0, 3)
-    let run_status = er_optional_text(rows, 0, 4)
-    let attempt_state = er_optional_text(rows, 0, 5)
-    let cancelled = er_optional_i64(rows, 0, 6)
-    let final_report = er_optional_text(rows, 0, 7)
-    let reply = er_optional_text(rows, 0, 8)
-    let mounts_text = er_optional_text(rows, 0, 9)
-    let arguments_text = er_optional_text(rows, 0, 10)
-    let attempt_id = match attempt_id {
-        .Some(value) => value,
-        .None => return .None,
-    }
-    let scope_ok = match parent_scope {
-        .Some(value) => value == "plan",
-        .None => false,
-    }
-    let conversation_ok = match parent_conversation {
-        .Some(value) => value == "captain",
-        .None => false,
-    }
-    let preset_ok = match preset {
-        .Some(value) => value == "explore",
-        .None => false,
-    }
-    let run_ok = match run_status {
-        .Some(value) => value == "completed",
-        .None => false,
-    }
-    let attempt_ok = match attempt_state {
-        .Some(value) => value == "completed",
-        .None => false,
-    }
-    let cancelled_ok = match cancelled {
-        .Some(value) => value == 0,
-        .None => false,
-    }
-    if !scope_ok || !conversation_ok || !preset_ok || !run_ok || !attempt_ok || !cancelled_ok {
-        return .None
-    }
-    let report_text = match final_report {
-        .Some(text) => text,
-        .None => "",
-    }
-    let reply_text = match reply {
-        .Some(text) => text,
-        .None => "",
-    }
-    if report_text.trim().is_empty() && reply_text.trim().is_empty() {
-        return .None
-    }
-    let .Some(arguments) = arguments_text else { return .None }
-    let paths = match try std.json.decode<ErArguments>(arguments) {
-        .Ok(value) => value.paths,
-        .Err(_) => return .None,
-    }
-    if paths is .Some(list) && list.len() > 0 {
-        return .None
-    }
-    let .Some(mounts_json) = mounts_text else { return .None }
-    let mounts = match try std.json.decode<Vec<ErMount>>(mounts_json) {
-        .Ok(value) => value,
-        .Err(_) => return .None,
-    }
-    if mounts.len() == 0 {
-        return .None
-    }
-    let allowed = Set.new<str>()
-    for project_id in project_ids.view_of() {
-        let _ = allowed.insert(project_id.clone())
-    }
-    for mount in mounts.view_of() {
-        if !allowed.contains(mount.project_id.clone()) {
-            return .None
-        }
-    }
-    .Some(attempt_id)
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    er_completed_attempt_tx(tx, worker_id, project_ids)?
 }
 
 @derive(sql.Row)

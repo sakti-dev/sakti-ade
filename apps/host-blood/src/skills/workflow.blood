@@ -157,50 +157,33 @@ priv fn workflow_role_label(role: host_blood.toolkits.codemode.ToolkitRole) -> s
     }
 }
 
-priv fn workflow_open(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs } fails { SkillError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .Unavailable,
-    }
-    if !exists {
-        fail .Unavailable
-    }
-    let opened = try {
-        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-    }
-    match opened {
-        .Ok(db) => {
-            db.set_busy_timeout(std.time.millis(1000))
-            db
-        },
-        .Err(_) => fail .Unavailable,
-    }
+priv fn workflow_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
+    )?
+    count != 0i64
 }
 
-priv fn workflow_cell_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(index, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
-}
-
-priv fn workflow_cell_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(index, column) else { return .None }
-    cell.as_i64()
-}
-
-priv fn workflow_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { SkillError } {
-    let rows = try {
-        db.query_params(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-            [bsqlite.OwnedVal.text(name)],
-        )?
-    } catch {
-        _ => fail .Unavailable,
+priv fn workflow_catalog_tx(tx: sql.Tx) -> Vec<CatalogSkill> needs { sql.Db } fails { sql.Error, SkillError } {
+    let rows = tx.query_as<WorkflowCatalogRow>(
+        sql"SELECT r.skill_id, r.revision, r.enabled, v.name
+         FROM blood_skill_registry r
+         JOIN blood_skill_versions v ON v.skill_id=r.skill_id AND v.revision=r.revision
+         ORDER BY v.name, r.skill_id",
+    )?
+    let items: Vec<CatalogSkill> = []
+    for row in rows.view_of() {
+        if row.revision < 1i64 {
+            fail .Unavailable
+        }
+        items.push(CatalogSkill {
+            skill_id: row.skill_id.clone(),
+            revision: row.revision.to_u64(),
+            enabled: row.enabled != 0i64,
+            name: row.name.clone(),
+        })
     }
-    match workflow_cell_i64(rows, 0, 0) {
-        .Some(value) => value != 0,
-        .None => false,
-    }
+    items
 }
 
 priv fn workflow_names_empty(names: Vec<Vec<str>>) -> bool {
@@ -210,36 +193,6 @@ priv fn workflow_names_empty(names: Vec<Vec<str>>) -> bool {
         }
     }
     true
-}
-
-priv fn workflow_catalog(mut db: bsqlite.Database) -> Vec<CatalogSkill> needs { std.sys.Fs } fails { SkillError } {
-    let rows = try {
-        db.query(
-            "SELECT r.skill_id, r.revision, r.enabled, v.name
-             FROM blood_skill_registry r
-             JOIN blood_skill_versions v ON v.skill_id=r.skill_id AND v.revision=r.revision
-             ORDER BY v.name, r.skill_id",
-        )?
-    } catch {
-        _ => fail .Unavailable,
-    }
-    let items: Vec<CatalogSkill> = []
-    for index in 0..rows.len() {
-        let skill_id = workflow_cell_text(rows, index, 0) ?? fail .Unavailable
-        let revision_value = workflow_cell_i64(rows, index, 1) ?? fail .Unavailable
-        let enabled_value = workflow_cell_i64(rows, index, 2) ?? fail .Unavailable
-        let name = workflow_cell_text(rows, index, 3) ?? fail .Unavailable
-        if revision_value < 1 {
-            fail .Unavailable
-        }
-        items.push(CatalogSkill {
-            skill_id: skill_id,
-            revision: revision_value.to_u64(),
-            enabled: enabled_value != 0,
-            name: name,
-        })
-    }
-    items
 }
 
 priv fn workflow_table_exists_db(name: str) -> bool needs { sql.Db } fails { SkillError } {
@@ -345,22 +298,26 @@ pub fn publish_workflow(
     approval_key: str,
     project_id: str,
     workflow_json: str,
-) -> () needs { std.sys.Fs } fails { SkillError } {
-    let db = workflow_open(path, true)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        publish_workflow_in(mut tx, approval_key.clone(), project_id.clone(), workflow_json.clone())?
-    }) catch {
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
+    let _ = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                publish_workflow_in(tx, approval_key.clone(), project_id.clone(), workflow_json.clone())?
+            })?
+        }
+    } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
+        SkillError.StaleRevision => fail .StaleRevision,
         _ => fail .Unavailable,
     }
 }
 
 /// Publish the selected revisions as part of an existing approval transaction.
 pub fn publish_workflow_in(
-    mut tx: bsqlite.Database, approval_key: str, project_id: str, workflow_json: str,
-) needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
+    tx: sql.Tx, approval_key: str, project_id: str, workflow_json: str,
+) needs { sql.Db } fails { sql.Error, SkillError } {
     let .Some(project) = workflow_uuid(project_id) else { fail .InvalidRequest }
     if approval_key.is_empty() || approval_key.len() > 512 {
         fail .InvalidRequest
@@ -370,53 +327,39 @@ pub fn publish_workflow_in(
         fail .InvalidRequest
     }
 
-    if !workflow_table_exists(mut tx, "blood_project_workflow_approvals")? {
+    if !workflow_table_exists_tx(tx, "blood_project_workflow_approvals")? {
         if workflow_names_empty(names.clone()) { return () }
         fail .Unavailable
     }
-    if wdb_same_key(mut tx, project.clone(), approval_key.clone())? { return () }
-    let catalog = workflow_catalog(mut tx)?
+    if wdb_same_key(tx, project.clone(), approval_key.clone())? { return () }
+    let catalog = workflow_catalog_tx(tx)?
     let resolved = workflow_resolve_names(names, catalog)?
-    let _ = tx.exec_params(
-        "INSERT INTO blood_project_workflow_approvals(project_id,approval_key,legacy)
-         VALUES(?,?,0)
+    let _ = tx.exec(
+        sql"INSERT INTO blood_project_workflow_approvals(project_id,approval_key,legacy)
+         VALUES(${project.clone()},${approval_key.clone()},0)
          ON CONFLICT(project_id) DO UPDATE SET approval_key=excluded.approval_key, legacy=0",
-        [bsqlite.OwnedVal.text(project.clone()), bsqlite.OwnedVal.text(approval_key.clone())],
     )?
-    let _ = tx.exec_params(
-        "DELETE FROM blood_project_workflow_items WHERE project_id=?",
-        [bsqlite.OwnedVal.text(project.clone())],
+    let _ = tx.exec(
+        sql"DELETE FROM blood_project_workflow_items WHERE project_id=${project.clone()}",
     )?
-    for item in resolved.view_of() {
-        let _ = tx.exec_params(
-            "INSERT INTO blood_project_workflow_items(
+    for index in 0..resolved.len() {
+        let .Some(item) = resolved.get_cloned(index) else { fail .Unavailable }
+        let _ = tx.exec(
+            sql"INSERT INTO blood_project_workflow_items(
                 project_id,role,position,skill_id,revision,name)
-             VALUES(?,?,?,?,?,?)",
-            [
-                bsqlite.OwnedVal.text(project.clone()),
-                bsqlite.OwnedVal.text(item.role.clone()),
-                bsqlite.OwnedVal.Int(item.position.to_i64()),
-                bsqlite.OwnedVal.text(item.skill_id.clone()),
-                bsqlite.OwnedVal.Int(item.revision.to_i64()),
-                bsqlite.OwnedVal.text(item.name.clone()),
-            ],
+             VALUES(${project.clone()},${item.role.clone()},${item.position.to_i64()},${item.skill_id.clone()},${item.revision.to_i64()},${item.name.clone()})",
         )?
     }
 }
 
-priv fn wdb_same_key(mut tx: bsqlite.Database, project: str, approval_key: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = tx.query_params(
-        "SELECT approval_key FROM blood_project_workflow_approvals WHERE project_id=?",
-        [bsqlite.OwnedVal.text(project)],
+priv fn wdb_same_key(tx: sql.Tx, project: str, approval_key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let saved = tx.scalar_opt<str>(
+        sql"SELECT approval_key FROM blood_project_workflow_approvals WHERE project_id=${project.clone()}",
     )?
-    if rows.is_empty() {
-        return false
+    match saved {
+        .Some(key) => key == approval_key,
+        .None => false,
     }
-    let key = match workflow_cell_text(rows, 0, 0) {
-        .Some(value) => value,
-        .None => return false,
-    }
-    key == approval_key
 }
 
 priv fn workflow_items_db(

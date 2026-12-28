@@ -44,18 +44,37 @@ priv fn ar_owner() -> OverflowOwner {
     }
 }
 
-priv fn ar_publish_committed(fixture: ArFixture, id: str, text: str, ended_ms: u64) needs {
-    std.sys.Fs, std.os.Libc,
+priv fn ar_stage_tx(
+    fixture: ArFixture, id: str, content: [u8], ended_ms: u64,
+) -> Result<OverflowArtifact, OverflowPublishError> needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
 } {
-    let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-    let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-    let content = std.bytes.of_str(text.clone())
-    let artifact = stage_overflow(mut db, fixture.root.clone(), ar_owner(), id.clone(), content.view_of(), ended_ms) catch {
-        _ => assert false,
+    let result: Result<OverflowArtifact, OverflowPublishError> = try {
+        let produced = provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> OverflowArtifact {
+                stage_overflow(tx, fixture.root.clone(), ar_owner(), id.clone(), content, ended_ms)?
+            })?
+        }
+        let ok: Result<OverflowArtifact, OverflowPublishError> = .Ok(produced)
+        ok
+    } catch {
+        OverflowPublishError.InvalidRequest => .Err(OverflowPublishError.InvalidRequest),
+        OverflowPublishError.Conflict => .Err(OverflowPublishError.Conflict),
+        OverflowPublishError.Unavailable => .Err(OverflowPublishError.Unavailable),
+        _ => .Err(OverflowPublishError.Unavailable),
     }
-    let _ = db.exec_params("COMMIT", []) catch { _ => assert false }
+    result
+}
+
+priv fn ar_publish_committed(fixture: ArFixture, id: str, text: str, ended_ms: u64) needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
+    let content = std.bytes.of_str(text.clone())
+    let artifact = match ar_stage_tx(fixture, id, content.view_of(), ended_ms) {
+        .Ok(value) => value,
+        .Err(_) => assert false,
+    }
     artifact.keep()
-    bsqlite.Database.close(move db)
 }
 
 priv fn ar_write_private(path: str, text: str) needs { std.os.Libc } {
@@ -134,17 +153,24 @@ test "artifact reconciliation covers publication before receipt commit" {
         let temp = std.test.TempDir.with_prefix("artifact-reconcile-crash")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ar_fixture(temp.path(), 0o700)?
-        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
         let content = std.bytes.of_str("published before commit")
-        let _artifact = stage_overflow(
-            mut db, fixture.root.clone(), ar_owner(), "crash", content.view_of(), 4u64,
-        ) catch { _ => assert false }
-        let published = std.path.join(fixture.directory.clone(), "crash.txt")
-        assert std.sys.Fs.exists(published.clone())?
+        let stage_slot: std.sync.Mutex<Option<OverflowArtifact>> = std.sync.Mutex.new(.None)
+        let _ = try {
+            provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    let artifact = stage_overflow(
+                        tx, fixture.root.clone(), ar_owner(), "crash", content.view_of(), 4u64,
+                    ) catch { _ => assert false }
+                    stage_slot.with(|mut held: Option<OverflowArtifact>| -> () {
+                        held = .Some(artifact)
+                    })
+                    fail OverflowPublishError.Unavailable
+                })?
+            }
+        } catch { _ => () }
         // Roll back without discarding, as process death would leave the published leaf behind.
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
+        let _ = std.sync.Mutex.into_inner(move stage_slot)
+        let published = std.path.join(fixture.directory.clone(), "crash.txt")
         assert std.sys.Fs.exists(published.clone())?
         assert (try read_overflow(fixture.root.clone(), "crash".clone(), 0u64, 64u64)) is .Ok(.None)
 
@@ -167,21 +193,40 @@ test "artifact reconciliation refuses a live publisher transaction and preserves
         let temp = std.test.TempDir.with_prefix("artifact-reconcile-live")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ar_fixture(temp.path(), 0o700)?
-        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
         let content = std.bytes.of_str("live")
-        let artifact = stage_overflow(
-            mut db, fixture.root.clone(), ar_owner(), "live", content.view_of(), 5u64,
-        ) catch { _ => assert false }
+        let artifact_slot: std.sync.Mutex<Option<OverflowArtifact>> = std.sync.Mutex.new(.None)
+        let outcome_slot: std.sync.Mutex<Option<Result<ArtifactReconcileResult, ArtifactReconcileError>>> =
+            std.sync.Mutex.new(.None)
+        let _ = try {
+            provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    let artifact = stage_overflow(
+                        tx, fixture.root.clone(), ar_owner(), "live", content.view_of(), 5u64,
+                    ) catch { _ => assert false }
+                    artifact_slot.with(|mut held: Option<OverflowArtifact>| -> () {
+                        held = .Some(artifact)
+                    })
+                    let outcome = try reconcile_overflow_artifacts(
+                        fixture.database.clone(), fixture.root.clone(),
+                    )
+                    outcome_slot.with(|mut held: Option<Result<ArtifactReconcileResult, ArtifactReconcileError>>| -> () {
+                        held = .Some(outcome)
+                    })
+                })?
+            }
+        } catch { _ => assert false }
+        let outcome = match std.sync.Mutex.into_inner(move outcome_slot) {
+            .Some(value) => value,
+            .None => assert false,
+        }
+        let artifact = match std.sync.Mutex.into_inner(move artifact_slot) {
+            .Some(value) => value,
+            .None => assert false,
+        }
         let live = std.path.join(fixture.directory.clone(), "live.txt")
         assert std.sys.Fs.exists(live.clone())?
-
-        let outcome = try reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone())
         assert outcome is .Err(.Unavailable)
         assert std.sys.Fs.exists(live.clone())?
-
-        let _ = db.exec_params("COMMIT", []) catch { _ => assert false }
         artifact.keep()
         let result = reconcile_overflow_artifacts(fixture.database.clone(), fixture.root.clone()) catch {
             _ => assert false,

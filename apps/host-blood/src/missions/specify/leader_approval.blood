@@ -83,41 +83,6 @@ priv const LA_TAKEOVER_SQL: str =
        AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
        AND a.state!='active' AND c.mission_id=b.mission_id"
 
-priv fn la_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return false,
-    }
-    if rows.is_empty() { return false }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { return false }
-    let .Some(value) = cell.as_i64() else { return false }
-    value > 0i64
-}
-
-priv fn la_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
-}
-
-priv fn la_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0i64 { return .None }
-    .Some(value.to_u64())
-}
-
-priv fn la_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
-    }
-}
-
 priv fn la_from_capability(
     mode: host_blood.workers.CapabilityMode,
 ) -> host_blood.missions.delivery.PermissionMode {
@@ -136,176 +101,6 @@ priv fn la_takeover_error(error: TakeoverAccessError) -> LeaderApprovalError {
         .ReplacedWorktree => .ChangedPin,
         .Unavailable => .StoreUnavailable,
     }
-}
-
-/// Match Rust `Stamp` plus `current_sqlx` on an already-open connection:
-/// exact running turn, admitted Build, current gate revisions, Build `ready`
-/// preparation, no review/blocker/Verify fence, no merge fence and no
-/// completed Mission.
-priv fn la_authority_tx(
-    mut db: bsqlite.Database,
-    mission_id: str,
-    turn_id: str,
-) -> Result<LaAuthority, LeaderApprovalError> needs { std.sys.Fs } {
-    if mission_id.is_empty() || turn_id.is_empty() {
-        return .Err(.InvalidRequest)
-    }
-    let turn_rows = match try db.query_params(
-        "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,'')
-         FROM specify_turns t
-         JOIN mission_approvals a ON a.mission_id=t.mission_id
-         LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
-         LEFT JOIN leader_build_recovery r ON r.turn_id=t.turn_id
-         WHERE t.turn_id=? AND t.mission_id=?",
-        [
-            bsqlite.OwnedVal.text(turn_id.clone()),
-            bsqlite.OwnedVal.text(mission_id.clone()),
-        ],
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return .Err(.StoreUnavailable),
-    }
-    if turn_rows.is_empty() { return .Err(.RetiredOwner) }
-    let .Some(state) = la_text(turn_rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
-    let .Some(cancelled) = la_u64(turn_rows, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
-    if state != "running" || cancelled != 0u64 { return .Err(.RetiredOwner) }
-    let .Some(recovery_build) = la_text(turn_rows, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
-    if !recovery_build.is_empty() { return .Err(.RetiredOwner) }
-    let .Some(build_id) = la_text(turn_rows, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
-    if build_id.is_empty() { return .Err(.RetiredOwner) }
-    let admitted_build: Option<str> = if la_table_exists(mut db, "blood_leader_turn_builds") {
-        let admitted = match try db.query_params(
-            "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
-            [bsqlite.OwnedVal.text(turn_id.clone())],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        la_text(admitted, 0u64, 0u64)
-    } else {
-        .None
-    }
-    let .Some(granted_build) = admitted_build else { return .Err(.RetiredOwner) }
-    if !leader_approval_build_matches(build_id.clone(), granted_build) {
-        return .Err(.RetiredOwner)
-    }
-
-    let stamp = if la_table_exists(mut db, "specify_approvals") {
-        match try db.query_params(
-            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),coalesce(s.version,1),
-                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
-                    g.spec_revision,g.approved_revision
-             FROM build_authorizations b
-             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
-             JOIN specify_approvals ap ON ap.mission_id=b.mission_id AND ap.revision=b.revision
-             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
-             WHERE b.build_id=? AND b.mission_id=?",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-            ],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-    } else {
-        match try db.query_params(
-            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),coalesce(s.version,1),
-                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
-                    g.spec_revision,g.approved_revision
-             FROM build_authorizations b
-             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
-             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
-             WHERE b.build_id=? AND b.mission_id=?",
-            [
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.text(mission_id.clone()),
-            ],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-    }
-    if stamp.is_empty() { return .Err(.RetiredOwner) }
-    let .Some(phase) = la_text(stamp, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
-    let .Some(resume_required) = la_u64(stamp, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
-    let .Some(build_version) = la_u64(stamp, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
-    let .Some(review_id) = la_text(stamp, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
-    let .Some(blocker) = la_text(stamp, 0u64, 4u64) else { return .Err(.StoreUnavailable) }
-    let .Some(build_state) = la_text(stamp, 0u64, 5u64) else { return .Err(.StoreUnavailable) }
-    let .Some(revision) = la_u64(stamp, 0u64, 6u64) else { return .Err(.StoreUnavailable) }
-    let .Some(spec_revision) = la_u64(stamp, 0u64, 7u64) else { return .Err(.StoreUnavailable) }
-    let .Some(approved_revision) = la_u64(stamp, 0u64, 8u64) else { return .Err(.StoreUnavailable) }
-
-    if phase == "done" { return .Err(.CompletedMission) }
-    if phase == "verify" || phase == "in_review" { return .Err(.VerifyFence) }
-    if phase != "build" { return .Err(.RetiredOwner) }
-    if build_state != "ready" { return .Err(.RetiredOwner) }
-    if resume_required != 0u64 { return .Err(.RetiredOwner) }
-    if !review_id.is_empty() { return .Err(.VerifyFence) }
-    if !blocker.is_empty() {
-        if blocker.starts_with("merge_") { return .Err(.MergeFence) }
-        return .Err(.RetiredOwner)
-    }
-    if revision != spec_revision || revision != approved_revision {
-        return .Err(.ChangedBuild)
-    }
-
-    if la_table_exists(mut db, "lifecycle_merged_projects") {
-        let merged = match try db.query_params(
-            "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if !merged.is_empty() { return .Err(.MergeFence) }
-    }
-    if la_table_exists(mut db, "mission_merge_operations") {
-        let in_flight = match try db.query_params(
-            "SELECT 1 FROM mission_merge_operations
-             WHERE build_id=? AND state IN ('queued','running','recovering') LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if !in_flight.is_empty() { return .Err(.MergeFence) }
-        if la_table_exists(mut db, "mission_merge_steps") {
-            let steps = match try db.query_params(
-                "SELECT 1 FROM mission_merge_steps m
-                 JOIN mission_merge_operations o USING(operation_id)
-                 WHERE o.build_id=? AND m.state IN ('merging','repairing','uncertain') LIMIT 1",
-                [bsqlite.OwnedVal.text(build_id.clone())],
-            ) {
-                .Ok(rows) => rows,
-                .Err(_) => return .Err(.StoreUnavailable),
-            }
-            if !steps.is_empty() { return .Err(.MergeFence) }
-        }
-    }
-    if la_table_exists(mut db, "blood_multi_merge_operations") {
-        let landed = match try db.query_params(
-            "SELECT 1 FROM blood_multi_merge_operations
-             WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
-            [
-                bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(build_id.clone()),
-                bsqlite.OwnedVal.Int(revision.to_i64()),
-            ],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if !landed.is_empty() { return .Err(.CompletedMission) }
-    }
-    .Ok(LaAuthority {
-        mission_id: mission_id.clone(),
-        turn_id: turn_id.clone(),
-        build_id: build_id.clone(),
-        build_version: build_version,
-        delivery_phase: phase.clone(),
-    })
 }
 
 priv fn la_authority_sql_tx(
@@ -611,36 +406,6 @@ priv fn la_authority_path(
         }
     } catch { _ => return .Err(.StoreUnavailable) }
     result
-}
-
-/// Effective Build Leader mode, matching Rust `persisted`: `worker_modes` for
-/// the Build, then the canonical Mission override/initial mode, defaulting to
-/// Ask For Approval. Ask For Approval is never silently widened.
-priv fn la_effective_mode_tx(
-    mut db: bsqlite.Database,
-    mission_id: str,
-    build_id: str,
-) -> Result<host_blood.missions.delivery.PermissionMode, LeaderApprovalError> needs { std.sys.Fs } {
-    if la_table_exists(mut db, "worker_modes") {
-        let rows = match try db.query_params(
-            "SELECT mode FROM worker_modes WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if !rows.is_empty() {
-            let .Some(label) = la_text(rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
-            let mode = host_blood.toolkits.codemode.parse_approval_mode(label) ?? .AskForApproval
-            return .Ok(mode)
-        }
-    }
-    let canonical: Option<host_blood.workers.CapabilityMode> =
-        host_blood.missions.approval.effective_mode_in_db(mut db, mission_id) catch { _ => .None }
-    match canonical {
-        .Some(mode) => .Ok(la_from_capability(mode)),
-        .None => .Ok(.AskForApproval),
-    }
 }
 
 priv fn la_active_takeover_slices(
@@ -1154,101 +919,6 @@ pub fn leader_approval_persisted_mode(
     .Ok(.Some(host_blood.toolkits.codemode.approval_mode_key(current.mode)))
 }
 
-/// Verify the current host binding against a lease inside an open transaction.
-priv fn la_identity_matches_tx(
-    mut tx: bsqlite.Database,
-    bound: LeaderApprovalBinding,
-) -> Result<bool, LeaderApprovalError> needs { std.sys.Fs } {
-    if takeover_slice_selector(bound.project_id.clone()).is_some() {
-        let slice_id = bound.project_id[6..].clone()
-        if !la_table_exists(mut tx, "blood_work_slice_takeovers") {
-            return .Ok(false)
-        }
-        let live = match try tx.query_params(
-            LA_TAKEOVER_SQL,
-            [
-                bsqlite.OwnedVal.text(bound.build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id.clone()),
-                bsqlite.OwnedVal.text(bound.mission_id.clone()),
-            ],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if live.is_empty() { return .Ok(false) }
-        let .Some(project_id) = la_text(live, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
-        let .Some(attempt_id) = la_text(live, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
-        let .Some(fenced_version) = la_u64(live, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
-        let .Some(base_commit) = la_text(live, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
-        if project_id != bound.target_project_id
-            || attempt_id != bound.worker_attempt_id
-            || fenced_version != bound.fenced_version
-            || base_commit != bound.base_commit
-        {
-            return .Ok(false)
-        }
-        if !la_table_exists(mut tx, "blood_takeover_mount_pins") {
-            return .Ok(false)
-        }
-        let pins = match try tx.query_params(
-            "SELECT project_id,path,directory_id,base_commit
-             FROM blood_takeover_mount_pins
-             WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
-            [
-                bsqlite.OwnedVal.text(bound.build_id.clone()),
-                bsqlite.OwnedVal.text(slice_id),
-                bsqlite.OwnedVal.text(bound.worker_attempt_id.clone()),
-                bsqlite.OwnedVal.Int(bound.fenced_version.to_i64()),
-            ],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if pins.is_empty() { return .Ok(false) }
-        let .Some(pin_project) = la_text(pins, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
-        let .Some(pin_path) = la_text(pins, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
-        let .Some(pin_dir) = la_text(pins, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
-        let .Some(pin_base) = la_text(pins, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
-        if pin_project != bound.target_project_id
-            || pin_path != bound.worktree_root
-            || pin_dir != bound.directory_id
-            || pin_base != bound.base_commit
-        {
-            return .Ok(false)
-        }
-    } else {
-        if !la_table_exists(mut tx, "build_members") { return .Ok(false) }
-        let rows = match try tx.query_params(
-            "SELECT base_commit,coalesce(directory_id,''),coalesce(path,''),state
-             FROM build_members WHERE build_id=? AND project_id=?",
-            [
-                bsqlite.OwnedVal.text(bound.build_id.clone()),
-                bsqlite.OwnedVal.text(bound.project_id.clone()),
-            ],
-        ) {
-            .Ok(rows) => rows,
-            .Err(_) => return .Err(.StoreUnavailable),
-        }
-        if rows.is_empty() { return .Ok(false) }
-        let .Some(base_commit) = la_text(rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
-        let .Some(directory_id) = la_text(rows, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
-        let .Some(path) = la_text(rows, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
-        let .Some(state) = la_text(rows, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
-        if state != "ready"
-            || base_commit != bound.base_commit
-            || directory_id != bound.directory_id
-            || path != bound.worktree_root
-        {
-            return .Ok(false)
-        }
-    }
-    let stat = match try std.sys.Fs.lstat(bound.worktree_root.clone()) {
-        .Ok(value) => value,
-        .Err(_) => return .Ok(false),
-    }
-    .Ok("${stat.dev}:${stat.inode}" == bound.directory_id)
-}
-
 priv fn la_persist_mode_sql_tx(
     tx: sql.Tx,
     lease: host_blood.toolkits.codemode.ApprovalLease,
@@ -1311,58 +981,14 @@ priv fn la_persist_mode_sql_tx(
 /// `worker_modes` atomically. A stale/retired/pin-changed/fenced lease or a
 /// mode already changed by another authority returns false.
 pub fn leader_approval_persist_mode_tx(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     lease: host_blood.toolkits.codemode.ApprovalLease,
     mode: str,
-) -> Result<bool, LeaderApprovalError> needs { std.sys.Fs } {
-    let .Some(bound) = la_lease_binding(lease.clone()) else { return .Ok(false) }
-    let .Some(next) = host_blood.toolkits.codemode.parse_approval_mode(mode.clone()) else {
-        return .Ok(false)
-    }
-    let authority = match la_authority_tx(
-        mut tx, bound.mission_id.clone(), bound.turn_id.clone(),
-    ) {
+) -> Result<bool, LeaderApprovalError> needs { sql.Db, std.sys.Fs } {
+    match try la_persist_mode_sql_tx(tx, lease, mode) {
         .Ok(value) => value,
-        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
-        .Err(_) => return .Ok(false),
+        .Err(_) => .Err(.StoreUnavailable),
     }
-    if !leader_approval_build_matches(authority.build_id.clone(), bound.build_id.clone())
-        || authority.build_version != bound.build_version
-    {
-        return .Ok(false)
-    }
-    let exact = match la_identity_matches_tx(mut tx, bound.clone()) {
-        .Ok(value) => value,
-        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
-        .Err(_) => return .Ok(false),
-    }
-    if !exact { return .Ok(false) }
-    let current_mode = match la_effective_mode_tx(
-        mut tx, bound.mission_id.clone(), bound.build_id.clone(),
-    ) {
-        .Ok(value) => value,
-        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
-        .Err(_) => return .Ok(false),
-    }
-    if current_mode != bound.mode || current_mode != lease.mode {
-        return .Ok(false)
-    }
-    if !la_table_exists(mut tx, "worker_modes") {
-        return .Ok(false)
-    }
-    let label = host_blood.toolkits.codemode.approval_mode_key(next)
-    let changed = match try tx.exec_params(
-        "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)
-         ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
-        [
-            bsqlite.OwnedVal.text(bound.build_id.clone()),
-            bsqlite.OwnedVal.text(label),
-        ],
-    ) {
-        .Ok(value) => value,
-        .Err(_) => return .Err(.StoreUnavailable),
-    }
-    .Ok(changed == 1i64)
 }
 
 /// Apply one Build Leader approval mode change in its own transaction,
@@ -1414,7 +1040,7 @@ pub layer LeaderApprovalAuthority(
     host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, sql.Db,
 } {
     fn generation(
         scope: host_blood.toolkits.codemode.RunScope,
@@ -1439,11 +1065,11 @@ pub layer LeaderApprovalAuthority(
     }
 
     fn persist_mode(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         lease: host_blood.toolkits.codemode.ApprovalLease,
         mode: str,
     ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } {
-        match leader_approval_persist_mode_tx(mut tx, lease, mode) {
+        match leader_approval_persist_mode_tx(tx, lease, mode) {
             .Ok(value) => value,
             .Err(LeaderApprovalError.StoreUnavailable) =>
                 fail host_blood.toolkits.codemode.ApprovalError.StoreUnavailable,

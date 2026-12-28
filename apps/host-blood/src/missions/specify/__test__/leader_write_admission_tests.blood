@@ -342,7 +342,7 @@ priv layer LwaFakeWait(
 ): host_blood.toolkits.codemode.ApprovalDecisionWait needs {
     host_blood.toolkits.codemode.Approvals,
     host_blood.toolkits.codemode.ApprovalAuthority,
-    std.sys.Fs, std.sys.Clock,
+    std.sys.Fs, std.sys.Clock, sql.Db,
 } {
     fn await_decision(
         approval_id: str,
@@ -473,6 +473,7 @@ test "leader write admission refuses malformed requests before opening a lease" 
             let cell = lwa_cell("approve_once".clone())
             defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -518,6 +519,7 @@ test "leader write admission grants an approved write with the exact rechecked a
         let cell = lwa_cell("approve_once".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -578,6 +580,7 @@ test "leader write admission denies a refused write without any effect" {
         let cell = lwa_cell("deny".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -615,6 +618,7 @@ test "leader write admission refuses a stale leader turn before staging a card" 
         let cell = lwa_cell("approve_once".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -652,6 +656,7 @@ test "leader write admission refuses a write approved after its authority retire
         let cell = lwa_cell("approve_once".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -691,6 +696,7 @@ test "leader write admission refuses a pending write on interruption and retires
         let cell = lwa_cell("approve_once".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -729,6 +735,7 @@ test "leader write admission refuses a write whose decision never arrived" {
         let cell = lwa_cell("timeout".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -763,6 +770,7 @@ test "leader write admission grants a session approval without staging a second 
         let cell = lwa_cell("approve_for_session".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -815,6 +823,7 @@ test "leader write admission refuses session grant reuse across native sessions 
         let cell = lwa_cell("approve_for_session".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -872,6 +881,7 @@ test "leader write admission grants a switched mode only when the write no longe
         let cell = lwa_cell("switch_mode".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -913,6 +923,7 @@ test "leader write admission refuses a switched mode that still requires approva
         let cell = lwa_cell("switch_mode".clone())
         defer std.sync.Shared.release_mutex(move cell)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
@@ -1060,6 +1071,7 @@ test "Build Leader scripts and Bash use the exact approved worktree" {
         let waits = lwa_cell("approve_for_session")
         defer std.sync.Shared.release_mutex(move waits)
         provide {
+            sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()),
             host_blood.projects.SqliteStore(db), host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
             host_blood.workers.WorkerDraftRoot(tmp.path()), LwaFakeCancellation(waits),
             host_blood.toolkits.codemode.Approvals.Sqlite(db), LeaderApprovalAuthority(db),

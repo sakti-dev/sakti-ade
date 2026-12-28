@@ -39,6 +39,12 @@ priv struct ReviewEnvelopeRow {
     pub envelope: str,
 }
 
+@derive(sql.Row)
+priv struct ReviewCurrentRow {
+    pub phase: Option<str>,
+    pub review_id: Option<str>,
+}
+
 pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let job = try {
@@ -192,72 +198,70 @@ pub fn retry_multi_review_command(
         fail host_blood.missions.verify.ReviewCommandError.InvalidRequest
     }
     let payload = host_blood.missions.verify.review_retry_payload(request.review_id.clone())
-    let db = host_blood.missions.integration.open_delivery(path, true) catch {
-        _ => fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable,
-    }
-    defer bsqlite.Database.close(move db)
-    let outcome = db.transaction_immediate(
-        |mut tx: bsqlite.Database| -> host_blood.missions.verify.ReviewCommandOutcome {
-            host_blood.missions.verify.review_command_mission_exists(
-                mut tx, mission_id.clone(),
-            )?
-            if host_blood.missions.verify.review_command_replay(
-                mut tx, mission_id.clone(), request.request_id.clone(), payload.clone(),
-            )? {
-                return host_blood.missions.verify.ReviewCommandOutcome { replayed: true }
-            }
-            let rows = tx.query_params(
-                "SELECT phase,json_extract(review_json,'$.review_id')
-                 FROM blood_multi_reviews WHERE build_id=?1 AND build_id=(
-                   SELECT build_id FROM blood_multi_builds WHERE mission_id=?2
-                   ORDER BY sequence DESC LIMIT 1)",
-                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id.clone())],
-            )?
-            let current_review = review_optional(rows, 0, 1)
-            if current_review != .Some(request.review_id.clone()) {
-                let known = host_blood.missions.verify.review_id_known(
-                    mut tx, mission_id.clone(), request.review_id.clone(),
-                ) catch {
-                    _ => fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable,
+    if !(std.sys.Fs.exists(path) ?? false) { fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable }
+    let outcome = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> host_blood.missions.verify.ReviewCommandOutcome {
+                host_blood.missions.verify.review_command_mission_exists(
+                    tx, mission_id.clone(),
+                )?
+                if host_blood.missions.verify.review_command_replay(
+                    tx, mission_id.clone(), request.request_id.clone(), payload.clone(),
+                )? {
+                    return host_blood.missions.verify.ReviewCommandOutcome { replayed: true }
                 }
-                if known { fail host_blood.missions.verify.ReviewCommandError.Stale }
-                fail host_blood.missions.verify.ReviewCommandError.ReviewNotFound
-            }
-            let .Some(phase) = review_optional(rows, 0, 0) else {
-                fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
-            }
-            let blocking = tx.query_params(
-                "SELECT 1 FROM blood_multi_merge_operations
-                 WHERE build_id=? AND phase IN ('queued','running','done') LIMIT 1",
-                [bsqlite.OwnedVal.text(build_id.clone())],
-            )?
-            if !blocking.is_empty() {
-                fail host_blood.missions.verify.ReviewCommandError.Stale
-            }
-            let tied_stale = tx.query_params(
-                "SELECT 1 FROM blood_multi_merge_operations
-                 WHERE build_id=? AND review_id=? AND phase='stale' LIMIT 1",
-                [
-                    bsqlite.OwnedVal.text(build_id.clone()),
-                    bsqlite.OwnedVal.text(request.review_id.clone()),
-                ],
-            )?
-            if phase != "verify_blocked" && !(phase == "in_review" && !tied_stale.is_empty()) {
-                fail host_blood.missions.verify.ReviewCommandError.Stale
-            }
-            let changed = tx.exec_params(
-                "UPDATE blood_multi_reviews SET phase='retry',review_json=NULL WHERE build_id=?",
-                [bsqlite.OwnedVal.text(build_id.clone())],
-            )?
-            if changed != 1 {
-                fail host_blood.missions.verify.ReviewCommandError.Stale
-            }
-            host_blood.missions.verify.review_command_record(
-                mut tx, mission_id.clone(), request.request_id.clone(), payload.clone(),
-            )?
-            host_blood.missions.verify.ReviewCommandOutcome { replayed: false }
-        },
-    ) catch {
+                let current_row = tx.query_opt<ReviewCurrentRow>(
+                    sql"SELECT phase AS phase,json_extract(review_json,'$.review_id') AS review_id
+                     FROM blood_multi_reviews WHERE build_id=${build_id.clone()} AND build_id=(
+                       SELECT build_id FROM blood_multi_builds WHERE mission_id=${mission_id.clone()}
+                       ORDER BY sequence DESC LIMIT 1)",
+                )?
+                let current_review: Option<str> = match current_row.clone() {
+                    .Some(row) => row.review_id.clone(),
+                    .None => .None,
+                }
+                if current_review != .Some(request.review_id.clone()) {
+                    let known = host_blood.missions.verify.review_id_known(
+                        tx, mission_id.clone(), request.review_id.clone(),
+                    ) catch {
+                        _ => fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable,
+                    }
+                    if known { fail host_blood.missions.verify.ReviewCommandError.Stale }
+                    fail host_blood.missions.verify.ReviewCommandError.ReviewNotFound
+                }
+                let .Some(current_saved) = current_row else {
+                    fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
+                }
+                let .Some(phase) = current_saved.phase.clone() else {
+                    fail host_blood.missions.verify.ReviewCommandError.StoreUnavailable
+                }
+                let blocking = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_multi_merge_operations
+                     WHERE build_id=${build_id.clone()} AND phase IN ('queued','running','done') LIMIT 1",
+                )?
+                if blocking is .Some(_) {
+                    fail host_blood.missions.verify.ReviewCommandError.Stale
+                }
+                let tied_stale = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM blood_multi_merge_operations
+                     WHERE build_id=${build_id.clone()} AND review_id=${request.review_id.clone()} AND phase='stale' LIMIT 1",
+                )?
+                if phase != "verify_blocked" && !(phase == "in_review" && tied_stale is .None) {
+                    fail host_blood.missions.verify.ReviewCommandError.Stale
+                }
+                let changed = tx.exec(
+                    sql"UPDATE blood_multi_reviews SET phase='retry',review_json=NULL WHERE build_id=${build_id.clone()}",
+                )?
+                if changed != 1i64 {
+                    fail host_blood.missions.verify.ReviewCommandError.Stale
+                }
+                host_blood.missions.verify.review_command_record(
+                    tx, mission_id.clone(), request.request_id.clone(), payload.clone(),
+                )?
+                host_blood.missions.verify.ReviewCommandOutcome { replayed: false }
+            })?
+        }
+    } catch {
         host_blood.missions.verify.ReviewCommandError.InvalidRequest => fail host_blood.missions.verify.ReviewCommandError.InvalidRequest,
         host_blood.missions.verify.ReviewCommandError.MissionNotFound => fail host_blood.missions.verify.ReviewCommandError.MissionNotFound,
         host_blood.missions.verify.ReviewCommandError.ReviewNotFound => fail host_blood.missions.verify.ReviewCommandError.ReviewNotFound,
@@ -289,16 +293,6 @@ priv fn review_write(path: str, query: sql.Query) -> () needs { std.sys.Fs, std.
         _ => fail .StoreUnavailable,
     }
     if changed != 1i64 { fail .StaleRevision }
-}
-
-priv fn review_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { Error } {
-    review_optional(rows, row, col) ?? fail Error.StoreUnavailable
-}
-
-priv fn review_optional(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
-    let cell = rows.cell(row, col) ?? return .None
-    let text = cell.as_str() ?? return .None
-    .Some(text.clone())
 }
 
 priv fn poll_worker_read(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs {

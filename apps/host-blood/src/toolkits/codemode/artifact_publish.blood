@@ -56,14 +56,14 @@ pub struct OverflowArtifact {
 /// private `codemode-artifacts/` directory without overwriting an existing
 /// name. The caller keeps the handle after commit and discards it on rollback.
 pub fn stage_overflow(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     data_root: str,
     owner: OverflowOwner,
     artifact_id: str,
     content: [u8],
     ended_ms: u64,
 ) -> OverflowArtifact needs {
-    std.sys.Fs, std.os.Libc,
+    sql.Db, std.sys.Fs, std.os.Libc,
 } fails { OverflowPublishError } {
     let .Some(name) = artifact_name(artifact_id.clone()) else {
         fail .InvalidRequest
@@ -74,28 +74,17 @@ pub fn stage_overflow(
         fail .Unavailable
     }
     let script_id = match owner.script_id.clone() {
-        .Some(value) => bsqlite.OwnedVal.text(value),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(value) => sql.text(value),
+        .None => sql.Val.Null,
     }
     // Reserve the receipt before publishing so an existing receipt cannot be overwritten.
-    let _ = db.exec_params(
-        "INSERT INTO codemode_overflow_artifacts(artifact_id, scope, conversation_id, turn_id, script_id, relative_path, total_bytes, created_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            bsqlite.OwnedVal.text(artifact_id.clone()),
-            bsqlite.OwnedVal.text(scope_key(owner.scope)),
-            bsqlite.OwnedVal.text(owner.conversation_id.clone()),
-            bsqlite.OwnedVal.text(owner.turn_id.clone()),
-            script_id,
-            bsqlite.OwnedVal.text(name.clone()),
-            bsqlite.OwnedVal.Int(total_bytes.to_i64()),
-            bsqlite.OwnedVal.Int(ended_ms.to_i64()),
-        ],
+    let _ = tx.exec(
+        sql"INSERT INTO codemode_overflow_artifacts(artifact_id, scope, conversation_id, turn_id, script_id, relative_path, total_bytes, created_ms)
+         VALUES (${artifact_id.clone()}, ${scope_key(owner.scope)}, ${owner.conversation_id.clone()}, ${owner.turn_id.clone()}, $script_id, ${name.clone()}, ${total_bytes.to_i64()}, ${ended_ms.to_i64()})",
     ) catch {
-        error => {
-            if error is .Constraint { fail .Conflict }
-            fail .Unavailable
-        },
+        sql.Error.UniqueViolation => fail .Conflict,
+        sql.Error.Constraint => fail .Conflict,
+        _ => fail .Unavailable,
     }
     publish_file(data_root.clone(), name.clone(), content)?
     OverflowArtifact {

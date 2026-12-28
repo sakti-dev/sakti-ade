@@ -1074,7 +1074,7 @@ priv fn project_role(index: u64) -> Option<host_blood.toolkits.codemode.ToolkitR
 /// Project/role selections against the selected revisions.
 priv fn publish_project_inventory(
     path: str, approval_key: str, project_id: str, workflow_json: str, _data_dir: str,
-) needs { std.sys.Fs } fails { InstallError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
     publish_workflow(path, approval_key, project_id, workflow_json) catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .NotFound,

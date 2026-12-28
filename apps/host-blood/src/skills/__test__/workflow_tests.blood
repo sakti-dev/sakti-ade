@@ -201,7 +201,11 @@ test "workflow: Rust document approval adopts stable IDs and keeps the document"
             "SELECT document FROM project_onboarding WHERE project_id=?",
             [bsqlite.OwnedVal.text(WF_PROJECT_A)],
         )?
-        let saved = workflow_cell_text(rows, 0, 0) ?? ""
+        let .Some(cell) = rows.cell(0, 0) else { assert false; return }
+        let saved = match cell.as_str() {
+            .Some(value) => value.clone(),
+            .None => "".clone(),
+        }
         assert saved == rust_doc
     }
 }

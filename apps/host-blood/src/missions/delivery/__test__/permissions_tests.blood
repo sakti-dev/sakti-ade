@@ -268,6 +268,7 @@ test "permission mode changes invalidate only the affected Mission's session gra
         assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_3, .FullAccess))?
         let remaining = db.query("SELECT mission_id FROM blood_codemode_approval_session_grants")?
         assert remaining.len() == 1u64
-        assert permission_text(remaining, 0, 0) == PM_MISSION_B
+        let .Some(cell) = remaining.cell(0, 0) else { assert false; return }
+        assert (cell.as_str() ?? "") == PM_MISSION_B
     }
 }

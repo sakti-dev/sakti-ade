@@ -159,7 +159,7 @@ priv fn ad_wait_ids(cell: std.sync.Shared<std.sync.Mutex<AdState>>) -> Vec<str> 
     std.sync.Shared.with_mutex(cell) { state => state.wait_ids.clone() }
 }
 
-priv layer FakeAuthority(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): ApprovalAuthority needs { std.sys.Fs, std.sys.Clock } {
+priv layer FakeAuthority(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): ApprovalAuthority needs { std.sys.Fs, std.sys.Clock, sql.Db } {
     fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } {
         std.sync.Shared.with_mutex(cell) { state =>
             if state.generation_live { Option.Some(state.generation) } else { Option.None }
@@ -170,9 +170,11 @@ priv layer FakeAuthority(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): A
         std.sync.Shared.with_mutex(cell) { state => state.persisted_mode.clone() }
     }
 
-    fn persist_mode(mut tx: bsqlite.Database, _lease: ApprovalLease, mode: str) -> bool fails { ApprovalError } {
-        let _ = tx.exec("CREATE TABLE IF NOT EXISTS ad_mode_commits(mode TEXT NOT NULL)") catch { _ => fail .StoreUnavailable }
-        let _ = tx.exec_params("INSERT INTO ad_mode_commits VALUES(?)", [bsqlite.OwnedVal.text(mode)]) catch { _ => fail .StoreUnavailable }
+    fn persist_mode(tx: sql.Tx, _lease: ApprovalLease, mode: str) -> bool fails { ApprovalError } {
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS ad_mode_commits(mode TEXT NOT NULL)") catch { _ => fail .StoreUnavailable }
+        let _ = tx.exec(
+            sql"INSERT INTO ad_mode_commits VALUES(${mode.clone()})",
+        ) catch { _ => fail .StoreUnavailable }
         std.sync.Shared.with_mutex(cell) { state => state.persist_ok }
     }
 }
@@ -186,7 +188,7 @@ priv layer FakeCancellation(cell: view std.sync.Shared<std.sync.Mutex<AdState>>)
 priv layer FakeWait(
     cell: view std.sync.Shared<std.sync.Mutex<AdState>>,
     path: str,
-): ApprovalDecisionWait needs { Approvals, std.sys.Fs, std.sys.Clock } {
+): ApprovalDecisionWait needs { Approvals, std.sys.Fs, std.sys.Clock, sql.Db } {
     fn await_decision(approval_id: str, _scope: RunScope, _generation: u64, _timeout_ms: u64) -> bool fails { ApprovalError } {
         let plan = std.sync.Shared.with_mutex(cell) { mut state =>
             state.wait_calls += 1u64
@@ -372,6 +374,7 @@ test "admission denies without executing and a replayed request needs a fresh de
         defer std.test.TempDir.close_quiet(move temp)
         let path = ad_fixture(temp.path())?
         ad_seed_run(path, "script-1", "turn-1")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let marker = std.path.join(temp.path(), "effect.txt")
         std.sys.write_text(marker, "unchanged")?
         let cell = ad_state()
@@ -435,6 +438,7 @@ test "admission denies without executing and a replayed request needs a fresh de
         assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${after[1]}'")? == .Some("interrupted")
         assert ad_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-1'")? == .None
         assert std.sys.Fs.read_text(marker)? == "unchanged"
+        }
     }
 }
 
@@ -448,6 +452,7 @@ test "admission interrupts on generation change and cancellation before returnin
         ad_seed_run(path, "script-g", "turn-g")?
         ad_seed_run(path, "script-c", "turn-c")?
         ad_seed_run(path, "script-p", "turn-p")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let cell = ad_state()
         defer std.sync.Shared.release_mutex(move cell)
         ad_set_wait(cell, "approve_once", .None, .None)
@@ -516,6 +521,7 @@ test "admission interrupts on generation change and cancellation before returnin
         }
         assert ad_wait_calls(cell) == before_calls
         assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE script_id='script-p' ORDER BY created_ms DESC LIMIT 1")? == .None
+        }
     }
 }
 
@@ -527,6 +533,7 @@ test "admission session grants stay scoped by Project, target and action" {
         defer std.test.TempDir.close_quiet(move temp)
         let path = ad_fixture(temp.path())?
         ad_seed_run(path, "script-s", "turn-s")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let cell = ad_state()
         defer std.sync.Shared.release_mutex(move cell)
         ad_set_wait(cell, "approve_for_session", .None, .None)
@@ -668,6 +675,7 @@ test "admission session grants stay scoped by Project, target and action" {
             }
         }
         assert ad_wait_calls(cell) == 4u64
+        }
     }
 }
 
@@ -681,6 +689,7 @@ test "admission reports a switched mode only after Host authority persisted it" 
         ad_seed_run(path, "script-m1", "turn-m1")?
         ad_seed_run(path, "script-m2", "turn-m2")?
         ad_seed_run(path, "script-m3", "turn-m3")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let cell = ad_state()
         defer std.sync.Shared.release_mutex(move cell)
         ad_set_wait(cell, "switch_mode", .None, .Some("accept_edits"))
@@ -763,6 +772,7 @@ test "admission reports a switched mode only after Host authority persisted it" 
             assert ad_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")? == .Some("accept_edits")
             assert ad_opt_text(path, "SELECT mode FROM ad_mode_commits")? == .Some("accept_edits")
         }
+        }
     }
 }
 
@@ -781,6 +791,7 @@ test "SQLite approval wait retires a pending card on cancellation during polling
         defer std.test.TempDir.close_quiet(move temp)
         let path = ad_fixture(temp.path())?
         ad_seed_run(path, "script-poll", "turn-poll")?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let cell = ad_state()
         defer std.sync.Shared.release_mutex(move cell)
         ad_set_authority(cell, 0u64, true, .None, false)
@@ -799,5 +810,6 @@ test "SQLite approval wait retires a pending card on cancellation during polling
         assert std.sys.Clock.now() - start < 2_000_000_000u64
         assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE script_id='script-poll'")? == .Some("interrupted")
         assert ad_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-poll'")? is .None
+        }
     }
 }

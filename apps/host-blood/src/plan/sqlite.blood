@@ -317,7 +317,7 @@ priv enum CaptainDecision { Propose(str), Skip }
 
 pub fn finish_captain_turn(
     path: str, request_id: str, proposal: Option<host_blood.missions.approval.ProposalInput>, ts_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
     let decision: CaptainDecision = match proposal {
         .Some(input) => .Propose(std.json.encode(input)),
         .None => .Skip,
@@ -327,7 +327,7 @@ pub fn finish_captain_turn(
 
 priv fn store_finish(
     path: str, request_id: str, terminal: Terminal, ts_ms: u64, decision: Option<CaptainDecision>,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
     let columns = plan_terminal_columns(terminal)
     plan_require_existing(path)?
     try {
@@ -393,18 +393,19 @@ priv fn store_finish(
         StoreError.RequestIdConflict => fail StoreError.RequestIdConflict,
         StoreError.TurnInProgress => fail StoreError.TurnInProgress,
         StoreError.StaleTurn => fail StoreError.StaleTurn,
-        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
-        sql.Error.UniqueViolation => fail bsqlite.Error.Constraint,
-        sql.Error.ForeignKeyViolation => fail bsqlite.Error.Constraint,
-        sql.Error.Constraint => fail bsqlite.Error.Constraint,
-        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
-        sql.Error.Connection => fail bsqlite.Error.Io,
-        sql.Error.NotFound => fail bsqlite.Error.NotFound,
-        sql.Error.Decode => fail bsqlite.Error.Mismatch,
-        sql.Error.Transaction => fail bsqlite.Error.Transaction,
-        sql.Error.MigrationMismatch { .. } => fail bsqlite.Error.Mismatch,
-        sql.Error.Usage => fail bsqlite.Error.Usage,
-        sql.Error.Internal => fail bsqlite.Error.Corrupt,
+        sql.Error.Busy => fail sql.Error.Busy,
+        sql.Error.Timeout => fail sql.Error.Timeout,
+        sql.Error.UniqueViolation => fail sql.Error.UniqueViolation,
+        sql.Error.ForeignKeyViolation => fail sql.Error.ForeignKeyViolation,
+        sql.Error.Constraint => fail sql.Error.Constraint,
+        sql.Error.Syntax { at } => fail sql.Error.Syntax { at: at },
+        sql.Error.Connection => fail sql.Error.Connection,
+        sql.Error.NotFound => fail sql.Error.NotFound,
+        sql.Error.Decode => fail sql.Error.Decode,
+        sql.Error.Transaction => fail sql.Error.Transaction,
+        sql.Error.MigrationMismatch { version } => fail sql.Error.MigrationMismatch { version: version },
+        sql.Error.Usage => fail sql.Error.Usage,
+        sql.Error.Internal => fail sql.Error.Internal,
     }
 }
 

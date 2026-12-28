@@ -32,34 +32,30 @@ CREATE TABLE owner_publications(parent TEXT PRIMARY KEY, result TEXT NOT NULL);
 priv const AS_VALID_ADVICE: str =
     "{\"action\":\"retry\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null}"
 
-priv layer AssessmentSettlementFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs } {
-    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
-        let rows = tx.query_params(
-            "SELECT 1 FROM valid_assessment_parents WHERE parent=?1",
-            [bsqlite.OwnedVal.text(binding.parent_id)],
+priv layer AssessmentSettlementFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs, sql.Db } {
+    fn current(tx: sql.Tx, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
+        let found = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM valid_assessment_parents WHERE parent=${binding.parent_id.clone()}",
         ) catch { _ => fail .Unavailable }
-        !rows.is_empty()
+        found is .Some(_)
     }
 }
 
-priv layer SettlementFixturePublisher: AssessmentOwnerPublisher needs { std.sys.Fs } {
+priv layer SettlementFixturePublisher: AssessmentOwnerPublisher needs { std.sys.Fs, sql.Db } {
     fn publish(
-        mut tx: bsqlite.Database, binding: AssessmentBinding, result_json: str,
+        tx: sql.Tx, binding: AssessmentBinding, result_json: str,
     ) -> bool fails { AssessmentSettlementError } {
-        let inserted = tx.exec_params(
-            "INSERT INTO owner_publications(parent,result) VALUES(?1,?2)",
-            [
-                bsqlite.OwnedVal.text(binding.parent_id),
-                bsqlite.OwnedVal.text(result_json),
-            ],
+        let inserted = tx.exec(
+            sql"INSERT INTO owner_publications(parent,result)
+                VALUES(${binding.parent_id.clone()},${result_json.clone()})",
         ) catch { _ => fail .Unavailable }
         inserted == 1i64
     }
 }
 
-priv layer SettlementRefusingPublisher: AssessmentOwnerPublisher needs { std.sys.Fs } {
+priv layer SettlementRefusingPublisher: AssessmentOwnerPublisher needs { std.sys.Fs, sql.Db } {
     fn publish(
-        mut _tx: bsqlite.Database, _binding: AssessmentBinding, _result_json: str,
+        _tx: sql.Tx, _binding: AssessmentBinding, _result_json: str,
     ) -> bool fails { AssessmentSettlementError } {
         false
     }
@@ -188,9 +184,7 @@ priv fn as_rearm(
 }
 
 test "completed successor commits state, advisory and owner publication with its result path" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-complete")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -199,6 +193,10 @@ test "completed successor commits state, advisory and owner publication with its
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), true, .Some(AS_VALID_ADVICE.clone()),
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let outcome = AssessmentProviderOutcome.Completed {
             result_json: .Some(AS_VALID_ADVICE.clone()),
@@ -229,13 +227,12 @@ test "completed successor commits state, advisory and owner publication with its
         assert as_count(path.clone(), "assessment_advisories")? == 1u64
         assert as_count(path.clone(), "owner_publications")? == 1u64
         assert as_text(path, "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("completed")
+        }
     }
 }
 
 test "completed original attempt preserves its result without advisory or publication" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementRefusingPublisher, NoCancellation,
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-original")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -244,6 +241,10 @@ test "completed original attempt preserves its result without advisory or public
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), false, .Some(AS_VALID_ADVICE.clone()),
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementRefusingPublisher, NoCancellation,
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let receipt = settle_assessment_attempt(
             path.clone(), binding, AssessmentProviderOutcome.Completed {
@@ -256,13 +257,12 @@ test "completed original attempt preserves its result without advisory or public
         assert as_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("completed")
         assert as_count(path.clone(), "assessment_advisories")? == 0u64
         assert as_count(path.clone(), "owner_publications")? == 0u64
+        }
     }
 }
 
 test "completion requires the provider result to equal the exact stored submission" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-mismatch")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -271,6 +271,10 @@ test "completion requires the provider result to equal the exact stored submissi
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), true, .Some(AS_VALID_ADVICE.clone()),
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let other = "{\"action\":\"ask_user\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null}"
         let mismatch = settle_assessment_attempt(
@@ -290,19 +294,18 @@ test "completion requires the provider result to equal the exact stored submissi
         // A failed turn with matching text still cannot complete.
         as_rearm(path.clone(), "attempt-1".clone(), .Some(AS_VALID_ADVICE.clone()))?
         let failed = settle_assessment_attempt(
-            path.clone(), binding, AssessmentProviderOutcome.Failed,
+            path.clone(), binding.clone(), AssessmentProviderOutcome.Failed,
         ) catch { _ => assert false }
         assert failed.state == .Unknown
         assert !failed.turn_completed
         assert as_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("unknown")
         assert as_text(path, "SELECT submission FROM assessment_attempts WHERE id='attempt-1'")? == .Some(AS_VALID_ADVICE.clone())
+        }
     }
 }
 
 test "pre-offer interruption requires a native witness and an empty effects record" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-interrupt")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -311,6 +314,10 @@ test "pre-offer interruption requires a native witness and an empty effects reco
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), true, .None,
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let witness = "{\"proof\":true}"
         let receipt = settle_assessment_attempt(
@@ -341,13 +348,12 @@ test "pre-offer interruption requires a native witness and an empty effects reco
         ) catch { _ => assert false }
         assert unrelated.state == .Interrupted
         assert as_text(path, "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("interrupted")
+        }
     }
 }
 
 test "a generic error and non-empty effects cannot establish pre-offer safety" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-effects")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -356,6 +362,10 @@ test "a generic error and non-empty effects cannot establish pre-offer safety" {
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), true, .None,
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let witness = "{\"proof\":true}"
 
@@ -395,22 +405,26 @@ test "a generic error and non-empty effects cannot establish pre-offer safety" {
             )?
             as_exec(case_path.clone(), case_sql.clone())?
             let case_binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
-            let blocked = settle_assessment_attempt(
-                case_path.clone(), case_binding, AssessmentProviderOutcome.PreOfferStopped {
-                    witness_json: witness.clone(),
-                },
-            ) catch { _ => assert false }
+            let blocked = provide {
+                sql.sqlite.Open(case_path.clone(), host_blood.db.db_open_options()),
+                AssessmentSettlementFixtureOwner, SettlementFixturePublisher, NoCancellation,
+            } {
+                settle_assessment_attempt(
+                    case_path.clone(), case_binding, AssessmentProviderOutcome.PreOfferStopped {
+                        witness_json: witness.clone(),
+                    },
+                ) catch { _ => assert false }
+            }
             assert blocked.state == .Unknown
             assert as_text(case_path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("unknown")
             assert as_text(case_path.clone(), "SELECT witness FROM assessment_attempts WHERE id='attempt-1'")? == .None
+        }
         }
     }
 }
 
 test "stale ownership, cancellation and inactive attempts decide or refuse correctly" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementFixturePublisher, SettlementCancelFor("attempt-2".clone()),
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-stale")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -419,6 +433,10 @@ test "stale ownership, cancellation and inactive attempts decide or refuse corre
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), true, .Some(AS_VALID_ADVICE.clone()),
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementFixturePublisher, SettlementCancelFor("attempt-2".clone()),
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let completed_outcome = AssessmentProviderOutcome.Completed {
             result_json: .Some(AS_VALID_ADVICE.clone()),
@@ -488,13 +506,12 @@ test "stale ownership, cancellation and inactive attempts decide or refuse corre
         } catch { AssessmentSettlementError.Stale => true, _ => false }
         assert wrong_seal
         assert as_text(path, "SELECT state FROM assessment_attempts WHERE id='attempt-3'")? == .Some("running")
+        }
     }
 }
 
 test "owner publication refusal rolls back the advisory and terminal state together" {
-    provide {
-        std.sys.Host, AssessmentSettlementFixtureOwner, SettlementRefusingPublisher, NoCancellation,
-    } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("assessment-settle-rollback")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -503,6 +520,10 @@ test "owner publication refusal rolls back the advisory and terminal state toget
             path.clone(), .Worker, "session-1".clone(), "attempt-1".clone(),
             "parent-1".clone(), true, .Some(AS_VALID_ADVICE.clone()),
         )?
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            AssessmentSettlementFixtureOwner, SettlementRefusingPublisher, NoCancellation,
+        } {
         let binding = as_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
         let refused = try {
             let _ = settle_assessment_attempt(
@@ -536,5 +557,6 @@ test "owner publication refusal rolls back the advisory and terminal state toget
         assert as_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("running")
         assert as_count(path.clone(), "assessment_advisories")? == 0u64
         assert as_count(path, "owner_publications")? == 0u64
+        }
     }
 }

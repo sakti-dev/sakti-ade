@@ -308,50 +308,14 @@ priv fn wr_sql_flag(
     value != 0i64
 }
 
-priv fn wr_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
-) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    text.clone()
-}
-
-priv fn wr_optional_text_cell(
-    rows: bsqlite.RowSet, row: u64, column: u64,
-) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Store }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.clone())
-}
-
-priv fn wr_flag(
-    rows: bsqlite.RowSet,
-) -> bool fails { WorkspaceRecoveryError } {
-    if rows.is_empty() { fail .Store }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
-    let value = cell.as_i64() ?? fail .Store
-    value != 0i64
-}
-
 /// Check membership of the exact `(scope, mission_id, attempt_id)` target in
 /// a stored request. Role writers call this inside their own transaction
 /// before mutating state or inserting a result, matching Rust's per-role
 /// membership check.
 pub fn workspace_recovery_request_member(
-    mut tx: bsqlite.Database, request_id: str, target: WorkspaceRecoveryTarget,
-) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = tx.query_params(WR_MEMBER_SQL, [
-        bsqlite.OwnedVal.text(request_id),
-        bsqlite.OwnedVal.text(target.scope),
-        bsqlite.OwnedVal.text(target.mission_id),
-        bsqlite.OwnedVal.text(target.attempt_id),
-    ]) catch { error => fail wr_db_error(error) }
-    wr_flag(rows)?
-}
-
-priv fn wr_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
-    if error is .Constraint { .Conflict } else { .Store }
+    tx: sql.Tx, request_id: str, target: WorkspaceRecoveryTarget,
+) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
+    wr_sql_request_member(tx, request_id, target)?
 }
 
 priv fn wr_sql_db_error(error: sql.Error) -> WorkspaceRecoveryError {
@@ -461,33 +425,9 @@ priv fn wr_result_valid(result: WorkspaceRecoveryResult) -> bool {
 }
 
 pub fn workspace_recovery_receipt_in(
-    mut db: bsqlite.Database, request_id: str, target: WorkspaceRecoveryTarget,
-) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let members = db.query_params(WR_MEMBER_SQL, [
-        bsqlite.OwnedVal.text(request_id.clone()),
-        bsqlite.OwnedVal.text(target.scope.clone()),
-        bsqlite.OwnedVal.text(target.mission_id.clone()),
-        bsqlite.OwnedVal.text(target.attempt_id.clone()),
-    ]) catch { error => fail wr_db_error(error) }
-    if !wr_flag(members)? { fail .Store }
-    let rows = db.query_params(WR_SELECT_RESULT_SQL, [
-        bsqlite.OwnedVal.text(request_id),
-        bsqlite.OwnedVal.text(target.mission_id.clone()),
-    ]) catch { error => fail wr_db_error(error) }
-    if rows.is_empty() { return .None }
-    let attempt = wr_text_cell(rows, 0u64, 0u64)?
-    let outcome = wr_text_cell(rows, 0u64, 1u64)?
-    let reason = wr_optional_text_cell(rows, 0u64, 2u64)?
-    if attempt != target.attempt_id { fail .Store }
-    let result = WorkspaceRecoveryResult {
-        scope: target.scope.clone(),
-        mission_id: target.mission_id.clone(),
-        attempt_id: attempt,
-        outcome: outcome,
-        reason: reason,
-    }
-    if !wr_result_valid(result.clone()) { fail .Store }
-    .Some(result)
+    tx: sql.Tx, request_id: str, target: WorkspaceRecoveryTarget,
+) -> Option<WorkspaceRecoveryResult> needs { sql.Db } fails { WorkspaceRecoveryError } {
+    wr_sql_receipt_in(tx, request_id, target)?
 }
 
 /// Read one durable receipt from the shared journal. The tuple must belong to
@@ -549,31 +489,12 @@ pub fn claim_workspace_recovery_request(
 /// must match the result, belong to the claimed request, and carry a valid
 /// outcome/reason before the row is written.
 pub fn insert_workspace_recovery_result(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     request_id: str,
     target: WorkspaceRecoveryTarget,
     result: WorkspaceRecoveryResult,
-) needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
-    if result.scope != target.scope
-        || result.mission_id != target.mission_id
-        || result.attempt_id != target.attempt_id { fail .Store }
-    if !wr_result_valid(result.clone()) { fail .Store }
-    if !workspace_recovery_request_member(mut tx, request_id.clone(), target.clone())? {
-        fail .Store
-    }
-    let outcome = result.outcome.clone()
-    let reason = match result.reason {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let _ = tx.exec_params(WR_INSERT_RESULT_SQL, [
-        bsqlite.OwnedVal.text(request_id),
-        bsqlite.OwnedVal.text(target.mission_id),
-        bsqlite.OwnedVal.text(target.attempt_id),
-        bsqlite.OwnedVal.text(outcome),
-        reason,
-    ]) catch { error => fail wr_db_error(error) }
-    ()
+) needs { sql.Db } fails { WorkspaceRecoveryError } {
+    wr_sql_insert_result(tx, request_id, target, result)?
 }
 
 // --- Shared list and resume orchestration -----------------------------------

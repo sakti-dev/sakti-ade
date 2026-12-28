@@ -78,26 +78,15 @@ priv fn durable_int(value: u64) -> i64 fails { DurabilityError } {
     value.to_i64()
 }
 
-priv fn durable_opt_text(value: Option<str>) -> bsqlite.OwnedVal {
-    match value {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
-    }
-}
-
-priv fn durable_error_line(value: Option<u64>) -> bsqlite.OwnedVal fails { DurabilityError } {
+priv fn durable_error_line(value: Option<u64>) -> sql.Val fails { DurabilityError } {
     match value {
         .Some(line) => {
             if line == 0u64 { fail .InvalidRequest }
             if line > DURABLE_RUN_I64_MAX { fail .LimitExceeded }
-            bsqlite.OwnedVal.Int(line.to_i64())
+            sql.int(line.to_i64())
         },
-        .None => bsqlite.OwnedVal.Null,
+        .None => sql.Val.Null,
     }
-}
-
-priv fn durable_db_error(error: bsqlite.Error) -> DurabilityError {
-    if error is .Constraint { .InvalidRequest } else { .Unavailable }
 }
 
 priv fn durable_sql_error(error: sql.Error) -> DurabilityError {
@@ -151,6 +140,9 @@ pub fn admit_durable_run(
     } catch {
         DurabilityError.InvalidRequest => fail .InvalidRequest,
         DurabilityError.LimitExceeded => fail .LimitExceeded,
+        sql.Error.UniqueViolation => fail .InvalidRequest,
+        sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+        sql.Error.Constraint => fail .InvalidRequest,
         _ => fail .Unavailable,
     }
     next
@@ -160,30 +152,30 @@ pub fn admit_durable_run(
 /// transaction so a success and its store delta commit together. Returns false
 /// when the receipt is already terminal, belongs to another owner, or is absent.
 pub fn settle_durable_run(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     owner: DurableRunOwner,
     finish: DurableRunFinish,
-) -> bool needs { std.sys.Fs } fails { DurabilityError } {
+) -> bool needs { sql.Db } fails { DurabilityError } {
     let status = DurableRunStatus.key(finish.status)
     let ended = durable_int(finish.ended_ms)?
     let error_line = durable_error_line(finish.error_line)?
     let scope = scope_key(owner.scope)
-    let changed = db.exec_params(
-        DURABLE_RUN_SETTLE_SQL,
-        [
-            bsqlite.OwnedVal.text(status),
-            durable_opt_text(finish.console_output),
-            durable_opt_text(finish.return_preview),
-            durable_opt_text(finish.error_message),
-            error_line,
-            durable_opt_text(finish.overflow_artifact_id),
-            bsqlite.OwnedVal.Int(ended),
-            bsqlite.OwnedVal.text(owner.script_id),
-            bsqlite.OwnedVal.text(scope),
-            bsqlite.OwnedVal.text(owner.conversation_id),
-            bsqlite.OwnedVal.text(owner.turn_id),
-        ],
-    ) catch { error => fail durable_db_error(error) }
+    let console = host_blood.db.sql_opt_text(finish.console_output.clone())
+    let return_preview = host_blood.db.sql_opt_text(finish.return_preview.clone())
+    let error_message = host_blood.db.sql_opt_text(finish.error_message.clone())
+    let overflow_artifact = host_blood.db.sql_opt_text(finish.overflow_artifact_id.clone())
+    let changed = tx.exec(
+        sql"UPDATE codemode_runs
+            SET status = ${status.clone()}, console_output = $console, return_preview = $return_preview,
+                error_message = $error_message, error_line = $error_line, overflow_artifact_id = $overflow_artifact,
+                ended_ms = MAX(started_ms, $ended), paused_line = NULL
+            WHERE script_id = ${owner.script_id.clone()} AND scope = ${scope.clone()} AND conversation_id = ${owner.conversation_id.clone()} AND turn_id = ${owner.turn_id.clone()} AND status = 'running'",
+    ) catch {
+        sql.Error.UniqueViolation => fail .InvalidRequest,
+        sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+        sql.Error.Constraint => fail .InvalidRequest,
+        _ => fail .Unavailable,
+    }
     changed == 1i64
 }
 

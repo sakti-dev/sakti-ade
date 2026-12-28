@@ -175,24 +175,21 @@ priv fn wrw_resume_impl(
         wrw_result(target.clone(), "resumed", .None)
     }
     if mode == "no_commit" { return result }
-    let db = bsqlite.Database.open_rw(path) catch {
-        _ => fail WorkspaceRecoveryError.Store,
-    }
-    defer bsqlite.Database.close(move db)
-    let committed = db.transaction_immediate(
-        |mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
-            if mode == "resumed" || mode == "wrong_result" {
-                let _ = tx.exec_params(
-                    "UPDATE test_role_state SET state='resumed' WHERE mission_id=?",
-                    [bsqlite.OwnedVal.text(target.mission_id.clone())],
+    let committed = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> WorkspaceRecoveryResult {
+                if mode == "resumed" || mode == "wrong_result" {
+                    let _ = tx.exec(
+                        sql"UPDATE test_role_state SET state='resumed' WHERE mission_id=${target.mission_id.clone()}",
+                    ) catch { _ => fail WorkspaceRecoveryError.Store }
+                }
+                insert_workspace_recovery_result(
+                    tx, request_id.clone(), target.clone(), result.clone(),
                 ) catch { _ => fail WorkspaceRecoveryError.Store }
-            }
-            insert_workspace_recovery_result(
-                mut tx, request_id.clone(), target.clone(), result.clone(),
-            ) catch { _ => fail WorkspaceRecoveryError.Store }
-            result.clone()
-        },
-    ) catch { _ => fail .Store }
+                result.clone()
+            })?
+        }
+    } catch { _ => fail .Store }
     if mode == "wrong_result" {
         return wrw_result(target, "stale", .Some("Different result.".clone()))
     }
@@ -635,33 +632,42 @@ test "workspace recovery role helper refuses a foreign target inside a writer tr
             wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
         ])
         let _ = claim_workspace_recovery_request(path.clone(), submission)?
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let member = workspace_recovery_request_member(
-            mut db, WRW_REQ.clone(), wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
-        )?
-        assert member
-        let foreign = workspace_recovery_request_member(
-            mut db, WRW_REQ.clone(), wrw_target("subagent", WRW_M_B.clone(), WRW_A_B.clone()),
-        )?
-        assert !foreign
-        let outcome = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-            let wrong_target = wrw_target("subagent", WRW_M_B.clone(), WRW_A_B.clone())
-            let wrong_result = wrw_result(wrong_target.clone(), "blocked", .Some("Foreign.".clone()))
-            let refused = try {
-                insert_workspace_recovery_result(
-                    mut tx, WRW_REQ.clone(), wrong_target, wrong_result,
-                )?
-                false
-            } catch { _ => true }
-            if !refused { fail WorkspaceRecoveryError.Store }
-            let right_target = wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone())
-            let right_result = wrw_result(right_target.clone(), "blocked", .Some("Blocked.".clone()))
-            insert_workspace_recovery_result(
-                mut tx, WRW_REQ.clone(), right_target, right_result,
-            ) catch { _ => fail WorkspaceRecoveryError.Store }
-            true
-        }) catch { _ => fail WorkspaceRecoveryError.Store }
+        let membership = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> (bool, bool) {
+                    let member = workspace_recovery_request_member(
+                        tx, WRW_REQ.clone(), wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+                    )?
+                    let foreign = workspace_recovery_request_member(
+                        tx, WRW_REQ.clone(), wrw_target("subagent", WRW_M_B.clone(), WRW_A_B.clone()),
+                    )?
+                    (member, foreign)
+                })?
+            }
+        } catch { _ => fail WorkspaceRecoveryError.Store }
+        assert membership.0
+        assert !membership.1
+        let outcome = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    let wrong_target = wrw_target("subagent", WRW_M_B.clone(), WRW_A_B.clone())
+                    let wrong_result = wrw_result(wrong_target.clone(), "blocked", .Some("Foreign.".clone()))
+                    let refused = try {
+                        insert_workspace_recovery_result(
+                            tx, WRW_REQ.clone(), wrong_target, wrong_result,
+                        )?
+                        false
+                    } catch { _ => true }
+                    if !refused { fail WorkspaceRecoveryError.Store }
+                    let right_target = wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone())
+                    let right_result = wrw_result(right_target.clone(), "blocked", .Some("Blocked.".clone()))
+                    insert_workspace_recovery_result(
+                        tx, WRW_REQ.clone(), right_target, right_result,
+                    ) catch { _ => fail WorkspaceRecoveryError.Store }
+                    true
+                })?
+            }
+        } catch { _ => fail WorkspaceRecoveryError.Store }
         assert outcome
         assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == 1i64
         assert wrw_text(path, "SELECT outcome FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == .Some("blocked".clone())

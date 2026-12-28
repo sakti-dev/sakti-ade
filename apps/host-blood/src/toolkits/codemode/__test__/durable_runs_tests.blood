@@ -163,24 +163,30 @@ test "durable settlement is one-shot, scoped and transaction-local" {
         assert admit_durable_run(path.clone(), owner, "code", 100u64)? == 1u64
         dr_exec(path.clone(), "UPDATE codemode_runs SET paused_line=7 WHERE script_id='script'")?
 
-        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => assert false }
-        let settled = settle_durable_run(
-            mut db,
-            dr_owner(.Worker, "chat", "turn", "script"),
-            DurableRunFinish {
-                status: .Completed,
-                console_output: .Some("out"),
-                return_preview: .Some("preview"),
-                error_message: .None,
-                error_line: .None,
-                overflow_artifact_id: .Some("artifact"),
-                ended_ms: 50u64,
-            },
-        ) catch { _ => assert false }
+        let settled_slot: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+        let _ = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    let settled = settle_durable_run(
+                        tx,
+                        dr_owner(.Worker, "chat", "turn", "script"),
+                        DurableRunFinish {
+                            status: .Completed,
+                            console_output: .Some("out"),
+                            return_preview: .Some("preview"),
+                            error_message: .None,
+                            error_line: .None,
+                            overflow_artifact_id: .Some("artifact"),
+                            ended_ms: 50u64,
+                        },
+                    ) catch { _ => assert false }
+                    settled_slot.with(|mut value: bool| -> () { value = settled })
+                    fail DurabilityError.Unavailable
+                })?
+            }
+        } catch { _ => () }
+        let settled = std.sync.Mutex.into_inner(move settled_slot)
         assert settled
-        let _ = db.exec("ROLLBACK") catch { _ => assert false }
     }
 }
 
@@ -193,24 +199,26 @@ test "durable settlement commits once and ignores duplicate or foreign updates" 
         assert admit_durable_run(path.clone(), owner, "code", 100u64)? == 1u64
         dr_exec(path.clone(), "UPDATE codemode_runs SET paused_line=7 WHERE script_id='script'")?
 
-        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => assert false }
-        let committed = settle_durable_run(
-            mut db,
-            dr_owner(.Worker, "chat", "turn", "script"),
-            DurableRunFinish {
-                status: .Failed,
-                console_output: .Some("out"),
-                return_preview: .Some("preview"),
-                error_message: .Some("boom"),
-                error_line: .Some(2u64),
-                overflow_artifact_id: .Some("artifact"),
-                ended_ms: 50u64,
-            },
-        ) catch { _ => assert false }
+        let committed = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    settle_durable_run(
+                        tx,
+                        dr_owner(.Worker, "chat", "turn", "script"),
+                        DurableRunFinish {
+                            status: .Failed,
+                            console_output: .Some("out"),
+                            return_preview: .Some("preview"),
+                            error_message: .Some("boom"),
+                            error_line: .Some(2u64),
+                            overflow_artifact_id: .Some("artifact"),
+                            ended_ms: 50u64,
+                        },
+                    )?
+                })?
+            }
+        } catch { _ => assert false }
         assert committed
-        let _ = db.exec("COMMIT") catch { _ => assert false }
 
         assert dr_text(path.clone(), "script", "status")? == "failed"
         assert dr_text(path.clone(), "script", "console_output")? == "out"
@@ -221,30 +229,40 @@ test "durable settlement commits once and ignores duplicate or foreign updates" 
         assert dr_row_int(path.clone(), "script", "ended_ms")? == .Some(100i64)
         assert dr_row_int(path.clone(), "script", "paused_line")? == .None
 
-        let duplicate_db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move duplicate_db)
-        let duplicate = settle_durable_run(
-            mut duplicate_db,
-            dr_owner(.Worker, "chat", "turn", "script"),
-            DurableRunFinish {
-                status: .Completed,
-                console_output: .Some("changed"),
-                ended_ms: 999u64,
-            },
-        ) catch { _ => assert false }
+        let duplicate = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    settle_durable_run(
+                        tx,
+                        dr_owner(.Worker, "chat", "turn", "script"),
+                        DurableRunFinish {
+                            status: .Completed,
+                            console_output: .Some("changed"),
+                            ended_ms: 999u64,
+                        },
+                    )?
+                })?
+            }
+        } catch { _ => assert false }
         assert !duplicate
         assert dr_text(path.clone(), "script", "status")? == "failed"
         assert dr_text(path.clone(), "script", "console_output")? == "out"
 
-        let foreign = settle_durable_run(
-            mut duplicate_db,
-            dr_owner(.Verify, "chat", "turn", "script"),
-            DurableRunFinish {
-                status: .Completed,
-                console_output: .Some("foreign"),
-                ended_ms: 999u64,
-            },
-        ) catch { _ => assert false }
+        let foreign = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    settle_durable_run(
+                        tx,
+                        dr_owner(.Verify, "chat", "turn", "script"),
+                        DurableRunFinish {
+                            status: .Completed,
+                            console_output: .Some("foreign"),
+                            ended_ms: 999u64,
+                        },
+                    )?
+                })?
+            }
+        } catch { _ => assert false }
         assert !foreign
         assert dr_text(path.clone(), "script", "status")? == "failed"
         assert dr_text(path.clone(), "script", "console_output")? == "out"

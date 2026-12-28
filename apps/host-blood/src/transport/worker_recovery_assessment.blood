@@ -19,12 +19,17 @@ priv fn reserve_worker_recovery(
     if !(host_blood.workers.worker_recovery_still_claimed(runner.db_path.clone(), claim.clone()) ?? false) {
         return .None
     }
-    let reservation = produce_assessment_reservation(AssessmentReservationRequest {
-        path: runner.db_path.clone(),
-        root: runner.data_root.clone(),
-        kind: .Worker,
-        parent_id: claim.notice.clone(),
-    }) ?? return .None
+    let reservation: Option<AssessmentReservationBundle> = try {
+        provide { sql.sqlite.Open(runner.db_path.clone(), host_blood.db.db_open_options()) } {
+            .Some(produce_assessment_reservation(AssessmentReservationRequest {
+                path: runner.db_path.clone(),
+                root: runner.data_root.clone(),
+                kind: .Worker,
+                parent_id: claim.notice.clone(),
+            })?)
+        }
+    } catch { _ => .None }
+    let .Some(reservation) = reservation else { return .None }
     .Some(reservation)
 }
 

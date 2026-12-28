@@ -482,6 +482,7 @@ test "merge assessment journal produces live and parked rows accepted by the own
         defer std.test.TempDir.close_quiet(move tmp)
         let path = std.path.join(tmp.path(), "host.sqlite3")
         maj_seed(path.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
 
         assert merge_assessment_authorize_repair(
             path.clone(), MAJ_MISSION.clone(), MAJ_REQUEST.clone(),
@@ -507,20 +508,18 @@ test "merge assessment journal produces live and parked rows accepted by the own
         let again = merge_assessment_claim(path.clone()) catch { _ => assert false }
         assert again.is_none()
 
-        let db = bsqlite.Database.open(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let live = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), false) catch { _ => assert false }
+        let live = maj_owner_input(operation_id.clone(), false) catch { _ => assert false }
         let .Some(live) = live else { assert false }
         assert live.repair.project_id == MAJ_PROJECT_A
         assert live.repair.evidence.conflict_tree == MAJ_CONFLICT_TREE
         assert live.repair.evidence.paths == ["conflict.txt"]
         assert live.authority.starts_with("[6,")
-        assert host_blood.missions.merge_assessment_current(mut db, operation_id.clone(), false) catch { _ => assert false }
+        assert maj_owner_current(operation_id.clone(), false) catch { _ => assert false }
 
         // A changed lifecycle version makes both the owner and the producer refuse
         // the stale live row without mutating it.
         maj_exec(path.clone(), "UPDATE lifecycle_state SET version=7")?
-        let stale_live = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), false) catch { _ => assert false }
+        let stale_live = maj_owner_input(operation_id.clone(), false) catch { _ => assert false }
         assert stale_live.is_none()
         let stale_park = try {
             let _ = merge_assessment_park(path.clone(), operation_id.clone())?
@@ -557,15 +556,15 @@ test "merge assessment journal produces live and parked rows accepted by the own
             "SELECT evidence_json FROM mission_merge_steps WHERE operation_id='${operation_id}' AND project_id='${MAJ_PROJECT_A}'",
         ) == .Some(maj_evidence_json())
 
-        let live_after = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), false) catch { _ => assert false }
+        let live_after = maj_owner_input(operation_id.clone(), false) catch { _ => assert false }
         assert live_after.is_none()
-        let parked = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), true) catch { _ => assert false }
+        let parked = maj_owner_input(operation_id.clone(), true) catch { _ => assert false }
         let .Some(parked) = parked else { assert false }
         assert parked.repair.project_id == MAJ_PROJECT_A
         assert parked.repair.evidence.conflict_tree == MAJ_CONFLICT_TREE
         assert parked.authority.starts_with("[6,")
-        assert host_blood.missions.merge_assessment_current(mut db, operation_id.clone(), true) catch { _ => assert false }
-        assert !(host_blood.missions.merge_assessment_current(mut db, operation_id.clone(), false) catch { _ => assert false })
+        assert maj_owner_current(operation_id.clone(), true) catch { _ => assert false }
+        assert !(maj_owner_current(operation_id.clone(), false) catch { _ => assert false })
 
         // Replaying park leaves the parked version and rows untouched.
         let replay = merge_assessment_park(path.clone(), operation_id.clone()) catch { _ => assert false }
@@ -576,9 +575,28 @@ test "merge assessment journal produces live and parked rows accepted by the own
 
         // A later approval version makes the parked authority stale for the owner.
         maj_exec(path.clone(), "UPDATE lifecycle_state SET version=8")?
-        let stale_parked = host_blood.missions.merge_assessment_input(mut db, operation_id.clone(), true) catch { _ => assert false }
+        let stale_parked = maj_owner_input(operation_id.clone(), true) catch { _ => assert false }
         assert stale_parked.is_none()
+        }
     }
+}
+
+priv fn maj_owner_input(operation_id: str, parked: bool) -> Option<host_blood.missions.MergeAssessmentInput> needs { sql.Db } fails { host_blood.missions.MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<host_blood.missions.MergeAssessmentInput> {
+            host_blood.missions.merge_assessment_input(tx, operation_id.clone(), parked)?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
+}
+
+priv fn maj_owner_current(operation_id: str, parked: bool) -> bool needs { sql.Db } fails { host_blood.missions.MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            host_blood.missions.merge_assessment_current(tx, operation_id.clone(), parked)?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
 }
 
 test "Merge repair settles one accepted or unproven result under its original grant" {

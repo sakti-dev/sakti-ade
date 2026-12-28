@@ -178,23 +178,25 @@ INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_ve
     ArpFixture { path: path, root: root }
 }
 
-priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let assignment = host_blood.workers.worker_assessment_assignment(
-        mut db, ARP_W_NOTICE.clone(), false,
-    ) catch { _ => return .None }
-    let .Some(assignment) = assignment else { return .None }
-    let seal = host_blood.workers.worker_assessment_assignment_seal(
-        assignment.clone(), ARP_W_NOTICE.clone(),
-    )
-    .Some(ArpExpected {
-        mission: assignment.mission,
-        selection_json: assignment.selection_json,
-        seal: seal,
-        instructions: assignment.instructions,
-        prompt: assignment.prompt,
-    })
+priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<ArpExpected> {
+            let assignment = host_blood.workers.worker_assessment_assignment(
+                tx, ARP_W_NOTICE.clone(), false,
+            ) catch { _ => return .None }
+            let .Some(assignment) = assignment else { return .None }
+            let seal = host_blood.workers.worker_assessment_assignment_seal(
+                assignment.clone(), ARP_W_NOTICE.clone(),
+            )
+            .Some(ArpExpected {
+                mission: assignment.mission,
+                selection_json: assignment.selection_json,
+                seal: seal,
+                instructions: assignment.instructions,
+                prompt: assignment.prompt,
+            })
+        })?
+    }
 }
 
 priv fn arp_merge_fixture(dir: str) -> ArpFixture needs {
@@ -342,23 +344,25 @@ priv fn arp_merge_fixture(dir: str) -> ArpFixture needs {
     ArpFixture { path: path, root: root }
 }
 
-priv fn arp_merge_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    defer bsqlite.Database.close(move db)
-    let assignment = host_blood.missions.merge_assessment_assignment(
-        mut db, ARP_M_OP.clone(), false,
-    ) catch { _ => return .None }
-    let .Some(assignment) = assignment else { return .None }
-    let seal = host_blood.missions.merge_assessment_assignment_seal(
-        assignment.clone(), ARP_M_OP.clone(),
-    )
-    .Some(ArpExpected {
-        mission: assignment.mission,
-        selection_json: assignment.selection_json,
-        seal: seal,
-        instructions: assignment.instructions,
-        prompt: assignment.prompt,
-    })
+priv fn arp_merge_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<ArpExpected> {
+            let assignment = host_blood.missions.merge_assessment_assignment(
+                tx, ARP_M_OP.clone(), false,
+            ) catch { _ => return .None }
+            let .Some(assignment) = assignment else { return .None }
+            let seal = host_blood.missions.merge_assessment_assignment_seal(
+                assignment.clone(), ARP_M_OP.clone(),
+            )
+            .Some(ArpExpected {
+                mission: assignment.mission,
+                selection_json: assignment.selection_json,
+                seal: seal,
+                instructions: assignment.instructions,
+                prompt: assignment.prompt,
+            })
+        })?
+    }
 }
 
 test "assessment reservation producer reserves Worker assignment with private cwd and duplicate fencing" {
@@ -375,10 +379,11 @@ test "assessment reservation producer reserves Worker assignment with private cw
             kind: .Worker,
             parent_id: ARP_W_NOTICE.clone(),
         }
-        let bundle = produce_assessment_reservation(request.clone()) catch {
-            _ => assert false,
-            // Unreachable; keeps the test failure path explicit.
-        }
+        let bundle = try {
+            provide { sql.sqlite.Open(fixture.path.clone(), host_blood.db.db_open_options()) } {
+                produce_assessment_reservation(request.clone())?
+            }
+        } catch { _ => assert false }
         let binding = bundle.reservation.binding.clone()
         assert binding.kind is .Worker
         assert binding.parent_id == ARP_W_NOTICE
@@ -410,7 +415,7 @@ test "assessment reservation producer reserves Worker assignment with private cw
         // candidate cwd created before that refusal is cleaned up, while the
         // original reservation and its cwd remain intact.
         let repeated = try {
-            let _ = produce_assessment_reservation(request)?
+            let _ = provide { sql.sqlite.Open(fixture.path.clone(), host_blood.db.db_open_options()) } { produce_assessment_reservation(request)? }
             false
         } catch {
             AssessmentReservationError.Stale => true,
@@ -439,7 +444,7 @@ test "assessment reservation producer refuses stale Worker authority without cre
             parent_id: ARP_W_NOTICE.clone(),
         }
         let refused = try {
-            let _ = produce_assessment_reservation(request)?
+            let _ = provide { sql.sqlite.Open(fixture.path.clone(), host_blood.db.db_open_options()) } { produce_assessment_reservation(request)? }
             false
         } catch {
             AssessmentReservationError.Stale => true,
@@ -465,7 +470,7 @@ test "assessment reservation producer refuses stale Worker authority without cre
             parent_id: ARP_W_NOTICE.clone(),
         }
         let refused2 = try {
-            let _ = produce_assessment_reservation(request2)?
+            let _ = provide { sql.sqlite.Open(fixture2.path.clone(), host_blood.db.db_open_options()) } { produce_assessment_reservation(request2)? }
             false
         } catch {
             AssessmentReservationError.Stale => true,
@@ -492,9 +497,11 @@ test "assessment reservation producer reserves live Merge assignment with privat
             kind: .Merge,
             parent_id: ARP_M_OP.clone(),
         }
-        let bundle = produce_assessment_reservation(request.clone()) catch {
-            _ => assert false,
-        }
+        let bundle = try {
+            provide { sql.sqlite.Open(fixture.path.clone(), host_blood.db.db_open_options()) } {
+                produce_assessment_reservation(request.clone())?
+            }
+        } catch { _ => assert false }
         let binding = bundle.reservation.binding.clone()
         assert binding.kind is .Merge
         assert binding.parent_id == ARP_M_OP
@@ -522,7 +529,7 @@ test "assessment reservation producer reserves live Merge assignment with privat
         assert arp_text_cell(fixture.path.clone(), "SELECT parent FROM assessment_sessions WHERE id='${binding.session_id}'")? == .Some(ARP_M_OP.clone())
 
         let repeated = try {
-            let _ = produce_assessment_reservation(request)?
+            let _ = provide { sql.sqlite.Open(fixture.path.clone(), host_blood.db.db_open_options()) } { produce_assessment_reservation(request)? }
             false
         } catch {
             AssessmentReservationError.Stale => true,
@@ -550,7 +557,7 @@ test "assessment reservation producer refuses stale Merge authority without crea
             parent_id: ARP_M_OP.clone(),
         }
         let refused = try {
-            let _ = produce_assessment_reservation(request)?
+            let _ = provide { sql.sqlite.Open(fixture.path.clone(), host_blood.db.db_open_options()) } { produce_assessment_reservation(request)? }
             false
         } catch {
             AssessmentReservationError.Stale => true,

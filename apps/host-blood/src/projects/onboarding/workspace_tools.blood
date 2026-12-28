@@ -133,7 +133,7 @@ pub layer OnboardingApprovalAuthority: host_blood.toolkits.codemode.ApprovalAuth
     }
 
     fn persist_mode(
-        mut _tx: bsqlite.Database,
+        _tx: sql.Tx,
         _lease: host_blood.toolkits.codemode.ApprovalLease,
         _mode: str,
     ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } {

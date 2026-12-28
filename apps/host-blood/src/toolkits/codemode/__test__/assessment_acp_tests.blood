@@ -83,7 +83,7 @@ priv fn aacp_state(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error 
 }
 
 priv layer AacpFileOwner(marker: str): AssessmentSubmissionOwner needs { std.sys.Fs } {
-    fn current(mut tx: bsqlite.Database, _binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
+    fn current(tx: sql.Tx, _binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
         let _ = tx
         match try std.sys.Fs.exists(marker.clone()) {
             .Ok(true) => true,
@@ -250,6 +250,7 @@ test "assessment ACP fake provider discovers and accepts one bound submission" {
         let binding = aacp_binding()
         let selection = host_blood.harnesses.providers.vibe.managed_default()
         provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
             AacpFileCancellation(std.path.join(dir.path(), "never-cancel")),
             AacpRuntime,
@@ -305,6 +306,7 @@ test "assessment ACP fake provider receives a rejection and stores no submission
         std.sys.write_text(marker.clone(), "current".clone())?
         let binding = aacp_binding()
         provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
             AacpFileCancellation(std.path.join(dir.path(), "never-cancel")),
             AacpRuntime,
@@ -352,6 +354,7 @@ test "assessment ACP cancelled turn closes the provider process" {
         std.sys.write_text(marker.clone(), "current".clone())?
         let binding = aacp_binding()
         provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
             AacpFileCancellation("${log}.cancelled".clone()),
             AacpRuntime,
@@ -393,6 +396,7 @@ test "assessment ACP stale owner closes the provider process and pre-start cance
         std.sys.write_text(marker.clone(), "current".clone())?
         let binding = aacp_binding()
         provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
             AacpFileCancellation(std.path.join(dir.path(), "pre-cancel")),
             AacpRuntime,
@@ -428,6 +432,7 @@ test "assessment ACP stale owner closes the provider process and pre-start cance
         std.sys.write_text(cancel_marker.clone(), "cancel".clone())?
         let cancel_log = std.path.join(dir.path(), "cancel-provider")
         provide {
+            sql.sqlite.Open(cancel_path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
             AacpFileCancellation(cancel_marker.clone()),
             AacpRuntime,
@@ -467,6 +472,7 @@ test "assessment ACP adapter error stays a failure and reaps the provider" {
         std.sys.write_text(marker.clone(), "current".clone())?
         let binding = aacp_binding()
         provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
             AacpFileCancellation(std.path.join(dir.path(), "never-cancel")),
             AacpRuntime,

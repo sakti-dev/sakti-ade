@@ -346,6 +346,7 @@ test "build leader approval grant binds exact turn build version pin and mode" {
         let worktree = lat_worktree(repo_root.clone(), data_root.clone(), base.clone())?
         let db = std.path.join(tmp.path(), "host.sqlite3")
         lat_seed(db.clone(), repo_root.clone(), base.clone())?
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
         provide {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
@@ -427,6 +428,7 @@ test "build leader approval grant binds exact turn build version pin and mode" {
             } catch { _ => true }
             assert refused
         }
+        }
     }
 }
 
@@ -444,6 +446,7 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
         let _ = lat_worktree(repo_root.clone(), data_root.clone(), base.clone())?
         let db = std.path.join(tmp.path(), "host.sqlite3")
         lat_seed(db.clone(), repo_root.clone(), base.clone())?
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
         provide {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
@@ -489,9 +492,11 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
             assert leader_approval_tool_needs_approval(updated.clone(), "bash".clone())
             assert !leader_approval_tool_needs_approval(updated.clone(), "workspace.write_text".clone())
         }
+        }
 
         // A mode changed by another authority makes the pending switch stale.
         lat_exec(db.clone(), "UPDATE worker_modes SET mode='ask_for_approval' WHERE build_id='${LAT_BUILD}'")?
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
         provide {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
@@ -538,6 +543,7 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
                 return
             }
         }
+        }
     }
 }
 
@@ -555,6 +561,7 @@ test "build leader approval refuses stale owner build pin and fences" {
         let _ = lat_worktree(repo_root.clone(), data_root.clone(), base.clone())?
         let db = std.path.join(tmp.path(), "host.sqlite3")
         lat_seed(db.clone(), repo_root.clone(), base.clone())?
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
         provide {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
@@ -636,6 +643,7 @@ test "build leader approval refuses stale owner build pin and fences" {
                 return
             }
             assert gen_before != .None
+        }
         }
     }
 }

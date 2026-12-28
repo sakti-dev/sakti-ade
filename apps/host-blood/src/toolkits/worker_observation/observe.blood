@@ -55,41 +55,55 @@ priv fn ob_jbool(value: bool) -> str {
 
 // --- Cell and table helpers -------------------------------------------------
 
-priv fn ob_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
-    )?
+priv fn ob_rows(tx: sql.Tx, q: sql.Query) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let (sql_text, params) = q.build(sql.Db.dialect())?
+    match sql.Db.run(sql.TxScope.In(sql.Tx.id(tx)), sql.BatchKind.Query, sql_text, params.view_of(), 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn ob_val(rows: sql.Rows, ordinal: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(ordinal) else { return .None }
+    let .Some(cell) = record.vals.get_view(column) else { return .None }
+    .Some(cell.to_owned())
+}
+
+priv fn ob_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = ob_rows(tx, sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}")?
     !rows.is_empty()
 }
 
-priv fn ob_opt_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
-}
-
-priv fn ob_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { ObservationError } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
-    text.clone()
-}
-
-priv fn ob_opt_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    cell.as_i64()
-}
-
-priv fn ob_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 fails { ObservationError } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
-    cell.as_i64() ?? fail .StoreUnavailable
-}
-
-priv fn ob_score(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 {
-    match rows.cell(ordinal, column) {
-        .Some(cell) => cell.as_i64() ?? 0,
-        .None => 0,
+priv fn ob_opt_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = ob_val(rows, ordinal, column) else { return .None }
+    match cell {
+        sql.Val.Text(text) => .Some(text),
+        _ => .None,
     }
+}
+
+priv fn ob_text(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { ObservationError } {
+    let .Some(text) = ob_opt_text(rows, ordinal, column) else { fail .StoreUnavailable }
+    text
+}
+
+priv fn ob_opt_i64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = ob_val(rows, ordinal, column) else { return .None }
+    match cell {
+        sql.Val.Int(number) => .Some(number),
+        _ => .None,
+    }
+}
+
+priv fn ob_i64(rows: sql.Rows, ordinal: u64, column: u64) -> i64 fails { ObservationError } {
+    match ob_opt_i64(rows, ordinal, column) {
+        .Some(number) => number,
+        .None => fail .StoreUnavailable,
+    }
+}
+
+priv fn ob_score(rows: sql.Rows, ordinal: u64, column: u64) -> i64 {
+    ob_opt_i64(rows, ordinal, column) ?? 0i64
 }
 
 priv fn ob_now_ms() -> u64 needs { std.sys.Clock } {
@@ -120,58 +134,60 @@ pub fn observe(
     if !exists {
         fail .StoreUnavailable
     }
-    let db = bsqlite.Database.open(path) ?? fail .StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction(|mut tx: bsqlite.Database| -> str {
-        let op = match parse_operation(name.clone()) {
-            .Some(value) => value,
-            .None => return "{\"error\":\"invalid_selector\"}",
-        }
-        match op {
-            .MissionList => {
-                return host_blood.plan.mission_observe_in_tx(
-                    mut tx,
-                    ob_scope_key(scope),
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> str {
+                let op = match parse_operation(name.clone()) {
+                    .Some(value) => value,
+                    .None => return "{\"error\":\"invalid_selector\"}",
+                }
+                match op {
+                    .MissionList => {
+                        return host_blood.plan.mission_observe_in_tx(
+                            tx,
+                            ob_scope_key(scope),
+                            parent_turn.clone(),
+                            projects.clone(),
+                            name.clone(),
+                            args_json.clone(),
+                        ) ?? fail .StoreUnavailable
+                    },
+                    .MissionGet => {
+                        return host_blood.plan.mission_observe_in_tx(
+                            tx,
+                            ob_scope_key(scope),
+                            parent_turn.clone(),
+                            projects.clone(),
+                            name.clone(),
+                            args_json.clone(),
+                        ) ?? fail .StoreUnavailable
+                    },
+                    _ => (),
+                }
+                let .Some(args) = parse_worker_args(op, args_json.clone()) else {
+                    return "{\"error\":\"invalid_selector\"}"
+                }
+                let viewer = match resolve_viewer(
+                    tx,
+                    scope,
                     parent_turn.clone(),
+                    mission.clone(),
                     projects.clone(),
-                    name.clone(),
-                    args_json.clone(),
-                ) ?? fail .StoreUnavailable
-            },
-            .MissionGet => {
-                return host_blood.plan.mission_observe_in_tx(
-                    mut tx,
-                    ob_scope_key(scope),
-                    parent_turn.clone(),
-                    projects.clone(),
-                    name.clone(),
-                    args_json.clone(),
-                ) ?? fail .StoreUnavailable
-            },
-            _ => (),
+                )? {
+                    .Some(value) => value,
+                    .None => return "{\"error\":\"denied\"}",
+                }
+                let bind = binding(viewer.kind.clone(), viewer.conversation.clone())
+                let out = match op {
+                    .List => worker_list(tx, viewer.clone(), bind.clone(), args)?,
+                    .Status => worker_status(tx, viewer.clone(), args)?,
+                    .Read => worker_read(tx, viewer.clone(), bind.clone(), args)?,
+                    _ => "{\"error\":\"invalid_selector\"}".clone(),
+                }
+                return out
+            })?
         }
-        let .Some(args) = parse_worker_args(op, args_json.clone()) else {
-            return "{\"error\":\"invalid_selector\"}"
-        }
-        let viewer = match resolve_viewer(
-            mut tx,
-            scope,
-            parent_turn.clone(),
-            mission.clone(),
-            projects.clone(),
-        )? {
-            .Some(value) => value,
-            .None => return "{\"error\":\"denied\"}",
-        }
-        let bind = binding(viewer.kind.clone(), viewer.conversation.clone())
-        let out = match op {
-            .List => worker_list(mut tx, viewer.clone(), bind.clone(), args)?,
-            .Status => worker_status(mut tx, viewer.clone(), args)?,
-            .Read => worker_read(mut tx, viewer.clone(), bind.clone(), args)?,
-            _ => "{\"error\":\"invalid_selector\"}".clone(),
-        }
-        return out
-    }) catch {
+    } catch {
         _ => fail .StoreUnavailable,
     }
     measure(result)
@@ -282,25 +298,25 @@ priv fn viewer_mission(viewer: Viewer) -> Option<str> {
 }
 
 priv fn resolve_viewer(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     scope: ObserveScope,
     parent_turn: str,
     mission: Option<str>,
     projects: Vec<str>,
-) -> Option<Viewer> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Option<Viewer> needs { sql.Db } fails { sql.Error } {
     if parent_turn.is_empty() || parent_turn.len() > 64u64 || parent_turn.contains("\0") {
         return .None
     }
     match scope {
         .Plan => {
             let .Some(allowed) = host_blood.plan.captain_grant_in_tx(
-                mut tx,
+                tx,
                 parent_turn.clone(),
                 projects,
             )? else {
                 return .None
             }
-            let missions = host_blood.plan.visible_missions_in_tx(mut tx, allowed)?
+            let missions = host_blood.plan.visible_missions_in_tx(tx, allowed)?
             .Some(Viewer {
                 kind: "captain".clone(),
                 parent_scope: "plan".clone(),
@@ -315,16 +331,10 @@ priv fn resolve_viewer(
             if !host_blood.plan.canonical_uuid(mission_id.clone()) {
                 return .None
             }
-            let rows = tx.query_params(
-                "SELECT a.conversation_id FROM specify_turns t
+            let rows = ob_rows(tx, sql"SELECT a.conversation_id AS conversation_id FROM specify_turns t
                  JOIN mission_approvals a USING(mission_id)
-                 WHERE t.turn_id=?1 AND t.mission_id=?2
-                   AND t.state='running' AND t.cancel_requested=0",
-                [
-                    bsqlite.OwnedVal.text(parent_turn.clone()),
-                    bsqlite.OwnedVal.text(mission_id.clone()),
-                ],
-            )?
+                 WHERE t.turn_id=${parent_turn.clone()} AND t.mission_id=${mission_id.clone()}
+                   AND t.state='running' AND t.cancel_requested=0") ?? return .None
             let .Some(conversation) = ob_opt_text(rows, 0, 0) else { return .None }
             .Some(Viewer {
                 kind: "leader".clone(),
@@ -410,12 +420,12 @@ pub fn worker_id(mission: str, slice: str) -> str {
 }
 
 priv fn build_slices_for_missions(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     missions: Vec<str>,
-) -> Vec<BuildSlice> needs { std.sys.Fs } fails { ObservationError } {
+) -> Vec<BuildSlice> needs { sql.Db } fails { ObservationError } {
     let out: Vec<BuildSlice> = []
     for mission in missions {
-        let slices = mission_build_slices(mut tx, mission.clone())?
+        let slices = mission_build_slices(tx, mission.clone())?
         for item in slices {
             out.push(item.clone())
         }
@@ -424,23 +434,17 @@ priv fn build_slices_for_missions(
 }
 
 priv fn mission_build_slices(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
-) -> Vec<BuildSlice> needs { std.sys.Fs } fails { ObservationError } {
-    let has_multi = ob_table_exists(mut tx, "blood_multi_builds") ?? fail .StoreUnavailable
+) -> Vec<BuildSlice> needs { sql.Db } fails { ObservationError } {
+    let has_multi = ob_table_exists(tx, "blood_multi_builds") ?? fail .StoreUnavailable
     if has_multi {
-        let builds = tx.query_params(
-            "SELECT build_id FROM blood_multi_builds WHERE mission_id=?
-             ORDER BY sequence DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(mission.clone())],
-        ) ?? fail .StoreUnavailable
+        let builds = ob_rows(tx, sql"SELECT build_id FROM blood_multi_builds WHERE mission_id=${mission.clone()}
+             ORDER BY sequence DESC LIMIT 1") ?? fail .StoreUnavailable
         if !builds.is_empty() {
             let build = ob_text(builds, 0, 0)?
-            let rows = tx.query_params(
-                "SELECT slice_id,project_id,title,state,attempt_id,error_code
-                 FROM blood_multi_slices WHERE build_id=? ORDER BY ordinal",
-                [bsqlite.OwnedVal.text(build.clone())],
-            ) ?? fail .StoreUnavailable
+            let rows = ob_rows(tx, sql"SELECT slice_id,project_id,title,state,attempt_id,error_code
+                 FROM blood_multi_slices WHERE build_id=${build.clone()} ORDER BY ordinal") ?? fail .StoreUnavailable
             let out: Vec<BuildSlice> = []
             for index in 0..rows.len() {
                 let slice_id = ob_text(rows, index, 0)?
@@ -470,35 +474,26 @@ priv fn mission_build_slices(
             return out
         }
     }
-    let has_builds = ob_table_exists(mut tx, "build_authorizations") ?? fail .StoreUnavailable
+    let has_builds = ob_table_exists(tx, "build_authorizations") ?? fail .StoreUnavailable
     if !has_builds {
         return []
     }
-    let builds = tx.query_params(
-        "SELECT build_id FROM build_authorizations WHERE mission_id=? LIMIT 1",
-        [bsqlite.OwnedVal.text(mission.clone())],
-    ) ?? fail .StoreUnavailable
+    let builds = ob_rows(tx, sql"SELECT build_id FROM build_authorizations WHERE mission_id=${mission.clone()} LIMIT 1") ?? fail .StoreUnavailable
     if builds.is_empty() {
         return []
     }
     let build = ob_text(builds, 0, 0)?
-    let has_generations = ob_table_exists(mut tx, "slice_generations") ?? fail .StoreUnavailable
+    let has_generations = ob_table_exists(tx, "slice_generations") ?? fail .StoreUnavailable
     if has_generations {
-        let gen = tx.query_params(
-            "SELECT graph FROM slice_generations WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build.clone())],
-        ) ?? fail .StoreUnavailable
+        let gen = ob_rows(tx, sql"SELECT graph FROM slice_generations WHERE build_id=${build.clone()}") ?? fail .StoreUnavailable
         if !gen.is_empty() {
-            return rust_build_slices(mut tx, mission.clone(), build.clone(), gen)?
+            return rust_build_slices(tx, mission.clone(), build.clone(), gen)?
         }
     }
-    let has_single = ob_table_exists(mut tx, "work_slices") ?? fail .StoreUnavailable
+    let has_single = ob_table_exists(tx, "work_slices") ?? fail .StoreUnavailable
     if has_single {
-        let rows = tx.query_params(
-            "SELECT slice_id,project_id,state,attempt_id,error_code
-             FROM work_slices WHERE build_id=? ORDER BY sequence",
-            [bsqlite.OwnedVal.text(build.clone())],
-        ) ?? fail .StoreUnavailable
+        let rows = ob_rows(tx, sql"SELECT slice_id,project_id,state,attempt_id,error_code
+             FROM work_slices WHERE build_id=${build.clone()} ORDER BY sequence") ?? fail .StoreUnavailable
         if !rows.is_empty() {
             let out: Vec<BuildSlice> = []
             for index in 0..rows.len() {
@@ -507,7 +502,7 @@ priv fn mission_build_slices(
                 let state = ob_text(rows, index, 2)?
                 let attempt = ob_opt_text(rows, index, 3)
                 let error_code = ob_opt_text(rows, index, 4)
-                let title = single_slice_title(mut tx, build.clone(), slice_id.clone())?
+                let title = single_slice_title(tx, build.clone(), slice_id.clone())?
                 out.push(BuildSlice {
                     worker: worker_id(mission.clone(), slice_id.clone()),
                     slice: slice_id,
@@ -528,16 +523,13 @@ priv fn mission_build_slices(
 }
 
 priv fn single_slice_title(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     build: str,
     slice_id: str,
-) -> str needs { std.sys.Fs } fails { ObservationError } {
-    let has_admissions = ob_table_exists(mut tx, "build_admissions") ?? fail .StoreUnavailable
+) -> str needs { sql.Db } fails { ObservationError } {
+    let has_admissions = ob_table_exists(tx, "build_admissions") ?? fail .StoreUnavailable
     if !has_admissions { return slice_id.clone() }
-    let rows = tx.query_params(
-        "SELECT deliverable FROM build_admissions WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build)],
-    ) ?? fail .StoreUnavailable
+    let rows = ob_rows(tx, sql"SELECT deliverable FROM build_admissions WHERE build_id=${build.clone()}") ?? fail .StoreUnavailable
     let .Some(raw) = ob_opt_text(rows, 0, 0) else { return slice_id.clone() }
     let doc = std.json.decode<DeliverableDoc>(raw) ?? return slice_id.clone()
     if doc.id == slice_id && !doc.title.is_empty() {
@@ -547,24 +539,21 @@ priv fn single_slice_title(
 }
 
 priv fn rust_build_slices(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
     build: str,
-    gen: bsqlite.RowSet,
-) -> Vec<BuildSlice> needs { std.sys.Fs } fails { ObservationError } {
+    gen: sql.Rows,
+) -> Vec<BuildSlice> needs { sql.Db } fails { ObservationError } {
     let .Some(raw_graph) = ob_opt_text(gen, 0, 0) else { return [] }
     let doc = std.json.decode<GraphDoc>(raw_graph) ?? return []
     let decls: Vec<GraphDecl> = []
     for item in doc.slices {
         decls.push(item.clone())
     }
-    let has_rework = (ob_table_exists(mut tx, "lifecycle_state") ?? fail .StoreUnavailable)
-        && (ob_table_exists(mut tx, "lifecycle_rework") ?? fail .StoreUnavailable)
+    let has_rework = (ob_table_exists(tx, "lifecycle_state") ?? fail .StoreUnavailable)
+        && (ob_table_exists(tx, "lifecycle_rework") ?? fail .StoreUnavailable)
     if has_rework {
-        let patches = tx.query_params(
-            "SELECT graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round",
-            [bsqlite.OwnedVal.text(build.clone())],
-        ) ?? fail .StoreUnavailable
+        let patches = ob_rows(tx, sql"SELECT graph_json FROM lifecycle_rework WHERE build_id=${build.clone()} ORDER BY round") ?? fail .StoreUnavailable
         for index in 0..patches.len() {
             let patch = ob_text(patches, index, 0)?
             let extra = std.json.decode<Vec<GraphDecl>>(patch.clone()) ?? []
@@ -574,20 +563,14 @@ priv fn rust_build_slices(
         }
     }
     let out: Vec<BuildSlice> = []
-    let has_attempts = ob_table_exists(mut tx, "slice_attempts") ?? fail .StoreUnavailable
+    let has_attempts = ob_table_exists(tx, "slice_attempts") ?? fail .StoreUnavailable
     for decl in decls {
         let state = "pending".clone()
         let attempt: Option<str> = .None
         let error_code: Option<str> = .None
         if has_attempts {
-            let rows = tx.query_params(
-                "SELECT project_id,state,attempt_id,error_code FROM slice_attempts
-                 WHERE build_id=? AND slice_id=?",
-                [
-                    bsqlite.OwnedVal.text(build.clone()),
-                    bsqlite.OwnedVal.text(decl.id.clone()),
-                ],
-            ) ?? fail .StoreUnavailable
+            let rows = ob_rows(tx, sql"SELECT project_id,state,attempt_id,error_code FROM slice_attempts
+                 WHERE build_id=${build.clone()} AND slice_id=${decl.id.clone()}") ?? fail .StoreUnavailable
             if !rows.is_empty() {
                 if ob_text(rows, 0, 0)? != decl.project_id {
                     fail .StoreUnavailable
@@ -637,19 +620,13 @@ struct RetryData {
 }
 
 priv fn build_observed(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     slice: BuildSlice,
-) -> Option<BuildObserved> needs { std.sys.Fs } fails { ObservationError } {
-    let has_current = ob_table_exists(mut tx, "lifecycle_current_workers") ?? fail .StoreUnavailable
+) -> Option<BuildObserved> needs { sql.Db } fails { ObservationError } {
+    let has_current = ob_table_exists(tx, "lifecycle_current_workers") ?? fail .StoreUnavailable
     if !has_current { return .None }
-    let rows = tx.query_params(
-        "SELECT attempt_id,project_id FROM lifecycle_current_workers
-         WHERE build_id=? AND slice_id=?",
-        [
-            bsqlite.OwnedVal.text(slice.build.clone()),
-            bsqlite.OwnedVal.text(slice.slice.clone()),
-        ],
-    ) ?? fail .StoreUnavailable
+    let rows = ob_rows(tx, sql"SELECT attempt_id,project_id FROM lifecycle_current_workers
+         WHERE build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()}") ?? fail .StoreUnavailable
     if rows.is_empty() { return .None }
     let attempt = ob_text(rows, 0, 0)?
     let project = ob_text(rows, 0, 1)?
@@ -658,18 +635,10 @@ priv fn build_observed(
     }
     let state: Option<str> = .None
     let error_code: Option<str> = .None
-    let has_workers = ob_table_exists(mut tx, "lifecycle_worker_attempts") ?? fail .StoreUnavailable
+    let has_workers = ob_table_exists(tx, "lifecycle_worker_attempts") ?? fail .StoreUnavailable
     if has_workers {
-        let wrows = tx.query_params(
-            "SELECT state,error_code FROM lifecycle_worker_attempts
-             WHERE attempt_id=? AND build_id=? AND slice_id=? AND project_id=?",
-            [
-                bsqlite.OwnedVal.text(attempt.clone()),
-                bsqlite.OwnedVal.text(slice.build.clone()),
-                bsqlite.OwnedVal.text(slice.slice.clone()),
-                bsqlite.OwnedVal.text(slice.project.clone()),
-            ],
-        ) ?? fail .StoreUnavailable
+        let wrows = ob_rows(tx, sql"SELECT state,error_code FROM lifecycle_worker_attempts
+             WHERE attempt_id=${attempt.clone()} AND build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()} AND project_id=${slice.project.clone()}") ?? fail .StoreUnavailable
         if !wrows.is_empty() {
             state = .Some(ob_text(wrows, 0, 0)?)
             error_code = ob_opt_text(wrows, 0, 1)
@@ -677,11 +646,8 @@ priv fn build_observed(
     }
     let intent: Option<str> = .None
     let safe = true
-    if (ob_table_exists(mut tx, "worker_control") ?? fail .StoreUnavailable) {
-        let crows = tx.query_params(
-            "SELECT intent,safe FROM worker_control WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(attempt.clone())],
-        ) ?? fail .StoreUnavailable
+    if (ob_table_exists(tx, "worker_control") ?? fail .StoreUnavailable) {
+        let crows = ob_rows(tx, sql"SELECT intent,safe FROM worker_control WHERE attempt_id=${attempt.clone()}") ?? fail .StoreUnavailable
         if !crows.is_empty() {
             intent = ob_opt_text(crows, 0, 0)
             safe = ob_score(crows, 0, 1) != 0
@@ -689,52 +655,34 @@ priv fn build_observed(
     }
     let run_error: Option<str> = .None
     let output: Option<str> = .None
-    if ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable {
-        let rrows = tx.query_params(
-            "SELECT error_code,output FROM worker_runs
-             WHERE attempt_id=? ORDER BY generation DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(attempt.clone())],
-        ) ?? fail .StoreUnavailable
+    if ob_table_exists(tx, "worker_runs") ?? fail .StoreUnavailable {
+        let rrows = ob_rows(tx, sql"SELECT error_code,output FROM worker_runs
+             WHERE attempt_id=${attempt.clone()} ORDER BY generation DESC LIMIT 1") ?? fail .StoreUnavailable
         if !rrows.is_empty() {
             run_error = ob_opt_text(rrows, 0, 0)
             output = ob_opt_text(rrows, 0, 1)
         }
     }
-    let integrated = if ob_table_exists(mut tx, "lifecycle_integrations") ?? fail .StoreUnavailable {
-        let irows = tx.query_params(
-            "SELECT 1 FROM lifecycle_integrations WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(slice.build.clone()),
-                bsqlite.OwnedVal.text(slice.slice.clone()),
-            ],
-        ) ?? fail .StoreUnavailable
+    let integrated = if ob_table_exists(tx, "lifecycle_integrations") ?? fail .StoreUnavailable {
+        let irows = ob_rows(tx, sql"SELECT 1 FROM lifecycle_integrations WHERE build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()}") ?? fail .StoreUnavailable
         !irows.is_empty()
     } else {
         false
     }
-    let takeover: Option<str> = if ob_table_exists(mut tx, "work_slice_takeovers") ?? fail .StoreUnavailable {
-        let trows = tx.query_params(
-            "SELECT state FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(slice.build.clone()),
-                bsqlite.OwnedVal.text(slice.slice.clone()),
-            ],
-        ) ?? fail .StoreUnavailable
+    let takeover: Option<str> = if ob_table_exists(tx, "work_slice_takeovers") ?? fail .StoreUnavailable {
+        let trows = ob_rows(tx, sql"SELECT state FROM work_slice_takeovers WHERE build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()}") ?? fail .StoreUnavailable
         ob_opt_text(trows, 0, 0)
     } else {
         .None
     }
     let started_ms: Option<i64> = .None
     let last_activity_ms: Option<i64> = .None
-    if (ob_table_exists(mut tx, "worker_activity_runs") ?? fail .StoreUnavailable)
-        && (ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable)
+    if (ob_table_exists(tx, "worker_activity_runs") ?? fail .StoreUnavailable)
+        && (ob_table_exists(tx, "worker_runs") ?? fail .StoreUnavailable)
     {
-        let arows = tx.query_params(
-            "SELECT min(ar.started_ms),max(coalesce(ar.ended_ms,ar.started_ms))
+        let arows = ob_rows(tx, sql"SELECT min(ar.started_ms),max(coalesce(ar.ended_ms,ar.started_ms))
              FROM worker_activity_runs ar JOIN worker_runs rr USING(operation_id)
-             WHERE rr.attempt_id=?",
-            [bsqlite.OwnedVal.text(attempt.clone())],
-        ) ?? fail .StoreUnavailable
+             WHERE rr.attempt_id=${attempt.clone()}") ?? fail .StoreUnavailable
         if !arows.is_empty() {
             started_ms = ob_opt_i64(arows, 0, 0)
             let ended = ob_opt_i64(arows, 0, 1)
@@ -744,27 +692,21 @@ priv fn build_observed(
             }
         }
     }
-    let approval_pending = if ob_table_exists(mut tx, "worker_action_requests") ?? fail .StoreUnavailable {
+    let approval_pending = if ob_table_exists(tx, "worker_action_requests") ?? fail .StoreUnavailable {
         let pending = false
-        let prows = tx.query_params(
-            "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
-                 WHERE p.attempt_id=?1 AND p.disposition='open' AND p.decision IS NULL)
+        let prows = ob_rows(tx, sql"SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+                 WHERE p.attempt_id=${attempt.clone()} AND p.disposition='open' AND p.decision IS NULL)
                OR EXISTS(SELECT 1 FROM worker_permissions p
-                 WHERE p.attempt_id=?1 AND p.decision IS NULL)",
-            [bsqlite.OwnedVal.text(attempt.clone())],
-        ) ?? fail .StoreUnavailable
+                 WHERE p.attempt_id=${attempt.clone()} AND p.decision IS NULL)") ?? fail .StoreUnavailable
         pending = ob_score(prows, 0, 0) != 0
         pending
     } else {
         false
     }
-    let notice: Option<str> = if ob_table_exists(mut tx, "worker_leader_notices") ?? fail .StoreUnavailable {
-        let nrows = tx.query_params(
-            "SELECT kind FROM worker_leader_notices
-             WHERE attempt_id=? AND state IN ('queued','dispatching')
-             ORDER BY sequence DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(attempt.clone())],
-        ) ?? fail .StoreUnavailable
+    let notice: Option<str> = if ob_table_exists(tx, "worker_leader_notices") ?? fail .StoreUnavailable {
+        let nrows = ob_rows(tx, sql"SELECT kind FROM worker_leader_notices
+             WHERE attempt_id=${attempt.clone()} AND state IN ('queued','dispatching')
+             ORDER BY sequence DESC LIMIT 1") ?? fail .StoreUnavailable
         ob_opt_text(nrows, 0, 0)
     } else {
         .None
@@ -787,19 +729,16 @@ priv fn build_observed(
 }
 
 priv fn worker_retry(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     attempt: str,
-) -> Option<RetryData> needs { std.sys.Fs } fails { ObservationError } {
-    if !(ob_table_exists(mut tx, "dispatch_retries") ?? fail .StoreUnavailable) {
+) -> Option<RetryData> needs { sql.Db } fails { ObservationError } {
+    if !(ob_table_exists(tx, "dispatch_retries") ?? fail .StoreUnavailable) {
         return .None
     }
-    let rows = tx.query_params(
-        "SELECT attempt_number,not_before_ms,state,failure_code
+    let rows = ob_rows(tx, sql"SELECT attempt_number,not_before_ms,state,failure_code
          FROM dispatch_retries
          WHERE scope='worker' AND state IN ('scheduled','claimed','parked')
-           AND conversation=? ORDER BY seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(attempt)],
-    ) ?? fail .StoreUnavailable
+           AND conversation=${attempt.clone()} ORDER BY seq DESC LIMIT 1") ?? fail .StoreUnavailable
     if rows.is_empty() { return .None }
     .Some(RetryData {
         attempt_number: ob_score(rows, 0, 0),
@@ -931,17 +870,14 @@ priv fn report_summary_json(text: Option<str>) -> str {
 }
 
 priv fn build_report(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     attempt: str,
-) -> Option<(str, str)> needs { std.sys.Fs } fails { ObservationError } {
-    if (ob_table_exists(mut tx, "toolkit_worker_reports") ?? fail .StoreUnavailable)
-        && (ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable)
+) -> Option<(str, str)> needs { sql.Db } fails { ObservationError } {
+    if (ob_table_exists(tx, "toolkit_worker_reports") ?? fail .StoreUnavailable)
+        && (ob_table_exists(tx, "worker_runs") ?? fail .StoreUnavailable)
     {
-        let rows = tx.query_params(
-            "SELECT f.report FROM toolkit_worker_reports f JOIN worker_runs r USING(operation_id)
-             WHERE r.attempt_id=? ORDER BY r.generation DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(attempt.clone())],
-        ) ?? fail .StoreUnavailable
+        let rows = ob_rows(tx, sql"SELECT f.report FROM toolkit_worker_reports f JOIN worker_runs r USING(operation_id)
+             WHERE r.attempt_id=${attempt.clone()} ORDER BY r.generation DESC LIMIT 1") ?? fail .StoreUnavailable
         if ob_opt_text(rows, 0, 0) is .Some(raw) {
             match report_text(raw) {
                 .Some(text) => return .Some((text, "report".clone())),
@@ -949,12 +885,9 @@ priv fn build_report(
             }
         }
     }
-    if ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable {
-        let rows = tx.query_params(
-            "SELECT output FROM worker_runs WHERE attempt_id=?
-             ORDER BY generation DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(attempt)],
-        ) ?? fail .StoreUnavailable
+    if ob_table_exists(tx, "worker_runs") ?? fail .StoreUnavailable {
+        let rows = ob_rows(tx, sql"SELECT output FROM worker_runs WHERE attempt_id=${attempt.clone()}
+             ORDER BY generation DESC LIMIT 1") ?? fail .StoreUnavailable
         if ob_opt_text(rows, 0, 0) is .Some(text) {
             if !text.is_empty() {
                 return .Some((text, "partial_output".clone()))
@@ -993,22 +926,19 @@ priv fn report_text(raw: str) -> Option<str> {
 }
 
 priv fn build_progress_json(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     attempt: str,
-) -> str needs { std.sys.Fs } fails { ObservationError } {
-    if !(ob_table_exists(mut tx, "worker_activity_tools") ?? fail .StoreUnavailable)
-        || !(ob_table_exists(mut tx, "worker_activity_runs") ?? fail .StoreUnavailable)
-        || !(ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable)
+) -> str needs { sql.Db } fails { ObservationError } {
+    if !(ob_table_exists(tx, "worker_activity_tools") ?? fail .StoreUnavailable)
+        || !(ob_table_exists(tx, "worker_activity_runs") ?? fail .StoreUnavailable)
+        || !(ob_table_exists(tx, "worker_runs") ?? fail .StoreUnavailable)
     {
         return "null".clone()
     }
-    let rows = tx.query_params(
-        "SELECT t.kind,t.path,t.status FROM worker_activity_tools t
+    let rows = ob_rows(tx, sql"SELECT t.kind,t.path,t.status FROM worker_activity_tools t
          JOIN worker_activity_runs ar USING(operation_id)
          JOIN worker_runs rr USING(operation_id)
-         WHERE rr.attempt_id=? ORDER BY ar.started_ms DESC,t.ordinal DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(attempt)],
-    ) ?? fail .StoreUnavailable
+         WHERE rr.attempt_id=${attempt.clone()} ORDER BY ar.started_ms DESC,t.ordinal DESC LIMIT 1") ?? fail .StoreUnavailable
     if rows.is_empty() { return "null".clone() }
     let kind = ob_text(rows, 0, 0)?
     let status = ob_text(rows, 0, 2)?
@@ -1049,22 +979,19 @@ priv fn parse_selection(raw: str) -> Option<(str, Option<str>)> {
 }
 
 priv fn build_selection(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     attempt: str,
-) -> Option<(str, Option<str>)> needs { std.sys.Fs } fails { ObservationError } {
-    if !(ob_table_exists(mut tx, "worker_control") ?? fail .StoreUnavailable) {
+) -> Option<(str, Option<str>)> needs { sql.Db } fails { ObservationError } {
+    if !(ob_table_exists(tx, "worker_control") ?? fail .StoreUnavailable) {
         return .None
     }
-    let rows = tx.query_params(
-        "SELECT coalesce(
+    let rows = ob_rows(tx, sql"SELECT coalesce(
              (SELECT m.selection FROM worker_runs r
                 LEFT JOIN worker_operation_models m USING(operation_id)
-                WHERE r.attempt_id=?1 AND r.dispatch='dispatched'
+                WHERE r.attempt_id=${attempt.clone()} AND r.dispatch='dispatched'
                 ORDER BY r.generation DESC LIMIT 1),
              k.selection_json)
-         FROM worker_control k WHERE k.attempt_id=?1",
-        [bsqlite.OwnedVal.text(attempt)],
-    ) ?? fail .StoreUnavailable
+         FROM worker_control k WHERE k.attempt_id=${attempt.clone()}") ?? fail .StoreUnavailable
     let .Some(raw) = ob_opt_text(rows, 0, 0) else { return .None }
     parse_selection(raw)
 }
@@ -1093,7 +1020,7 @@ struct ExploreRun {
 }
 
 priv fn explore_row_to_run(
-    rows: bsqlite.RowSet,
+    rows: sql.Rows,
     index: u64,
     pinned: bool,
 ) -> ExploreRun fails { ObservationError } {
@@ -1123,24 +1050,17 @@ priv fn explore_row_to_run(
 }
 
 priv fn explore_runs(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     parent_scope: str,
     parent: str,
     conversation: str,
-) -> Vec<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
-    let rows = tx.query_params(
-        "SELECT r.id,r.preset,r.title,r.status,a.current_attempt,x.state,x.blocker,
+) -> Vec<ExploreRun> needs { sql.Db } fails { ObservationError } {
+    let rows = ob_rows(tx, sql"SELECT r.id,r.preset,r.title,r.status,a.current_attempt,x.state,x.blocker,
                 r.started_ms,r.ended_ms,a.selection_json
          FROM subagent_runs r JOIN subagent_assignments a ON a.child_id=r.id
          LEFT JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
-         WHERE r.parent_scope=?1 AND (r.parent_id=?2 OR a.parent_conversation=?3)
-         ORDER BY r.started_ms DESC,r.id LIMIT 128",
-        [
-            bsqlite.OwnedVal.text(parent_scope),
-            bsqlite.OwnedVal.text(parent),
-            bsqlite.OwnedVal.text(conversation),
-        ],
-    ) ?? fail .StoreUnavailable
+         WHERE r.parent_scope=${parent_scope.clone()} AND (r.parent_id=${parent.clone()} OR a.parent_conversation=${conversation.clone()})
+         ORDER BY r.started_ms DESC,r.id LIMIT 128") ?? fail .StoreUnavailable
     let out: Vec<ExploreRun> = []
     for index in 0..rows.len() {
         out.push(explore_row_to_run(rows, index, false)?)
@@ -1149,48 +1069,37 @@ priv fn explore_runs(
 }
 
 priv fn explore_run(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     parent_scope: str,
     parent: str,
     conversation: str,
     worker: str,
-) -> Option<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
-    let rows = tx.query_params(
-        "SELECT r.id,r.preset,r.title,r.status,a.current_attempt,x.state,x.blocker,
+) -> Option<ExploreRun> needs { sql.Db } fails { ObservationError } {
+    let rows = ob_rows(tx, sql"SELECT r.id,r.preset,r.title,r.status,a.current_attempt,x.state,x.blocker,
                 r.started_ms,r.ended_ms,a.selection_json
          FROM subagent_runs r JOIN subagent_assignments a ON a.child_id=r.id
          LEFT JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
-         WHERE r.id=?4 AND r.parent_scope=?1 AND (r.parent_id=?2 OR a.parent_conversation=?3)",
-        [
-            bsqlite.OwnedVal.text(parent_scope),
-            bsqlite.OwnedVal.text(parent),
-            bsqlite.OwnedVal.text(conversation),
-            bsqlite.OwnedVal.text(worker),
-        ],
-    ) ?? fail .StoreUnavailable
+         WHERE r.id=${worker.clone()} AND r.parent_scope=${parent_scope.clone()} AND (r.parent_id=${parent.clone()} OR a.parent_conversation=${conversation.clone()})") ?? fail .StoreUnavailable
     if rows.is_empty() { return .None }
     .Some(explore_row_to_run(rows, 0, false)?)
 }
 
 priv fn linked_runs(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
-) -> Vec<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
-    if !(ob_table_exists(mut tx, "mission_explore_reports") ?? fail .StoreUnavailable) {
+) -> Vec<ExploreRun> needs { sql.Db } fails { ObservationError } {
+    if !(ob_table_exists(tx, "mission_explore_reports") ?? fail .StoreUnavailable) {
         return []
     }
-    let rows = tx.query_params(
-        "SELECT r.id,r.preset,r.title,r.status,e.attempt_id,x.state,x.blocker,
+    let rows = ob_rows(tx, sql"SELECT r.id,r.preset,r.title,r.status,e.attempt_id,x.state,x.blocker,
                 r.started_ms,r.ended_ms,a.selection_json
          FROM mission_explore_reports e
          JOIN subagent_runs r ON r.id=e.worker_id
          JOIN subagent_assignments a ON a.child_id=r.id
          JOIN subagent_attempts x ON x.attempt_id=e.attempt_id AND x.child_id=r.id
               AND x.state='completed'
-         WHERE e.mission_id=?1 AND r.preset='explore'
-         ORDER BY r.started_ms DESC,r.id LIMIT 128",
-        [bsqlite.OwnedVal.text(mission)],
-    ) ?? fail .StoreUnavailable
+         WHERE e.mission_id=${mission.clone()} AND r.preset='explore'
+         ORDER BY r.started_ms DESC,r.id LIMIT 128") ?? fail .StoreUnavailable
     let out: Vec<ExploreRun> = []
     for index in 0..rows.len() {
         out.push(explore_row_to_run(rows, index, true)?)
@@ -1199,11 +1108,11 @@ priv fn linked_runs(
 }
 
 priv fn linked_run(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
     worker: str,
-) -> Option<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
-    let runs = linked_runs(mut tx, mission.clone())?
+) -> Option<ExploreRun> needs { sql.Db } fails { ObservationError } {
+    let runs = linked_runs(tx, mission.clone())?
     for run in runs {
         if run.id == worker {
             return .Some(run.clone())
@@ -1258,19 +1167,16 @@ priv fn explore_blocker_json(run: ExploreRun, state: str) -> str {
 }
 
 priv fn explore_retry(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     child: str,
-) -> Option<RetryData> needs { std.sys.Fs } fails { ObservationError } {
-    if !(ob_table_exists(mut tx, "dispatch_retries") ?? fail .StoreUnavailable) {
+) -> Option<RetryData> needs { sql.Db } fails { ObservationError } {
+    if !(ob_table_exists(tx, "dispatch_retries") ?? fail .StoreUnavailable) {
         return .None
     }
-    let rows = tx.query_params(
-        "SELECT attempt_number,not_before_ms,state,failure_code
+    let rows = ob_rows(tx, sql"SELECT attempt_number,not_before_ms,state,failure_code
          FROM dispatch_retries
          WHERE scope='subagent' AND state IN ('scheduled','claimed','parked')
-           AND conversation=? ORDER BY seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(child)],
-    ) ?? fail .StoreUnavailable
+           AND conversation=${child.clone()} ORDER BY seq DESC LIMIT 1") ?? fail .StoreUnavailable
     if rows.is_empty() { return .None }
     .Some(RetryData {
         attempt_number: ob_score(rows, 0, 0),
@@ -1281,13 +1187,10 @@ priv fn explore_retry(
 }
 
 priv fn explore_progress_json(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     run: ExploreRun,
-) -> str needs { std.sys.Fs } fails { ObservationError } {
-    let rows = tx.query_params(
-        "SELECT reply FROM subagent_attempts WHERE attempt_id=?",
-        [bsqlite.OwnedVal.text(run.attempt.clone())],
-    ) ?? fail .StoreUnavailable
+) -> str needs { sql.Db } fails { ObservationError } {
+    let rows = ob_rows(tx, sql"SELECT reply FROM subagent_attempts WHERE attempt_id=${run.attempt.clone()}") ?? fail .StoreUnavailable
     let .Some(reply) = ob_opt_text(rows, 0, 0) else { return "null".clone() }
     if reply.trim().is_empty() { return "null".clone() }
     let truncated = reply.len() > 1024u64
@@ -1305,21 +1208,15 @@ priv fn explore_progress_json(
 }
 
 priv fn explore_report_for(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     child: str,
     attempt: str,
-) -> Option<(str, str)> needs { std.sys.Fs } fails { ObservationError } {
-    let has_final = ob_table_exists(mut tx, "subagent_attempts") ?? fail .StoreUnavailable
+) -> Option<(str, str)> needs { sql.Db } fails { ObservationError } {
+    let has_final = ob_table_exists(tx, "subagent_attempts") ?? fail .StoreUnavailable
     if has_final {
         if true {
-            let rows = tx.query_params(
-                "SELECT final_report FROM subagent_attempts
-                 WHERE attempt_id=? AND child_id=?",
-                [
-                    bsqlite.OwnedVal.text(attempt.clone()),
-                    bsqlite.OwnedVal.text(child.clone()),
-                ],
-            ) ?? fail .StoreUnavailable
+            let rows = ob_rows(tx, sql"SELECT final_report FROM subagent_attempts
+                 WHERE attempt_id=${attempt.clone()} AND child_id=${child.clone()}") ?? fail .StoreUnavailable
             if ob_opt_text(rows, 0, 0) is .Some(text) {
                 if !text.is_empty() {
                     return .Some((text, "report".clone()))
@@ -1327,13 +1224,7 @@ priv fn explore_report_for(
             }
         }
     }
-    let rows = tx.query_params(
-        "SELECT reply FROM subagent_attempts WHERE attempt_id=? AND child_id=?",
-        [
-            bsqlite.OwnedVal.text(attempt),
-            bsqlite.OwnedVal.text(child),
-        ],
-    ) ?? fail .StoreUnavailable
+    let rows = ob_rows(tx, sql"SELECT reply FROM subagent_attempts WHERE attempt_id=${attempt.clone()} AND child_id=${child.clone()}") ?? fail .StoreUnavailable
     if ob_opt_text(rows, 0, 0) is .Some(reply) {
         if !reply.is_empty() {
             return .Some((reply, "partial".clone()))
@@ -1410,23 +1301,23 @@ priv fn list_entry_json(entry: ListEntry) -> str {
 }
 
 priv fn collect_build_entries(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
-) -> Vec<ListEntry> needs { std.sys.Fs } fails { ObservationError } {
+) -> Vec<ListEntry> needs { sql.Db } fails { ObservationError } {
     let out: Vec<ListEntry> = []
     if !viewer_all(viewer.clone()) {
         return out
     }
-    let slices = build_slices_for_missions(mut tx, viewer.missions.clone())?
+    let slices = build_slices_for_missions(tx, viewer.missions.clone())?
     for slice in slices {
         if slice.retired { continue }
-        let evidence = build_observed(mut tx, slice.clone())?
+        let evidence = build_observed(tx, slice.clone())?
         let attempt: Option<str> = match evidence {
             .Some(ev) => .Some(ev.attempt.clone()),
             .None => slice.reservation.clone(),
         }
         let retry: Option<RetryData> = match attempt.clone() {
-            .Some(value) => worker_retry(mut tx, value)?,
+            .Some(value) => worker_retry(tx, value)?,
             .None => .None,
         }
         let state = build_state(
@@ -1459,12 +1350,12 @@ priv fn collect_build_entries(
 }
 
 priv fn collect_explore_entries(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
-) -> Vec<ListEntry> needs { std.sys.Fs } fails { ObservationError } {
+) -> Vec<ListEntry> needs { sql.Db } fails { ObservationError } {
     let out: Vec<ListEntry> = []
     let linked = match viewer_mission(viewer.clone()) {
-        .Some(mission_id) => linked_runs(mut tx, mission_id)?,
+        .Some(mission_id) => linked_runs(tx, mission_id)?,
         .None => [],
     }
     let linked_ids: Set<str> = Set.new()
@@ -1473,7 +1364,7 @@ priv fn collect_explore_entries(
     }
     let runs: Vec<ExploreRun> = []
     let linked = match viewer_mission(viewer.clone()) {
-        .Some(mission_id) => linked_runs(mut tx, mission_id)?,
+        .Some(mission_id) => linked_runs(tx, mission_id)?,
         .None => [],
     }
     for run in linked {
@@ -1481,7 +1372,7 @@ priv fn collect_explore_entries(
     }
     if viewer.conversation is .Some(conversation) {
         let own = explore_runs(
-            mut tx,
+            tx,
             viewer.parent_scope.clone(),
             viewer.parent.clone(),
             conversation.clone(),
@@ -1497,7 +1388,7 @@ priv fn collect_explore_entries(
         let retry: Option<RetryData> = if run.pinned {
             .None
         } else {
-            explore_retry(mut tx, run.id.clone())?
+            explore_retry(tx, run.id.clone())?
         }
         let state = if explore_active(observed.clone()) && retry is .Some(_) {
             "retrying".clone()
@@ -1521,11 +1412,11 @@ priv fn collect_explore_entries(
 }
 
 priv fn worker_list(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
     bind: str,
     args: WorkerArgs,
-) -> str needs { std.sys.Fs } fails { ObservationError } {
+) -> str needs { sql.Db } fails { ObservationError } {
     let resume_bucket: u32 = 0
     let resume_activity: i64 = 0
     let resume_worker = "".clone()
@@ -1540,10 +1431,10 @@ priv fn worker_list(
         has_resume = true
     }
     let entries: Vec<ListEntry> = []
-    for item in collect_build_entries(mut tx, viewer.clone())? {
+    for item in collect_build_entries(tx, viewer.clone())? {
         entries.push(item.clone())
     }
-    for item in collect_explore_entries(mut tx, viewer.clone())? {
+    for item in collect_explore_entries(tx, viewer.clone())? {
         entries.push(item.clone())
     }
     entries.sort_by { left, right => entry_order(left, right) }
@@ -1585,14 +1476,14 @@ enum Source {
 }
 
 priv fn resolve_source(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
     selector: str,
-) -> Option<Source> needs { std.sys.Fs } fails { ObservationError } {
+) -> Option<Source> needs { sql.Db } fails { ObservationError } {
     if selector.is_empty() { return .None }
     let build: Option<BuildSlice> = .None
     if viewer_all(viewer.clone()) {
-        let slices = build_slices_for_missions(mut tx, viewer.missions.clone())?
+        let slices = build_slices_for_missions(tx, viewer.missions.clone())?
         for slice in slices {
             if slice.worker == selector && !slice.retired {
                 build = .Some(slice.clone())
@@ -1605,7 +1496,7 @@ priv fn resolve_source(
         return .Some(.Build(found))
     }
     let linked: Option<ExploreRun> = match viewer_mission(viewer.clone()) {
-        .Some(mission_id) => linked_run(mut tx, mission_id, selector.clone())?,
+        .Some(mission_id) => linked_run(tx, mission_id, selector.clone())?,
         .None => .None,
     }
     match linked {
@@ -1614,7 +1505,7 @@ priv fn resolve_source(
     }
     if viewer.conversation is .Some(conversation) {
         let own = explore_run(
-            mut tx,
+            tx,
             viewer.parent_scope.clone(),
             viewer.parent.clone(),
             conversation.clone(),
@@ -1629,18 +1520,12 @@ priv fn resolve_source(
 }
 
 priv fn build_current_attempt(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     slice: BuildSlice,
-) -> Option<str> needs { std.sys.Fs } fails { ObservationError } {
-    if ob_table_exists(mut tx, "lifecycle_current_workers") ?? fail .StoreUnavailable {
-        let rows = tx.query_params(
-            "SELECT attempt_id FROM lifecycle_current_workers
-             WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(slice.build.clone()),
-                bsqlite.OwnedVal.text(slice.slice.clone()),
-            ],
-        ) ?? fail .StoreUnavailable
+) -> Option<str> needs { sql.Db } fails { ObservationError } {
+    if ob_table_exists(tx, "lifecycle_current_workers") ?? fail .StoreUnavailable {
+        let rows = ob_rows(tx, sql"SELECT attempt_id FROM lifecycle_current_workers
+             WHERE build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()}") ?? fail .StoreUnavailable
         if ob_opt_text(rows, 0, 0) is .Some(attempt) {
             return .Some(attempt)
         }
@@ -1649,67 +1534,47 @@ priv fn build_current_attempt(
 }
 
 priv fn build_owns_attempt(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     slice: BuildSlice,
     attempt: str,
-) -> bool needs { std.sys.Fs } fails { ObservationError } {
+) -> bool needs { sql.Db } fails { ObservationError } {
     let found = false
-    if ob_table_exists(mut tx, "lifecycle_worker_attempts") ?? fail .StoreUnavailable {
-        let rows = tx.query_params(
-            "SELECT 1 FROM lifecycle_worker_attempts
-             WHERE attempt_id=?1 AND build_id=?2 AND slice_id=?3",
-            [
-                bsqlite.OwnedVal.text(attempt.clone()),
-                bsqlite.OwnedVal.text(slice.build.clone()),
-                bsqlite.OwnedVal.text(slice.slice.clone()),
-            ],
-        ) ?? fail .StoreUnavailable
+    if ob_table_exists(tx, "lifecycle_worker_attempts") ?? fail .StoreUnavailable {
+        let rows = ob_rows(tx, sql"SELECT 1 FROM lifecycle_worker_attempts
+             WHERE attempt_id=${attempt.clone()} AND build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()}") ?? fail .StoreUnavailable
         if !rows.is_empty() { found = true }
     }
-    if !found && (ob_table_exists(mut tx, "slice_attempts") ?? fail .StoreUnavailable) {
-        let rows = tx.query_params(
-            "SELECT 1 FROM slice_attempts
-             WHERE attempt_id=?1 AND build_id=?2 AND slice_id=?3",
-            [
-                bsqlite.OwnedVal.text(attempt),
-                bsqlite.OwnedVal.text(slice.build.clone()),
-                bsqlite.OwnedVal.text(slice.slice.clone()),
-            ],
-        ) ?? fail .StoreUnavailable
+    if !found && (ob_table_exists(tx, "slice_attempts") ?? fail .StoreUnavailable) {
+        let rows = ob_rows(tx, sql"SELECT 1 FROM slice_attempts
+             WHERE attempt_id=${attempt.clone()} AND build_id=${slice.build.clone()} AND slice_id=${slice.slice.clone()}") ?? fail .StoreUnavailable
         if !rows.is_empty() { found = true }
     }
     found
 }
 
 priv fn child_owns_attempt(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     child: str,
     attempt: str,
-) -> bool needs { std.sys.Fs } fails { ObservationError } {
-    if !(ob_table_exists(mut tx, "subagent_attempts") ?? fail .StoreUnavailable) {
+) -> bool needs { sql.Db } fails { ObservationError } {
+    if !(ob_table_exists(tx, "subagent_attempts") ?? fail .StoreUnavailable) {
         return false
     }
-    let rows = tx.query_params(
-        "SELECT 1 FROM subagent_attempts WHERE attempt_id=? AND child_id=?",
-        [
-            bsqlite.OwnedVal.text(attempt),
-            bsqlite.OwnedVal.text(child),
-        ],
-    ) ?? fail .StoreUnavailable
+    let rows = ob_rows(tx, sql"SELECT 1 FROM subagent_attempts WHERE attempt_id=${attempt.clone()} AND child_id=${child.clone()}") ?? fail .StoreUnavailable
     !rows.is_empty()
 }
 
 priv fn build_status_json(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     slice: BuildSlice,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
-    let evidence = build_observed(mut tx, slice.clone())?
+) -> str needs { sql.Db, std.sys.Clock } fails { ObservationError } {
+    let evidence = build_observed(tx, slice.clone())?
     let attempt: Option<str> = match evidence {
         .Some(ev) => .Some(ev.attempt.clone()),
         .None => slice.reservation.clone(),
     }
     let retry: Option<RetryData> = match attempt.clone() {
-        .Some(value) => worker_retry(mut tx, value)?,
+        .Some(value) => worker_retry(tx, value)?,
         .None => .None,
     }
     let state = build_state(
@@ -1719,15 +1584,15 @@ priv fn build_status_json(
         retry is .Some(_),
     )
     let provider: Option<(str, Option<str>)> = match attempt.clone() {
-        .Some(value) => build_selection(mut tx, value)?,
+        .Some(value) => build_selection(tx, value)?,
         .None => .None,
     }
     let progress = match attempt.clone() {
-        .Some(value) => build_progress_json(mut tx, value)?,
+        .Some(value) => build_progress_json(tx, value)?,
         .None => "null".clone(),
     }
     let text: Option<str> = match attempt.clone() {
-        .Some(value) => match build_report(mut tx, value)? {
+        .Some(value) => match build_report(tx, value)? {
             .Some(pair) => .Some(pair.0),
             .None => .None,
         },
@@ -1759,14 +1624,14 @@ priv fn build_status_json(
 }
 
 priv fn explore_status_json(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
     run: ExploreRun,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+) -> str needs { sql.Db, std.sys.Clock } fails { ObservationError } {
     let retry: Option<RetryData> = if run.pinned {
         .None
     } else {
-        explore_retry(mut tx, run.id.clone())?
+        explore_retry(tx, run.id.clone())?
     }
     let observed = explore_state(run.clone())
     let state = if explore_active(observed.clone()) && retry is .Some(_) {
@@ -1775,8 +1640,8 @@ priv fn explore_status_json(
         observed
     }
     let mission: Option<str> = if run.pinned { viewer_mission(viewer.clone()) } else { .None }
-    let progress = explore_progress_json(mut tx, run.clone())?
-    let text: Option<str> = match explore_report_for(mut tx, run.id.clone(), run.attempt.clone())? {
+    let progress = explore_progress_json(tx, run.clone())?
+    let text: Option<str> = match explore_report_for(tx, run.id.clone(), run.attempt.clone())? {
         .Some(pair) => .Some(pair.0),
         .None => .None,
     }
@@ -1789,29 +1654,29 @@ priv fn explore_status_json(
 }
 
 priv fn worker_status(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
     args: WorkerArgs,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+) -> str needs { sql.Db, std.sys.Clock } fails { ObservationError } {
     let .Some(selector) = args.worker_id else { return "{\"error\":\"invalid_selector\"}" }
-    let source = match resolve_source(mut tx, viewer.clone(), selector)? {
+    let source = match resolve_source(tx, viewer.clone(), selector)? {
         .Some(value) => value,
         .None => return "{\"error\":\"denied\"}",
     }
     match source {
-        .Build(slice) => build_status_json(mut tx, slice.clone())?,
-        .Explore(run) => explore_status_json(mut tx, viewer.clone(), run.clone())?,
+        .Build(slice) => build_status_json(tx, slice.clone())?,
+        .Explore(run) => explore_status_json(tx, viewer.clone(), run.clone())?,
     }
 }
 
 // --- Read -------------------------------------------------------------------
 
 priv fn worker_read(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     viewer: Viewer,
     bind: str,
     args: WorkerArgs,
-) -> str needs { std.sys.Fs } fails { ObservationError } {
+) -> str needs { sql.Db } fails { ObservationError } {
     let .Some(selector) = args.worker_id else { return "{\"error\":\"invalid_selector\"}" }
     let resume_attempt: Option<str> = .None
     let resume_offset: u64 = 0
@@ -1835,7 +1700,7 @@ priv fn worker_read(
         resume_digest = resume.digest
         has_resume = true
     }
-    let source = match resolve_source(mut tx, viewer.clone(), selector)? {
+    let source = match resolve_source(tx, viewer.clone(), selector)? {
         .Some(value) => value,
         .None => return "{\"error\":\"denied\"}",
     }
@@ -1852,20 +1717,20 @@ priv fn worker_read(
             }
             let found: Option<str> = match requested {
                 .Some(value) => .Some(value.clone()),
-                .None => build_current_attempt(mut tx, slice.clone())?,
+                .None => build_current_attempt(tx, slice.clone())?,
             }
             let .Some(chosen) = found else {
                 return "{\"error\":\"no_attempt\"}"
             }
-            if !build_owns_attempt(mut tx, slice.clone(), chosen.clone())? {
+            if !build_owns_attempt(tx, slice.clone(), chosen.clone())? {
                 return "{\"error\":\"stale_cursor\"}"
             }
             attempt = chosen.clone()
-            report = build_report(mut tx, chosen.clone())?
+            report = build_report(tx, chosen.clone())?
             match report {
                 .Some(pair) => {
                     if pair.1 == "partial_output" {
-                        match build_observed(mut tx, slice.clone())? {
+                        match build_observed(tx, slice.clone())? {
                             .Some(ev) => {
                                 if ev.attempt == chosen {
                                     match build_diagnostic(ev) {
@@ -1897,11 +1762,11 @@ priv fn worker_read(
                     },
                 }
             }
-            if !child_owns_attempt(mut tx, run.id.clone(), chosen.clone())? {
+            if !child_owns_attempt(tx, run.id.clone(), chosen.clone())? {
                 return "{\"error\":\"stale_cursor\"}"
             }
             attempt = chosen.clone()
-            report = explore_report_for(mut tx, run.id.clone(), chosen)?
+            report = explore_report_for(tx, run.id.clone(), chosen)?
         },
     }
     let .Some(pair) = report else {

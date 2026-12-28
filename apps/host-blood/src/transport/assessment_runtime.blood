@@ -35,30 +35,35 @@ pub fn run_reserved_assessment_attempt(
     let program = request.acp_program.clone()
     let args = request.acp_args.clone()
     let helper = request.code_mode_program.clone()
-    match binding.kind {
-        .Worker => provide {
-            host_blood.workers.WorkerAssessmentSubmissionOwner,
-            host_blood.workers.WorkerAssessmentPublisher,
-            host_blood.toolkits.codemode.ProcessRuntime(helper),
-            host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
-            host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
-            host_blood.agents.Granted,
-            host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
-        } {
-            ar_execute_selected(request, cwd, false)
-        },
-        .Merge => provide {
-            host_blood.missions.MergeAssessmentSubmissionOwner,
-            host_blood.missions.MergeAssessmentPublisher,
-            host_blood.toolkits.codemode.ProcessRuntime(helper),
-            host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
-            host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
-            host_blood.agents.Granted,
-            host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
-        } {
-            ar_execute_selected(request, cwd, true)
-        },
-    }
+    let result: Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            match binding.kind {
+                .Worker => provide {
+                    host_blood.workers.WorkerAssessmentSubmissionOwner,
+                    host_blood.workers.WorkerAssessmentPublisher,
+                    host_blood.toolkits.codemode.ProcessRuntime(helper),
+                    host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
+                    host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
+                    host_blood.agents.Granted,
+                    host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
+                } {
+                    ar_execute_selected(request, cwd, false)
+                },
+                .Merge => provide {
+                    host_blood.missions.MergeAssessmentSubmissionOwner,
+                    host_blood.missions.MergeAssessmentPublisher,
+                    host_blood.toolkits.codemode.ProcessRuntime(helper),
+                    host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
+                    host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
+                    host_blood.agents.Granted,
+                    host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
+                } {
+                    ar_execute_selected(request, cwd, true)
+                },
+            }
+        }
+    } catch { _ => .None }
+    result
 }
 
 /// Only the caller that acquired a provider claim has an outcome to settle.
@@ -68,6 +73,7 @@ priv fn persist_assessment_provider_outcome(
     move outcome: host_blood.toolkits.codemode.AssessmentAcpOutcome,
 ) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
     std.sys.Fs,
+    sql.Db,
     host_blood.toolkits.codemode.Cancellation,
     host_blood.toolkits.codemode.AssessmentSubmissionOwner,
     host_blood.toolkits.codemode.AssessmentOwnerPublisher,
@@ -84,6 +90,7 @@ priv fn ar_execute_selected(
     merge: bool,
 ) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random,
+    sql.Db,
     host_blood.toolkits.codemode.AssessmentSubmissionOwner,
     host_blood.toolkits.codemode.AssessmentOwnerPublisher,
     host_blood.agents.Adapter,

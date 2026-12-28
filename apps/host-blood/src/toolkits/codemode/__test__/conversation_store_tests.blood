@@ -51,20 +51,22 @@ priv fn cs_apply_committed(
     conversation_id: str,
     delta: StoreDelta,
     updated_ms: u64,
-) -> Result<u64, DurabilityError> needs { std.sys.Fs } {
-    let db = bsqlite.Database.open_rw(path) catch { _ => return .Err(.Unavailable) }
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => return .Err(.Unavailable) }
-    match try apply_conversation_store_delta(mut db, scope, conversation_id, delta, updated_ms) {
-        .Ok(bytes) => {
-            let _ = db.exec("COMMIT") catch { _ => return .Err(.Unavailable) }
-            .Ok(bytes)
-        },
-        .Err(error) => {
-            let _ = db.exec_params("ROLLBACK", []) catch { _ => 0i64 }
-            .Err(error)
-        },
+) -> Result<u64, DurabilityError> needs { std.sys.Fs, std.sys.Clock } {
+    let result: Result<u64, DurabilityError> = try {
+        let produced = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> u64 {
+                apply_conversation_store_delta(tx, scope, conversation_id, delta, updated_ms)?
+            })?
+        }
+        let ok: Result<u64, DurabilityError> = .Ok(produced)
+        ok
+    } catch {
+        DurabilityError.InvalidRequest => .Err(DurabilityError.InvalidRequest),
+        DurabilityError.LimitExceeded => .Err(DurabilityError.LimitExceeded),
+        DurabilityError.Unavailable => .Err(DurabilityError.Unavailable),
+        _ => .Err(DurabilityError.Unavailable),
     }
+    result
 }
 
 priv fn cs_updated_ms(
@@ -186,17 +188,21 @@ test "conversation store rolls back a failed delta inside the caller transaction
             "CREATE TRIGGER cs_fail_second BEFORE INSERT ON codemode_store
              WHEN NEW.key='y' BEGIN SELECT RAISE(ABORT,'fault'); END;",
         ) catch { _ => assert false }
-        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => assert false }
-        let failed = try apply_conversation_store_delta(
-            mut db, .Plan, "c",
-            StoreDelta {
-                set: [cs_entry("x", "1"), cs_entry("y", "2")],
-                delete: ["a"],
-            },
-            2u64,
-        )
+        let failed = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx_write(|mut tx: sql.Tx| -> Result<u64, DurabilityError> {
+                    try apply_conversation_store_delta(
+                        tx, .Plan, "c",
+                        StoreDelta {
+                            set: [cs_entry("x", "1"), cs_entry("y", "2")],
+                            delete: ["a"],
+                        },
+                        2u64,
+                    )
+                })?
+            }
+        } catch { _ => assert false }
         assert failed is .Err(.Unavailable)
-        let _ = db.exec("COMMIT") catch { _ => assert false }
         let _ = db.exec("DROP TRIGGER cs_fail_second") catch { _ => assert false }
 
         let rows = db.query_params(

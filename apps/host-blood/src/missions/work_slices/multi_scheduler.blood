@@ -2029,42 +2029,8 @@ pub fn append_worker_text(
     }
 }
 
-pub fn append_activity(mut db: bsqlite.Database, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let seq = journal_head(mut db, build_id)? + 1
-    let envelope = MultiEnvelope {
-        seq: seq,
-        scope: WORKER_SCOPE,
-        id: build_id.clone(),
-        turn_id: attempt_id.clone(),
-        ts_ms: ts_ms,
-        event: event.clone(),
-    }
-    let _ = db.exec_params(
-        "INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
-         VALUES(?,?,?,?,?,?)",
-        [
-            bsqlite.OwnedVal.text(WORKER_SCOPE),
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(attempt_id),
-            bsqlite.OwnedVal.Int(seq.to_i64()),
-            bsqlite.OwnedVal.Int(seq.to_i64()),
-            bsqlite.OwnedVal.text(std.json.encode(envelope)),
-        ],
-    )?
-}
-
-priv fn journal_head(mut db: bsqlite.Database, build_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, Error } {
-    let rows = db.query_params(
-        "SELECT COALESCE(max(last_seq),0) FROM chat_stream_events WHERE scope=? AND conversation=?",
-        [
-            bsqlite.OwnedVal.text(WORKER_SCOPE),
-            bsqlite.OwnedVal.text(build_id),
-        ],
-    )?
-    if rows.is_empty() {
-        return 0
-    }
-    u64_cell(rows, 0, 0)?
+pub fn append_activity(tx: sql.Tx, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
+    append_activity_tx(tx, build_id, attempt_id, ts_ms, event)?
 }
 
 priv fn append_activity_tx(tx: sql.Tx, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
@@ -2120,16 +2086,6 @@ priv fn valid_oid(value: str) -> bool {
     }
     true
 }
-
-priv fn u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
-    let .Some(value) = cell.as_i64() else { fail Error.StoreUnavailable }
-    if value < 0 {
-        fail Error.StoreUnavailable
-    }
-    value.to_u64()
-}
-
 
 /// Admit production Builds using registered Git state, with replay before Git I/O.
 pub fn replay_registered(path: str, mission_id: str, request: BuildRequest) -> Option<Accepted> needs {

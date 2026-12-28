@@ -142,7 +142,7 @@ priv fn codemode_approval_is_leader_ticket(
 /// atomic transaction hook, and `leader_approval_persist_mode_tx` validates
 /// the actual lease, turn, Build, pin and scope inside that transaction.
 priv layer CodemodeLeaderReceiptAuthority: host_blood.toolkits.codemode.ApprovalAuthority needs {
-    std.sys.Fs,
+    std.sys.Fs, sql.Db,
 } {
     fn generation(
         _scope: host_blood.toolkits.codemode.RunScope,
@@ -157,12 +157,12 @@ priv layer CodemodeLeaderReceiptAuthority: host_blood.toolkits.codemode.Approval
     }
 
     fn persist_mode(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         lease: host_blood.toolkits.codemode.ApprovalLease,
         mode: str,
     ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } {
         match host_blood.missions.specify.leader_approval_persist_mode_tx(
-            mut tx, lease, mode,
+            tx, lease, mode,
         ) {
             .Ok(value) => value,
             .Err(host_blood.missions.specify.LeaderApprovalError.StoreUnavailable) =>
@@ -228,8 +228,10 @@ priv fn codemode_approval_route(
     }
     let response = try {
         if leader_ticket {
-            provide { CodemodeLeaderReceiptAuthority } {
-                host_blood.toolkits.codemode.decide_live_approval(path, approval_id, request)?
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                provide { CodemodeLeaderReceiptAuthority } {
+                    host_blood.toolkits.codemode.decide_live_approval(path, approval_id, request)?
+                }
             }
         } else {
             host_blood.toolkits.codemode.decide_approval(path, approval_id, request)?
@@ -239,6 +241,7 @@ priv fn codemode_approval_route(
         host_blood.toolkits.codemode.ApprovalError.NotFound => return .Some(iroh_error(404, "approval_not_found")),
         host_blood.toolkits.codemode.ApprovalError.Conflict => return .Some(iroh_error(409, "conflict")),
         host_blood.toolkits.codemode.ApprovalError.StoreUnavailable => return .Some(iroh_error(503, "store_unavailable")),
+        _ => return .Some(iroh_error(503, "store_unavailable")),
     }
     .Some(iroh_reply(200, response))
 }

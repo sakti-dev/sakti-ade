@@ -74,9 +74,14 @@ priv fn run_merge_repair_assessment(
     host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    let bundle = produce_assessment_reservation(AssessmentReservationRequest {
-        path: runner.path.clone(), root: runner.root.clone(), kind: .Merge, parent_id: operation.clone(),
-    }) ?? return .None
+    let bundle: Option<AssessmentReservationBundle> = try {
+        provide { sql.sqlite.Open(runner.path.clone(), host_blood.db.db_open_options()) } {
+            .Some(produce_assessment_reservation(AssessmentReservationRequest {
+                path: runner.path.clone(), root: runner.root.clone(), kind: .Merge, parent_id: operation.clone(),
+            })?)
+        }
+    } catch { _ => .None }
+    let .Some(bundle) = bundle else { return .None }
     run_reserved_assessment_attempt(AssessmentRuntimeRequest {
         path: runner.path.clone(), root: runner.root.clone(), reservation: bundle.reservation,
         text: "${bundle.instructions}\n\n${bundle.prompt}", acp_program: runner.program.clone(),

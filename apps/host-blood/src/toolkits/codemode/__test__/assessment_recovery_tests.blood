@@ -59,15 +59,14 @@ CREATE TABLE valid_assessment_parents(parent TEXT PRIMARY KEY);
 INSERT INTO valid_assessment_parents VALUES ('${ART_PARENT}');
 """
 
-priv layer ArFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs } {
-    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails {
+priv layer ArFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs, sql.Db } {
+    fn current(tx: sql.Tx, binding: AssessmentBinding) -> bool fails {
         AssessmentSubmissionError,
     } {
-        let rows = tx.query_params(
-            "SELECT 1 FROM valid_assessment_parents WHERE parent=?1",
-            [bsqlite.OwnedVal.text(binding.parent_id)],
+        let found = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM valid_assessment_parents WHERE parent=${binding.parent_id.clone()}",
         ) catch { _ => fail .Unavailable }
-        !rows.is_empty()
+        found is .Some(_)
     }
 }
 
@@ -328,12 +327,13 @@ priv fn ar_t_receipt_reason(
 test "assessment recovery classifies candidates with exact reason precedence" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-list")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
 
         assert assessment_recovery_state_visible("interrupted".clone())
         assert assessment_recovery_state_visible("unknown".clone())
@@ -440,19 +440,21 @@ test "assessment recovery classifies candidates with exact reason precedence" {
         assert successor_used[0u64].reason == .Some(
             "The one explicitly authorized replacement has already run.".clone(),
         )
+        }
     }
 }
 
 test "assessment recovery reserves one successor and replays the durable receipt" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-resume")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
 
         let first = resume_assessment_recovery(
             path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
@@ -520,19 +522,21 @@ test "assessment recovery reserves one successor and replays the durable receipt
         assert replay.launch is .None
         assert ar_t_count_attempts(path.clone())? == 2i64
         assert ar_t_count_results(path.clone())? == 1i64
+        }
     }
 }
 
 test "assessment recovery rolls back a reserved successor when the receipt fails" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-atomic")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
         ar_t_exec(
             path.clone(),
             "CREATE TRIGGER ar_reject_receipt BEFORE INSERT ON workspace_recovery_results
@@ -553,13 +557,14 @@ test "assessment recovery rolls back a reserved successor when the receipt fails
             [],
         )? == .Some(ART_ATTEMPT.clone())
         assert ar_t_count_results(path.clone())? == 0i64
+        }
     }
 }
 
 test "assessment recovery fences one successor and marks superseded attempts stale" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-fence")?
         defer std.test.TempDir.close_quiet(move temp)
@@ -567,6 +572,7 @@ test "assessment recovery fences one successor and marks superseded attempts sta
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_B.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
 
         let first = resume_assessment_recovery(
             path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
@@ -624,18 +630,20 @@ test "assessment recovery fences one successor and marks superseded attempts sta
         )
         assert exhausted.launch is .None
         assert ar_t_count_attempts(path.clone())? == 2i64
+        }
     }
 }
 
 test "assessment recovery refuses effects and unknown attempts without launching" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-effects")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
         let unknown_reason = "The assessment prompt or a tool may have run. Its partial answer is not a submission."
 
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
@@ -727,19 +735,21 @@ test "assessment recovery refuses effects and unknown attempts without launching
         assert resumed.launch.is_some()
         assert ar_t_count_attempts(path.clone())? == 2i64
         assert ar_t_count_results(path.clone())? == 6i64
+        }
     }
 }
 
 test "assessment recovery refuses stale owner and unverified witness proof" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArRejectVerifier,
+        ArRejectVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-proof")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
         let rejected = resume_assessment_recovery(
             path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
         ) catch { _ => assert false }
@@ -750,17 +760,19 @@ test "assessment recovery refuses stale owner and unverified witness proof" {
         assert rejected.launch is .None
         assert ar_t_count_attempts(path.clone())? == 1i64
         assert ar_t_count_results(path.clone())? == 1i64
+        }
     }
 
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArMismatchVerifier,
+        ArMismatchVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-mismatch")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
         let mismatch = resume_assessment_recovery(
             path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
         ) catch { _ => assert false }
@@ -770,17 +782,19 @@ test "assessment recovery refuses stale owner and unverified witness proof" {
         )
         assert mismatch.launch is .None
         assert ar_t_count_attempts(path.clone())? == 1i64
+        }
     }
 
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-owner")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
         ar_t_exec(path.clone(), "DELETE FROM valid_assessment_parents")?
         let stale = resume_assessment_recovery(
             path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
@@ -791,19 +805,21 @@ test "assessment recovery refuses stale owner and unverified witness proof" {
         )
         assert stale.launch is .None
         assert ar_t_count_attempts(path.clone())? == 1i64
+        }
     }
 }
 
 test "assessment recovery rechecks identity, effects and witness against races" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-race")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
         let witness_sql = "UPDATE assessment_attempts SET witness='${ART_WITNESS_CHANGED}' WHERE id='${ART_ATTEMPT}'"
         provide { ArMutatingVerifier(path.clone(), witness_sql) } {
             let changed = resume_assessment_recovery(
@@ -821,18 +837,20 @@ test "assessment recovery rechecks identity, effects and witness against races" 
                 [],
             )? == .Some(ART_ATTEMPT.clone())
         }
+        }
     }
 }
 
 test "assessment recovery validates request membership and shape" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArAcceptVerifier,
+        ArAcceptVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-member")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
 
         let missing = try {
             let _ = resume_assessment_recovery(
@@ -865,19 +883,21 @@ test "assessment recovery validates request membership and shape" {
         } catch { AssessmentRecoveryError.InvalidRequest => true, _ => false }
         assert malformed
         assert ar_t_count_results(path.clone())? == 0i64
+        }
     }
 }
 
 test "assessment recovery keeps verified attempts blocked at the launch boundary" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
-        ArFixtureOwner, ArNoLaunchVerifier,
+        ArNoLaunchVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-boundary")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         ar_t_seed_default(path.clone())?
         ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), ArFixtureOwner } {
 
         let rows = list_assessment_workspace_recovery(path.clone()) catch { _ => assert false }
         assert rows.len() == 1u64
@@ -912,5 +932,6 @@ test "assessment recovery keeps verified attempts blocked at the launch boundary
         assert replay.launch is .None
         assert ar_t_count_attempts(path.clone())? == 1i64
         assert ar_t_count_results(path.clone())? == 1i64
+        }
     }
 }

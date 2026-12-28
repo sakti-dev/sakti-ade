@@ -44,12 +44,6 @@ priv struct PermissionModeRow {
     pub mode: str,
 }
 
-priv fn permission_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
-    let cell = rows.cell(row, column) ?? return ""
-    let value = cell.as_str() ?? return ""
-    value.clone()
-}
-
 /// Set a Mission's effective permission mode.
 ///
 /// Returns `true` for a fresh accepted request and `false` for an exact replay
@@ -135,37 +129,44 @@ pub fn permission_mode(path: str, mission_id: str) -> PermissionMode needs { std
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail .InvalidRequest
     }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    // Canonical Rust composer/initial/Build rows take precedence over the
-    // Blood-only recovery history, while existing Blood records still read.
-    let canonical = host_blood.missions.approval.effective_mode_in_db(mut db, mission_id.clone()) catch {
-        _ => fail Error.StoreUnavailable,
-    }
-    if canonical is .Some(saved) {
-        match saved {
-            .AskForApproval => return .AskForApproval,
-            .AcceptEdits => return .AcceptEdits,
-            .FullAccess => return .FullAccess,
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> PermissionMode {
+                // Canonical Rust composer/initial/Build rows take precedence over the
+                // Blood-only recovery history, while existing Blood records still read.
+                let canonical = host_blood.missions.approval.effective_mode_in_db(tx, mission_id.clone()) catch {
+                    _ => fail Error.StoreUnavailable,
+                }
+                if canonical is .Some(saved) {
+                    return match saved {
+                        .AskForApproval => .AskForApproval,
+                        .AcceptEdits => .AcceptEdits,
+                        .FullAccess => .FullAccess,
+                    }
+                }
+                let installed = tx.scalar_opt<i64>(
+                    sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_permission_modes'",
+                )?
+                if installed is .None {
+                    return .FullAccess
+                }
+                let row = tx.query_opt<PermissionModeRow>(
+                    sql"SELECT mode FROM blood_multi_permission_modes
+                     WHERE mission_id=${mission_id.clone()} ORDER BY sequence DESC LIMIT 1",
+                )?
+                let .Some(found) = row else {
+                    return .FullAccess
+                }
+                let label = found.mode.clone()
+                let .Some(mode) = permission_mode_from_label(label) else {
+                    fail .StoreUnavailable
+                }
+                mode
+            })?
         }
+    } catch {
+        _ => fail .StoreUnavailable,
     }
-    let installed = db.query(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_permission_modes'",
-    ) ?? fail Error.StoreUnavailable
-    if installed.is_empty() {
-        return .FullAccess
-    }
-    let rows = db.query_params(
-        "SELECT mode FROM blood_multi_permission_modes
-         WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(mission_id)],
-    ) ?? fail Error.StoreUnavailable
-    if rows.is_empty() {
-        return .FullAccess
-    }
-    let label = permission_text(rows, 0, 0)
-    let .Some(mode) = permission_mode_from_label(label) else {
-        fail .StoreUnavailable
-    }
-    mode
+    result
 }

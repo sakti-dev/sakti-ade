@@ -236,9 +236,15 @@ test "journal admission creates a fresh child and exposes its current attempt" {
             },
         }
 
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let current = current_attempt(mut db, jt_parent(.Plan, "conv-1", "turn-1", .Some(3u64)), child_id.clone())?
+        let current = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> Option<CurrentAttempt> {
+                    current_attempt(
+                        tx, jt_parent(.Plan, "conv-1", "turn-1", .Some(3u64)), child_id.clone(),
+                    )?
+                })?
+            }
+        } catch { _ => assert false }
         let .Some(view) = current else {
             assert false
             return
@@ -248,9 +254,15 @@ test "journal admission creates a fresh child and exposes its current attempt" {
         assert view.attempt_state == "admitted"
         assert view.attempt_id.len() == 36u64
 
-        let foreign_db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move foreign_db)
-        let foreign = current_attempt(mut foreign_db, jt_parent(.Plan, "conv-1", "turn-foreign", .Some(3u64)), child_id.clone())?
+        let foreign = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> Option<CurrentAttempt> {
+                    current_attempt(
+                        tx, jt_parent(.Plan, "conv-1", "turn-foreign", .Some(3u64)), child_id.clone(),
+                    )?
+                })?
+            }
+        } catch { _ => assert false }
         assert foreign is .None
     }
 }
@@ -770,11 +782,15 @@ test "journal restart recovery interrupts running children and preserves migrate
 
         assert recover_children(path.clone(), 500u64)? == 0u64
 
-        let db = bsqlite.Database.open_rw(path.clone())?
-        defer bsqlite.Database.close(move db)
-        let current = current_attempt(
-            mut db, jt_parent(.Plan, "conv", "turn-late", .None), late_child.clone(),
-        )?
+        let current = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> Option<CurrentAttempt> {
+                    current_attempt(
+                        tx, jt_parent(.Plan, "conv", "turn-late", .None), late_child.clone(),
+                    )?
+                })?
+            }
+        } catch { _ => assert false }
         let .Some(view) = current else {
             assert false
             return

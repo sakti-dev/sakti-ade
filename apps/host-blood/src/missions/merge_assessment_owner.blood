@@ -206,33 +206,30 @@ priv fn ma_pin_snapshot(
     path: str,
     operation_id: str,
     parked: bool,
-) -> Option<MergePinSnapshot> needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) ?? return .None
-    defer bsqlite.Database.close(move db)
-    let result = db.transaction(|mut tx: bsqlite.Database| -> Option<MergePinSnapshot> {
-        let current = merge_assessment_current(mut tx, operation_id, parked) catch {
-            MergeAssessmentError.Unavailable => return .None,
-            MergeAssessmentError.InvalidAuthority => return .None,
-            MergeAssessmentError.InvalidEvidence => return .None,
+) -> Option<MergePinSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<MergePinSnapshot> {
+                let current = merge_assessment_current(tx, operation_id.clone(), parked) catch {
+                    _ => return .None
+                }
+                if !current { return .None }
+                let raw_row = tx.query_opt<MaRawAuthorityRow>(
+                    sql"SELECT authority AS authority FROM mission_merge_operations
+                        WHERE operation_id=${operation_id.clone()}",
+                ) catch { _ => return .None }
+                let .Some(raw_row) = raw_row else { return .None }
+                let raw = raw_row.authority.clone()
+                let authority = std.json.decode<MergeAuthority>(raw) ?? return .None
+                let receipts = merge_assessment_receipts(tx, authority.clone()) catch {
+                    _ => return .None
+                }
+                let .Some(done) = receipts else { return .None }
+                .Some(MergePinSnapshot { authority: authority, receipts: done })
+            })?
         }
-        if !current { return .None }
-        let rows = tx.query_params(
-            "SELECT authority FROM mission_merge_operations WHERE operation_id=?1",
-            [bsqlite.OwnedVal.text(operation_id)],
-        ) ?? return .None
-        if rows.is_empty() { return .None }
-        let .Some(raw_cell) = rows.cell(0u64, 0u64) else { return .None }
-        let .Some(raw_view) = raw_cell.as_str() else { return .None }
-        let raw = raw_view.clone()
-        let authority = std.json.decode<MergeAuthority>(raw) ?? return .None
-        let receipts = merge_assessment_receipts(mut tx, authority.clone()) catch {
-            MergeAssessmentError.Unavailable => return .None,
-            MergeAssessmentError.InvalidAuthority => return .None,
-            MergeAssessmentError.InvalidEvidence => return .None,
-        }
-        let .Some(done) = receipts else { return .None }
-        .Some(MergePinSnapshot { authority: authority, receipts: done })
-    }) ?? return .None
+    } catch { _ => return .None }
     result
 }
 
@@ -240,81 +237,82 @@ priv fn ma_pin_snapshot(
 /// readable summaries. Mirrors `approved_inputs_sqlx` in the Rust assessment
 /// journal: build, approved proposal, ready members and saved reference rows.
 pub fn merge_assessment_approved_inputs(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
-) -> Option<str> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let base = tx.query_params(
-        "SELECT a.proposal_id,a.revision,a.brief_json,b.build_id,b.revision,b.specification,
-                r.origin,r.source_turn_id,r.content
-         FROM mission_approvals a JOIN mission_delivery_gate g USING(mission_id)
-         JOIN build_authorizations b ON b.mission_id=a.mission_id AND b.build_id=g.build_id
-         JOIN specify_approvals p ON p.mission_id=a.mission_id AND p.revision=b.revision
-         JOIN specify_revisions r ON r.mission_id=p.mission_id AND r.revision=p.revision
-         WHERE a.mission_id=?1 AND b.revision=g.spec_revision AND b.revision=g.approved_revision AND b.state='ready'",
-        [bsqlite.OwnedVal.text(mission.clone())],
-    ) ?? fail .Unavailable
-    if base.is_empty() { return .None }
-    let proposal_id = ma_text(base, 0u64, 0u64) ?? fail .Unavailable
-    let proposal_rev_raw = ma_i64(base, 0u64, 1u64) ?? fail .Unavailable
-    if proposal_rev_raw < 0 || proposal_rev_raw > 4294967295i64 { fail .Unavailable }
-    let brief_json = ma_text(base, 0u64, 2u64) ?? fail .Unavailable
-    let build = ma_text(base, 0u64, 3u64) ?? fail .Unavailable
-    let build_rev_raw = ma_i64(base, 0u64, 4u64) ?? fail .Unavailable
-    if build_rev_raw < 0 || build_rev_raw > 4294967295i64 { fail .Unavailable }
-    let specification = ma_text(base, 0u64, 5u64) ?? fail .Unavailable
-    let origin = ma_text(base, 0u64, 6u64) ?? fail .Unavailable
-    let source_turn = ma_optional_text(base, 0u64, 7u64)
-    let content = ma_text(base, 0u64, 8u64) ?? fail .Unavailable
+) -> Option<str> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let base_row = tx.query_opt<MaApprovedBaseRow>(
+        sql"SELECT a.proposal_id AS proposal_id,a.revision AS revision,a.brief_json AS brief_json,
+                   b.build_id AS build_id,b.revision AS build_revision,b.specification AS specification,
+                   r.origin AS origin,r.source_turn_id AS source_turn_id,r.content AS content
+            FROM mission_approvals a JOIN mission_delivery_gate g USING(mission_id)
+            JOIN build_authorizations b ON b.mission_id=a.mission_id AND b.build_id=g.build_id
+            JOIN specify_approvals p ON p.mission_id=a.mission_id AND p.revision=b.revision
+            JOIN specify_revisions r ON r.mission_id=p.mission_id AND r.revision=p.revision
+            WHERE a.mission_id=${mission.clone()} AND b.revision=g.spec_revision
+              AND b.revision=g.approved_revision AND b.state='ready'",
+    ) catch { _ => fail .Unavailable }
+    let .Some(base) = base_row else { return .None }
+    let proposal_id = base.proposal_id.clone()
+    let proposal_rev_raw = base.revision
+    if proposal_rev_raw < 0i64 || proposal_rev_raw > 4294967295i64 { fail .Unavailable }
+    let brief_json = base.brief_json.clone()
+    let build = base.build_id.clone()
+    let build_rev_raw = base.build_revision
+    if build_rev_raw < 0i64 || build_rev_raw > 4294967295i64 { fail .Unavailable }
+    let specification = base.specification.clone()
+    let origin = base.origin.clone()
+    let source_turn = base.source_turn_id.clone()
+    let content = base.content.clone()
     let source_json = match source_turn {
         .Some(value) => ma_q(value),
         .None => "null",
     }
     let b = "[${ma_q(proposal_id)},${proposal_rev_raw},${ma_q(brief_json)},${ma_q(build)},${build_rev_raw},${ma_q(specification)},${ma_q(origin)},${source_json},${ma_q(content)}]"
 
-    let member_rows = tx.query_params(
-        "SELECT m.project_id,m.project_json,p.location,p.base_commit,p.base_branch,p.path,p.directory_id
-         FROM mission_members m JOIN build_members p ON p.project_id=m.project_id AND p.build_id=?2
-         WHERE m.mission_id=?1 AND p.state='ready' ORDER BY m.ordinal",
-        [bsqlite.OwnedVal.text(mission.clone()), bsqlite.OwnedVal.text(build.clone())],
-    ) ?? fail .Unavailable
-    let expected_rows = tx.query_params(
-        "SELECT COUNT(*) FROM mission_members WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission.clone())],
-    ) ?? fail .Unavailable
-    if expected_rows.is_empty() { fail .Unavailable }
-    let expected = ma_i64(expected_rows, 0u64, 0u64) ?? fail .Unavailable
-    if expected < 0 { fail .Unavailable }
+    let member_rows = tx.query_as<MaApprovedMemberRow>(
+        sql"SELECT m.project_id AS project_id,m.project_json AS project_json,p.location AS location,
+                   p.base_commit AS base_commit,p.base_branch AS base_branch,p.path AS path,
+                   p.directory_id AS directory_id
+            FROM mission_members m JOIN build_members p ON p.project_id=m.project_id AND p.build_id=${build.clone()}
+            WHERE m.mission_id=${mission.clone()} AND p.state='ready' ORDER BY m.ordinal",
+    ) catch { _ => fail .Unavailable }
+    let expected = tx.scalar<i64>(
+        sql"SELECT COUNT(*) FROM mission_members WHERE mission_id=${mission.clone()}",
+    ) catch { _ => fail .Unavailable }
+    if expected < 0i64 { fail .Unavailable }
     if member_rows.is_empty() || member_rows.len().to_i64() != expected { return .None }
     let members = "["
     for i in 0..member_rows.len() {
-        let a = ma_text(member_rows, i, 0u64) ?? fail .Unavailable
-        let b0 = ma_text(member_rows, i, 1u64) ?? fail .Unavailable
-        let c = ma_text(member_rows, i, 2u64) ?? fail .Unavailable
-        let d = ma_text(member_rows, i, 3u64) ?? fail .Unavailable
-        let e = ma_text(member_rows, i, 4u64) ?? fail .Unavailable
-        let f = ma_text(member_rows, i, 5u64) ?? fail .Unavailable
-        let g = ma_text(member_rows, i, 6u64) ?? fail .Unavailable
+        let row = member_rows[i]
+        let a = row.project_id.clone()
+        let b0 = row.project_json.clone()
+        let c = row.location.clone()
+        let d = row.base_commit.clone()
+        let e = row.base_branch.clone()
+        let .Some(f) = row.path.clone() else { fail .Unavailable }
+        let .Some(g) = row.directory_id.clone() else { fail .Unavailable }
         if i > 0u64 { members.push(",") }
         members.push("[${ma_q(a)},${ma_q(b0)},${ma_q(c)},${ma_q(d)},${ma_q(e)},${ma_q(f)},${ma_q(g)}]")
     }
     members.push("]")
 
-    let ref_rows = tx.query_params(
-        "SELECT r.ordinal,r.reference_id,r.metadata_json,r.content,r.sha256
-         FROM specify_revision_references r JOIN build_authorizations b ON b.mission_id=r.mission_id AND b.revision=r.revision
-         WHERE b.build_id=?1 ORDER BY r.ordinal",
-        [bsqlite.OwnedVal.text(build.clone())],
-    ) ?? fail .Unavailable
+    let ref_rows = tx.query_as<MaApprovedRefRow>(
+        sql"SELECT r.ordinal AS ordinal,r.reference_id AS reference_id,
+                   r.metadata_json AS metadata_json,r.content AS content,r.sha256 AS sha256
+            FROM specify_revision_references r JOIN build_authorizations b ON b.mission_id=r.mission_id AND b.revision=r.revision
+            WHERE b.build_id=${build.clone()} ORDER BY r.ordinal",
+    ) catch { _ => fail .Unavailable }
     let refs = "["
     let index: u64 = 0
     for i in 0..ref_rows.len() {
-        let ordinal = ma_i64(ref_rows, i, 0u64) ?? fail .Unavailable
-        if ordinal < 0 { fail .Unavailable }
+        let row = ref_rows[i]
+        let ordinal = row.ordinal
+        if ordinal < 0i64 { fail .Unavailable }
         if ordinal.to_u64() != index { return .None }
-        let reference_id = ma_text(ref_rows, i, 1u64) ?? fail .Unavailable
-        let metadata_json = ma_text(ref_rows, i, 2u64) ?? fail .Unavailable
-        let ref_content = ma_text(ref_rows, i, 3u64) ?? fail .Unavailable
-        let sha = ma_text(ref_rows, i, 4u64) ?? fail .Unavailable
+        let reference_id = row.reference_id.clone()
+        let metadata_json = row.metadata_json.clone()
+        let ref_content = row.content.clone()
+        let sha = row.sha256.clone()
         let computed = ma_sha256_text(ref_content)
         if sha != computed { return .None }
         if i > 0u64 { refs.push(",") }
@@ -326,303 +324,17 @@ pub fn merge_assessment_approved_inputs(
     .Some(ma_sha256_text(bytes))
 }
 
-/// Rebuild the current Merge authority from the persisted gate, build review
-/// and ordered ready members. `None` is any stale or invalid authorization.
-pub fn merge_assessment_authority(
-    mut tx: bsqlite.Database,
-    mission: str,
-    review_id: str,
-    active: bool,
-) -> Option<MergeAuthorityCurrent> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let blocker = match active { true => bsqlite.OwnedVal.text("merge_active"), false => bsqlite.OwnedVal.Null }
-    let legacy_ready = ma_table_exists(mut tx, "lifecycle_state")?
-        && ma_table_exists(mut tx, "lifecycle_reviews")?
-        && ma_table_exists(mut tx, "build_members")?
-    if !legacy_ready {
-        return ma_graph_merge_authority(mut tx, mission, review_id)?
-    }
-    let rows = tx.query_params(
-        "SELECT b.build_id,b.revision,s.round,s.version,r.input_json,r.verdict_json,a.selection_json
-         FROM mission_approvals a JOIN mission_delivery_gate g USING(mission_id)
-         JOIN build_authorizations b ON b.mission_id=a.mission_id AND b.build_id=g.build_id
-         JOIN lifecycle_state s ON s.build_id=b.build_id
-         JOIN lifecycle_reviews r ON r.build_id=s.build_id AND r.round=s.round AND r.review_id=s.review_id
-         WHERE a.mission_id=?1 AND r.review_id=?2 AND b.revision=g.approved_revision
-           AND b.revision=g.spec_revision AND b.state='ready' AND s.phase='in_review'
-           AND s.resume_required=0 AND s.blocker IS ?3 AND r.verdict_json IS NOT NULL",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.text(review_id.clone()),
-            blocker,
-        ],
-    ) ?? fail .Unavailable
-    if rows.is_empty() {
-        return ma_graph_merge_authority(mut tx, mission, review_id)?
-    }
-    let build_id = ma_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let spec_rev_raw = ma_i64(rows, 0u64, 1u64) ?? fail .Unavailable
-    if spec_rev_raw < 0 || spec_rev_raw > 4294967295i64 { fail .Unavailable }
-    let spec_revision = spec_rev_raw.to_u32()
-    let round_raw = ma_i64(rows, 0u64, 2u64) ?? fail .Unavailable
-    if round_raw < 0 || round_raw > 4294967295i64 { fail .Unavailable }
-    let round = round_raw.to_u32()
-    let version = ma_i64(rows, 0u64, 3u64) ?? fail .Unavailable
-    let raw_input = ma_text(rows, 0u64, 4u64) ?? fail .Unavailable
-    let raw_verdict = ma_text(rows, 0u64, 5u64) ?? fail .Unavailable
-    let raw_leader = ma_text(rows, 0u64, 6u64) ?? fail .Unavailable
-
-    let input = std.json.decode<MergeReviewInput>(raw_input) ?? fail .Unavailable
-    let verdict = std.json.decode<MergeReviewVerdict>(raw_verdict) ?? fail .Unavailable
-    let .Passed { summary } = verdict else { return .None }
-    if !ma_valid_uuid(build_id.clone())
-        || input.build.mission_id != mission
-        || input.build.build_id != build_id
-        || input.build.spec_revision != spec_revision
-        || input.review_id != review_id
-        || input.round != round
-        || input.projects.len() == 0u64
-        || input.projects.len() > 8u64
-        || summary.trim().is_empty() {
-        return .None
-    }
-    let counts = tx.query_params(
-        "SELECT (SELECT count(*) FROM mission_members WHERE mission_id=?1),
-                (SELECT count(*) FROM build_members WHERE build_id=?2)",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.text(build_id.clone()),
-        ],
-    ) ?? fail .Unavailable
-    if counts.is_empty() { fail .Unavailable }
-    let mission_count = ma_i64(counts, 0u64, 0u64) ?? fail .Unavailable
-    let build_count = ma_i64(counts, 0u64, 1u64) ?? fail .Unavailable
-    if mission_count != input.projects.len().to_i64() || build_count != input.projects.len().to_i64() {
-        return .None
-    }
-    let member_rows = tx.query_params(
-        "SELECT m.project_id,m.location,m.base_commit,m.branch,m.path,m.directory_id,m.base_branch
-         FROM build_members m JOIN mission_members mm ON mm.project_id=m.project_id
-         WHERE mm.mission_id=?1 AND m.build_id=?2 AND m.state='ready' ORDER BY m.project_id",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.text(build_id.clone()),
-        ],
-    ) ?? fail .Unavailable
-    if member_rows.len() != input.projects.len() { return .None }
-    let members: Vec<MergeMember> = []
-    let seen_common: Vec<str> = []
-    for i in 0..member_rows.len() {
-        let project_id = ma_text(member_rows, i, 0u64) ?? fail .Unavailable
-        let location_raw = ma_text(member_rows, i, 1u64) ?? fail .Unavailable
-        let base = ma_text(member_rows, i, 2u64) ?? fail .Unavailable
-        let branch = ma_text(member_rows, i, 3u64) ?? fail .Unavailable
-        let tree = ma_text(member_rows, i, 4u64) ?? fail .Unavailable
-        let directory = ma_text(member_rows, i, 5u64) ?? fail .Unavailable
-        let base_branch = ma_text(member_rows, i, 6u64) ?? fail .Unavailable
-        let location = std.json.decode<MergeLocation>(location_raw) ?? fail .Unavailable
-        let member = MergeMember {
-            project: project_id.clone(),
-            location: location,
-            base: base,
-            branch: branch,
-            tree: tree,
-            directory: directory,
-        }
-        let project = match input.projects.get_cloned(i) { .Some(value) => value, .None => return .None }
-        if !ma_validate_member(mission, project, member, base_branch, seen_common) {
-            return .None
-        }
-        seen_common.push(member.location.common.clone())
-        members.push(member)
-    }
-    let leader = std.json.decode<host_blood.agents.Selection>(raw_leader) ?? fail .Unavailable
-    .Some(MergeAuthorityCurrent {
-        authority: MergeAuthority { input: input, verdict: .Passed { summary: summary }, members: members, leader: leader },
-        version: version,
-    })
-}
-
-/// Validate receipts for the current authority and return one merged commit
-/// per completed Project. A changed review pin, target, or commit is stale.
-pub fn merge_assessment_receipts(
-    mut tx: bsqlite.Database,
-    authority: MergeAuthority,
-) -> Option<Vec<MergeReceipt>> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if authority.members.len() > 0u64
-        && authority.members[0].branch.starts_with("refs/heads/sakti/blood-missions/")
-    {
-        return ma_graph_merge_receipts(mut tx, authority)?
-    }
-    let rows = tx.query_params(
-        "SELECT project_id,review_id,target_branch,reviewed_mission_commit,merged_commit
-         FROM lifecycle_merged_projects WHERE build_id=?1",
-        [bsqlite.OwnedVal.text(authority.input.build.build_id.clone())],
-    ) ?? fail .Unavailable
-    let receipts: Vec<MergeReceipt> = []
-    for i in 0..rows.len() {
-        let pid = ma_text(rows, i, 0u64) ?? fail .Unavailable
-        let original = ma_text(rows, i, 1u64) ?? fail .Unavailable
-        let target = ma_text(rows, i, 2u64) ?? fail .Unavailable
-        let reviewed = ma_text(rows, i, 3u64) ?? fail .Unavailable
-        let oid = ma_text(rows, i, 4u64) ?? fail .Unavailable
-        let project = match ma_project_by_id(authority.input.projects, pid.clone()) {
-            .Some(value) => value,
-            .None => return .None,
-        }
-        if project.target_branch != target
-            || project.mission_commit != reviewed
-            || !ma_oid(oid.clone()) {
-            return .None
-        }
-        if original != authority.input.review_id {
-            match project.merged_commit.clone() {
-                .Some(expected) => { if expected != oid { return .None } },
-                .None => return .None,
-            }
-        } else {
-            match project.merged_commit.clone() {
-                .Some(_) => return .None,
-                .None => (),
-            }
-        }
-        receipts.push(MergeReceipt { project_id: pid, merged_commit: oid })
-    }
-    for project in authority.input.projects.view_of() {
-        match project.merged_commit.clone() {
-            .Some(expected) => {
-                match ma_receipt_for(receipts, project.project_id.clone()) {
-                    .Some(actual) => { if actual != expected { return .None } },
-                    .None => return .None,
-                }
-            },
-            .None => (),
-        }
-    }
-    .Some(receipts)
-}
-
-/// Rebuild the exact advisory input without taking merge authority. A resumed
-/// assessment accepts only the parked operation's immediate successor version.
-pub fn merge_assessment_input(
-    mut tx: bsqlite.Database,
-    operation_id: str,
-    parked: bool,
-) -> Option<MergeAssessmentInput> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if ma_graph_operation_tx(mut tx, operation_id.clone())? {
-        return ma_graph_merge_input(mut tx, operation_id, parked)?
-    }
-    let parked_value = if parked { 1i64 } else { 0i64 }
-    let rows = tx.query_params(
-        "SELECT o.mission_id,o.review_id,o.authority,o.claimed_version,o.repair_project,s.evidence_json
-         FROM mission_merge_operations o JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
-         WHERE o.operation_id=?1 AND ((?2=0 AND o.state='running' AND s.state='repairing')
-             OR (?2=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
-         AND o.seq=(SELECT max(newer.seq) FROM mission_merge_operations newer WHERE newer.build_id=o.build_id)",
-        [
-            bsqlite.OwnedVal.text(operation_id.clone()),
-            bsqlite.OwnedVal.Int(parked_value),
-        ],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return .None }
-    let mission = ma_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let review = ma_text(rows, 0u64, 1u64) ?? fail .Unavailable
-    let raw = ma_text(rows, 0u64, 2u64) ?? fail .Unavailable
-    let claimed = ma_i64(rows, 0u64, 3u64) ?? fail .Unavailable
-    let project = ma_text(rows, 0u64, 4u64) ?? fail .Unavailable
-    let evidence_raw = ma_text(rows, 0u64, 5u64) ?? fail .Unavailable
-
-    let current = merge_assessment_authority(mut tx, mission.clone(), review.clone(), !parked) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return .None,
-        MergeAssessmentError.InvalidEvidence => return .None,
-    }
-    let .Some(current) = current else { return .None }
-    let saved = std.json.decode<MergeAuthority>(raw.clone()) ?? fail .InvalidAuthority
-    if saved != current.authority
-        || !merge_assessment_version_current(current.version, claimed, parked) {
-        return .None
-    }
-    let evidence = std.json.decode<MergeConflict>(evidence_raw) ?? fail .InvalidEvidence
-    let receipts = merge_assessment_receipts(mut tx, current.authority.clone()) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return .None,
-        MergeAssessmentError.InvalidEvidence => return .None,
-    }
-    let .Some(done) = receipts else { return .None }
-    if ma_receipt_for(done.clone(), project.clone()).is_some() { return .None }
-    let operation_authority = ma_operation_authority(claimed, raw, done)
-    .Some(MergeAssessmentInput {
-        repair: MergeRepairRequest {
-            operation_id: operation_id.clone(),
-            input: current.authority.input,
-            project_id: project,
-            evidence: evidence,
-            leader: current.authority.leader,
-        },
-        authority: operation_authority,
-    })
-}
-
-/// Check the current live or parked Merge authority and receipts without
-/// rebuilding the advisory request.
-pub fn merge_assessment_current(
-    mut tx: bsqlite.Database,
-    operation_id: str,
-    parked: bool,
-) -> bool needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if ma_graph_operation_tx(mut tx, operation_id.clone())? {
-        return ma_graph_merge_current(mut tx, operation_id, parked)?
-    }
-    let parked_value = if parked { 1i64 } else { 0i64 }
-    let rows = tx.query_params(
-        "SELECT o.mission_id,o.review_id,o.authority,o.claimed_version,o.repair_project,s.evidence_json
-         FROM mission_merge_operations o JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
-         WHERE o.operation_id=?1 AND ((?2=0 AND o.state='running' AND s.state='repairing')
-             OR (?2=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
-         AND o.seq=(SELECT max(newer.seq) FROM mission_merge_operations newer WHERE newer.build_id=o.build_id)",
-        [
-            bsqlite.OwnedVal.text(operation_id),
-            bsqlite.OwnedVal.Int(parked_value),
-        ],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return false }
-    let mission = ma_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let review = ma_text(rows, 0u64, 1u64) ?? fail .Unavailable
-    let raw = ma_text(rows, 0u64, 2u64) ?? fail .Unavailable
-    let claimed = ma_i64(rows, 0u64, 3u64) ?? fail .Unavailable
-    let project = ma_text(rows, 0u64, 4u64) ?? fail .Unavailable
-    let evidence_raw = ma_text(rows, 0u64, 5u64) ?? fail .Unavailable
-    let current = merge_assessment_authority(mut tx, mission, review, !parked) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return false,
-        MergeAssessmentError.InvalidEvidence => return false,
-    }
-    let .Some(current) = current else { return false }
-    let saved = std.json.decode<MergeAuthority>(raw) ?? fail .Unavailable
-    if saved != current.authority
-        || !merge_assessment_version_current(current.version, claimed, parked) {
-        return false
-    }
-    let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
-    let receipts = merge_assessment_receipts(mut tx, current.authority.clone()) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return false,
-        MergeAssessmentError.InvalidEvidence => return false,
-    }
-    let .Some(done) = receipts else { return false }
-    ma_receipt_for(done, project).is_none()
-}
 
 /// Build the sealed owner assignment for an assessment operation. `authority`
 /// joins the approved-input fingerprint with the rebuilt operation authority;
 /// selection is the exact persisted Leader selection.
 pub fn merge_assessment_assignment(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     operation_id: str,
     parked: bool,
-) -> Option<MergeAssessmentAssignment> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let graph = ma_graph_operation_tx(mut tx, operation_id.clone())?
-    let input = match try merge_assessment_input(mut tx, operation_id, parked) {
+) -> Option<MergeAssessmentAssignment> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let graph = ma_graph_operation_tx(tx, operation_id.clone())?
+    let input = match try merge_assessment_input(tx, operation_id, parked) {
         .Ok(.Some(value)) => value,
         .Ok(.None) => return .None,
         .Err(MergeAssessmentError.Unavailable) => fail .Unavailable,
@@ -632,7 +344,7 @@ pub fn merge_assessment_assignment(
     let mission = input.repair.input.build.mission_id.clone()
     let build_id = input.repair.input.build.build_id.clone()
     let pins = if graph {
-        match try ma_graph_approved_inputs(mut tx, mission.clone(), build_id) {
+        match try ma_graph_approved_inputs(tx, mission.clone(), build_id) {
             .Ok(.Some(value)) => value,
             .Ok(.None) => return .None,
             .Err(MergeAssessmentError.Unavailable) => fail .Unavailable,
@@ -640,7 +352,7 @@ pub fn merge_assessment_assignment(
             .Err(MergeAssessmentError.InvalidEvidence) => fail .InvalidEvidence,
         }
     } else {
-        match try merge_assessment_approved_inputs(mut tx, mission.clone()) {
+        match try merge_assessment_approved_inputs(tx, mission.clone()) {
             .Ok(.Some(value)) => value,
             .Ok(.None) => return .None,
             .Err(MergeAssessmentError.Unavailable) => fail .Unavailable,
@@ -678,11 +390,11 @@ pub fn merge_assessment_assignment_seal(
 /// and the submission payload must be a valid merge candidate. No Merge state,
 /// phase, or Git ref changes here.
 pub fn merge_assessment_publish(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     operation_id: str,
     args_json: str,
-) -> bool needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let input = match try merge_assessment_input(mut tx, operation_id, true) {
+) -> bool needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let input = match try merge_assessment_input(tx, operation_id, true) {
         .Ok(.Some(value)) => value,
         .Ok(.None) => return false,
         .Err(MergeAssessmentError.Unavailable) => fail .Unavailable,
@@ -696,15 +408,15 @@ pub fn merge_assessment_publish(
 /// The Merge side of the shared transactional owner contract. Parking mode is
 /// derived from the same inherited operation/step rows that the Rust owner
 /// selects, and the binding must carry the exact persisted selection.
-pub layer MergeAssessmentSubmissionOwner: host_blood.toolkits.codemode.AssessmentSubmissionOwner needs { std.sys.Fs } {
+pub layer MergeAssessmentSubmissionOwner: host_blood.toolkits.codemode.AssessmentSubmissionOwner needs { std.sys.Fs, sql.Db } {
     fn current(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         binding: host_blood.toolkits.codemode.AssessmentBinding,
     ) -> bool fails { host_blood.toolkits.codemode.AssessmentSubmissionError } {
         if binding.kind != .Merge { return false }
-        let parked = ma_parked_mode(mut tx, binding.parent_id.clone()) catch { _ => fail .Unavailable }
+        let parked = ma_parked_mode(tx, binding.parent_id.clone()) catch { _ => fail .Unavailable }
         let .Some(parked) = parked else { return false }
-        let assignment = merge_assessment_assignment(mut tx, binding.parent_id.clone(), parked) catch {
+        let assignment = merge_assessment_assignment(tx, binding.parent_id.clone(), parked) catch {
             MergeAssessmentError.Unavailable => fail .Unavailable,
             MergeAssessmentError.InvalidAuthority => return false,
             MergeAssessmentError.InvalidEvidence => return false,
@@ -719,7 +431,7 @@ pub layer MergeAssessmentSubmissionOwner: host_blood.toolkits.codemode.Assessmen
         if merge_assessment_assignment_seal(assignment.clone(), binding.parent_id.clone()) != binding.seal {
             return false
         }
-        ma_runtime_enabled(mut tx, assignment.selection.configuration.agent_id) catch {
+        ma_runtime_enabled(tx, assignment.selection.configuration.agent_id) catch {
             MergeAssessmentError.Unavailable => fail .Unavailable,
             MergeAssessmentError.InvalidAuthority => return false,
             MergeAssessmentError.InvalidEvidence => return false,
@@ -729,14 +441,14 @@ pub layer MergeAssessmentSubmissionOwner: host_blood.toolkits.codemode.Assessmen
 
 /// The Merge publication side of settlement. Returns false on any stale input
 /// or invalid candidate so the settlement transaction rolls back.
-pub layer MergeAssessmentPublisher: host_blood.toolkits.codemode.AssessmentOwnerPublisher needs { std.sys.Fs } {
+pub layer MergeAssessmentPublisher: host_blood.toolkits.codemode.AssessmentOwnerPublisher needs { std.sys.Fs, sql.Db } {
     fn publish(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         binding: host_blood.toolkits.codemode.AssessmentBinding,
         result_json: str,
     ) -> bool fails { host_blood.toolkits.codemode.AssessmentSettlementError } {
         if binding.kind != .Merge { return false }
-        merge_assessment_publish(mut tx, binding.parent_id.clone(), result_json) catch {
+        merge_assessment_publish(tx, binding.parent_id.clone(), result_json) catch {
             MergeAssessmentError.Unavailable => return false,
             MergeAssessmentError.InvalidAuthority => return false,
             MergeAssessmentError.InvalidEvidence => return false,
@@ -768,77 +480,50 @@ priv fn ma_merge_instructions(repair: MergeRepairRequest) -> str {
 }
 
 priv fn ma_runtime_enabled(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     agent_id: str,
-) -> bool needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let installed = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agents_disabled')",
-        [],
-    ) ?? fail .Unavailable
-    if installed.is_empty() { return true }
-    let present = ma_i64(installed, 0u64, 0u64) ?? return false
+) -> bool needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let present = tx.scalar<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agents_disabled')",
+    ) catch { _ => fail .Unavailable }
     if present == 0i64 { return true }
-    let rows = tx.query_params(
-        "SELECT EXISTS(SELECT 1 FROM agents_disabled WHERE agent_id=?1)",
-        [bsqlite.OwnedVal.text(agent_id)],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return false }
-    let disabled = ma_i64(rows, 0u64, 0u64) ?? return false
+    let disabled = tx.scalar<i64>(
+        sql"SELECT EXISTS(SELECT 1 FROM agents_disabled WHERE agent_id=${agent_id.clone()})",
+    ) catch { _ => fail .Unavailable }
     disabled == 0i64
 }
 
 priv fn ma_parked_mode(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     operation_id: str,
-) -> Option<bool> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if ma_graph_operation_tx(mut tx, operation_id.clone())? {
-        let rows = tx.query_params(
-            "SELECT CASE WHEN o.state='running' AND s.state='repairing' THEN 0 ELSE 1 END
-             FROM blood_multi_merge_repairs o JOIN blood_multi_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.project_id
-             WHERE o.operation_id=?1 AND (
-                 (o.state='running' AND s.state='repairing')
-                 OR (o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
-             AND o.seq=(SELECT max(newer.seq) FROM blood_multi_merge_repairs newer WHERE newer.build_id=o.build_id)",
-            [bsqlite.OwnedVal.text(operation_id)],
-        ) ?? fail .Unavailable
-        if rows.is_empty() { return .None }
-        let mode = ma_i64(rows, 0u64, 0u64) ?? fail .Unavailable
+) -> Option<bool> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    if ma_graph_operation_tx(tx, operation_id.clone())? {
+        let row = tx.scalar_opt<i64>(
+            sql"SELECT CASE WHEN o.state='running' AND s.state='repairing' THEN 0 ELSE 1 END
+                FROM blood_multi_merge_repairs o
+                JOIN blood_multi_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.project_id
+                WHERE o.operation_id=${operation_id.clone()} AND (
+                    (o.state='running' AND s.state='repairing')
+                    OR (o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+                  AND o.seq=(SELECT max(newer.seq) FROM blood_multi_merge_repairs newer WHERE newer.build_id=o.build_id)",
+        ) catch { _ => fail .Unavailable }
+        let .Some(mode) = row else { return .None }
         return .Some(mode == 1i64)
     }
-    let rows = tx.query_params(
-        "SELECT CASE WHEN o.state='running' AND s.state='repairing' THEN 0 ELSE 1 END
-         FROM mission_merge_operations o JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
-         WHERE o.operation_id=?1 AND (
-             (o.state='running' AND s.state='repairing')
-             OR (o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
-         AND o.seq=(SELECT max(newer.seq) FROM mission_merge_operations newer WHERE newer.build_id=o.build_id)",
-        [bsqlite.OwnedVal.text(operation_id)],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return .None }
-    let mode = ma_i64(rows, 0u64, 0u64) ?? fail .Unavailable
+    let row = tx.scalar_opt<i64>(
+        sql"SELECT CASE WHEN o.state='running' AND s.state='repairing' THEN 0 ELSE 1 END
+            FROM mission_merge_operations o
+            JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
+            WHERE o.operation_id=${operation_id.clone()} AND (
+                (o.state='running' AND s.state='repairing')
+                OR (o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+              AND o.seq=(SELECT max(newer.seq) FROM mission_merge_operations newer WHERE newer.build_id=o.build_id)",
+    ) catch { _ => fail .Unavailable }
+    let .Some(mode) = row else { return .None }
     .Some(mode == 1i64)
 }
 
 // --- Graph delivery Merge repair authority --------------------------------
-
-/// Whether a table or view exists in the shared Host database.
-pub fn ma_table_exists(mut tx: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let rows = tx.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view') AND name=?1",
-        [bsqlite.OwnedVal.text(name)],
-    ) ?? fail .Unavailable
-    let count = ma_i64(rows, 0u64, 0u64) ?? fail .Unavailable
-    count > 0i64
-}
-
-pub fn ma_graph_operation_tx(mut tx: bsqlite.Database, operation_id: str) -> bool needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if !ma_table_exists(mut tx, "blood_multi_merge_repairs")? { return false }
-    let rows = tx.query_params(
-        "SELECT 1 FROM blood_multi_merge_repairs WHERE operation_id=?1 LIMIT 1",
-        [bsqlite.OwnedVal.text(operation_id)],
-    ) ?? fail .Unavailable
-    !rows.is_empty()
-}
 
 pub fn ma_graph_operation_path(path: str, operation_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
@@ -858,320 +543,64 @@ pub fn ma_graph_operation_path(path: str, operation_id: str) -> bool needs { std
     } catch { _ => false }
 }
 
-/// Rebuild the Graph delivery Merge authority from the saved multi-Project
-/// review and its frozen Project pins. Graph builds have no per-Project
-/// Mission worktrees: evidence is read from each registered checkout and the
-/// Mission ref created by the Blood integrator.
-pub fn ma_graph_merge_authority(
-    mut tx: bsqlite.Database,
-    mission: str,
-    review_id: str,
-) -> Option<MergeAuthorityCurrent> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if !ma_table_exists(mut tx, "blood_multi_reviews")? { return .None }
-    if !ma_table_exists(mut tx, "blood_multi_pins")? { return .None }
-    let rows = tx.query_params(
-        "SELECT r.build_id,b.revision,r.review_json,a.selection_json
-         FROM blood_multi_reviews r
-         JOIN blood_multi_builds b ON b.build_id=r.build_id
-         JOIN build_authorizations a ON a.build_id=b.build_id
-         JOIN mission_delivery_gate g ON g.mission_id=a.mission_id AND g.build_id=b.build_id
-         JOIN mission_approvals ma ON ma.mission_id=a.mission_id
-         WHERE ma.mission_id=?1 AND json_extract(r.review_json,'$.review_id')=?2
-           AND a.revision=g.approved_revision AND a.revision=g.spec_revision
-           AND a.state='ready' AND r.phase='in_review'",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.text(review_id.clone()),
-        ],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return .None }
-    let build_id = ma_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let spec_rev_raw = ma_i64(rows, 0u64, 1u64) ?? fail .Unavailable
-    if spec_rev_raw < 0 || spec_rev_raw > 4294967295i64 { fail .Unavailable }
-    let raw_review = ma_text(rows, 0u64, 2u64) ?? fail .Unavailable
-    let raw_leader = ma_text(rows, 0u64, 3u64) ?? fail .Unavailable
-    let review = std.json.decode<host_blood.missions.delivery.Review>(raw_review) ?? fail .Unavailable
-    if !(review.verdict is .Passed) { return .None }
-    if !ma_valid_uuid(build_id.clone())
-        || review.build_id != build_id
-        || review.review_id != review_id
-        || review.revision != spec_rev_raw.to_u64()
-        || review.projects.len() == 0u64
-        || review.projects.len() > 8u64
-    {
-        return .None
-    }
-    let projects: Vec<MergeReviewedProject> = []
-    let seen: Vec<str> = []
-    for pin in review.projects.view_of() {
-        let project_id = pin.project.project_id.clone()
-        if !ma_valid_uuid(project_id.clone()) || seen.contains(project_id.clone())
-            || !ma_branch(pin.project.target_branch.clone())
-            || pin.project.target_branch.starts_with("refs/heads/sakti/")
-            || !ma_oid(pin.project.base_commit.clone())
-            || !ma_oid(pin.mission_commit.clone())
-            || !ma_oid(pin.target_commit.clone())
-            || !ma_oid(pin.candidate.clone())
-        {
-            return .None
-        }
-        match pin.merged_commit.clone() {
-            .Some(commit) => if !ma_oid(commit) { return .None },
-            .None => (),
-        }
-        let merge_candidate: Option<str> = if pin.conflict {
-            .None
-        } else {
-            .Some(pin.candidate.clone())
-        }
-        if pin.conflict && pin.candidate != pin.mission_commit { return .None }
-        seen.push(project_id.clone())
-        projects.push(MergeReviewedProject {
-            project_id: project_id,
-            mission_commit: pin.mission_commit.clone(),
-            target_branch: pin.project.target_branch.clone(),
-            target_commit: pin.target_commit.clone(),
-            merged_commit: pin.merged_commit.clone(),
-            merge_candidate: merge_candidate,
-        })
-    }
-    let has_projects = ma_table_exists(mut tx, "projects")?
-    let p: bsqlite.RowSet = if has_projects {
-        tx.query_params(
-            "SELECT p.project_id,p.target_branch,p.base_commit,p.tip_commit,coalesce(pr.root_path,'')
-             FROM blood_multi_pins p LEFT JOIN projects pr ON pr.project_id=p.project_id
-             WHERE p.build_id=?1 ORDER BY p.ordinal",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        ) ?? fail .Unavailable
-    } else {
-        tx.query_params(
-            "SELECT p.project_id,p.target_branch,p.base_commit,p.tip_commit,''
-             FROM blood_multi_pins p WHERE p.build_id=?1 ORDER BY p.ordinal",
-            [bsqlite.OwnedVal.text(build_id.clone())],
-        ) ?? fail .Unavailable
-    }
-    if p.len() != projects.len() { return .None }
-    let members: Vec<MergeMember> = []
-    let mission_ref = "refs/heads/sakti/blood-missions/${build_id}"
-    for i in 0..p.len() {
-        let project = projects[i].clone()
-        let pid = ma_text(p, i, 0u64) ?? fail .Unavailable
-        let target_branch = ma_text(p, i, 1u64) ?? fail .Unavailable
-        let base_commit = ma_text(p, i, 2u64) ?? fail .Unavailable
-        let tip_commit = ma_text(p, i, 3u64) ?? fail .Unavailable
-        let root = ma_text(p, i, 4u64) ?? fail .Unavailable
-        if pid != project.project_id
-            || target_branch != project.target_branch
-            || base_commit != review.projects[i].project.base_commit
-            || tip_commit != project.mission_commit
-        {
-            return .None
-        }
-        members.push(MergeMember {
-            project: pid,
-            location: MergeLocation { root: root, common: "", root_id: "", common_id: "" },
-            base: base_commit,
-            branch: mission_ref.clone(),
-            tree: "",
-            directory: "",
-        })
-    }
-    let leader = std.json.decode<host_blood.agents.Selection>(raw_leader) ?? fail .Unavailable
-    let input = MergeReviewInput {
-        build: MergeAssessmentBuildKey {
-            mission_id: mission.clone(),
-            build_id: build_id.clone(),
-            spec_revision: spec_rev_raw.to_u32(),
-        },
-        review_id: review_id.clone(),
-        round: 1u32,
-        projects: projects,
-    }
-    let verdict = MergeReviewVerdict.Passed { summary: "Multi-Project Verify passed".clone() }
-    let version = ma_graph_authority_version(mut tx, build_id.clone())?
-    .Some(MergeAuthorityCurrent {
-        authority: MergeAuthority { input: input, verdict: verdict, members: members, leader: leader },
-        version: version,
-    })
-}
-
-priv fn ma_graph_authority_version(
-    mut tx: bsqlite.Database,
-    build_id: str,
-) -> i64 needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if !ma_table_exists(mut tx, "blood_multi_merge_repairs")? { return 0i64 }
-    let rows = tx.query_params(
-        "SELECT claimed_version,state FROM blood_multi_merge_repairs
-         WHERE build_id=?1 ORDER BY seq DESC LIMIT 1",
-        [bsqlite.OwnedVal.text(build_id)],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return 0i64 }
-    let claimed = ma_i64(rows, 0u64, 0u64) ?? fail .Unavailable
-    let state = ma_text(rows, 0u64, 1u64) ?? fail .Unavailable
-    if claimed == 9223372036854775807i64 { return claimed }
-    if state == "awaiting_approval" || state == "needs_attention" { claimed + 1i64 } else { claimed }
-}
-
-pub fn ma_graph_merge_receipts(
-    mut tx: bsqlite.Database,
-    authority: MergeAuthority,
-) -> Option<Vec<MergeReceipt>> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    if !ma_table_exists(mut tx, "blood_multi_merge_receipts")? {
-        let empty: Vec<MergeReceipt> = []
-        return .Some(empty)
-    }
-    let rows = tx.query_params(
-        "SELECT project_id,review_id,target_branch,mission_commit,merged_commit
-         FROM blood_multi_merge_receipts WHERE build_id=?1",
-        [bsqlite.OwnedVal.text(authority.input.build.build_id.clone())],
-    ) ?? fail .Unavailable
-    let receipts: Vec<MergeReceipt> = []
-    for i in 0..rows.len() {
-        let pid = ma_text(rows, i, 0u64) ?? fail .Unavailable
-        let original = ma_text(rows, i, 1u64) ?? fail .Unavailable
-        let target = ma_text(rows, i, 2u64) ?? fail .Unavailable
-        let reviewed = ma_text(rows, i, 3u64) ?? fail .Unavailable
-        let oid = ma_text(rows, i, 4u64) ?? fail .Unavailable
-        let project = match ma_project_by_id(authority.input.projects, pid.clone()) {
-            .Some(value) => value,
-            .None => return .None,
-        }
-        if project.target_branch != target
-            || project.mission_commit != reviewed
-            || !ma_oid(oid.clone()) {
-            return .None
-        }
-        if original != authority.input.review_id {
-            match project.merged_commit.clone() {
-                .Some(expected) => { if expected != oid { return .None } },
-                .None => return .None,
-            }
-        } else {
-            match project.merged_commit.clone() {
-                .Some(_) => return .None,
-                .None => (),
-            }
-        }
-        receipts.push(MergeReceipt { project_id: pid, merged_commit: oid })
-    }
-    for project in authority.input.projects.view_of() {
-        match project.merged_commit.clone() {
-            .Some(expected) => {
-                match ma_receipt_for(receipts, project.project_id.clone()) {
-                    .Some(actual) => { if actual != expected { return .None } },
-                    .None => return .None,
-                }
-            },
-            .None => (),
-        }
-    }
-    .Some(receipts)
-}
-
-priv fn ma_graph_merge_input(
-    mut tx: bsqlite.Database,
-    operation_id: str,
-    parked: bool,
-) -> Option<MergeAssessmentInput> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let parked_value = if parked { 1i64 } else { 0i64 }
-    let rows = tx.query_params(
-        "SELECT o.mission_id,o.review_id,o.authority,o.claimed_version,o.project_id,s.evidence_json
-         FROM blood_multi_merge_repairs o
-         JOIN blood_multi_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.project_id
-         WHERE o.operation_id=?1 AND ((?2=0 AND o.state='running' AND s.state='repairing')
-             OR (?2=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
-         AND o.seq=(SELECT max(newer.seq) FROM blood_multi_merge_repairs newer WHERE newer.build_id=o.build_id)",
-        [
-            bsqlite.OwnedVal.text(operation_id.clone()),
-            bsqlite.OwnedVal.Int(parked_value),
-        ],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return .None }
-    let mission = ma_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let review = ma_text(rows, 0u64, 1u64) ?? fail .Unavailable
-    let raw = ma_text(rows, 0u64, 2u64) ?? fail .Unavailable
-    let claimed = ma_i64(rows, 0u64, 3u64) ?? fail .Unavailable
-    let project = ma_text(rows, 0u64, 4u64) ?? fail .Unavailable
-    let evidence_raw = ma_text(rows, 0u64, 5u64) ?? fail .Unavailable
-    let current = merge_assessment_authority(mut tx, mission.clone(), review.clone(), !parked) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return .None,
-        MergeAssessmentError.InvalidEvidence => return .None,
-    }
-    let .Some(current) = current else { return .None }
-    let saved = std.json.decode<MergeAuthority>(raw.clone()) ?? fail .InvalidAuthority
-    if saved != current.authority
-        || !merge_assessment_version_current(current.version, claimed, parked) {
-        return .None
-    }
-    let evidence = std.json.decode<MergeConflict>(evidence_raw) ?? fail .InvalidEvidence
-    let receipts = merge_assessment_receipts(mut tx, current.authority.clone()) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return .None,
-        MergeAssessmentError.InvalidEvidence => return .None,
-    }
-    let .Some(done) = receipts else { return .None }
-    if ma_receipt_for(done.clone(), project.clone()).is_some() { return .None }
-    let operation_authority = ma_operation_authority(claimed, raw, done)
-    .Some(MergeAssessmentInput {
-        repair: MergeRepairRequest {
-            operation_id: operation_id.clone(),
-            input: current.authority.input,
-            project_id: project,
-            evidence: evidence,
-            leader: current.authority.leader,
-        },
-        authority: operation_authority,
-    })
-}
-
-priv fn ma_graph_merge_current(
-    mut tx: bsqlite.Database,
-    operation_id: str,
-    parked: bool,
-) -> bool needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let parked_value = if parked { 1i64 } else { 0i64 }
-    let rows = tx.query_params(
-        "SELECT o.mission_id,o.review_id,o.authority,o.claimed_version,o.project_id,s.evidence_json
-         FROM blood_multi_merge_repairs o
-         JOIN blood_multi_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.project_id
-         WHERE o.operation_id=?1 AND ((?2=0 AND o.state='running' AND s.state='repairing')
-             OR (?2=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
-         AND o.seq=(SELECT max(newer.seq) FROM blood_multi_merge_repairs newer WHERE newer.build_id=o.build_id)",
-        [
-            bsqlite.OwnedVal.text(operation_id),
-            bsqlite.OwnedVal.Int(parked_value),
-        ],
-    ) ?? fail .Unavailable
-    if rows.is_empty() { return false }
-    let mission = ma_text(rows, 0u64, 0u64) ?? fail .Unavailable
-    let review = ma_text(rows, 0u64, 1u64) ?? fail .Unavailable
-    let raw = ma_text(rows, 0u64, 2u64) ?? fail .Unavailable
-    let claimed = ma_i64(rows, 0u64, 3u64) ?? fail .Unavailable
-    let project = ma_text(rows, 0u64, 4u64) ?? fail .Unavailable
-    let evidence_raw = ma_text(rows, 0u64, 5u64) ?? fail .Unavailable
-    let current = merge_assessment_authority(mut tx, mission, review, !parked) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return false,
-        MergeAssessmentError.InvalidEvidence => return false,
-    }
-    let .Some(current) = current else { return false }
-    let saved = std.json.decode<MergeAuthority>(raw) ?? fail .Unavailable
-    if saved != current.authority
-        || !merge_assessment_version_current(current.version, claimed, parked) {
-        return false
-    }
-    let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
-    let receipts = merge_assessment_receipts(mut tx, current.authority.clone()) catch {
-        MergeAssessmentError.Unavailable => fail .Unavailable,
-        MergeAssessmentError.InvalidAuthority => return false,
-        MergeAssessmentError.InvalidEvidence => return false,
-    }
-    let .Some(done) = receipts else { return false }
-    ma_receipt_for(done, project).is_none()
-}
 
 // --- sql.Tx mirrors for migrated merge callers -----------------------------
+
+@derive(sql.Row)
+priv struct MaRawAuthorityRow {
+    pub authority: str,
+}
+
+@derive(sql.Row)
+priv struct MaApprovedBaseRow {
+    pub proposal_id: str,
+    pub revision: i64,
+    pub brief_json: str,
+    pub build_id: str,
+    pub build_revision: i64,
+    pub specification: str,
+    pub origin: str,
+    pub source_turn_id: Option<str>,
+    pub content: str,
+}
+
+@derive(sql.Row)
+priv struct MaApprovedMemberRow {
+    pub project_id: str,
+    pub project_json: str,
+    pub location: str,
+    pub base_commit: str,
+    pub base_branch: str,
+    pub path: Option<str>,
+    pub directory_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MaApprovedRefRow {
+    pub ordinal: i64,
+    pub reference_id: str,
+    pub metadata_json: str,
+    pub content: str,
+    pub sha256: str,
+}
+
+@derive(sql.Row)
+priv struct MaGraphApprovedMemberRow {
+    pub project_id: str,
+    pub project_json: str,
+    pub target_branch: str,
+    pub base_commit: str,
+    pub tip_commit: str,
+    pub root_path: str,
+}
+
+pub fn merge_assessment_authority_sql(tx: sql.Tx, mission: str, review_id: str, active: bool) -> Option<MergeAuthorityCurrent> needs { sql.Db } fails { MergeAssessmentError } { merge_assessment_authority(tx, mission, review_id, active)? }
+pub fn ma_graph_merge_authority_sql(tx: sql.Tx, mission: str, review_id: str) -> Option<MergeAuthorityCurrent> needs { sql.Db } fails { MergeAssessmentError } { ma_graph_merge_authority(tx, mission, review_id)? }
+pub fn merge_assessment_receipts_sql(tx: sql.Tx, authority: MergeAuthority) -> Option<Vec<MergeReceipt>> needs { sql.Db } fails { MergeAssessmentError } { merge_assessment_receipts(tx, authority)? }
+pub fn ma_graph_merge_receipts_sql(tx: sql.Tx, authority: MergeAuthority) -> Option<Vec<MergeReceipt>> needs { sql.Db } fails { MergeAssessmentError } { ma_graph_merge_receipts(tx, authority)? }
+pub fn merge_assessment_input_sql(tx: sql.Tx, operation_id: str, parked: bool) -> Option<MergeAssessmentInput> needs { sql.Db } fails { MergeAssessmentError } { merge_assessment_input(tx, operation_id, parked)? }
+pub fn ma_graph_operation_sql_tx(tx: sql.Tx, operation_id: str) -> bool needs { sql.Db } fails { MergeAssessmentError } { ma_graph_operation_tx(tx, operation_id)? }
+pub fn merge_assessment_current_sql(tx: sql.Tx, operation_id: str, parked: bool) -> bool needs { sql.Db } fails { MergeAssessmentError } { merge_assessment_current(tx, operation_id, parked)? }
 
 @derive(sql.Row)
 priv struct MaAuthorityRow {
@@ -1243,23 +672,23 @@ priv struct MaGraphVersionRow {
     pub state: str,
 }
 
-pub fn ma_table_exists_sql(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { MergeAssessmentError } {
+pub fn ma_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { MergeAssessmentError } {
     let count = tx.scalar<i64>(
         sql"SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view') AND name=${name.clone()}",
     ) catch { _ => fail .Unavailable }
     count > 0i64
 }
 
-pub fn ma_graph_operation_sql_tx(tx: sql.Tx, operation_id: str) -> bool needs { sql.Db } fails { MergeAssessmentError } {
-    if !ma_table_exists_sql(tx, "blood_multi_merge_repairs")? { return false }
+pub fn ma_graph_operation_tx(tx: sql.Tx, operation_id: str) -> bool needs { sql.Db } fails { MergeAssessmentError } {
+    if !ma_table_exists(tx, "blood_multi_merge_repairs")? { return false }
     let found = tx.scalar_opt<i64>(
         sql"SELECT 1 FROM blood_multi_merge_repairs WHERE operation_id=${operation_id.clone()} LIMIT 1",
     ) catch { _ => fail .Unavailable }
     found is .Some(_)
 }
 
-priv fn ma_graph_authority_version_sql(tx: sql.Tx, build_id: str) -> i64 needs { sql.Db } fails { MergeAssessmentError } {
-    if !ma_table_exists_sql(tx, "blood_multi_merge_repairs")? { return 0i64 }
+priv fn ma_graph_authority_version(tx: sql.Tx, build_id: str) -> i64 needs { sql.Db } fails { MergeAssessmentError } {
+    if !ma_table_exists(tx, "blood_multi_merge_repairs")? { return 0i64 }
     let row = tx.query_opt<MaGraphVersionRow>(
         sql"SELECT claimed_version AS claimed_version, state AS state FROM blood_multi_merge_repairs
             WHERE build_id=${build_id.clone()} ORDER BY seq DESC LIMIT 1",
@@ -1273,13 +702,13 @@ priv fn ma_graph_authority_version_sql(tx: sql.Tx, build_id: str) -> i64 needs {
     }
 }
 
-pub fn ma_graph_merge_authority_sql(
+pub fn ma_graph_merge_authority(
     tx: sql.Tx,
     mission: str,
     review_id: str,
 ) -> Option<MergeAuthorityCurrent> needs { sql.Db } fails { MergeAssessmentError } {
-    if !ma_table_exists_sql(tx, "blood_multi_reviews")? { return .None }
-    if !ma_table_exists_sql(tx, "blood_multi_pins")? { return .None }
+    if !ma_table_exists(tx, "blood_multi_reviews")? { return .None }
+    if !ma_table_exists(tx, "blood_multi_pins")? { return .None }
     let row = tx.query_opt<MaGraphAuthRow>(
         sql"SELECT r.build_id AS build_id,b.revision AS revision,r.review_json AS review_json,a.selection_json AS selection_json
             FROM blood_multi_reviews r
@@ -1340,7 +769,7 @@ pub fn ma_graph_merge_authority_sql(
             merge_candidate: merge_candidate,
         })
     }
-    let has_projects = ma_table_exists_sql(tx, "projects")?
+    let has_projects = ma_table_exists(tx, "projects")?
     let p: Vec<MaGraphPinRow> = if has_projects {
         tx.query_as<MaGraphPinRow>(
             sql"SELECT p.project_id AS project_id,p.target_branch AS target_branch,p.base_commit AS base_commit,
@@ -1394,25 +823,25 @@ pub fn ma_graph_merge_authority_sql(
         projects: projects,
     }
     let verdict = MergeReviewVerdict.Passed { summary: "Multi-Project Verify passed".clone() }
-    let version = ma_graph_authority_version_sql(tx, build_id.clone())?
+    let version = ma_graph_authority_version(tx, build_id.clone())?
     .Some(MergeAuthorityCurrent {
         authority: MergeAuthority { input: input, verdict: verdict, members: members, leader: leader },
         version: version,
     })
 }
 
-pub fn merge_assessment_authority_sql(
+pub fn merge_assessment_authority(
     tx: sql.Tx,
     mission: str,
     review_id: str,
     active: bool,
 ) -> Option<MergeAuthorityCurrent> needs { sql.Db } fails { MergeAssessmentError } {
     let blocker = if active { sql.text("merge_active") } else { sql.Val.Null }
-    let legacy_ready = ma_table_exists_sql(tx, "lifecycle_state")?
-        && ma_table_exists_sql(tx, "lifecycle_reviews")?
-        && ma_table_exists_sql(tx, "build_members")?
+    let legacy_ready = ma_table_exists(tx, "lifecycle_state")?
+        && ma_table_exists(tx, "lifecycle_reviews")?
+        && ma_table_exists(tx, "build_members")?
     if !legacy_ready {
-        return ma_graph_merge_authority_sql(tx, mission, review_id)?
+        return ma_graph_merge_authority(tx, mission, review_id)?
     }
     let row = tx.query_opt<MaAuthorityRow>(
         sql"SELECT b.build_id AS build_id,b.revision AS revision,s.round AS round,s.version AS version,
@@ -1426,7 +855,7 @@ pub fn merge_assessment_authority_sql(
               AND s.resume_required=0 AND s.blocker IS ${blocker} AND r.verdict_json IS NOT NULL",
     ) catch { _ => fail .Unavailable }
     let .Some(row) = row else {
-        return ma_graph_merge_authority_sql(tx, mission, review_id)?
+        return ma_graph_merge_authority(tx, mission, review_id)?
     }
     let build_id = row.build_id.clone()
     let spec_rev_raw = row.revision
@@ -1493,11 +922,11 @@ pub fn merge_assessment_authority_sql(
     })
 }
 
-pub fn ma_graph_merge_receipts_sql(
+pub fn ma_graph_merge_receipts(
     tx: sql.Tx,
     authority: MergeAuthority,
 ) -> Option<Vec<MergeReceipt>> needs { sql.Db } fails { MergeAssessmentError } {
-    if !ma_table_exists_sql(tx, "blood_multi_merge_receipts")? {
+    if !ma_table_exists(tx, "blood_multi_merge_receipts")? {
         let empty: Vec<MergeReceipt> = []
         return .Some(empty)
     }
@@ -1547,14 +976,14 @@ pub fn ma_graph_merge_receipts_sql(
     .Some(receipts)
 }
 
-pub fn merge_assessment_receipts_sql(
+pub fn merge_assessment_receipts(
     tx: sql.Tx,
     authority: MergeAuthority,
 ) -> Option<Vec<MergeReceipt>> needs { sql.Db } fails { MergeAssessmentError } {
     if authority.members.len() > 0u64
         && authority.members[0].branch.starts_with("refs/heads/sakti/blood-missions/")
     {
-        return ma_graph_merge_receipts_sql(tx, authority)?
+        return ma_graph_merge_receipts(tx, authority)?
     }
     let rows = tx.query_as<MaReceiptRow>(
         sql"SELECT project_id AS project_id,review_id AS review_id,target_branch AS target_branch,
@@ -1602,7 +1031,7 @@ pub fn merge_assessment_receipts_sql(
     .Some(receipts)
 }
 
-priv fn ma_graph_merge_input_sql(
+priv fn ma_graph_merge_input(
     tx: sql.Tx,
     operation_id: str,
     parked: bool,
@@ -1624,7 +1053,7 @@ priv fn ma_graph_merge_input_sql(
     let claimed = row.claimed_version
     let project = row.repair_project.clone()
     let evidence_raw = row.evidence_json.clone()
-    let current = merge_assessment_authority_sql(tx, mission.clone(), review.clone(), !parked) catch {
+    let current = merge_assessment_authority(tx, mission.clone(), review.clone(), !parked) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return .None,
         MergeAssessmentError.InvalidEvidence => return .None,
@@ -1636,7 +1065,7 @@ priv fn ma_graph_merge_input_sql(
         return .None
     }
     let evidence = std.json.decode<MergeConflict>(evidence_raw) ?? fail .InvalidEvidence
-    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+    let receipts = merge_assessment_receipts(tx, current.authority.clone()) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return .None,
         MergeAssessmentError.InvalidEvidence => return .None,
@@ -1656,13 +1085,13 @@ priv fn ma_graph_merge_input_sql(
     })
 }
 
-pub fn merge_assessment_input_sql(
+pub fn merge_assessment_input(
     tx: sql.Tx,
     operation_id: str,
     parked: bool,
 ) -> Option<MergeAssessmentInput> needs { sql.Db } fails { MergeAssessmentError } {
-    if ma_graph_operation_sql_tx(tx, operation_id.clone())? {
-        return ma_graph_merge_input_sql(tx, operation_id, parked)?
+    if ma_graph_operation_tx(tx, operation_id.clone())? {
+        return ma_graph_merge_input(tx, operation_id, parked)?
     }
     let parked_value = if parked { 1i64 } else { 0i64 }
     let row = tx.query_opt<MaInputRow>(
@@ -1680,7 +1109,7 @@ pub fn merge_assessment_input_sql(
     let claimed = row.claimed_version
     let project = row.repair_project.clone()
     let evidence_raw = row.evidence_json.clone()
-    let current = merge_assessment_authority_sql(tx, mission.clone(), review.clone(), !parked) catch {
+    let current = merge_assessment_authority(tx, mission.clone(), review.clone(), !parked) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return .None,
         MergeAssessmentError.InvalidEvidence => return .None,
@@ -1692,7 +1121,7 @@ pub fn merge_assessment_input_sql(
         return .None
     }
     let evidence = std.json.decode<MergeConflict>(evidence_raw) ?? fail .InvalidEvidence
-    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+    let receipts = merge_assessment_receipts(tx, current.authority.clone()) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return .None,
         MergeAssessmentError.InvalidEvidence => return .None,
@@ -1712,7 +1141,7 @@ pub fn merge_assessment_input_sql(
     })
 }
 
-priv fn ma_graph_merge_current_sql(
+priv fn ma_graph_merge_current(
     tx: sql.Tx,
     operation_id: str,
     parked: bool,
@@ -1734,7 +1163,7 @@ priv fn ma_graph_merge_current_sql(
     let claimed = row.claimed_version
     let project = row.repair_project.clone()
     let evidence_raw = row.evidence_json.clone()
-    let current = merge_assessment_authority_sql(tx, mission, review, !parked) catch {
+    let current = merge_assessment_authority(tx, mission, review, !parked) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return false,
         MergeAssessmentError.InvalidEvidence => return false,
@@ -1746,7 +1175,7 @@ priv fn ma_graph_merge_current_sql(
         return false
     }
     let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
-    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+    let receipts = merge_assessment_receipts(tx, current.authority.clone()) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return false,
         MergeAssessmentError.InvalidEvidence => return false,
@@ -1755,13 +1184,13 @@ priv fn ma_graph_merge_current_sql(
     ma_receipt_for(done, project).is_none()
 }
 
-pub fn merge_assessment_current_sql(
+pub fn merge_assessment_current(
     tx: sql.Tx,
     operation_id: str,
     parked: bool,
 ) -> bool needs { sql.Db } fails { MergeAssessmentError } {
-    if ma_graph_operation_sql_tx(tx, operation_id.clone())? {
-        return ma_graph_merge_current_sql(tx, operation_id, parked)?
+    if ma_graph_operation_tx(tx, operation_id.clone())? {
+        return ma_graph_merge_current(tx, operation_id, parked)?
     }
     let parked_value = if parked { 1i64 } else { 0i64 }
     let row = tx.query_opt<MaInputRow>(
@@ -1779,7 +1208,7 @@ pub fn merge_assessment_current_sql(
     let claimed = row.claimed_version
     let project = row.repair_project.clone()
     let evidence_raw = row.evidence_json.clone()
-    let current = merge_assessment_authority_sql(tx, mission, review, !parked) catch {
+    let current = merge_assessment_authority(tx, mission, review, !parked) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return false,
         MergeAssessmentError.InvalidEvidence => return false,
@@ -1791,7 +1220,7 @@ pub fn merge_assessment_current_sql(
         return false
     }
     let _ = std.json.decode<MergeConflict>(evidence_raw) ?? fail .Unavailable
-    let receipts = merge_assessment_receipts_sql(tx, current.authority.clone()) catch {
+    let receipts = merge_assessment_receipts(tx, current.authority.clone()) catch {
         MergeAssessmentError.Unavailable => fail .Unavailable,
         MergeAssessmentError.InvalidAuthority => return false,
         MergeAssessmentError.InvalidEvidence => return false,
@@ -1803,97 +1232,94 @@ pub fn merge_assessment_current_sql(
 /// Fingerprint the Graph Build, approved Specification, Project pins and saved
 /// references for the sealed Merge assessment assignment.
 pub fn ma_graph_approved_inputs(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission: str,
     build_id: str,
-) -> Option<str> needs { std.sys.Fs } fails { MergeAssessmentError } {
-    let base = tx.query_params(
-        "SELECT a.proposal_id,a.revision,a.brief_json,b.build_id,b.revision,b.specification,
-                r.origin,r.source_turn_id,r.content
-         FROM mission_approvals a JOIN mission_delivery_gate g USING(mission_id)
-         JOIN build_authorizations b ON b.mission_id=a.mission_id AND b.build_id=g.build_id
-         JOIN specify_approvals p ON p.mission_id=a.mission_id AND p.revision=b.revision
-         JOIN specify_revisions r ON r.mission_id=p.mission_id AND r.revision=p.revision
-         WHERE a.mission_id=?1 AND b.build_id=?2 AND b.revision=g.spec_revision
-           AND b.revision=g.approved_revision AND b.state='ready'",
-        [
-            bsqlite.OwnedVal.text(mission.clone()),
-            bsqlite.OwnedVal.text(build_id.clone()),
-        ],
-    ) ?? fail .Unavailable
-    if base.is_empty() { return .None }
-    let proposal_id = ma_text(base, 0u64, 0u64) ?? fail .Unavailable
-    let proposal_rev_raw = ma_i64(base, 0u64, 1u64) ?? fail .Unavailable
-    if proposal_rev_raw < 0 || proposal_rev_raw > 4294967295i64 { fail .Unavailable }
-    let brief_json = ma_text(base, 0u64, 2u64) ?? fail .Unavailable
-    let build = ma_text(base, 0u64, 3u64) ?? fail .Unavailable
-    let build_rev_raw = ma_i64(base, 0u64, 4u64) ?? fail .Unavailable
-    if build_rev_raw < 0 || build_rev_raw > 4294967295i64 { fail .Unavailable }
-    let specification = ma_text(base, 0u64, 5u64) ?? fail .Unavailable
-    let origin = ma_text(base, 0u64, 6u64) ?? fail .Unavailable
-    let source_turn = ma_optional_text(base, 0u64, 7u64)
-    let content = ma_text(base, 0u64, 8u64) ?? fail .Unavailable
+) -> Option<str> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let base_row = tx.query_opt<MaApprovedBaseRow>(
+        sql"SELECT a.proposal_id AS proposal_id,a.revision AS revision,a.brief_json AS brief_json,
+                   b.build_id AS build_id,b.revision AS build_revision,b.specification AS specification,
+                   r.origin AS origin,r.source_turn_id AS source_turn_id,r.content AS content
+            FROM mission_approvals a JOIN mission_delivery_gate g USING(mission_id)
+            JOIN build_authorizations b ON b.mission_id=a.mission_id AND b.build_id=g.build_id
+            JOIN specify_approvals p ON p.mission_id=a.mission_id AND p.revision=b.revision
+            JOIN specify_revisions r ON r.mission_id=p.mission_id AND r.revision=p.revision
+            WHERE a.mission_id=${mission.clone()} AND b.build_id=${build_id.clone()}
+              AND b.revision=g.spec_revision AND b.revision=g.approved_revision AND b.state='ready'",
+    ) catch { _ => fail .Unavailable }
+    let .Some(base) = base_row else { return .None }
+    let proposal_id = base.proposal_id.clone()
+    let proposal_rev_raw = base.revision
+    if proposal_rev_raw < 0i64 || proposal_rev_raw > 4294967295i64 { fail .Unavailable }
+    let brief_json = base.brief_json.clone()
+    let build = base.build_id.clone()
+    let build_rev_raw = base.build_revision
+    if build_rev_raw < 0i64 || build_rev_raw > 4294967295i64 { fail .Unavailable }
+    let specification = base.specification.clone()
+    let origin = base.origin.clone()
+    let source_turn = base.source_turn_id.clone()
+    let content = base.content.clone()
     let source_json = match source_turn {
         .Some(value) => ma_q(value),
         .None => "null",
     }
     let b = "[${ma_q(proposal_id)},${proposal_rev_raw},${ma_q(brief_json)},${ma_q(build)},${build_rev_raw},${ma_q(specification)},${ma_q(origin)},${source_json},${ma_q(content)}]"
 
-    let has_projects = ma_table_exists(mut tx, "projects")?
-    let member_rows: bsqlite.RowSet = if has_projects {
-        tx.query_params(
-            "SELECT m.project_id,m.project_json,p.target_branch,p.base_commit,p.tip_commit,coalesce(pr.root_path,'')
-             FROM mission_members m
-             JOIN blood_multi_pins p ON p.project_id=m.project_id AND p.build_id=?2
-             LEFT JOIN projects pr ON pr.project_id=m.project_id
-             WHERE m.mission_id=?1 ORDER BY m.ordinal",
-            [bsqlite.OwnedVal.text(mission.clone()), bsqlite.OwnedVal.text(build.clone())],
-        ) ?? fail .Unavailable
+    let has_projects = ma_table_exists(tx, "projects")?
+    let member_rows: Vec<MaGraphApprovedMemberRow> = if has_projects {
+        tx.query_as<MaGraphApprovedMemberRow>(
+            sql"SELECT m.project_id AS project_id,m.project_json AS project_json,p.target_branch AS target_branch,
+                       p.base_commit AS base_commit,p.tip_commit AS tip_commit,coalesce(pr.root_path,'') AS root_path
+                FROM mission_members m
+                JOIN blood_multi_pins p ON p.project_id=m.project_id AND p.build_id=${build.clone()}
+                LEFT JOIN projects pr ON pr.project_id=m.project_id
+                WHERE m.mission_id=${mission.clone()} ORDER BY m.ordinal",
+        ) catch { _ => fail .Unavailable }
     } else {
-        tx.query_params(
-            "SELECT m.project_id,m.project_json,p.target_branch,p.base_commit,p.tip_commit,''
-             FROM mission_members m
-             JOIN blood_multi_pins p ON p.project_id=m.project_id AND p.build_id=?2
-             WHERE m.mission_id=?1 ORDER BY m.ordinal",
-            [bsqlite.OwnedVal.text(mission.clone()), bsqlite.OwnedVal.text(build.clone())],
-        ) ?? fail .Unavailable
+        tx.query_as<MaGraphApprovedMemberRow>(
+            sql"SELECT m.project_id AS project_id,m.project_json AS project_json,p.target_branch AS target_branch,
+                       p.base_commit AS base_commit,p.tip_commit AS tip_commit,'' AS root_path
+                FROM mission_members m
+                JOIN blood_multi_pins p ON p.project_id=m.project_id AND p.build_id=${build.clone()}
+                WHERE m.mission_id=${mission.clone()} ORDER BY m.ordinal",
+        ) catch { _ => fail .Unavailable }
     }
-    let expected_rows = tx.query_params(
-        "SELECT COUNT(*) FROM mission_members WHERE mission_id=?1",
-        [bsqlite.OwnedVal.text(mission.clone())],
-    ) ?? fail .Unavailable
-    let expected = ma_i64(expected_rows, 0u64, 0u64) ?? fail .Unavailable
-    if expected < 0 { fail .Unavailable }
+    let expected = tx.scalar<i64>(
+        sql"SELECT COUNT(*) FROM mission_members WHERE mission_id=${mission.clone()}",
+    ) catch { _ => fail .Unavailable }
+    if expected < 0i64 { fail .Unavailable }
     if member_rows.len().to_i64() != expected { return .None }
     let members = "["
     for i in 0..member_rows.len() {
-        let a = ma_text(member_rows, i, 0u64) ?? fail .Unavailable
-        let b0 = ma_text(member_rows, i, 1u64) ?? fail .Unavailable
-        let c = ma_text(member_rows, i, 2u64) ?? fail .Unavailable
-        let d = ma_text(member_rows, i, 3u64) ?? fail .Unavailable
-        let e = ma_text(member_rows, i, 4u64) ?? fail .Unavailable
-        let f = ma_text(member_rows, i, 5u64) ?? fail .Unavailable
+        let row = member_rows[i]
+        let a = row.project_id.clone()
+        let b0 = row.project_json.clone()
+        let c = row.target_branch.clone()
+        let d = row.base_commit.clone()
+        let e = row.tip_commit.clone()
+        let f = row.root_path.clone()
         if i > 0u64 { members.push(",") }
         members.push("[${ma_q(a)},${ma_q(b0)},${ma_q(c)},${ma_q(d)},${ma_q(e)},${ma_q(f)}]")
     }
     members.push("]")
 
-    let ref_rows = tx.query_params(
-        "SELECT r.ordinal,r.reference_id,r.metadata_json,r.content,r.sha256
-         FROM specify_revision_references r JOIN build_authorizations b ON b.mission_id=r.mission_id AND b.revision=r.revision
-         WHERE b.build_id=?1 ORDER BY r.ordinal",
-        [bsqlite.OwnedVal.text(build.clone())],
-    ) ?? fail .Unavailable
+    let ref_rows = tx.query_as<MaApprovedRefRow>(
+        sql"SELECT r.ordinal AS ordinal,r.reference_id AS reference_id,
+                   r.metadata_json AS metadata_json,r.content AS content,r.sha256 AS sha256
+            FROM specify_revision_references r JOIN build_authorizations b ON b.mission_id=r.mission_id AND b.revision=r.revision
+            WHERE b.build_id=${build.clone()} ORDER BY r.ordinal",
+    ) catch { _ => fail .Unavailable }
     let refs = "["
     let index: u64 = 0
     for i in 0..ref_rows.len() {
-        let ordinal = ma_i64(ref_rows, i, 0u64) ?? fail .Unavailable
-        if ordinal < 0 { fail .Unavailable }
+        let row = ref_rows[i]
+        let ordinal = row.ordinal
+        if ordinal < 0i64 { fail .Unavailable }
         if ordinal.to_u64() != index { return .None }
-        let reference_id = ma_text(ref_rows, i, 1u64) ?? fail .Unavailable
-        let metadata_json = ma_text(ref_rows, i, 2u64) ?? fail .Unavailable
-        let ref_content = ma_text(ref_rows, i, 3u64) ?? fail .Unavailable
-        let sha = ma_text(ref_rows, i, 4u64) ?? fail .Unavailable
+        let reference_id = row.reference_id.clone()
+        let metadata_json = row.metadata_json.clone()
+        let ref_content = row.content.clone()
+        let sha = row.sha256.clone()
         let computed = ma_sha256_text(ref_content)
         if sha != computed { return .None }
         if i > 0u64 { refs.push(",") }
@@ -1910,28 +1336,31 @@ priv fn ma_graph_merge_pins(
     root: str,
     operation_id: str,
     parked: bool,
-) -> bool needs { std.sys.Fs, MergeAssessmentEvidence } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, MergeAssessmentEvidence } {
     let _ = root
-    let db = bsqlite.Database.open(path) ?? return false
-    defer bsqlite.Database.close(move db)
-    let snapshot = db.transaction(|mut tx: bsqlite.Database| -> Option<MergePinSnapshot> {
-        let current = merge_assessment_current(mut tx, operation_id.clone(), parked) catch {
-            _ => return .None,
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let snapshot = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<MergePinSnapshot> {
+                let current = merge_assessment_current(tx, operation_id.clone(), parked) catch {
+                    _ => return .None,
+                }
+                if !current { return .None }
+                let raw_row = tx.query_opt<MaRawAuthorityRow>(
+                    sql"SELECT authority AS authority FROM blood_multi_merge_repairs
+                        WHERE operation_id=${operation_id.clone()}",
+                ) catch { _ => return .None }
+                let .Some(raw_row) = raw_row else { return .None }
+                let raw = raw_row.authority.clone()
+                let authority = std.json.decode<MergeAuthority>(raw) ?? return .None
+                let receipts = merge_assessment_receipts(tx, authority.clone()) catch {
+                    _ => return .None,
+                }
+                let .Some(done) = receipts else { return .None }
+                .Some(MergePinSnapshot { authority: authority, receipts: done })
+            })?
         }
-        if !current { return .None }
-        let rows = tx.query_params(
-            "SELECT authority FROM blood_multi_merge_repairs WHERE operation_id=?1",
-            [bsqlite.OwnedVal.text(operation_id.clone())],
-        ) ?? return .None
-        if rows.is_empty() { return .None }
-        let raw = ma_text(rows, 0u64, 0u64) ?? return .None
-        let authority = std.json.decode<MergeAuthority>(raw) ?? return .None
-        let receipts = merge_assessment_receipts(mut tx, authority.clone()) catch {
-            _ => return .None,
-        }
-        let .Some(done) = receipts else { return .None }
-        .Some(MergePinSnapshot { authority: authority, receipts: done })
-    }) ?? return false
+    } catch { _ => return false }
     let .Some(value) = snapshot else { return false }
     if value.authority.members.len() != value.authority.input.projects.len() { return false }
     for i in 0..value.authority.members.len() {
@@ -2092,23 +1521,6 @@ priv fn ma_operation_authority(claimed: i64, raw: str, receipts: Vec<MergeReceip
     }
     map.push("}")
     "[${claimed},${ma_q(raw)},${map}]"
-}
-
-priv fn ma_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
-    }
-}
-
-priv fn ma_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    ma_text(rows, ordinal, column)
-}
-
-priv fn ma_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    cell.as_i64()
 }
 
 priv fn ma_q(value: str) -> str {

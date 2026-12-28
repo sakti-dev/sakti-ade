@@ -56,7 +56,7 @@ pub struct AssessmentBinding {
 /// The owning service rechecks the same approved assignment inside the
 /// writer transaction before any receipt can be stored.
 pub service AssessmentSubmissionOwner {
-    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError }
+    fn current(tx: sql.Tx, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError }
 }
 
 @derive(Copy, Eq)
@@ -81,8 +81,9 @@ AND EXISTS (
 pub fn submit_assessment_result(
     path: str, binding: AssessmentBinding, call: ToolCall,
 ) -> () needs {
-    std.sys.Fs, std.sys.Clock, Cancellation, AssessmentSubmissionOwner,
+    std.sys.Fs, std.sys.Clock, sql.Db, Cancellation, AssessmentSubmissionOwner,
 } fails { AssessmentSubmissionError } {
+    let _ = path
     if call.name != binding.kind.tool_name() {
         fail .Invalid
     }
@@ -98,24 +99,24 @@ pub fn submit_assessment_result(
     if !valid {
         fail .Invalid
     }
-    let db = bsqlite.Database.open_rw(path) ?? fail .Unavailable
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
         if Cancellation.requested(scope) { fail AssessmentSubmissionError.Cancelled }
-        if !AssessmentSubmissionOwner.current(mut tx, binding.clone())? {
+        if !AssessmentSubmissionOwner.current(tx, binding.clone())? {
             fail AssessmentSubmissionError.Stale
         }
-        let updated = tx.exec_params(ASSESSMENT_SUBMIT_SQL, [
-            bsqlite.OwnedVal.text(call.args_json.clone()),
-            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-            bsqlite.OwnedVal.text(binding.session_id.clone()),
-            bsqlite.OwnedVal.text(binding.parent_id.clone()),
-            bsqlite.OwnedVal.text(binding.mission_id.clone()),
-            bsqlite.OwnedVal.text(assessment_kind_key(binding.kind)),
-            bsqlite.OwnedVal.text(binding.seal.clone()),
-            bsqlite.OwnedVal.text(binding.selection_json.clone()),
-        ]) ?? fail AssessmentSubmissionError.Unavailable
+        let updated = tx.exec(
+            sql"UPDATE assessment_attempts
+                SET submission=${call.args_json.clone()}
+                WHERE id=${binding.attempt_id.clone()} AND session=${binding.session_id.clone()}
+                  AND state='running' AND submission IS NULL
+                AND EXISTS (
+                    SELECT 1 FROM assessment_sessions
+                    WHERE id=${binding.session_id.clone()} AND active=${binding.attempt_id.clone()}
+                      AND parent=${binding.parent_id.clone()} AND mission=${binding.mission_id.clone()}
+                      AND kind=${assessment_kind_key(binding.kind)}
+                      AND seal=${binding.seal.clone()} AND selection=${binding.selection_json.clone()}
+                )",
+        ) catch { _ => fail AssessmentSubmissionError.Unavailable }
         if updated != 1i64 { fail AssessmentSubmissionError.Stale }
     }) catch {
         AssessmentSubmissionError.Invalid => fail .Invalid,
@@ -129,7 +130,7 @@ pub fn submit_assessment_result(
 pub layer AssessmentResultDispatcher(
     path: str, binding: AssessmentBinding,
 ): ToolDispatcher needs {
-    std.sys.Fs, std.sys.Clock, Cancellation, AssessmentSubmissionOwner,
+    std.sys.Fs, std.sys.Clock, sql.Db, Cancellation, AssessmentSubmissionOwner,
 } {
     fn invoke(scope: RunScope, call: ToolCall) -> ToolReply {
         if scope.mission_id != binding.session_id || scope.attempt_id != binding.attempt_id {

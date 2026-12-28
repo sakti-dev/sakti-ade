@@ -45,7 +45,7 @@ pub enum AssessmentSettlementError {
 /// the successor advisory with the publication.
 pub service AssessmentOwnerPublisher {
     fn publish(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         binding: AssessmentBinding,
         result_json: str,
     ) -> bool fails { AssessmentSettlementError }
@@ -106,13 +106,20 @@ priv fn settlement_state_key(state: AssessmentSettlement) -> str {
 /// transaction. Completion requires the provider's verified result text to
 /// equal the stored submission exactly. A completed successor inserts its
 /// advisory and calls the owning service publication in that same transaction.
+@derive(sql.Row)
+priv struct SettlementAttemptRow {
+    pub successor: i64,
+    pub submission: Option<str>,
+}
+
 pub fn settle_assessment_attempt(
     path: str,
     binding: AssessmentBinding,
     outcome: AssessmentProviderOutcome,
 ) -> AssessmentSettlementReceipt needs {
-    std.sys.Fs, Cancellation, AssessmentSubmissionOwner, AssessmentOwnerPublisher,
+    sql.Db, Cancellation, AssessmentSubmissionOwner, AssessmentOwnerPublisher,
 } fails { AssessmentSettlementError } {
+    let _ = path
     let scope = RunScope {
         mission_id: binding.session_id.clone(),
         attempt_id: binding.attempt_id.clone(),
@@ -122,37 +129,24 @@ pub fn settle_assessment_attempt(
         .Failed => (false, .None, .None),
         .PreOfferStopped { witness_json } => (false, .None, .Some(witness_json.clone())),
     }
-    let db = bsqlite.Database.open_rw(path) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> AssessmentSettlementReceipt {
-        let rows = tx.query_params(SETTLEMENT_ATTEMPT_SQL, [
-            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-            bsqlite.OwnedVal.text(binding.session_id.clone()),
-            bsqlite.OwnedVal.text(binding.parent_id.clone()),
-            bsqlite.OwnedVal.text(binding.mission_id.clone()),
-            bsqlite.OwnedVal.text(settlement_kind_key(binding.kind)),
-            bsqlite.OwnedVal.text(binding.seal.clone()),
-            bsqlite.OwnedVal.text(binding.selection_json.clone()),
-        ]) catch { _ => fail AssessmentSettlementError.Unavailable }
-        if rows.is_empty() {
+    sql.tx_write(|mut tx: sql.Tx| -> AssessmentSettlementReceipt {
+        let row = tx.query_opt<SettlementAttemptRow>(
+            sql"SELECT a.previous IS NOT NULL AS successor, a.submission AS submission
+                FROM assessment_attempts a
+                JOIN assessment_sessions s ON s.id=a.session
+                WHERE a.id=${binding.attempt_id.clone()} AND a.session=${binding.session_id.clone()}
+                  AND a.state='running'
+                  AND s.active=${binding.attempt_id.clone()} AND s.parent=${binding.parent_id.clone()}
+                  AND s.mission=${binding.mission_id.clone()}
+                  AND s.kind=${settlement_kind_key(binding.kind)}
+                  AND s.seal=${binding.seal.clone()} AND s.selection=${binding.selection_json.clone()}",
+        ) catch { _ => fail AssessmentSettlementError.Unavailable }
+        let .Some(row) = row else {
             fail AssessmentSettlementError.Stale
         }
-        let .Some(successor_cell) = rows.cell(0u64, 0u64) else {
-            fail AssessmentSettlementError.Unavailable
-        }
-        let successor = match successor_cell.as_i64() {
-            .Some(value) => value == 1i64,
-            .None => fail AssessmentSettlementError.Unavailable,
-        }
-        let .Some(submission_cell) = rows.cell(0u64, 1u64) else {
-            fail AssessmentSettlementError.Unavailable
-        }
-        let stored_submission: Option<str> = match submission_cell.as_str() {
-            .Some(value) => .Some(value.clone()),
-            .None => .None,
-        }
-        let owner_current = AssessmentSubmissionOwner.current(mut tx, binding.clone()) catch {
+        let successor = row.successor == 1i64
+        let stored_submission = row.submission.clone()
+        let owner_current = AssessmentSubmissionOwner.current(tx, binding.clone()) catch {
             _ => fail AssessmentSettlementError.Unavailable,
         }
         let stopped = Cancellation.requested(scope.clone())
@@ -167,7 +161,7 @@ pub fn settle_assessment_attempt(
             }
         let replay_safe = authorized && witness.is_some()
             && stored_submission.is_none()
-            && (assessment_attempt_no_effects_in(mut tx, binding.attempt_id.clone()) catch {
+            && (assessment_attempt_no_effects_in(tx, binding.attempt_id.clone()) catch {
                 _ => fail AssessmentSettlementError.Unavailable,
             })
         let state = assessment_terminal_state(stopped, completed, authorized, replay_safe)
@@ -176,16 +170,15 @@ pub fn settle_assessment_attempt(
             let .Some(result) = stored_submission.clone() else {
                 fail AssessmentSettlementError.Invalid
             }
-            let inserted = tx.exec_params(SETTLEMENT_ADVISORY_SQL, [
-                bsqlite.OwnedVal.text(binding.parent_id.clone()),
-                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-                bsqlite.OwnedVal.text(result),
-            ]) catch { _ => fail AssessmentSettlementError.Unavailable }
+            let inserted = tx.exec(
+                sql"INSERT INTO assessment_advisories(parent,attempt,result)
+                    VALUES(${binding.parent_id.clone()},${binding.attempt_id.clone()},${result.clone()})",
+            ) catch { _ => fail AssessmentSettlementError.Unavailable }
             if inserted != 1i64 {
                 fail AssessmentSettlementError.Unavailable
             }
             let published = AssessmentOwnerPublisher.publish(
-                mut tx, binding.clone(), result,
+                tx, binding.clone(), result,
             ) catch { _ => fail AssessmentSettlementError.Unavailable }
             if !published {
                 fail AssessmentSettlementError.Unavailable
@@ -194,17 +187,21 @@ pub fn settle_assessment_attempt(
         }
         let witness_value = match state {
             .Interrupted => match witness.clone() {
-                .Some(value) => bsqlite.OwnedVal.text(value),
-                .None => bsqlite.OwnedVal.Null,
+                .Some(value) => sql.text(value),
+                .None => sql.Val.Null,
             },
-            _ => bsqlite.OwnedVal.Null,
+            _ => sql.Val.Null,
         }
-        let updated = tx.exec_params(SETTLEMENT_UPDATE_SQL, [
-            bsqlite.OwnedVal.text(settlement_state_key(state)),
-            witness_value,
-            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
-            bsqlite.OwnedVal.text(binding.session_id.clone()),
-        ]) catch { _ => fail AssessmentSettlementError.Unavailable }
+        let updated = tx.exec(
+            sql"UPDATE assessment_attempts
+                SET state=${settlement_state_key(state)}, witness=$witness_value
+                WHERE id=${binding.attempt_id.clone()} AND session=${binding.session_id.clone()}
+                  AND state='running'
+                AND EXISTS(
+                    SELECT 1 FROM assessment_sessions
+                    WHERE id=${binding.session_id.clone()} AND active=${binding.attempt_id.clone()}
+                )",
+        ) catch { _ => fail AssessmentSettlementError.Unavailable }
         if updated != 1i64 {
             fail AssessmentSettlementError.Stale
         }

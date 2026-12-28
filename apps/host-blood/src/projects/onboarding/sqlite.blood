@@ -867,27 +867,30 @@ pub fn saved_review(path: str, mission_id: str, confirmed: bool) -> DraftReview 
 }
 
 pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
     let approval_key = "${approved.review.key.mission_id}:${approved.review.key.attempt_id}:${approved.review.key.proposal_id}"
     let workflow_json = if approved.review.workflow_skills.len() == 4u64 {
         std.json.encode(approved.review.workflow_skills)
     } else {
         "[[],[],[],[]]".clone()
     }
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let changed = tx.exec_params("UPDATE blood_onboarding SET confirmed = 1 WHERE mission_id = ? AND review_json = ?", [
-            bsqlite.OwnedVal.text(approved.review.key.mission_id),
-            bsqlite.OwnedVal.text(std.json.encode(approved.review)),
-        ])?
-        if changed != 1 { fail Error.StaleProposal }
-        host_blood.skills.publish_workflow_in(
-            mut tx, approval_key.clone(), approved.review.key.project_id.clone(), workflow_json.clone(),
-        )?
-    }) catch {
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let changed = tx.exec(
+                    sql"UPDATE blood_onboarding SET confirmed = 1 WHERE mission_id = ${approved.review.key.mission_id.clone()} AND review_json = ${std.json.encode(approved.review.clone())}",
+                )?
+                if changed != 1i64 { fail Error.StaleProposal }
+                host_blood.skills.publish_workflow_in(
+                    tx, approval_key.clone(), approved.review.key.project_id.clone(), workflow_json.clone(),
+                )?
+                ()
+            })?
+        }
+    } catch {
         Error.StaleProposal => fail .StaleProposal,
         _ => fail .StoreUnavailable,
     }
+    result
 }
 
 pub fn stage_running_review(path: str, review: DraftReview) -> SavedReview needs { std.sys.Fs, std.sys.Clock } fails { Error } {

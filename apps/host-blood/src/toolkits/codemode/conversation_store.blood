@@ -66,16 +66,19 @@ pub fn load_conversation_store(
 /// call uses a savepoint so a rejected write leaves no partial change visible
 /// to the enclosing settlement transaction.
 pub fn apply_conversation_store_delta(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     scope: OverflowScope,
     conversation_id: str,
     delta: StoreDelta,
     updated_ms: u64,
-) -> u64 needs { std.sys.Fs } fails { DurabilityError } {
+) -> u64 needs { sql.Db } fails { DurabilityError } {
     if updated_ms > 9_223_372_036_854_775_807u64 {
         fail .InvalidRequest
     }
-    for entry in delta.set.view_of() {
+    for index in 0..delta.set.len() {
+        let .Some(entry) = delta.set.get_cloned(index) else {
+            fail .InvalidRequest
+        }
         if entry.key.is_empty() {
             fail .InvalidRequest
         }
@@ -84,77 +87,89 @@ pub fn apply_conversation_store_delta(
         }
         let _ = std.json.decode<std.json.Value>(entry.value_json.clone()) ?? fail .InvalidRequest
     }
-    for key in delta.delete.view_of() {
+    for index in 0..delta.delete.len() {
+        let .Some(key) = delta.delete.get_cloned(index) else {
+            fail .InvalidRequest
+        }
         if key.is_empty() {
             fail .InvalidRequest
         }
     }
     let scope_key_text = scope_key(scope)
     let updated = updated_ms.to_i64()
-    let _ = db.exec_params("SAVEPOINT codemode_store_delta", []) catch { _ => fail .Unavailable }
+    let _ = tx.exec(sql"SAVEPOINT codemode_store_delta") catch { _ => fail .Unavailable }
     let outcome = store_delta_in_savepoint(
-        mut db, scope_key_text.clone(), conversation_id.clone(), delta, updated,
+        tx, scope_key_text.clone(), conversation_id.clone(), delta, updated,
     )
     match outcome {
         .Ok(bytes) => {
-            let _ = db.exec_params("RELEASE codemode_store_delta", []) catch {
-                _ => {
-                    let _ = db.exec_params("ROLLBACK TO codemode_store_delta", []) catch { _ => 0i64 }
-                    let _ = db.exec_params("RELEASE codemode_store_delta", []) catch { _ => 0i64 }
+            let released = try tx.exec(sql"RELEASE SAVEPOINT codemode_store_delta")
+            match released {
+                .Ok(_) => (),
+                .Err(_) => {
+                    let _ = try tx.exec(sql"ROLLBACK TO SAVEPOINT codemode_store_delta")
+                    let _ = try tx.exec(sql"RELEASE SAVEPOINT codemode_store_delta")
                     fail .Unavailable
                 },
             }
             bytes
         },
         .Err(error) => {
-            let _ = db.exec_params("ROLLBACK TO codemode_store_delta", []) catch { _ => 0i64 }
-            let _ = db.exec_params("RELEASE codemode_store_delta", []) catch { _ => 0i64 }
+            let _ = try tx.exec(sql"ROLLBACK TO SAVEPOINT codemode_store_delta")
+            let _ = try tx.exec(sql"RELEASE SAVEPOINT codemode_store_delta")
             fail error
         },
     }
 }
 
 priv fn store_delta_in_savepoint(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     scope_key_text: str,
     conversation_id: str,
     delta: StoreDelta,
     updated: i64,
-) -> Result<u64, DurabilityError> needs { std.sys.Fs } {
-    for entry in delta.set.view_of() {
-        let _ = db.exec_params(
-            STORE_WRITE_SQL,
-            [
-                bsqlite.OwnedVal.text(scope_key_text.clone()),
-                bsqlite.OwnedVal.text(conversation_id.clone()),
-                bsqlite.OwnedVal.text(entry.key.clone()),
-                bsqlite.OwnedVal.text(entry.value_json.clone()),
-                bsqlite.OwnedVal.Int(updated),
-            ],
-        ) catch { _ => return .Err(.Unavailable) }
+) -> Result<u64, DurabilityError> needs { sql.Db } {
+    for index in 0..delta.set.len() {
+        let .Some(entry) = delta.set.get_cloned(index) else {
+            return .Err(.InvalidRequest)
+        }
+        let key = entry.key.clone()
+        let value_json = entry.value_json.clone()
+        let written = try tx.exec(
+            sql"INSERT INTO codemode_store
+                (scope, conversation_id, key, value_json, updated_ms) VALUES (${scope_key_text.clone()}, ${conversation_id.clone()}, ${key.clone()}, ${value_json.clone()}, $updated)
+                ON CONFLICT(scope, conversation_id, key) DO UPDATE
+                SET value_json=excluded.value_json, updated_ms=excluded.updated_ms",
+        )
+        match written {
+            .Ok(_) => (),
+            .Err(_) => return .Err(.Unavailable),
+        }
     }
-    for key in delta.delete.view_of() {
-        let _ = db.exec_params(
-            STORE_DELETE_SQL,
-            [
-                bsqlite.OwnedVal.text(scope_key_text.clone()),
-                bsqlite.OwnedVal.text(conversation_id.clone()),
-                bsqlite.OwnedVal.text(key.clone()),
-            ],
-        ) catch { _ => return .Err(.Unavailable) }
+    for index in 0..delta.delete.len() {
+        let .Some(key) = delta.delete.get_cloned(index) else {
+            return .Err(.InvalidRequest)
+        }
+        let deleted = try tx.exec(
+            sql"DELETE FROM codemode_store
+                WHERE scope=${scope_key_text.clone()} AND conversation_id=${conversation_id.clone()} AND key=${key.clone()}",
+        )
+        match deleted {
+            .Ok(_) => (),
+            .Err(_) => return .Err(.Unavailable),
+        }
     }
-    let rows = db.query_params(
-        STORE_SIZE_SQL,
-        [bsqlite.OwnedVal.text(scope_key_text.clone()), bsqlite.OwnedVal.text(conversation_id.clone())],
-    ) catch { _ => return .Err(.Unavailable) }
-    if rows.is_empty() {
-        return .Err(.Unavailable)
-    }
-    let .Some(size_cell) = rows.cell(0u64, 0u64) else {
-        return .Err(.Unavailable)
-    }
-    let .Some(size_value) = size_cell.as_i64() else {
-        return .Err(.Unavailable)
+    let size = try tx.scalar_opt<i64>(
+        sql"SELECT COALESCE(SUM(
+            length(CAST(key AS BLOB)) + length(CAST(value_json AS BLOB))), 0)
+            FROM codemode_store WHERE scope=${scope_key_text.clone()} AND conversation_id=${conversation_id.clone()}",
+    )
+    let size_value = match size {
+        .Ok(value) => match value {
+            .Some(number) => number,
+            .None => 0i64,
+        },
+        .Err(_) => return .Err(.Unavailable),
     }
     if size_value < 0i64 {
         return .Err(.Unavailable)

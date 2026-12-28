@@ -222,7 +222,7 @@ const CHECK_LIMIT: u64 = 16 * 1024
 
 pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let result = try {
         if !host_blood.missions.specify.valid_uuid(mission_id) {
             fail PreviewError.InvalidRequest
@@ -271,21 +271,21 @@ pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> Buil
         PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
         PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
         PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
-        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
-        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
-        sql.Error.NotFound => fail bsqlite.Error.NotFound,
-        sql.Error.Decode => fail bsqlite.Error.Mismatch,
-        sql.Error.Transaction => fail bsqlite.Error.Transaction,
-        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
-        sql.Error.Connection => fail bsqlite.Error.Io,
-        _ => fail bsqlite.Error.Corrupt,
+        sql.Error.Busy | sql.Error.Timeout => fail sql.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail sql.Error.Constraint,
+        sql.Error.NotFound => fail sql.Error.NotFound,
+        sql.Error.Decode => fail sql.Error.Decode,
+        sql.Error.Transaction => fail sql.Error.Transaction,
+        sql.Error.Syntax { .. } => fail sql.Error.Internal,
+        sql.Error.Connection => fail sql.Error.Connection,
+        _ => fail sql.Error.Internal,
     }
     result
 }
 
 pub fn specification_changes_inner(db_path: str, data_dir: str, mission_id: str) -> SpecificationChanges needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let result = try {
         if !host_blood.missions.specify.valid_uuid(mission_id) {
             fail PreviewError.InvalidRequest
@@ -318,14 +318,14 @@ pub fn specification_changes_inner(db_path: str, data_dir: str, mission_id: str)
         PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
         PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
         PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
-        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
-        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
-        sql.Error.NotFound => fail bsqlite.Error.NotFound,
-        sql.Error.Decode => fail bsqlite.Error.Mismatch,
-        sql.Error.Transaction => fail bsqlite.Error.Transaction,
-        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
-        sql.Error.Connection => fail bsqlite.Error.Io,
-        _ => fail bsqlite.Error.Corrupt,
+        sql.Error.Busy | sql.Error.Timeout => fail sql.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail sql.Error.Constraint,
+        sql.Error.NotFound => fail sql.Error.NotFound,
+        sql.Error.Decode => fail sql.Error.Decode,
+        sql.Error.Transaction => fail sql.Error.Transaction,
+        sql.Error.Syntax { .. } => fail sql.Error.Internal,
+        sql.Error.Connection => fail sql.Error.Connection,
+        _ => fail sql.Error.Internal,
     }
     result
 }
@@ -340,34 +340,6 @@ priv fn store_exists(path: str) -> () needs { std.sys.Fs } fails { PreviewError 
     if !exists {
         fail .StoreUnavailable
     }
-}
-
-priv fn pv_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { PreviewError } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
-    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
-    text.clone()
-}
-
-priv fn optional_pv_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(text) => .Some(text.clone()),
-        .None => .None,
-    }
-}
-
-priv fn pv_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { PreviewError } {
-    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
-    let .Some(value) = cell.as_i64() else { fail .StoreUnavailable }
-    if value < 0 { fail .StoreUnavailable }
-    value.to_u64()
-}
-
-priv fn optional_pv_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_i64() else { return .None }
-    if value < 0 { return .None }
-    .Some(value.to_u64())
 }
 
 priv fn table_exists_sql(name: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -883,43 +855,6 @@ priv fn verify_worktree(
     true
 }
 
-priv fn check_snapshot_on(
-    mut db: bsqlite.Database,
-    mission_id: str,
-    revision: u64,
-    project_id: str,
-    check: host_blood.missions.specify.VerificationCheck,
-) -> CheckSnapshot needs { std.sys.Fs } fails { bsqlite.Error, PreviewError } {
-    if !valid_check_path(check.script.clone()) { fail PreviewError.CheckUnavailable }
-    let rows = db.query_params(
-        "SELECT sha256,content FROM specify_verification_check_snapshots
-         WHERE mission_id=? AND revision=? AND project_id=? AND path=?",
-        [
-            bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64()),
-            bsqlite.OwnedVal.text(project_id.clone()), bsqlite.OwnedVal.text(check.script.clone()),
-        ],
-    )?
-    if rows.is_empty() { fail PreviewError.CheckSnapshotMissing }
-    let sha = pv_text_cell(rows, 0, 0)?
-    let .Some(cell) = rows.cell(0, 1) else { fail PreviewError.CheckUnavailable }
-    let bytes = match cell.as_blob() {
-        .Some(value) => value,
-        .None => fail PreviewError.CheckUnavailable,
-    }
-    if bytes.len() == 0 || bytes.len() > 16 * 1024 { fail PreviewError.CheckUnavailable }
-    if sha.len() != 64 || !valid_sha(sha.clone()) { fail PreviewError.CheckUnavailable }
-    let text = std.text.from_utf8_slice(bytes) ?? fail PreviewError.CheckUnavailable
-    if !valid_check_text(text.clone()) { fail PreviewError.CheckUnavailable }
-    let actual = sha256_of_text(text.clone()) ?? fail PreviewError.CheckUnavailable
-    if actual != sha { fail PreviewError.CheckUnavailable }
-    CheckSnapshot {
-        project_id: project_id.clone(),
-        path: check.script.clone(),
-        sha256: sha,
-        text: text,
-    }
-}
-
 priv fn check_snapshot_query(
     mission_id: str,
     revision: u64,
@@ -993,14 +928,13 @@ pub fn check_snapshot_digest_in_tx(
 
 /// Re-read the frozen snapshot digest inside the approval write transaction.
 pub fn check_snapshot_digest_in_db(
-    mut db: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     revision: u64,
     project_id: str,
     check: host_blood.missions.specify.VerificationCheck,
-) -> str needs { std.sys.Fs } fails { bsqlite.Error, PreviewError } {
-    let snapshot = check_snapshot_on(mut db, mission_id, revision, project_id, check)?
-    snapshot.sha256
+) -> str needs { sql.Db } fails { sql.Error, PreviewError } {
+    check_snapshot_digest_in_tx(tx, mission_id, revision, project_id, check)?
 }
 
 @derive(std.Json)
@@ -1071,7 +1005,7 @@ pub fn approval_check_digest(
     expected_base: str,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let result = try {
         let raw = approval_revision_raw(db_path.clone(), mission_id.clone(), revision)?
         if raw.is_empty() { fail PreviewError.StoreUnavailable }
@@ -1112,14 +1046,14 @@ pub fn approval_check_digest(
         PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
         PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
         PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
-        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
-        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
-        sql.Error.NotFound => fail bsqlite.Error.NotFound,
-        sql.Error.Decode => fail bsqlite.Error.Mismatch,
-        sql.Error.Transaction => fail bsqlite.Error.Transaction,
-        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
-        sql.Error.Connection => fail bsqlite.Error.Io,
-        _ => fail bsqlite.Error.Corrupt,
+        sql.Error.Busy | sql.Error.Timeout => fail sql.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail sql.Error.Constraint,
+        sql.Error.NotFound => fail sql.Error.NotFound,
+        sql.Error.Decode => fail sql.Error.Decode,
+        sql.Error.Transaction => fail sql.Error.Transaction,
+        sql.Error.Syntax { .. } => fail sql.Error.Internal,
+        sql.Error.Connection => fail sql.Error.Connection,
+        _ => fail sql.Error.Internal,
     }
     result
 }
@@ -1130,7 +1064,7 @@ pub fn max_preview_blocker(
     db_path: str, mission_id: str, revision: u64, project_ids: Vec<str>,
     check: Option<host_blood.missions.specify.VerificationCheck>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
-fails { bsqlite.Error, PreviewError } {
+fails { sql.Error, PreviewError } {
     let result = try {
         if project_ids.len() != 1u64 { return .Some("contract_freeze_single_project_required") }
         let .Some(check) = check else { return .Some("contract_freeze_check_required") }
@@ -1180,14 +1114,14 @@ fails { bsqlite.Error, PreviewError } {
         PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
         PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
         PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
-        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
-        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
-        sql.Error.NotFound => fail bsqlite.Error.NotFound,
-        sql.Error.Decode => fail bsqlite.Error.Mismatch,
-        sql.Error.Transaction => fail bsqlite.Error.Transaction,
-        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
-        sql.Error.Connection => fail bsqlite.Error.Io,
-        _ => fail bsqlite.Error.Corrupt,
+        sql.Error.Busy | sql.Error.Timeout => fail sql.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail sql.Error.Constraint,
+        sql.Error.NotFound => fail sql.Error.NotFound,
+        sql.Error.Decode => fail sql.Error.Decode,
+        sql.Error.Transaction => fail sql.Error.Transaction,
+        sql.Error.Syntax { .. } => fail sql.Error.Internal,
+        sql.Error.Connection => fail sql.Error.Connection,
+        _ => fail sql.Error.Internal,
     }
     result
 }
@@ -1279,7 +1213,7 @@ pub fn reviewed_check_digest(
     locations: Vec<Location>,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} fails { bsqlite.Error, PreviewError } {
+} fails { sql.Error, PreviewError } {
     let result = try {
         let .Some(check) = spec.content.verification_check.clone() else { return .None }
         if check.source == "pinned_base" || check.source.is_empty() {
@@ -1306,14 +1240,14 @@ pub fn reviewed_check_digest(
         PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
         PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
         PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
-        sql.Error.Busy | sql.Error.Timeout => fail bsqlite.Error.Busy,
-        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail bsqlite.Error.Constraint,
-        sql.Error.NotFound => fail bsqlite.Error.NotFound,
-        sql.Error.Decode => fail bsqlite.Error.Mismatch,
-        sql.Error.Transaction => fail bsqlite.Error.Transaction,
-        sql.Error.Syntax { .. } => fail bsqlite.Error.Sql { at: 0u64 },
-        sql.Error.Connection => fail bsqlite.Error.Io,
-        _ => fail bsqlite.Error.Corrupt,
+        sql.Error.Busy | sql.Error.Timeout => fail sql.Error.Busy,
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail sql.Error.Constraint,
+        sql.Error.NotFound => fail sql.Error.NotFound,
+        sql.Error.Decode => fail sql.Error.Decode,
+        sql.Error.Transaction => fail sql.Error.Transaction,
+        sql.Error.Syntax { .. } => fail sql.Error.Internal,
+        sql.Error.Connection => fail sql.Error.Connection,
+        _ => fail sql.Error.Internal,
     }
     result
 }

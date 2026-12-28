@@ -49,7 +49,7 @@ priv struct ArpAssignment {
 pub fn produce_assessment_reservation(
     request: AssessmentReservationRequest,
 ) -> AssessmentReservationBundle needs {
-    std.sys.Fs, std.sys.Random, std.os.Libc,
+    std.sys.Fs, std.sys.Random, std.os.Libc, sql.Db,
 } fails { AssessmentReservationError } {
     let loaded = arp_load_assignment(
         request.path.clone(), request.kind, request.parent_id.clone(),
@@ -103,49 +103,53 @@ priv fn arp_load_assignment(
     path: str,
     kind: host_blood.toolkits.codemode.AssessmentKind,
     parent_id: str,
-) -> Option<ArpAssignment> needs { std.sys.Fs } fails { AssessmentReservationError } {
-    let db = bsqlite.Database.open(path) catch { _ => fail .Unavailable }
-    defer bsqlite.Database.close(move db)
-    match kind {
-        .Worker => {
-            let assignment = host_blood.workers.worker_assessment_assignment(
-                mut db, parent_id.clone(), false,
-            ) catch {
-                host_blood.workers.WorkerAssessmentError.Unavailable => fail .Unavailable,
-                _ => return .None,
+) -> Option<ArpAssignment> needs { std.sys.Fs, sql.Db } fails { AssessmentReservationError } {
+    let _ = path
+    let loaded = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<ArpAssignment> {
+            match kind {
+                .Worker => {
+                    let assignment = host_blood.workers.worker_assessment_assignment(
+                        tx, parent_id.clone(), false,
+                    ) catch {
+                        host_blood.workers.WorkerAssessmentError.Unavailable => fail .Unavailable,
+                        _ => return .None,
+                    }
+                    let .Some(assignment) = assignment else { return .None }
+                    let seal = host_blood.workers.worker_assessment_assignment_seal(
+                        assignment.clone(), parent_id,
+                    )
+                    .Some(ArpAssignment {
+                        mission: assignment.mission,
+                        selection_json: assignment.selection_json,
+                        seal: seal,
+                        instructions: assignment.instructions,
+                        prompt: assignment.prompt,
+                    })
+                },
+                .Merge => {
+                    let assignment = host_blood.missions.merge_assessment_assignment(
+                        tx, parent_id.clone(), false,
+                    ) catch {
+                        host_blood.missions.MergeAssessmentError.Unavailable => fail .Unavailable,
+                        _ => return .None,
+                    }
+                    let .Some(assignment) = assignment else { return .None }
+                    let seal = host_blood.missions.merge_assessment_assignment_seal(
+                        assignment.clone(), parent_id,
+                    )
+                    .Some(ArpAssignment {
+                        mission: assignment.mission,
+                        selection_json: assignment.selection_json,
+                        seal: seal,
+                        instructions: assignment.instructions,
+                        prompt: assignment.prompt,
+                    })
+                },
             }
-            let .Some(assignment) = assignment else { return .None }
-            let seal = host_blood.workers.worker_assessment_assignment_seal(
-                assignment.clone(), parent_id,
-            )
-            .Some(ArpAssignment {
-                mission: assignment.mission,
-                selection_json: assignment.selection_json,
-                seal: seal,
-                instructions: assignment.instructions,
-                prompt: assignment.prompt,
-            })
-        },
-        .Merge => {
-            let assignment = host_blood.missions.merge_assessment_assignment(
-                mut db, parent_id.clone(), false,
-            ) catch {
-                host_blood.missions.MergeAssessmentError.Unavailable => fail .Unavailable,
-                _ => return .None,
-            }
-            let .Some(assignment) = assignment else { return .None }
-            let seal = host_blood.missions.merge_assessment_assignment_seal(
-                assignment.clone(), parent_id,
-            )
-            .Some(ArpAssignment {
-                mission: assignment.mission,
-                selection_json: assignment.selection_json,
-                seal: seal,
-                instructions: assignment.instructions,
-                prompt: assignment.prompt,
-            })
-        },
-    }
+        })?
+    } catch { _ => fail .Unavailable }
+    loaded
 }
 
 priv fn arp_create_private_cwd(

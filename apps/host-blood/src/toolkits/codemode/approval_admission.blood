@@ -23,13 +23,13 @@ pub service ApprovalAuthority {
 
     /// Apply the mode change through the supplied decision transaction.
     /// Return false to roll back the decision and any attempted mode change.
-    fn persist_mode(mut tx: bsqlite.Database, lease: ApprovalLease, mode: str) -> bool fails { ApprovalError }
+    fn persist_mode(tx: sql.Tx, lease: ApprovalLease, mode: str) -> bool fails { ApprovalError }
 }
 
 priv layer ReceiptOnlyApprovalAuthority: ApprovalAuthority {
     fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } { .None }
     fn persisted_mode(_lease: ApprovalLease) -> Option<str> fails { ApprovalError } { .None }
-    fn persist_mode(mut _tx: bsqlite.Database, _lease: ApprovalLease, _mode: str) -> bool fails { ApprovalError } { false }
+    fn persist_mode(_tx: sql.Tx, _lease: ApprovalLease, _mode: str) -> bool fails { ApprovalError } { false }
 }
 
 /// Parent-supplied wait lifecycle for the Iroh decision on one receipt.

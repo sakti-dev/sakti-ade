@@ -44,6 +44,7 @@ priv struct LcMission {
     pub build: Option<LcBuild>,
 }
 
+@derive(sql.Row)
 priv struct LcWorkerItem {
     pub slice_id: str,
     pub project_id: str,
@@ -82,14 +83,23 @@ pub fn legacy_resume_blocked(path: str, mission_id: str) -> bool needs { std.sys
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         return false
     }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
-    defer bsqlite.Database.close(move db)
-    let state = lc_mission_state(mut db, mission_id) catch { _ => return false }
-    let .Some(build) = state.build else { return false }
-    if build.multi {
-        return false
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let fetched = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                let state = lc_mission_state(tx, mission_id.clone()) catch { _ => return false }
+                let .Some(build) = state.build else { return false }
+                if build.multi {
+                    return false
+                }
+                lc_legacy_worker_unresumable(tx, mission_id, build.build_id) catch { _ => return false }
+            })?
+        }
     }
-    lc_legacy_worker_unresumable(mut db, mission_id, build.build_id) catch { _ => return false }
+    match fetched {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
 }
 
 /// Explicitly resume Host-interrupted work for one Mission.
@@ -124,16 +134,38 @@ pub fn resume_all(
 
 // --- Snapshot projection ----------------------------------------------------
 
-priv fn lc_snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    db.transaction(|mut tx: bsqlite.Database| -> Snapshot {
-        snapshot_in_transaction(mut tx, mission_id.clone())?
-    })?
+priv fn lc_snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail host_blood.missions.delivery.Error.StoreUnavailable }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Snapshot {
+                snapshot_in_transaction(tx, mission_id.clone())?
+            })?
+        }
+    } catch {
+        host_blood.missions.delivery.Error.InvalidRequest => fail host_blood.missions.delivery.Error.InvalidRequest,
+        host_blood.missions.delivery.Error.UnknownMission => fail host_blood.missions.delivery.Error.UnknownMission,
+        host_blood.missions.delivery.Error.StaleRevision => fail host_blood.missions.delivery.Error.StaleRevision,
+        host_blood.missions.delivery.Error.RequestIdConflict => fail host_blood.missions.delivery.Error.RequestIdConflict,
+        host_blood.missions.delivery.Error.BuildExists => fail host_blood.missions.delivery.Error.BuildExists,
+        host_blood.missions.delivery.Error.Busy => fail host_blood.missions.delivery.Error.Busy,
+        host_blood.missions.delivery.Error.StaleAttempt => fail host_blood.missions.delivery.Error.StaleAttempt,
+        host_blood.missions.delivery.Error.PinChanged => fail host_blood.missions.delivery.Error.PinChanged,
+        host_blood.missions.delivery.Error.Conflict => fail host_blood.missions.delivery.Error.Conflict,
+        host_blood.missions.delivery.Error.DirtyCheckout => fail host_blood.missions.delivery.Error.DirtyCheckout,
+        host_blood.missions.delivery.Error.GitUnavailable => fail host_blood.missions.delivery.Error.GitUnavailable,
+        host_blood.missions.delivery.Error.CheckUnavailable => fail host_blood.missions.delivery.Error.CheckUnavailable,
+        host_blood.missions.delivery.Error.CheckSnapshotMissing => fail host_blood.missions.delivery.Error.CheckSnapshotMissing,
+        host_blood.missions.delivery.Error.CheckSnapshotStale => fail host_blood.missions.delivery.Error.CheckSnapshotStale,
+        host_blood.missions.delivery.Error.SingleProjectRequired => fail host_blood.missions.delivery.Error.SingleProjectRequired,
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        _ => fail sql.Error.Internal,
+    }
+    result
 }
 
-pub fn snapshot_in_transaction(mut tx: bsqlite.Database, mission_id: str) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    let state = lc_mission_state(mut tx, mission_id.clone())?
+pub fn snapshot_in_transaction(tx: sql.Tx, mission_id: str) -> Snapshot needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
+    let state = lc_mission_state(tx, mission_id.clone())?
     let .Some(build) = state.build else {
         return Snapshot {
             mission_id: mission_id.clone(),
@@ -146,22 +178,22 @@ pub fn snapshot_in_transaction(mut tx: bsqlite.Database, mission_id: str) -> Sna
         }
     }
     if build.multi {
-        lc_snapshot_multi(mut tx, mission_id, build)?
+        lc_snapshot_multi(tx, mission_id, build)?
     } else {
-        lc_snapshot_legacy(mut tx, mission_id, build)?
+        lc_snapshot_legacy(tx, mission_id, build)?
     }
 }
 
 priv fn lc_snapshot_multi(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     build: LcBuild,
-) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+) -> Snapshot needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
     let build_id = build.build_id.clone()
-    let slices = tx.query_params(
+    let slices = lc_rows_tx(tx, 
         "SELECT state,error_code,attempt_id FROM blood_multi_slices
          WHERE build_id=? AND error_code IS NOT 'slice_retired' ORDER BY ordinal",
-        [bsqlite.OwnedVal.text(build_id)],
+        [sql.text(build_id)],
     )?
     let pending = false
     let blocker: Option<str> = .None
@@ -189,7 +221,7 @@ priv fn lc_snapshot_multi(
 
     // The review row is still useful evidence while Build is repairing, but
     // an unfinished Build is the earliest actionable phase.
-    let review_row = lc_read_review(mut tx, build_id)?
+    let review_row = lc_read_review(tx, build_id)?
     if pending {
         return Snapshot {
             mission_id: mission_id.clone(),
@@ -202,8 +234,8 @@ priv fn lc_snapshot_multi(
         }
     }
 
-    let merge_row = lc_read_multi_merge(mut tx, build_id)?
-    let done = merge_row.phase == "done" || lc_multi_all_merged(mut tx, build_id)?
+    let merge_row = lc_read_multi_merge(tx, build_id)?
+    let done = merge_row.phase == "done" || lc_multi_all_merged(tx, build_id)?
 
     let phase: Phase = .Verify
     let review_id: Option<str> = review_row.review_id
@@ -274,19 +306,19 @@ priv fn lc_snapshot_multi(
 }
 
 priv fn lc_snapshot_legacy(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     mission_id: str,
     build: LcBuild,
-) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+) -> Snapshot needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
     let build_id = build.build_id.clone()
     let result_phase = ""
     let result_raw: Option<str> = .None
     let result_review: Option<str> = .None
-    let has_delivery = lc_table_exists(mut tx, "blood_delivery_results")?
+    let has_delivery = lc_table_exists(tx, "blood_delivery_results")?
     if has_delivery {
-        let rows = tx.query_params(
+        let rows = lc_rows_tx(tx, 
             "SELECT phase,result,review_id FROM blood_delivery_results WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         if !rows.is_empty() {
             result_phase = lc_text(rows, 0, 0)?
@@ -295,13 +327,13 @@ priv fn lc_snapshot_legacy(
         }
     }
 
-    let has_slices = lc_table_exists(mut tx, "work_slices")?
+    let has_slices = lc_table_exists(tx, "work_slices")?
     let slice_state = ""
     let slice_error: Option<str> = .None
     if has_slices {
-        let rows = tx.query_params(
+        let rows = lc_rows_tx(tx, 
             "SELECT state,error_code FROM work_slices WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         if !rows.is_empty() {
             slice_state = lc_text(rows, 0, 0)?
@@ -309,17 +341,17 @@ priv fn lc_snapshot_legacy(
         }
     }
 
-    if slice_state == "" && lc_table_exists(mut tx, "slice_generations")? {
-        let generations = tx.query_params(
+    if slice_state == "" && lc_table_exists(tx, "slice_generations")? {
+        let generations = lc_rows_tx(tx, 
             "SELECT state,error_code FROM slice_generations WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         )?
         if !generations.is_empty() {
             let generation_state = lc_text(generations, 0, 0)?
             let generation_error = lc_text_at(generations, 0, 1)
             if generation_state == "interrupted" || generation_state == "failed" {
                 let inherited = generation_state == "interrupted" && generation_error == .Some("host_interrupted")
-                let convertible = inherited && handoff_eligible_tx(mut tx, mission_id.clone(), build_id.clone())
+                let convertible = inherited && handoff_eligible_tx(tx, mission_id.clone(), build_id.clone())
                 let blocker: Option<str> = if inherited {
                     if convertible { .Some("host_interrupted") } else { .Some("legacy_resume_unsupported") }
                 } else {
@@ -338,10 +370,10 @@ priv fn lc_snapshot_legacy(
         }
     }
 
-    if slice_state == "" && lc_table_exists(mut tx, "build_authorizations")? {
-        let auth = tx.query_params(
+    if slice_state == "" && lc_table_exists(tx, "build_authorizations")? {
+        let auth = lc_rows_tx(tx, 
             "SELECT state,error FROM build_authorizations WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         )?
         if !auth.is_empty() {
             let auth_state = lc_text(auth, 0, 0)?
@@ -415,7 +447,7 @@ priv fn lc_snapshot_legacy(
     let resume_required = false
 
     if result_phase == "in_review" {
-        let merge_row = lc_read_legacy_merge(mut tx, build_id)?
+        let merge_row = lc_read_legacy_merge(tx, build_id)?
         if merge_row.phase == "done" {
             phase = .Done
             if review_id.is_none() { review_id = merge_row.review_id }
@@ -480,13 +512,13 @@ priv struct LcReviewRow {
     pub interrupted: bool,
 }
 
-priv fn lc_read_review(mut tx: bsqlite.Database, build_id: str) -> LcReviewRow needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+priv fn lc_read_review(tx: sql.Tx, build_id: str) -> LcReviewRow needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
     let phase = ""
     let raw: Option<str> = .None
-    if lc_table_exists(mut tx, "blood_multi_reviews")? {
-        let rows = tx.query_params(
+    if lc_table_exists(tx, "blood_multi_reviews")? {
+        let rows = lc_rows_tx(tx, 
             "SELECT phase,review_json FROM blood_multi_reviews WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
@@ -533,32 +565,32 @@ priv struct LcMergeRow {
     pub error_code: Option<str>,
 }
 
-priv fn lc_read_multi_merge(mut tx: bsqlite.Database, build_id: str) -> LcMergeRow needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+priv fn lc_read_multi_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
     let phase = ""
     let review_id: Option<str> = .None
     let error_code: Option<str> = .None
-    if lc_table_exists(mut tx, "blood_multi_merge_operations")? {
-        let rows = tx.query_params(
+    if lc_table_exists(tx, "blood_multi_merge_operations")? {
+        let rows = lc_rows_tx(tx, 
             "SELECT phase,review_id,error_code FROM blood_multi_merge_operations
              WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
             review_id = lc_text_at(rows, 0, 1)
             error_code = lc_text_at(rows, 0, 2)
         }
-        if lc_table_exists(mut tx, "blood_multi_merge_repairs")?
-            && lc_table_exists(mut tx, "blood_multi_merge_steps")?
+        if lc_table_exists(tx, "blood_multi_merge_repairs")?
+            && lc_table_exists(tx, "blood_multi_merge_steps")?
         {
-            let repairs = tx.query_params(
+            let repairs = lc_rows_tx(tx, 
                 "SELECT o.state,o.review_id,o.reason,
                     (SELECT s.state FROM blood_multi_merge_steps s
                      WHERE s.operation_id=o.operation_id AND s.project_id=o.project_id
                      ORDER BY s.seq DESC LIMIT 1)
                  FROM blood_multi_merge_repairs o
                  WHERE o.build_id=? ORDER BY o.seq DESC LIMIT 1",
-                [bsqlite.OwnedVal.text(build_id)],
+                [sql.text(build_id)],
             )?
             if !repairs.is_empty() {
                 let state = lc_text(repairs, 0, 0)?
@@ -599,35 +631,35 @@ priv fn lc_read_multi_merge(mut tx: bsqlite.Database, build_id: str) -> LcMergeR
     LcMergeRow { phase: phase, review_id: review_id, error_code: error_code }
 }
 
-priv fn lc_multi_all_merged(mut tx: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !lc_table_exists(mut tx, "blood_multi_pins")? || !lc_table_exists(mut tx, "blood_multi_merge_receipts")? {
+priv fn lc_multi_all_merged(tx: sql.Tx, build_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !lc_table_exists(tx, "blood_multi_pins")? || !lc_table_exists(tx, "blood_multi_merge_receipts")? {
         return false
     }
-    let pin_rows = tx.query_params(
+    let pin_rows = lc_rows_tx(tx, 
         "SELECT count(*) FROM blood_multi_pins WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
+        [sql.text(build_id)],
     )?
     let .Some(pin_cell) = lc_int_at(pin_rows, 0, 0) else { return false }
     if pin_cell <= 0 {
         return false
     }
-    let receipt_rows = tx.query_params(
+    let receipt_rows = lc_rows_tx(tx, 
         "SELECT count(*) FROM blood_multi_merge_receipts WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
+        [sql.text(build_id)],
     )?
     let .Some(receipt_cell) = lc_int_at(receipt_rows, 0, 0) else { return false }
     receipt_cell >= pin_cell
 }
 
-priv fn lc_read_legacy_merge(mut tx: bsqlite.Database, build_id: str) -> LcMergeRow needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+priv fn lc_read_legacy_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
     let phase = ""
     let review_id: Option<str> = .None
     let error_code: Option<str> = .None
-    if lc_table_exists(mut tx, "blood_merge_operations")? {
-        let rows = tx.query_params(
+    if lc_table_exists(tx, "blood_merge_operations")? {
+        let rows = lc_rows_tx(tx, 
             "SELECT phase,review_id,error_code FROM blood_merge_operations
              WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
@@ -654,10 +686,10 @@ priv fn lc_result_blocker(raw: Option<str>) -> Option<str> fails { host_blood.mi
 
 // --- Current Mission and Build ---------------------------------------------
 
-priv fn lc_mission_state(mut db: bsqlite.Database, mission_id: str) -> LcMission needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    let mission_rows = db.query_params(
+priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
+    let mission_rows = lc_rows_tx(tx, 
         "SELECT revision FROM mission_approvals WHERE mission_id=?",
-        [bsqlite.OwnedVal.text(mission_id)],
+        [sql.text(mission_id)],
     )?
     if mission_rows.is_empty() {
         fail host_blood.missions.delivery.Error.UnknownMission
@@ -666,10 +698,10 @@ priv fn lc_mission_state(mut db: bsqlite.Database, mission_id: str) -> LcMission
 
     let gate_revision = mission_revision
     let gate_build: Option<str> = .None
-    if lc_table_exists(mut db, "mission_delivery_gate")? {
-        let rows = db.query_params(
+    if lc_table_exists(tx, "mission_delivery_gate")? {
+        let rows = lc_rows_tx(tx, 
             "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
-            [bsqlite.OwnedVal.text(mission_id)],
+            [sql.text(mission_id)],
         )?
         if !rows.is_empty() {
             match lc_u64_at(rows, 0, 0) {
@@ -680,11 +712,11 @@ priv fn lc_mission_state(mut db: bsqlite.Database, mission_id: str) -> LcMission
         }
     }
 
-    if lc_table_exists(mut db, "blood_multi_builds")? {
-        let rows = db.query_params(
+    if lc_table_exists(tx, "blood_multi_builds")? {
+        let rows = lc_rows_tx(tx, 
             "SELECT build_id,revision FROM blood_multi_builds
              WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id)],
+            [sql.text(mission_id)],
         )?
         if !rows.is_empty() {
             return LcMission {
@@ -701,11 +733,11 @@ priv fn lc_mission_state(mut db: bsqlite.Database, mission_id: str) -> LcMission
 
     let build_id = gate_build
     let revision = gate_revision
-    if lc_table_exists(mut db, "build_authorizations")? {
-        let rows = db.query_params(
+    if lc_table_exists(tx, "build_authorizations")? {
+        let rows = lc_rows_tx(tx, 
             "SELECT build_id,revision FROM build_authorizations
              WHERE mission_id=? ORDER BY rowid DESC LIMIT 1",
-            [bsqlite.OwnedVal.text(mission_id)],
+            [sql.text(mission_id)],
         )?
         if !rows.is_empty() {
             let found_id = lc_text_at(rows, 0, 0)
@@ -746,105 +778,157 @@ priv fn lc_resume_all(
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
-    defer bsqlite.Database.close(move db)
-    let state = lc_mission_state(mut db, mission_id) catch {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
+    }
+    let state_fetched = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> LcMission {
+                lc_mission_state(tx, mission_id.clone())?
+            })?
+        }
+    } catch {
+        host_blood.missions.delivery.Error.UnknownMission => fail host_blood.missions.delivery.Error.UnknownMission,
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
         _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
     }
-    let .Some(build) = state.build else {
+    let .Some(build) = state_fetched.build else {
         fail host_blood.missions.delivery.Error.StaleRevision
     }
     if !build.multi {
-        if handoff_eligible_tx(mut db, mission_id.clone(), build.build_id.clone()) {
-            return handoff_resume(mut db, mission_id, build.build_id, request_id, ts_ms)?
+        let convertible = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> bool {
+                    handoff_eligible_tx(tx, mission_id.clone(), build.build_id.clone())
+                })?
+            }
         }
-        if lc_legacy_worker_unresumable(mut db, mission_id, build.build_id) catch {
-            _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
-        } {
+        let is_convertible = match convertible {
+            .Ok(value) => value,
+            .Err(_) => false,
+        }
+        if is_convertible {
+            return handoff_resume(path, mission_id, build.build_id, request_id, ts_ms)?
+        }
+        let unresumable = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> bool {
+                    lc_legacy_worker_unresumable(tx, mission_id.clone(), build.build_id.clone())?
+                })?
+            }
+        }
+        let is_unresumable = match unresumable {
+            .Ok(value) => value,
+            .Err(_) => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        }
+        if is_unresumable {
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
     }
-    let prepared = lc_prepare_resume(mut db, mission_id, request_id, ts_ms)?
+    let prepared = lc_prepare_resume(path.clone(), mission_id, request_id, ts_ms)?
     let .Some(build_id) = prepared else { return false }
-    let is_multi = lc_is_multi_build(mut db, build_id)?
-    if is_multi {
-        lc_resume_multi_workers(mut db, mission_id, request_id, build_id, ts_ms)?
-        lc_resume_multi_verify(mut db, mission_id, request_id, build_id, ts_ms)?
-    } else {
-        lc_resume_legacy_verify(mut db, mission_id, request_id, build_id, ts_ms)?
+    let multi_fetched = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> bool {
+                lc_is_multi_build(tx, build_id.clone())?
+            })?
+        }
     }
-    lc_complete_resume(mut db, mission_id, request_id, ts_ms)?
+    let is_multi = match multi_fetched {
+        .Ok(value) => value,
+        .Err(_) => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
+    if is_multi {
+        lc_resume_multi_workers(path.clone(), mission_id, request_id, build_id, ts_ms)?
+        lc_resume_multi_verify(path.clone(), mission_id, request_id, build_id, ts_ms)?
+    } else {
+        lc_resume_legacy_verify(path.clone(), mission_id, request_id, build_id, ts_ms)?
+    }
+    lc_complete_resume(path, mission_id, request_id, ts_ms)?
     true
 }
 
 priv fn lc_prepare_resume(
-    mut db: bsqlite.Database,
+    path: str,
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<str> {
-        let _ = tx.exec(LIFECYCLE_RESUME_SCHEMA)?
-        let existing = tx.query_params(
-            "SELECT completed,build_id FROM blood_lifecycle_resumes
-             WHERE mission_id=? AND request_id=?",
-            [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-            ],
-        )?
-        let completed = false
-        let saved_build: Option<str> = .None
-        if !existing.is_empty() {
-            completed = (lc_int_at(existing, 0, 0) ?? 0) != 0
-            saved_build = lc_text_at(existing, 0, 1)
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
+    }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
+                lc_exec_script_tx(tx, LIFECYCLE_RESUME_SCHEMA)?
+                let existing = lc_rows_tx(tx,
+                    "SELECT completed,build_id FROM blood_lifecycle_resumes
+                     WHERE mission_id=? AND request_id=?",
+                    [
+                        sql.text(mission_id.clone()),
+                        sql.text(request_id.clone()),
+                    ],
+                )?
+                let completed = false
+                let saved_build: Option<str> = .None
+                if !existing.is_empty() {
+                    completed = (lc_int_at(existing, 0, 0) ?? 0) != 0
+                    saved_build = lc_text_at(existing, 0, 1)
+                }
+                if completed {
+                    return .None
+                }
+                let state = lc_mission_state(tx, mission_id.clone())?
+                let .Some(build) = state.build else {
+                    fail host_blood.missions.delivery.Error.StaleRevision
+                }
+                if !existing.is_empty() {
+                    if saved_build != .Some(build.build_id.clone()) {
+                        fail host_blood.missions.delivery.Error.StaleRevision
+                    }
+                    return .Some(build.build_id)
+                }
+                let _ = lc_exec_tx(tx,
+                    "INSERT INTO blood_lifecycle_resumes(mission_id,request_id,build_id,completed,created_ms,completed_ms)
+                     VALUES(?,?,?,0,?,NULL)",
+                    [
+                        sql.text(mission_id.clone()),
+                        sql.text(request_id.clone()),
+                        sql.text(build.build_id.clone()),
+                        sql.int(ts_ms.to_i64()),
+                    ],
+                )?
+                .Some(build.build_id)
+            })?
         }
-        if completed {
-            return .None
-        }
-        let state = lc_mission_state(mut tx, mission_id.clone())?
-        let .Some(build) = state.build else {
-            fail host_blood.missions.delivery.Error.StaleRevision
-        }
-        if !existing.is_empty() {
-            if saved_build != .Some(build.build_id.clone()) {
-                fail host_blood.missions.delivery.Error.StaleRevision
-            }
-            return .Some(build.build_id)
-        }
-        let _ = tx.exec_params(
-            "INSERT INTO blood_lifecycle_resumes(mission_id,request_id,build_id,completed,created_ms,completed_ms)
-             VALUES(?,?,?,0,?,NULL)",
-            [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(build.build_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            ],
-        )?
-        .Some(build.build_id)
-    })?
+    } catch {
+        host_blood.missions.delivery.Error.UnknownMission => fail host_blood.missions.delivery.Error.UnknownMission,
+        host_blood.missions.delivery.Error.StaleRevision => fail host_blood.missions.delivery.Error.StaleRevision,
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        _ => fail sql.Error.Internal,
+    }
+    result
 }
 
 /// An inherited legacy Worker interruption has no safe same-attempt resume
 /// path: `work_slices` has no generation and rejects a queued row carrying an
 /// attempt id. A legacy Build interrupted before its Worker row exists is also
 /// refused rather than launched as a replacement.
-priv fn lc_legacy_worker_unresumable(mut db: bsqlite.Database, mission_id: str, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if lc_table_exists(mut db, "work_slices")? {
-        let slices = db.query_params(
+priv fn lc_legacy_worker_unresumable(tx: sql.Tx, mission_id: str, build_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if lc_table_exists(tx, "work_slices")? {
+        let slices = lc_rows_tx(tx, 
             "SELECT 1 FROM work_slices
              WHERE build_id=? AND state='interrupted' AND error_code='host_interrupted'
                AND attempt_id IS NOT NULL LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         )?
         if !slices.is_empty() {
             return true
         }
-        let any = db.query_params(
+        let any = lc_rows_tx(tx, 
             "SELECT 1 FROM work_slices WHERE build_id=? LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         )?
         if !any.is_empty() {
             return false
@@ -852,96 +936,106 @@ priv fn lc_legacy_worker_unresumable(mut db: bsqlite.Database, mission_id: str, 
     }
     // A Rust-written current Build records its interrupted Worker in
     // slice_generations before any legacy Work Slice exists.
-    if lc_table_exists(mut db, "slice_generations")? {
-        let generations = db.query_params(
+    if lc_table_exists(tx, "slice_generations")? {
+        let generations = lc_rows_tx(tx, 
             "SELECT 1 FROM slice_generations
              WHERE build_id=? AND state='interrupted' AND error_code='host_interrupted' LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id.clone())],
+            [sql.text(build_id.clone())],
         )?
         if !generations.is_empty() {
-            return !handoff_eligible_tx(mut db, mission_id.clone(), build_id.clone())
+            return !handoff_eligible_tx(tx, mission_id.clone(), build_id.clone())
         }
     }
-    if lc_table_exists(mut db, "build_authorizations")? {
-        let auth = db.query_params(
+    if lc_table_exists(tx, "build_authorizations")? {
+        let auth = lc_rows_tx(tx, 
             "SELECT 1 FROM build_authorizations
              WHERE build_id=? AND state='interrupted' AND error='host_interrupted' LIMIT 1",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         return !auth.is_empty()
     }
     false
 }
 
-priv fn lc_is_multi_build(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !lc_table_exists(mut db, "blood_multi_builds")? {
+priv fn lc_is_multi_build(tx: sql.Tx, build_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !lc_table_exists(tx, "blood_multi_builds")? {
         return false
     }
-    let rows = db.query_params(
+    let rows = lc_rows_tx(tx, 
         "SELECT 1 FROM blood_multi_builds WHERE build_id=?",
-        [bsqlite.OwnedVal.text(build_id)],
+        [sql.text(build_id)],
     )?
     !rows.is_empty()
 }
 
 priv fn lc_complete_resume(
-    mut db: bsqlite.Database,
+    path: str,
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let changed = tx.exec_params(
-            "UPDATE blood_lifecycle_resumes SET completed=1,completed_ms=?
-             WHERE mission_id=? AND request_id=? AND completed=0",
-            [
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-            ],
-        )?
-        if changed != 1 {
-            fail host_blood.missions.delivery.Error.StoreUnavailable
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
+    }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let changed = lc_exec_tx(tx,
+                    "UPDATE blood_lifecycle_resumes SET completed=1,completed_ms=?
+                     WHERE mission_id=? AND request_id=? AND completed=0",
+                    [
+                        sql.int(ts_ms.to_i64()),
+                        sql.text(mission_id),
+                        sql.text(request_id),
+                    ],
+                )?
+                if changed != 1 {
+                    fail host_blood.missions.delivery.Error.StoreUnavailable
+                }
+                ()
+            })?
         }
-        ()
-    })?
+    } catch {
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        _ => fail sql.Error.Internal,
+    }
+    result
 }
 
 // --- Worker resume ----------------------------------------------------------
 
 priv fn lc_resume_multi_workers(
-    mut db: bsqlite.Database,
+    path: str,
     mission_id: str,
     request_id: str,
     build_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    let rows = db.query_params(
-        "SELECT s.slice_id,s.project_id,s.attempt_id
-         FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
-         WHERE s.build_id=? AND b.mission_id=?
-           AND s.state='interrupted' AND s.error_code='host_interrupted'
-           AND s.attempt_id IS NOT NULL AND s.base_commit IS NOT NULL
-         ORDER BY s.ordinal",
-        [
-            bsqlite.OwnedVal.text(build_id),
-            bsqlite.OwnedVal.text(mission_id),
-        ],
-    )?
-    let items: Vec<LcWorkerItem> = []
-    for index in 0..rows.len() {
-        let slice_id = lc_text(rows, index, 0)?
-        let project_id = lc_text(rows, index, 1)?
-        let .Some(attempt_id) = lc_text_at(rows, index, 2) else { continue }
-        items.push(LcWorkerItem {
-            slice_id: slice_id,
-            project_id: project_id,
-            attempt_id: attempt_id,
-        })
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
     }
-    for item in items.view_of() {
+    let fetched = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Vec<LcWorkerItem> {
+                tx.query_as<LcWorkerItem>(
+                    sql"SELECT s.slice_id AS slice_id,s.project_id AS project_id,s.attempt_id AS attempt_id
+                     FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
+                     WHERE s.build_id=${build_id.clone()} AND b.mission_id=${mission_id.clone()}
+                       AND s.state='interrupted' AND s.error_code='host_interrupted'
+                       AND s.attempt_id IS NOT NULL AND s.base_commit IS NOT NULL
+                     ORDER BY s.ordinal",
+                )?
+            })?
+        }
+    }
+    let items = match fetched {
+        .Ok(value) => value,
+        .Err(_) => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
+    for index in 0..items.len() {
+        let .Some(item) = items.get_cloned(index) else { continue }
         lc_resume_worker_item(
-            mut db,
+            path.clone(),
             mission_id,
             request_id,
             build_id,
@@ -954,7 +1048,7 @@ priv fn lc_resume_multi_workers(
 }
 
 priv fn lc_resume_worker_item(
-    mut db: bsqlite.Database,
+    path: str,
     mission_id: str,
     request_id: str,
     build_id: str,
@@ -962,26 +1056,31 @@ priv fn lc_resume_worker_item(
     project_id: str,
     attempt_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let seen = tx.query_params(
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
+    }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+        let seen = lc_rows_tx(tx, 
             "SELECT 1 FROM blood_lifecycle_resume_items
              WHERE mission_id=? AND request_id=? AND kind='worker' AND target_id=?",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(attempt_id),
+                sql.text(mission_id),
+                sql.text(request_id),
+                sql.text(attempt_id),
             ],
         )?
         if !seen.is_empty() {
             return ()
         }
 
-        let attempt_rows = tx.query_params(
+        let attempt_rows = lc_rows_tx(tx, 
             "SELECT a.build_id,a.slice_id,a.state,b.mission_id
              FROM blood_multi_attempts a JOIN blood_multi_builds b ON b.build_id=a.build_id
              WHERE a.attempt_id=?",
-            [bsqlite.OwnedVal.text(attempt_id)],
+            [sql.text(attempt_id)],
         )?
         if attempt_rows.is_empty() {
             fail host_blood.missions.delivery.Error.StaleAttempt
@@ -994,12 +1093,12 @@ priv fn lc_resume_worker_item(
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
 
-        let slice_rows = tx.query_params(
+        let slice_rows = lc_rows_tx(tx, 
             "SELECT state,attempt_id,base_commit,error_code,project_id
              FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
             [
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(slice_id),
+                sql.text(build_id),
+                sql.text(slice_id),
             ],
         )?
         if slice_rows.is_empty() {
@@ -1021,21 +1120,21 @@ priv fn lc_resume_worker_item(
             fail host_blood.missions.delivery.Error.StoreUnavailable
         }
 
-        let control_rows = tx.query_params(
+        let control_rows = lc_rows_tx(tx, 
             "SELECT intent,generation,requeued FROM blood_multi_worker_control WHERE attempt_id=?",
-            [bsqlite.OwnedVal.text(attempt_id)],
+            [sql.text(attempt_id)],
         )?
         let (intent, generation): (Option<str>, u64) = if control_rows.is_empty() {
-            let _ = tx.exec_params(
+            let _ = lc_exec_tx(tx, 
                 "INSERT INTO blood_multi_worker_control(
                     attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
                  VALUES(?,?,?,?,NULL,0,0,?)",
                 [
-                    bsqlite.OwnedVal.text(attempt_id),
-                    bsqlite.OwnedVal.text(build_id),
-                    bsqlite.OwnedVal.text(slice_id),
-                    bsqlite.OwnedVal.text(mission_id),
-                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    sql.text(attempt_id),
+                    sql.text(build_id),
+                    sql.text(slice_id),
+                    sql.text(mission_id),
+                    sql.int(ts_ms.to_i64()),
                 ],
             )?
             (.None, 0u64)
@@ -1052,21 +1151,21 @@ priv fn lc_resume_worker_item(
             return ()
         }
 
-        let busy = tx.query_params(
+        let busy = lc_rows_tx(tx, 
             "SELECT 1 FROM blood_multi_slices
              WHERE project_id=? AND (state IN ('running','awaiting_integration')
                 OR (state='queued' AND attempt_id IS NOT NULL)) LIMIT 1",
-            [bsqlite.OwnedVal.text(project_id)],
+            [sql.text(project_id)],
         )?
         if !busy.is_empty() {
             fail host_blood.missions.delivery.Error.Busy
         }
 
-        let pin_rows = tx.query_params(
+        let pin_rows = lc_rows_tx(tx, 
             "SELECT tip_commit FROM blood_multi_pins WHERE build_id=? AND project_id=?",
             [
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(project_id),
+                sql.text(build_id),
+                sql.text(project_id),
             ],
         )?
         if pin_rows.is_empty() {
@@ -1076,16 +1175,16 @@ priv fn lc_resume_worker_item(
             fail host_blood.missions.delivery.Error.PinChanged
         }
 
-        let updated = tx.exec_params(
+        let updated = lc_exec_tx(tx, 
             "UPDATE blood_multi_slices
              SET state='queued',error_code=NULL,updated_ms=?
              WHERE build_id=? AND slice_id=? AND state='interrupted' AND attempt_id=?
                AND error_code='host_interrupted'",
             [
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(slice_id),
-                bsqlite.OwnedVal.text(attempt_id),
+                sql.int(ts_ms.to_i64()),
+                sql.text(build_id),
+                sql.text(slice_id),
+                sql.text(attempt_id),
             ],
         )?
         if updated != 1 {
@@ -1094,64 +1193,78 @@ priv fn lc_resume_worker_item(
         let .Some(next_generation) = host_blood.workers.next_persisted_generation(generation) else {
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
-        let bumped = tx.exec_params(
+        let bumped = lc_exec_tx(tx, 
             "UPDATE blood_multi_worker_control
              SET intent=NULL,requeued=1,generation=?,updated_ms=?
              WHERE attempt_id=? AND generation=?",
             [
-                bsqlite.OwnedVal.Int(next_generation.to_i64()),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                bsqlite.OwnedVal.text(attempt_id),
-                bsqlite.OwnedVal.Int(generation.to_i64()),
+                sql.int(next_generation.to_i64()),
+                sql.int(ts_ms.to_i64()),
+                sql.text(attempt_id),
+                sql.int(generation.to_i64()),
             ],
         )?
         if bumped != 1 {
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
-        let _ = tx.exec_params(
+        let _ = lc_exec_tx(tx, 
             "INSERT INTO blood_lifecycle_resume_items(
                 mission_id,request_id,build_id,kind,target_id,created_ms)
              VALUES(?,?,?,'worker',?,?)",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(attempt_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.text(mission_id),
+                sql.text(request_id),
+                sql.text(build_id),
+                sql.text(attempt_id),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
         ()
-    })?
+            })?
+        }
+    } catch {
+        host_blood.missions.delivery.Error.StaleAttempt => fail host_blood.missions.delivery.Error.StaleAttempt,
+        host_blood.missions.delivery.Error.Busy => fail host_blood.missions.delivery.Error.Busy,
+        host_blood.missions.delivery.Error.PinChanged => fail host_blood.missions.delivery.Error.PinChanged,
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        _ => fail sql.Error.Internal,
+    }
+    result
 }
 
 // --- Verify resume (retry semantics) ---------------------------------------
 
 priv fn lc_resume_multi_verify(
-    mut db: bsqlite.Database,
+    path: str,
     mission_id: str,
     request_id: str,
     build_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let seen = tx.query_params(
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
+    }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+        let seen = lc_rows_tx(tx, 
             "SELECT 1 FROM blood_lifecycle_resume_items
              WHERE mission_id=? AND request_id=? AND kind='verify' AND target_id=?",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(build_id),
+                sql.text(mission_id),
+                sql.text(request_id),
+                sql.text(build_id),
             ],
         )?
         if !seen.is_empty() {
             return ()
         }
-        if !lc_table_exists(mut tx, "blood_multi_reviews")? {
+        if !lc_table_exists(tx, "blood_multi_reviews")? {
             return ()
         }
-        let rows = tx.query_params(
+        let rows = lc_rows_tx(tx, 
             "SELECT phase,review_json FROM blood_multi_reviews WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         if rows.is_empty() {
             return ()
@@ -1180,69 +1293,81 @@ priv fn lc_resume_multi_verify(
         }
         // Queue the same retry state as Verify Retry. Never create or alter a
         // Merge authorization.
-        if lc_table_exists(mut tx, "blood_multi_merge_operations")? {
-            let active = tx.query_params(
+        if lc_table_exists(tx, "blood_multi_merge_operations")? {
+            let active = lc_rows_tx(tx, 
                 "SELECT 1 FROM blood_multi_merge_operations
                  WHERE build_id=? AND phase IN ('queued','running','done') LIMIT 1",
-                [bsqlite.OwnedVal.text(build_id)],
+                [sql.text(build_id)],
             )?
             if !active.is_empty() {
                 return ()
             }
         }
-        let changed = tx.exec_params(
+        let changed = lc_exec_tx(tx, 
             "UPDATE blood_multi_reviews SET phase='retry',review_json=NULL
              WHERE build_id=? AND phase=?",
             [
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(phase),
+                sql.text(build_id),
+                sql.text(phase),
             ],
         )?
         if changed != 1 {
             fail host_blood.missions.delivery.Error.StaleRevision
         }
-        let _ = tx.exec_params(
+        let _ = lc_exec_tx(tx, 
             "INSERT INTO blood_lifecycle_resume_items(
                 mission_id,request_id,build_id,kind,target_id,created_ms)
              VALUES(?,?,?,'verify',?,?)",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.text(mission_id),
+                sql.text(request_id),
+                sql.text(build_id),
+                sql.text(build_id),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
         ()
-    })?
+            })?
+        }
+    } catch {
+        host_blood.missions.delivery.Error.StaleRevision => fail host_blood.missions.delivery.Error.StaleRevision,
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        _ => fail sql.Error.Internal,
+    }
+    result
 }
 
 priv fn lc_resume_legacy_verify(
-    mut db: bsqlite.Database,
+    path: str,
     mission_id: str,
     request_id: str,
     build_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
-        let seen = tx.query_params(
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail host_blood.missions.delivery.Error.StoreUnavailable
+    }
+    let result = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+        let seen = lc_rows_tx(tx, 
             "SELECT 1 FROM blood_lifecycle_resume_items
              WHERE mission_id=? AND request_id=? AND kind='verify' AND target_id=?",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(build_id),
+                sql.text(mission_id),
+                sql.text(request_id),
+                sql.text(build_id),
             ],
         )?
         if !seen.is_empty() {
             return ()
         }
-        if !lc_table_exists(mut tx, "blood_delivery_results")? {
+        if !lc_table_exists(tx, "blood_delivery_results")? {
             return ()
         }
-        let rows = tx.query_params(
+        let rows = lc_rows_tx(tx, 
             "SELECT phase,result FROM blood_delivery_results WHERE build_id=?",
-            [bsqlite.OwnedVal.text(build_id)],
+            [sql.text(build_id)],
         )?
         if rows.is_empty() {
             return ()
@@ -1269,77 +1394,111 @@ priv fn lc_resume_legacy_verify(
         if !interrupted {
             return ()
         }
-        if lc_table_exists(mut tx, "blood_merge_operations")? {
-            let active = tx.query_params(
+        if lc_table_exists(tx, "blood_merge_operations")? {
+            let active = lc_rows_tx(tx, 
                 "SELECT 1 FROM blood_merge_operations
                  WHERE build_id=? AND phase IN ('queued','running','done') LIMIT 1",
-                [bsqlite.OwnedVal.text(build_id)],
+                [sql.text(build_id)],
             )?
             if !active.is_empty() {
                 return ()
             }
         }
         let interrupted_verdict: host_blood.missions.verify.Verdict = .Blocked { code: "host_interrupted" }
-        let changed = tx.exec_params(
+        let changed = lc_exec_tx(tx, 
             "UPDATE blood_delivery_results
              SET phase='verify_blocked',result=?,verdict_receipt=NULL,reverify=1
              WHERE build_id=?",
             [
-                bsqlite.OwnedVal.text(std.json.encode(interrupted_verdict)),
-                bsqlite.OwnedVal.text(build_id),
+                sql.text(std.json.encode(interrupted_verdict)),
+                sql.text(build_id),
             ],
         )?
         if changed != 1 {
             fail host_blood.missions.delivery.Error.StaleRevision
         }
-        let _ = tx.exec_params(
+        let _ = lc_exec_tx(tx, 
             "INSERT INTO blood_lifecycle_resume_items(
                 mission_id,request_id,build_id,kind,target_id,created_ms)
              VALUES(?,?,?,'verify',?,?)",
             [
-                bsqlite.OwnedVal.text(mission_id),
-                bsqlite.OwnedVal.text(request_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.text(build_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                sql.text(mission_id),
+                sql.text(request_id),
+                sql.text(build_id),
+                sql.text(build_id),
+                sql.int(ts_ms.to_i64()),
             ],
         )?
         ()
-    })?
+            })?
+        }
+    } catch {
+        host_blood.missions.delivery.Error.StaleRevision => fail host_blood.missions.delivery.Error.StaleRevision,
+        host_blood.missions.delivery.Error.StoreUnavailable => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        _ => fail sql.Error.Internal,
+    }
+    result
 }
 
 // --- Cells and helpers ------------------------------------------------------
 
-priv fn lc_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
-    )?
-    let .Some(value) = lc_int_at(rows, 0, 0) else { return false }
-    value > 0
+priv fn lc_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
 }
 
-priv fn lc_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { host_blood.missions.delivery.Error } {
+priv fn lc_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn lc_exec_script_tx(tx: sql.Tx, script: str) needs { sql.Db } fails { sql.Error } {
+    for part in script.split(";") {
+        let stmt = part.trim()
+        if stmt.is_empty() { continue }
+        let _ = lc_exec_tx(tx, stmt.clone(), [])?
+    }
+}
+
+priv fn lc_val_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(ordinal) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
+}
+
+priv fn lc_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let count = tx.scalar_opt<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
+    )?
+    match count {
+        .Some(value) => value > 0i64,
+        .None => false,
+    }
+}
+
+priv fn lc_text(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { host_blood.missions.delivery.Error } {
     match lc_text_at(rows, ordinal, column) {
         .Some(value) => value,
         .None => fail host_blood.missions.delivery.Error.StoreUnavailable,
     }
 }
 
-priv fn lc_text_at(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    match cell.as_str() {
-        .Some(value) => .Some(value.clone()),
-        .None => .None,
-    }
+priv fn lc_text_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(val) = lc_val_at(rows, ordinal, column) else { return .None }
+    let .Some(text) = val.as_str() else { return .None }
+    .Some(text.to_owned())
 }
 
-priv fn lc_int_at(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    cell.as_i64()
+priv fn lc_int_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(val) = lc_val_at(rows, ordinal, column) else { return .None }
+    val.as_i64()
 }
 
-priv fn lc_u64_at(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+priv fn lc_u64_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
     let .Some(value) = lc_int_at(rows, ordinal, column) else { return .None }
     if value < 0 { return .None }
     .Some(value.to_u64())

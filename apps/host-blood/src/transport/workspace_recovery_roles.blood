@@ -4,21 +4,21 @@ namespace host_blood
 /// binding kind instead of repeating their assignment, seal and runtime
 /// checks in recovery.
 pub layer AssessmentRecoveryOwner: host_blood.toolkits.codemode.AssessmentSubmissionOwner needs {
-    std.sys.Fs,
+    std.sys.Fs, sql.Db,
 } {
     fn current(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         binding: host_blood.toolkits.codemode.AssessmentBinding,
     ) -> bool fails { host_blood.toolkits.codemode.AssessmentSubmissionError } {
         match binding.kind {
             .Worker => provide { host_blood.workers.WorkerAssessmentSubmissionOwner } {
                 host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
-                    mut tx, binding.clone(),
+                    tx, binding.clone(),
                 )?
             },
             .Merge => provide { host_blood.missions.MergeAssessmentSubmissionOwner } {
                 host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
-                    mut tx, binding.clone(),
+                    tx, binding.clone(),
                 )?
             },
         }
@@ -39,7 +39,7 @@ priv fn wr_assessment_uuid(value: str) -> bool {
 pub fn list_assessment_workspace_recovery(
     path: str,
 ) -> Vec<str> needs {
-    std.sys.Fs, std.sys.Clock,
+    std.sys.Fs, std.sys.Clock, sql.Db,
     host_blood.toolkits.codemode.AssessmentSubmissionOwner,
     host_blood.toolkits.codemode.AssessmentRecoveryVerifier,
 } fails { WorkspaceRecoveryError } {
@@ -113,7 +113,7 @@ pub fn launch_assessment_pi_successor(
 pub fn resume_assessment_workspace_recovery(
     path: str, request_id: str, target: WorkspaceRecoveryTarget,
 ) -> WorkspaceRecoveryResult needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db,
     host_blood.toolkits.codemode.AssessmentSubmissionOwner,
     host_blood.toolkits.codemode.AssessmentRecoveryVerifier,
 } fails { WorkspaceRecoveryError } {
@@ -145,7 +145,7 @@ pub fn resume_assessment_workspace_recovery(
 
 /// Compose the callback implementations over one Host database.
 pub layer WorkspaceRecoveryRoles.Sqlite(path: str): WorkspaceRecoveryRoles needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db,
     OnboardingRecoveryAuthority, CaptainRecoveryAuthority, LeaderRecoveryAuthority,
     SubagentRecoveryAuthority,
     host_blood.toolkits.codemode.AssessmentSubmissionOwner,
@@ -193,21 +193,25 @@ priv fn live_workspace_recovery_route(
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return .Some(workspace_recovery_error_reply(.Store))
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-    provide {
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
-        host_blood.agents.Profiles.Sqlite(path),
-        host_blood.agents.Preferences.Sqlite(path),
-        host_blood.agents.Selections.Live,
-        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
-        host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
-        OnboardingRecoveryAuthority.Local,
-        CaptainRecoveryAuthority.Local,
-        LeaderRecoveryAuthority.LocalAt(root.clone()),
-        SubagentRecoveryAuthority.Local,
-        AssessmentRecoveryOwner,
-        host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),
-        WorkspaceRecoveryRoles.Sqlite(path),
-    } {
-        workspace_recovery_route_at(path, route, text)
-    }
+    let result = try {
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
+            host_blood.agents.Profiles.Sqlite(path),
+            host_blood.agents.Preferences.Sqlite(path),
+            host_blood.agents.Selections.Live,
+            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
+            host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
+            OnboardingRecoveryAuthority.Local,
+            CaptainRecoveryAuthority.Local,
+            LeaderRecoveryAuthority.LocalAt(root.clone()),
+            SubagentRecoveryAuthority.Local,
+            AssessmentRecoveryOwner,
+            host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),
+            WorkspaceRecoveryRoles.Sqlite(path),
+        } {
+            workspace_recovery_route_at(path, route, text)
+        }
+    } catch { _ => return .Some(workspace_recovery_error_reply(.Store)) }
+    result
 }

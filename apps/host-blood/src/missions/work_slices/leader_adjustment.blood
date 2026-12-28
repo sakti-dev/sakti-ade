@@ -194,21 +194,9 @@ priv struct LadjExistingRow {
     pub published_round: Option<i64>,
 }
 
-priv fn ladj_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
-    let rows = match try db.query_params(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
-        [bsqlite.OwnedVal.text(name)],
-    ) {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    !rows.is_empty()
-}
-
-priv fn ladj_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.clone())
+@derive(sql.Row)
+priv struct LadjHeldRow {
+    pub slice_id: str,
 }
 
 priv fn ladj_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } {
@@ -218,32 +206,30 @@ priv fn ladj_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, 
     found is .Some(_)
 }
 
-pub fn leader_adjustment_pending(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } {
-    if !(ladj_table_exists(mut db, "leader_adjustments")) { return false }
-    let rows = match try db.query_params(
-        "SELECT 1 FROM leader_adjustments WHERE build_id=? AND state!='applied' LIMIT 1",
-        [bsqlite.OwnedVal.text(build_id)],
+pub fn leader_adjustment_pending(tx: sql.Tx, build_id: str) -> bool needs { std.sys.Fs, sql.Db } {
+    if !(ladj_table_exists_tx(tx, "leader_adjustments")) { return false }
+    let found = match try tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM leader_adjustments WHERE build_id=${build_id.clone()} AND state!='applied' LIMIT 1",
     ) {
-        .Ok(rows) => rows,
+        .Ok(value) => value,
         .Err(_) => return false,
     }
-    !rows.is_empty()
+    found is .Some(_)
 }
 
-pub fn leader_adjustment_held(mut db: bsqlite.Database, build_id: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn leader_adjustment_held(tx: sql.Tx, build_id: str) -> Vec<str> needs { std.sys.Fs, sql.Db } {
     let held: Vec<str> = []
-    if !(ladj_table_exists(mut db, "leader_adjustment_fences")) { return held }
-    let rows = match try db.query_params(
-        "SELECT f.slice_id FROM leader_adjustment_fences f
+    if !(ladj_table_exists_tx(tx, "leader_adjustment_fences")) { return held }
+    let rows = match try tx.query_as<LadjHeldRow>(
+        sql"SELECT f.slice_id AS slice_id FROM leader_adjustment_fences f
          JOIN leader_adjustments j USING(turn_id)
-         WHERE j.build_id=? AND j.state IN ('holding','stale')",
-        [bsqlite.OwnedVal.text(build_id)],
+         WHERE j.build_id=${build_id.clone()} AND j.state IN ('holding','stale')",
     ) {
         .Ok(rows) => rows,
         .Err(_) => return held,
     }
-    for index in 0..rows.len() {
-        if ladj_text(rows, index, 0) is .Some(id) { held.push(id) }
+    for row in rows.view_of() {
+        held.push(row.slice_id.clone())
     }
     held
 }

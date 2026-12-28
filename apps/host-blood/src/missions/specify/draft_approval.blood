@@ -35,7 +35,7 @@ priv layer DraftApprovalAuthority(db: str): host_blood.toolkits.codemode.Approva
         .Some(host_blood.toolkits.codemode.approval_mode_key(draft_mode(db, lease.mission_id)?))
     }
     fn persist_mode(
-        mut _tx: bsqlite.Database, _lease: host_blood.toolkits.codemode.ApprovalLease, _mode: str,
+        _tx: sql.Tx, _lease: host_blood.toolkits.codemode.ApprovalLease, _mode: str,
     ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } { false }
 }
 

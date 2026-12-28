@@ -64,17 +64,16 @@ INSERT INTO valid_assessment_parents VALUES ('${WRAV_PARENT}');
 """
 
 priv layer WravOwner: host_blood.toolkits.codemode.AssessmentSubmissionOwner needs {
-    std.sys.Fs,
+    std.sys.Fs, sql.Db,
 } {
     fn current(
-        mut tx: bsqlite.Database,
+        tx: sql.Tx,
         binding: host_blood.toolkits.codemode.AssessmentBinding,
     ) -> bool fails { host_blood.toolkits.codemode.AssessmentSubmissionError } {
-        let rows = tx.query_params(
-            "SELECT 1 FROM valid_assessment_parents WHERE parent=?1",
-            [bsqlite.OwnedVal.text(binding.parent_id)],
+        let found = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM valid_assessment_parents WHERE parent=${binding.parent_id.clone()}",
         ) catch { _ => fail .Unavailable }
-        !rows.is_empty()
+        found is .Some(_)
     }
 }
 
@@ -234,13 +233,13 @@ test "assessment recovery public discovery and resume stay blocked at the native
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
         OnboardingRecoveryAuthority.FailClosed, CaptainRecoveryAuthority.FailClosed,
         LeaderRecoveryAuthority.FailClosed, SubagentRecoveryAuthority.FailClosed,
-        WravOwner, WravAcceptBoundary,
+        WravAcceptBoundary,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-public-boundary")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         wrav_seed(path.clone())?
-        provide { WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), WravOwner, WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
             let rows = WorkspaceRecoveryRoles.list("assessment".clone()) catch {
                 _ => assert false
             }
@@ -316,13 +315,13 @@ test "assessment recovery public resume commits one successor and replays exactl
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
         OnboardingRecoveryAuthority.FailClosed, CaptainRecoveryAuthority.FailClosed,
         LeaderRecoveryAuthority.FailClosed, SubagentRecoveryAuthority.FailClosed,
-        WravOwner, WravAcceptLauncher,
+        WravAcceptLauncher,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-public-resume")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         wrav_seed(path.clone())?
-        provide { WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), WravOwner, WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
             let first = resume_workspace_recovery(
                 path.clone(), wrav_submission(WRAV_REQUEST_A.clone(), WRAV_ATTEMPT.clone()),
             ) catch { _ => assert false }
@@ -377,13 +376,13 @@ test "assessment recovery public scope requires current owner and verified witne
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
         OnboardingRecoveryAuthority.FailClosed, CaptainRecoveryAuthority.FailClosed,
         LeaderRecoveryAuthority.FailClosed, SubagentRecoveryAuthority.FailClosed,
-        WravOwner, WravRejectVerifier,
+        WravRejectVerifier,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-public-proof")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("host.sqlite3")?
         wrav_seed(path.clone())?
-        provide { WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()), WravOwner, WorkspaceRecoveryRoles.Sqlite(path.clone()) } {
             let rows = WorkspaceRecoveryRoles.list("assessment".clone()) catch {
                 _ => assert false
             }

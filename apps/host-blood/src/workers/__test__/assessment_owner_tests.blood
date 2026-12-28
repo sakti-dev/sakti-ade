@@ -99,16 +99,107 @@ priv fn woa_session_sql(seal: str, successor: bool) -> str {
      INSERT INTO assessment_attempts(id,session,previous,state) VALUES('${WOA_SESSION_ATTEMPT}','${WOA_SESSION}',${previous},'running');"
 }
 
+priv fn woa_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn woa_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    if cell.is_null() { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
 priv fn woa_assignment(path: str) -> Option<WorkerAssessmentAssignment> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<WorkerAssessmentAssignment> {
-        worker_assessment_assignment(mut tx, WOA_NOTICE.clone(), false) catch {
-            WorkerAssessmentError.Invalid | WorkerAssessmentError.Stale | WorkerAssessmentError.Unavailable => .None,
-        }
-    })?
+    std.sys.Fs, std.sys.Clock,
+} fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> Option<WorkerAssessmentAssignment> {
+            worker_assessment_assignment(tx, WOA_NOTICE.clone(), false) catch {
+                WorkerAssessmentError.Invalid | WorkerAssessmentError.Stale | WorkerAssessmentError.Unavailable => .None,
+            }
+        })?
+    }
+}
+
+priv fn woa_current_tx(binding: host_blood.toolkits.codemode.AssessmentBinding) -> bool needs {
+    std.sys.Fs, sql.Db,
+} fails { WorkerAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            worker_assessment_current(tx, binding.clone())?
+        })?
+    } catch {
+        WorkerAssessmentError.Invalid => fail .Invalid,
+        WorkerAssessmentError.Stale => fail .Stale,
+        WorkerAssessmentError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    out
+}
+
+priv fn woa_publish_tx(binding: host_blood.toolkits.codemode.AssessmentBinding, result_json: str) -> bool needs {
+    std.sys.Fs, sql.Db,
+} fails { WorkerAssessmentError } {
+    let out = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            worker_assessment_publish(tx, binding.clone(), result_json.clone())?
+        })?
+    } catch {
+        WorkerAssessmentError.Invalid => fail .Invalid,
+        WorkerAssessmentError.Stale => fail .Stale,
+        WorkerAssessmentError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    out
+}
+
+priv fn woa_approved_tx(mission: str) -> Option<str> needs {
+    std.sys.Fs, sql.Db,
+} fails { WorkerAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<str> {
+            worker_assessment_approved_inputs(tx, mission.clone())?
+        })?
+    } catch {
+        WorkerAssessmentError.Invalid => fail .Invalid,
+        WorkerAssessmentError.Stale => fail .Stale,
+        WorkerAssessmentError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    out
+}
+
+priv fn woa_owner_current(binding: host_blood.toolkits.codemode.AssessmentBinding) -> bool needs {
+    std.sys.Fs, sql.Db, host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+} {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(tx, binding.clone())?
+        })?
+    } catch { _ => return false }
+    out
+}
+
+priv fn woa_owner_publish(
+    binding: host_blood.toolkits.codemode.AssessmentBinding, result_json: str,
+) -> bool needs {
+    std.sys.Fs, sql.Db, host_blood.toolkits.codemode.AssessmentOwnerPublisher,
+} {
+    let out = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            host_blood.toolkits.codemode.AssessmentOwnerPublisher.publish(
+                tx, binding.clone(), result_json.clone(),
+            )?
+        })?
+    } catch { _ => return false }
+    out
 }
 
 test "worker assessment notice state distinguishes live dispatch from parked successor" {
@@ -151,66 +242,67 @@ test "worker assessment current rechecks parked notice, versions, selection and 
         let binding = woa_binding(seal.clone())
         let db = bsqlite.Database.open_rw(path.clone())?
         defer bsqlite.Database.close(move db)
-        assert worker_assessment_current(mut db, binding.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        assert woa_current_tx(binding.clone())?
 
         // A live attempt refuses the parked notice state.
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='dispatching'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // Notice and phase versions must match the inherited attempt and run.
         let _ = db.exec("UPDATE worker_recovery_notices SET worker_version=3")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET worker_version=2,phase_version=3")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET phase_version=2")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // The frozen Worker selection must still resolve from the approved selection.
         let _ = db.exec("UPDATE worker_control SET selection_json='${WOA_OTHER_SELECTION}'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_control SET selection_json='${WOA_SELECTION}'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // Persisted authorization must still have every ready member and pinned spec.
         let _ = db.exec("UPDATE build_members SET state='failed'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE build_members SET state='ready'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // A ready generation, Build phase and clean control row are required.
         let _ = db.exec("UPDATE slice_generations SET state='planning'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE slice_generations SET state='ready'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE lifecycle_state SET phase='verify'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE lifecycle_state SET phase='build'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_control SET intent='pause'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_control SET intent=NULL")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE lifecycle_worker_attempts SET branch='bad-branch'")?
         let _ = db.exec("UPDATE slice_attempts SET branch='bad-branch'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let valid_branch = "sakti/w/${WOA_MISSION}/${WOA_ATTEMPT}"
         let _ = db.exec("UPDATE lifecycle_worker_attempts SET branch='${valid_branch}'")?
         let _ = db.exec("UPDATE slice_attempts SET branch='${valid_branch}'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // The selected runtime must remain enabled.
         let _ = db.exec("INSERT INTO agents_disabled(agent_id) VALUES('vibe')")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("DELETE FROM agents_disabled")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // A newer run generation invalidates the notice evidence.
         let _ = db.exec("UPDATE worker_runs SET generation=2")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_runs SET generation=1")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
 
         // Binding selection and seal must be exact.
         let wrong_selection = host_blood.toolkits.codemode.AssessmentBinding {
@@ -222,7 +314,7 @@ test "worker assessment current rechecks parked notice, versions, selection and 
             seal: seal.clone(),
             selection_json: WOA_OTHER_SELECTION.clone(),
         }
-        assert !worker_assessment_current(mut db, wrong_selection)?
+        assert !woa_current_tx(wrong_selection)?
         let wrong_seal = host_blood.toolkits.codemode.AssessmentBinding {
             kind: .Worker,
             session_id: WOA_SESSION.clone(),
@@ -232,19 +324,19 @@ test "worker assessment current rechecks parked notice, versions, selection and 
             seal: "stale".clone(),
             selection_json: WOA_SELECTION.clone(),
         }
-        assert !worker_assessment_current(mut db, wrong_seal)?
+        assert !woa_current_tx(wrong_seal)?
 
         // A successor attempt is parked only while the notice is unavailable.
         let _ = db.exec("UPDATE assessment_attempts SET previous='${WOA_PRIOR}' WHERE id='${WOA_SESSION_ATTEMPT}'")?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable'")?
-        assert worker_assessment_current(mut db, binding.clone())?
+        assert woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='dispatching'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE assessment_attempts SET previous=NULL WHERE id='${WOA_SESSION_ATTEMPT}'")?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable'")?
-        assert !worker_assessment_current(mut db, binding.clone())?
+        assert !woa_current_tx(binding.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='dispatching'")?
-        assert worker_assessment_current(mut db, binding)?
+        assert woa_current_tx(binding)?
 
         // Fresh reservation has no assessment attempt yet and requires dispatching.
         let fresh = host_blood.toolkits.codemode.AssessmentBinding {
@@ -256,9 +348,10 @@ test "worker assessment current rechecks parked notice, versions, selection and 
             seal: seal.clone(),
             selection_json: WOA_SELECTION.clone(),
         }
-        assert worker_assessment_current(mut db, fresh.clone())?
+        assert woa_current_tx(fresh.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable'")?
-        assert !worker_assessment_current(mut db, fresh)?
+        assert !woa_current_tx(fresh)?
+        }
     }
 }
 
@@ -270,32 +363,33 @@ test "worker assessment publication validates advice and requires the parked not
         woa_seed(path.clone(), "unavailable".clone())?
         let db = bsqlite.Database.open_rw(path.clone())?
         defer bsqlite.Database.close(move db)
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
         let binding = woa_binding("seal".clone())
         let runs_before = db.query("SELECT count(*) FROM worker_runs")?
         let attempt_before = db.query("SELECT state FROM lifecycle_worker_attempts WHERE attempt_id='${WOA_ATTEMPT}'")?
 
         // Invalid advice never changes the notice.
-        assert !worker_assessment_publish(mut db, binding.clone(), "{}".clone())?
-        assert !worker_assessment_publish(mut db, binding.clone(), "{\"action\":\"pause\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null}".clone())?
-        assert !worker_assessment_publish(mut db, binding.clone(), "{\"action\":\"retry\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null,\"extra\":true}".clone())?
+        assert !woa_publish_tx(binding.clone(), "{}".clone())?
+        assert !woa_publish_tx(binding.clone(), "{\"action\":\"pause\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null}".clone())?
+        assert !woa_publish_tx(binding.clone(), "{\"action\":\"retry\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null,\"extra\":true}".clone())?
         let notice = db.query("SELECT state,advice_json FROM worker_recovery_notices WHERE notice_id='${WOA_NOTICE}'")?
         assert woa_text(notice, 0u64, 0u64) == .Some("unavailable".clone())
         assert woa_optional_text(notice, 0u64, 1u64) == .None
 
         // Field order is canonicalized and the parked notice becomes ready once.
         let reordered = "{\"suggested_direction\":null,\"reason\":\"Inspect the failed check.\",\"action\":\"retry\"}"
-        assert worker_assessment_publish(mut db, binding.clone(), reordered)?
+        assert woa_publish_tx(binding.clone(), reordered)?
         let published = db.query("SELECT state,advice_json FROM worker_recovery_notices WHERE notice_id='${WOA_NOTICE}'")?
         assert woa_text(published, 0u64, 0u64) == .Some("ready".clone())
         assert woa_text(published, 0u64, 1u64) == .Some(WOA_RETRY.clone())
-        assert !worker_assessment_publish(mut db, binding.clone(), WOA_ADVICE.clone())?
+        assert !woa_publish_tx(binding.clone(), WOA_ADVICE.clone())?
         let still = db.query("SELECT state,advice_json FROM worker_recovery_notices WHERE notice_id='${WOA_NOTICE}'")?
         assert woa_text(still, 0u64, 0u64) == .Some("ready".clone())
         assert woa_text(still, 0u64, 1u64) == .Some(WOA_RETRY.clone())
 
         // A live or already-consumed notice refuses publication.
         let _ = db.exec("UPDATE worker_recovery_notices SET state='dispatching',advice_json=NULL WHERE notice_id='${WOA_NOTICE}'")?
-        assert !worker_assessment_publish(mut db, binding.clone(), WOA_ADVICE.clone())?
+        assert !woa_publish_tx(binding.clone(), WOA_ADVICE.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable',advice_json=NULL WHERE notice_id='${WOA_NOTICE}'")?
         let merge_binding = host_blood.toolkits.codemode.AssessmentBinding {
             kind: .Merge,
@@ -306,9 +400,9 @@ test "worker assessment publication validates advice and requires the parked not
             seal: "seal".clone(),
             selection_json: WOA_SELECTION.clone(),
         }
-        assert !worker_assessment_publish(mut db, merge_binding, WOA_ADVICE.clone())?
+        assert !woa_publish_tx(merge_binding, WOA_ADVICE.clone())?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='dispatching' WHERE notice_id='${WOA_NOTICE}'")?
-        assert !worker_assessment_publish(mut db, binding.clone(), WOA_ADVICE)?
+        assert !woa_publish_tx(binding.clone(), WOA_ADVICE)?
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable' WHERE notice_id='${WOA_NOTICE}'")?
 
         // Publication neither launches a Worker nor changes the inherited attempt.
@@ -316,11 +410,12 @@ test "worker assessment publication validates advice and requires the parked not
         assert runs_after.len() == runs_before.len()
         let attempt_after = db.query("SELECT state FROM lifecycle_worker_attempts WHERE attempt_id='${WOA_ATTEMPT}'")?
         assert woa_text(attempt_after, 0u64, 0u64) == woa_text(attempt_before, 0u64, 0u64)
+        }
     }
 }
 
 test "worker assessment owner layers expose the transactional owner contract" {
-    provide { std.sys.Host, WorkerAssessmentSubmissionOwner, WorkerAssessmentPublisher } {
+    provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("worker-owner-layer")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -332,23 +427,22 @@ test "worker assessment owner layers expose the transactional owner contract" {
         let binding = woa_binding(seal)
         let db = bsqlite.Database.open_rw(path.clone())?
         defer bsqlite.Database.close(move db)
-        let current = host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
-            mut db, binding.clone(),
-        ) catch { _ => false }
+        provide {
+            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+            WorkerAssessmentSubmissionOwner, WorkerAssessmentPublisher,
+        } {
+        let current = woa_owner_current(binding.clone())
         assert current
         let _ = db.exec("UPDATE worker_recovery_notices SET state='unavailable' WHERE notice_id='${WOA_NOTICE}'")?
         let _ = db.exec("UPDATE assessment_attempts SET previous='${WOA_PRIOR}' WHERE id='${WOA_SESSION_ATTEMPT}'")?
-        let current_parked = host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
-            mut db, binding.clone(),
-        ) catch { _ => false }
+        let current_parked = woa_owner_current(binding.clone())
         assert current_parked
-        let published = host_blood.toolkits.codemode.AssessmentOwnerPublisher.publish(
-            mut db, binding, WOA_ADVICE.clone(),
-        ) catch { _ => false }
+        let published = woa_owner_publish(binding, WOA_ADVICE.clone())
         assert published
         let rows = db.query("SELECT state,advice_json FROM worker_recovery_notices WHERE notice_id='${WOA_NOTICE}'")?
         assert woa_text(rows, 0u64, 0u64) == .Some("ready".clone())
         assert woa_text(rows, 0u64, 1u64) == .Some(WOA_ADVICE.clone())
+        }
     }
 }
 
@@ -361,17 +455,19 @@ test "worker assessment pins saved reference evidence into approved inputs" {
         woa_seed(path.clone(), "dispatching".clone())?
         let db = bsqlite.Database.open_rw(path.clone())?
         defer bsqlite.Database.close(move db)
-        let base = worker_assessment_approved_inputs(mut db, WOA_MISSION.clone())?
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        let base = woa_approved_tx(WOA_MISSION.clone())?
         assert base == .Some("4482047e6de8e33adf7b0cbd574e5f06ca65346987d509421beecb657a8db01f".clone())
         let _ = db.exec("INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES('${WOA_MISSION}',1,0,'ref-1','{\"id\":\"ref-1\"}','Reviewed\n','5fa0909231d53d57238b1df66ecdf79ca8ed0e18e448ad11a4821c9ce9d864ca')")?
-        let pinned = worker_assessment_approved_inputs(mut db, WOA_MISSION.clone())?
+        let pinned = woa_approved_tx(WOA_MISSION.clone())?
         assert pinned.is_some()
         assert pinned != base
         let _ = db.exec("UPDATE specify_revision_references SET content='Changed\n'")?
-        assert worker_assessment_approved_inputs(mut db, WOA_MISSION.clone())? == .None
+        assert woa_approved_tx(WOA_MISSION.clone())? == .None
         let _ = db.exec("UPDATE specify_revision_references SET content='Reviewed\n',sha256='bad'")?
-        assert worker_assessment_approved_inputs(mut db, WOA_MISSION.clone())? == .None
+        assert woa_approved_tx(WOA_MISSION.clone())? == .None
         let _ = db.exec("UPDATE specify_revision_references SET sha256='5fa0909231d53d57238b1df66ecdf79ca8ed0e18e448ad11a4821c9ce9d864ca',ordinal=2")?
-        assert worker_assessment_approved_inputs(mut db, WOA_MISSION.clone())? == .None
+        assert woa_approved_tx(WOA_MISSION.clone())? == .None
+        }
     }
 }

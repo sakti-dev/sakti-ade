@@ -44,18 +44,60 @@ priv fn ap_owner() -> OverflowOwner {
     }
 }
 
-priv fn ap_publish_committed(fixture: ApFixture, id: str, text: str, ended_ms: u64) needs {
-    std.sys.Fs, std.os.Libc,
+priv fn ap_stage_tx(
+    fixture: ApFixture, id: str, content: [u8], ended_ms: u64,
+) -> Result<OverflowArtifact, OverflowPublishError> needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
 } {
-    let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-    let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-    let content = std.bytes.of_str(text.clone())
-    let artifact = stage_overflow(mut db, fixture.root.clone(), ap_owner(), id.clone(), content.view_of(), ended_ms) catch {
-        _ => assert false,
+    let result: Result<OverflowArtifact, OverflowPublishError> = try {
+        let produced = provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> OverflowArtifact {
+                stage_overflow(tx, fixture.root.clone(), ap_owner(), id.clone(), content, ended_ms)?
+            })?
+        }
+        let ok: Result<OverflowArtifact, OverflowPublishError> = .Ok(produced)
+        ok
+    } catch {
+        OverflowPublishError.InvalidRequest => .Err(OverflowPublishError.InvalidRequest),
+        OverflowPublishError.Conflict => .Err(OverflowPublishError.Conflict),
+        OverflowPublishError.Unavailable => .Err(OverflowPublishError.Unavailable),
+        _ => .Err(OverflowPublishError.Unavailable),
     }
-    let _ = db.exec_params("COMMIT", []) catch { _ => assert false }
+    result
+}
+
+priv fn ap_stage_rolled_back(
+    fixture: ApFixture, id: str, content: [u8], ended_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let slot: std.sync.Mutex<Option<OverflowArtifact>> = std.sync.Mutex.new(.None)
+    let _ = try {
+        provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let artifact = stage_overflow(
+                    tx, fixture.root.clone(), ap_owner(), id.clone(), content, ended_ms,
+                ) catch { _ => assert false }
+                slot.with(|mut held: Option<OverflowArtifact>| -> () {
+                    held = .Some(artifact)
+                })
+                fail OverflowPublishError.Unavailable
+            })?
+        }
+    } catch { _ => () }
+    match std.sync.Mutex.into_inner(move slot) {
+        .Some(artifact) => artifact.discard(),
+        .None => (),
+    }
+}
+
+priv fn ap_publish_committed(fixture: ApFixture, id: str, text: str, ended_ms: u64) needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
+    let content = std.bytes.of_str(text.clone())
+    let artifact = match ap_stage_tx(fixture, id, content.view_of(), ended_ms) {
+        .Ok(value) => value,
+        .Err(_) => assert false,
+    }
     artifact.keep()
-    bsqlite.Database.close(move db)
 }
 
 priv fn ap_read(fixture: ApFixture, id: str, offset: u64, limit: u64) -> Result<Option<CodemodeOverflowSlice>, ArtifactReadError> needs {
@@ -107,25 +149,16 @@ test "overflow publish leaves no file after rollback and replays the committed I
         let temp = std.test.TempDir.with_prefix("artifact-rollback")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ap_fixture(temp.path(), 0o700)?
-        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
         let first = std.bytes.of_str("first")
-        let artifact = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "output", first.view_of(), 1u64) catch {
-            _ => assert false,
-        }
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
-        artifact.discard()
+        ap_stage_rolled_back(fixture, "output", first.view_of(), 1u64)
         assert !(std.sys.Fs.exists(std.path.join(fixture.directory.clone(), "output.txt"))?)
         assert ap_read(fixture, "output", 0u64, 40u64) is .Ok(.None)
 
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
         let second = std.bytes.of_str("second")
-        let committed = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "output", second.view_of(), 2u64) catch {
-            _ => assert false,
+        let committed = match ap_stage_tx(fixture, "output", second.view_of(), 2u64) {
+            .Ok(value) => value,
+            .Err(_) => assert false,
         }
-        let _ = db.exec_params("COMMIT", []) catch { _ => assert false }
         committed.keep()
         let slice = match ap_read(fixture, "output", 0u64, 40u64) {
             .Ok(.Some(value)) => value,
@@ -141,20 +174,12 @@ test "overflow publish refuses receipt and file collisions without overwriting" 
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ap_fixture(temp.path(), 0o700)?
         ap_publish_committed(fixture, "one", "first", 1u64)
-        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
-
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
         let overwrite = std.bytes.of_str("overwrite")
-        let duplicate = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "one", overwrite.view_of(), 2u64)?
-            false
-        } catch {
-            OverflowPublishError.Conflict => true,
+        let duplicate = match ap_stage_tx(fixture, "one", overwrite.view_of(), 2u64) {
+            .Err(.Conflict) => true,
             _ => false,
         }
         assert duplicate
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
         let kept = match ap_read(fixture, "one", 0u64, 40u64) {
             .Ok(.Some(value)) => value,
             _ => assert false,
@@ -163,53 +188,35 @@ test "overflow publish refuses receipt and file collisions without overwriting" 
 
         // A missing file does not free a previously receipted ID for reuse.
         std.os.unlink(std.path.join(fixture.directory.clone(), "one.txt"))?
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-        let reused = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "one", overwrite.view_of(), 3u64)?
-            false
-        } catch {
-            OverflowPublishError.Conflict => true,
+        let reused = match ap_stage_tx(fixture, "one", overwrite.view_of(), 3u64) {
+            .Err(.Conflict) => true,
             _ => false,
         }
         assert reused
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
         assert !(std.sys.Fs.exists(std.path.join(fixture.directory.clone(), "one.txt"))?)
 
         // A stray file under an unreceipted name is never overwritten.
         std.sys.write_text(std.path.join(fixture.directory.clone(), "two.txt"), "existing")?
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-        let collision = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "two", overwrite.view_of(), 4u64)?
-            false
-        } catch {
-            OverflowPublishError.Conflict => true,
+        let collision = match ap_stage_tx(fixture, "two", overwrite.view_of(), 4u64) {
+            .Err(.Conflict) => true,
             _ => false,
         }
         assert collision
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
         assert std.sys.Fs.read_text(std.path.join(fixture.directory.clone(), "two.txt"))? == "existing"
 
         // Malformed IDs and non-UTF-8 content are refused before publication.
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-        let malformed = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "../escape", overwrite.view_of(), 5u64)?
-            false
-        } catch {
-            OverflowPublishError.InvalidRequest => true,
+        let malformed = match ap_stage_tx(fixture, "../escape", overwrite.view_of(), 5u64) {
+            .Err(.InvalidRequest) => true,
             _ => false,
         }
         assert malformed
         let invalid = std.bytes.Bytes.new()
         invalid.push_byte(255u8)
-        let bad = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "bad", invalid.view_of(), 5u64)?
-            false
-        } catch {
-            OverflowPublishError.InvalidRequest => true,
+        let bad = match ap_stage_tx(fixture, "bad", invalid.view_of(), 5u64) {
+            .Err(.InvalidRequest) => true,
             _ => false,
         }
         assert bad
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
     }
 }
 
@@ -222,33 +229,21 @@ test "overflow publish refuses a linked or non-private artifact directory" {
         defer std.test.TempDir.close_quiet(move outside)
         std.sys.Fs.remove_tree(fixture.directory.clone())?
         std.os.symlink(outside.path(), fixture.directory.clone())?
-        let db = bsqlite.Database.open_rw(fixture.database.clone()) catch { _ => assert false }
-        defer bsqlite.Database.close(move db)
         let content = std.bytes.of_str("escaped")
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-        let linked = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "bad", content.view_of(), 1u64)?
-            false
-        } catch {
-            OverflowPublishError.Unavailable => true,
+        let linked = match ap_stage_tx(fixture, "bad", content.view_of(), 1u64) {
+            .Err(.Unavailable) => true,
             _ => false,
         }
         assert linked
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
         assert !(std.sys.Fs.exists(std.path.join(outside.path(), "bad.txt"))?)
 
         std.os.unlink(fixture.directory.clone())?
         std.sys.Fs.create_dir_mode(fixture.directory.clone(), 0o755)?
-        let _ = db.exec_params("BEGIN IMMEDIATE", []) catch { _ => assert false }
-        let loose = try {
-            let _ = stage_overflow(mut db, fixture.root.clone(), ap_owner(), "bad", content.view_of(), 2u64)?
-            false
-        } catch {
-            OverflowPublishError.Unavailable => true,
+        let loose = match ap_stage_tx(fixture, "bad", content.view_of(), 2u64) {
+            .Err(.Unavailable) => true,
             _ => false,
         }
         assert loose
-        let _ = db.exec_params("ROLLBACK", []) catch { _ => assert false }
         assert !(std.sys.Fs.exists(std.path.join(fixture.directory.clone(), "bad.txt"))?)
     }
 }

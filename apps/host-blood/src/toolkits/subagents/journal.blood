@@ -99,6 +99,14 @@ priv struct JournalSettleRow {
     pub state: str,
 }
 
+@derive(sql.Row)
+priv struct CurrentAttemptRow {
+    pub child_status: str,
+    pub attempt_id: str,
+    pub cancelled: i64,
+    pub attempt_state: str,
+}
+
 /// Fence running Captain background providers during graceful shutdown.
 pub fn interrupt_plan_background(path: str, ended_ms: u64) -> () needs {
     std.sys.Fs, std.sys.Clock,
@@ -160,28 +168,30 @@ priv fn journal_background_receipt(child_id: str, status: str) -> str {
     })
 }
 
-priv fn journal_db_error(error: bsqlite.Error) -> JournalError {
-    if error is .Constraint { .InvalidRequest } else { .Unavailable }
-}
-
 pub fn current_attempt(
-    mut db: bsqlite.Database, parent: Parent, child: str,
-) -> Option<CurrentAttempt> needs { std.sys.Fs } fails { JournalError } {
-    let rows = db.query_params(CURRENT_ATTEMPT_SQL, [
-        bsqlite.OwnedVal.text(host_blood.toolkits.codemode.scope_key(parent.scope)),
-        bsqlite.OwnedVal.text(parent.turn_id),
-        bsqlite.OwnedVal.text(child),
-    ]) ?? fail .Unavailable
-    if rows.is_empty() { return .None }
-    let status = rows.cell(0, 0) ?? fail .Unavailable
-    let attempt = rows.cell(0, 1) ?? fail .Unavailable
-    let cancelled = rows.cell(0, 2) ?? fail .Unavailable
-    let state = rows.cell(0, 3) ?? fail .Unavailable
+    tx: sql.Tx, parent: Parent, child: str,
+) -> Option<CurrentAttempt> needs { sql.Db } fails { JournalError } {
+    let scope = host_blood.toolkits.codemode.scope_key(parent.scope)
+    let turn_id = parent.turn_id.clone()
+    let found = tx.query_opt<CurrentAttemptRow>(
+        sql"SELECT r.status AS child_status, a.current_attempt AS attempt_id,
+                a.cancelled AS cancelled, t.state AS attempt_state
+            FROM subagent_runs r
+            JOIN subagent_assignments a ON a.child_id=r.id
+            JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
+            WHERE r.parent_scope=${scope.clone()} AND r.parent_id=${turn_id.clone()} AND r.id=${child.clone()}",
+    ) catch {
+        sql.Error.UniqueViolation => fail .InvalidRequest,
+        sql.Error.ForeignKeyViolation => fail .InvalidRequest,
+        sql.Error.Constraint => fail .InvalidRequest,
+        _ => fail .Unavailable,
+    }
+    let .Some(row) = found else { return .None }
     .Some(CurrentAttempt {
-        child_status: (status.as_str() ?? fail .Unavailable).clone(),
-        attempt_id: (attempt.as_str() ?? fail .Unavailable).clone(),
-        cancelled: (cancelled.as_i64() ?? fail .Unavailable) != 0i64,
-        attempt_state: (state.as_str() ?? fail .Unavailable).clone(),
+        child_status: row.child_status.clone(),
+        attempt_id: row.attempt_id.clone(),
+        cancelled: row.cancelled != 0i64,
+        attempt_state: row.attempt_state.clone(),
     })
 }
 
@@ -335,6 +345,8 @@ pub fn admit_child(
             })?
         }
     } catch {
+        JournalError.InvalidRequest => fail .InvalidRequest,
+        JournalError.Stale => fail .Stale,
         JournalError.Unavailable => fail .Unavailable,
         sql.Error.UniqueViolation => fail .InvalidRequest,
         sql.Error.ForeignKeyViolation => fail .InvalidRequest,

@@ -268,19 +268,22 @@ priv struct ArtWorkerFixture {
 }
 
 priv fn art_worker_assignment(path: str) -> Option<host_blood.workers.WorkerAssessmentAssignment> needs {
-    std.sys.Fs,
-} fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
-    defer bsqlite.Database.close(move db)
-    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<host_blood.workers.WorkerAssessmentAssignment> {
-        host_blood.workers.worker_assessment_assignment(mut tx, AR_W_NOTICE.clone(), true) catch {
-            _ => .None,
+    std.sys.Fs, std.sys.Clock,
+} {
+    let out = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.workers.WorkerAssessmentAssignment> {
+                host_blood.workers.worker_assessment_assignment(tx, AR_W_NOTICE.clone(), true) catch {
+                    _ => .None,
+                }
+            })?
         }
-    })?
+    } catch { _ => return .None }
+    out
 }
 
 priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
-    std.sys.Fs, std.os.Libc,
+    std.sys.Fs, std.os.Libc, std.sys.Clock,
 } fails { std.sys.IoError, bsqlite.Error } {
     let helper = art_install_helper(
         dir.clone(), "art-worker-helper".clone(),
@@ -326,7 +329,7 @@ INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permissio
 INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${AR_W_RUN_OP}','${AR_W_ATTEMPT}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
 INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state,advice_json) VALUES('${AR_W_NOTICE}','${AR_W_ATTEMPT}',2,2,'dirty_worktree','unavailable',NULL);
 ")?
-    let .Some(assignment) = art_worker_assignment(path.clone())? else { assert false }
+    let .Some(assignment) = art_worker_assignment(path.clone()) else { assert false }
     let seal = host_blood.workers.worker_assessment_assignment_seal(assignment.clone(), AR_W_NOTICE.clone())
     let selection_json = assignment.selection_json.clone()
     let base = std.path.join(root.clone(), "leader-cwd")
@@ -515,7 +518,7 @@ priv struct ArtMergeFixture {
 }
 
 priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
-    std.sys.Fs, std.os.Libc,
+    std.sys.Fs, std.os.Libc, std.sys.Clock,
 } fails { std.sys.IoError, bsqlite.Error } {
     let helper = art_install_helper(
         dir.clone(), "art-merge-helper".clone(),
@@ -658,10 +661,16 @@ priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
             bsqlite.OwnedVal.text(std.json.encode(evidence)),
         ],
     )?
-    let assignment = host_blood.missions.merge_assessment_assignment(mut db, AR_M_OP.clone(), true) catch {
-        _ => assert false,
-    }
-    let .Some(assignment) = assignment else { assert false }
+    let assignment_opt = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.missions.MergeAssessmentAssignment> {
+                host_blood.missions.merge_assessment_assignment(tx, AR_M_OP.clone(), true) catch {
+                    _ => .None,
+                }
+            })?
+        }
+    } catch { _ => .None }
+    let .Some(assignment) = assignment_opt else { assert false }
     let seal = host_blood.missions.merge_assessment_assignment_seal(assignment.clone(), AR_M_OP.clone())
     let selection = assignment.selection_json.clone()
     let base = std.path.join(root.clone(), "proposal-cwd")

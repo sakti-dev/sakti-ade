@@ -370,11 +370,15 @@ priv layer MatFakeEvidence(allow: bool): MergeAssessmentEvidence {
 }
 
 priv fn mat_owner_current(path: str, binding: host_blood.toolkits.codemode.AssessmentBinding) -> bool needs {
-    std.sys.Fs, host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+    std.sys.Fs, sql.Db, host_blood.toolkits.codemode.AssessmentSubmissionOwner,
 } {
-    let db = bsqlite.Database.open(path) ?? return false
-    defer bsqlite.Database.close(move db)
-    host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(mut db, binding) ?? false
+    let _ = path
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(tx, binding.clone())?
+        })?
+    } catch { _ => return false }
+    out
 }
 
 priv fn mat_owner_publish(
@@ -382,11 +386,71 @@ priv fn mat_owner_publish(
     binding: host_blood.toolkits.codemode.AssessmentBinding,
     result_json: str,
 ) -> bool needs {
-    std.sys.Fs, host_blood.toolkits.codemode.AssessmentOwnerPublisher,
+    std.sys.Fs, sql.Db, host_blood.toolkits.codemode.AssessmentOwnerPublisher,
 } {
-    let db = bsqlite.Database.open(path) ?? return false
-    defer bsqlite.Database.close(move db)
-    host_blood.toolkits.codemode.AssessmentOwnerPublisher.publish(mut db, binding, result_json) ?? false
+    let _ = path
+    let out = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            host_blood.toolkits.codemode.AssessmentOwnerPublisher.publish(
+                tx, binding.clone(), result_json.clone(),
+            )?
+        })?
+    } catch { _ => return false }
+    out
+}
+
+priv fn mat_input(operation_id: str, parked: bool) -> Option<MergeAssessmentInput> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<MergeAssessmentInput> {
+            merge_assessment_input(tx, operation_id.clone(), parked)?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
+}
+
+priv fn mat_current(operation_id: str, parked: bool) -> bool needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            merge_assessment_current(tx, operation_id.clone(), parked)?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
+}
+
+priv fn mat_assignment(operation_id: str, parked: bool) -> Option<MergeAssessmentAssignment> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<MergeAssessmentAssignment> {
+            merge_assessment_assignment(tx, operation_id.clone(), parked)?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
+}
+
+priv fn mat_approved(mission: str) -> Option<str> needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<str> {
+            merge_assessment_approved_inputs(tx, mission.clone())?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
+}
+
+priv fn mat_worker_approved(mission: str) -> Option<str> needs { std.sys.Fs, sql.Db } fails { host_blood.workers.WorkerAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> Option<str> {
+            host_blood.workers.worker_assessment_approved_inputs(tx, mission.clone())?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
+}
+
+priv fn mat_publish(operation_id: str, args_json: str) -> bool needs { std.sys.Fs, sql.Db } fails { MergeAssessmentError } {
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> bool {
+            merge_assessment_publish(tx, operation_id.clone(), args_json.clone())?
+        })?
+    } catch { _ => fail .Unavailable }
+    out
 }
 
 priv struct MatGitFixture {
@@ -491,7 +555,8 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
 
         let db = bsqlite.Database.open(path.clone())?
         defer bsqlite.Database.close(move db)
-        let live = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+        let live = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         let .Some(live) = live else { assert false }
         assert live.repair.operation_id == MA_OP
         assert live.repair.project_id == MA_PROJECT_A
@@ -500,12 +565,12 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
         assert live.authority.starts_with("[5,")
         assert live.authority.ends_with(",{}]")
 
-        let assignment = merge_assessment_assignment(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let assignment = mat_assignment(MA_OP.clone(), false) catch { _ => assert false }
         let .Some(assignment) = assignment else { assert false }
         assert assignment.mission == MA_MISSION
         assert assignment.selection == mat_leader()
         assert assignment.approved_inputs.len() == 64u64
-        let worker_fingerprint = host_blood.workers.worker_assessment_approved_inputs(mut db, MA_MISSION.clone()) catch { _ => assert false }
+        let worker_fingerprint = mat_worker_approved(MA_MISSION.clone()) catch { _ => assert false }
         assert worker_fingerprint == .Some(assignment.approved_inputs.clone())
         assert assignment.authority == "${assignment.approved_inputs}:${assignment.operation_authority}"
         assert assignment.repair.leader == mat_leader()
@@ -513,30 +578,30 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
         // A changed approval input changes the approved-input fingerprint.
         let before = assignment.approved_inputs.clone()
         mat_exec(path.clone(), "UPDATE mission_approvals SET brief_json='{\"changed\":true}'")?
-        let after = merge_assessment_approved_inputs(mut db, MA_MISSION.clone()) catch { _ => assert false }
+        let after = mat_approved(MA_MISSION.clone()) catch { _ => assert false }
         let .Some(after) = after else { assert false }
         assert after != before
         mat_exec(path.clone(), "UPDATE mission_approvals SET brief_json='{}'")?
 
         // Live requires the exact claimed version; parked accepts only +1.
         mat_exec(path.clone(), "UPDATE lifecycle_state SET version=6")?
-        let stale_live = merge_assessment_current(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let stale_live = mat_current(MA_OP.clone(), false) catch { _ => assert false }
         assert !stale_live
-        let stale_input = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let stale_input = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         assert stale_input.is_none()
         mat_exec(path.clone(), "UPDATE lifecycle_state SET version=5")?
 
         mat_park(path.clone())?
-        let live_after_park = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let live_after_park = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         assert live_after_park.is_none()
-        let parked = merge_assessment_input(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        let parked = mat_input(MA_OP.clone(), true) catch { _ => assert false }
         let .Some(parked) = parked else { assert false }
         assert parked.repair.input.build.mission_id == MA_MISSION
         assert parked.authority.starts_with("[5,")
-        assert merge_assessment_current(mut db, MA_OP.clone(), true) catch { _ => assert false }
-        let live_current = merge_assessment_current(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert mat_current(MA_OP.clone(), true) catch { _ => assert false }
+        let live_current = mat_current(MA_OP.clone(), false) catch { _ => assert false }
         assert !live_current
-        let parked_assignment = merge_assessment_assignment(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        let parked_assignment = mat_assignment(MA_OP.clone(), true) catch { _ => assert false }
         let .Some(parked_assignment) = parked_assignment else { assert false }
         assert parked_assignment.selection == mat_leader()
         assert parked_assignment.selection_json == std.json.encode(mat_leader())
@@ -546,9 +611,9 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
         assert parked_assignment.prompt == "Assess the recorded merge conflict."
 
         // Publication validates the parked authority and payload without changing Merge.
-        let good = merge_assessment_publish(mut db, MA_OP.clone(), "{\"candidate_commit\":\"${MA_CANDIDATE}\"}") ?? false
+        let good = mat_publish(MA_OP.clone(), "{\"candidate_commit\":\"${MA_CANDIDATE}\"}") ?? false
         assert good
-        let bad = merge_assessment_publish(mut db, MA_OP.clone(), "{\"candidate_commit\":\"short\"}") ?? false
+        let bad = mat_publish(MA_OP.clone(), "{\"candidate_commit\":\"short\"}") ?? false
         assert !bad
 
         // Owner contract: exact selection and parked publisher behavior.
@@ -601,13 +666,14 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
                 bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
             ],
         )?
-        let superseded = merge_assessment_current(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        let superseded = mat_current(MA_OP.clone(), true) catch { _ => assert false }
         assert !superseded
         mat_exec(path.clone(), "DELETE FROM mission_merge_operations WHERE operation_id='${MA_OP_NEWER}'")?
-        assert merge_assessment_current(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        assert mat_current(MA_OP.clone(), true) catch { _ => assert false }
         // No Merge acceptance or step/phase change happened in any guard.
         assert mat_db_text(mut db, "SELECT state FROM mission_merge_steps WHERE operation_id='${MA_OP}'") == .Some("aborted")
         assert mat_db_text(mut db, "SELECT phase FROM lifecycle_state WHERE build_id='${MA_BUILD}'") == .Some("in_review")
+        }
     }
 }
 
@@ -627,21 +693,20 @@ test "merge assessment rejects finished members and changed receipts" {
         let data = std.path.resolve(data) ?? data
         let path = std.path.join(data.clone(), "host.sqlite3")
         mat_seed(path.clone(), mat_fixture_seed(data.clone()))?
-        let db = bsqlite.Database.open(path.clone())?
-        defer bsqlite.Database.close(move db)
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
 
         // A current-review receipt on the repair member is a finished member.
         mat_add_receipt(path.clone(), MA_PROJECT_A.clone(), MA_REVIEW.clone(), "refs/heads/main",
             MA_MISSION_A.clone(), MA_RECEIPT.clone())?
-        let finished = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let finished = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         assert finished.is_none()
-        assert !(merge_assessment_current(mut db, MA_OP.clone(), false) ?? false)
+        assert !(mat_current(MA_OP.clone(), false) ?? false)
 
         // A valid receipt on another Project is allowed and enters the authority.
         mat_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
         mat_add_receipt(path.clone(), MA_PROJECT_B.clone(), MA_REVIEW.clone(), "refs/heads/main",
             MA_MISSION_B.clone(), MA_RECEIPT.clone())?
-        let with_receipt = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let with_receipt = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         let .Some(with_receipt) = with_receipt else { assert false }
         assert with_receipt.authority.contains("\"${MA_PROJECT_B}\":\"${MA_RECEIPT}\"")
 
@@ -649,15 +714,16 @@ test "merge assessment rejects finished members and changed receipts" {
         mat_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
         mat_add_receipt(path.clone(), MA_PROJECT_B.clone(), MA_REVIEW.clone(), "refs/heads/main",
             MA_MISSION_A.clone(), MA_RECEIPT.clone())?
-        let changed = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let changed = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         assert changed.is_none()
         mat_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
 
         // An earlier review receipt requires the reviewed project to carry that merged commit.
         mat_add_receipt(path.clone(), MA_PROJECT_B.clone(), "12121212-1212-4212-8212-121212121212",
             "refs/heads/main", MA_MISSION_B.clone(), MA_RECEIPT.clone())?
-        let prior = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let prior = mat_input(MA_OP.clone(), false) catch { _ => assert false }
         assert prior.is_none()
+        }
     }
 }
 

@@ -167,46 +167,56 @@ priv const AR_INSERT_SUCCESSOR_SQL: str =
 priv const AR_SET_ACTIVE_SQL: str =
     "UPDATE assessment_sessions SET active=?1 WHERE id=?2 AND active=?3"
 
-priv fn ar_db_error(error: bsqlite.Error) -> AssessmentRecoveryError {
-    if error is .Constraint { .InvalidRequest } else { .Unavailable }
-}
-
-priv fn ar_open(path: str, writable: bool) -> bsqlite.Database needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { AssessmentRecoveryError } {
-    let db = try {
-        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
-    } catch {
-        _ => fail .Unavailable,
+priv fn ar_sql_error(error: sql.Error) -> AssessmentRecoveryError {
+    if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {
+        .InvalidRequest
+    } else {
+        .Unavailable
     }
-    db.set_busy_timeout(std.time.millis(500))
-    db
 }
 
-priv fn ar_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+@derive(sql.Row)
+priv struct ArTargetRow {
+    pub targets: str,
 }
 
-priv fn ar_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.clone())
+@derive(sql.Row)
+priv struct ArReceiptRow {
+    pub attempt_id: str,
+    pub outcome: str,
+    pub reason: Option<str>,
 }
 
-priv fn ar_required_text(
-    rows: bsqlite.RowSet, row: u64, column: u64,
-) -> str fails { AssessmentRecoveryError } {
-    ar_text(rows, row, column) ?? fail .Unavailable
+priv fn ar_load_candidate_tx(
+    tx: sql.Tx, session_id: str,
+) -> Option<AssessmentRecoveryCandidate> needs { sql.Db } fails { AssessmentRecoveryError } {
+    if !ar_uuid(session_id.clone()) { return .None }
+    let row = tx.query_opt<AssessmentRecoveryCandidate>(
+        sql"SELECT s.id AS session_id,s.parent AS parent_id,s.mission AS mission_id,
+                   s.kind AS kind,s.seal AS seal,s.selection AS selection_json,
+                   s.cwd_identity AS cwd_identity,a.id AS attempt_id,a.state AS state,
+                   a.previous IS NOT NULL AS successor,a.witness AS witness_json
+            FROM assessment_sessions s
+            JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+            WHERE s.id=${session_id.clone()}",
+    ) catch { error => fail ar_sql_error(error) }
+    row
 }
 
-priv fn ar_int(
-    rows: bsqlite.RowSet, row: u64, column: u64,
-) -> i64 fails { AssessmentRecoveryError } {
-    let .Some(cell) = rows.cell(row, column) else { fail .Unavailable }
-    cell.as_i64() ?? fail .Unavailable
+priv fn ar_visible_ids(
+    tx: sql.Tx,
+) -> Vec<str> needs { sql.Db } fails { AssessmentRecoveryError } {
+    let rows = tx.query_as<AssessmentRecoveryIdRow>(
+        sql"SELECT s.id AS session_id FROM assessment_sessions s
+            JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+            WHERE a.state IN ('interrupted','unknown')
+            ORDER BY s.id",
+    ) catch { error => fail ar_sql_error(error) }
+    let ids: Vec<str> = []
+    for row in rows.view_of() {
+        ids.push(row.session_id.clone())
+    }
+    ids
 }
 
 priv fn ar_uuid(value: str) -> bool {
@@ -284,49 +294,6 @@ pub layer AssessmentRecoveryVerifier.Local(
     }
 }
 
-priv fn ar_candidate(
-    rows: bsqlite.RowSet,
-) -> Option<AssessmentRecoveryCandidate> fails { AssessmentRecoveryError } {
-    if rows.is_empty() { return .None }
-    .Some(AssessmentRecoveryCandidate {
-        session_id: ar_required_text(rows, 0u64, 0u64)?,
-        parent_id: ar_required_text(rows, 0u64, 1u64)?,
-        kind: ar_required_text(rows, 0u64, 2u64)?,
-        mission_id: ar_required_text(rows, 0u64, 3u64)?,
-        seal: ar_required_text(rows, 0u64, 4u64)?,
-        selection_json: ar_required_text(rows, 0u64, 5u64)?,
-        cwd_identity: ar_required_text(rows, 0u64, 6u64)?,
-        attempt_id: ar_required_text(rows, 0u64, 7u64)?,
-        state: ar_required_text(rows, 0u64, 8u64)?,
-        successor: ar_int(rows, 0u64, 9u64)? == 1i64,
-        witness_json: ar_optional_text(rows, 0u64, 10u64),
-    })
-}
-
-priv fn ar_load_candidate(
-    mut db: bsqlite.Database, session_id: str,
-) -> Option<AssessmentRecoveryCandidate> needs { std.sys.Fs } fails {
-    AssessmentRecoveryError,
-} {
-    if !ar_uuid(session_id.clone()) { return .None }
-    let rows = db.query_params(AR_LOAD_SQL, [
-        bsqlite.OwnedVal.text(session_id),
-    ]) catch { error => fail ar_db_error(error) }
-    ar_candidate(rows)?
-}
-
-priv fn ar_visible_ids(
-    mut db: bsqlite.Database,
-) -> Vec<str> needs { std.sys.Fs } fails { AssessmentRecoveryError } {
-    let rows = db.query(AR_VISIBLE_IDS_SQL) catch { error => fail ar_db_error(error) }
-    let ids: Vec<str> = []
-    for index in 0..rows.len() {
-        let .Some(id) = ar_text(rows, index, 0u64) else { fail .Unavailable }
-        ids.push(id)
-    }
-    ids
-}
-
 priv fn ar_binding(
     candidate: AssessmentRecoveryCandidate,
 ) -> AssessmentBinding fails { AssessmentRecoveryError } {
@@ -348,14 +315,23 @@ priv fn ar_binding(
 
 /// Check for durable effects inside the caller’s existing SQLite transaction.
 pub fn assessment_attempt_no_effects_in(
-    mut db: bsqlite.Database, attempt_id: str,
-) -> bool needs { std.sys.Fs } fails { AssessmentRecoveryError } {
-    let rows = db.query_params(AR_NO_EFFECTS_SQL, [
-        bsqlite.OwnedVal.text(attempt_id),
-    ]) catch { error => fail ar_db_error(error) }
-    if rows.is_empty() { fail .Unavailable }
-    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Unavailable }
-    let flag = cell.as_i64() ?? fail .Unavailable
+    tx: sql.Tx, attempt_id: str,
+) -> bool needs { sql.Db } fails { AssessmentRecoveryError } {
+    let flag = tx.scalar<i64>(
+        sql"SELECT EXISTS(
+                SELECT 1 FROM assessment_attempts
+                WHERE id=${attempt_id.clone()} AND partial='' AND submission IS NULL
+            )
+            AND NOT EXISTS(
+                SELECT 1 FROM codemode_runs WHERE turn_id=${attempt_id.clone()} AND scope='specify'
+            )
+            AND NOT EXISTS(
+                SELECT 1 FROM conversation_tool_calls WHERE turn_id=${attempt_id.clone()} AND scope='specify'
+            )
+            AND NOT EXISTS(
+                SELECT 1 FROM codemode_pending_approvals WHERE turn_id=${attempt_id.clone()} AND scope='specify'
+            )",
+    ) catch { error => fail ar_sql_error(error) }
     flag != 0i64
 }
 
@@ -407,12 +383,12 @@ pub fn assessment_recovery_no_effects(
 /// Durable reason precedence from `recovery.rs`: current owner, one-successor
 /// fence, then interrupted witness plus empty effects.
 priv fn ar_reason(
-    mut tx: bsqlite.Database, candidate: AssessmentRecoveryCandidate,
+    tx: sql.Tx, candidate: AssessmentRecoveryCandidate,
 ) -> Option<str> needs {
-    std.sys.Fs, AssessmentSubmissionOwner,
+    sql.Db, AssessmentSubmissionOwner,
 } fails { AssessmentRecoveryError } {
     let binding = ar_binding(candidate.clone())?
-    let owner = AssessmentSubmissionOwner.current(mut tx, binding) catch {
+    let owner = AssessmentSubmissionOwner.current(tx, binding) catch {
         _ => fail .Unavailable,
     }
     if !owner {
@@ -423,7 +399,7 @@ priv fn ar_reason(
     }
     if candidate.state != "interrupted"
         || candidate.witness_json.is_none()
-        || !assessment_attempt_no_effects_in(mut tx, candidate.attempt_id.clone())?
+        || !assessment_attempt_no_effects_in(tx, candidate.attempt_id.clone())?
     {
         return .Some(AR_UNKNOWN.clone())
     }
@@ -470,29 +446,30 @@ priv fn ar_member(
 }
 
 priv fn ar_request_member(
-    mut db: bsqlite.Database, request: AssessmentRecoveryRequest,
-) -> bool needs { std.sys.Fs } fails { AssessmentRecoveryError } {
-    let rows = db.query_params(AR_REQUEST_TARGETS_SQL, [
-        bsqlite.OwnedVal.text(request.request_id.clone()),
-    ]) catch { error => fail ar_db_error(error) }
-    if rows.is_empty() { return false }
-    let raw = ar_required_text(rows, 0u64, 0u64)?
-    ar_member(raw, request.request_id.clone(), request.mission_id.clone(), request.attempt_id.clone())
+    tx: sql.Tx, request: AssessmentRecoveryRequest,
+) -> bool needs { sql.Db } fails { AssessmentRecoveryError } {
+    let row = tx.query_opt<ArTargetRow>(
+        sql"SELECT targets AS targets FROM workspace_recovery_requests
+            WHERE request_id=${request.request_id.clone()}",
+    ) catch { error => fail ar_sql_error(error) }
+    let .Some(row) = row else { return false }
+    ar_member(row.targets.clone(), request.request_id.clone(), request.mission_id.clone(), request.attempt_id.clone())
 }
 
 priv fn ar_cached_receipt(
-    mut db: bsqlite.Database, request: AssessmentRecoveryRequest,
-) -> Option<AssessmentRecoveryReceipt> needs { std.sys.Fs } fails {
+    tx: sql.Tx, request: AssessmentRecoveryRequest,
+) -> Option<AssessmentRecoveryReceipt> needs { sql.Db } fails {
     AssessmentRecoveryError,
 } {
-    let rows = db.query_params(AR_CACHED_RECEIPT_SQL, [
-        bsqlite.OwnedVal.text(request.request_id.clone()),
-        bsqlite.OwnedVal.text(request.mission_id.clone()),
-    ]) catch { error => fail ar_db_error(error) }
-    if rows.is_empty() { return .None }
-    let attempt_id = ar_required_text(rows, 0u64, 0u64)?
-    let outcome = ar_required_text(rows, 0u64, 1u64)?
-    let reason = ar_optional_text(rows, 0u64, 2u64)
+    let row = tx.query_opt<ArReceiptRow>(
+        sql"SELECT attempt_id AS attempt_id,outcome AS outcome,reason AS reason
+            FROM workspace_recovery_results
+            WHERE request_id=${request.request_id.clone()} AND mission_id=${request.mission_id.clone()}",
+    ) catch { error => fail ar_sql_error(error) }
+    let .Some(row) = row else { return .None }
+    let attempt_id = row.attempt_id.clone()
+    let outcome = row.outcome.clone()
+    let reason = row.reason.clone()
     if attempt_id != request.attempt_id { fail .Unavailable }
     let valid = if outcome == "resumed" {
         reason.is_none()
@@ -515,22 +492,17 @@ priv fn ar_cached_receipt(
 }
 
 priv fn ar_store_receipt(
-    mut tx: bsqlite.Database,
+    tx: sql.Tx,
     request: AssessmentRecoveryRequest,
     outcome: str,
     reason: Option<str>,
-) -> AssessmentRecoveryReceipt needs { std.sys.Fs } fails { AssessmentRecoveryError } {
-    let reason_bind = match reason.clone() {
-        .Some(text) => bsqlite.OwnedVal.text(text),
-        .None => bsqlite.OwnedVal.Null,
-    }
-    let _ = tx.exec_params(AR_INSERT_RESULT_SQL, [
-        bsqlite.OwnedVal.text(request.request_id.clone()),
-        bsqlite.OwnedVal.text(request.mission_id.clone()),
-        bsqlite.OwnedVal.text(request.attempt_id.clone()),
-        bsqlite.OwnedVal.text(outcome.clone()),
-        reason_bind,
-    ]) catch { error => fail ar_db_error(error) }
+) -> AssessmentRecoveryReceipt needs { sql.Db } fails { AssessmentRecoveryError } {
+    let reason_bind = host_blood.db.sql_opt_text(reason.clone())
+    let _ = tx.exec(
+        sql"INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
+            VALUES(${request.request_id.clone()},${request.mission_id.clone()},
+                   ${request.attempt_id.clone()},${outcome.clone()},$reason_bind)",
+    ) catch { error => fail ar_sql_error(error) }
     AssessmentRecoveryReceipt {
         scope: "assessment".clone(),
         mission_id: request.mission_id.clone(),
@@ -582,20 +554,19 @@ pub fn list_assessment_recovery_candidates(
 priv fn ar_classify(
     path: str,
 ) -> Vec<(AssessmentRecoveryCandidate, Option<str>)> needs {
-    std.sys.Fs, std.sys.Clock, AssessmentSubmissionOwner,
+    std.sys.Fs, std.sys.Clock, sql.Db, AssessmentSubmissionOwner,
 } fails { AssessmentRecoveryError } {
-    let db = ar_open(path, false)?
-    defer bsqlite.Database.close(move db)
+    let _ = path
     let checks = try {
-        db.transaction(|mut tx: bsqlite.Database| -> Vec<(AssessmentRecoveryCandidate, Option<str>)> {
-            let ids = ar_visible_ids(mut tx)?
+        sql.tx(|mut tx: sql.Tx| -> Vec<(AssessmentRecoveryCandidate, Option<str>)> {
+            let ids = ar_visible_ids(tx)?
             let out: Vec<(AssessmentRecoveryCandidate, Option<str>)> = []
             for id in ids {
-                let .Some(candidate) = ar_load_candidate(mut tx, id.clone())? else {
+                let .Some(candidate) = ar_load_candidate_tx(tx, id.clone())? else {
                     fail AssessmentRecoveryError.Unavailable
                 }
                 if !assessment_recovery_state_visible(candidate.state.clone()) { continue }
-                let reason = ar_reason(mut tx, candidate.clone())?
+                let reason = ar_reason(tx, candidate.clone())?
                 out.push((candidate, reason))
             }
             out
@@ -614,7 +585,7 @@ priv fn ar_classify(
 pub fn list_assessment_workspace_recovery(
     path: str,
 ) -> Vec<AssessmentRecoveryRow> needs {
-    std.sys.Fs, std.sys.Clock, AssessmentSubmissionOwner, AssessmentRecoveryVerifier,
+    std.sys.Fs, std.sys.Clock, sql.Db, AssessmentSubmissionOwner, AssessmentRecoveryVerifier,
 } fails { AssessmentRecoveryError } {
     let checks = ar_classify(path.clone())?
     let rows: Vec<AssessmentRecoveryRow> = []
@@ -657,25 +628,34 @@ priv struct AssessmentRecoveryPreflight {
 priv fn ar_preflight(
     path: str, request: AssessmentRecoveryRequest,
 ) -> AssessmentRecoveryPreflight needs {
-    std.sys.Fs, std.sys.Clock,
+    std.sys.Fs, std.sys.Clock, sql.Db,
 } fails { AssessmentRecoveryError } {
-    let db = ar_open(path, false)?
-    defer bsqlite.Database.close(move db)
-    if !ar_request_member(mut db, request.clone())? {
-        fail .InvalidRequest
+    let _ = path
+    let out = try {
+        sql.tx(|mut tx: sql.Tx| -> AssessmentRecoveryPreflight {
+            if !ar_request_member(tx, request.clone())? {
+                fail .InvalidRequest
+            }
+            if ar_cached_receipt(tx, request.clone())? is .Some(_) {
+                return AssessmentRecoveryPreflight { cached: true, candidate: .None }
+            }
+            let .Some(latest) = ar_load_candidate_tx(tx, request.mission_id.clone())? else {
+                return AssessmentRecoveryPreflight { cached: false, candidate: .None }
+            }
+            let candidate: Option<AssessmentRecoveryCandidate> = if latest.attempt_id == request.attempt_id && latest.state == "interrupted" {
+                .Some(latest)
+            } else {
+                .None
+            }
+            AssessmentRecoveryPreflight { cached: false, candidate: candidate }
+        })?
+    } catch {
+        AssessmentRecoveryError.InvalidRequest => fail .InvalidRequest,
+        AssessmentRecoveryError.Stale => fail .Stale,
+        AssessmentRecoveryError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
     }
-    if ar_cached_receipt(mut db, request.clone())? is .Some(_) {
-        return AssessmentRecoveryPreflight { cached: true, candidate: .None }
-    }
-    let .Some(latest) = ar_load_candidate(mut db, request.mission_id.clone())? else {
-        return AssessmentRecoveryPreflight { cached: false, candidate: .None }
-    }
-    let candidate: Option<AssessmentRecoveryCandidate> = if latest.attempt_id == request.attempt_id && latest.state == "interrupted" {
-        .Some(latest)
-    } else {
-        .None
-    }
-    AssessmentRecoveryPreflight { cached: false, candidate: candidate }
+    out
 }
 
 /// Atomically reserve one successor attempt and its aggregate workspace
@@ -695,9 +675,11 @@ pub fn resume_assessment_recovery(
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
+    sql.Db,
     AssessmentSubmissionOwner,
     AssessmentRecoveryVerifier,
 } fails { AssessmentRecoveryError } {
+    let _ = path
     if !ar_uuid(request.request_id.clone())
         || !ar_uuid(request.mission_id.clone())
         || !ar_uuid(request.attempt_id.clone())
@@ -713,21 +695,19 @@ pub fn resume_assessment_recovery(
             .None => .None,
         }
     }
-    let db = ar_open(path, true)?
-    defer bsqlite.Database.close(move db)
     let result = try {
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> AssessmentRecoveryResult {
-            if !ar_request_member(mut tx, request.clone())? {
+        sql.tx_write(|mut tx: sql.Tx| -> AssessmentRecoveryResult {
+            if !ar_request_member(tx, request.clone())? {
                 fail AssessmentRecoveryError.InvalidRequest
             }
-            let saved = ar_cached_receipt(mut tx, request.clone())?
+            let saved = ar_cached_receipt(tx, request.clone())?
             if saved is .Some(cached) {
                 return AssessmentRecoveryResult { receipt: cached, launch: .None }
             }
-            let latest = ar_load_candidate(mut tx, request.mission_id.clone())?
+            let latest = ar_load_candidate_tx(tx, request.mission_id.clone())?
             let .Some(current) = latest else {
                 let receipt = ar_store_receipt(
-                    mut tx, request.clone(), "stale", .Some(AR_STALE.clone()),
+                    tx, request.clone(), "stale", .Some(AR_STALE.clone()),
                 )?
                 return AssessmentRecoveryResult { receipt: receipt, launch: .None }
             }
@@ -735,14 +715,14 @@ pub fn resume_assessment_recovery(
                 || !assessment_recovery_state_visible(current.state.clone())
             {
                 let receipt = ar_store_receipt(
-                    mut tx, request.clone(), "stale", .Some(AR_STALE.clone()),
+                    tx, request.clone(), "stale", .Some(AR_STALE.clone()),
                 )?
                 return AssessmentRecoveryResult { receipt: receipt, launch: .None }
             }
-            let blocked = ar_reason(mut tx, current.clone())?
+            let blocked = ar_reason(tx, current.clone())?
             if blocked is .Some(reason) {
                 let receipt = ar_store_receipt(
-                    mut tx, request.clone(), "blocked", .Some(reason),
+                    tx, request.clone(), "blocked", .Some(reason),
                 )?
                 return AssessmentRecoveryResult { receipt: receipt, launch: .None }
             }
@@ -757,39 +737,37 @@ pub fn resume_assessment_recovery(
                         || current.selection_json != authorization.selection_json
                     {
                         let receipt = ar_store_receipt(
-                            mut tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
+                            tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
                         )?
                         return AssessmentRecoveryResult { receipt: receipt, launch: .None }
                     }
                     if !AssessmentRecoveryVerifier.continuation_available() {
                         let receipt = ar_store_receipt(
-                            mut tx, request.clone(), "blocked", .Some(AR_BOUNDARY.clone()),
+                            tx, request.clone(), "blocked", .Some(AR_BOUNDARY.clone()),
                         )?
                         return AssessmentRecoveryResult { receipt: receipt, launch: .None }
                     }
                     let next_uuid = std.Uuid.v4() ?? fail .Unavailable
                     let next = std.Uuid.text(next_uuid)
-                    let inserted = tx.exec_params(AR_INSERT_SUCCESSOR_SQL, [
-                        bsqlite.OwnedVal.text(next.clone()),
-                        bsqlite.OwnedVal.text(current.session_id.clone()),
-                        bsqlite.OwnedVal.text(current.attempt_id.clone()),
-                        bsqlite.OwnedVal.text(authorization.witness_json.clone()),
-                    ]) catch { error => fail ar_db_error(error) }
+                    let inserted = tx.exec(
+                        sql"INSERT INTO assessment_attempts(id,session,previous,state,witness)
+                            VALUES(${next.clone()},${current.session_id.clone()},
+                                   ${current.attempt_id.clone()},'reserved',${authorization.witness_json.clone()})",
+                    ) catch { error => fail ar_sql_error(error) }
                     if inserted != 1i64 { fail .Stale }
-                    let updated = tx.exec_params(AR_SET_ACTIVE_SQL, [
-                        bsqlite.OwnedVal.text(next.clone()),
-                        bsqlite.OwnedVal.text(current.session_id.clone()),
-                        bsqlite.OwnedVal.text(current.attempt_id.clone()),
-                    ]) catch { error => fail ar_db_error(error) }
+                    let updated = tx.exec(
+                        sql"UPDATE assessment_sessions SET active=${next.clone()}
+                            WHERE id=${current.session_id.clone()} AND active=${current.attempt_id.clone()}",
+                    ) catch { error => fail ar_sql_error(error) }
                     if updated != 1i64 { fail .Stale }
-                    let next_candidate = match ar_load_candidate(
-                        mut tx, current.session_id.clone(),
+                    let next_candidate = match ar_load_candidate_tx(
+                        tx, current.session_id.clone(),
                     )? {
                         .Some(value) => value,
                         .None => fail .Unavailable,
                     }
                     let receipt = ar_store_receipt(
-                        mut tx, request.clone(), "resumed", .None,
+                        tx, request.clone(), "resumed", .None,
                     )?
                     AssessmentRecoveryResult {
                         receipt: receipt,
@@ -802,7 +780,7 @@ pub fn resume_assessment_recovery(
                 },
                 .None => {
                     let receipt = ar_store_receipt(
-                        mut tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
+                        tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
                     )?
                     AssessmentRecoveryResult { receipt: receipt, launch: .None }
                 },
