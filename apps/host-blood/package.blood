@@ -2,8 +2,8 @@ Package {
     name: "host_blood"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["sakti_iroh_request", "sakti_iroh_poll", "sakti_iroh_plan_tick", "sakti_iroh_stop_worker_recovery", "sakti_iroh_script_bridge", "sakti_iroh_recover_scripts", "sakti_iroh_adopt_skills", "sakti_script_process_*", "sakti_skill_catalog_cache_*", "sakti_worker_recovery_*"],
-        common: Link { c_sources: ["src/toolkits/scripts/process_bridge.c", "src/skills/catalog_cache.c", "src/transport/worker_recovery_stop.c"] },
+        symbols: ["sakti_iroh_request", "sakti_iroh_poll", "sakti_iroh_plan_tick", "sakti_iroh_stop_worker_recovery", "sakti_iroh_script_bridge", "sakti_iroh_recover_scripts", "sakti_iroh_adopt_skills", "sakti_script_process_*", "sakti_skill_catalog_cache_*", "sakti_worker_recovery_*", "sakti_pi_lifecycle_*"],
+        common: Link { c_sources: ["src/toolkits/scripts/process_bridge.c", "src/skills/catalog_cache.c", "src/transport/worker_recovery_stop.c", "src/harnesses/providers/pi/lifecycle_socket.c"] },
     }
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

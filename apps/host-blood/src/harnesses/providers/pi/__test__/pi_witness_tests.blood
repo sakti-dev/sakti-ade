@@ -234,8 +234,8 @@ test "pi witness rejects unsupported roles, selections and malformed proof" {
     assert pw_rejected(empty_salt, PiWitnessError.InvalidProof)
 }
 
-test "pi witness production resolver absence fails closed" {
-    assert !pi_native_launcher_available()
+test "pi witness fail-closed resolver still refuses saved witnesses while launcher is available" {
+    assert pi_native_launcher_available()
     let witness = pw_witness(
         "subagent", PW_STAMP.clone(), PW_OWNER.clone(),
         .Some(PW_MODEL_A.clone()), PW_SALT.clone(),

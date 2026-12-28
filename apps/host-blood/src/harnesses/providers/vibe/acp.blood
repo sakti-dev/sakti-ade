@@ -62,10 +62,53 @@ priv struct RunMeta {
 /// The adapter's mutable run state. The child lives beside the metadata so one
 /// `mut` place can be borrowed for every protocol step; it is consumed exactly
 /// once by completion, failure, cancellation, close, or layer release.
-priv struct VibeState {
+pub struct VibeState {
     pub child: Option<std.sys.IoChild> = .None,
     pub run: RunMeta,
     pub next_sequence: u64 = 1,
+}
+
+pub fn vibe_adapter_new() -> VibeState {
+    VibeState { run: empty_meta() }
+}
+
+pub fn vibe_adapter_release(move state: std.sync.Mutex<VibeState>) -> () needs { std.sys.Process } {
+    release_state(move state)
+}
+
+pub fn vibe_adapter_resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    resolve_selection(selection)?
+}
+
+pub fn vibe_adapter_start(
+    mut st: VibeState, request: host_blood.agents.RunRequest, program: str, args: std.Vec<str>, cwd: str,
+) -> str needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    match begin(mut st, request, program, args, cwd) {
+        .Started(run_id) => run_id,
+        .Unavailable => fail .Unavailable,
+        .AuthRequired => fail .AuthRequired,
+        .Failed => fail .Failed,
+    }
+}
+
+pub fn vibe_adapter_next(
+    mut st: VibeState, run_id: str, wait_ms: u64,
+) -> host_blood.agents.RunUpdate needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    match next_run(mut st, run_id, wait_ms) {
+        .Update(update) => update,
+        .AuthRequired => fail .AuthRequired,
+        .Failed => fail .Failed,
+    }
+}
+
+pub fn vibe_adapter_reply(
+    mut st: VibeState, run_id: str, frame: str,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    if !(st.run.id == run_id && send(mut st, frame)) { fail .Failed }
+}
+
+pub fn vibe_adapter_close(mut st: VibeState, run_id: str) -> () needs { std.sys.Process } {
+    close_run_by_id(mut st, run_id)
 }
 
 priv fn empty_meta() -> RunMeta {

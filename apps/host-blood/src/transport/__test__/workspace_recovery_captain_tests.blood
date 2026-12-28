@@ -490,7 +490,7 @@ test "captain local authority uses selection and Pi identity checks" {
             )
             assert CaptainRecoveryAuthority.registry_revision("unused", CPT_LOGICAL.clone()) is .None
             assert !CaptainRecoveryAuthority.inputs_current("unused", CPT_LOGICAL.clone())
-            assert !CaptainRecoveryAuthority.continuation_available()
+            assert CaptainRecoveryAuthority.continuation_available()
         }
     }
 }

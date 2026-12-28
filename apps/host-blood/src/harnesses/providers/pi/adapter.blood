@@ -1,0 +1,583 @@
+namespace host_blood.harnesses.providers.pi
+
+// `host_blood.agents.Adapter` implementation over one native Pi RPC child.
+//
+// Mirrors the single-active-run discipline of `vibe.Vibe`: at most one child
+// process lives in a `PiAdapterState`, `next` polls with a bounded timeout,
+// and `close` or layer release always reaps the child and deletes the private
+// launch directory.
+
+priv const PA_SETUP_TIMEOUT_MS: u64 = 15000
+priv const PA_TURN_TIMEOUT_MS: u64 = 180000
+priv const PA_MAX_WAIT_MS: u64 = 600000
+priv const PA_MAX_HISTORY_EXCHANGES: u64 = 64
+
+@derive(Copy, Eq)
+priv enum PiAdapterPhase {
+    Idle,
+    Active,
+    Completed,
+    Failed,
+}
+
+pub struct PiAdapterState {
+    conn: Option<PiRpcConn> = .None,
+    guard: Option<PiSessionGuard> = .None,
+    run_id: str = "",
+    session_id: str = "",
+    effective_model: str = "",
+    provider: str = "",
+    model_id: str = "",
+    answer: str = "",
+    streamed: str = "",
+    pending_tail: str = "",
+    output_bytes: u64 = 0,
+    explicit_settle: bool = false,
+    failure_code: Option<PiSessionError> = .None,
+    buffered: Option<str> = .None,
+    boundary: PiSessionBoundary,
+    phase: PiAdapterPhase = .Idle,
+    next_sequence: u64 = 1,
+    turn_deadline: u64 = 0,
+}
+
+pub fn pi_adapter_new() -> PiAdapterState {
+    PiAdapterState { boundary: PiSessionBoundary {} }
+}
+
+priv fn pa_map_error(err: PiSessionError) -> host_blood.agents.AdapterError {
+    match err {
+        .AuthRequired | .SubscriptionInactive => .AuthRequired,
+        .TimedOut => .TimedOut,
+        .Unavailable | .PolicyUnsupported | .UnsupportedConfiguration => .Unavailable,
+        .ProviderFailed | .Protocol | .ReplyTooLarge | .Cancelled => .Failed,
+    }
+}
+
+priv fn pa_clear_run(mut st: PiAdapterState, abort_child: bool) -> () needs { std.sys.Process, std.sys.Fs } {
+    let old_conn = move st.conn
+    st.conn = .None
+    match move old_conn {
+        .Some(conn) => ps_reap(move conn, abort_child),
+        .None => (),
+    }
+    let old_guard = move st.guard
+    st.guard = .None
+    if old_guard is .Some(guard) {
+        pi_cleanup_guard(guard)
+    }
+    st.buffered = .None
+    st.pending_tail = ""
+    st.answer = ""
+    st.streamed = ""
+    st.output_bytes = 0u64
+    st.failure_code = .None
+}
+
+pub fn pi_adapter_release(move state: std.sync.Mutex<PiAdapterState>) -> () needs { std.sys.Process, std.sys.Fs } {
+    let inner = std.sync.Mutex.into_inner(move state)
+    let PiAdapterState { conn, guard, .. } = move inner
+    match move conn {
+        .Some(c) => ps_reap(move c, true),
+        .None => (),
+    }
+    match move guard {
+        .Some(g) => pi_cleanup_guard(g),
+        .None => (),
+    }
+}
+
+pub fn pi_adapter_resolve(
+    selection: host_blood.agents.Selection,
+) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    if selection.configuration.agent_id != "pi" { fail .Unavailable }
+    if selection.profile_id is .Some(id) {
+        if !host_blood.missions.specify.valid_uuid(id) { fail .Unavailable }
+    }
+    if selection.configuration.model is .Some(model_id) {
+        if pi_split_model(model_id) is .None { fail .Unavailable }
+    }
+    let _ = ps_extract_option_level(selection.clone()) catch { _ => fail .Unavailable }
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: "pi",
+            model: selection.configuration.model.clone(),
+            options: selection.configuration.options.clone(),
+        },
+        profile_id: selection.profile_id.clone(),
+    }
+}
+
+priv fn pa_history_json(history: Vec<host_blood.agents.Exchange>) -> str {
+    if history.is_empty() { return "[]" }
+    let out = "["
+    for i in 0..history.len() {
+        if i > 0u64 { out.push(",") }
+        let ex = history[i].clone()
+        out.push("{\"user\":${std.json.encode(ex.user_text)},\"assistant\":${std.json.encode(ex.assistant_text)}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn pi_adapter_start(
+    mut st: PiAdapterState,
+    request: host_blood.agents.RunRequest,
+    executable_override: Option<str>,
+    root: str,
+    cwd: str,
+) -> str needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+} fails { host_blood.agents.AdapterError } {
+    if st.phase is .Active { fail .Failed }
+    if request.request_id.is_empty()
+        || request.text.is_empty()
+        || request.text.len() > PI_MAX_PROMPT_BYTES
+        || request.history.len() > PA_MAX_HISTORY_EXCHANGES
+    {
+        fail .Unavailable
+    }
+    let resolved = pi_adapter_resolve(request.effective_selection.clone())?
+    let executable = match executable_override {
+        .Some(path) => path.clone(),
+        .None => pi_rpc_program() catch { _ => fail .Unavailable },
+    }
+    let maybe_guard = pi_prepare_private_launch(
+        root, cwd.clone(), resolved.configuration.model.clone(), .NativeRpc, .None, false, .None,
+    ) catch { err => fail pa_map_error(ps_map_witness_error(err)) }
+    let .Some(guard) = maybe_guard else { fail .Unavailable }
+    let args = guard.args.clone()
+    for a in pi_no_tools_launch_args().view_of() {
+        args.push(a.clone())
+    }
+    let child = ps_spawn_pi(executable, cwd, args, guard.env.clone()) catch {
+        err => {
+            pi_cleanup_guard(guard)
+            fail pa_map_error(err)
+        },
+    }
+    let conn = PiRpcConn {
+        child: .Some(move child),
+        pending: std.bytes.Bytes.new(),
+        budget: PiRpcBudget {},
+        persistent: false,
+    }
+    let setup_deadline = ps_deadline(PA_SETUP_TIMEOUT_MS)
+    let turn_deadline = ps_deadline(PA_TURN_TIMEOUT_MS)
+    let boundary = PiSessionBoundary {}
+    let provider = ""
+    let model_id = ""
+    let full_model = ""
+    let session_id = ""
+    let explicit_settle = false
+    let setup: Result<(), PiSessionError> = try {
+        let models_json = ps_call(mut conn, "get_available_models", [], setup_deadline)?
+        let _ = pi_parse_descriptor(models_json)?
+        let (state_json, p, m, fm) = ps_configure(mut conn, resolved, setup_deadline)?
+        let sid_raw = ps_str_field(state_json, "sessionId") ?? fail PiSessionError.Protocol
+        let .Some(sid) = pi_required_string(sid_raw) else { fail PiSessionError.Protocol }
+        provider = p
+        model_id = m
+        full_model = fm
+        session_id = sid
+        boundary.confirmed_session = true
+        let history_json = pa_history_json(request.history.clone())
+        let (prompt, _) = pi_native_prompt(history_json, request.text.clone(), .None, false)?
+        if prompt.len() > PI_MAX_PROMPT_BYTES { fail PiSessionError.ReplyTooLarge }
+        boundary.sent = true
+        let prompt_data = ps_call(mut conn, "prompt", [
+            ("message", std.json.encode(prompt)),
+        ], turn_deadline)?
+        explicit_settle = match ps_str_field(prompt_data, "disposition") {
+            .None => false,
+            .Some("started") => true,
+            .Some(_) => fail PiSessionError.Protocol,
+        }
+    }
+    if setup is .Err(err) {
+        ps_reap(move conn, true)
+        pi_cleanup_guard(guard)
+        fail pa_map_error(err)
+    }
+    let seq = st.next_sequence
+    st.next_sequence += 1u64
+    let run_id = "pi-run-${seq}"
+    let stale_conn = move st.conn
+    match move stale_conn {
+        .Some(old_conn) => ps_reap(move old_conn, true),
+        .None => (),
+    }
+    st.conn = .Some(move conn)
+    st.guard = .Some(guard)
+    st.run_id = run_id.clone()
+    st.session_id = session_id
+    st.effective_model = full_model
+    st.provider = provider
+    st.model_id = model_id
+    st.answer = ""
+    st.streamed = ""
+    st.pending_tail = ""
+    st.output_bytes = 0u64
+    st.explicit_settle = explicit_settle
+    st.failure_code = .None
+    st.buffered = .None
+    st.boundary = boundary
+    st.phase = .Active
+    st.turn_deadline = turn_deadline
+    run_id
+}
+
+priv fn pa_poll_frame(
+    mut st: PiAdapterState,
+    wait_ms: u64,
+) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { PiSessionError } {
+    if st.buffered is .Some(next_ev) {
+        let owned = next_ev.clone()
+        st.buffered = .None
+        return .Some(owned)
+    }
+    let bounded_ms = if wait_ms > PA_MAX_WAIT_MS { PA_MAX_WAIT_MS } else { wait_ms }
+    let deadline = ps_deadline(bounded_ms)
+    let old = move st.conn
+    let .Some(conn) = move old else {
+        st.conn = .None
+        fail .Protocol
+    }
+    loop {
+        let taken = try ps_take_line(mut conn)
+        match taken {
+            .Ok(.Some(line)) => {
+                st.conn = .Some(move conn)
+                return .Some(line)
+            },
+            .Ok(.None) => (),
+            .Err(err) => {
+                st.conn = .Some(move conn)
+                fail err
+            },
+        }
+        let rem = ps_remaining_ns(deadline)
+        let old_child = move conn.child
+        let .Some(child) = move old_child else {
+            conn.child = .None
+            st.conn = .Some(move conn)
+            fail .Protocol
+        }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            std.sys.IoChild.read_stdout_within(mut child, mut conn.pending, rem)?
+        }
+        match read_res {
+            .Ok(0u64) => {
+                conn.child = .Some(move child)
+                st.conn = .Some(move conn)
+                if bounded_ms == 0u64 { return .None }
+                fail .Protocol
+            },
+            .Ok(_) => {
+                conn.child = .Some(move child)
+            },
+            .Err(error) => {
+                if error.kind is .TimedOut {
+                    conn.child = .Some(move child)
+                    st.conn = .Some(move conn)
+                    return .None
+                }
+                std.sys.IoChild.abort(move child)
+                conn.child = .None
+                st.conn = .Some(move conn)
+                fail .Protocol
+            },
+        }
+    }
+}
+
+pub fn pi_adapter_next(
+    mut st: PiAdapterState,
+    run_id: str,
+    wait_ms: u64,
+) -> host_blood.agents.RunUpdate needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { host_blood.agents.AdapterError } {
+    if st.run_id != run_id { fail .Failed }
+    if st.phase is .Completed {
+        return .Completed
+    }
+    if !(st.phase is .Active) {
+        fail .Failed
+    }
+    if !st.pending_tail.is_empty() {
+        let tail = st.pending_tail.clone()
+        st.pending_tail = ""
+        pa_clear_run(mut st, false)
+        st.phase = .Completed
+        return .TextDelta(tail)
+    }
+    if std.sys.Clock.now() >= st.turn_deadline {
+        pa_clear_run(mut st, true)
+        st.phase = .Failed
+        fail .TimedOut
+    }
+    loop {
+        let maybe_event = try pa_poll_frame(mut st, wait_ms)
+        let event_json = match maybe_event {
+            .Ok(.Some(line)) => line,
+            .Ok(.None) => return .Pending,
+            .Err(err) => {
+                pa_clear_run(mut st, true)
+                st.phase = .Failed
+                fail pa_map_error(err)
+            },
+        }
+        let ok_json: Option<std.json.Value> = try std.json.decode<std.json.Value>(event_json.clone())
+        if ok_json is .None {
+            pa_clear_run(mut st, true)
+            st.phase = .Failed
+            fail .Failed
+        }
+        let kind = ps_str_field(event_json.clone(), "type") ?? {
+            pa_clear_run(mut st, true)
+            st.phase = .Failed
+            fail .Failed
+        }
+        match kind {
+            "message_start" => {
+                if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
+                    if ps_str_field(msg_raw, "role") == .Some("assistant") {
+                        st.streamed = ""
+                    }
+                }
+            },
+            "message_update" => {
+                if pi_object_field_raw_last(event_json, "assistantMessageEvent") is .Some(ev_raw) {
+                    if ps_str_field(ev_raw.clone(), "type") == .Some("text_delta") {
+                        let delta = ps_str_field(ev_raw, "delta") ?? {
+                            pa_clear_run(mut st, true)
+                            st.phase = .Failed
+                            fail .Failed
+                        }
+                        st.output_bytes += delta.len()
+                        if st.output_bytes > PI_MAX_OUTPUT_BYTES {
+                            pa_clear_run(mut st, true)
+                            st.phase = .Failed
+                            fail .Failed
+                        }
+                        st.streamed.push(delta.clone())
+                        if !delta.is_empty() {
+                            return .TextDelta(delta)
+                        }
+                    }
+                }
+            },
+            "message_end" => {
+                if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
+                    if ps_str_field(msg_raw.clone(), "role") == .Some("assistant") {
+                        if ps_str_field(msg_raw.clone(), "provider") != .Some(st.provider.clone())
+                            || ps_str_field(msg_raw.clone(), "model") != .Some(st.model_id.clone())
+                        {
+                            pa_clear_run(mut st, true)
+                            st.phase = .Failed
+                            fail .Unavailable
+                        }
+                        match ps_str_field(msg_raw.clone(), "stopReason") {
+                            .Some("stop") => {
+                                let extracted = try ps_extract_text_content(msg_raw)
+                                match extracted {
+                                    .Ok(text) => st.answer = text,
+                                    .Err(err) => {
+                                        pa_clear_run(mut st, true)
+                                        st.phase = .Failed
+                                        fail pa_map_error(err)
+                                    },
+                                }
+                            },
+                            .Some("error") => {
+                                let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
+                                let err_text = pi_json_string(err_raw.clone()) ?? err_raw
+                                let code = ps_map_wire_error(pi_classify_error_message(err_text))
+                                let has_retry = match st.conn {
+                                    .Some(c) => c.retry,
+                                    .None => false,
+                                }
+                                if !has_retry || code == .AuthRequired || code == .SubscriptionInactive {
+                                    pa_clear_run(mut st, true)
+                                    st.phase = .Failed
+                                    fail pa_map_error(code)
+                                }
+                                st.failure_code = .Some(code)
+                            },
+                            _ => {
+                                pa_clear_run(mut st, true)
+                                st.phase = .Failed
+                                fail .Failed
+                            },
+                        }
+                    }
+                }
+            },
+            "agent_end" => {
+                if !st.explicit_settle {
+                    match st.failure_code {
+                        .None => {
+                            if st.answer.trim().is_empty() || !st.answer.starts_with(st.streamed.clone()) {
+                                pa_clear_run(mut st, true)
+                                st.phase = .Failed
+                                fail .Failed
+                            }
+                            let rem = st.answer[st.streamed.len()..].clone()
+                            if !rem.is_empty() {
+                                st.pending_tail = rem
+                                return .Pending
+                            }
+                            pa_clear_run(mut st, false)
+                            st.phase = .Completed
+                            return .Completed
+                        },
+                        .Some(code) => {
+                            let next_ev = try pa_poll_frame(mut st, PI_RETRY_SETTLE_PROBE_MS)
+                            match next_ev {
+                                .Ok(.Some(ev)) => st.buffered = .Some(ev),
+                                _ => {
+                                    pa_clear_run(mut st, true)
+                                    st.phase = .Failed
+                                    fail pa_map_error(code)
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+            "agent_settled" => {
+                if st.failure_code is .Some(code) {
+                    pa_clear_run(mut st, true)
+                    st.phase = .Failed
+                    fail pa_map_error(code)
+                }
+                if st.answer.trim().is_empty() || !st.answer.starts_with(st.streamed.clone()) {
+                    pa_clear_run(mut st, true)
+                    st.phase = .Failed
+                    fail .Failed
+                }
+                let rem = st.answer[st.streamed.len()..].clone()
+                if !rem.is_empty() {
+                    st.pending_tail = rem
+                    return .Pending
+                }
+                pa_clear_run(mut st, false)
+                st.phase = .Completed
+                return .Completed
+            },
+            "auto_retry_start" => (),
+            "auto_retry_end" => {
+                if pi_retry_recovered(event_json.clone()) {
+                    st.failure_code = .None
+                } else {
+                    let final_raw = pi_object_field_raw_last(event_json, "finalError") ?? "\"\""
+                    let final_text = pi_json_string(final_raw.clone()) ?? final_raw
+                    let code = ps_map_wire_error(pi_classify_error_message(final_text))
+                    pa_clear_run(mut st, true)
+                    st.phase = .Failed
+                    fail pa_map_error(code)
+                }
+            },
+            "response" | "extension_ui_request" => {
+                pa_clear_run(mut st, true)
+                st.phase = .Failed
+                fail .Failed
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn pi_adapter_close(mut st: PiAdapterState, run_id: str) -> () needs { std.sys.Process, std.sys.Fs } {
+    if st.run_id == run_id {
+        pa_clear_run(mut st, true)
+        st.phase = .Idle
+        st.run_id = ""
+    }
+}
+
+/// Native Pi RPC adapter implementing `host_blood.agents.Adapter` and
+/// `host_blood.agents.AcpReply` using the configured executable (`SAKTI_PI_BIN`
+/// or trusted `PATH`).
+pub layer Pi(root: str, cwd: str): host_blood.agents.Adapter, host_blood.agents.AcpReply needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let state: std.sync.Mutex<PiAdapterState> = std.sync.Mutex.new(pi_adapter_new())
+    defer pi_adapter_release(move state)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        pi_adapter_resolve(selection)?
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        let outcome: Result<str, host_blood.agents.AdapterError> = state.with { mut st =>
+            try { pi_adapter_start(mut st, request, .None, root.clone(), cwd.clone())? }
+        }
+        match outcome {
+            .Ok(run_id) => run_id,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn next(run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        let outcome: Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError> = state.with { mut st =>
+            try { pi_adapter_next(mut st, run_id, wait_ms)? }
+        }
+        match outcome {
+            .Ok(update) => update,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn reply(_run_id: str, _frame: str) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
+    fn close(run_id: str) fails { host_blood.agents.AdapterError } {
+        state.with { mut st =>
+            pi_adapter_close(mut st, run_id)
+        }
+    }
+}
+
+/// Native Pi RPC adapter pinned to an explicit executable path (useful for
+/// disposable fake peers in tests).
+pub layer Pi.WithProgram(executable: str, root: str, cwd: str): host_blood.agents.Adapter, host_blood.agents.AcpReply needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let state: std.sync.Mutex<PiAdapterState> = std.sync.Mutex.new(pi_adapter_new())
+    defer pi_adapter_release(move state)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        pi_adapter_resolve(selection)?
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        let outcome: Result<str, host_blood.agents.AdapterError> = state.with { mut st =>
+            try { pi_adapter_start(mut st, request, .Some(executable.clone()), root.clone(), cwd.clone())? }
+        }
+        match outcome {
+            .Ok(run_id) => run_id,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn next(run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        let outcome: Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError> = state.with { mut st =>
+            try { pi_adapter_next(mut st, run_id, wait_ms)? }
+        }
+        match outcome {
+            .Ok(update) => update,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn reply(_run_id: str, _frame: str) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
+    fn close(run_id: str) fails { host_blood.agents.AdapterError } {
+        state.with { mut st =>
+            pi_adapter_close(mut st, run_id)
+        }
+    }
+}

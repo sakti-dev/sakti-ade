@@ -83,12 +83,11 @@ pub service PiIdentityResolver {
     fn resolve(role: str, model: Option<str>, salt: str) -> PiCurrentIdentity fails { PiWitnessError }
 }
 
-/// The Blood Host has not ported the private native Pi launcher and
-/// `models.json` provider-config boundary yet. Keep that absence explicit so
-/// integration fails closed instead of inferring pre-offer status from generic
-/// ACP timeouts or from saved witness fields.
+/// Returns `true` now that the private native Pi RPC launcher,
+/// `models.json` provider-config boundary, Code Mode `lifecycle.mjs` Unix
+/// socket bridge, and Assessment successor launcher are wired.
 pub fn pi_native_launcher_available() -> bool {
-    false
+    true
 }
 
 /// Validate the local identity without starting Pi. A matching fingerprint

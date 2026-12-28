@@ -1,13 +1,13 @@
 namespace host_blood
 
 priv fn agent_config_request(route: IrohRoute, text: str) -> str needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide {
-        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.agents.Preferences.Sqlite(path),
     } {

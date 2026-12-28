@@ -460,7 +460,7 @@ test "assessment production verifier checks the Pi witness and private directory
             }
             assert proof.witness_json == witness
             assert proof.selection_json == selection
-            assert !host_blood.toolkits.codemode.AssessmentRecoveryVerifier.continuation_available()
+            assert host_blood.toolkits.codemode.AssessmentRecoveryVerifier.continuation_available()
 
             // Wrong role, missing model, or changed private directory fail closed.
             let wrong_role = std.json.encode(host_blood.harnesses.providers.pi.PiPreOfferWitness {

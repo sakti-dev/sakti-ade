@@ -3,6 +3,8 @@ namespace host_blood.harnesses.providers.pi
 pub const PI_RPC_FRAME_BYTES: u64 = 1024 * 1024
 pub const PI_RPC_MAX_FRAMES: u64 = 16384
 pub const PI_RPC_MAX_BYTES: u64 = 16 * PI_RPC_FRAME_BYTES
+priv const PI_DIAGNOSTIC_LIMIT: u64 = 1024
+priv const PI_RETRY_COUNT_MAX: u64 = 512
 
 /// Counts bytes from one Pi subprocess, including newline delimiters.
 pub struct PiRpcBudget {
@@ -13,6 +15,25 @@ pub struct PiRpcBudget {
 @derive(Copy, Eq)
 pub enum PiRpcWireError {
     ReplyTooLarge,
+}
+
+@derive(Copy, Eq)
+pub enum PiRpcErrorCode {
+    SubscriptionInactive,
+    AuthRequired,
+    ProviderFailed,
+    Protocol,
+    ReplyTooLarge,
+    UnsupportedConfiguration,
+}
+
+/// The retry lifecycle Pi reports for one model request inside a live session.
+/// Every field is advisory: an unfamiliar shape degrades to an unknown budget.
+@derive(Copy, Eq)
+pub struct PiRetryInfo {
+    pub attempt: u32,
+    pub limit: Option<u32>,
+    pub delay_ms: Option<u64>,
 }
 
 /// Accounts for a complete incoming frame. The streaming reader must also
@@ -29,4 +50,248 @@ pub fn account_pi_rpc_frame(budget: PiRpcBudget, payload_bytes: u64) -> PiRpcBud
         frames: budget.frames + 1u64,
         bytes: budget.bytes + frame_bytes,
     }
+}
+
+priv fn pw_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn pw_is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn pw_is_alnum(b: u8) -> bool { pw_is_digit(b) || pw_is_alpha(b) }
+
+priv fn pw_trim_start_colons_ws(value: str) -> str {
+    let idx: u64 = 0u64
+    while idx < value.len() {
+        let b = value.byte(idx)
+        if b == 58u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    value[idx..].clone()
+}
+
+priv fn pw_trim_end_colons_ws(value: str) -> str {
+    let end = value.len()
+    while end > 0u64 {
+        let b = value.byte(end - 1u64)
+        if b == 58u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    value[0u64..end].clone()
+}
+
+priv fn pw_is_upstream_status(digits: str) -> bool {
+    match digits {
+        "400" | "401" | "403" | "404" | "407" | "408" | "409" | "422"
+        | "429" | "500" | "502" | "503" | "504" | "524" | "529" => true,
+        _ => false,
+    }
+}
+
+/// `524 …`, `Error: 524: …`, `HTTP 524`, `HTTP/1.1 524 …` and nothing else.
+/// Never scan arbitrary message text for digits.
+pub fn pi_upstream_status(message: str) -> Option<str> {
+    let text = std.text.ascii_lower_str(message).trim_start()
+    for _ in 0..2 {
+        let stripped = false
+        for prefix in ["error", "http/1.1", "http/2", "http"] {
+            if text.starts_with(prefix) {
+                let rest = text[prefix.len()..].clone()
+                text = pw_trim_start_colons_ws(rest)
+                stripped = true
+                break
+            }
+        }
+        if !stripped { break }
+    }
+    if text.len() < 3u64 { return .None }
+    let digits = text[0u64..3u64].clone()
+    if !pw_is_upstream_status(digits.clone()) { return .None }
+    if text.len() > 3u64 && pw_is_alnum(text.byte(3u64)) { return .None }
+    .Some(digits)
+}
+
+/// Classify a Pi RPC error string into its actionable error code.
+pub fn pi_classify_error_message(raw: str) -> PiRpcErrorCode {
+    let message = std.text.ascii_lower_str(raw)
+    if message.contains("subscription_inactive") {
+        return .SubscriptionInactive
+    }
+    if pi_upstream_status(message.clone()) is .Some(status) {
+        if status == "401" || status == "403" || status == "407" {
+            return .AuthRequired
+        }
+        return .ProviderFailed
+    }
+    for hint in ["no api key", "authentication failed", "unauthorized", "invalid api key"] {
+        if message.contains(hint) {
+            return .AuthRequired
+        }
+    }
+    .Protocol
+}
+
+priv fn pw_risky(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    for marker in [
+        "authorization", "bearer ", "basic ", "token=", "token:", "token\"", "token'",
+        "password", "passwd", "api_key", "api-key", "apikey", "api key", "client_secret",
+        "clientsecret", "secret=", "secret:", "secret\"", "secret'", "cookie:", "cookie=",
+        "credential=", "sk-", "ghp_", "ghs_", "github_pat_", "glpat-", "aiza", "sk_live_",
+        "rk_live_", "xoxa-", "xoxs-", "xoxb-", "xoxp-", "akia", "asia", "eyj", "private_key",
+        "access_key", "refresh_token", "access_token", "auth_token", "client-secret",
+        "service_account", "set-cookie", "-----begin", "/.ssh/", "/.aws/", "file://",
+    ] {
+        if lower.contains(marker) { return true }
+    }
+    for token in std.text.split_whitespace(lower) {
+        if token.contains("://") && token.contains("@") { return true }
+    }
+    false
+}
+
+priv fn pw_utf8_prefix(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let end = limit
+    while end > 0u64 && (value.byte(end) & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    value[0u64..end].clone()
+}
+
+/// Mirror `conversations::context::raw::diagnostic_text`: redact secrets,
+/// replace control chars with spaces, trim, and cap at 1024 bytes on a UTF-8
+/// boundary with a trailing ellipsis when clipped.
+pub fn pi_diagnostic_text(raw: str) -> str {
+    if pw_risky(raw.clone()) {
+        return "[redacted]"
+    }
+    let out = ""
+    for scalar in raw.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
+            out.push(" ")
+        } else {
+            out.push_char(scalar)
+        }
+    }
+    let trimmed = out.trim()
+    let prefix = pw_utf8_prefix(trimmed.clone(), PI_DIAGNOSTIC_LIMIT)
+    if prefix.len() < trimmed.len() {
+        prefix.push("…")
+    }
+    prefix
+}
+
+priv fn pw_safe_error_code(code: str) -> bool {
+    if code.len() > 64u64 { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !(pw_is_alnum(b) || b == 95u8 || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pw_last_status_token(prefix: str) -> str {
+    let trimmed = pw_trim_end_colons_ws(prefix)
+    let end = trimmed.len()
+    let start = end
+    while start > 0u64 && trimmed.byte(start - 1u64) != 32u8 {
+        start -= 1u64
+    }
+    trimmed[start..end].trim()
+}
+
+/// Extract `status · code · message` from a Pi error string without keeping
+/// private fields or secrets.
+pub fn pi_error_detail(raw_value: str) -> Option<str> {
+    let raw = raw_value.trim()
+    if raw.is_empty() { return .None }
+    if (try raw.find("{")) is .Ok(brace) {
+        let prefix = raw[0u64..brace].clone()
+        let body = raw[brace..].clone()
+    let ok_json: Option<std.json.Value> = try std.json.decode<std.json.Value>(body.clone())
+        if ok_json is .Some(_) {
+            let err_raw = match pi_object_field_raw_last(body.clone(), "error") {
+                .Some(nested) => nested,
+                .None => body,
+            }
+            let parts: Vec<str> = []
+            let status = pw_last_status_token(prefix)
+            if status.len() == 3u64
+                && pw_is_digit(status.byte(0u64))
+                && pw_is_digit(status.byte(1u64))
+                && pw_is_digit(status.byte(2u64))
+            {
+                parts.push(status)
+            }
+            if pi_object_field_raw_last(err_raw.clone(), "code") is .Some(code_raw) {
+                if pi_json_string(code_raw) is .Some(code) {
+                    if pw_safe_error_code(code.clone()) {
+                        parts.push(pi_diagnostic_text(code))
+                    }
+                }
+            }
+            if pi_object_field_raw_last(err_raw, "message") is .Some(msg_raw) {
+                if pi_json_string(msg_raw) is .Some(msg) {
+                    parts.push(pi_diagnostic_text(msg))
+                }
+            }
+            if parts.is_empty() { return .None }
+            let joined = ""
+            for i in 0..parts.len() {
+                if i > 0u64 { joined.push(" · ") }
+                joined.push(parts[i].clone())
+            }
+            return .Some(joined)
+        }
+    }
+    .Some(pi_diagnostic_text(raw))
+}
+
+priv fn pw_retry_count(event_json: str, field: str) -> Option<u32> {
+    let raw = pi_object_field_raw_last(event_json, field) ?? return .None
+    let value = std.num.parse_u64(raw.trim()) ?? return .None
+    if value < 1u64 || value > PI_RETRY_COUNT_MAX { return .None }
+    .Some(value.to_u32())
+}
+
+priv fn pw_retry_u64(event_json: str, field: str) -> Option<u64> {
+    let raw = pi_object_field_raw_last(event_json, field) ?? return .None
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    parsed
+}
+
+pub fn pi_retry_started(event_json: str) -> PiRetryInfo {
+    PiRetryInfo {
+        attempt: pw_retry_count(event_json.clone(), "attempt") ?? 1u32,
+        limit: pw_retry_count(event_json.clone(), "maxAttempts"),
+        delay_ms: pw_retry_u64(event_json, "delayMs"),
+    }
+}
+
+pub fn pi_retry_recovered(event_json: str) -> bool {
+    let raw = pi_object_field_raw_last(event_json, "success") ?? return false
+    raw.trim() == "true"
+}
+
+/// Encode one outgoing JSONL RPC command frame and enforce `PI_RPC_FRAME_BYTES`.
+pub fn pi_encode_rpc_command(
+    id: str,
+    command: str,
+    extra_fields: Vec<(str, str)>,
+) -> str fails { PiRpcWireError } {
+    let out = "{\"id\":${std.json.encode(id)},\"type\":${std.json.encode(command)}"
+    for pair in extra_fields.view_of() {
+        out.push(",${std.json.encode(pair.0.clone())}:${pair.1.clone()}")
+    }
+    out.push("}")
+    if out.len() > PI_RPC_FRAME_BYTES {
+        fail .ReplyTooLarge
+    }
+    out.push("\n")
+    out
 }

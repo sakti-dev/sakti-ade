@@ -1,0 +1,152 @@
+namespace host_blood.harnesses.providers.pi
+
+/// Import declarative model definitions from the Host user's Pi profile.
+/// The child receives only the selected model in its private agent directory,
+/// and the resolved API key is forwarded only via `PI_CONFIGURED_KEY_ENV`.
+pub const PI_CONFIGURED_KEY_ENV: str = "SAKTI_PI_CONFIGURED_API_KEY"
+priv const PI_INVENTORY_LIMIT: u64 = 256
+priv const PI_DISPLAY_NAME_LIMIT: u64 = 128
+
+@derive(Eq)
+pub struct PiConfiguredModel {
+    pub definition: str,
+    pub key: str,
+}
+
+/// Select one validated model from an already-read `models.json` document.
+pub fn pi_configured_model_from_json(
+    config_text: str,
+    provider_id: str,
+    id: str,
+) -> Option<PiConfiguredModel> needs { std.sys.Env } fails { PiWitnessError } {
+    let selected = pi_select_configured_model(config_text, provider_id, id)?
+    let .Some((definition, key)) = selected else { return .None }
+    .Some(PiConfiguredModel { definition, key })
+}
+
+/// Load and validate one explicitly configured model from the user's Pi
+/// profile (`PI_CODING_AGENT_DIR/models.json` or `$HOME/.pi/agent/models.json`).
+/// Absent files, providers, or model ids return `.None` (ambient profile).
+pub fn pi_configured_model(
+    model_id: str,
+) -> Option<PiConfiguredModel> needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { PiWitnessError } {
+    let .Some((provider, id)) = pi_split_model(model_id) else { return .None }
+    let .Some(path) = pi_profile_source() else { return .None }
+    let .Some(config_text) = pi_profile_read_path(path) else { return .None }
+    pi_configured_model_from_json(config_text, provider, id)?
+}
+
+/// Salted profile identity for a configured model at a canonical `models.json` path.
+pub fn pi_model_identity_at(model: PiConfiguredModel, source_path: str, salt: str) -> str {
+    pi_identity_material(source_path, model.definition, model.key, salt)
+}
+
+/// Salted profile identity for a configured model using the active Pi profile path.
+pub fn pi_model_identity(
+    model: PiConfiguredModel,
+    salt: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { PiWitnessError } {
+    let .Some(path) = pi_profile_source() else { fail .AuthRequired }
+    let canonical = match try std.path.resolve(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .AuthRequired,
+    }
+    pi_model_identity_at(model, canonical, salt)
+}
+
+/// Write `models.json` exclusively with mode `0o600` into the child's private
+/// agent directory and return the `(env_name, env_value)` pair to inject.
+pub fn pi_configure_model_dir(
+    model: PiConfiguredModel,
+    agent_dir: str,
+) -> (str, str) needs { std.os.Libc } fails { PiWitnessError } {
+    let dest = std.path.join(agent_dir, "models.json")
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(dest, flags, 0o600u32) catch {
+        std.os.Errno { .. } => fail .Unavailable,
+    }
+    let bytes = std.bytes.of_str(model.definition)
+    let written = try { std.os.write_all(fd, bytes.view_of())? }
+    std.os.close_quiet(move fd)
+    match written {
+        .Ok(_) => (PI_CONFIGURED_KEY_ENV.clone(), model.key.clone()),
+        .Err(std.os.Errno { .. }) => fail .Unavailable,
+    }
+}
+
+priv fn pi_valid_display_name(name: str) -> bool {
+    !name.trim().is_empty() && name.len() <= PI_DISPLAY_NAME_LIMIT && !pi_profile_has_control(name)
+}
+
+/// Enumerate validated declarative models from a `models.json` document.
+/// Mirrors Rust `config::inventory()`: at most 256 models, skips invalid or
+/// duplicate entries, and never returns credentials or endpoint URLs.
+pub fn pi_config_inventory_from_json(
+    config_text: str,
+) -> Vec<host_blood.agents.AgentModel> needs { std.sys.Env } {
+    let out: Vec<host_blood.agents.AgentModel> = []
+    let .Some(providers_raw) = pi_object_field_raw_last(config_text.clone(), "providers") else {
+        return out
+    }
+    if pi_json_kind(providers_raw.clone()) != .Some(.Object) {
+        return out
+    }
+    let providers_bytes = std.bytes.of_str(providers_raw)
+    let providers_cursor = std.json.Cursor.new(providers_bytes)
+    let pit = providers_cursor
+    loop {
+        if out.len() >= PI_INVENTORY_LIMIT { break }
+        match pi_cursor_next_field(mut pit) {
+            .Some(field) => {
+                let provider_name = match try field.key_str() {
+                    .Ok(value) => value,
+                    .Err(_) => continue,
+                }
+                let .Some(provider_raw) = pi_cursor_raw_str(field.value) else { continue }
+                let .Some(models_raw) = pi_object_field_raw_last(provider_raw, "models") else { continue }
+                if pi_json_kind(models_raw.clone()) != .Some(.Array) { continue }
+                let models_bytes = std.bytes.of_str(models_raw)
+                let models_cursor = std.json.Cursor.new(models_bytes)
+                let mit = models_cursor
+                loop {
+                    if out.len() >= PI_INVENTORY_LIMIT { break }
+                    match pi_cursor_next_elem(mut mit) {
+                        .Some(elem) => {
+                            let .Some(model_raw) = pi_cursor_raw_str(elem) else { continue }
+                            let .Some(id_raw) = pi_object_field_raw_last(model_raw.clone(), "id") else { continue }
+                            let .Some(id) = pi_json_string(id_raw) else { continue }
+                            let model_id = "${provider_name}/${id}"
+                            let .Some(parts) = pi_split_model(model_id.clone()) else { continue }
+                            if parts.0 != provider_name || parts.1 != id { continue }
+                            let checked = try { pi_select_configured_model(config_text.clone(), provider_name.clone(), id.clone())? }
+                            let .Ok(.Some(_)) = checked else { continue }
+                            let display_name = match pi_object_field_raw_last(model_raw, "name") {
+                                .Some(name_raw) => match pi_json_string(name_raw) {
+                                    .Some(name) => if pi_valid_display_name(name.clone()) { name } else { model_id.clone() },
+                                    .None => model_id.clone(),
+                                },
+                                .None => model_id.clone(),
+                            }
+                            out.push(host_blood.agents.AgentModel {
+                                model_id,
+                                name: display_name,
+                            })
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Enumerate validated declarative models from the active user Pi profile.
+pub fn pi_config_inventory() -> Vec<host_blood.agents.AgentModel> needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} {
+    let .Some(path) = pi_profile_source() else { return [] }
+    let .Some(config_text) = pi_profile_read_path(path) else { return [] }
+    pi_config_inventory_from_json(config_text)
+}

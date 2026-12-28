@@ -8,6 +8,123 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **Wave 0 + Wave 1 (Pi native RPC module, Antigravity skipped):**
+  - Split [MAP.md](MAP.md) Checklist 5 into `5a` (Pi), `5b` (Codex),
+    `5c` (Vibe parity), and `5d` (shared harness lifecycle), noting
+    Antigravity is skipped.
+  - **Shared allowlist (`native_tools.blood`):** Ported
+    [native_tools.rs](../../apps/host/src/harnesses/providers/native_tools.rs)
+    and `native_tools.json` to
+    [native_tools.blood](../../apps/host-blood/src/harnesses/providers/native_tools.blood)
+    with grammar/overlap/duplicate/limit validation and `BuildWorker`
+    exclusion. Added
+    [native_tools_tests.blood](../../apps/host-blood/src/harnesses/providers/__test__/native_tools_tests.blood).
+  - **Native Pi harness (`pi/{config,wire,mod,session}.blood`):**
+    - Exposed reusable profile/JSON helpers in
+      [profile_identity.blood](../../apps/host-blood/src/harnesses/providers/pi/profile_identity.blood)
+      within the namespace.
+    - Added [config.blood](../../apps/host-blood/src/harnesses/providers/pi/config.blood)
+      (`pi_configured_model`, exclusive `0o600` `models.json` writer,
+      `pi_config_inventory`).
+    - Extended [wire.blood](../../apps/host-blood/src/harnesses/providers/pi/wire.blood)
+      with `pi_upstream_status`, `pi_classify_error_message`,
+      `pi_diagnostic_text` (redaction + 1024-byte UTF-8 clipping),
+      `pi_error_detail`, `pi_retry_started`/`pi_retry_recovered`, and
+      frame-bounded command encoding.
+    - Added [mod.blood](../../apps/host-blood/src/harnesses/providers/pi/mod.blood)
+      (`pi_has_project_marker`, `pi_validate_checkpoint_history`,
+      `pi_prepare_private_launch` with cleared env and `0o700`/`0o600`
+      private dirs/files, `pi_same_profile`, `pi_rpc_program`,
+      `pi_attach_system_prompt`, `pi_read_checkpoint`, `pi_cleanup_guard`).
+    - Added [session.blood](../../apps/host-blood/src/harnesses/providers/pi/session.blood)
+      (`pi_native_prompt`, compaction progress/occupancy,
+      `pi_onboarding_checkpoint_advanced`, `pi_codemode_launch_args`,
+      `pi_no_tools_launch_args`, `pi_parse_descriptor`, `pi_probe_models`,
+      and `pi_run_session` with fresh session, pinned continuation,
+      native retry recovery, linear child reaping, and observed
+      `stopped_before_offer` boundary).
+    - Added
+      [pi_config_tests.blood](../../apps/host-blood/src/harnesses/providers/pi/__test__/pi_config_tests.blood),
+      [pi_wire_tests.blood](../../apps/host-blood/src/harnesses/providers/pi/__test__/pi_wire_tests.blood),
+      and
+      [pi_session_tests.blood](../../apps/host-blood/src/harnesses/providers/pi/__test__/pi_session_tests.blood)
+      (using a disposable Python fake Pi peer reading mode from a sidecar
+      file so the cleared child env stays strict).
+  - **Verification:** `blood check --all-errors` → `ok: check`;
+    `blood test -k "native tools"` → `3/3` passed;
+    `blood test -k "pi "` → `42/44` passed on first run, then after moving
+    fake-peer mode to a sidecar file and forwarding host `PATH` into
+    `Env.Test`, `blood test -k "pi fake peer"` → `2/2` passed (44/44 Pi
+    tests verified across both runs).
+  - **Host wiring (`pi/adapter.blood`, `managed_adapter.blood`, live routes):**
+    - Added [adapter.blood](../../apps/host-blood/src/harnesses/providers/pi/adapter.blood)
+      (`Pi(root, cwd)` and `Pi.WithProgram(executable, root, cwd)`
+      implementing `host_blood.agents.Adapter` + `AcpReply` with streaming
+      `TextDelta`, single-run guard, native retry recovery, auth/timeout
+      error mapping, and linear child reaping).
+    - Exposed thin `pub` state wrappers (`VibeState`, `vibe_adapter_*`) in
+      [acp.blood](../../apps/host-blood/src/harnesses/providers/vibe/acp.blood)
+      without changing existing Vibe logic.
+    - Added [managed_adapter.blood](../../apps/host-blood/src/harnesses/providers/managed_adapter.blood)
+      (`ManagedProviders` routing `pi` vs `vibe` over separate mutexes,
+      and `ManagedCatalog` exposing `pi` models/capabilities alongside
+      `vibe` while keeping `codex`/`antigravity` unsupported and
+      `Catalog.ManagedVibe` unchanged).
+    - Wired `ManagedCatalog` / `ManagedProviders` into
+      [agent_admission.blood](../../apps/host-blood/src/transport/agent_admission.blood),
+      [plan_wire.blood](../../apps/host-blood/src/transport/plan_wire.blood)
+      (also setting raw trace runtime id to `"pi"` vs `"vibe"`),
+      [onboarding_wire.blood](../../apps/host-blood/src/transport/onboarding_wire.blood),
+      and
+      [workspace_recovery_roles.blood](../../apps/host-blood/src/transport/workspace_recovery_roles.blood).
+    - Added
+      [pi_adapter_tests.blood](../../apps/host-blood/src/harnesses/providers/pi/__test__/pi_adapter_tests.blood).
+    - **Verification:** `blood check --all-errors` → `ok: check`;
+      `blood test -k "pi adapter"` → `1/1`;
+      `blood test -k "managed providers"` → `1/1`;
+      `blood test -k "catalog "` → `17/17`;
+      `blood test -k "pi witness"` → `6/6`;
+      `blood test -k "vibe"` → `32/32`.
+  - **Code Mode `lifecycle.mjs` bridge, Assessment successor launch, rebuild & Iroh acceptance (`5a` closed):**
+    - Added [lifecycle_socket.c](../../apps/host-blood/src/harnesses/providers/pi/lifecycle_socket.c)
+      (`sakti_pi_lifecycle_{listen,accept,read,write,close,unlink}`, `0o600`
+      non-blocking `AF_UNIX` stream socket helpers) and registered it in
+      [package.blood](../../apps/host-blood/package.blood).
+    - Added [codemode_bridge.blood](../../apps/host-blood/src/harnesses/providers/pi/codemode_bridge.blood)
+      embedding `lifecycle.mjs` (`0o600`), binding `<guard_dir>/lifecycle.sock`
+      with a short `0o700` `/tmp/sp-<id>/s.sock` fallback when the path
+      exceeds Linux's 108-byte `sun_path` limit, handling JSON-RPC 2.0
+      `initialize`, `tools/list` (singleton `sakti_codemode`), `_sakti/ready`,
+      and `tools/call` (strictly when armed & ready, refusing other tools
+      with `-32010`), and running `pi_run_codemode_session` with
+      `pi_admit_codemode_event` enforcement and post-arming
+      `stopped_before_offer` suppression.
+    - Added [pi_codemode_bridge_tests.blood](../../apps/host-blood/src/harnesses/providers/pi/__test__/pi_codemode_bridge_tests.blood)
+      exercising happy-path `sakti_codemode`, disallowed RPC refusal
+      (`-32010`), and disallowed native tool event (`PolicyUnsupported`).
+    - Added `launch_assessment_pi_successor` in
+      [workspace_recovery_roles.blood](../../apps/host-blood/src/transport/workspace_recovery_roles.blood)
+      and flipped `pi_native_launcher_available()` to `true` in
+      [witness.blood](../../apps/host-blood/src/harnesses/providers/pi/witness.blood),
+      updating the three placeholder assertions in
+      `pi_witness_tests.blood`, `workspace_recovery_assessment_tests.blood`,
+      and `workspace_recovery_captain_tests.blood`.
+    - **Verification:**
+      - `blood check --all-errors` → `ok: check`
+      - `blood test -k "pi "` → `47/47` passed
+      - `blood test -k "assessment"` → `52/52` passed
+      - `blood test -k "captain local authority"` → `1/1` passed
+      - `blood build host_blood --emit cdylib --emit-header target/iroh_abi.h -o target/libhost_blood.so` → `ok`
+      - `./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so` → passed
+      - `plan_to_delivery.py --agent-configuration` → passed
+      - `workspace_recovery_parity.py` → passed
+      - `permission_preferences.py` → passed
+    - **Remaining outside 5a:** `LeaderRecoveryAuthority.Local`
+      (`clean_mounts`, `current_authority`) and
+      `CaptainRecoveryAuthority.Local` (`registry_revision`,
+      `inputs_current`) remain fail-closed until their legacy Rust Seal
+      writers are ported.
+
 - Checklists 1–3 in [MAP.md](MAP.md) are now checked for the Blood Host
   and Vibe ACP scope (native Pi continuation remains tracked under
   checklist **5. Native provider harnesses**):

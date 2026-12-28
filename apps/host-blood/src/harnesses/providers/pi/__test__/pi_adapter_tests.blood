@@ -1,0 +1,233 @@
+namespace host_blood.harnesses.providers.pi
+
+priv fn pa_test_peer_script() -> str {
+    r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+mode_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adapter-mode")
+mode = "normal"
+if os.path.exists(mode_path):
+    with open(mode_path, "r", encoding="utf-8") as fh:
+        mode = fh.read().strip()
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+for line in sys.stdin:
+    call = json.loads(line)
+    cmd = call["type"]
+    cid = call["id"]
+    if cmd == "get_available_models":
+        emit(type="response", id=cid, command=cmd, success=True, data={
+            "models": [{"provider": "kei", "id": "glm-5.3-flash", "name": "GLM 5.3 Flash"}]
+        })
+    elif cmd in ("set_auto_retry", "set_auto_compaction", "set_model", "set_thinking_level"):
+        if cmd == "set_model" and mode == "auth_error":
+            emit(type="response", id=cid, command=cmd, success=False, error="401 status code (no body)")
+            sys.exit(0)
+        emit(type="response", id=cid, command=cmd, success=True, data=None)
+    elif cmd == "get_state":
+        emit(type="response", id=cid, command=cmd, success=True, data={
+            "sessionId": "adapter-sess-1",
+            "isStreaming": False,
+            "isCompacting": False,
+            "pendingMessageCount": 0,
+            "autoCompactionEnabled": False,
+            "model": {"provider": "kei", "id": "glm-5.3-flash"},
+        })
+    elif cmd == "prompt":
+        msg = call["message"]
+        reply = f"pi:{msg}"
+        emit(type="response", id=cid, command=cmd, success=True, data={"disposition": "started"})
+        emit(type="message_start", message={"role": "assistant"})
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": reply[:3]})
+        emit(type="message_end", message={
+            "role": "assistant", "provider": "kei", "model": "glm-5.3-flash",
+            "stopReason": "stop", "content": [{"type": "text", "text": reply}],
+        })
+        emit(type="agent_end")
+        emit(type="agent_settled")
+"#
+}
+
+priv fn pa_test_write_exec(path: str, content: str) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.write_text(path.clone(), content)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o700u32)?
+}
+
+test "pi adapter streams deltas, enforces single run, maps auth errors and closes cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", host_path)
+            defer std.sys.Env.Test.unset("PATH")
+            let tmp = std.test.TempDir.with_prefix("sakti-pi-adapter")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let root = std.path.join(tmp.path(), "host-root")
+            let cwd = std.path.join(tmp.path(), "cwd")
+            let peer = std.path.join(tmp.path(), "fake-pi")
+            let mode_file = std.path.join(tmp.path(), "adapter-mode")
+            let agent_dir = std.path.join(tmp.path(), "profile")
+            std.sys.Fs.make_dir_all(root.clone())?
+            std.sys.Fs.make_dir_all(cwd.clone())?
+            std.sys.Fs.make_dir_all(agent_dir.clone())?
+            pa_test_write_exec(peer.clone(), pa_test_peer_script())?
+            std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir)
+            defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+
+            let sel = host_blood.agents.Selection {
+                configuration: host_blood.agents.Configuration {
+                    agent_id: "pi",
+                    model: .Some("kei/glm-5.3-flash"),
+                    options: Map.new(),
+                },
+                profile_id: .None,
+            }
+            provide { Pi.WithProgram(peer, root, cwd) } {
+                let resolved = host_blood.agents.Adapter.resolve(sel.clone())?
+                assert resolved.configuration.agent_id == "pi"
+                assert resolved.configuration.model == .Some("kei/glm-5.3-flash")
+
+                let bad_agent = try {
+                    host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
+                        configuration: host_blood.agents.Configuration { agent_id: "vibe" },
+                    })?
+                }
+                assert bad_agent is .Err(.Unavailable)
+
+                std.sys.write_text(mode_file.clone(), "normal")?
+                let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+                    request_id: "req-1",
+                    effective_selection: sel.clone(),
+                    text: "hello",
+                    history: [],
+                })?
+                assert run_id.starts_with("pi-run-")
+
+                // Single active run per adapter state.
+                let dup = try {
+                    host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+                        request_id: "req-2",
+                        effective_selection: sel.clone(),
+                        text: "again",
+                        history: [],
+                    })?
+                }
+                assert dup is .Err(.Failed)
+
+                let collected = ""
+                let completed = false
+                for _ in 0..16 {
+                    let update = host_blood.agents.Adapter.next(run_id.clone(), 2000u64)?
+                    match update {
+                        .TextDelta(text) => collected.push(text),
+                        .Completed => {
+                            completed = true
+                            break
+                        },
+                        .Pending => (),
+                        _ => assert false,
+                    }
+                }
+                assert completed
+                assert collected == "pi:hello"
+                host_blood.agents.Adapter.close(run_id)?
+
+                // Auth error maps cleanly to AdapterError.AuthRequired.
+                std.sys.write_text(mode_file, "auth_error")?
+                let auth = try {
+                    host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+                        request_id: "req-3",
+                        effective_selection: sel,
+                        text: "hello",
+                        history: [],
+                    })?
+                }
+                assert auth is .Err(.AuthRequired)
+            }
+        }
+    }
+}
+
+test "managed providers router and catalog expose pi alongside vibe and keep codex unsupported" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", host_path)
+            defer std.sys.Env.Test.unset("PATH")
+            let tmp = std.test.TempDir.with_prefix("sakti-managed-providers")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let root = std.path.join(tmp.path(), "host-root")
+            let cwd = std.path.join(tmp.path(), "cwd")
+            let peer = std.path.join(tmp.path(), "fake-pi")
+            let agent_dir = std.path.join(tmp.path(), "profile")
+            std.sys.Fs.make_dir_all(root.clone())?
+            std.sys.Fs.make_dir_all(cwd.clone())?
+            std.sys.Fs.make_dir_all(agent_dir.clone())?
+            pa_test_write_exec(peer.clone(), pa_test_peer_script())?
+            std.sys.write_text(
+                std.path.join(agent_dir.clone(), "models.json"),
+                r#"{"providers":{"kei":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"k","models":[{"id":"glm-5.3-flash","name":"GLM Flash"}]}}}"#,
+            )?
+            std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir)
+            defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+            std.sys.Env.Test.set("SAKTI_PI_BIN", peer.clone())
+            defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+
+            provide {
+                host_blood.harnesses.providers.ManagedCatalog("/nonexistent/vibe", cwd.clone(), cwd.clone()),
+                host_blood.harnesses.providers.ManagedProviders("/nonexistent/vibe", ["acp"], cwd.clone(), root, cwd),
+            } {
+                let catalog = host_blood.agents.Catalog.list()?
+                assert catalog.agents.len() == 4u64
+                assert catalog.agents[0].availability is .Unsupported
+                assert catalog.agents[1].availability is .Unsupported
+                assert catalog.agents[2].availability is .Unavailable
+                assert catalog.agents[3].agent_id == "pi"
+                assert catalog.agents[3].availability is .Available
+                assert catalog.agents[3].models.len() == 1u64
+                assert catalog.agents[3].models[0].model_id == "kei/glm-5.3-flash"
+
+                let caps = host_blood.agents.Catalog.capabilities()?
+                assert caps.agents[3].agent_id == "pi"
+                assert caps.agents[3].plan is .AuthenticationUnverified
+                assert caps.agents[3].verify is .AuthenticationUnverified
+
+                host_blood.agents.Catalog.validate(host_blood.agents.Configuration {
+                    agent_id: "pi",
+                    model: .Some("kei/glm-5.3-flash"),
+                }, [], true)?
+
+                let sel = host_blood.agents.Selection {
+                    configuration: host_blood.agents.Configuration {
+                        agent_id: "pi",
+                        model: .Some("kei/glm-5.3-flash"),
+                    },
+                }
+                let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+                    request_id: "req-routed",
+                    effective_selection: sel,
+                    text: "routed",
+                    history: [],
+                })?
+                assert run_id.starts_with("pi-run-")
+                let text = ""
+                for _ in 0..16 {
+                    let update = host_blood.agents.Adapter.next(run_id.clone(), 2000u64)?
+                    match update {
+                        .TextDelta(delta) => text.push(delta),
+                        .Completed => break,
+                        .Pending => (),
+                        _ => assert false,
+                    }
+                }
+                assert text == "pi:routed"
+                host_blood.agents.Adapter.close(run_id)?
+            }
+        }
+    }
+}

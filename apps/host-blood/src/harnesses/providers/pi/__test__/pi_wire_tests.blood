@@ -1,0 +1,45 @@
+namespace host_blood.harnesses.providers.pi
+
+test "pi wire error detail extracts status, code and message while redacting secrets" {
+    let structured = pi_error_detail(
+        r#"Error: 403: {"code":"subscription_inactive","message":"Your subscription is inactive or expired.","param":"private"}"#,
+    )
+    assert structured == .Some("403 · subscription_inactive · Your subscription is inactive or expired.")
+    assert pi_error_detail("Server is busy") == .Some("Server is busy")
+    assert pi_error_detail("Token: secret value") == .Some("[redacted]")
+    assert pi_error_detail("   ") is .None
+}
+
+test "pi wire error classification distinguishes subscription, auth, provider status and protocol" {
+    assert pi_classify_error_message(r#"403: {"code":"subscription_inactive","message":"expired"}"#) == .SubscriptionInactive
+    assert pi_classify_error_message("invalid api key") == .AuthRequired
+    assert pi_classify_error_message("401 status code (no body)") == .AuthRequired
+    assert pi_classify_error_message("524 status code (no body)") == .ProviderFailed
+    assert pi_classify_error_message("HTTP 524") == .ProviderFailed
+    assert pi_classify_error_message("HTTP/1.1 503 Service Unavailable") == .ProviderFailed
+    assert pi_classify_error_message("Error: 529: {\"message\":\"overloaded\"}") == .ProviderFailed
+    assert pi_classify_error_message("malformed RPC response") == .Protocol
+    assert pi_classify_error_message("the model gpt-4o 524 is unavailable") == .Protocol
+    assert pi_classify_error_message("/tmp/524/pi failed unexpectedly") == .Protocol
+    assert pi_classify_error_message("5240 unexpected") == .Protocol
+}
+
+test "pi wire retry lifecycle degrades cleanly when fields are missing or out of bounds" {
+    let start = pi_retry_started(r#"{"type":"auto_retry_start","attempt":2,"maxAttempts":3,"delayMs":4000}"#)
+    assert start.attempt == 2u32
+    assert start.limit == .Some(3u32)
+    assert start.delay_ms == .Some(4000u64)
+
+    let unknown = pi_retry_started(r#"{"type":"auto_retry_start"}"#)
+    assert unknown.attempt == 1u32
+    assert unknown.limit is .None
+    assert unknown.delay_ms is .None
+
+    let bad = pi_retry_started(r#"{"attempt":0,"maxAttempts":4096,"delayMs":-1}"#)
+    assert bad.attempt == 1u32
+    assert bad.limit is .None
+    assert bad.delay_ms is .None
+
+    assert pi_retry_recovered(r#"{"type":"auto_retry_end","success":true}"#)
+    assert !pi_retry_recovered(r#"{"type":"auto_retry_end","success":false,"finalError":"524"}"#)
+}

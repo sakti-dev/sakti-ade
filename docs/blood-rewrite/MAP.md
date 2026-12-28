@@ -62,9 +62,13 @@ Toolkit and Code Mode come first. Each checkbox covers a related group of work. 
   - Packaged launcher arguments, default and overridden data and log paths, lifecycle log records, data ownership, and database migration and reopen pass 17 focused bootstrap tests.
   - **Prior integrated evidence:** Active Build cutover, Rust restore, direct Iroh, and HTTPS relay-only Iroh on one machine. Rerun the packaged cutover and restore scenarios against the final integrated build.
 
-- [ ] **5. Native provider harnesses.**
-  - Start with Pi fresh sessions and pinned continuation. With fake peers, prove continuation resumes after the last completed exchange and that a pre-offer result comes from observing that boundary.
-  - Port the remaining Codex and Antigravity session handling. Verify Managed Vibe parity and the supported providers' install, discovery, authentication/readiness, cancellation, and recovery behavior. Use disposable local peers for startup and durable-state acceptance.
+- [ ] **5. Native provider harnesses** (Antigravity skipped per user decision).
+  - [x] **5a. Native Pi harness.** Fresh sessions, pinned continuation, pre-offer boundary observation, model config/inventory, RPC wire error/retry classification, Code Mode `lifecycle.mjs` Unix socket bridge, live Host adapter/catalog wiring (`ManagedProviders`, `ManagedCatalog`), and Assessment successor launcher (`launch_assessment_pi_successor`, `pi_native_launcher_available() == true`). Closes the native Pi continuation cross-ref in checklist **2**.
+    - **Verified:** `blood check --all-errors`, 3/3 `native tools`, 47/47 `pi` tests (unit, fake-peer continuation/pre-offer/retry, adapter, router, witness, Code Mode `lifecycle.mjs` Unix socket bridge with `0o600` short-path fallback), 52/52 `assessment`, 1/1 `captain local authority`, 17/17 `catalog`, 32/32 `vibe` regression tests, `libhost_blood.so` rebuild, `sakti-iroh-spike`, and headless Iroh suites (`plan_to_delivery.py --agent-configuration`, `workspace_recovery_parity.py`, `permission_preferences.py`).
+    - **Out of 5a scope (separate fail-closed recovery authority):** `LeaderRecoveryAuthority.Local` (`clean_mounts`, `current_authority`) and `CaptainRecoveryAuthority.Local` (`registry_revision`, `inputs_current`) remain fail-closed until their legacy Rust Seal writers are ported.
+  - [ ] **5b. Native Codex harness.** Port `release`, `plan`, `client/transport`, `client/turn`, `client`, and session handling with disposable local fake peers.
+  - [ ] **5c. Managed Vibe parity.** Port `continuity`, `plan`, `worker_session`, `worker/command`, and `worker/codedb` deltas while keeping `acp.blood` green across the 27 Iroh suites.
+  - [ ] **5d. Shared harness lifecycle.** Port the shared `native_tools` allowlist (module done) and only the install/discovery/auth/preflight/retry/process helpers needed by Pi, Codex, and Vibe.
   - **Already verified:** Vibe ACP with fake peers and Pi model inventory and config ownership checks.
 
 <details>

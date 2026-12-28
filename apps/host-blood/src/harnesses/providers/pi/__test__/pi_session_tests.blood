@@ -1,0 +1,402 @@
+namespace host_blood.harnesses.providers.pi
+
+priv fn ps_test_selection(model: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: "pi",
+            model: .Some(model.clone()),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn ps_write_fake_peer(path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+mode_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mode")
+mode = "normal"
+if os.path.exists(mode_path):
+    with open(mode_path, "r", encoding="utf-8") as mfh:
+        mode = mfh.read().strip()
+session_file = None
+if "--session" in args:
+    session_file = args[args.index("--session") + 1]
+
+if mode == "probe":
+    assert args == [
+        "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills",
+        "--no-prompt-templates", "--no-themes", "--no-context-files",
+        "--no-approve", "--offline", "--no-tools",
+    ], f"unexpected probe args: {args}"
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+session_id = "pi-sess-1"
+existing_lines = []
+if session_file and os.path.exists(session_file):
+    with open(session_file, "r", encoding="utf-8") as fh:
+        existing_lines = fh.read().splitlines()
+    if existing_lines:
+        header = json.loads(existing_lines[0])
+        session_id = header["id"]
+
+if mode == "pre_offer_models_error":
+    for line in sys.stdin:
+        call = json.loads(line)
+        emit(type="response", id=call["id"], command=call["type"], success=False, error="524 status code (no body)")
+        break
+    sys.exit(0)
+
+for line in sys.stdin:
+    call = json.loads(line)
+    cmd = call["type"]
+    cid = call["id"]
+    if cmd == "get_available_models":
+        emit(type="response", id=cid, command=cmd, success=True, data={
+            "models": [{"provider": "kei", "id": "glm-5.3-flash", "name": "GLM 5.3 Flash"}]
+        })
+    elif cmd == "set_auto_retry":
+        emit(type="response", id=cid, command=cmd, success=True, data=None)
+    elif cmd == "set_auto_compaction":
+        emit(type="response", id=cid, command=cmd, success=True, data=None)
+    elif cmd == "set_model":
+        if mode == "pre_offer_set_model_fail":
+            emit(type="response", id=cid, command=cmd, success=False, error="invalid api key")
+            sys.exit(0)
+        emit(type="response", id=cid, command=cmd, success=True, data=None)
+    elif cmd == "set_thinking_level":
+        emit(type="thinking_level_changed", level=call["level"])
+        emit(type="response", id=cid, command=cmd, success=True, data=None)
+    elif cmd == "get_state":
+        reported_session = "wrong-session" if mode == "wrong_session" else session_id
+        data = {
+            "sessionId": reported_session,
+            "isStreaming": False,
+            "isCompacting": False,
+            "pendingMessageCount": 0,
+            "autoCompactionEnabled": True,
+            "model": {"provider": "kei", "id": "glm-5.3-flash", "contextWindow": 8000},
+        }
+        if session_file:
+            data["sessionFile"] = session_file
+        emit(type="response", id=cid, command=cmd, success=True, data=data)
+    elif cmd == "get_session_stats":
+        emit(type="response", id=cid, command=cmd, success=True, data={
+            "sessionId": session_id,
+            "contextUsage": {"tokens": 1200, "contextWindow": 8000},
+        })
+    elif cmd == "prompt":
+        msg = call["message"]
+        if mode == "continuation_check":
+            assert "Previously completed Host exchanges" not in msg, f"unexpected history replay: {msg}"
+            assert msg == "second turn", f"unexpected prompt: {msg}"
+        if mode == "post_offer_error":
+            emit(type="response", id=cid, command=cmd, success=True, data={"disposition": "started"})
+            emit(type="message_end", message={
+                "role": "assistant", "provider": "kei", "model": "glm-5.3-flash",
+                "stopReason": "error", "errorMessage": "401 status code (no body)",
+            })
+            sys.exit(0)
+        if mode == "retry_recover":
+            emit(type="response", id=cid, command=cmd, success=True, data={"disposition": "started"})
+            emit(type="message_end", message={
+                "role": "assistant", "provider": "kei", "model": "glm-5.3-flash",
+                "stopReason": "error", "errorMessage": "524 status code (no body)",
+            })
+            emit(type="agent_end")
+            emit(type="auto_retry_start", attempt=1, maxAttempts=2, delayMs=10)
+            emit(type="auto_retry_end", success=True, attempt=1)
+            reply = "recovered after retry"
+        else:
+            emit(type="response", id=cid, command=cmd, success=True, data={"disposition": "started"})
+            reply = f"echo:{msg}"
+        if session_file and mode != "no_advance":
+            lines = list(existing_lines)
+            if not lines:
+                lines.append(json.dumps({"type": "session", "id": session_id, "cwd": os.getcwd()}))
+            lines.append(json.dumps({"type": "message", "message": {"role": "user", "content": msg}}))
+            lines.append(json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": reply}]}}))
+            with open(session_file, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        emit(type="message_start", message={"role": "assistant"})
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": reply[:4]})
+        emit(type="message_end", message={
+            "role": "assistant", "provider": "kei", "model": "glm-5.3-flash",
+            "stopReason": "stop", "content": [{"type": "text", "text": reply}],
+        })
+        emit(type="agent_end")
+        emit(type="agent_settled")
+    else:
+        emit(type="response", id=cid, command=cmd, success=False, error=f"unknown command {cmd}")
+"#
+    std.sys.write_text(path.clone(), script)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o700u32)?
+}
+
+test "pi native prompt avoids replaying history on continuation and prefixes slash commands" {
+    let history = r#"[{"user":"old","assistant":"answer"}]"#
+    let (followup, seed_f) = pi_native_prompt(history.clone(), "which \"API\"?", .None, true)?
+    assert followup == "which \"API\"?"
+    assert !seed_f
+
+    let (first, seed_i) = pi_native_prompt(history.clone(), "hello", .None, false)?
+    assert seed_i && first.contains("answer")
+
+    let (changed, seed_c) = pi_native_prompt(history, "go", .Some("Project B"), true)?
+    assert !seed_c && changed.contains("Project B") && !changed.contains("answer")
+
+    let (slash, _) = pi_native_prompt("[]", "/compact", .None, true)?
+    assert slash == "Current user message\n/compact"
+}
+
+test "pi compaction progress and context occupancy match Rust contract" {
+    let state = r#"{"sessionId":"a","model":{"provider":"p","id":"m","contextWindow":8000},"thinkingLevel":"low"}"#
+    let stats_a = r#"{"sessionId":"a","contextUsage":{"tokens":4000,"contextWindow":8000},"tokens":{"total":12345,"cacheRead":8192}}"#
+    let stats_b = r#"{"sessionId":"a","contextUsage":{"tokens":4000,"contextWindow":8000},"tokens":{"total":12345,"cacheRead":1}}"#
+    let .Some(sample_a) = pi_context_occupancy(stats_a, state.clone(), "a", "stamp") else { assert false }
+    let .Some(sample_b) = pi_context_occupancy(stats_b, state.clone(), "a", "stamp") else { assert false }
+    assert sample_a.occupied_tokens == 4000u64
+    assert sample_a.basis == sample_b.basis
+    assert pi_context_occupancy(r#"{"sessionId":"a","contextUsage":{"tokens":null,"contextWindow":8000}}"#, state.clone(), "a", "stamp") is .None
+    assert pi_context_occupancy(stats_a, state, "b", "stamp") is .None
+
+    let ev = r#"{"type":"compaction_end","aborted":false,"result":{"firstKeptEntryId":"123"}}"#
+    assert pi_compacted(ev.clone())
+    let (consumed, started) = pi_compaction_progress(r#"{"type":"compaction_start"}"#, false)
+    assert consumed && started
+    let (consumed_end, started_end) = pi_compaction_progress(ev, started)
+    assert consumed_end && !started_end
+    let (consumed_tool, _) = pi_compaction_progress(r#"{"type":"tool_execution_start"}"#, true)
+    assert !consumed_tool
+    let (consumed_resp, _) = pi_compaction_progress(r#"{"type":"response","id":"x"}"#, true)
+    assert !consumed_resp
+    assert !pi_compacted(r#"{"type":"compaction_end","aborted":true,"result":{"firstKeptEntryId":"123"}}"#)
+}
+
+test "pi onboarding checkpoint requires persisted prior prefix and completed exchange" {
+    let prior = "{\"type\":\"session\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi?\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}\n"
+    let pending = "${prior}{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi?\"}]}}\n"
+    let complete = "${pending}{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}\n"
+    assert pi_onboarding_checkpoint_advanced(prior.clone(), .None, "hi?")
+    assert !pi_onboarding_checkpoint_advanced(prior.clone(), .Some(prior.clone()), "hi?")
+    assert !pi_onboarding_checkpoint_advanced(pending, .Some(prior.clone()), "hi?")
+    assert pi_onboarding_checkpoint_advanced(complete.clone(), .Some(prior.clone()), "hi?")
+    assert !pi_onboarding_checkpoint_advanced(complete, .Some(prior), "different input")
+}
+
+test "pi fake peer probes models and runs fresh session then pinned continuation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", host_path)
+        defer std.sys.Env.Test.unset("PATH")
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-session")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "host-root")
+        let cwd = std.path.join(tmp.path(), "cwd")
+        let peer = std.path.join(tmp.path(), "fake-pi")
+        let agent_dir = std.path.join(tmp.path(), "profile")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        std.sys.Fs.make_dir_all(agent_dir.clone())?
+        ps_write_fake_peer(peer.clone())?
+
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir.clone())
+        defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "synthetic-pi-key")
+        defer std.sys.Env.Test.unset("OPENAI_API_KEY")
+
+        // 1. Model discovery probe verifies exact --no-tools argv.
+        let mode_file = std.path.join(tmp.path(), "mode")
+        std.sys.write_text(mode_file.clone(), "probe")?
+        let desc = pi_probe_models(root.clone(), cwd.clone(), peer.clone(), .None, 10000u64)?
+        assert desc.agent_id == "pi"
+        assert desc.models.len() == 1u64
+        assert desc.models[0].model_id == "kei/glm-5.3-flash"
+
+        // 2. Fresh persistent session writes checkpoint and records no pre-offer failure.
+        std.sys.write_text(mode_file.clone(), "normal")?
+        let sel = ps_test_selection("kei/glm-5.3-flash")
+        let first_res = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "onboarding",
+            selection: sel.clone(),
+            instructions: "Stay concise.",
+            completed_history_json: "[]",
+            user_message: "first turn",
+            operation_id: .Some("op-1"),
+            persistent: true,
+        })
+        let .Ok(first) = first_res else { assert false }
+        assert first.session_id == "pi-sess-1"
+        assert first.effective_model == "kei/glm-5.3-flash"
+        assert first.reply_text == "echo:first turn"
+        assert first.boundary.sent && first.boundary.confirmed_session
+        assert first.boundary.stopped_before_offer is .None
+        assert first.observation.usage is .Some(_)
+        let .Some(ckpt1) = first.checkpoint else { assert false }
+        assert ckpt1.history.contains("first turn")
+
+        // 3. Pinned continuation resumes after last completed exchange without replaying history.
+        std.sys.write_text(mode_file.clone(), "continuation_check")?
+        let cont_res = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "onboarding",
+            selection: sel.clone(),
+            instructions: "Stay concise.",
+            completed_history_json: r#"[{"user":"first turn","assistant":"echo:first turn"}]"#,
+            user_message: "second turn",
+            previous: .Some(ckpt1.clone()),
+            operation_id: .Some("op-2"),
+            persistent: true,
+        })
+        let .Ok(second) = cont_res else { assert false }
+        assert second.session_id == ckpt1.session_id
+        assert second.reply_text == "echo:second turn"
+        let .Some(ckpt2) = second.checkpoint else { assert false }
+        assert ckpt2.history.starts_with(ckpt1.history.clone())
+        assert ckpt2.history.contains("second turn")
+
+        // 4. Changed ambient key rejects continuation as AuthRequired before launch.
+        std.sys.Env.Test.set("OPENAI_API_KEY", "rotated-synthetic-key")
+        let rotated = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "onboarding",
+            selection: sel.clone(),
+            instructions: "Stay concise.",
+            user_message: "third turn",
+            previous: .Some(ckpt1.clone()),
+            persistent: true,
+        })
+        assert rotated is .Err((.AuthRequired, _))
+        std.sys.Env.Test.set("OPENAI_API_KEY", "synthetic-pi-key")
+
+        // 5. Non-advancing session file fails with Protocol.
+        std.sys.write_text(mode_file, "no_advance")?
+        let no_adv = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "onboarding",
+            selection: sel,
+            instructions: "Stay concise.",
+            user_message: "stale turn",
+            previous: .Some(ckpt1),
+            persistent: true,
+        })
+        assert no_adv is .Err((.Protocol, _))
+        }
+    }
+}
+
+test "pi fake peer classifies pre-offer boundary strictly from observation and recovers native retry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", host_path)
+        defer std.sys.Env.Test.unset("PATH")
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-boundary")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "host-root")
+        let cwd = std.path.join(tmp.path(), "cwd")
+        let peer = std.path.join(tmp.path(), "fake-pi")
+        let agent_dir = std.path.join(tmp.path(), "profile")
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        std.sys.Fs.make_dir_all(agent_dir.clone())?
+        ps_write_fake_peer(peer.clone())?
+
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir)
+        defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "synthetic-pi-key")
+        defer std.sys.Env.Test.unset("OPENAI_API_KEY")
+
+        let sel = ps_test_selection("kei/glm-5.3-flash")
+        let mode_file = std.path.join(tmp.path(), "mode")
+
+        // 1. Pre-offer failure during set_model records stopped_before_offer.
+        std.sys.write_text(mode_file.clone(), "pre_offer_set_model_fail")?
+        let pre = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "onboarding",
+            selection: sel.clone(),
+            instructions: "Stay concise.",
+            user_message: "hello",
+            persistent: true,
+        })
+        let .Err((pre_err, pre_boundary)) = pre else { assert false }
+        assert pre_err == .AuthRequired
+        assert !pre_boundary.sent
+        assert !pre_boundary.offered_tools
+        assert pre_boundary.stopped_before_offer is .Some(_)
+
+        // 2. review_session failure before confirmed_session must NOT emit stopped_before_offer.
+        std.sys.write_text(mode_file.clone(), "pre_offer_models_error")?
+        let rev = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "verify",
+            selection: sel.clone(),
+            instructions: "Review.",
+            user_message: "check",
+            persistent: true,
+            review_session: true,
+        })
+        let .Err((rev_err, rev_boundary)) = rev else { assert false }
+        assert rev_err == .ProviderFailed
+        assert !rev_boundary.sent
+        assert !rev_boundary.confirmed_session
+        assert rev_boundary.stopped_before_offer is .None
+
+        // 3. Post-offer failure never populates stopped_before_offer.
+        std.sys.write_text(mode_file.clone(), "post_offer_error")?
+        let post = pi_run_session(PiSessionRequest {
+            root: root.clone(),
+            cwd: cwd.clone(),
+            executable: peer.clone(),
+            role: "onboarding",
+            selection: sel.clone(),
+            instructions: "Stay concise.",
+            user_message: "hello",
+            persistent: true,
+        })
+        let .Err((post_err, post_boundary)) = post else { assert false }
+        assert post_err == .AuthRequired
+        assert post_boundary.sent
+        assert post_boundary.stopped_before_offer is .None
+
+        // 4. Native retry recovers inside the same turn.
+        std.sys.write_text(mode_file, "retry_recover")?
+        let retry = pi_run_session(PiSessionRequest {
+            root: root,
+            cwd: cwd,
+            executable: peer,
+            role: "onboarding",
+            selection: sel,
+            instructions: "Stay concise.",
+            user_message: "try again",
+            persistent: true,
+        })
+        let .Ok(recovered) = retry else { assert false }
+        assert recovered.reply_text == "recovered after retry"
+        assert recovered.boundary.stopped_before_offer is .None
+        }
+    }
+}

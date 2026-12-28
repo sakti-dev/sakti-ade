@@ -1,0 +1,230 @@
+namespace host_blood.harnesses.providers
+
+/// Routing layer dispatching `agent_id == "pi"` / `"pi-run-..."` to the native
+/// Pi RPC adapter and `agent_id == "vibe"` / `"vibe-run-..."` to managed Vibe
+/// ACP. Each provider holds its own single-run mutex for the lifetime of the
+/// `provide` block.
+pub layer ManagedProviders(
+    vibe_program: str,
+    vibe_args: Vec<str>,
+    vibe_cwd: str,
+    pi_root: str,
+    pi_cwd: str,
+): host_blood.agents.Adapter, host_blood.agents.AcpReply needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let vibe_state: std.sync.Mutex<host_blood.harnesses.providers.vibe.VibeState> =
+        std.sync.Mutex.new(host_blood.harnesses.providers.vibe.vibe_adapter_new())
+    defer host_blood.harnesses.providers.vibe.vibe_adapter_release(move vibe_state)
+
+    let pi_state: std.sync.Mutex<host_blood.harnesses.providers.pi.PiAdapterState> =
+        std.sync.Mutex.new(host_blood.harnesses.providers.pi.pi_adapter_new())
+    defer host_blood.harnesses.providers.pi.pi_adapter_release(move pi_state)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        if selection.configuration.agent_id == "pi" {
+            return host_blood.harnesses.providers.pi.pi_adapter_resolve(selection)?
+        }
+        host_blood.harnesses.providers.vibe.vibe_adapter_resolve(selection)?
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        if request.effective_selection.configuration.agent_id == "pi" {
+            let outcome: Result<str, host_blood.agents.AdapterError> = pi_state.with { mut st =>
+                try {
+                    host_blood.harnesses.providers.pi.pi_adapter_start(
+                        mut st, request, .None, pi_root.clone(), pi_cwd.clone(),
+                    )?
+                }
+            }
+            return match outcome {
+                .Ok(run_id) => run_id,
+                .Err(err) => fail err,
+            }
+        }
+        let outcome: Result<str, host_blood.agents.AdapterError> = vibe_state.with { mut st =>
+            try {
+                host_blood.harnesses.providers.vibe.vibe_adapter_start(
+                    mut st, request, vibe_program.clone(), vibe_args.clone(), vibe_cwd.clone(),
+                )?
+            }
+        }
+        match outcome {
+            .Ok(run_id) => run_id,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn next(run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        if run_id.starts_with("pi-run-") {
+            let outcome: Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError> = pi_state.with { mut st =>
+                try { host_blood.harnesses.providers.pi.pi_adapter_next(mut st, run_id, wait_ms)? }
+            }
+            return match outcome {
+                .Ok(update) => update,
+                .Err(err) => fail err,
+            }
+        }
+        let outcome: Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError> = vibe_state.with { mut st =>
+            try { host_blood.harnesses.providers.vibe.vibe_adapter_next(mut st, run_id, wait_ms)? }
+        }
+        match outcome {
+            .Ok(update) => update,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn reply(run_id: str, frame: str) fails { host_blood.agents.AdapterError } {
+        if run_id.starts_with("pi-run-") {
+            fail .Failed
+        }
+        let outcome: Result<(), host_blood.agents.AdapterError> = vibe_state.with { mut st =>
+            try { host_blood.harnesses.providers.vibe.vibe_adapter_reply(mut st, run_id, frame)? }
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
+    }
+
+    fn close(run_id: str) fails { host_blood.agents.AdapterError } {
+        if run_id.starts_with("pi-run-") {
+            pi_state.with { mut st =>
+                host_blood.harnesses.providers.pi.pi_adapter_close(mut st, run_id)
+            }
+            return
+        }
+        vibe_state.with { mut st =>
+            host_blood.harnesses.providers.vibe.vibe_adapter_close(mut st, run_id)
+        }
+    }
+}
+
+priv fn mp_pi_available(pi_cwd: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if pi_cwd.trim().is_empty() { return false }
+    let resolved = std.path.resolve(pi_cwd) ?? return false
+    let stat = std.sys.Fs.lstat(resolved) ?? return false
+    if !(stat.kind is .Dir) { return false }
+    (try host_blood.harnesses.providers.pi.pi_rpc_program()) is .Ok(_)
+}
+
+priv fn mp_pi_descriptor(pi_cwd: str) -> host_blood.agents.AgentDescriptor needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let available = mp_pi_available(pi_cwd)
+    let models = if available {
+        host_blood.harnesses.providers.pi.pi_config_inventory()
+    } else {
+        []
+    }
+    host_blood.agents.AgentDescriptor {
+        agent_id: "pi",
+        name: "pi ACP",
+        availability: if available { .Available } else { .Unavailable },
+        models,
+        options: [
+            host_blood.agents.AgentOption {
+                option_id: "thought_level",
+                name: "Reasoning",
+                values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            },
+        ],
+    }
+}
+
+priv fn mp_catalog_list(
+    vibe_program: str, vibe_cwd: str, pi_cwd: str,
+) -> host_blood.agents.AgentCatalog needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { host_blood.agents.ConfigError } {
+    let base = provide { host_blood.agents.Catalog.ManagedVibe(vibe_program, vibe_cwd) } {
+        host_blood.agents.Catalog.list()?
+    }
+    let agents: Vec<host_blood.agents.AgentDescriptor> = []
+    for agent in base.agents {
+        if agent.agent_id == "pi" {
+            agents.push(mp_pi_descriptor(pi_cwd.clone()))
+        } else {
+            agents.push(agent.clone())
+        }
+    }
+    host_blood.agents.AgentCatalog { agents }
+}
+
+priv fn mp_validate_pi(
+    configuration: host_blood.agents.Configuration,
+    custom_models: Vec<str>,
+    execution: bool,
+    pi_cwd: str,
+) -> () needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { host_blood.agents.ConfigError } {
+    if configuration.model is .Some(model) {
+        if model.len() > 256u64 { fail .RequestTooLarge }
+        if host_blood.harnesses.providers.pi.pi_split_model(model.clone()) is .None {
+            let found_custom = false
+            for c in custom_models.view_of() {
+                if c == model { found_custom = true }
+            }
+            if !found_custom { fail .UnsupportedConfiguration }
+        }
+    }
+    if configuration.options.len() > 1u64 { fail .UnsupportedConfiguration }
+    for key in configuration.options.keys_view() {
+        let valid_key = match key {
+            "thought_level" | "thinking_level" | "thinkingLevel" | "thinking" => true,
+            _ => false,
+        }
+        if !valid_key { fail .UnsupportedConfiguration }
+        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
+        if value.len() > 256u64 { fail .RequestTooLarge }
+        if !host_blood.harnesses.providers.pi.pi_thinking_level_valid(value.to_owned()) {
+            fail .UnsupportedConfiguration
+        }
+    }
+    if execution && !mp_pi_available(pi_cwd) {
+        fail .AgentUnavailable
+    }
+}
+
+/// Catalog covering managed Vibe ACP and native Pi RPC (keeping Codex and
+/// Antigravity unsupported). `agents.Catalog.ManagedVibe` remains unchanged.
+pub layer ManagedCatalog(
+    vibe_program: str, vibe_cwd: str, pi_cwd: str,
+): host_blood.agents.Catalog needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    fn list() -> host_blood.agents.AgentCatalog fails { host_blood.agents.ConfigError } {
+        mp_catalog_list(vibe_program.clone(), vibe_cwd.clone(), pi_cwd.clone())?
+    }
+
+    fn capabilities() -> host_blood.agents.RoleCapabilities fails { host_blood.agents.ConfigError } {
+        let base = provide { host_blood.agents.Catalog.ManagedVibe(vibe_program.clone(), vibe_cwd.clone()) } {
+            host_blood.agents.Catalog.capabilities()?
+        }
+        let pi_ready = if mp_pi_available(pi_cwd.clone()) {
+            host_blood.agents.RoleReadiness.AuthenticationUnverified
+        } else {
+            host_blood.agents.RoleReadiness.RuntimeUnavailable
+        }
+        let out: Vec<host_blood.agents.RoleCapability> = []
+        for item in base.agents {
+            if item.agent_id == "pi" {
+                out.push(host_blood.agents.RoleCapability {
+                    agent_id: "pi",
+                    plan: pi_ready,
+                    verify: pi_ready,
+                })
+            } else {
+                out.push(item.clone())
+            }
+        }
+        host_blood.agents.RoleCapabilities { agents: out }
+    }
+
+    fn validate(
+        configuration: host_blood.agents.Configuration,
+        custom_models: Vec<str>,
+        execution: bool,
+    ) -> () fails { host_blood.agents.ConfigError } {
+        if configuration.agent_id == "pi" {
+            mp_validate_pi(configuration, custom_models, execution, pi_cwd.clone())?
+            return
+        }
+        provide { host_blood.agents.Catalog.ManagedVibe(vibe_program.clone(), vibe_cwd.clone()) } {
+            host_blood.agents.Catalog.validate(configuration, custom_models, execution)?
+        }
+    }
+}
