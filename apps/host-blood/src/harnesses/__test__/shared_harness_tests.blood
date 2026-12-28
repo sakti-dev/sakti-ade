@@ -1,0 +1,106 @@
+namespace host_blood.harnesses
+
+test "harness roles admits pi, codex and vibe, rejects antigravity and verifies private empty dir" {
+    harness_codemode_ready("pi")?
+    harness_codemode_ready("codex")?
+    harness_codemode_ready("mistral-vibe")?
+    harness_codemode_ready("vibe")?
+    assert (try harness_codemode_ready("antigravity")) is .Err(.PolicyUnsupported)
+    assert (try harness_codemode_ready("unknown")) is .Err(.PolicyUnsupported)
+
+    let stamp_a = harness_runtime_stamp("pi", "0.0.36", [("/bin/pi", (1u64, 2u64, 3i64, 4i64))])
+    let stamp_b = harness_runtime_stamp("pi", "0.0.36", [("/bin/pi", (1u64, 2u64, 3i64, 5i64))])
+    assert stamp_a.len() == 64u64
+    assert stamp_a != stamp_b
+
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-harness-roles")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let priv_dir = std.path.join(tmp.path(), "priv")
+        harness_ensure_dir_private(priv_dir.clone())?
+        harness_private_empty_dir(priv_dir.clone())?
+
+        let file_path = std.path.join(priv_dir.clone(), "dirty")
+        harness_write_private(file_path.clone(), b"secret")?
+        assert (try harness_private_empty_dir(priv_dir)) is .Err(.PolicyUnsupported)
+        assert harness_read_bounded(file_path.clone(), 16u64)? == "secret"
+        assert (try harness_read_bounded(file_path.clone(), 3u64)) is .Err(.StoreUnavailable)
+
+        let link = std.path.join(tmp.path(), "link")
+        std.sys.Fs.symlink(file_path, link.clone())?
+        assert (try harness_read_bounded(link, 16u64)) is .Err(.StoreUnavailable)
+    }
+}
+
+test "harness credentials strictly validates single-key payloads and status projection" {
+    assert harness_parse_private_key("{\"api_key\":\"sk_test_123\"}", "api_key") == .Some("sk_test_123")
+    assert harness_parse_private_key("{\"api_key\":\"a\",\"extra\":1}", "api_key") is .None
+    assert harness_parse_private_key("{\"api_key\":\"a\",\"api_key\":\"b\"}", "api_key") is .None
+    assert harness_parse_private_key("{\"other\":\"abc\"}", "api_key") is .None
+    assert harness_parse_private_key("{\"api_key\":\"has space\"}", "api_key") is .None
+    assert harness_parse_private_key("{\"api_key\":\"\"}", "api_key") is .None
+    assert harness_parse_private_key("[\"abc\"]", "api_key") is .None
+
+    let managed = harness_credential_status("pi", "openai", true, true, .Verified)
+    assert managed.storage == "managed"
+    assert managed.configured == .Some(true)
+    assert managed.auth_status == .Verified
+
+    let external = harness_credential_status("codex", "openai", false, true, .Verified)
+    assert external.storage == "external"
+    assert external.configured is .None
+    assert external.auth_status == .NotChecked
+}
+
+test "harness archive and launch helpers enforce bounds, traversal and trusted PATH" {
+    assert harness_archive_format_supported("pkg.tar.gz")
+    assert harness_archive_format_supported("pkg.tgz")
+    assert harness_archive_format_supported("pkg.zip")
+    assert !harness_archive_format_supported("pkg.exe")
+    assert harness_archive_sha(b"abc").len() == 64u64
+
+    assert harness_archive_entry_allowed(0u64, "bin/tool", false, true, 100u64, 50u64) == .Some(150u64)
+    assert harness_archive_entry_allowed(1u64, "bin/", true, false, 0u64, 150u64) == .Some(150u64)
+    assert harness_archive_entry_allowed(2u64, "bin/tool/", false, true, 10u64, 0u64) is .None
+    assert harness_archive_entry_allowed(3u64, "../bad", false, true, 10u64, 0u64) is .None
+    assert harness_archive_entry_allowed(4u64, "/abs", false, true, 10u64, 0u64) is .None
+    assert harness_archive_entry_allowed(5u64, "a\\b", false, true, 10u64, 0u64) is .None
+    assert harness_archive_entry_allowed(6u64, "a:b", false, true, 10u64, 0u64) is .None
+    assert harness_archive_entry_allowed(0u64, "big", false, true, HARNESS_ARCHIVE_LIMIT + 1u64, 0u64) is .None
+    assert harness_archive_entry_allowed(0u64, "sum", false, true, 10u64, HARNESS_ARCHIVE_EXPANDED - 5u64) is .None
+
+    assert harness_retry_remaining_ms(1000u64, 400u64) == 600u64
+    assert harness_retry_remaining_ms(400u64, 1000u64) == 0u64
+
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-harness-launch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let good_dir = std.path.join(tmp.path(), "good")
+        let bad_dir = std.path.join(tmp.path(), "bad")
+        harness_ensure_dir_private(good_dir.clone())?
+        harness_ensure_dir_private(bad_dir.clone())?
+        let bfd = std.sys.Fs.open(bad_dir.clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move bfd)
+        std.os.fchmod(bfd.borrow().raw_fd(), 0o777u32)?
+
+        let good_bin = std.path.join(good_dir.clone(), "my-tool")
+        let bad_bin = std.path.join(bad_dir.clone(), "my-tool")
+        harness_write_private(good_bin.clone(), b"#!/bin/sh\n")?
+        harness_write_private(bad_bin.clone(), b"#!/bin/sh\n")?
+        let gfd = std.sys.Fs.open(good_bin.clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move gfd)
+        std.os.fchmod(gfd.borrow().raw_fd(), 0o755u32)?
+        let xfd = std.sys.Fs.open(bad_bin.clone(), .Read)?
+        defer std.sys.Fs.close_quiet(move xfd)
+        std.os.fchmod(xfd.borrow().raw_fd(), 0o755u32)?
+
+        assert harness_executable(good_bin.clone())
+        assert !harness_executable("relative/my-tool")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "${bad_dir}:${good_dir}")
+            let found = harness_trusted_candidates("my-tool")
+            assert found.len() == 1u64
+            assert found[0] == good_bin
+        }
+    }
+}

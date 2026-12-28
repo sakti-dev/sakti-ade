@@ -8,6 +8,17 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **Wave 4 — Shared harness lifecycle (`5d` & parent Checklist `5` closed, Antigravity skipped):**
+  - Added under `apps/host-blood/src/harnesses/`:
+    - [roles.blood](../../apps/host-blood/src/harnesses/roles.blood) (`harness_codemode_ready`, `harness_private_empty_dir`, `harness_runtime_stamp`).
+    - [disk.blood](../../apps/host-blood/src/harnesses/disk.blood) (`harness_ensure_dir_private`, `harness_write_private`, `harness_read_bounded`).
+    - [credentials.blood](../../apps/host-blood/src/harnesses/credentials.blood) (`CredentialAuthStatus`, `CredentialStatus`, `harness_credential_status`, strict single-key `harness_parse_private_key`).
+    - [archive.blood](../../apps/host-blood/src/harnesses/archive.blood) (`harness_archive_sha`, `harness_archive_format_supported`, `harness_archive_entry_allowed`).
+    - [launch.blood](../../apps/host-blood/src/harnesses/launch.blood) (`harness_executable`, `harness_trusted_candidates`, `harness_retry_remaining_ms`).
+  - Added [shared_harness_tests.blood](../../apps/host-blood/src/harnesses/__test__/shared_harness_tests.blood).
+  - **Verification:** `blood check --all-errors` → `ok: check`; `blood test -k "harness "` → `3/3` passed; `blood build host_blood --emit cdylib --emit-header target/iroh_abi.h -o target/libhost_blood.so` → `ok`; `./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so` → passed.
+  - **Note:** Optional online release downloads (`installation/mod.rs`), systemd scopes (`process/systemd.rs`), and legacy Rust Seal writers for `Leader`/`Captain` recovery remain outside this scope.
+
 - **Wave 2b/3 Host wiring, rebuild & acceptance (`5b` & `5c` closed):**
   - Added `CODEX_APP_SERVER_ARGS`, `codex_app_server_args`, `codex_rpc_program` (`SAKTI_CODEX_BIN` or trusted `PATH`), `codex_option_key_valid`, and `layer Codex(cwd)` in [session.blood](../../apps/host-blood/src/harnesses/providers/codex/session.blood).
   - Wired Codex into [managed_adapter.blood](../../apps/host-blood/src/harnesses/providers/managed_adapter.blood) (`ManagedProviders` routing `pi`, `codex`, and `vibe` over separate mutexes; `ManagedCatalog` exposing `codex` with `reasoning_effort` while keeping `antigravity` unsupported) and [plan_wire.blood](../../apps/host-blood/src/transport/plan_wire.blood) (raw trace runtime id `"codex"`).

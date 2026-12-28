@@ -62,7 +62,7 @@ Toolkit and Code Mode come first. Each checkbox covers a related group of work. 
   - Packaged launcher arguments, default and overridden data and log paths, lifecycle log records, data ownership, and database migration and reopen pass 17 focused bootstrap tests.
   - **Prior integrated evidence:** Active Build cutover, Rust restore, direct Iroh, and HTTPS relay-only Iroh on one machine. Rerun the packaged cutover and restore scenarios against the final integrated build.
 
-- [ ] **5. Native provider harnesses** (Antigravity skipped per user decision).
+- [x] **5. Native provider harnesses** (Antigravity skipped per user decision).
   - [x] **5a. Native Pi harness.** Fresh sessions, pinned continuation, pre-offer boundary observation, model config/inventory, RPC wire error/retry classification, Code Mode `lifecycle.mjs` Unix socket bridge, live Host adapter/catalog wiring (`ManagedProviders`, `ManagedCatalog`), and Assessment successor launcher (`launch_assessment_pi_successor`, `pi_native_launcher_available() == true`). Closes the native Pi continuation cross-ref in checklist **2**.
     - **Verified:** `blood check --all-errors`, 3/3 `native tools`, 47/47 `pi` tests (unit, fake-peer continuation/pre-offer/retry, adapter, router, witness, Code Mode `lifecycle.mjs` Unix socket bridge with `0o600` short-path fallback), 52/52 `assessment`, 1/1 `captain local authority`, 17/17 `catalog`, 32/32 `vibe` regression tests, `libhost_blood.so` rebuild, `sakti-iroh-spike`, and headless Iroh suites (`plan_to_delivery.py --agent-configuration`, `workspace_recovery_parity.py`, `permission_preferences.py`).
     - **Out of 5a scope (separate fail-closed recovery authority):** `LeaderRecoveryAuthority.Local` (`clean_mounts`, `current_authority`) and `CaptainRecoveryAuthority.Local` (`registry_revision`, `inputs_current`) remain fail-closed until their legacy Rust Seal writers are ported.
@@ -72,7 +72,9 @@ Toolkit and Code Mode come first. Each checkbox covers a related group of work. 
   - [x] **5c. Managed Vibe parity.** `continuity.blood`, `plan.blood`, `codedb.blood`, and `command.blood` parity helpers implemented and tested alongside existing live `acp.blood`.
     - **Verified (`opencode` DeepSeek worker + integration owner):** `blood check --all-errors`, 36/36 `vibe` tests (32 existing `acp.blood` + 4 new parity tests), `VIBE_COMMAND_MAX_REQUEST_BYTES` aligned to Rust `terminal::REQUEST` (`16 * 1024`).
     - **Note:** Live Vibe `worker_session` / CodeDB / command Unix-socket runtime hooks remain optional follow-up if reviewed conformant pins are enabled (Rust `CONFORMANT_PINS` is currently empty).
-  - [ ] **5d. Shared harness lifecycle.** Port the shared `native_tools` allowlist (module done) and only the install/discovery/auth/preflight/retry/process helpers needed by Pi, Codex, and Vibe.
+  - [x] **5d. Shared harness lifecycle.** `native_tools.blood` allowlist plus `harnesses/{roles,disk,credentials,archive,launch}.blood` (role admission excluding Antigravity, owner-private empty dir check, `sakti.plan.runtime.v1` runtime stamp, `0o700`/`0o600` atomic private storage & `O_NOFOLLOW` bounded reads, strict single-key credential parser & status projection, archive SHA/format/entry traversal bounds, trusted `PATH` executable discovery, and saturating retry backoff helper).
+    - **Verified:** `blood check --all-errors`, 3/3 `native tools`, 3/3 `harness ` tests, `libhost_blood.so` rebuild, and `sakti-iroh-spike`.
+    - **Note:** Optional online release downloads (`installation/mod.rs`), systemd scopes (`process/systemd.rs`), and legacy Rust Seal writers for `Leader`/`Captain` recovery remain outside this scope; providers resolve via `SAKTI_{PI,CODEX,BLOOD_VIBE}_BIN` or trusted `PATH`.
   - **Already verified:** Vibe ACP with fake peers and Pi model inventory and config ownership checks.
 
 <details>

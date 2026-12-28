@@ -1,0 +1,63 @@
+namespace host_blood.harnesses
+
+// Shared role admission, private-directory checks, and executable runtime
+// stamps for Pi, Codex, and managed Vibe (Antigravity skipped).
+
+@derive(Copy, Eq)
+pub enum HarnessError {
+    PolicyUnsupported,
+    Unavailable,
+    AuthRequired,
+    InvalidManifest,
+    UnsafeArchive,
+    StoreUnavailable,
+}
+
+/// Only Pi, Codex, and Mistral Vibe are admitted for Code Mode turns.
+pub fn harness_codemode_ready(agent_id: str) -> () fails { HarnessError } {
+    match agent_id {
+        "pi" | "codex" | "mistral-vibe" | "vibe" => (),
+        _ => fail .PolicyUnsupported,
+    }
+}
+
+/// Require an owner-private (`mode & 0o077 == 0`), canonical, empty directory.
+/// Mirrors `apps/host/src/harnesses/roles.rs::private_empty`.
+pub fn harness_private_empty_dir(cwd: str) -> () needs { std.sys.Fs, std.os.Libc } fails { HarnessError } {
+    let stat = std.sys.Fs.lstat(cwd.clone()) catch { _ => fail .PolicyUnsupported }
+    if stat.kind != .Dir || (stat.mode & 0o077u16) != 0u16 {
+        fail .PolicyUnsupported
+    }
+    let raw = std.os.lstat(cwd.clone()) catch { std.os.Errno { .. } => fail .PolicyUnsupported }
+    let .Some(euid) = std.os.current_euid() else { fail .PolicyUnsupported }
+    if std.sys.stat_uid(raw) != euid {
+        fail .PolicyUnsupported
+    }
+    let canonical = match try std.path.resolve(cwd.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail .PolicyUnsupported,
+    }
+    if canonical != cwd {
+        fail .PolicyUnsupported
+    }
+    let entries = std.sys.Fs.list(cwd) catch { _ => fail .PolicyUnsupported }
+    if !entries.is_empty() {
+        fail .PolicyUnsupported
+    }
+}
+
+/// Compute the exact `sakti.plan.runtime.v1` SHA-256 stamp binding provider key,
+/// version, canonical paths, and `(dev, ino, ctime_sec, ctime_nsec)` fingerprints.
+pub fn harness_runtime_stamp(
+    key: str,
+    version: str,
+    paths: Vec<(str, (u64, u64, i64, i64))>,
+) -> str {
+    let material = "sakti.plan.runtime.v1${key}${version}"
+    for entry in paths.view_of() {
+        let path_json = std.json.encode(entry.0.clone())
+        let fp = entry.1
+        material.push("[${path_json},[${fp.0},${fp.1},${fp.2},${fp.3}]]")
+    }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(material).view_of()))
+}
