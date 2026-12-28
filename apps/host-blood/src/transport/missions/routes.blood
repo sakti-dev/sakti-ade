@@ -1,0 +1,210 @@
+namespace host_blood
+
+priv const ROUTE_PROPOSALS_ROOT: u32 = 40u32
+priv const ROUTE_PROPOSAL_ITEM: u32 = 41u32
+priv const ROUTE_PROPOSAL_SUB: u32 = 42u32
+
+priv const ROUTE_MISSIONS_ROOT: u32 = 100u32
+priv const ROUTE_MISSION_DETAIL: u32 = 101u32
+priv const ROUTE_MISSION_GIT: u32 = 102u32
+priv const ROUTE_MISSION_SCRIPTS: u32 = 103u32
+priv const ROUTE_MISSION_MEMBER_WORKSPACE: u32 = 104u32
+priv const ROUTE_MISSION_ONBOARDING: u32 = 105u32
+priv const ROUTE_MISSION_PERMISSION_MODE: u32 = 106u32
+priv const ROUTE_MISSION_EXPLORE_REPORTS: u32 = 107u32
+priv const ROUTE_MISSION_LEADER_RETRIES: u32 = 108u32
+priv const ROUTE_MISSION_LIFECYCLE: u32 = 109u32
+priv const ROUTE_MISSION_SPECIFY: u32 = 110u32
+priv const ROUTE_MISSION_SPEC_CHANGES: u32 = 111u32
+priv const ROUTE_MISSION_SPEC_REFS: u32 = 112u32
+priv const ROUTE_MISSION_BUILD_PREVIEW: u32 = 113u32
+priv const ROUTE_MISSION_BUILD: u32 = 114u32
+priv const ROUTE_MISSION_BUILD_RETRY: u32 = 115u32
+priv const ROUTE_MISSION_WORK_SLICES: u32 = 116u32
+priv const ROUTE_MISSION_VERIFY: u32 = 117u32
+priv const ROUTE_MISSION_VERIFY_RETRY: u32 = 118u32
+priv const ROUTE_MISSION_VERIFY_REPAIR: u32 = 119u32
+priv const ROUTE_MISSION_MERGE: u32 = 120u32
+priv const ROUTE_MISSION_MERGE_REPAIR: u32 = 121u32
+priv const ROUTE_MISSION_WORKER_INTEGRATIONS: u32 = 122u32
+priv const ROUTE_MISSION_WORKER_INTEGRATION_RETRY: u32 = 123u32
+priv const ROUTE_MISSION_WORKER_BLOCKERS: u32 = 124u32
+priv const ROUTE_MISSION_ATTEMPTS: u32 = 125u32
+priv const ROUTE_MISSION_ATTEMPT_DETAIL: u32 = 126u32
+priv const ROUTE_MISSION_ATTEMPT_RECOVERY: u32 = 127u32
+priv const ROUTE_MISSION_WORKERS_PERM: u32 = 128u32
+priv const ROUTE_MISSION_WORKER_PERM: u32 = 129u32
+priv const ROUTE_MISSION_WORKER_COMMAND: u32 = 130u32
+
+pub fn proposals_router() -> Router {
+    Router.new()
+        .any("/", ROUTE_PROPOSALS_ROOT)
+        .any("/{proposal_id}", ROUTE_PROPOSAL_ITEM)
+        .any("/{proposal_id}/*rest", ROUTE_PROPOSAL_SUB)
+}
+
+pub fn missions_router() -> Router {
+    Router.new()
+        .any("/", ROUTE_MISSIONS_ROOT)
+        .any("/{mission_id}", ROUTE_MISSION_DETAIL)
+        .any("/{mission_id}/git", ROUTE_MISSION_GIT)
+        .any("/{mission_id}/scripts", ROUTE_MISSION_SCRIPTS)
+        .any("/{mission_id}/projects/{project_id}/files", ROUTE_MISSION_MEMBER_WORKSPACE)
+        .any("/{mission_id}/projects/{project_id}/diff", ROUTE_MISSION_MEMBER_WORKSPACE)
+        .any("/{mission_id}/onboarding", ROUTE_MISSION_ONBOARDING)
+        .any("/{mission_id}/permission-mode", ROUTE_MISSION_PERMISSION_MODE)
+        .any("/{mission_id}/explore-reports", ROUTE_MISSION_EXPLORE_REPORTS)
+        .any("/{mission_id}/leader-retries", ROUTE_MISSION_LEADER_RETRIES)
+        .any("/{mission_id}/lifecycle", ROUTE_MISSION_LIFECYCLE)
+        .any("/{mission_id}/turns", ROUTE_MISSION_SPECIFY)
+        .any("/{mission_id}/conversation", ROUTE_MISSION_SPECIFY)
+        .any("/{mission_id}/orchestration/submission", ROUTE_MISSION_SPECIFY)
+        .any("/{mission_id}/specification", ROUTE_MISSION_SPECIFY)
+        .any("/{mission_id}/specification/approval", ROUTE_MISSION_SPECIFY)
+        .any("/{mission_id}/specification/changes", ROUTE_MISSION_SPEC_CHANGES)
+        .any("/{mission_id}/specification/referenced-revision", ROUTE_MISSION_SPEC_REFS)
+        .any("/{mission_id}/specification/revisions/{revision}", ROUTE_MISSION_SPEC_REFS)
+        .any("/{mission_id}/specification/revisions/{revision}/references", ROUTE_MISSION_SPEC_REFS)
+        .any("/{mission_id}/build-preview", ROUTE_MISSION_BUILD_PREVIEW)
+        .any("/{mission_id}/build", ROUTE_MISSION_BUILD)
+        .any("/{mission_id}/build/retry", ROUTE_MISSION_BUILD_RETRY)
+        .any("/{mission_id}/work-slices", ROUTE_MISSION_WORK_SLICES)
+        .any("/{mission_id}/verify", ROUTE_MISSION_VERIFY)
+        .any("/{mission_id}/verify/retry", ROUTE_MISSION_VERIFY_RETRY)
+        .any("/{mission_id}/verify/repair", ROUTE_MISSION_VERIFY_REPAIR)
+        .any("/{mission_id}/merge", ROUTE_MISSION_MERGE)
+        .any("/{mission_id}/merge/repair", ROUTE_MISSION_MERGE_REPAIR)
+        .any("/{mission_id}/worker-integrations", ROUTE_MISSION_WORKER_INTEGRATIONS)
+        .any("/{mission_id}/worker-integrations/{integration_id}/retry", ROUTE_MISSION_WORKER_INTEGRATION_RETRY)
+        .any("/{mission_id}/worker-blockers", ROUTE_MISSION_WORKER_BLOCKERS)
+        .any("/{mission_id}/work-slices/{slice_id}/attempts", ROUTE_MISSION_ATTEMPTS)
+        .any("/{mission_id}/work-slices/{slice_id}/attempts/{attempt_id}", ROUTE_MISSION_ATTEMPT_DETAIL)
+        .any("/{mission_id}/work-slices/{slice_id}/attempts/{attempt_id}/recovery", ROUTE_MISSION_ATTEMPT_RECOVERY)
+        .any("/{mission_id}/workers/permissions", ROUTE_MISSION_WORKERS_PERM)
+        .any("/{mission_id}/workers/permission-mode", ROUTE_MISSION_WORKERS_PERM)
+        .any("/{mission_id}/workers/{worker_id}/permissions", ROUTE_MISSION_WORKER_PERM)
+        .any("/{mission_id}/workers/{worker_id}/permissions/{permission_id}", ROUTE_MISSION_WORKER_PERM)
+        .any("/{mission_id}/workers/{worker_id}/{command}", ROUTE_MISSION_WORKER_COMMAND)
+}
+
+priv fn dispatch_member_workspace_or_diff(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    if workspace_route(route.clone(), text) is .Some(reply) { return reply }
+    if route.path.ends_with("/diff") {
+        return delivery_request(route)
+    }
+    iroh_error(404, "unknown_request")
+}
+
+priv fn dispatch_mission_build_or_slices(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if multi_route(route.clone(), text) is .Some(reply) { return reply }
+    build_request(route, text)
+}
+
+priv fn dispatch_mission_merge(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if inherited_merge_route(route.clone(), text) is .Some(reply) { return reply }
+    if multi_route(route.clone(), text) is .Some(reply) { return reply }
+    merge_request(route, text)
+}
+
+priv fn dispatch_mission_verify(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if multi_route(route.clone(), text) is .Some(reply) { return reply }
+    delivery_request(route)
+}
+
+priv fn dispatch_mission_verify_retry(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if multi_route(route.clone(), text) is .Some(reply) { return reply }
+    retry_verify_request(route, text)
+}
+
+priv fn dispatch_mission_specification(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if lifecycle_route(route.clone(), text) is .Some(reply) { return reply }
+    specify_request(route, text)
+}
+
+priv fn dispatch_mission_git(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    if workspace_route(route.clone(), text) is .Some(reply) { return reply }
+    mission_git_request(route)
+}
+
+priv fn missions_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    let route = ctx.to_iroh_route()
+    let text = ctx.body
+    match id {
+        ROUTE_PROPOSALS_ROOT => {
+            .Some(mission_inventory_route(route.clone()) ?? mission_approval_request(route, text))
+        },
+        ROUTE_PROPOSAL_ITEM => {
+            .Some(proposal_revision_route(route.clone(), text) ?? mission_approval_request(route, text))
+        },
+        ROUTE_PROPOSAL_SUB => .Some(mission_approval_request(route, text)),
+        ROUTE_MISSIONS_ROOT => .Some(mission_inventory_route(route) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_DETAIL => .Some(mission_request(route)),
+        ROUTE_MISSION_GIT => .Some(mission_git_request(route)),
+        ROUTE_MISSION_MEMBER_WORKSPACE => {
+            if route.path.ends_with("/diff") {
+                .Some(delivery_request(route))
+            } else {
+                .Some(iroh_error(404, "unknown_request"))
+            }
+        },
+        ROUTE_MISSION_ONBOARDING => .Some(onboarding_request(route, text)),
+        ROUTE_MISSION_PERMISSION_MODE => .Some(mission_permission_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_EXPLORE_REPORTS => .Some(explore_report_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_LEADER_RETRIES => .Some(leader_retry_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_LIFECYCLE => .Some(lifecycle_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_SPECIFY => .Some(dispatch_mission_specification(route, text)),
+        ROUTE_MISSION_SPEC_CHANGES => .Some(build_preview_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_SPEC_REFS => .Some(specification_references_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_BUILD_PREVIEW => .Some(build_preview_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_BUILD | ROUTE_MISSION_BUILD_RETRY | ROUTE_MISSION_WORK_SLICES => {
+            .Some(dispatch_mission_build_or_slices(route, text))
+        },
+        ROUTE_MISSION_VERIFY => .Some(dispatch_mission_verify(route, text)),
+        ROUTE_MISSION_VERIFY_RETRY => .Some(dispatch_mission_verify_retry(route, text)),
+        ROUTE_MISSION_VERIFY_REPAIR => .Some(recovery_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_MERGE => .Some(dispatch_mission_merge(route, text)),
+        ROUTE_MISSION_MERGE_REPAIR => .Some(merge_repair_request(route, text)),
+        ROUTE_MISSION_WORKER_INTEGRATIONS => .Some(worker_integrations_route(route) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_WORKER_INTEGRATION_RETRY => .Some(integration_retry_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_WORKER_BLOCKERS | ROUTE_MISSION_ATTEMPTS | ROUTE_MISSION_ATTEMPT_DETAIL => {
+            .Some(worker_attempt_details_route(route) ?? iroh_error(404, "unknown_request"))
+        },
+        ROUTE_MISSION_ATTEMPT_RECOVERY => .Some(worker_recovery_notice_route(route) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_WORKERS_PERM | ROUTE_MISSION_WORKER_PERM | ROUTE_MISSION_WORKER_COMMAND => {
+            .Some(recovery_route(route, text) ?? iroh_error(404, "unknown_request"))
+        },
+        _ => .None,
+    }
+}
+
+priv fn missions_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    let route = ctx.to_iroh_route()
+    let text = ctx.body
+    match id {
+        ROUTE_MISSION_GIT => .Some(dispatch_mission_git(route, text)),
+        ROUTE_MISSION_SCRIPTS => .Some(workspace_route(route, text) ?? iroh_error(404, "unknown_request")),
+        ROUTE_MISSION_MEMBER_WORKSPACE => .Some(dispatch_member_workspace_or_diff(route, text)),
+        _ => .None,
+    }
+}

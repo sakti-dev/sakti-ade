@@ -1,0 +1,58 @@
+namespace host_blood
+
+priv const ROUTE_SKILL_CATALOG: u32 = 10u32
+priv const ROUTE_SKILL_SOURCE_INSTALL: u32 = 11u32
+priv const ROUTE_SKILL_MANAGED_ROOT: u32 = 12u32
+priv const ROUTE_SKILL_MANAGED_SUB: u32 = 13u32
+priv const ROUTE_SKILL_LOCAL: u32 = 14u32
+
+pub fn skills_router() -> Router {
+    Router.new()
+        .any("/catalog", ROUTE_SKILL_CATALOG)
+        .any("/catalog/sources", ROUTE_SKILL_CATALOG)
+        .any("/catalog/sources/{owner}/{repo}", ROUTE_SKILL_CATALOG)
+        .any("/managed/install", ROUTE_SKILL_SOURCE_INSTALL)
+        .any("/managed", ROUTE_SKILL_MANAGED_ROOT)
+        .any("/managed/*rest", ROUTE_SKILL_MANAGED_SUB)
+        .any("/local", ROUTE_SKILL_LOCAL)
+        .any("/local/*rest", ROUTE_SKILL_LOCAL)
+}
+
+priv fn dispatch_skill_registry(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
+    provide { host_blood.skills.Registry.Sqlite(path) } {
+        skill_registry_wire(route, text) ?? iroh_error(404, "unknown_request")
+    }
+}
+
+priv fn skills_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let route = ctx.to_iroh_route()
+    let text = ctx.body
+    match id {
+        ROUTE_SKILL_SOURCE_INSTALL | ROUTE_SKILL_LOCAL => .Some(skill_source_request(route, text)),
+        ROUTE_SKILL_MANAGED_ROOT => {
+            if route.method == "POST" && skill_collection_install_body(text) {
+                .Some(skill_source_request(route, text))
+            } else {
+                .Some(dispatch_skill_registry(route, text))
+            }
+        },
+        ROUTE_SKILL_MANAGED_SUB => .Some(dispatch_skill_registry(route, text)),
+        _ => .None,
+    }
+}
+
+priv fn skills_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    CatalogCacheBridge, std.sys.Process, std.sys.Clock,
+} {
+    match id {
+        ROUTE_SKILL_CATALOG => {
+            .Some(catalog_dispatch(std.bytes.of_str(ctx.body)) ?? iroh_error(404, "unknown_request"))
+        },
+        _ => .None,
+    }
+}

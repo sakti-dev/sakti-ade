@@ -1,0 +1,594 @@
+namespace host_blood
+
+/// HTTP methods supported by the local Iroh router.
+/// `Any` matches every valid method so handlers that emit custom `405` bodies
+/// or inspect method internally keep exact wire compatibility.
+@derive(Copy, Eq)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+    Head,
+    Any,
+}
+
+pub fn HttpMethod.parse(raw: str) -> Option<HttpMethod> {
+    match raw {
+        "GET" => .Some(.Get),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "OPTIONS" => .Some(.Options),
+        "HEAD" => .Some(.Head),
+        _ => .None,
+    }
+}
+
+pub fn HttpMethod.as_str(method: HttpMethod) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+        .Head => "HEAD",
+        .Any => "*",
+    }
+}
+
+priv fn method_order(method: HttpMethod) -> u8 {
+    match method {
+        .Get => 0u8,
+        .Post => 1u8,
+        .Put => 2u8,
+        .Patch => 3u8,
+        .Delete => 4u8,
+        .Options => 5u8,
+        .Head => 6u8,
+        .Any => 7u8,
+    }
+}
+
+priv fn method_matches(registered: HttpMethod, incoming: HttpMethod) -> bool {
+    if registered is .Any { return true }
+    registered == incoming
+}
+
+@derive(Eq)
+pub enum RouteSegment {
+    Literal(str),
+    Param(str),
+    Wildcard(str),
+}
+
+priv fn segment_kind_score(seg: RouteSegment) -> u8 {
+    match seg {
+        .Literal(_) => 3u8,
+        .Param(_) => 2u8,
+        .Wildcard(_) => 1u8,
+    }
+}
+
+pub struct RouteParam {
+    pub name: str,
+    pub value: str,
+}
+
+/// Extracted request context handed to route handlers (Axum-style).
+pub struct RequestCtx {
+    pub method: HttpMethod,
+    pub raw_method: str,
+    pub raw_path: str,
+    pub path: str,
+    pub query: Option<str>,
+    pub body: str,
+    pub params: Vec<RouteParam>,
+}
+
+pub fn RequestCtx.param(ctx: RequestCtx, name: str) -> Option<str> {
+    for i in 0..ctx.params.len() {
+        let .Some(entry) = ctx.params.get_cloned(i) else { continue }
+        if entry.name == name {
+            return .Some(entry.value)
+        }
+    }
+    .None
+}
+
+pub fn RequestCtx.query_param(ctx: RequestCtx, name: str) -> Option<str> {
+    let .Some(raw_query) = ctx.query.clone() else { return .None }
+    let pairs = raw_query.split("&")
+    for i in 0..pairs.len() {
+        let .Some(pair) = pairs.get_cloned(i) else { continue }
+        if pair.is_empty() { continue }
+        let eq = try {
+            pair.find("=")?
+        } catch {
+            std.NotFound { .. } => {
+                if pair == name { return .Some("") }
+                continue
+            },
+        }
+        let key = pair[0..eq].clone()
+        if key == name {
+            return .Some(pair[eq + 1u64..pair.len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn RequestCtx.json<T: std.Json>(ctx: RequestCtx) -> Option<T> {
+    match try std.json.decode<T>(ctx.body) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+pub fn RequestCtx.to_iroh_route(ctx: RequestCtx) -> IrohRoute {
+    IrohRoute {
+        method: ctx.raw_method.clone(),
+        path: ctx.raw_path.clone(),
+    }
+}
+
+pub enum RouteMatch {
+    Matched { id: u32, params: Vec<RouteParam>, query: Option<str> },
+    MethodNotAllowed { allow: Vec<HttpMethod> },
+    NotFound,
+}
+
+@derive(Eq)
+pub enum RouteError {
+    EmptyPattern,
+    MissingLeadingSlash { pattern: str },
+    InvalidSegment { pattern: str, segment: str },
+    DuplicateParam { pattern: str, name: str },
+    InvalidWildcard { pattern: str },
+    DuplicateRoute { method: HttpMethod, pattern: str },
+    AmbiguousParam { first: str, second: str },
+}
+
+priv struct RouteEntry {
+    method: HttpMethod,
+    pattern: str,
+    segments: Vec<RouteSegment>,
+    id: u32,
+}
+
+/// Composable, dependency-free router inspired by Axum.
+///
+/// Supports `.route()`, `.get()`/`.post()`/`.put()`/`.patch()`/`.delete()`/`.any()`,
+/// `.nest(prefix, sub)`, `.merge(other)`, deterministic `Literal > Param > Wildcard`
+/// precedence, `?query` splitting, deduplicated `405 Allow` reporting, and
+/// compile-testable conflict detection via `.validate()`.
+pub struct Router {
+    routes: Vec<RouteEntry>,
+}
+
+priv fn split_path_query(raw_path: str) -> (str, Option<str>) {
+    let idx = try {
+        raw_path.find("?")?
+    } catch {
+        std.NotFound { .. } => return (raw_path.clone(), .None),
+    }
+    let path = raw_path[0..idx].clone()
+    let query = raw_path[idx + 1u64..raw_path.len()].clone()
+    (path, .Some(query))
+}
+
+priv fn parse_route_segments(pattern: str) -> Vec<RouteSegment> fails { RouteError } {
+    if pattern.is_empty() {
+        fail RouteError.EmptyPattern
+    }
+    if !pattern.starts_with("/") {
+        fail RouteError.MissingLeadingSlash { pattern: pattern.clone() }
+    }
+    let out: Vec<RouteSegment> = []
+    if pattern == "/" {
+        return out
+    }
+    let trimmed = pattern[1..pattern.len()].clone()
+    let parts = trimmed.split("/")
+    let seen_params: Vec<str> = []
+    let count = parts.len()
+    for i in 0..count {
+        let .Some(part) = parts.get_cloned(i) else { continue }
+        if part.is_empty() {
+            out.push(.Literal(""))
+            continue
+        }
+        if part.starts_with("{") {
+            if !part.ends_with("}") || part.len() < 3u64 {
+                fail RouteError.InvalidSegment { pattern: pattern.clone(), segment: part }
+            }
+            let name = part[1..part.len() - 1u64].clone()
+            if name.contains("{") || name.contains("}") || name.contains("*") {
+                fail RouteError.InvalidSegment { pattern: pattern.clone(), segment: part }
+            }
+            for j in 0..seen_params.len() {
+                let .Some(existing) = seen_params.get_cloned(j) else { continue }
+                if existing == name {
+                    fail RouteError.DuplicateParam { pattern: pattern.clone(), name: name }
+                }
+            }
+            seen_params.push(name.clone())
+            out.push(.Param(name))
+            continue
+        }
+        if part.starts_with("*") {
+            if i + 1u64 != count || part.len() < 2u64 {
+                fail RouteError.InvalidWildcard { pattern: pattern.clone() }
+            }
+            let name = part[1..part.len()].clone()
+            if name.contains("{") || name.contains("}") || name.contains("*") {
+                fail RouteError.InvalidWildcard { pattern: pattern.clone() }
+            }
+            for j in 0..seen_params.len() {
+                let .Some(existing) = seen_params.get_cloned(j) else { continue }
+                if existing == name {
+                    fail RouteError.DuplicateParam { pattern: pattern.clone(), name: name }
+                }
+            }
+            seen_params.push(name.clone())
+            out.push(.Wildcard(name))
+            continue
+        }
+        if part.contains("{") || part.contains("}") || part.contains("*") {
+            fail RouteError.InvalidSegment { pattern: pattern.clone(), segment: part }
+        }
+        out.push(.Literal(part))
+    }
+    out
+}
+
+priv fn split_request_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.is_empty() || path == "/" {
+        return out
+    }
+    let body = if path.starts_with("/") {
+        path[1..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    let parts = body.split("/")
+    for i in 0..parts.len() {
+        let .Some(part) = parts.get_cloned(i) else { continue }
+        out.push(part)
+    }
+    out
+}
+
+priv fn normalize_joined_pattern(prefix: str, pattern: str) -> str {
+    let clean_prefix = if prefix == "/" {
+        "".clone()
+    } else if prefix.ends_with("/") {
+        prefix[0..prefix.len() - 1u64].clone()
+    } else {
+        prefix.clone()
+    }
+    if pattern == "/" {
+        return if clean_prefix.is_empty() { "/".clone() } else { clean_prefix }
+    }
+    if clean_prefix.is_empty() {
+        return pattern.clone()
+    }
+    if pattern.starts_with("/") {
+        "${clean_prefix}${pattern}"
+    } else {
+        "${clean_prefix}/${pattern}"
+    }
+}
+
+priv fn pattern_has_wildcard(segs: Vec<RouteSegment>) -> bool {
+    let n = segs.len()
+    if n == 0u64 { return false }
+    let .Some(last) = segs.get_cloned(n - 1u64) else { return false }
+    last is .Wildcard(_)
+}
+
+priv fn match_entry(entry: RouteEntry, req_segs: Vec<str>) -> Option<Vec<RouteParam>> {
+    let pat_len = entry.segments.len()
+    let req_len = req_segs.len()
+    let has_wild = pattern_has_wildcard(entry.segments.clone())
+    if has_wild {
+        if req_len < pat_len { return .None }
+    } else {
+        if req_len != pat_len { return .None }
+    }
+    let params: Vec<RouteParam> = []
+    for i in 0..pat_len {
+        let .Some(pseg) = entry.segments.get_cloned(i) else { return .None }
+        match pseg {
+            .Literal(lit) => {
+                let .Some(rseg) = req_segs.get_cloned(i) else { return .None }
+                if rseg != lit { return .None }
+            },
+            .Param(name) => {
+                let .Some(rseg) = req_segs.get_cloned(i) else { return .None }
+                if rseg.is_empty() { return .None }
+                params.push(RouteParam { name: name, value: rseg })
+            },
+            .Wildcard(name) => {
+                let rest = ""
+                for j in i..req_len {
+                    let .Some(rseg) = req_segs.get_cloned(j) else { continue }
+                    if j > i { rest.push("/") }
+                    rest.push(rseg)
+                }
+                if rest.is_empty() { return .None }
+                params.push(RouteParam { name: name, value: rest })
+                return .Some(params)
+            },
+        }
+    }
+    .Some(params)
+}
+
+/// Compare two matching routes deterministically:
+/// `Literal (3) > Param (2) > Wildcard (1)` at the first differing segment.
+priv fn route_score_beats(candidate: Vec<RouteSegment>, incumbent: Vec<RouteSegment>) -> bool {
+    let c_len = candidate.len()
+    let i_len = incumbent.len()
+    let shared = if c_len < i_len { c_len } else { i_len }
+    for idx in 0..shared {
+        let .Some(cs) = candidate.get_cloned(idx) else { return false }
+        let .Some(is) = incumbent.get_cloned(idx) else { return true }
+        let cscore = segment_kind_score(cs)
+        let iscore = segment_kind_score(is)
+        if cscore != iscore {
+            return cscore > iscore
+        }
+    }
+    let c_wild = pattern_has_wildcard(candidate)
+    let i_wild = pattern_has_wildcard(incumbent)
+    if c_wild != i_wild {
+        return !c_wild
+    }
+    c_len > i_len
+}
+
+priv fn push_unique_method(mut allow: Vec<HttpMethod>, method: HttpMethod) {
+    if method is .Any {
+        let all: Vec<HttpMethod> = [.Get, .Post, .Put, .Patch, .Delete, .Options, .Head]
+        for i in 0..all.len() {
+            let .Some(m) = all.get_cloned(i) else { continue }
+            push_unique_method(mut allow, m)
+        }
+        return
+    }
+    for i in 0..allow.len() {
+        let .Some(existing) = allow.get_cloned(i) else { continue }
+        if existing == method { return }
+    }
+    allow.push(method)
+}
+
+priv fn sort_methods(mut allow: Vec<HttpMethod>) {
+    let n = allow.len()
+    if n < 2u64 { return }
+    for i in 0..n {
+        for j in i + 1u64..n {
+            let .Some(left) = allow.get_cloned(i) else { continue }
+            let .Some(right) = allow.get_cloned(j) else { continue }
+            if method_order(right) < method_order(left) {
+                allow[i] = right
+                allow[j] = left
+            }
+        }
+    }
+}
+
+priv fn shapes_equal(left: Vec<RouteSegment>, right: Vec<RouteSegment>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let .Some(ls) = left.get_cloned(i) else { return false }
+        let .Some(rs) = right.get_cloned(i) else { return false }
+        match (ls, rs) {
+            (.Literal(a), .Literal(b)) => { if a != b { return false } },
+            (.Param(_), .Param(_)) => (),
+            (.Wildcard(_), .Wildcard(_)) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn param_conflict(left: Vec<RouteSegment>, right: Vec<RouteSegment>) -> bool {
+    let shared = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..shared {
+        let .Some(ls) = left.get_cloned(i) else { return false }
+        let .Some(rs) = right.get_cloned(i) else { return false }
+        match (ls, rs) {
+            (.Literal(a), .Literal(b)) => { if a != b { return false } },
+            (.Param(a), .Param(b)) => {
+                if a != b { return true }
+            },
+            (.Wildcard(a), .Wildcard(b)) => {
+                if a != b { return true }
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn Router.new() -> Router {
+    Router { routes: [] }
+}
+
+pub fn Router.len(r: Router) -> u64 {
+    r.routes.len()
+}
+
+pub fn Router.route(move r: Router, method: HttpMethod, pattern: str, id: u32) -> Router {
+    let segments: Vec<RouteSegment> = match try parse_route_segments(pattern.clone()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => [],
+    }
+    r.routes.push(RouteEntry {
+        method: method,
+        pattern: pattern.clone(),
+        segments: segments,
+        id: id,
+    })
+    r
+}
+
+pub fn Router.get(move r: Router, pattern: str, id: u32) -> Router {
+    r.route(.Get, pattern, id)
+}
+
+pub fn Router.post(move r: Router, pattern: str, id: u32) -> Router {
+    r.route(.Post, pattern, id)
+}
+
+pub fn Router.put(move r: Router, pattern: str, id: u32) -> Router {
+    r.route(.Put, pattern, id)
+}
+
+pub fn Router.patch(move r: Router, pattern: str, id: u32) -> Router {
+    r.route(.Patch, pattern, id)
+}
+
+pub fn Router.delete(move r: Router, pattern: str, id: u32) -> Router {
+    r.route(.Delete, pattern, id)
+}
+
+pub fn Router.any(move r: Router, pattern: str, id: u32) -> Router {
+    r.route(.Any, pattern, id)
+}
+
+pub fn Router.nest(move r: Router, prefix: str, move sub: Router) -> Router {
+    for i in 0..sub.routes.len() {
+        let .Some(entry) = sub.routes.get_cloned(i) else { continue }
+        let full_pattern = normalize_joined_pattern(prefix.clone(), entry.pattern)
+        r = r.route(entry.method, full_pattern, entry.id)
+    }
+    r
+}
+
+pub fn Router.merge(move r: Router, move other: Router) -> Router {
+    for i in 0..other.routes.len() {
+        let .Some(entry) = other.routes.get_cloned(i) else { continue }
+        r.routes.push(entry)
+    }
+    r
+}
+
+/// Validates syntax, wildcards, duplicates, and parameter-name conflicts.
+pub fn Router.validate(r: Router) -> () fails { RouteError } {
+    let n = r.routes.len()
+    for i in 0..n {
+        let .Some(entry) = r.routes.get_cloned(i) else { continue }
+        let _ = parse_route_segments(entry.pattern.clone())?
+    }
+    for i in 0..n {
+        let .Some(left) = r.routes.get_cloned(i) else { continue }
+        for j in i + 1u64..n {
+            let .Some(right) = r.routes.get_cloned(j) else { continue }
+            if shapes_equal(left.segments.clone(), right.segments.clone()) {
+                let methods_overlap = left.method is .Any || right.method is .Any || left.method == right.method
+                if methods_overlap {
+                    fail RouteError.DuplicateRoute {
+                        method: left.method,
+                        pattern: right.pattern.clone(),
+                    }
+                }
+            }
+            if param_conflict(left.segments.clone(), right.segments.clone()) {
+                fail RouteError.AmbiguousParam {
+                    first: left.pattern.clone(),
+                    second: right.pattern.clone(),
+                }
+            }
+        }
+    }
+}
+
+pub fn Router.resolve(r: Router, method: HttpMethod, raw_path: str) -> RouteMatch {
+    let (path, query) = split_path_query(raw_path)
+    if path.is_empty() || !path.starts_with("/") {
+        return .NotFound
+    }
+    let req_segs = split_request_segments(path)
+    let matched_any_method = false
+    let allow: Vec<HttpMethod> = []
+    let has_best = false
+    let best_id: u32 = 0u32
+    let best_segs: Vec<RouteSegment> = []
+    let best_params: Vec<RouteParam> = []
+
+    for i in 0..r.routes.len() {
+        let .Some(entry) = r.routes.get_cloned(i) else { continue }
+        let .Some(params) = match_entry(entry.clone(), req_segs.clone()) else { continue }
+        matched_any_method = true
+        push_unique_method(mut allow, entry.method)
+        if !method_matches(entry.method, method) {
+            continue
+        }
+        if !has_best || route_score_beats(entry.segments.clone(), best_segs.clone()) {
+            has_best = true
+            best_id = entry.id
+            best_segs = entry.segments
+            best_params = params
+        }
+    }
+
+    if has_best {
+        return .Matched { id: best_id, params: best_params, query: query }
+    }
+    if matched_any_method {
+        sort_methods(mut allow)
+        return .MethodNotAllowed { allow: allow }
+    }
+    .NotFound
+}
+
+pub fn Router.allow_header(allow: Vec<HttpMethod>) -> str {
+    let out = ""
+    for i in 0..allow.len() {
+        let .Some(m) = allow.get_cloned(i) else { continue }
+        if i > 0u64 { out.push(", ") }
+        out.push(m.as_str())
+    }
+    out
+}
+
+pub fn Router.dispatch(
+    r: Router,
+    raw_method: str,
+    raw_path: str,
+    body: str,
+) -> (RouteMatch, RequestCtx) {
+    let (path, query) = split_path_query(raw_path)
+    let method = HttpMethod.parse(raw_method) ?? .Any
+    let matched: RouteMatch = if HttpMethod.parse(raw_method) is .Some(parsed) {
+        r.resolve(parsed, raw_path)
+    } else {
+        match r.resolve(.Options, raw_path) {
+            .Matched { .. } => RouteMatch.MethodNotAllowed { allow: [] },
+            .MethodNotAllowed { allow } => RouteMatch.MethodNotAllowed { allow: allow },
+            .NotFound => RouteMatch.NotFound,
+        }
+    }
+    let params: Vec<RouteParam> = match matched {
+        .Matched { params, .. } => params.clone(),
+        _ => [],
+    }
+    let ctx = RequestCtx {
+        method: method,
+        raw_method: raw_method.clone(),
+        raw_path: raw_path.clone(),
+        path: path,
+        query: query,
+        body: body.clone(),
+        params: params,
+    }
+    (matched, ctx)
+}

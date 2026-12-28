@@ -1,0 +1,127 @@
+namespace host_blood
+
+test "router precedence prefers literal over param over wildcard regardless of order" {
+    let r = Router.new()
+        .get("/v1/skills/*rest", 3u32)
+        .get("/v1/skills/{name}", 2u32)
+        .get("/v1/skills/catalog", 1u32)
+    r.validate()?
+
+    match r.resolve(.Get, "/v1/skills/catalog") {
+        .Matched { id, params, .. } => {
+            assert id == 1u32
+            assert params.is_empty()
+        },
+        _ => assert false,
+    }
+    match r.resolve(.Get, "/v1/skills/local") {
+        .Matched { id, params, .. } => {
+            assert id == 2u32
+            assert params.len() == 1u64
+            let .Some(p) = params.get_cloned(0u64) else { assert false; return }
+            assert p.name == "name"
+            assert p.value == "local"
+        },
+        _ => assert false,
+    }
+    match r.resolve(.Get, "/v1/skills/local/a/b") {
+        .Matched { id, params, .. } => {
+            assert id == 3u32
+            let .Some(p) = params.get_cloned(0u64) else { assert false; return }
+            assert p.name == "rest"
+            assert p.value == "local/a/b"
+        },
+        _ => assert false,
+    }
+}
+
+test "router supports nest, merge, query params, and canonical 405 Allow" {
+    let items = Router.new()
+        .get("/", 10u32)
+        .post("/", 11u32)
+        .get("/{item_id}", 12u32)
+        .delete("/{item_id}", 13u32)
+    let app = Router.new()
+        .nest("/v1/items", items)
+        .merge(Router.new().get("/v1/health", 1u32))
+    app.validate()?
+
+    let (m, ctx) = app.dispatch("GET", "/v1/items/abc?limit=5&flag", "{}")
+    match m {
+        .Matched { id, .. } => assert id == 12u32,
+        _ => assert false,
+    }
+    assert ctx.param("item_id") == .Some("abc")
+    assert ctx.query_param("limit") == .Some("5")
+    assert ctx.query_param("flag") == .Some("")
+    assert ctx.query_param("missing") is .None
+
+    match app.resolve(.Put, "/v1/items/abc") {
+        .MethodNotAllowed { allow } => {
+            assert Router.allow_header(allow) == "GET, DELETE"
+        },
+        _ => assert false,
+    }
+    assert app.resolve(.Get, "/v1/missing") is .NotFound
+}
+
+test "router validate catches duplicates, ambiguous params, and bad wildcards" {
+    let dup = Router.new()
+        .get("/v1/a/{id}", 1u32)
+        .get("/v1/a/{id}", 2u32)
+    assert (try dup.validate()) is .Err(.DuplicateRoute { .. })
+
+    let amb = Router.new()
+        .get("/v1/a/{id}/x", 1u32)
+        .get("/v1/a/{other}/y", 2u32)
+    assert (try amb.validate()) is .Err(.AmbiguousParam { .. })
+
+    let bad_wild = Router.new()
+        .get("/v1/*rest/more", 1u32)
+    assert (try bad_wild.validate()) is .Err(.InvalidWildcard { .. })
+
+    let no_slash = Router.new()
+        .get("v1/a", 1u32)
+    assert (try no_slash.validate()) is .Err(.MissingLeadingSlash { .. })
+}
+
+priv fn assert_route_id(router: Router, method: HttpMethod, path: str, expected: u32) {
+    match router.resolve(method, path) {
+        .Matched { id, .. } => assert id == expected,
+        _ => assert false,
+    }
+}
+
+test "iroh_host_router validates cleanly and resolves core routes" {
+    let router = iroh_host_router()
+    router.validate()?
+
+    assert_route_id(router, .Get, "/v1/projects", ROUTE_PROJECT_LIST_OR_REGISTER)
+    assert_route_id(router, .Post, "/v1/projects/clone", ROUTE_PROJECT_CLONE)
+    assert_route_id(router, .Get, "/v1/projects/p1/files?path=a.txt", ROUTE_PROJECT_WORKSPACE)
+    assert_route_id(router, .Get, "/v1/skills/catalog/sources/org/repo", ROUTE_SKILL_CATALOG)
+    assert_route_id(router, .Post, "/v1/skills/managed/install", ROUTE_SKILL_SOURCE_INSTALL)
+    assert_route_id(router, .Post, "/v1/skills/managed", ROUTE_SKILL_MANAGED_ROOT)
+    assert_route_id(router, .Delete, "/v1/skills/managed/foo", ROUTE_SKILL_MANAGED_SUB)
+    assert_route_id(router, .Post, "/v1/codemode/approvals/abc", ROUTE_CODEMODE_APPROVAL)
+    assert_route_id(router, .Get, "/v1/codemode/artifacts/abc?offset=0", ROUTE_CODEMODE_ARTIFACT)
+    assert_route_id(router, .Get, "/v1/workspace/recovery", ROUTE_WORKSPACE_RECOVERY)
+    assert_route_id(router, .Post, "/v1/workspace/recovery/resume-all", ROUTE_WORKSPACE_RECOVERY)
+    assert_route_id(router, .Get, "/v1/plan/permission-mode", ROUTE_PLAN_PERMISSION_MODE)
+    assert_route_id(router, .Post, "/v1/plan/turns/t1/cancel", ROUTE_PLAN_TURN_CANCEL)
+    assert_route_id(router, .Get, "/v1/explorations/e1", ROUTE_EXPLORATION)
+    assert_route_id(router, .Get, "/v1/mission-proposals", ROUTE_PROPOSALS_ROOT)
+    assert_route_id(router, .Put, "/v1/mission-proposals/p1", ROUTE_PROPOSAL_ITEM)
+    assert_route_id(router, .Post, "/v1/mission-proposals/p1/approval", ROUTE_PROPOSAL_SUB)
+    assert_route_id(router, .Get, "/v1/missions", ROUTE_MISSIONS_ROOT)
+    assert_route_id(router, .Get, "/v1/missions/m1", ROUTE_MISSION_DETAIL)
+    assert_route_id(router, .Get, "/v1/missions/m1/git", ROUTE_MISSION_GIT)
+    assert_route_id(router, .Get, "/v1/missions/m1/projects/p1/diff", ROUTE_MISSION_MEMBER_WORKSPACE)
+    assert_route_id(router, .Post, "/v1/missions/m1/build", ROUTE_MISSION_BUILD)
+    assert_route_id(router, .Post, "/v1/missions/m1/verify/retry", ROUTE_MISSION_VERIFY_RETRY)
+    assert_route_id(router, .Post, "/v1/missions/m1/merge/repair", ROUTE_MISSION_MERGE_REPAIR)
+    assert_route_id(router, .Get, "/v1/missions/m1/work-slices/s1/attempts/a1/recovery", ROUTE_MISSION_ATTEMPT_RECOVERY)
+    assert_route_id(router, .Post, "/v1/missions/m1/workers/w1/stop", ROUTE_MISSION_WORKER_COMMAND)
+    assert_route_id(router, .Post, "/v1/missions/m1/workers/w1/permissions/perm1", ROUTE_MISSION_WORKER_PERM)
+    assert router.resolve(.Get, "/v1/missions/m1/nonexistent") is .NotFound
+}

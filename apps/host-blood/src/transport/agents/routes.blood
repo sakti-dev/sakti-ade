@@ -1,0 +1,26 @@
+namespace host_blood
+
+priv const ROUTE_AGENTS: u32 = 20u32
+priv const ROUTE_WORKER_CAPABILITIES: u32 = 21u32
+
+pub fn agents_router() -> Router {
+    Router.new()
+        .any("/v1/agents", ROUTE_AGENTS)
+        .any("/v1/agent-role-capabilities", ROUTE_AGENTS)
+        .any("/v1/agent-profiles", ROUTE_AGENTS)
+        .any("/v1/agent-preferences", ROUTE_AGENTS)
+        .any("/v1/agent-preferences/selections", ROUTE_AGENTS)
+        .any("/v1/worker-runtime-capabilities", ROUTE_WORKER_CAPABILITIES)
+        .any("/v1/worker-runtime-capabilities/pi/models", ROUTE_WORKER_CAPABILITIES)
+}
+
+priv fn agents_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    let route = ctx.to_iroh_route()
+    match id {
+        ROUTE_AGENTS => .Some(agent_config_request(route, ctx.body)),
+        ROUTE_WORKER_CAPABILITIES => .Some(worker_capabilities_route(route) ?? iroh_error(404, "unknown_request")),
+        _ => .None,
+    }
+}

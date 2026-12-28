@@ -1,0 +1,48 @@
+namespace host_blood
+
+priv const ROUTE_PROJECT_LIST_OR_REGISTER: u32 = 1u32
+priv const ROUTE_PROJECT_CLONE: u32 = 2u32
+priv const ROUTE_PROJECT_ONBOARDING: u32 = 3u32
+priv const ROUTE_PROJECT_WORKSPACE: u32 = 4u32
+
+pub fn projects_router() -> Router {
+    Router.new()
+        .any("/", ROUTE_PROJECT_LIST_OR_REGISTER)
+        .any("/clone", ROUTE_PROJECT_CLONE)
+        .any("/{id}/onboarding", ROUTE_PROJECT_ONBOARDING)
+        .any("/{id}/git", ROUTE_PROJECT_WORKSPACE)
+        .any("/{id}/files", ROUTE_PROJECT_WORKSPACE)
+        .any("/{id}/scripts", ROUTE_PROJECT_WORKSPACE)
+}
+
+priv fn dispatch_project_request(text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let parsed = std.json.decode<IrohRequest>(text) ?? return iroh_error(400, "invalid_request")
+    project_request(parsed)
+}
+
+priv fn projects_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    let route = ctx.to_iroh_route()
+    let text = ctx.body
+    match id {
+        ROUTE_PROJECT_LIST_OR_REGISTER => .Some(dispatch_project_request(text)),
+        ROUTE_PROJECT_CLONE => .Some(project_clone_request(route, text)),
+        ROUTE_PROJECT_ONBOARDING => .Some(onboarding_request(route, text)),
+        _ => .None,
+    }
+}
+
+priv fn projects_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    match id {
+        ROUTE_PROJECT_WORKSPACE => {
+            .Some(workspace_route(ctx.to_iroh_route(), ctx.body) ?? iroh_error(404, "unknown_request"))
+        },
+        _ => .None,
+    }
+}

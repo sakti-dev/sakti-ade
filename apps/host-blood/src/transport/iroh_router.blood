@@ -1,0 +1,89 @@
+namespace host_blood
+
+// Root router composition — mirrors Axum's `.nest()` / `.merge()` spine.
+// Every domain owns its own `routes.blood` alongside its wire handlers.
+
+priv const ROUTE_CHAT_STREAM_ONBOARDING: u32 = 50u32
+priv const ROUTE_CHAT_STREAM_SPECIFY: u32 = 51u32
+
+priv fn chat_stream_router() -> Router {
+    Router.new()
+        .any("/onboarding/{id}", ROUTE_CHAT_STREAM_ONBOARDING)
+        .any("/specify/{id}", ROUTE_CHAT_STREAM_SPECIFY)
+}
+
+/// Complete declarative route table for the Blood Host over Iroh.
+pub fn iroh_host_router() -> Router {
+    Router.new()
+        .nest("/v1/projects", projects_router())
+        .nest("/v1/skills", skills_router())
+        .merge(agents_router())
+        .nest("/v1/plan", plan_router())
+        .any("/v1/explorations/{exploration_id}", ROUTE_EXPLORATION)
+        .nest("/v1/mission-proposals", proposals_router())
+        .nest("/v1/chat-stream", chat_stream_router())
+        .nest("/v1/codemode", codemode_router())
+        .nest("/v1/workspace", workspace_recovery_router())
+        .nest("/v1/missions", missions_router())
+}
+
+priv fn dispatch_core_iroh_id(id: u32, ctx: RequestCtx) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    match id {
+        ROUTE_CHAT_STREAM_ONBOARDING => return activity_request(ctx.to_iroh_route()),
+        ROUTE_CHAT_STREAM_SPECIFY => return specify_request(ctx.to_iroh_route(), ctx.body),
+        _ => (),
+    }
+    projects_dispatch_core_id(id, ctx.clone())
+        ?? skills_dispatch_core_id(id, ctx.clone())
+        ?? agents_dispatch_core_id(id, ctx.clone())
+        ?? plan_dispatch_core_id(id, ctx.clone())
+        ?? recovery_dispatch_core_id(id, ctx.clone())
+        ?? missions_dispatch_core_id(id, ctx)
+        ?? iroh_error(404, "unknown_request")
+}
+
+priv fn dispatch_iroh_id(id: u32, ctx: RequestCtx) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
+} {
+    projects_dispatch_id(id, ctx.clone())
+        ?? skills_dispatch_id(id, ctx.clone())
+        ?? codemode_dispatch_id(id, ctx.clone())
+        ?? missions_dispatch_id(id, ctx.clone())
+        ?? dispatch_core_iroh_id(id, ctx)
+}
+
+/// Dispatch one raw Iroh request through the full router (used by `sakti_iroh_request`).
+priv fn iroh_full_dispatch(request: [u8]) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
+} {
+    if request == b"health" { return std.json.encode(Health {}) }
+    if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
+    let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
+    let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
+    match matched {
+        .Matched { id, .. } => dispatch_iroh_id(id, ctx),
+        .MethodNotAllowed { .. } => iroh_error(405, "method_not_allowed"),
+        .NotFound => iroh_error(404, "unknown_request"),
+    }
+}
+
+/// Dispatch core routes without process-global script/catalog bridges (used by unit tests).
+priv fn iroh_dispatch(request: [u8]) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    if request == b"health" { return std.json.encode(Health {}) }
+    if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
+    let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
+    let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
+    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
+    match matched {
+        .Matched { id, .. } => dispatch_core_iroh_id(id, ctx),
+        .MethodNotAllowed { .. } => iroh_error(405, "method_not_allowed"),
+        .NotFound => iroh_error(404, "unknown_request"),
+    }
+}
