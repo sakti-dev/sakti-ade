@@ -7,7 +7,6 @@ pub fn skill_routing_suite() -> host_blood.evals.Suite {
         description: "Verify agents load the right SKILL.md when triggered and skip it on unrelated tasks.",
         default_role: .Worker,
         default_timeout_ms: 45_000u64,
-        default_allowed_tools: ["skill.read", "skill.list"],
         targets: host_blood.evals.definitions.all_default_targets(),
         cases: [
             host_blood.evals.Case {

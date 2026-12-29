@@ -26,11 +26,9 @@ pub struct ProviderCapabilities {
     pub supports_thinking: bool,
     pub thinking_key: str,
     pub thinking_values: Vec<str>,
-    pub supports_usage: bool,
     pub supports_sampling_params: bool,
     pub max_options: u64,
     pub max_prompt_bytes: u64,
-    pub max_reply_bytes: u64,
 }
 
 @derive(std.Json, Eq)

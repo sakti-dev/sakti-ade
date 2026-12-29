@@ -7,7 +7,6 @@ pub fn toolkit_api_suite() -> host_blood.evals.Suite {
         description: "Evaluate whether Code Mode api() / tool_search definitions guide models cleanly.",
         default_role: .Worker,
         default_timeout_ms: 60_000u64,
-        default_allowed_tools: ["workspace.read_text", "workspace.edit_text", "workspace.search_text"],
         targets: host_blood.evals.definitions.all_default_targets(),
         cases: [
             host_blood.evals.Case {

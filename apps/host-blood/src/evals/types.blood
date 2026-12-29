@@ -165,7 +165,6 @@ pub struct Case {
     pub mocks: Vec<ToolMock> = [],
     pub gates: Vec<Gate> = [],
     pub scorers: Vec<Scorer> = [],
-    pub expected_skill_hashes: Map<str, str> = Map.new(),
 }
 
 /// Eval target wrapping a pure-data `AgentBuilder` so CLI overrides clone,
@@ -180,7 +179,6 @@ pub struct Suite {
     pub description: str,
     pub default_role: host_blood.agents.runtime.AgentRole,
     pub default_timeout_ms: u64 = 60_000u64,
-    pub default_allowed_tools: Vec<str> = [],
     pub targets: Vec<EvalTarget> = [],
     pub cases: Vec<Case> = [],
     pub skill_bundle_hash: str = "",

@@ -26,6 +26,14 @@ priv fn dag_fail(name: str, is_gate: bool, reason: str) -> host_blood.evals.Grad
 
 /// Normalizes `"vibe"` -> `"mistral-vibe"` inside decoded orchestration steps
 /// so `leader_control.blood::lc_valid_worker` accepts Vibe steps cleanly.
+priv fn normalize_worker_id(agent_id: str) -> str {
+    if agent_id == "vibe" {
+        host_blood.agents.runtime.provider_to_leader_worker_id(.Vibe)
+    } else {
+        agent_id.clone()
+    }
+}
+
 priv fn normalize_step_agent(
     step: host_blood.missions.specify.OrchestrationStep,
 ) -> host_blood.missions.specify.OrchestrationStep {
@@ -33,17 +41,17 @@ priv fn normalize_step_agent(
         .Todo { id, title } => .Todo { id: id.clone(), title: title.clone() },
         .WorkSlice { id, title, project_id, depends_on, agent } => {
             let fixed = agent.clone()
-            if fixed.agent_id == "vibe" { fixed.agent_id = "mistral-vibe" }
+            fixed.agent_id = normalize_worker_id(fixed.agent_id)
             .WorkSlice { id: id.clone(), title: title.clone(), project_id: project_id.clone(), depends_on: depends_on.clone(), agent: fixed }
         },
         .ContractFreeze { id, title, project_id, depends_on, agent, summary } => {
             let fixed = agent.clone()
-            if fixed.agent_id == "vibe" { fixed.agent_id = "mistral-vibe" }
+            fixed.agent_id = normalize_worker_id(fixed.agent_id)
             .ContractFreeze { id: id.clone(), title: title.clone(), project_id: project_id.clone(), depends_on: depends_on.clone(), agent: fixed, summary: summary.clone() }
         },
         .Verify { id, title, depends_on, agent } => {
             let fixed = agent.clone()
-            if fixed.agent_id == "vibe" { fixed.agent_id = "mistral-vibe" }
+            fixed.agent_id = normalize_worker_id(fixed.agent_id)
             .Verify { id: id.clone(), title: title.clone(), depends_on: depends_on.clone(), agent: fixed }
         },
     }

@@ -12,7 +12,6 @@ pub fn specify_dag_modes_suite() -> host_blood.evals.Suite {
         description: "Verify Specify Leader produces valid, acyclic, parallelizable seq/dag/max plans.",
         default_role: .Specify,
         default_timeout_ms: 90_000u64,
-        default_allowed_tools: ["specify.submit"],
         targets: host_blood.evals.definitions.all_default_targets(),
         cases: [
             host_blood.evals.Case {

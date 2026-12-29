@@ -39,12 +39,6 @@ pub fn resolve_tool_mock(mocks: Vec<ToolMock>, tool_name: str, args_json: str) -
     }
 }
 
-pub layer StaticToolMockExec(mocks: Vec<ToolMock>): ToolMockExec {
-    fn reply(tool_name: str, args_json: str) -> host_blood.toolkits.codemode.ToolReply {
-        resolve_tool_mock(mocks.clone(), tool_name, args_json)
-    }
-}
-
 /// `ToolDispatcher` implementation so mocked toolkit evals execute inside real
 /// `ProcessRuntime.Observed` + `agents.Granted` Psychoscript Code Mode.
 pub layer StaticMockDispatcher(
@@ -386,22 +380,5 @@ pub layer Judge.Agent(
                 evidence_seqs: [],
             },
         }
-    }
-}
-
-/// Replay provider reading saved traces from `EvalStore` (zero LLM calls).
-pub layer FromSqliteExec(source_run_id: str): TargetExec needs { EvalStore } {
-    fn execute(
-        target: EvalTarget,
-        case_item: Case,
-        trial_index: u64,
-    ) -> host_blood.agents.runtime.EvalTrace fails { EvalError } {
-        let trials = EvalStore.load_trials_for_run(source_run_id.clone())?
-        for t in trials.view_of() {
-            if t.target_id == target.id && t.case_id == case_item.id && t.trial_index == trial_index {
-                return t.trace.clone()
-            }
-        }
-        fail .NotFound { id: "${source_run_id}:${target.id}:${case_item.id}:${trial_index}" }
     }
 }

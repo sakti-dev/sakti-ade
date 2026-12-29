@@ -11,11 +11,9 @@ pub fn capabilities_for(provider: ProviderKind) -> ProviderCapabilities {
             supports_thinking: true,
             thinking_key: "thinking",
             thinking_values: ["off", "low", "medium", "high", "max"],
-            supports_usage: false,
             supports_sampling_params: true,
             max_options: 8u64,
             max_prompt_bytes: 262_144u64,
-            max_reply_bytes: 32_768u64,
         },
         .Pi => ProviderCapabilities {
             provider: .Pi,
@@ -23,11 +21,9 @@ pub fn capabilities_for(provider: ProviderKind) -> ProviderCapabilities {
             supports_thinking: true,
             thinking_key: "thinking",
             thinking_values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            supports_usage: true,
             supports_sampling_params: false,
             max_options: 1u64,
             max_prompt_bytes: 262_144u64,
-            max_reply_bytes: 32_768u64,
         },
         .Codex => ProviderCapabilities {
             provider: .Codex,
@@ -35,11 +31,9 @@ pub fn capabilities_for(provider: ProviderKind) -> ProviderCapabilities {
             supports_thinking: true,
             thinking_key: "model_reasoning_effort",
             thinking_values: ["minimal", "low", "medium", "high", "xhigh"],
-            supports_usage: true,
             supports_sampling_params: false,
             max_options: 1u64,
             max_prompt_bytes: 262_144u64,
-            max_reply_bytes: 32_768u64,
         },
     }
 }
@@ -89,43 +83,6 @@ pub fn AgentBuilder.new(role: AgentRole) -> AgentBuilder {
     }
 }
 
-pub fn AgentBuilder.from_preset(preset: RolePreset) -> AgentBuilder {
-    let builder = AgentBuilder.new(preset.role)
-    builder.policy = preset.default_policy.clone()
-    builder
-}
-
-pub fn AgentBuilder.from_spec(spec: AgentSpec) -> AgentBuilder {
-    let configuration = spec.request.effective_selection.configuration.clone()
-    let provider = provider_from_agent_id(configuration.agent_id.clone())
-    let builder = AgentBuilder {
-        role: spec.role,
-        provider: provider,
-        model: configuration.model.clone(),
-        thinking: .None,
-        temperature: .None,
-        seed: .None,
-        policy: spec.policy.clone(),
-        grant: spec.grant.clone(),
-        binding: spec.binding.clone(),
-        request_id: spec.request.request_id.clone(),
-        prompt: spec.request.text.clone(),
-        history: spec.request.history.clone(),
-        existing_run_id: spec.existing_run_id.clone(),
-        close_on_exit: spec.close_on_exit,
-        span_id: spec.span_id.clone(),
-        parent_span_id: spec.parent_span_id.clone(),
-        record_trace: spec.record_trace,
-    }
-    if provider is .Some(kind) {
-        let caps = capabilities_for(kind)
-        if configuration.options.get_view(caps.thinking_key) is .Some(level) {
-            builder.thinking = .Some(level.to_owned())
-        }
-    }
-    builder
-}
-
 pub fn AgentBuilder.provider(move b: AgentBuilder, provider: ProviderKind) -> AgentBuilder {
     b.provider = .Some(provider)
     b
@@ -153,11 +110,6 @@ pub fn AgentBuilder.seed(move b: AgentBuilder, value: u64) -> AgentBuilder {
 
 pub fn AgentBuilder.timeout_total_ms(move b: AgentBuilder, ms: u64) -> AgentBuilder {
     b.policy.timeout = .TotalMs(ms)
-    b
-}
-
-pub fn AgentBuilder.timeout_idle_ms(move b: AgentBuilder, ms: u64) -> AgentBuilder {
-    b.policy.timeout = .IdleMs(ms)
     b
 }
 
@@ -221,11 +173,6 @@ pub fn AgentBuilder.close_on_exit(move b: AgentBuilder, close: bool) -> AgentBui
     b
 }
 
-pub fn AgentBuilder.span(move b: AgentBuilder, span_id: str) -> AgentBuilder {
-    b.span_id = span_id.clone()
-    b
-}
-
 pub fn AgentBuilder.parent_span_id(move b: AgentBuilder, parent_span_id: str) -> AgentBuilder {
     b.parent_span_id = .Some(parent_span_id.clone())
     b
@@ -234,15 +181,6 @@ pub fn AgentBuilder.parent_span_id(move b: AgentBuilder, parent_span_id: str) ->
 pub fn AgentBuilder.record_trace(move b: AgentBuilder, record: bool) -> AgentBuilder {
     b.record_trace = record
     b
-}
-
-priv fn provider_from_agent_id(agent_id: str) -> Option<ProviderKind> {
-    match agent_id {
-        "vibe" | "mistral-vibe" => .Some(.Vibe),
-        "pi" => .Some(.Pi),
-        "codex" => .Some(.Codex),
-        _ => .None,
-    }
 }
 
 priv fn vibe_model_valid(model: str) -> bool {

@@ -35,6 +35,42 @@ priv fn fail_grade(name: str, reason: str, seqs: Vec<u64>) -> host_blood.evals.G
     }
 }
 
+priv fn skill_read_seqs(
+    events: Vec<host_blood.agents.runtime.TraceEvent>,
+    skill: str,
+) -> Vec<u64> {
+    let seqs: Vec<u64> = []
+    for ev in events.view_of() {
+        match ev {
+            .SkillEvent { seq, action, skill_name, .. } => {
+                if action == .Read && skill_name == skill {
+                    seqs.push(seq)
+                }
+            },
+            _ => (),
+        }
+    }
+    seqs
+}
+
+priv fn tool_name_seqs(
+    events: Vec<host_blood.agents.runtime.TraceEvent>,
+    name: str,
+) -> Vec<u64> {
+    let seqs: Vec<u64> = []
+    for ev in events.view_of() {
+        match ev {
+            .ToolCallEvent { seq, tool_name, .. } => {
+                if tool_name == name {
+                    seqs.push(seq)
+                }
+            },
+            _ => (),
+        }
+    }
+    seqs
+}
+
 /// Evaluates one deterministic Tier 1 trace gate with exact `evidence_seqs`.
 pub fn eval_trace_gate(
     gate: host_blood.evals.Gate,
@@ -43,17 +79,7 @@ pub fn eval_trace_gate(
     let events = ctx.trace.events.clone()
     match gate {
         .ReadSkill { skill } => {
-            let seqs: Vec<u64> = []
-            for ev in events.view_of() {
-                match ev {
-                    .SkillEvent { seq, action, skill_name, .. } => {
-                        if action == .Read && skill_name == skill {
-                            seqs.push(seq)
-                        }
-                    },
-                    _ => (),
-                }
-            }
+            let seqs = skill_read_seqs(events, skill.clone())
             if !seqs.is_empty() {
                 .Some(pass_grade("read_skill:${skill}", "skill was read", seqs))
             } else {
@@ -61,17 +87,7 @@ pub fn eval_trace_gate(
             }
         },
         .NoSkill { skill } => {
-            let seqs: Vec<u64> = []
-            for ev in events.view_of() {
-                match ev {
-                    .SkillEvent { seq, action, skill_name, .. } => {
-                        if action == .Read && skill_name == skill {
-                            seqs.push(seq)
-                        }
-                    },
-                    _ => (),
-                }
-            }
+            let seqs = skill_read_seqs(events, skill.clone())
             if seqs.is_empty() {
                 .Some(pass_grade("no_skill:${skill}", "skill was not read", []))
             } else {
@@ -146,17 +162,7 @@ pub fn eval_trace_gate(
             }
         },
         .CalledTool { name } => {
-            let seqs: Vec<u64> = []
-            for ev in events.view_of() {
-                match ev {
-                    .ToolCallEvent { seq, tool_name, .. } => {
-                        if tool_name == name {
-                            seqs.push(seq)
-                        }
-                    },
-                    _ => (),
-                }
-            }
+            let seqs = tool_name_seqs(events, name.clone())
             if !seqs.is_empty() {
                 .Some(pass_grade("called_tool:${name}", "tool was called", seqs))
             } else {
@@ -164,17 +170,7 @@ pub fn eval_trace_gate(
             }
         },
         .NoTool { name } => {
-            let seqs: Vec<u64> = []
-            for ev in events.view_of() {
-                match ev {
-                    .ToolCallEvent { seq, tool_name, .. } => {
-                        if tool_name == name {
-                            seqs.push(seq)
-                        }
-                    },
-                    _ => (),
-                }
-            }
+            let seqs = tool_name_seqs(events, name.clone())
             if seqs.is_empty() {
                 .Some(pass_grade("no_tool:${name}", "tool was not called", []))
             } else {

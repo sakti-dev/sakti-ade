@@ -3,7 +3,6 @@ namespace host_blood.evals
 @derive(Eq)
 pub enum EvalError {
     NotFound { id: str },
-    AmbiguousTag { tag: str },
     DuplicateTag { tag: str },
     StoreError { message: str },
     CompressionError { message: str },
@@ -22,18 +21,6 @@ pub service EvalStore {
     fn load_grades_for_run(run_id: str) -> Vec<StoredGrade> fails { EvalError }
     fn load_trial(trial_id: str) -> TrialRecord fails { EvalError }
     fn load_grades_for_trial(trial_id: str) -> Vec<StoredGrade> fails { EvalError }
-}
-
-pub service TargetExec {
-    fn execute(
-        target: EvalTarget,
-        case_item: Case,
-        trial_index: u64,
-    ) -> host_blood.agents.runtime.EvalTrace fails { EvalError }
-}
-
-pub service ToolMockExec {
-    fn reply(tool_name: str, args_json: str) -> host_blood.toolkits.codemode.ToolReply
 }
 
 pub service Judge {
