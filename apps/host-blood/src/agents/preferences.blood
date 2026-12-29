@@ -417,6 +417,123 @@ priv fn preferences_pin_was_pinned_tx(tx: sql.Tx, agent_id: str) -> bool needs {
     pinned is .Some(_)
 }
 
+priv fn preferences_replay_tx(tx: sql.Tx, request_id: str, action: str, body: str) -> Option<AgentPreferences> needs { sql.Db } fails { sql.Error, ConfigError } {
+    let existing = preferences_receipt_tx(tx, request_id)?
+    if existing is .Some(receipt) {
+        if receipt.action != action || receipt.payload != body {
+            fail .RequestIdConflict
+        }
+        return .Some(preferences_read_tx(tx)?)
+    }
+    .None
+}
+
+priv fn preferences_runtime_tx(tx: sql.Tx, catalog: AgentCatalog, change: RuntimeEnablement, request_id: str, body: str) -> AgentPreferences needs { sql.Db } fails { sql.Error, ConfigError } {
+    if !valid_agent_id(change.agent_id.clone()) {
+        fail .InvalidRequest
+    }
+    let known = false
+    for agent in catalog.agents.view_of() {
+        if agent.agent_id == change.agent_id {
+            known = true
+        }
+    }
+    if !known {
+        fail .UnknownAgent
+    }
+    if change.enabled {
+        let _ = tx.exec(
+            sql"DELETE FROM agents_disabled WHERE agent_id = ${change.agent_id.clone()}",
+        )?
+    } else {
+        let _ = tx.exec(
+            sql"INSERT OR IGNORE INTO agents_disabled (agent_id) VALUES (${change.agent_id.clone()})",
+        )?
+    }
+    preferences_bump_tx(tx)?
+    preferences_record_tx(tx, request_id.clone(), "preferences", body.clone())?
+    preferences_read_tx(tx)?
+}
+
+priv fn preferences_validate_role_selection_tx(tx: sql.Tx, move update: RoleSelectionUpdate) -> () needs { Catalog, sql.Db } fails { sql.Error, ConfigError } {
+    match update {
+        .Preserve => (),
+        .Clear => (),
+        .Set(selection) => {
+            preferences_validate_selection_tx(tx, selection.clone())?
+            if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
+                fail .UnsupportedConfiguration
+            }
+        },
+    }
+}
+
+priv fn preferences_validate_pins_tx(tx: sql.Tx, catalog: AgentCatalog, pinned_agent_ids: Vec<str>) -> () needs { sql.Db } fails { sql.Error, ConfigError } {
+    if pinned_agent_ids.len() > PREFERENCES_PIN_LIMIT {
+        fail .InvalidRequest
+    }
+    let pins_seen: Set<str> = Set.new()
+    for id in pinned_agent_ids.view_of() {
+        if !valid_agent_id(id.clone()) {
+            fail .InvalidRequest
+        }
+        if !pins_seen.insert(id.clone()) {
+            fail .InvalidRequest
+        }
+        let known = false
+        for agent in catalog.agents.view_of() {
+            if agent.agent_id == id.clone() {
+                known = true
+            }
+        }
+        if !known && !preferences_pin_was_pinned_tx(tx, id.clone())? {
+            fail .UnknownAgent
+        }
+    }
+}
+
+priv fn preferences_write_default_tx(tx: sql.Tx, selection: Option<Selection>) -> () needs { sql.Db } fails { sql.Error } {
+    let default_selection_json: Option<str> = match selection {
+        .Some(chosen) => .Some(std.json.encode(chosen)),
+        .None => .None,
+    }
+    let default_value = host_blood.db.sql_opt_text(default_selection_json)
+    let _ = tx.exec(
+        sql"UPDATE agents_preferences SET default_selection = $default_value WHERE singleton = 1",
+    )?
+}
+
+priv fn preferences_write_role_tx(tx: sql.Tx, role: str, move update: RoleSelectionUpdate) -> () needs { sql.Db } fails { sql.Error } {
+    match update {
+        .Preserve => (),
+        .Clear => {
+            let role_name: str = role.clone()
+            let _ = tx.exec(
+                sql"DELETE FROM agent_role_preferences WHERE role = ${role_name}",
+            )?
+        },
+        .Set(selection) => {
+            let selection_json = std.json.encode(selection)
+            let role_name: str = role.clone()
+            let _ = tx.exec(
+                sql"INSERT INTO agent_role_preferences (role, selection_json) VALUES (${role_name}, $selection_json)
+                 ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
+            )?
+        },
+    }
+}
+
+priv fn preferences_write_pins_tx(tx: sql.Tx, pinned_agent_ids: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE agents_ranking SET pinned = 0 WHERE pinned = 1")?
+    for id in pinned_agent_ids.view_of() {
+        let _ = tx.exec(
+            sql"INSERT INTO agents_ranking (agent_id, pinned) VALUES (${id.clone()}, 1)
+             ON CONFLICT(agent_id) DO UPDATE SET pinned = 1",
+        )?
+    }
+    let _ = tx.exec(sql"DELETE FROM agents_ranking WHERE pinned = 0 AND explicit_selections = 0")?
+}
+
 // --- Preferences operations --------------------------------------------------
 
 priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
@@ -442,12 +559,8 @@ priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferenc
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> AgentPreferences {
-                let existing = preferences_receipt_tx(tx, request.request_id.clone())?
-                if existing is .Some(receipt) {
-                    if receipt.action != "preferences" || receipt.payload != body {
-                        fail .RequestIdConflict
-                    }
-                    return preferences_read_tx(tx)?
+                if preferences_replay_tx(tx, request.request_id.clone(), "preferences", body.clone())? is .Some(replayed) {
+                    return replayed
                 }
                 let current_revision = preferences_revision_tx(tx)?
                 if request.expected_revision != current_revision {
@@ -456,122 +569,22 @@ priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferenc
                 let catalog = Catalog.list()?
 
                 if request.runtime_enablement is .Some(change) {
-                    if !valid_agent_id(change.agent_id.clone()) {
-                        fail .InvalidRequest
-                    }
-                    let known = false
-                    for agent in catalog.agents.view_of() {
-                        if agent.agent_id == change.agent_id {
-                            known = true
-                        }
-                    }
-                    if !known {
-                        fail .UnknownAgent
-                    }
-                    if change.enabled {
-                        let _ = tx.exec(
-                            sql"DELETE FROM agents_disabled WHERE agent_id = ${change.agent_id.clone()}",
-                        )?
-                    } else {
-                        let _ = tx.exec(
-                            sql"INSERT OR IGNORE INTO agents_disabled (agent_id) VALUES (${change.agent_id.clone()})",
-                        )?
-                    }
-                    preferences_bump_tx(tx)?
-                    preferences_record_tx(tx, request.request_id.clone(), "preferences", body.clone())?
-                    return preferences_read_tx(tx)?
+                    return preferences_runtime_tx(tx, catalog, change, request.request_id.clone(), body.clone())?
                 }
 
                 if request.default_selection is .Some(selection) {
                     preferences_validate_selection_tx(tx, selection.clone())?
                 }
-                if request.plan_selection is .Set(selection) {
-                    preferences_validate_selection_tx(tx, selection.clone())?
-                    if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
-                        fail .UnsupportedConfiguration
-                    }
-                }
-                if request.verify_selection is .Set(selection) {
-                    preferences_validate_selection_tx(tx, selection.clone())?
-                    if !preferences_role_allowed(selection.configuration.agent_id.clone()) {
-                        fail .UnsupportedConfiguration
-                    }
-                }
+                preferences_validate_role_selection_tx(tx, request.plan_selection.clone())?
+                preferences_validate_role_selection_tx(tx, request.verify_selection.clone())?
 
-                if request.pinned_agent_ids.len() > PREFERENCES_PIN_LIMIT {
-                    fail .InvalidRequest
-                }
-                let pins_seen: Set<str> = Set.new()
-                for id in request.pinned_agent_ids.view_of() {
-                    if !valid_agent_id(id.clone()) {
-                        fail .InvalidRequest
-                    }
-                    if !pins_seen.insert(id.clone()) {
-                        fail .InvalidRequest
-                    }
-                    let known = false
-                    for agent in catalog.agents.view_of() {
-                        if agent.agent_id == id.clone() {
-                            known = true
-                        }
-                    }
-                    if !known && !preferences_pin_was_pinned_tx(tx, id.clone())? {
-                        fail .UnknownAgent
-                    }
-                }
+                preferences_validate_pins_tx(tx, catalog, request.pinned_agent_ids.clone())?
 
                 preferences_bump_tx(tx)?
-
-                let default_selection_json: Option<str> = match request.default_selection.clone() {
-                    .Some(selection) => .Some(std.json.encode(selection)),
-                    .None => .None,
-                }
-                let default_value = host_blood.db.sql_opt_text(default_selection_json)
-                let _ = tx.exec(
-                    sql"UPDATE agents_preferences SET default_selection = $default_value WHERE singleton = 1",
-                )?
-
-                let plan_update = request.plan_selection.clone()
-                match plan_update {
-                    .Preserve => (),
-                    .Clear => {
-                        let _ = tx.exec(
-                            sql"DELETE FROM agent_role_preferences WHERE role = 'plan'",
-                        )?
-                    },
-                    .Set(selection) => {
-                        let selection_json = std.json.encode(selection)
-                        let _ = tx.exec(
-                            sql"INSERT INTO agent_role_preferences (role, selection_json) VALUES ('plan', $selection_json)
-                             ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
-                        )?
-                    },
-                }
-                let verify_update = request.verify_selection.clone()
-                match verify_update {
-                    .Preserve => (),
-                    .Clear => {
-                        let _ = tx.exec(
-                            sql"DELETE FROM agent_role_preferences WHERE role = 'verify'",
-                        )?
-                    },
-                    .Set(selection) => {
-                        let selection_json = std.json.encode(selection)
-                        let _ = tx.exec(
-                            sql"INSERT INTO agent_role_preferences (role, selection_json) VALUES ('verify', $selection_json)
-                             ON CONFLICT(role) DO UPDATE SET selection_json = excluded.selection_json",
-                        )?
-                    },
-                }
-
-                let _ = tx.exec(sql"UPDATE agents_ranking SET pinned = 0 WHERE pinned = 1")?
-                for id in request.pinned_agent_ids.view_of() {
-                    let _ = tx.exec(
-                        sql"INSERT INTO agents_ranking (agent_id, pinned) VALUES (${id.clone()}, 1)
-                         ON CONFLICT(agent_id) DO UPDATE SET pinned = 1",
-                    )?
-                }
-                let _ = tx.exec(sql"DELETE FROM agents_ranking WHERE pinned = 0 AND explicit_selections = 0")?
+                preferences_write_default_tx(tx, request.default_selection.clone())?
+                preferences_write_role_tx(tx, "plan", request.plan_selection.clone())?
+                preferences_write_role_tx(tx, "verify", request.verify_selection.clone())?
+                preferences_write_pins_tx(tx, request.pinned_agent_ids.clone())?
 
                 preferences_record_tx(tx, request.request_id.clone(), "preferences", body.clone())?
                 preferences_read_tx(tx)?
@@ -600,12 +613,8 @@ priv fn preferences_record(path: str, input: RecordAgentSelection) -> AgentPrefe
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> AgentPreferences {
-                let existing = preferences_receipt_tx(tx, request.request_id.clone())?
-                if existing is .Some(receipt) {
-                    if receipt.action != "selection" || receipt.payload != body {
-                        fail .RequestIdConflict
-                    }
-                    return preferences_read_tx(tx)?
+                if preferences_replay_tx(tx, request.request_id.clone(), "selection", body.clone())? is .Some(replayed) {
+                    return replayed
                 }
                 preferences_validate_selection_tx(tx, request.selection.clone())?
                 preferences_bump_tx(tx)?

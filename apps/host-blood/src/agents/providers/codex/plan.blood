@@ -98,15 +98,7 @@ pub fn codex_rollout_valid(rollout: CodexRollout, cwd: str, id: str) -> bool {
     true
 }
 
-/// Validate every line of a continuity rollout record (no duplicate session_meta,
-/// openai provider, matching cwd/session_id/thread_id, no forked_from_id).
-/// Port from `apps/host/src/harnesses/providers/codex/plan.rs:90-128`.
-pub fn codex_rollout_continuity_valid(rollout: CodexRollout, cwd: str, id: str) -> bool {
-    let lines = rollout.text.lines()
-    if lines.is_empty() {
-        return false
-    }
-    let header_line = lines[0].clone()
+priv fn cdx_plan_continuity_header_ok(header_line: str, cwd: str, id: str) -> bool {
     let header = std.json.decode<std.json.Value>(header_line.clone()) ?? return false
     let header_bytes = std.bytes.of_str(header_line)
     if !host_blood.util.json_unique(std.json.Cursor.new(header_bytes)) {
@@ -145,66 +137,94 @@ pub fn codex_rollout_continuity_valid(rollout: CodexRollout, cwd: str, id: str) 
     if meta_cwd != .Some(cwd.clone()) {
         return false
     }
-    let count: u64 = 0u64
-    for i in 1u64..lines.len() {
-        let line = lines[i].clone()
-        let row = std.json.decode<std.json.Value>(line.clone()) ?? return false
-        let line_bytes = std.bytes.of_str(line)
-        if !host_blood.util.json_unique(std.json.Cursor.new(line_bytes)) {
-            return false
-        }
-        let .Some(payload) = row.get_view("payload") else { return false }
-        if payload.kind() != .Object {
-            return false
-        }
-        let row_type: Option<str> = match row.get_view("type") {
+    true
+}
+
+priv fn cdx_plan_continuity_line_ok(line: str, cwd: str, id: str) -> bool {
+    let row = std.json.decode<std.json.Value>(line.clone()) ?? return false
+    let line_bytes = std.bytes.of_str(line)
+    if !host_blood.util.json_unique(std.json.Cursor.new(line_bytes)) {
+        return false
+    }
+    let .Some(payload) = row.get_view("payload") else { return false }
+    if payload.kind() != .Object {
+        return false
+    }
+    let row_type: Option<str> = match row.get_view("type") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    let .Some(type_text) = row_type else { return false }
+    if type_text.is_empty() || type_text.len() > 256u64 || type_text == "session_meta" {
+        return false
+    }
+    let forked_bad = match payload.get_view("forked_from_id") {
+        .Some(value) => !value.is_null(),
+        .None => false,
+    }
+    if forked_bad {
+        return false
+    }
+    let session_bad = match payload.get_view("session_id") {
+        .Some(value) => {
+            let session_id: Option<str> = value.as_str()
+            session_id != .Some(id.clone())
+        },
+        .None => false,
+    }
+    if session_bad {
+        return false
+    }
+    let thread_bad = match payload.get_view("thread_id") {
+        .Some(value) => {
+            let thread_id: Option<str> = value.as_str()
+            thread_id != .Some(id.clone())
+        },
+        .None => false,
+    }
+    if thread_bad {
+        return false
+    }
+    let provider_bad = match payload.get_view("model_provider") {
+        .Some(value) => {
+            let provider: Option<str> = value.as_str()
+            provider != .Some("openai")
+        },
+        .None => false,
+    }
+    if provider_bad {
+        return false
+    }
+    let has_cwd = payload.get_view("cwd") is .Some(_)
+    if type_text == "turn_context" || has_cwd {
+        let row_cwd: Option<str> = match payload.get_view("cwd") {
             .Some(value) => value.as_str(),
             .None => .None,
         }
-        let .Some(type_text) = row_type else { return false }
-        if type_text.is_empty() || type_text.len() > 256u64 || type_text == "session_meta" {
+        if row_cwd != .Some(cwd.clone()) {
             return false
         }
-        match payload.get_view("forked_from_id") {
-            .Some(value) => if !value.is_null() { return false },
-            .None => (),
-        }
-        match payload.get_view("session_id") {
-            .Some(value) => {
-                let session_id: Option<str> = value.as_str()
-                if session_id != .Some(id.clone()) {
-                    return false
-                }
-            },
-            .None => (),
-        }
-        match payload.get_view("thread_id") {
-            .Some(value) => {
-                let thread_id: Option<str> = value.as_str()
-                if thread_id != .Some(id.clone()) {
-                    return false
-                }
-            },
-            .None => (),
-        }
-        match payload.get_view("model_provider") {
-            .Some(value) => {
-                let provider: Option<str> = value.as_str()
-                if provider != .Some("openai") {
-                    return false
-                }
-            },
-            .None => (),
-        }
-        let has_cwd = payload.get_view("cwd") is .Some(_)
-        if type_text == "turn_context" || has_cwd {
-            let row_cwd: Option<str> = match payload.get_view("cwd") {
-                .Some(value) => value.as_str(),
-                .None => .None,
-            }
-            if row_cwd != .Some(cwd.clone()) {
-                return false
-            }
+    }
+    true
+}
+
+/// Validate every line of a continuity rollout record (no duplicate session_meta,
+/// openai provider, matching cwd/session_id/thread_id, no forked_from_id).
+/// Port from `apps/host/src/harnesses/providers/codex/plan.rs:90-128`.
+pub fn codex_rollout_continuity_valid(rollout: CodexRollout, cwd: str, id: str) -> bool {
+    let lines = rollout.text.lines()
+    if lines.is_empty() {
+        return false
+    }
+    let header_line = lines[0].clone()
+    if !cdx_plan_continuity_header_ok(header_line, cwd.clone(), id.clone()) {
+        return false
+    }
+    let count: u64 = 0u64
+    for i in 1u64..lines.len() {
+        let line = lines[i].clone()
+        if !cdx_plan_continuity_line_ok(line, cwd.clone(), id.clone()) {
+            return false
         }
         count += 1u64
     }

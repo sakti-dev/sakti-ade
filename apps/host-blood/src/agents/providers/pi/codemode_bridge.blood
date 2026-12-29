@@ -653,71 +653,158 @@ pub fn pi_lifecycle_poll(
     }
 }
 
-/// Run one native Pi Code Mode RPC turn with the singleton `sakti_codemode`
-/// extension bridge bound to a private `0o600` Unix domain socket.
-pub fn pi_run_codemode_session(
+@derive(Copy, Eq)
+priv enum PcsEventStep {
+    Continue,
+    Break,
+}
+
+priv fn pcs_pre_offer(
+    persistent: bool,
+    role: str,
+    runtime: str,
+    profile_opt: Option<(str, str)>,
+) -> Option<PiPreOfferWitness> {
+    if !persistent { return .None }
+    if profile_opt is .Some((profile, salt)) {
+        return .Some(PiPreOfferWitness {
+            runtime: pi_witness_runtime(role, runtime),
+            salt: salt.clone(),
+            profile: profile.clone(),
+        })
+    }
+    .None
+}
+
+priv fn pcs_handle_tool_event(
+    event_json: str,
+    kind: str,
+    mut tool_executed: bool,
+) -> PcsEventStep fails { PiSessionError } {
+    if !pi_admit_codemode_event(event_json.clone()) {
+        fail PiSessionError.PolicyUnsupported
+    }
+    if kind == "tool_execution_start" {
+        tool_executed = true
+    }
+    .Continue
+}
+
+priv fn pcs_handle_message_end(
+    event_json: str,
+    provider: str,
+    model_id: str,
+    mut answer: str,
+) -> PcsEventStep fails { PiSessionError } {
+    let msg_opt = pi_object_field_raw_last(event_json, "message")
+    let .Some(msg_raw) = msg_opt else { return .Continue }
+    if ps_str_field(msg_raw.clone(), "role") != .Some("assistant") {
+        return .Continue
+    }
+    if ps_str_field(msg_raw.clone(), "provider") != .Some(provider.clone())
+        || ps_str_field(msg_raw.clone(), "model") != .Some(model_id.clone())
+    {
+        fail PiSessionError.UnsupportedConfiguration
+    }
+    match ps_str_field(msg_raw.clone(), "stopReason") {
+        .Some("stop") => {
+            answer = ps_extract_text_content(msg_raw)?
+            .Continue
+        },
+        .Some("toolUse") => .Continue,
+        .Some("error") => {
+            let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
+            let err_text = pi_json_string(err_raw.clone()) ?? err_raw
+            fail ps_map_wire_error(pi_classify_error_message(err_text))
+        },
+        .Some("aborted") => fail PiSessionError.Cancelled,
+        _ => fail PiSessionError.Protocol,
+    }
+}
+
+priv fn pcs_handle_event(
+    kind: str,
+    event_json: str,
+    explicit_settle: bool,
+    provider: str,
+    model_id: str,
+    mut answer: str,
+    mut tool_executed: bool,
+) -> PcsEventStep fails { PiSessionError } {
+    if kind == "tool_call" || kind == "tool_execution_start" || kind == "tool_execution_end" {
+        return pcs_handle_tool_event(event_json, kind, mut tool_executed)?
+    }
+    match kind {
+        "message_end" => pcs_handle_message_end(event_json, provider, model_id, mut answer)?,
+        "agent_end" => {
+            if !explicit_settle { .Break } else { .Continue }
+        },
+        "agent_settled" => .Break,
+        _ => .Continue,
+    }
+}
+
+priv fn pcs_pump_events(
+    mut conn: PiRpcConn,
+    mut bridge: PiLifecycleBridge,
+    explicit_settle: bool,
+    provider: str,
+    model_id: str,
+    mut answer: str,
+    mut tool_executed: bool,
+    turn_deadline: u64,
+) -> () needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+    PiLifecycleSocket, PiCodeModeHandler,
+} fails { PiSessionError } {
+    loop {
+        pi_lifecycle_poll(mut bridge)
+        let slice_deadline = ps_deadline(15u64)
+        let maybe_frame = try ps_read_frame(mut conn, slice_deadline)
+        let event_json = match maybe_frame {
+            .Ok(line) => line,
+            .Err(.TimedOut) => {
+                if std.sys.Clock.now() >= turn_deadline {
+                    fail PiSessionError.TimedOut
+                }
+                continue
+            },
+            .Err(err) => fail err,
+        }
+        let _ = std.json.decode<std.json.Value>(event_json.clone()) ?? fail PiSessionError.Protocol
+        let kind = ps_str_field(event_json.clone(), "type") ?? fail PiSessionError.Protocol
+        let step = pcs_handle_event(
+            kind,
+            event_json,
+            explicit_settle,
+            provider,
+            model_id,
+            mut answer,
+            mut tool_executed,
+        )?
+        if step is .Break { break }
+    }
+}
+
+priv struct PcsTurnReply {
+    pub descriptor: Option<host_blood.agents.AgentDescriptor>,
+    pub session_id: str,
+    pub effective_model: str,
+    pub reply_text: str,
+}
+
+priv fn pcs_run_turn(
+    mut conn: PiRpcConn,
+    mut bridge: PiLifecycleBridge,
     request: PiSessionRequest,
-    tool_description: str,
-    tool_schema_json: str,
-) -> Result<PiSessionResult, (PiSessionError, PiSessionBoundary)> needs {
+    persistent: bool,
+    mut boundary: PiSessionBoundary,
+    setup_deadline: u64,
+    turn_deadline: u64,
+) -> Result<PcsTurnReply, PiSessionError> needs {
     std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
     PiLifecycleSocket, PiCodeModeHandler,
 } {
-    let boundary = PiSessionBoundary {}
-    if !pi_witness_role_supported(request.role.clone()) {
-        return .Err((.PolicyUnsupported, boundary))
-    }
-    let persistent = request.persistent
-    let mode = if persistent { PiLaunchMode.OnboardingRpc } else { PiLaunchMode.NativeRpc }
-    let maybe_guard = pi_prepare_private_launch(
-        request.root.clone(),
-        request.cwd.clone(),
-        request.selection.configuration.model.clone(),
-        mode,
-        request.runtime_stamp.clone(),
-        persistent,
-        request.previous.clone(),
-    ) catch { err => return .Err((ps_map_witness_error(err), boundary)) }
-    let .Some(guard) = maybe_guard else {
-        return .Err((.PolicyUnsupported, boundary))
-    }
-    defer pi_cleanup_guard(guard.clone())
-    let bridge = pi_lifecycle_open(guard.dir.clone(), tool_description, tool_schema_json) catch {
-        err => return .Err((err, boundary)),
-    }
-    defer pi_lifecycle_close(mut bridge)
-    pi_lifecycle_attach_launch(bridge.clone(), mut guard) catch {
-        err => return .Err((err, boundary)),
-    }
-    if persistent {
-        pi_attach_system_prompt(mut guard, request.instructions.clone()) catch {
-            err => return .Err((ps_map_witness_error(err), boundary)),
-        }
-    }
-    let pre_offer: Option<PiPreOfferWitness> = .None
-    if persistent {
-        if guard.profile is .Some((profile, salt)) {
-            pre_offer = .Some(PiPreOfferWitness {
-                runtime: pi_witness_runtime(request.role.clone(), guard.runtime.clone()),
-                salt: salt.clone(),
-                profile: profile.clone(),
-            })
-        }
-    }
-    let child = ps_spawn_pi(
-        request.executable.clone(),
-        request.cwd.clone(),
-        guard.args.clone(),
-        guard.env.clone(),
-    ) catch { err => return .Err((err, boundary)) }
-    let conn = PiRpcConn {
-        child: .Some(move child),
-        pending: std.bytes.Bytes.new(),
-        budget: PiRpcBudget {},
-        persistent,
-    }
-    let setup_deadline = ps_deadline(request.setup_timeout_ms)
-    let turn_deadline = ps_deadline(request.turn_timeout_ms)
     let session_id = ""
     let effective_model = ""
     let reply_text = ""
@@ -765,87 +852,126 @@ pub fn pi_run_codemode_session(
         }
         let answer = ""
         let tool_executed = false
-        loop {
-            pi_lifecycle_poll(mut bridge)
-            let slice_deadline = ps_deadline(15u64)
-            let maybe_frame = try ps_read_frame(mut conn, slice_deadline)
-            let event_json = match maybe_frame {
-                .Ok(line) => line,
-                .Err(.TimedOut) => {
-                    if std.sys.Clock.now() >= turn_deadline {
-                        fail PiSessionError.TimedOut
-                    }
-                    continue
-                },
-                .Err(err) => fail err,
-            }
-            let _ = std.json.decode<std.json.Value>(event_json.clone()) ?? fail PiSessionError.Protocol
-            let kind = ps_str_field(event_json.clone(), "type") ?? fail PiSessionError.Protocol
-            if kind == "tool_call" || kind == "tool_execution_start" || kind == "tool_execution_end" {
-                if !pi_admit_codemode_event(event_json.clone()) {
-                    fail PiSessionError.PolicyUnsupported
-                }
-                if kind == "tool_execution_start" {
-                    tool_executed = true
-                }
-                continue
-            }
-            match kind {
-                "message_end" => {
-                    if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
-                        if ps_str_field(msg_raw.clone(), "role") == .Some("assistant") {
-                            if ps_str_field(msg_raw.clone(), "provider") != .Some(provider.clone())
-                                || ps_str_field(msg_raw.clone(), "model") != .Some(model_id.clone())
-                            {
-                                fail PiSessionError.UnsupportedConfiguration
-                            }
-                            match ps_str_field(msg_raw.clone(), "stopReason") {
-                                .Some("stop") => answer = ps_extract_text_content(msg_raw)?,
-                                .Some("toolUse") => continue,
-                                .Some("error") => {
-                                    let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
-                                    let err_text = pi_json_string(err_raw.clone()) ?? err_raw
-                                    fail ps_map_wire_error(pi_classify_error_message(err_text))
-                                },
-                                .Some("aborted") => fail PiSessionError.Cancelled,
-                                _ => fail PiSessionError.Protocol,
-                            }
-                        }
-                    }
-                },
-                "agent_end" => {
-                    if !explicit_settle { break }
-                },
-                "agent_settled" => break,
-                _ => (),
-            }
-        }
+        pcs_pump_events(
+            mut conn,
+            mut bridge,
+            explicit_settle,
+            provider,
+            model_id,
+            mut answer,
+            mut tool_executed,
+            turn_deadline,
+        )?
         if answer.trim().is_empty() && !tool_executed {
             fail PiSessionError.Protocol
         }
         reply_text = answer
     }
+    if outcome is .Err(err) {
+        return .Err(err)
+    }
+    .Ok(PcsTurnReply {
+        descriptor: descriptor_opt,
+        session_id,
+        effective_model,
+        reply_text,
+    })
+}
+
+/// Run one native Pi Code Mode RPC turn with the singleton `sakti_codemode`
+/// extension bridge bound to a private `0o600` Unix domain socket.
+pub fn pi_run_codemode_session(
+    request: PiSessionRequest,
+    tool_description: str,
+    tool_schema_json: str,
+) -> Result<PiSessionResult, (PiSessionError, PiSessionBoundary)> needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+    PiLifecycleSocket, PiCodeModeHandler,
+} {
+    let boundary = PiSessionBoundary {}
+    if !pi_witness_role_supported(request.role.clone()) {
+        return .Err((.PolicyUnsupported, boundary))
+    }
+    let persistent = request.persistent
+    let mode = if persistent { PiLaunchMode.OnboardingRpc } else { PiLaunchMode.NativeRpc }
+    let maybe_guard = pi_prepare_private_launch(
+        request.root.clone(),
+        request.cwd.clone(),
+        request.selection.configuration.model.clone(),
+        mode,
+        request.runtime_stamp.clone(),
+        persistent,
+        request.previous.clone(),
+    ) catch { err => return .Err((ps_map_witness_error(err), boundary)) }
+    let .Some(guard) = maybe_guard else {
+        return .Err((.PolicyUnsupported, boundary))
+    }
+    defer pi_cleanup_guard(guard.clone())
+    let bridge = pi_lifecycle_open(guard.dir.clone(), tool_description, tool_schema_json) catch {
+        err => return .Err((err, boundary)),
+    }
+    defer pi_lifecycle_close(mut bridge)
+    pi_lifecycle_attach_launch(bridge.clone(), mut guard) catch {
+        err => return .Err((err, boundary)),
+    }
+    if persistent {
+        pi_attach_system_prompt(mut guard, request.instructions.clone()) catch {
+            err => return .Err((ps_map_witness_error(err), boundary)),
+        }
+    }
+    let pre_offer = pcs_pre_offer(
+        persistent,
+        request.role.clone(),
+        guard.runtime.clone(),
+        guard.profile.clone(),
+    )
+    let child = ps_spawn_pi(
+        request.executable.clone(),
+        request.cwd.clone(),
+        guard.args.clone(),
+        guard.env.clone(),
+    ) catch { err => return .Err((err, boundary)) }
+    let conn = PiRpcConn {
+        child: .Some(move child),
+        pending: std.bytes.Bytes.new(),
+        budget: PiRpcBudget {},
+        persistent,
+    }
+    let setup_deadline = ps_deadline(request.setup_timeout_ms)
+    let turn_deadline = ps_deadline(request.turn_timeout_ms)
+    let outcome = pcs_run_turn(
+        mut conn,
+        mut bridge,
+        request,
+        persistent,
+        mut boundary,
+        setup_deadline,
+        turn_deadline,
+    )
     let abort_child = outcome.is_err()
     ps_reap(move conn, abort_child)
-    if outcome is .Err(err) {
-        if persistent
-            && !boundary.sent
-            && !boundary.offered_tools
-            && (!request.review_session || boundary.confirmed_session)
-            && pre_offer is .Some(witness)
-        {
-            boundary.stopped_before_offer = .Some(witness)
-        }
-        return .Err((err, boundary))
+    let turn = match outcome {
+        .Err(err) => {
+            if persistent
+                && !boundary.sent
+                && !boundary.offered_tools
+                && (!request.review_session || boundary.confirmed_session)
+                && pre_offer is .Some(witness)
+            {
+                boundary.stopped_before_offer = .Some(witness)
+            }
+            return .Err((err, boundary))
+        },
+        .Ok(turn) => turn,
     }
-    let .Some(descriptor) = descriptor_opt else {
+    let .Some(descriptor) = turn.descriptor else {
         return .Err((.Protocol, boundary))
     }
     .Ok(PiSessionResult {
         descriptor,
-        session_id,
-        effective_model,
-        reply_text,
+        session_id: turn.session_id,
+        effective_model: turn.effective_model,
+        reply_text: turn.reply_text,
         boundary,
         checkpoint: .None,
         observation: PiObservation {},

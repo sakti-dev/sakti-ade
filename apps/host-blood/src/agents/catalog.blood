@@ -132,6 +132,52 @@ priv fn is_custom_model(custom_models: Vec<str>, model: str) -> bool {
     false
 }
 
+priv fn catalog_validate_lengths(configuration: Configuration, spec: ProviderSpec) -> () fails { ConfigError } {
+    if configuration.model is .Some(model) {
+        if model.len() > spec.max_model_bytes { fail .RequestTooLarge }
+    }
+    for key in configuration.options.keys_view() {
+        if key.len() > spec.max_option_key_bytes { fail .RequestTooLarge }
+        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
+        if value.len() > spec.max_option_bytes { fail .RequestTooLarge }
+    }
+}
+
+priv fn catalog_validate_tokens(configuration: Configuration, spec: ProviderSpec) -> () fails { ConfigError } {
+    if configuration.model is .Some(model) {
+        if !catalog_valid_token(model, spec.max_model_bytes) { fail .InvalidRequest }
+    }
+    for key in configuration.options.keys_view() {
+        if !catalog_valid_token(key, spec.max_option_key_bytes) { fail .InvalidRequest }
+        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
+        if !catalog_valid_token(value, spec.max_option_bytes) { fail .InvalidRequest }
+    }
+}
+
+priv fn catalog_model_listed(agent: AgentDescriptor, custom_models: Vec<str>, model: str) -> bool {
+    for known in agent.models.view_of() {
+        if known.model_id == model { return true }
+    }
+    is_custom_model(custom_models, model)
+}
+
+priv fn catalog_option_listed(agent: AgentDescriptor, key: str) -> bool {
+    for option in agent.options.view_of() {
+        if option.option_id == key { return true }
+    }
+    false
+}
+
+priv fn catalog_validate_options(configuration: Configuration, agent: AgentDescriptor) -> () fails { ConfigError } {
+    for key in configuration.options.keys_view() {
+        if agent.agent_id == MANAGED_VIBE_ID {
+            if !catalog_allowed_option_key(key) { fail .UnsupportedConfiguration }
+        } else if !catalog_option_listed(agent, key) {
+            fail .UnsupportedConfiguration
+        }
+    }
+}
+
 pub fn validate_catalog_configuration(
     configuration: Configuration,
     custom_models: Vec<str>,
@@ -143,24 +189,9 @@ pub fn validate_catalog_configuration(
 
     let vibe_spec = provider_spec(.Vibe)
     // Length checks precede semantic checks, matching Rust validation.
-    if configuration.model is .Some(model) {
-        if model.len() > vibe_spec.max_model_bytes { fail .RequestTooLarge }
-    }
-    for key in configuration.options.keys_view() {
-        if key.len() > vibe_spec.max_option_key_bytes { fail .RequestTooLarge }
-        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
-        if value.len() > vibe_spec.max_option_bytes { fail .RequestTooLarge }
-    }
-
+    catalog_validate_lengths(configuration, vibe_spec)?
     if configuration.options.len() > CATALOG_MAX_CONFIG_OPTIONS { fail .InvalidRequest }
-    if configuration.model is .Some(model) {
-        if !catalog_valid_token(model, vibe_spec.max_model_bytes) { fail .InvalidRequest }
-    }
-    for key in configuration.options.keys_view() {
-        if !catalog_valid_token(key, vibe_spec.max_option_key_bytes) { fail .InvalidRequest }
-        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
-        if !catalog_valid_token(value, vibe_spec.max_option_bytes) { fail .InvalidRequest }
-    }
+    catalog_validate_tokens(configuration, vibe_spec)?
 
     let agents = catalog_descriptors(program, cwd)
     let .Some(agent) = descriptor_for(agents, configuration.agent_id) else {
@@ -172,11 +203,7 @@ pub fn validate_catalog_configuration(
     // descriptor. The adapter confirms a well-formed model over ACP; callers
     // supply saved custom model IDs for membership checking.
     if configuration.model is .Some(model) {
-        let advertised = false
-        for known in agent.models {
-            if known.model_id == model { advertised = true }
-        }
-        if !advertised && !is_custom_model(custom_models, model) {
+        if !catalog_model_listed(agent, custom_models, model) {
             fail .UnsupportedConfiguration
         }
     }
@@ -184,17 +211,7 @@ pub fn validate_catalog_configuration(
     if agent.agent_id == vibe_spec.agent_id && configuration.options.len() > vibe_spec.max_options {
         fail .UnsupportedConfiguration
     }
-    for key in configuration.options.keys_view() {
-        if agent.agent_id == MANAGED_VIBE_ID {
-            if !catalog_allowed_option_key(key) { fail .UnsupportedConfiguration }
-        } else {
-            let known = false
-            for option in agent.options {
-                if option.option_id == key { known = true }
-            }
-            if !known { fail .UnsupportedConfiguration }
-        }
-    }
+    catalog_validate_options(configuration, agent)?
 
     if execution && !catalog_vibe_available(program, cwd) { fail .AgentUnavailable }
 }

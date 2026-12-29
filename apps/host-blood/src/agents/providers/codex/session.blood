@@ -363,6 +363,61 @@ priv fn cdx_sess_fill(
     }
 }
 
+priv fn cdx_sess_validate_reply(
+    line: str,
+    expected_id: i64,
+) -> () fails { host_blood.agents.AdapterError } {
+    let frame = std.json.decode<std.json.Value>(line.clone()) ?? fail .Failed
+    let id_value = match frame.get_view("id") {
+        .Some(value) => value,
+        .None => fail .Failed,
+    }
+    if id_value.as_i64() != .Some(expected_id) { fail .Failed }
+    if frame.get_view("error") is .Some(error_value) {
+        let code_value = match error_value.get_view("code") {
+            .Some(value) => value,
+            .None => fail .Failed,
+        }
+        let code = match code_value.as_i64() {
+            .Some(value) => value,
+            .None => fail .Failed,
+        }
+        let message_ok = match error_value.get_view("message") {
+            .Some(value) => value.as_str() is .Some(_),
+            .None => false,
+        }
+        if !message_ok { fail .Failed }
+        fail cdx_sess_map_error(codex_map_rpc_error_code(code))
+    }
+    let result_ok = match frame.get_view("result") {
+        .Some(value) => value.kind() == .Object,
+        .None => false,
+    }
+    if !result_ok { fail .Failed }
+}
+
+priv fn cdx_sess_reply_or_notice(
+    mut st: CodexAdapterState,
+    line: str,
+    expected_id: i64,
+) -> Option<str> needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let kind = codex_classify_frame(line.clone()) catch { err => fail cdx_sess_map_error(err) }
+    match kind {
+        .Reply => {
+            cdx_sess_validate_reply(line.clone(), expected_id)?
+            .Some(line.clone())
+        },
+        .Request => {
+            let id_raw = cdx_sess_field_raw(line.clone(), "id") ?? fail .Failed
+            let method = cdx_sess_str_field(line.clone(), "method") ?? fail .Failed
+            let denial = codex_deny_response_json(id_raw, method)
+            let _ = try cdx_sess_write_frame(mut st, denial)
+            fail .Unavailable
+        },
+        .Notice => .None,
+    }
+}
+
 priv fn cdx_sess_await_reply(
     mut st: CodexAdapterState,
     expected_id: i64,
@@ -370,46 +425,9 @@ priv fn cdx_sess_await_reply(
 ) -> str needs { std.sys.Process, std.sys.Clock } fails { host_blood.agents.AdapterError } {
     loop {
         let line = cdx_sess_read_line(mut st, deadline) catch { err => fail cdx_sess_map_error(err) }
-        let kind = codex_classify_frame(line.clone()) catch { err => fail cdx_sess_map_error(err) }
-        match kind {
-            .Reply => {
-                let frame = std.json.decode<std.json.Value>(line.clone()) ?? fail .Failed
-                let id_value = match frame.get_view("id") {
-                    .Some(value) => value,
-                    .None => fail .Failed,
-                }
-                if id_value.as_i64() != .Some(expected_id) { fail .Failed }
-                if frame.get_view("error") is .Some(error_value) {
-                    let code_value = match error_value.get_view("code") {
-                        .Some(value) => value,
-                        .None => fail .Failed,
-                    }
-                    let code = match code_value.as_i64() {
-                        .Some(value) => value,
-                        .None => fail .Failed,
-                    }
-                    let message_ok = match error_value.get_view("message") {
-                        .Some(value) => value.as_str() is .Some(_),
-                        .None => false,
-                    }
-                    if !message_ok { fail .Failed }
-                    fail cdx_sess_map_error(codex_map_rpc_error_code(code))
-                }
-                let result_ok = match frame.get_view("result") {
-                    .Some(value) => value.kind() == .Object,
-                    .None => false,
-                }
-                if !result_ok { fail .Failed }
-                return line
-            },
-            .Request => {
-                let id_raw = cdx_sess_field_raw(line.clone(), "id") ?? fail .Failed
-                let method = cdx_sess_str_field(line.clone(), "method") ?? fail .Failed
-                let denial = codex_deny_response_json(id_raw, method)
-                let _ = try cdx_sess_write_frame(mut st, denial)
-                fail .Unavailable
-            },
-            .Notice => continue,
+        match cdx_sess_reply_or_notice(mut st, line, expected_id)? {
+            .Some(reply) => return reply,
+            .None => continue,
         }
     }
 }
@@ -733,6 +751,42 @@ priv fn cdx_mcp_poll_queued(mut st: CodexAdapterState) needs { std.os.Libc } {
     }
 }
 
+priv fn cdx_sess_mcp_slice_read(
+    mut st: CodexAdapterState,
+    slice_ns: u64,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let old = move st.child
+    match move old {
+        .None => {
+            st.child = .None
+            fail .Failed
+        },
+        .Some(child) => {
+            let outcome: Result<u64, std.sys.IoError> = try {
+                std.sys.IoChild.read_stdout_within(mut child, mut st.pending, slice_ns)?
+            }
+            match outcome {
+                .Ok(0u64) => {
+                    st.child = .Some(move child)
+                    fail .Failed
+                },
+                .Ok(_) => {
+                    st.child = .Some(move child)
+                },
+                .Err(error) => {
+                    if error.kind is .TimedOut {
+                        st.child = .Some(move child)
+                    } else {
+                        std.sys.IoChild.abort(move child)
+                        st.child = .None
+                        fail .Failed
+                    }
+                },
+            }
+        },
+    }
+}
+
 priv fn cdx_sess_await_reply_mcp(
     mut st: CodexAdapterState,
     expected_id: i64,
@@ -745,46 +799,9 @@ priv fn cdx_sess_await_reply_mcp(
         match taken {
             .Ok(.Some(line)) => {
                 if line.trim().is_empty() { continue }
-                let kind = codex_classify_frame(line.clone()) catch { err => fail cdx_sess_map_error(err) }
-                match kind {
-                    .Reply => {
-                        let frame = std.json.decode<std.json.Value>(line.clone()) ?? fail .Failed
-                        let id_value = match frame.get_view("id") {
-                            .Some(value) => value,
-                            .None => fail .Failed,
-                        }
-                        if id_value.as_i64() != .Some(expected_id) { fail .Failed }
-                        if frame.get_view("error") is .Some(error_value) {
-                            let code_value = match error_value.get_view("code") {
-                                .Some(value) => value,
-                                .None => fail .Failed,
-                            }
-                            let code = match code_value.as_i64() {
-                                .Some(value) => value,
-                                .None => fail .Failed,
-                            }
-                            let message_ok = match error_value.get_view("message") {
-                                .Some(value) => value.as_str() is .Some(_),
-                                .None => false,
-                            }
-                            if !message_ok { fail .Failed }
-                            fail cdx_sess_map_error(codex_map_rpc_error_code(code))
-                        }
-                        let result_ok = match frame.get_view("result") {
-                            .Some(value) => value.kind() == .Object,
-                            .None => false,
-                        }
-                        if !result_ok { fail .Failed }
-                        return line
-                    },
-                    .Request => {
-                        let id_raw = cdx_sess_field_raw(line.clone(), "id") ?? fail .Failed
-                        let method = cdx_sess_str_field(line.clone(), "method") ?? fail .Failed
-                        let denial = codex_deny_response_json(id_raw, method)
-                        let _ = try cdx_sess_write_frame(mut st, denial)
-                        fail .Unavailable
-                    },
-                    .Notice => continue,
+                match cdx_sess_reply_or_notice(mut st, line, expected_id)? {
+                    .Some(reply) => return reply,
+                    .None => continue,
                 }
             },
             .Ok(.None) => (),
@@ -794,36 +811,7 @@ priv fn cdx_sess_await_reply_mcp(
         let rem = host_blood.util.remaining_ns(deadline)
         if rem == 0u64 { fail .TimedOut }
         let slice_ns: u64 = if rem < CX_MCP_POLL_NS { rem } else { CX_MCP_POLL_NS }
-        let old = move st.child
-        match move old {
-            .None => {
-                st.child = .None
-                fail .Failed
-            },
-            .Some(child) => {
-                let outcome: Result<u64, std.sys.IoError> = try {
-                    std.sys.IoChild.read_stdout_within(mut child, mut st.pending, slice_ns)?
-                }
-                match outcome {
-                    .Ok(0u64) => {
-                        st.child = .Some(move child)
-                        fail .Failed
-                    },
-                    .Ok(_) => {
-                        st.child = .Some(move child)
-                    },
-                    .Err(error) => {
-                        if error.kind is .TimedOut {
-                            st.child = .Some(move child)
-                        } else {
-                            std.sys.IoChild.abort(move child)
-                            st.child = .None
-                            fail .Failed
-                        }
-                    },
-                }
-            },
-        }
+        cdx_sess_mcp_slice_read(mut st, slice_ns)?
     }
 }
 
@@ -898,6 +886,108 @@ pub fn codex_adapter_resolve(
     )?
 }
 
+priv fn cdx_idle_account_updated_ok(
+    params_raw: str,
+    owner: Option<CodexOwner>,
+    authenticated: bool,
+) -> Result<(), CodexClientError> {
+    if owner is .Some(o) {
+        if codex_owner_update_ok(o.clone(), params_raw, authenticated) {
+            .Ok(())
+        } else {
+            .Err(.AuthRequired)
+        }
+    } else {
+        .Err(.AuthRequired)
+    }
+}
+
+priv fn cdx_idle_thread_started_ok(
+    params_raw: str,
+    thread_id: Option<str>,
+) -> Result<(), CodexClientError> {
+    let .Some(thread_raw) = cdx_sess_field_raw(params_raw, "thread") else {
+        return .Err(.Protocol)
+    }
+    let .Some(tid) = cdx_sess_str_field(thread_raw.clone(), "id") else {
+        return .Err(.Protocol)
+    }
+    if !codex_valid_token(tid.clone()) { return .Err(.Protocol) }
+    let expected = match thread_id {
+        .Some(value) => value == tid,
+        .None => false,
+    }
+    if !expected { return .Err(.Protocol) }
+    if cdx_sess_field_raw(thread_raw.clone(), "status") is .Some(status_raw) {
+        let status_type = cdx_sess_str_field(status_raw, "type")
+        if status_type != .Some("idle") { return .Err(.Protocol) }
+    }
+    .Ok(())
+}
+
+priv fn cdx_idle_thread_status_ok(
+    params_raw: str,
+    thread_id: Option<str>,
+) -> Result<(), CodexClientError> {
+    let .Some(tid) = cdx_sess_str_field(params_raw, "threadId") else {
+        return .Err(.Protocol)
+    }
+    if !codex_valid_token(tid.clone()) { return .Err(.Protocol) }
+    let expected = match thread_id {
+        .Some(value) => value == tid,
+        .None => false,
+    }
+    if !expected { return .Err(.Protocol) }
+    .Ok(())
+}
+
+priv fn cdx_idle_mcp_status_ok(
+    params_raw: str,
+    policy: CodexPolicy,
+) -> Result<(), CodexClientError> {
+    match policy {
+        .Restricted => .Err(.PolicyUnsupported),
+        .Codemode { .. } => {
+            if cdx_sess_str_field(params_raw, "name") == .Some("sakti") {
+                .Ok(())
+            } else {
+                .Err(.PolicyUnsupported)
+            }
+        },
+        .Unrestricted => .Ok(()),
+    }
+}
+
+priv fn cdx_idle_config_warning_ok(params_raw: str) -> Result<(), CodexClientError> {
+    let details_ok = match cdx_sess_field_raw(params_raw.clone(), "details") {
+        .None => true,
+        .Some(raw) => cdx_sess_json_is_null(raw),
+    }
+    let path_ok = match cdx_sess_field_raw(params_raw.clone(), "path") {
+        .None => true,
+        .Some(raw) => cdx_sess_json_is_null(raw),
+    }
+    let summary = cdx_sess_str_field(params_raw, "summary") ?? ""
+    if details_ok
+        && path_ok
+        && summary.contains("could not find bubblewrap on PATH")
+        && summary.contains("bundled bubblewrap")
+    {
+        .Ok(())
+    } else {
+        .Err(.PolicyUnsupported)
+    }
+}
+
+priv fn cdx_idle_error_result(params_raw: str) -> Result<(), CodexClientError> {
+    let .Some(error_raw) = cdx_sess_field_raw(params_raw, "error") else {
+        return .Err(.Protocol)
+    }
+    if !cdx_sess_json_is_object(error_raw.clone()) { return .Err(.Protocol) }
+    if cdx_sess_str_field(error_raw.clone(), "message") is .None { return .Err(.Protocol) }
+    .Err(codex_turn_failure(error_raw))
+}
+
 /// Check if an idle notification matches `self.policy` and `self.owner`.
 /// Port from `client/mod.rs:146-240`.
 pub fn codex_idle_notice_ok(
@@ -919,97 +1009,26 @@ pub fn codex_idle_notice_ok(
     let method = method_text.clone()
     match method {
         "account/updated" => {
-            if owner is .Some(o) {
-                if codex_owner_update_ok(o.clone(), params_raw.clone(), authenticated) {
-                    .Ok(())
-                } else {
-                    .Err(.AuthRequired)
-                }
-            } else {
-                .Err(.AuthRequired)
-            }
+            cdx_idle_account_updated_ok(params_raw, owner, authenticated)
         },
         "account/login/completed" | "account/logout/completed" => .Err(.AuthRequired),
-        "thread/started" => {
-            let .Some(thread_raw) = cdx_sess_field_raw(params_raw.clone(), "thread") else {
-                return .Err(.Protocol)
-            }
-            let .Some(tid) = cdx_sess_str_field(thread_raw.clone(), "id") else {
-                return .Err(.Protocol)
-            }
-            if !codex_valid_token(tid.clone()) { return .Err(.Protocol) }
-            let expected = match thread_id {
-                .Some(value) => value == tid,
-                .None => false,
-            }
-            if !expected { return .Err(.Protocol) }
-            if cdx_sess_field_raw(thread_raw.clone(), "status") is .Some(status_raw) {
-                let status_type = cdx_sess_str_field(status_raw, "type")
-                if status_type != .Some("idle") { return .Err(.Protocol) }
-            }
-            .Ok(())
-        },
+        "thread/started" => cdx_idle_thread_started_ok(params_raw, thread_id),
         "thread/archived" | "thread/closed" | "thread/unarchived" | "thread/rolledBack" => {
             .Err(.PolicyUnsupported)
         },
         "thread/status/changed" | "thread/tokenUsage/updated"
         | "thread/name/updated" | "thread/goal/cleared" => {
-            let .Some(tid) = cdx_sess_str_field(params_raw.clone(), "threadId") else {
-                return .Err(.Protocol)
-            }
-            if !codex_valid_token(tid.clone()) { return .Err(.Protocol) }
-            let expected = match thread_id {
-                .Some(value) => value == tid,
-                .None => false,
-            }
-            if !expected { return .Err(.Protocol) }
-            .Ok(())
+            cdx_idle_thread_status_ok(params_raw, thread_id)
         },
-        "mcpServer/startupStatus/updated" => {
-            match policy {
-                .Restricted => .Err(.PolicyUnsupported),
-                .Codemode { .. } => {
-                    if cdx_sess_str_field(params_raw.clone(), "name") == .Some("sakti") {
-                        .Ok(())
-                    } else {
-                        .Err(.PolicyUnsupported)
-                    }
-                },
-                .Unrestricted => .Ok(()),
-            }
-        },
+        "mcpServer/startupStatus/updated" => cdx_idle_mcp_status_ok(params_raw, policy),
         "configWarning" => {
             if !codex_policy_is_strict(policy) {
                 .Ok(())
             } else {
-                let details_ok = match cdx_sess_field_raw(params_raw.clone(), "details") {
-                    .None => true,
-                    .Some(raw) => cdx_sess_json_is_null(raw),
-                }
-                let path_ok = match cdx_sess_field_raw(params_raw.clone(), "path") {
-                    .None => true,
-                    .Some(raw) => cdx_sess_json_is_null(raw),
-                }
-                let summary = cdx_sess_str_field(params_raw, "summary") ?? ""
-                if details_ok
-                    && path_ok
-                    && summary.contains("could not find bubblewrap on PATH")
-                    && summary.contains("bundled bubblewrap")
-                {
-                    .Ok(())
-                } else {
-                    .Err(.PolicyUnsupported)
-                }
+                cdx_idle_config_warning_ok(params_raw)
             }
         },
-        "error" => {
-            let .Some(error_raw) = cdx_sess_field_raw(params_raw.clone(), "error") else {
-                return .Err(.Protocol)
-            }
-            if !cdx_sess_json_is_object(error_raw.clone()) { return .Err(.Protocol) }
-            if cdx_sess_str_field(error_raw.clone(), "message") is .None { return .Err(.Protocol) }
-            .Err(codex_turn_failure(error_raw))
-        },
+        "error" => cdx_idle_error_result(params_raw),
         "turn/started" | "turn/completed" | "item/started"
         | "item/completed" | "item/agentMessage/delta" => .Err(.Protocol),
         _ => {
@@ -1370,6 +1389,338 @@ pub fn codex_adapter_reply_tool(
     if !cdx_raw_send_line(pending.client_fd, payload) { fail .Failed }
 }
 
+priv fn cdx_sess_abort_failed(mut st: CodexAdapterState) needs { std.sys.Process } {
+    cdx_sess_abort_child(mut st)
+    st.phase = .Failed
+}
+
+priv fn cdx_sess_take_queued_tool(
+    mut st: CodexAdapterState,
+) -> Option<host_blood.agents.ProviderToolRequest> fails { host_blood.agents.AdapterError } {
+    if st.queued_tools.len() == 0u64 { return .None }
+    let req = st.queued_tools.remove(0u64) catch { std.NotFound { .. } => fail .Failed }
+    .Some(req)
+}
+
+priv fn cdx_sess_next_codemode_tool(
+    mut st: CodexAdapterState,
+) -> Option<host_blood.agents.ProviderToolRequest> needs {
+    std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    let queued = cdx_sess_take_queued_tool(mut st)?
+    if queued is .Some(req) {
+        return .Some(req)
+    }
+    cdx_mcp_poll(mut st)
+}
+
+priv enum CdxSessNoticeOutcome {
+    TextDelta(str),
+    Usage(host_blood.agents.AdapterUsageSample),
+    Completed,
+    Continue,
+}
+
+priv fn cdx_sess_idle_notice_verdict(
+    st: CodexAdapterState,
+    line: str,
+) -> Result<(), CodexClientError> {
+    let owner_arg = st.owner.clone()
+    let thread_arg: Option<str> = if st.thread_id.is_empty() {
+        .None
+    } else {
+        .Some(st.thread_id.clone())
+    }
+    codex_idle_notice_ok(line, st.policy, owner_arg, thread_arg, false)
+}
+
+priv fn cdx_sess_item_admitted(
+    st: CodexAdapterState,
+    item_raw: str,
+    item_type: str,
+) -> bool {
+    match st.policy {
+        .Unrestricted => true,
+        .Restricted => codex_allowed_item_type(item_type.clone()),
+        .Codemode { allow_web_search } => {
+            let server = cdx_sess_str_field(item_raw.clone(), "server") ?? ""
+            let tool = cdx_sess_str_field(item_raw, "tool") ?? ""
+            codex_admit_codemode_item(item_type.clone(), server, tool, allow_web_search)
+        },
+    }
+}
+
+priv fn cdx_sess_notice_delta(
+    mut st: CodexAdapterState,
+    params_raw: str,
+) -> str needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let .Some(delta) = cdx_sess_str_field(params_raw, "delta") else {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    st.output_bytes += delta.len()
+    if st.output_bytes > CX_MAX_OUTPUT_BYTES {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    st.text_buffer.push(delta.clone())
+    delta
+}
+
+priv fn cdx_sess_notice_item(
+    mut st: CodexAdapterState,
+    params_raw: str,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let item_raw = cdx_sess_field_raw(params_raw.clone(), "item") ?? {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    let item_type = cdx_sess_str_field(item_raw.clone(), "type") ?? {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    if !cdx_sess_item_admitted(st, item_raw, item_type) {
+        cdx_sess_abort_failed(mut st)
+        fail .Unavailable
+    }
+}
+
+priv fn cdx_sess_notice_completed(
+    mut st: CodexAdapterState,
+    params_raw: str,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let turn_raw = cdx_sess_field_raw(params_raw, "turn") ?? {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    let status = cdx_sess_str_field(turn_raw.clone(), "status") ?? ""
+    if status == "failed" {
+        let error_raw = cdx_sess_field_raw(turn_raw, "error") ?? "null"
+        let code = codex_turn_failure(error_raw)
+        cdx_sess_abort_failed(mut st)
+        fail cdx_sess_map_error(code)
+    }
+    cdx_sess_finish_child(mut st)
+    st.phase = .Completed
+}
+
+priv fn cdx_sess_notice_error(
+    mut st: CodexAdapterState,
+    params_raw: str,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let error_raw = cdx_sess_field_raw(params_raw, "error") ?? "null"
+    let code = codex_turn_failure(error_raw)
+    cdx_sess_abort_failed(mut st)
+    fail cdx_sess_map_error(code)
+}
+
+priv fn cdx_sess_notice_token_usage(
+    mut st: CodexAdapterState,
+    line: str,
+    params_raw: str,
+) -> Option<host_blood.agents.AdapterUsageSample> needs {
+    std.sys.Process,
+} fails { host_blood.agents.AdapterError } {
+    let verdict = cdx_sess_idle_notice_verdict(st, line)
+    if verdict is .Err(err) {
+        cdx_sess_abort_failed(mut st)
+        fail cdx_sess_map_error(err)
+    }
+    let turn_matches = match cdx_sess_str_field(params_raw.clone(), "turnId") {
+        .Some(tid) => {
+            if st.turn_id.is_empty() { true } else { tid == st.turn_id.clone() }
+        },
+        .None => true,
+    }
+    if !turn_matches { return .None }
+    cdx_sess_usage_sample(params_raw)
+}
+
+priv fn cdx_sess_notice_default(
+    mut st: CodexAdapterState,
+    line: str,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let verdict = cdx_sess_idle_notice_verdict(st, line)
+    if verdict is .Err(err) {
+        cdx_sess_abort_failed(mut st)
+        fail cdx_sess_map_error(err)
+    }
+}
+
+priv fn cdx_sess_apply_notice(
+    mut st: CodexAdapterState,
+    line: str,
+    params_raw: str,
+    method: str,
+) -> CdxSessNoticeOutcome needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    match method {
+        "item/agentMessage/delta" => {
+            .TextDelta(cdx_sess_notice_delta(mut st, params_raw)?)
+        },
+        "item/started" | "item/completed" => {
+            cdx_sess_notice_item(mut st, params_raw)?
+            .Continue
+        },
+        "turn/completed" => {
+            cdx_sess_notice_completed(mut st, params_raw)?
+            .Completed
+        },
+        "error" => {
+            cdx_sess_notice_error(mut st, params_raw)?
+            .Continue
+        },
+        "turn/started" => .Continue,
+        "thread/tokenUsage/updated" => {
+            match cdx_sess_notice_token_usage(mut st, line, params_raw)? {
+                .Some(sample) => .Usage(sample),
+                .None => .Continue,
+            }
+        },
+        _ => {
+            cdx_sess_notice_default(mut st, line)?
+            .Continue
+        },
+    }
+}
+
+priv fn cdx_sess_handle_request_line(
+    mut st: CodexAdapterState,
+    line: str,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    let id_raw = cdx_sess_field_raw(line.clone(), "id") ?? {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    let method = cdx_sess_str_field(line.clone(), "method") ?? {
+        cdx_sess_abort_failed(mut st)
+        fail .Failed
+    }
+    let denial = codex_deny_response_json(id_raw, method.clone())
+    let sent: Result<(), CodexClientError> = try {
+        cdx_sess_write_frame(mut st, denial)?
+    }
+    match sent {
+        .Ok(_) => (),
+        .Err(err) => {
+            cdx_sess_abort_failed(mut st)
+            fail cdx_sess_map_error(err)
+        },
+    }
+    if method == "item/tool/call" && codex_policy_is_codemode(st.policy) {
+        return ()
+    }
+    cdx_sess_abort_failed(mut st)
+    fail .Failed
+}
+
+priv fn cdx_sess_process_line(
+    mut st: CodexAdapterState,
+    line: str,
+) -> Option<host_blood.agents.RunUpdate> needs {
+    std.sys.Process,
+} fails { host_blood.agents.AdapterError } {
+    let kind = codex_classify_frame(line.clone()) catch {
+        err => {
+            cdx_sess_abort_failed(mut st)
+            fail cdx_sess_map_error(err)
+        },
+    }
+    match kind {
+        .Reply => {
+            cdx_sess_abort_failed(mut st)
+            fail .Failed
+        },
+        .Request => {
+            cdx_sess_handle_request_line(mut st, line)?
+            .None
+        },
+        .Notice => {
+            let params_raw = cdx_sess_field_raw(line.clone(), "params") ?? "null"
+            let method = cdx_sess_str_field(line.clone(), "method") ?? {
+                cdx_sess_abort_failed(mut st)
+                fail .Failed
+            }
+            match cdx_sess_apply_notice(mut st, line, params_raw, method)? {
+                .TextDelta(delta) => .Some(.TextDelta(delta)),
+                .Usage(sample) => .Some(.Usage(sample)),
+                .Completed => .Some(.Completed),
+                .Continue => .None,
+            }
+        },
+    }
+}
+
+priv fn cdx_sess_handle_wait(
+    mut st: CodexAdapterState,
+    wait_deadline: u64,
+) -> Option<host_blood.agents.RunUpdate> needs {
+    std.sys.Process, std.sys.Clock, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if st.codemode {
+        let polled = cdx_sess_next_codemode_tool(mut st)?
+        if polled is .Some(req) {
+            return .Some(.ToolRequest(req))
+        }
+        let now_after = std.sys.Clock.now()
+        if now_after >= st.turn_deadline {
+            cdx_sess_abort_failed(mut st)
+            fail .TimedOut
+        }
+        if now_after >= wait_deadline {
+            return .Some(.Pending)
+        }
+        return .None
+    }
+    if std.sys.Clock.now() >= st.turn_deadline {
+        cdx_sess_abort_failed(mut st)
+        fail .TimedOut
+    }
+    .Some(.Pending)
+}
+
+priv fn cdx_sess_next_admit(
+    mut st: CodexAdapterState,
+    run_id: str,
+) -> Option<host_blood.agents.RunUpdate> needs {
+    std.sys.Process, std.sys.Clock, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if st.run_id != run_id { fail .Failed }
+    if st.phase is .Completed { return .Some(.Completed) }
+    if !(st.phase is .Active) { fail .Failed }
+    if std.sys.Clock.now() >= st.turn_deadline {
+        cdx_sess_abort_failed(mut st)
+        fail .TimedOut
+    }
+    if st.codemode {
+        let polled = cdx_sess_next_codemode_tool(mut st)?
+        if polled is .Some(req) {
+            return .Some(.ToolRequest(req))
+        }
+    }
+    .None
+}
+
+priv fn cdx_sess_next_wait_step(
+    mut st: CodexAdapterState,
+    timeout_ns: u64,
+    remaining_turn_ns: u64,
+    wait_deadline: u64,
+) -> Option<host_blood.agents.RunUpdate> needs {
+    std.sys.Process, std.sys.Clock, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    let read_ns = if timeout_ns < remaining_turn_ns { timeout_ns } else { remaining_turn_ns }
+    let slice_ns = if st.codemode && read_ns > CX_MCP_POLL_NS { CX_MCP_POLL_NS } else { read_ns }
+    let fill = cdx_sess_fill(mut st, slice_ns)
+    match fill {
+        .Data => .None,
+        .Wait => cdx_sess_handle_wait(mut st, wait_deadline)?,
+        .End => {
+            cdx_sess_abort_failed(mut st)
+            fail .Failed
+        },
+    }
+}
+
 /// Poll one bounded NDJSON step from an active Codex app-server run.
 pub fn codex_adapter_next(
     mut st: CodexAdapterState,
@@ -1378,22 +1729,9 @@ pub fn codex_adapter_next(
 ) -> host_blood.agents.RunUpdate needs {
     std.sys.Process, std.sys.Clock, std.os.Libc,
 } fails { host_blood.agents.AdapterError } {
-    if st.run_id != run_id { fail .Failed }
-    if st.phase is .Completed { return .Completed }
-    if !(st.phase is .Active) { fail .Failed }
-    if std.sys.Clock.now() >= st.turn_deadline {
-        cdx_sess_abort_child(mut st)
-        st.phase = .Failed
-        fail .TimedOut
-    }
-    if st.codemode {
-        if st.queued_tools.len() > 0u64 {
-            let req = st.queued_tools.remove(0u64) catch { std.NotFound { .. } => fail .Failed }
-            return .ToolRequest(req)
-        }
-        if cdx_mcp_poll(mut st) is .Some(req) {
-            return .ToolRequest(req)
-        }
+    match cdx_sess_next_admit(mut st, run_id)? {
+        .Some(update) => return update,
+        .None => (),
     }
     let bounded_ms = if wait_ms > CX_MAX_WAIT_MS { CX_MAX_WAIT_MS } else { wait_ms }
     let timeout_ns = bounded_ms * 1000000u64
@@ -1401,16 +1739,12 @@ pub fn codex_adapter_next(
     loop {
         let now = std.sys.Clock.now()
         if now >= st.turn_deadline {
-            cdx_sess_abort_child(mut st)
-            st.phase = .Failed
+            cdx_sess_abort_failed(mut st)
             fail .TimedOut
         }
         if st.codemode {
-            if st.queued_tools.len() > 0u64 {
-                let req = st.queued_tools.remove(0u64) catch { std.NotFound { .. } => fail .Failed }
-                return .ToolRequest(req)
-            }
-            if cdx_mcp_poll(mut st) is .Some(req) {
+            let polled = cdx_sess_next_codemode_tool(mut st)?
+            if polled is .Some(req) {
                 return .ToolRequest(req)
             }
         }
@@ -1421,218 +1755,23 @@ pub fn codex_adapter_next(
         let maybe_line = match line_outcome {
             .Ok(value) => value,
             .Err(err) => {
-                cdx_sess_abort_child(mut st)
-                st.phase = .Failed
+                cdx_sess_abort_failed(mut st)
                 fail cdx_sess_map_error(err)
             },
         }
         if maybe_line is .Some(line) {
             if line.trim().is_empty() { continue }
-            let kind = codex_classify_frame(line.clone()) catch {
-                err => {
-                    cdx_sess_abort_child(mut st)
-                    st.phase = .Failed
-                    fail cdx_sess_map_error(err)
-                },
+            let update = cdx_sess_process_line(mut st, line)?
+            if update is .Some(value) {
+                return value
             }
-            match kind {
-                .Reply => {
-                    cdx_sess_abort_child(mut st)
-                    st.phase = .Failed
-                    fail .Failed
-                },
-                .Request => {
-                    let id_raw = cdx_sess_field_raw(line.clone(), "id") ?? {
-                        cdx_sess_abort_child(mut st)
-                        st.phase = .Failed
-                        fail .Failed
-                    }
-                    let method = cdx_sess_str_field(line.clone(), "method") ?? {
-                        cdx_sess_abort_child(mut st)
-                        st.phase = .Failed
-                        fail .Failed
-                    }
-                    let denial = codex_deny_response_json(id_raw, method.clone())
-                    let sent: Result<(), CodexClientError> = try {
-                        cdx_sess_write_frame(mut st, denial)?
-                    }
-                    match sent {
-                        .Ok(_) => (),
-                        .Err(err) => {
-                            cdx_sess_abort_child(mut st)
-                            st.phase = .Failed
-                            fail cdx_sess_map_error(err)
-                        },
-                    }
-                    if method == "item/tool/call" && codex_policy_is_codemode(st.policy) {
-                        continue
-                    }
-                    cdx_sess_abort_child(mut st)
-                    st.phase = .Failed
-                    fail .Failed
-                },
-                .Notice => {
-                    let params_raw = cdx_sess_field_raw(line.clone(), "params") ?? "null"
-                    let method = cdx_sess_str_field(line.clone(), "method") ?? {
-                        cdx_sess_abort_child(mut st)
-                        st.phase = .Failed
-                        fail .Failed
-                    }
-                    match method {
-                        "item/agentMessage/delta" => {
-                            let delta = cdx_sess_str_field(params_raw, "delta") ?? {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail .Failed
-                            }
-                            st.output_bytes += delta.len()
-                            if st.output_bytes > CX_MAX_OUTPUT_BYTES {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail .Failed
-                            }
-                            st.text_buffer.push(delta.clone())
-                            return .TextDelta(delta)
-                        },
-                        "item/started" | "item/completed" => {
-                            let item_raw = cdx_sess_field_raw(params_raw.clone(), "item") ?? {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail .Failed
-                            }
-                            let item_type = cdx_sess_str_field(item_raw.clone(), "type") ?? {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail .Failed
-                            }
-                            let admitted = match st.policy {
-                                .Unrestricted => true,
-                                .Restricted => codex_allowed_item_type(item_type.clone()),
-                                .Codemode { allow_web_search } => {
-                                    let server = cdx_sess_str_field(item_raw.clone(), "server") ?? ""
-                                    let tool = cdx_sess_str_field(item_raw, "tool") ?? ""
-                                    codex_admit_codemode_item(item_type.clone(), server, tool, allow_web_search)
-                                },
-                            }
-                            if !admitted {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail .Unavailable
-                            }
-                            continue
-                        },
-                        "turn/completed" => {
-                            let turn_raw = cdx_sess_field_raw(params_raw, "turn") ?? {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail .Failed
-                            }
-                            let status = cdx_sess_str_field(turn_raw.clone(), "status") ?? ""
-                            if status == "failed" {
-                                let error_raw = cdx_sess_field_raw(turn_raw, "error") ?? "null"
-                                let code = codex_turn_failure(error_raw)
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail cdx_sess_map_error(code)
-                            }
-                            cdx_sess_finish_child(mut st)
-                            st.phase = .Completed
-                            return .Completed
-                        },
-                        "error" => {
-                            let error_raw = cdx_sess_field_raw(params_raw, "error") ?? "null"
-                            let code = codex_turn_failure(error_raw)
-                            cdx_sess_abort_child(mut st)
-                            st.phase = .Failed
-                            fail cdx_sess_map_error(code)
-                        },
-                        "turn/started" => continue,
-                        "thread/tokenUsage/updated" => {
-                            let owner_arg = st.owner.clone()
-                            let thread_arg: Option<str> = if st.thread_id.is_empty() {
-                                .None
-                            } else {
-                                .Some(st.thread_id.clone())
-                            }
-                            let verdict = codex_idle_notice_ok(
-                                line.clone(), st.policy, owner_arg, thread_arg, false,
-                            )
-                            if verdict is .Err(err) {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail cdx_sess_map_error(err)
-                            }
-                            let turn_matches = match cdx_sess_str_field(params_raw.clone(), "turnId") {
-                                .Some(tid) => {
-                                    if st.turn_id.is_empty() { true } else { tid == st.turn_id.clone() }
-                                },
-                                .None => true,
-                            }
-                            if !turn_matches { continue }
-                            match cdx_sess_usage_sample(params_raw) {
-                                .Some(sample) => return .Usage(sample),
-                                .None => continue,
-                            }
-                        },
-                        _ => {
-                            let owner_arg = st.owner.clone()
-                            let thread_arg: Option<str> = if st.thread_id.is_empty() {
-                                .None
-                            } else {
-                                .Some(st.thread_id.clone())
-                            }
-                            let verdict = codex_idle_notice_ok(
-                                line.clone(), st.policy, owner_arg, thread_arg, false,
-                            )
-                            if verdict is .Err(err) {
-                                cdx_sess_abort_child(mut st)
-                                st.phase = .Failed
-                                fail cdx_sess_map_error(err)
-                            }
-                            continue
-                        },
-                    }
-                },
-            }
+            continue
         }
-        let read_ns = if timeout_ns < remaining_turn_ns { timeout_ns } else { remaining_turn_ns }
-        let slice_ns = if st.codemode && read_ns > CX_MCP_POLL_NS { CX_MCP_POLL_NS } else { read_ns }
-        let fill = cdx_sess_fill(mut st, slice_ns)
-        match fill {
-            .Data => continue,
-            .Wait => {
-                if st.codemode {
-                    if st.queued_tools.len() > 0u64 {
-                        let req = st.queued_tools.remove(0u64) catch { std.NotFound { .. } => fail .Failed }
-                        return .ToolRequest(req)
-                    }
-                    if cdx_mcp_poll(mut st) is .Some(req) {
-                        return .ToolRequest(req)
-                    }
-                    let now_after = std.sys.Clock.now()
-                    if now_after >= st.turn_deadline {
-                        cdx_sess_abort_child(mut st)
-                        st.phase = .Failed
-                        fail .TimedOut
-                    }
-                    if now_after >= wait_deadline {
-                        return .Pending
-                    }
-                    continue
-                }
-                if std.sys.Clock.now() >= st.turn_deadline {
-                    cdx_sess_abort_child(mut st)
-                    st.phase = .Failed
-                    fail .TimedOut
-                }
-                return .Pending
-            },
-            .End => {
-                cdx_sess_abort_child(mut st)
-                st.phase = .Failed
-                fail .Failed
-            },
+        let waited = cdx_sess_next_wait_step(mut st, timeout_ns, remaining_turn_ns, wait_deadline)?
+        if waited is .Some(value) {
+            return value
         }
+        continue
     }
 }
 

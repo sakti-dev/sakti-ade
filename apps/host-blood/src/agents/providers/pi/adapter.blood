@@ -681,6 +681,365 @@ priv fn pa_completion_rem(answer: str, streamed: str, tool_ran: bool) -> Option<
     .Some(answer[streamed.len()..].clone())
 }
 
+priv enum PaDispatch {
+    Continue,
+    Update(host_blood.agents.RunUpdate),
+}
+
+priv fn pa_fail_run(
+    mut st: PiAdapterState,
+    code: host_blood.agents.AdapterError,
+) -> () needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    pa_clear_run(mut st, true)
+    st.phase = .Failed
+    fail code
+}
+
+priv fn pa_take_pending_tail(
+    mut st: PiAdapterState,
+) -> Option<host_blood.agents.RunUpdate> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    if st.pending_tail.is_empty() { return .None }
+    let tail = st.pending_tail.clone()
+    st.pending_tail = ""
+    pa_clear_run(mut st, false)
+    st.phase = .Completed
+    .Some(.TextDelta(tail))
+}
+
+priv fn pa_take_pending_tool(
+    mut st: PiAdapterState,
+) -> Option<host_blood.agents.RunUpdate> {
+    let old_pending = move st.pending_tool
+    st.pending_tool = .None
+    match move old_pending {
+        .Some(pending) => {
+            let PiPendingTool {
+                client_fd, request_id, is_list, args_json, raw_frame, emitted,
+            } = pending
+            if emitted {
+                st.pending_tool = .Some(PiPendingTool {
+                    client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
+                })
+                return .Some(.Pending)
+            }
+            let kind: host_blood.agents.ToolRequestKind = match is_list {
+                true => .ListTools,
+                false => .CallCodeMode {
+                    call_id: request_id.clone(),
+                    args_json: args_json.clone(),
+                },
+            }
+            let request = host_blood.agents.ProviderToolRequest {
+                request_id: request_id.clone(),
+                session_id: .Some(st.session_id.clone()),
+                binding: .None,
+                kind,
+                raw_frame: .Some(raw_frame.clone()),
+            }
+            st.pending_tool = .Some(PiPendingTool {
+                client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
+            })
+            .Some(.ToolRequest(request))
+        },
+        .None => .None,
+    }
+}
+
+priv fn pa_take_bridge_request(
+    mut st: PiAdapterState,
+) -> Option<host_blood.agents.RunUpdate> needs { std.os.Libc } {
+    let req_opt = pa_poll_bridge_request(mut st)
+    let .Some(req) = req_opt else { return .None }
+    match req {
+        .ListTools { client_fd, request_id, raw_frame } => {
+            st.pending_tool = .Some(PiPendingTool {
+                client_fd,
+                request_id: request_id.clone(),
+                is_list: true,
+                args_json: "",
+                raw_frame: raw_frame.clone(),
+                emitted: true,
+            })
+            .Some(.ToolRequest(host_blood.agents.ProviderToolRequest {
+                request_id: request_id.clone(),
+                session_id: .Some(st.session_id.clone()),
+                binding: .None,
+                kind: .ListTools,
+                raw_frame: .Some(raw_frame),
+            }))
+        },
+        .CallCodeMode { client_fd, request_id, args_json, raw_frame } => {
+            st.pending_tool = .Some(PiPendingTool {
+                client_fd,
+                request_id: request_id.clone(),
+                is_list: false,
+                args_json: args_json.clone(),
+                raw_frame: raw_frame.clone(),
+                emitted: true,
+            })
+            .Some(.ToolRequest(host_blood.agents.ProviderToolRequest {
+                request_id: request_id.clone(),
+                session_id: .Some(st.session_id.clone()),
+                binding: .None,
+                kind: .CallCodeMode {
+                    call_id: request_id.clone(),
+                    args_json,
+                },
+                raw_frame: .Some(raw_frame),
+            }))
+        },
+    }
+}
+
+priv fn pa_remaining_wait_ns(wait_deadline: u64, now: u64) -> u64 {
+    if wait_deadline > now { wait_deadline - now } else { 0u64 }
+}
+
+priv fn pa_wait_slice_ms(rem_ns: u64) -> u64 {
+    if rem_ns == 0u64 { return 0u64 }
+    let ceil_ms = (rem_ns + 999_999u64) / 1_000_000u64
+    if ceil_ms > 15u64 { 15u64 } else { ceil_ms }
+}
+
+priv fn pa_tool_event_kind(kind: str) -> bool {
+    kind == "tool_call" || kind == "tool_execution_start" || kind == "tool_execution_end"
+}
+
+priv fn pa_handle_tool_event(
+    mut st: PiAdapterState,
+    kind: str,
+    event_json: str,
+) -> () needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if st.bridge is .Some(_) && !pi_admit_codemode_event(event_json.clone()) {
+        pa_fail_run(mut st, .Unavailable)?
+    }
+    if kind == "tool_execution_start" {
+        st.tool_ran = true
+    }
+}
+
+priv fn pa_handle_message_start(mut st: PiAdapterState, event_json: str) -> PaDispatch {
+    if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
+        if ps_str_field(msg_raw, "role") == .Some("assistant") {
+            st.streamed = ""
+        }
+    }
+    .Continue
+}
+
+priv fn pa_usage_dispatch(msg_raw: str) -> PaDispatch {
+    match pa_usage_sample(msg_raw) {
+        .Some(sample) => .Update(.Usage(sample)),
+        .None => .Continue,
+    }
+}
+
+priv fn pa_handle_message_update(
+    mut st: PiAdapterState,
+    event_json: str,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if pi_object_field_raw_last(event_json, "assistantMessageEvent") is .Some(ev_raw) {
+        if ps_str_field(ev_raw.clone(), "type") == .Some("text_delta") {
+            let delta_opt = ps_str_field(ev_raw, "delta")
+            let .Some(delta) = delta_opt else {
+                pa_fail_run(mut st, .Failed)?
+                return .Continue
+            }
+            st.output_bytes += delta.len()
+            if st.output_bytes > PI_MAX_OUTPUT_BYTES {
+                pa_fail_run(mut st, .Failed)?
+                return .Continue
+            }
+            st.streamed.push(delta.clone())
+            if !delta.is_empty() {
+                return .Update(.TextDelta(delta))
+            }
+        }
+    }
+    .Continue
+}
+
+priv fn pa_handle_message_error(
+    mut st: PiAdapterState,
+    msg_raw: str,
+) -> () needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
+    let err_text = pi_json_string(err_raw.clone()) ?? err_raw
+    let code = ps_map_wire_error(pi_classify_error_message(err_text))
+    let has_retry = match st.conn {
+        .Some(c) => c.retry,
+        .None => false,
+    }
+    if !has_retry || code == .AuthRequired || code == .SubscriptionInactive {
+        pa_fail_run(mut st, pa_map_error(code))?
+    }
+    st.failure_code = .Some(code)
+}
+
+priv fn pa_handle_stop_reason(
+    mut st: PiAdapterState,
+    msg_raw: str,
+    stop_opt: Option<str>,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    match stop_opt {
+        .Some("stop") => {
+            match try ps_extract_text_content(msg_raw.clone()) {
+                .Ok(text) => st.answer = text,
+                .Err(err) => {
+                    pa_fail_run(mut st, pa_map_error(err))?
+                    return .Continue
+                },
+            }
+            pa_usage_dispatch(msg_raw.clone())
+        },
+        .Some("toolUse") => {
+            st.tool_ran = true
+            st.answer = ""
+            pa_usage_dispatch(msg_raw.clone())
+        },
+        .Some("error") => {
+            pa_handle_message_error(mut st, msg_raw)?
+            .Continue
+        },
+        _ => {
+            pa_fail_run(mut st, .Failed)?
+            .Continue
+        },
+    }
+}
+
+priv fn pa_handle_message_end(
+    mut st: PiAdapterState,
+    event_json: str,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    let msg_opt = pi_object_field_raw_last(event_json, "message")
+    let .Some(msg_raw) = msg_opt else { return .Continue }
+    if ps_str_field(msg_raw.clone(), "role") != .Some("assistant") {
+        return .Continue
+    }
+    if ps_str_field(msg_raw.clone(), "provider") != .Some(st.provider.clone())
+        || ps_str_field(msg_raw.clone(), "model") != .Some(st.model_id.clone())
+    {
+        pa_fail_run(mut st, .Unavailable)?
+        return .Continue
+    }
+    let stop_opt = ps_str_field(msg_raw.clone(), "stopReason")
+    pa_handle_stop_reason(mut st, msg_raw, stop_opt)?
+}
+
+priv fn pa_finish_completion(
+    mut st: PiAdapterState,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    let rem_opt = pa_completion_rem(st.answer.clone(), st.streamed.clone(), st.tool_ran)
+    let .Some(rem) = rem_opt else {
+        pa_fail_run(mut st, .Failed)?
+        return .Continue
+    }
+    if !rem.is_empty() {
+        st.pending_tail = rem
+        return .Update(.Pending)
+    }
+    pa_clear_run(mut st, false)
+    st.phase = .Completed
+    .Update(.Completed)
+}
+
+priv fn pa_handle_agent_end(
+    mut st: PiAdapterState,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if st.explicit_settle { return .Continue }
+    match st.failure_code {
+        .None => pa_finish_completion(mut st)?,
+        .Some(code) => {
+            let next_ev = try pa_poll_frame(mut st, PI_RETRY_SETTLE_PROBE_MS)
+            match next_ev {
+                .Ok(.Some(ev)) => {
+                    st.buffered = .Some(ev)
+                    .Continue
+                },
+                _ => {
+                    pa_fail_run(mut st, pa_map_error(code))?
+                    .Continue
+                },
+            }
+        },
+    }
+}
+
+priv fn pa_handle_agent_settled(
+    mut st: PiAdapterState,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if st.failure_code is .Some(code) {
+        pa_fail_run(mut st, pa_map_error(code))?
+        return .Continue
+    }
+    pa_finish_completion(mut st)?
+}
+
+priv fn pa_handle_auto_retry_end(
+    mut st: PiAdapterState,
+    event_json: str,
+) -> () needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if pi_retry_recovered(event_json.clone()) {
+        st.failure_code = .None
+        return
+    }
+    let final_raw = pi_object_field_raw_last(event_json, "finalError") ?? "\"\""
+    let final_text = pi_json_string(final_raw.clone()) ?? final_raw
+    let code = ps_map_wire_error(pi_classify_error_message(final_text))
+    pa_fail_run(mut st, pa_map_error(code))?
+}
+
+priv fn pa_dispatch_event(
+    mut st: PiAdapterState,
+    kind: str,
+    event_json: str,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if pa_tool_event_kind(kind) {
+        pa_handle_tool_event(mut st, kind, event_json)?
+        return .Continue
+    }
+    match kind {
+        "message_start" => pa_handle_message_start(mut st, event_json),
+        "message_update" => pa_handle_message_update(mut st, event_json)?,
+        "message_end" => pa_handle_message_end(mut st, event_json)?,
+        "agent_end" => pa_handle_agent_end(mut st)?,
+        "agent_settled" => pa_handle_agent_settled(mut st)?,
+        "auto_retry_start" => .Continue,
+        "auto_retry_end" => {
+            pa_handle_auto_retry_end(mut st, event_json)?
+            .Continue
+        },
+        "response" | "extension_ui_request" => {
+            pa_fail_run(mut st, .Failed)?
+            .Continue
+        },
+        _ => .Continue,
+    }
+}
+
 pub fn pi_adapter_next(
     mut st: PiAdapterState,
     run_id: str,
@@ -695,114 +1054,30 @@ pub fn pi_adapter_next(
     if !(st.phase is .Active) {
         fail .Failed
     }
-    if !st.pending_tail.is_empty() {
-        let tail = st.pending_tail.clone()
-        st.pending_tail = ""
-        pa_clear_run(mut st, false)
-        st.phase = .Completed
-        return .TextDelta(tail)
+    match pa_take_pending_tail(mut st) {
+        .Some(update) => return update,
+        .None => (),
     }
-    if st.pending_tool is .Some(_) {
-        let old_pending = move st.pending_tool
-        st.pending_tool = .None
-        match move old_pending {
-            .Some(pending) => {
-                let PiPendingTool {
-                    client_fd, request_id, is_list, args_json, raw_frame, emitted,
-                } = pending
-                if emitted {
-                    st.pending_tool = .Some(PiPendingTool {
-                        client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
-                    })
-                    return .Pending
-                }
-                let kind: host_blood.agents.ToolRequestKind = match is_list {
-                    true => .ListTools,
-                    false => .CallCodeMode {
-                        call_id: request_id.clone(),
-                        args_json: args_json.clone(),
-                    },
-                }
-                let request = host_blood.agents.ProviderToolRequest {
-                    request_id: request_id.clone(),
-                    session_id: .Some(st.session_id.clone()),
-                    binding: .None,
-                    kind,
-                    raw_frame: .Some(raw_frame.clone()),
-                }
-                st.pending_tool = .Some(PiPendingTool {
-                    client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
-                })
-                return .ToolRequest(request)
-            },
-            .None => (),
-        }
+    match pa_take_pending_tool(mut st) {
+        .Some(update) => return update,
+        .None => (),
     }
     let wait_deadline = std.sys.Clock.now() + wait_ms * 1_000_000u64
     let waited_slice = false
     loop {
-        if st.bridge is .Some(_) {
-            match pa_poll_bridge_request(mut st) {
-                .Some(req) => {
-                    match req {
-                        .ListTools { client_fd, request_id, raw_frame } => {
-                            st.pending_tool = .Some(PiPendingTool {
-                                client_fd,
-                                request_id: request_id.clone(),
-                                is_list: true,
-                                args_json: "",
-                                raw_frame: raw_frame.clone(),
-                                emitted: true,
-                            })
-                            return .ToolRequest(host_blood.agents.ProviderToolRequest {
-                                request_id: request_id.clone(),
-                                session_id: .Some(st.session_id.clone()),
-                                binding: .None,
-                                kind: .ListTools,
-                                raw_frame: .Some(raw_frame),
-                            })
-                        },
-                        .CallCodeMode { client_fd, request_id, args_json, raw_frame } => {
-                            st.pending_tool = .Some(PiPendingTool {
-                                client_fd,
-                                request_id: request_id.clone(),
-                                is_list: false,
-                                args_json: args_json.clone(),
-                                raw_frame: raw_frame.clone(),
-                                emitted: true,
-                            })
-                            return .ToolRequest(host_blood.agents.ProviderToolRequest {
-                                request_id: request_id.clone(),
-                                session_id: .Some(st.session_id.clone()),
-                                binding: .None,
-                                kind: .CallCodeMode {
-                                    call_id: request_id.clone(),
-                                    args_json,
-                                },
-                                raw_frame: .Some(raw_frame),
-                            })
-                        },
-                    }
-                },
-                .None => (),
-            }
+        match pa_take_bridge_request(mut st) {
+            .Some(update) => return update,
+            .None => (),
         }
         if std.sys.Clock.now() >= st.turn_deadline {
-            pa_clear_run(mut st, true)
-            st.phase = .Failed
-            fail .TimedOut
+            pa_fail_run(mut st, .TimedOut)?
         }
         let now = std.sys.Clock.now()
-        let rem_ns = if wait_deadline > now { wait_deadline - now } else { 0u64 }
+        let rem_ns = pa_remaining_wait_ns(wait_deadline, now)
         if waited_slice && rem_ns == 0u64 {
             return .Pending
         }
-        let slice_ms = if rem_ns == 0u64 {
-            0u64
-        } else {
-            let ceil_ms = (rem_ns + 999_999u64) / 1_000_000u64
-            if ceil_ms > 15u64 { 15u64 } else { ceil_ms }
-        }
+        let slice_ms = pa_wait_slice_ms(rem_ns)
         waited_slice = true
         let maybe_event = try pa_poll_frame(mut st, slice_ms)
         let event_json = match maybe_event {
@@ -816,196 +1091,25 @@ pub fn pi_adapter_next(
                 continue
             },
             .Err(err) => {
-                pa_clear_run(mut st, true)
-                st.phase = .Failed
-                fail pa_map_error(err)
+                pa_fail_run(mut st, pa_map_error(err))?
+                continue
             },
         }
         let ok_json: Option<std.json.Value> = try std.json.decode<std.json.Value>(event_json.clone())
         if ok_json is .None {
-            pa_clear_run(mut st, true)
-            st.phase = .Failed
-            fail .Failed
-        }
-        let kind = ps_str_field(event_json.clone(), "type") ?? {
-            pa_clear_run(mut st, true)
-            st.phase = .Failed
-            fail .Failed
-        }
-        if kind == "tool_call" || kind == "tool_execution_start" || kind == "tool_execution_end" {
-            if st.bridge is .Some(_) && !pi_admit_codemode_event(event_json.clone()) {
-                pa_clear_run(mut st, true)
-                st.phase = .Failed
-                fail .Unavailable
-            }
-            if kind == "tool_execution_start" {
-                st.tool_ran = true
-            }
+            pa_fail_run(mut st, .Failed)?
             continue
         }
-        match kind {
-            "message_start" => {
-                if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
-                    if ps_str_field(msg_raw, "role") == .Some("assistant") {
-                        st.streamed = ""
-                    }
-                }
+        let kind = match ps_str_field(event_json.clone(), "type") {
+            .Some(kind) => kind,
+            .None => {
+                pa_fail_run(mut st, .Failed)?
+                continue
             },
-            "message_update" => {
-                if pi_object_field_raw_last(event_json, "assistantMessageEvent") is .Some(ev_raw) {
-                    if ps_str_field(ev_raw.clone(), "type") == .Some("text_delta") {
-                        let delta = ps_str_field(ev_raw, "delta") ?? {
-                            pa_clear_run(mut st, true)
-                            st.phase = .Failed
-                            fail .Failed
-                        }
-                        st.output_bytes += delta.len()
-                        if st.output_bytes > PI_MAX_OUTPUT_BYTES {
-                            pa_clear_run(mut st, true)
-                            st.phase = .Failed
-                            fail .Failed
-                        }
-                        st.streamed.push(delta.clone())
-                        if !delta.is_empty() {
-                            return .TextDelta(delta)
-                        }
-                    }
-                }
-            },
-            "message_end" => {
-                if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
-                    if ps_str_field(msg_raw.clone(), "role") == .Some("assistant") {
-                        if ps_str_field(msg_raw.clone(), "provider") != .Some(st.provider.clone())
-                            || ps_str_field(msg_raw.clone(), "model") != .Some(st.model_id.clone())
-                        {
-                            pa_clear_run(mut st, true)
-                            st.phase = .Failed
-                            fail .Unavailable
-                        }
-                        let ok_stop = false
-                        match ps_str_field(msg_raw.clone(), "stopReason") {
-                            .Some("stop") => {
-                                let extracted = try ps_extract_text_content(msg_raw.clone())
-                                match extracted {
-                                    .Ok(text) => st.answer = text,
-                                    .Err(err) => {
-                                        pa_clear_run(mut st, true)
-                                        st.phase = .Failed
-                                        fail pa_map_error(err)
-                                    },
-                                }
-                                ok_stop = true
-                            },
-                            .Some("toolUse") => {
-                                st.tool_ran = true
-                                st.answer = ""
-                                ok_stop = true
-                            },
-                            .Some("error") => {
-                                let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
-                                let err_text = pi_json_string(err_raw.clone()) ?? err_raw
-                                let code = ps_map_wire_error(pi_classify_error_message(err_text))
-                                let has_retry = match st.conn {
-                                    .Some(c) => c.retry,
-                                    .None => false,
-                                }
-                                if !has_retry || code == .AuthRequired || code == .SubscriptionInactive {
-                                    pa_clear_run(mut st, true)
-                                    st.phase = .Failed
-                                    fail pa_map_error(code)
-                                }
-                                st.failure_code = .Some(code)
-                            },
-                            _ => {
-                                pa_clear_run(mut st, true)
-                                st.phase = .Failed
-                                fail .Failed
-                            },
-                        }
-                        if ok_stop {
-                            match pa_usage_sample(msg_raw.clone()) {
-                                .Some(sample) => return .Usage(sample),
-                                .None => (),
-                            }
-                        }
-                    }
-                }
-            },
-            "agent_end" => {
-                if !st.explicit_settle {
-                    match st.failure_code {
-                        .None => {
-                            let rem_opt = pa_completion_rem(
-                                st.answer.clone(), st.streamed.clone(), st.tool_ran,
-                            )
-                            let .Some(rem) = rem_opt else {
-                                pa_clear_run(mut st, true)
-                                st.phase = .Failed
-                                fail .Failed
-                            }
-                            if !rem.is_empty() {
-                                st.pending_tail = rem
-                                return .Pending
-                            }
-                            pa_clear_run(mut st, false)
-                            st.phase = .Completed
-                            return .Completed
-                        },
-                        .Some(code) => {
-                            let next_ev = try pa_poll_frame(mut st, PI_RETRY_SETTLE_PROBE_MS)
-                            match next_ev {
-                                .Ok(.Some(ev)) => st.buffered = .Some(ev),
-                                _ => {
-                                    pa_clear_run(mut st, true)
-                                    st.phase = .Failed
-                                    fail pa_map_error(code)
-                                },
-                            }
-                        },
-                    }
-                }
-            },
-            "agent_settled" => {
-                if st.failure_code is .Some(code) {
-                    pa_clear_run(mut st, true)
-                    st.phase = .Failed
-                    fail pa_map_error(code)
-                }
-                let rem_opt = pa_completion_rem(
-                    st.answer.clone(), st.streamed.clone(), st.tool_ran,
-                )
-                let .Some(rem) = rem_opt else {
-                    pa_clear_run(mut st, true)
-                    st.phase = .Failed
-                    fail .Failed
-                }
-                if !rem.is_empty() {
-                    st.pending_tail = rem
-                    return .Pending
-                }
-                pa_clear_run(mut st, false)
-                st.phase = .Completed
-                return .Completed
-            },
-            "auto_retry_start" => (),
-            "auto_retry_end" => {
-                if pi_retry_recovered(event_json.clone()) {
-                    st.failure_code = .None
-                } else {
-                    let final_raw = pi_object_field_raw_last(event_json, "finalError") ?? "\"\""
-                    let final_text = pi_json_string(final_raw.clone()) ?? final_raw
-                    let code = ps_map_wire_error(pi_classify_error_message(final_text))
-                    pa_clear_run(mut st, true)
-                    st.phase = .Failed
-                    fail pa_map_error(code)
-                }
-            },
-            "response" | "extension_ui_request" => {
-                pa_clear_run(mut st, true)
-                st.phase = .Failed
-                fail .Failed
-            },
-            _ => (),
+        }
+        match pa_dispatch_event(mut st, kind, event_json)? {
+            .Continue => (),
+            .Update(update) => return update,
         }
     }
 }
