@@ -1,7 +1,8 @@
 namespace workspace_layer
 
-// SQLite-backed workspace layer graph store: bases, sessions, immutable layers,
-// active-head resolution, rewind/undo/redo, and instant session forking.
+// SQLite-backed workspace layer store: bases, sessions, immutable layers,
+// active-head resolution, CAS mutations, fork/rewind safety, logical history
+// across squashes, and DB-first transactional garbage collection.
 
 pub const SCHEMA_SQL: str = """
 CREATE TABLE IF NOT EXISTS workspace_bases (
@@ -9,6 +10,7 @@ CREATE TABLE IF NOT EXISTS workspace_bases (
     repo_path TEXT NOT NULL,
     base_path TEXT NOT NULL,
     git_commit TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready',
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -16,12 +18,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     base_id TEXT NOT NULL REFERENCES workspace_bases(id),
     active_head TEXT,
     next_seq INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'active',
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fs_layers (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id),
     parent_id TEXT REFERENCES fs_layers(id),
+    logical_parent_id TEXT,
+    squashed_from_head TEXT,
     turn_id TEXT NOT NULL,
     tool_call_id TEXT,
     tool_name TEXT NOT NULL,
@@ -33,6 +38,7 @@ CREATE TABLE IF NOT EXISTS fs_layers (
 );
 CREATE INDEX IF NOT EXISTS idx_fs_layers_session_parent ON fs_layers(session_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_fs_layers_session_turn ON fs_layers(session_id, turn_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_base_state ON sessions(base_id, state);
 """
 
 @derive(sql.Row, Eq, Show)
@@ -41,6 +47,7 @@ priv struct BaseRow {
     pub repo_path: str,
     pub base_path: str,
     pub git_commit: str,
+    pub state: str,
     pub created_at: i64,
 }
 
@@ -50,6 +57,7 @@ priv struct SessionRow {
     pub base_id: str,
     pub active_head: Option<str>,
     pub next_seq: i64,
+    pub state: str,
     pub created_at: i64,
 }
 
@@ -58,6 +66,8 @@ priv struct LayerRow {
     pub id: str,
     pub session_id: str,
     pub parent_id: Option<str>,
+    pub logical_parent_id: Option<str>,
+    pub squashed_from_head: Option<str>,
     pub turn_id: str,
     pub tool_call_id: Option<str>,
     pub tool_name: str,
@@ -71,6 +81,11 @@ priv struct LayerRow {
 @derive(sql.Row, Eq, Show)
 priv struct PathRow {
     pub upper_path: str,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct BaseIdRow {
+    pub base_id: str,
 }
 
 priv fn db_err(err: sql.Error) -> Error {
@@ -99,12 +114,51 @@ priv fn opt_text(value: Option<str>) -> sql.Val {
     }
 }
 
+priv fn tx_rows(tx: sql.Tx, query: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, query, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn tx_exec(tx: sql.Tx, query: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, query, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn cell_text(rows: sql.Rows, row: u64, col: u64) -> str {
+    let .Some(record) = rows.items.get_view(row) else { return "" }
+    let .Some(val) = record.vals.get_view(col) else { return "" }
+    match val.as_str() {
+        .Some(s) => s.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn cell_opt_text(rows: sql.Rows, row: u64, col: u64) -> Option<str> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(col) else { return .None }
+    match val.as_str() {
+        .Some(s) => .Some(s.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn cell_i64(rows: sql.Rows, row: u64, col: u64) -> i64 {
+    let .Some(record) = rows.items.get_view(row) else { return 0i64 }
+    let .Some(val) = record.vals.get_view(col) else { return 0i64 }
+    val.as_i64() ?? 0i64
+}
+
 priv fn base_from_row(move row: BaseRow) -> WorkspaceBase {
     WorkspaceBase {
         id: row.id,
         repo_path: row.repo_path,
         base_path: row.base_path,
         git_commit: row.git_commit,
+        state: base_state_from_label(row.state),
         created_at: row.created_at,
     }
 }
@@ -115,6 +169,7 @@ priv fn session_from_row(move row: SessionRow) -> Session {
         base_id: row.base_id,
         active_head: row.active_head,
         next_seq: row.next_seq,
+        state: session_state_from_label(row.state),
         created_at: row.created_at,
     }
 }
@@ -124,6 +179,8 @@ priv fn layer_from_row(move row: LayerRow) -> Layer {
         id: row.id,
         session_id: row.session_id,
         parent_id: row.parent_id,
+        logical_parent_id: row.logical_parent_id,
+        squashed_from_head: row.squashed_from_head,
         turn_id: row.turn_id,
         tool_call_id: row.tool_call_id,
         tool_name: row.tool_name,
@@ -135,36 +192,84 @@ priv fn layer_from_row(move row: LayerRow) -> Layer {
     }
 }
 
+priv fn layer_from_tx_row(rows: sql.Rows, idx: u64) -> Layer {
+    Layer {
+        id: cell_text(rows, idx, 0u64),
+        session_id: cell_text(rows, idx, 1u64),
+        parent_id: cell_opt_text(rows, idx, 2u64),
+        logical_parent_id: cell_opt_text(rows, idx, 3u64),
+        squashed_from_head: cell_opt_text(rows, idx, 4u64),
+        turn_id: cell_text(rows, idx, 5u64),
+        tool_call_id: cell_opt_text(rows, idx, 6u64),
+        tool_name: cell_text(rows, idx, 7u64),
+        seq: cell_i64(rows, idx, 8u64),
+        upper_path: cell_text(rows, idx, 9u64),
+        file_count: cell_i64(rows, idx, 10u64),
+        bytes_used: cell_i64(rows, idx, 11u64),
+        created_at: cell_i64(rows, idx, 12u64),
+    }
+}
+
+/// Enable foreign-key enforcement on the ambient SQLite connection.
+pub fn enable_foreign_keys() needs { sql.Db } fails { Error } {
+    sql.exec_script("PRAGMA foreign_keys = ON;") catch { err => fail db_err(err) }
+}
+
 /// Apply the workspace layer tables and indexes idempotently.
 pub fn migrate_schema() needs { sql.Db } fails { Error } {
+    enable_foreign_keys()?
     sql.exec_script(SCHEMA_SQL) catch { err => fail db_err(err) }
 }
 
 pub fn insert_base(base: WorkspaceBase) needs { sql.Db } fails { Error } {
     let _ = sql.exec(
-        "INSERT INTO workspace_bases(id, repo_path, base_path, git_commit, created_at) VALUES(?, ?, ?, ?, ?)",
+        "INSERT INTO workspace_bases(id, repo_path, base_path, git_commit, state, created_at) VALUES(?, ?, ?, ?, ?, ?)",
         [
             sql.text(base.id),
             sql.text(base.repo_path),
             sql.text(base.base_path),
             sql.text(base.git_commit),
+            sql.text(base_state_label(base.state)),
             sql.Val.Int(base.created_at),
         ],
     ) catch { err => fail db_err(err) }
 }
 
+pub fn set_base_state(id: str, state: BaseState) needs { sql.Db } fails { Error } {
+    let _ = sql.exec(
+        "UPDATE workspace_bases SET state = ? WHERE id = ?",
+        [sql.text(base_state_label(state)), sql.text(id)],
+    ) catch { err => fail db_err(err) }
+}
+
 pub fn get_base(id: str) -> WorkspaceBase needs { sql.Db } fails { Error } {
     let rows = sql.query_as<BaseRow>(
-        "SELECT id, repo_path, base_path, git_commit, created_at FROM workspace_bases WHERE id = ?",
+        "SELECT id, repo_path, base_path, git_commit, state, created_at FROM workspace_bases WHERE id = ?",
         [sql.text(id.clone())],
     ) catch { err => fail db_err(err) }
     let .Some(row) = rows.get_cloned(0u64) else { fail .NotFound { id: id.clone() } }
     base_from_row(move row)
 }
 
+pub fn all_bases() -> Vec<WorkspaceBase> needs { sql.Db } fails { Error } {
+    let rows = sql.query_as<BaseRow>(
+        "SELECT id, repo_path, base_path, git_commit, state, created_at FROM workspace_bases ORDER BY created_at ASC, id ASC",
+        [],
+    ) catch { err => fail db_err(err) }
+    let out: Vec<WorkspaceBase> = []
+    for row in rows {
+        out.push(base_from_row(row.clone()))
+    }
+    out
+}
+
 pub fn create_session(id: str, base_id: str, created_at: i64) -> Session needs { sql.Db } fails { Error } {
+    let base = get_base(base_id.clone())?
+    if base.state != .Ready {
+        fail .InvalidTransition { detail: "cannot create session on base '${base_id}' in state '${base_state_label(base.state)}'" }
+    }
     let _ = sql.exec(
-        "INSERT INTO sessions(id, base_id, active_head, next_seq, created_at) VALUES(?, ?, NULL, 0, ?)",
+        "INSERT INTO sessions(id, base_id, active_head, next_seq, state, created_at) VALUES(?, ?, NULL, 0, 'active', ?)",
         [sql.text(id.clone()), sql.text(base_id.clone()), sql.Val.Int(created_at)],
     ) catch { err => fail db_err(err) }
     Session {
@@ -172,22 +277,39 @@ pub fn create_session(id: str, base_id: str, created_at: i64) -> Session needs {
         base_id: base_id.clone(),
         active_head: .None,
         next_seq: 0i64,
+        state: .Active,
         created_at: created_at,
     }
 }
 
 pub fn get_session(id: str) -> Session needs { sql.Db } fails { Error } {
     let rows = sql.query_as<SessionRow>(
-        "SELECT id, base_id, active_head, next_seq, created_at FROM sessions WHERE id = ?",
+        "SELECT id, base_id, active_head, next_seq, state, created_at FROM sessions WHERE id = ?",
         [sql.text(id.clone())],
     ) catch { err => fail db_err(err) }
     let .Some(row) = rows.get_cloned(0u64) else { fail .NotFound { id: id.clone() } }
     session_from_row(move row)
 }
 
+pub fn set_session_state(session_id: str, next: SessionState) needs { sql.Db } fails { Error } {
+    let session = get_session(session_id.clone())?
+    if session.state == .Retired && next != .Retired {
+        fail .InvalidTransition { detail: "cannot reactivate retired session '${session_id}'" }
+    }
+    let _ = sql.exec(
+        "UPDATE sessions SET state = ? WHERE id = ?",
+        [sql.text(session_state_label(next)), sql.text(session_id)],
+    ) catch { err => fail db_err(err) }
+}
+
+/// Mark a session as retired so GC can reclaim its unreachable layers and base.
+pub fn retire_session(session_id: str) needs { sql.Db } fails { Error } {
+    set_session_state(session_id, .Retired)?
+}
+
 pub fn get_layer(id: str) -> Layer needs { sql.Db } fails { Error } {
     let rows = sql.query_as<LayerRow>(
-        "SELECT id, session_id, parent_id, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers WHERE id = ?",
+        "SELECT id, session_id, parent_id, logical_parent_id, squashed_from_head, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers WHERE id = ?",
         [sql.text(id.clone())],
     ) catch { err => fail db_err(err) }
     let .Some(row) = rows.get_cloned(0u64) else { fail .NotFound { id: id.clone() } }
@@ -215,16 +337,19 @@ pub fn allocate_seq(session_id: str) -> i64 needs { sql.Db } fails { Error } {
 /// Insert an immutable layer node and advance the owning session's `active_head`.
 pub fn record_layer(layer: Layer) needs { sql.Db } fails { Error } {
     let parent_val = opt_text(layer.parent_id.clone())
+    let logical_val = opt_text(layer.logical_parent_id.clone())
+    let squash_val = opt_text(layer.squashed_from_head.clone())
     let call_val = opt_text(layer.tool_call_id.clone())
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(
             sql"""
                 INSERT INTO fs_layers(
-                    id, session_id, parent_id, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at
+                    id, session_id, parent_id, logical_parent_id, squashed_from_head,
+                    turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at
                 ) VALUES(
-                    ${layer.id.clone()}, ${layer.session_id.clone()}, $parent_val, ${layer.turn_id.clone()},
-                    $call_val, ${layer.tool_name.clone()}, ${layer.seq}, ${layer.upper_path.clone()},
-                    ${layer.file_count}, ${layer.bytes_used}, ${layer.created_at}
+                    ${layer.id.clone()}, ${layer.session_id.clone()}, $parent_val, $logical_val, $squash_val,
+                    ${layer.turn_id.clone()}, $call_val, ${layer.tool_name.clone()}, ${layer.seq},
+                    ${layer.upper_path.clone()}, ${layer.file_count}, ${layer.bytes_used}, ${layer.created_at}
                 )
             """,
         )?
@@ -232,6 +357,51 @@ pub fn record_layer(layer: Layer) needs { sql.Db } fails { Error } {
             sql"UPDATE sessions SET active_head = ${layer.id.clone()} WHERE id = ${layer.session_id.clone()}",
         )?
     }) catch { err => fail db_err(err) }
+}
+
+/// Optimistically insert a layer and advance `active_head` only if the current
+/// `active_head` still equals `expected_head`. Fails with `.Conflict` otherwise.
+pub fn record_layer_if_head(expected_head: Option<str>, layer: Layer) needs { sql.Db } fails { Error } {
+    let parent_val = opt_text(layer.parent_id.clone())
+    let logical_val = opt_text(layer.logical_parent_id.clone())
+    let squash_val = opt_text(layer.squashed_from_head.clone())
+    let call_val = opt_text(layer.tool_call_id.clone())
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let rows = tx_rows(
+            tx,
+            "SELECT active_head FROM sessions WHERE id = ?",
+            [sql.text(layer.session_id.clone())],
+        )?
+        if rows.items.is_empty() {
+            fail sql.Error.NotFound
+        }
+        let current = cell_opt_text(rows, 0u64, 0u64)
+        if current != expected_head {
+            return 0i64
+        }
+        let _ = tx.exec(
+            sql"""
+                INSERT INTO fs_layers(
+                    id, session_id, parent_id, logical_parent_id, squashed_from_head,
+                    turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at
+                ) VALUES(
+                    ${layer.id.clone()}, ${layer.session_id.clone()}, $parent_val, $logical_val, $squash_val,
+                    ${layer.turn_id.clone()}, $call_val, ${layer.tool_name.clone()}, ${layer.seq},
+                    ${layer.upper_path.clone()}, ${layer.file_count}, ${layer.bytes_used}, ${layer.created_at}
+                )
+            """,
+        )?
+        let _ = tx.exec(
+            sql"UPDATE sessions SET active_head = ${layer.id.clone()} WHERE id = ${layer.session_id.clone()}",
+        )?
+        1i64
+    }) catch {
+        sql.Error.NotFound => fail .NotFound { id: layer.session_id.clone() },
+        err => fail db_err(err),
+    }
+    if outcome == 0i64 {
+        fail .Conflict { detail: "session '${layer.session_id}' active_head changed concurrently" }
+    }
 }
 
 /// Walk `parent_id` from `head_id` to root, returning `[newest_upper, ..., oldest_upper, base_path]`.
@@ -259,25 +429,131 @@ pub fn resolve_stack(session_id: str) -> Vec<str> needs { sql.Db } fails { Error
     resolve_stack_from(base.base_path, session.active_head)?
 }
 
+/// Walk logical undo history (following `logical_parent_id` across squashes,
+/// falling back to `parent_id`) from `head_id`, newest first.
+pub fn resolve_logical_history_from(head_id: Option<str>) -> Vec<Layer> needs { sql.Db } fails { Error } {
+    let out: Vec<Layer> = []
+    let seen: Set<str> = Set.new()
+    let cursor = head_id.clone()
+    loop {
+        match cursor {
+            .None => break,
+            .Some(id) => {
+                if seen.contains(id.clone()) {
+                    break
+                }
+                let _ = seen.insert(id.clone())
+                let layer = get_layer(id)?
+                let next: Option<str> = match layer.logical_parent_id.clone() {
+                    .Some(lp) => .Some(lp.clone()),
+                    .None => layer.parent_id.clone(),
+                }
+                out.push(layer)
+                cursor = next
+            },
+        }
+    }
+    out
+}
+
+pub fn resolve_logical_history(session_id: str) -> Vec<Layer> needs { sql.Db } fails { Error } {
+    let session = get_session(session_id)?
+    resolve_logical_history_from(session.active_head)?
+}
+
+priv fn is_in_ancestry(head_id: Option<str>, target_id: str) -> bool needs { sql.Db } fails { Error } {
+    let seen: Set<str> = Set.new()
+    let cursor = head_id.clone()
+    loop {
+        match cursor {
+            .None => return false,
+            .Some(id) => {
+                if id == target_id {
+                    return true
+                }
+                if seen.contains(id.clone()) {
+                    return false
+                }
+                let _ = seen.insert(id.clone())
+                let layer = get_layer(id)?
+                cursor = layer.parent_id
+            },
+        }
+    }
+}
+
+priv fn layer_belongs_to_session_base(session: Session, target_id: str) -> bool needs { sql.Db } fails { Error } {
+    let layer = get_layer(target_id.clone())?
+    if layer.session_id == session.id {
+        return true
+    }
+    let owner = get_session(layer.session_id)?
+    if owner.base_id != session.base_id {
+        return false
+    }
+    is_in_ancestry(session.active_head.clone(), target_id)?
+}
+
 /// Move `session_id`'s `active_head` to `target_layer_id` (`.None` resets to the base).
-/// Rejects layers belonging to another session.
+/// Allows rewinding to layers owned by `session_id` OR ancestor layers inherited
+/// through `fork_session` on the same `base_id`; rejects unrelated layers.
 pub fn rewind_to(session_id: str, target_layer_id: Option<str>) needs { sql.Db } fails { Error } {
+    let session = get_session(session_id.clone())?
     match target_layer_id.clone() {
         .Some(target) => {
-            let layer = get_layer(target)?
-            if layer.session_id != session_id {
-                fail .SessionMismatch { layer_id: layer.id, session_id: session_id.clone() }
+            if !layer_belongs_to_session_base(session, target.clone())? {
+                fail .SessionMismatch { layer_id: target, session_id: session_id.clone() }
             }
         },
-        .None => {
-            let _ = get_session(session_id.clone())?
-        },
+        .None => (),
     }
     let head_val = opt_text(target_layer_id.clone())
     let _ = sql.exec(
         "UPDATE sessions SET active_head = ? WHERE id = ?",
         [head_val, sql.text(session_id.clone())],
     ) catch { err => fail db_err(err) }
+}
+
+/// Optimistically rewind `session_id`'s `active_head` only if it still equals `expected_head`.
+pub fn rewind_to_if_head(
+    session_id: str,
+    expected_head: Option<str>,
+    target_layer_id: Option<str>,
+) needs { sql.Db } fails { Error } {
+    let session = get_session(session_id.clone())?
+    match target_layer_id.clone() {
+        .Some(target) => {
+            if !layer_belongs_to_session_base(session, target.clone())? {
+                fail .SessionMismatch { layer_id: target, session_id: session_id.clone() }
+            }
+        },
+        .None => (),
+    }
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let rows = tx_rows(
+            tx,
+            "SELECT active_head FROM sessions WHERE id = ?",
+            [sql.text(session_id.clone())],
+        )?
+        if rows.items.is_empty() {
+            fail sql.Error.NotFound
+        }
+        if cell_opt_text(rows, 0u64, 0u64) != expected_head {
+            return 0i64
+        }
+        let _ = tx_exec(
+            tx,
+            "UPDATE sessions SET active_head = ? WHERE id = ?",
+            [opt_text(target_layer_id.clone()), sql.text(session_id.clone())],
+        )?
+        1i64
+    }) catch {
+        sql.Error.NotFound => fail .NotFound { id: session_id.clone() },
+        err => fail db_err(err),
+    }
+    if outcome == 0i64 {
+        fail .Conflict { detail: "session '${session_id}' active_head changed concurrently" }
+    }
 }
 
 /// Undo `turn_id` along `session_id`'s active ancestry, moving `active_head` to the
@@ -333,11 +609,11 @@ pub fn undo_tool_call(session_id: str, tool_call_id: str) -> Option<str> needs {
 pub fn list_children(session_id: str, parent_id: Option<str>) -> Vec<Layer> needs { sql.Db } fails { Error } {
     let rows = match parent_id {
         .Some(pid) => sql.query_as<LayerRow>(
-            "SELECT id, session_id, parent_id, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers WHERE session_id = ? AND parent_id = ? ORDER BY seq ASC",
+            "SELECT id, session_id, parent_id, logical_parent_id, squashed_from_head, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers WHERE session_id = ? AND parent_id = ? ORDER BY seq ASC",
             [sql.text(session_id.clone()), sql.text(pid.clone())],
         ) catch { err => fail db_err(err) },
         .None => sql.query_as<LayerRow>(
-            "SELECT id, session_id, parent_id, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers WHERE session_id = ? AND parent_id IS NULL ORDER BY seq ASC",
+            "SELECT id, session_id, parent_id, logical_parent_id, squashed_from_head, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers WHERE session_id = ? AND parent_id IS NULL ORDER BY seq ASC",
             [sql.text(session_id.clone())],
         ) catch { err => fail db_err(err) },
     }
@@ -349,22 +625,26 @@ pub fn list_children(session_id: str, parent_id: Option<str>) -> Vec<Layer> need
 }
 
 /// Create a new session sharing `source_session_id`'s base and starting at `from_layer_id`.
+/// Validates that `from_layer_id` belongs to `source_session_id` (or its active ancestry)
+/// and shares the same `base_id`.
 pub fn fork_session(
     new_session_id: str,
     source_session_id: str,
     from_layer_id: Option<str>,
     created_at: i64,
 ) -> Session needs { sql.Db } fails { Error } {
-    let source = get_session(source_session_id)?
+    let source = get_session(source_session_id.clone())?
     match from_layer_id.clone() {
         .Some(layer_id) => {
-            let _ = get_layer(layer_id)?
+            if !layer_belongs_to_session_base(source.clone(), layer_id.clone())? {
+                fail .SessionMismatch { layer_id: layer_id, session_id: source_session_id.clone() }
+            }
         },
         .None => (),
     }
     let head_val = opt_text(from_layer_id.clone())
     let _ = sql.exec(
-        "INSERT INTO sessions(id, base_id, active_head, next_seq, created_at) VALUES(?, ?, ?, 0, ?)",
+        "INSERT INTO sessions(id, base_id, active_head, next_seq, state, created_at) VALUES(?, ?, ?, 0, 'active', ?)",
         [sql.text(new_session_id.clone()), sql.text(source.base_id.clone()), head_val, sql.Val.Int(created_at)],
     ) catch { err => fail db_err(err) }
     Session {
@@ -372,6 +652,7 @@ pub fn fork_session(
         base_id: source.base_id,
         active_head: from_layer_id.clone(),
         next_seq: 0i64,
+        state: .Active,
         created_at: created_at,
     }
 }
@@ -389,15 +670,10 @@ pub fn registered_upper_paths(session_id: str) -> Vec<str> needs { sql.Db } fail
     out
 }
 
-@derive(sql.Row, Eq, Show)
-priv struct BaseIdRow {
-    pub base_id: str,
-}
-
-/// Return distinct `base_id` values still referenced by at least one session.
+/// Return distinct `base_id` values referenced by non-retired sessions.
 pub fn active_base_ids() -> Vec<str> needs { sql.Db } fails { Error } {
     let rows = sql.query_as<BaseIdRow>(
-        "SELECT DISTINCT base_id FROM sessions ORDER BY base_id ASC",
+        "SELECT DISTINCT base_id FROM sessions WHERE state != 'retired' ORDER BY base_id ASC",
         [],
     ) catch { err => fail db_err(err) }
     let out: Vec<str> = []
@@ -407,25 +683,99 @@ pub fn active_base_ids() -> Vec<str> needs { sql.Db } fails { Error } {
     out
 }
 
-/// Delete a `workspace_bases` row if no session references it.
+/// Delete a `workspace_bases` row if no non-retired session references it.
 pub fn delete_base(id: str) needs { sql.Db } fails { Error } {
-    let count = sql.scalar<i64>(
-        "SELECT count(*) FROM sessions WHERE base_id = ?",
-        [sql.text(id.clone())],
-    ) catch { err => fail db_err(err) }
-    if count > 0i64 {
-        fail .Db { detail: "base still referenced by active sessions" }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let count = tx.scalar_opt<i64>(
+            sql"SELECT count(*) FROM sessions WHERE base_id = ${id.clone()} AND state != 'retired'",
+        )? ?? 0i64
+        if count > 0i64 {
+            fail sql.Error.Constraint
+        }
+        let _ = tx_exec(
+            tx,
+            "UPDATE fs_layers SET parent_id = NULL WHERE session_id IN (SELECT id FROM sessions WHERE base_id = ? AND state = 'retired')",
+            [sql.text(id.clone())],
+        )?
+        let _ = tx_exec(
+            tx,
+            "DELETE FROM fs_layers WHERE session_id IN (SELECT id FROM sessions WHERE base_id = ? AND state = 'retired')",
+            [sql.text(id.clone())],
+        )?
+        let _ = tx.exec(
+            sql"DELETE FROM sessions WHERE base_id = ${id.clone()} AND state = 'retired'",
+        )?
+        let _ = tx.exec(
+            sql"DELETE FROM workspace_bases WHERE id = ${id.clone()}",
+        )?
+    }) catch {
+        sql.Error.Constraint => fail .BaseBusy { id: id.clone() },
+        err => fail db_err(err),
     }
-    let _ = sql.exec(
-        "DELETE FROM workspace_bases WHERE id = ?",
-        [sql.text(id.clone())],
-    ) catch { err => fail db_err(err) }
+}
+
+/// Atomically claim unreferenced ready bases for deletion (DB-first GC):
+/// transitions matching bases to `state = 'deleting'` inside one write tx so
+/// concurrent `create_session` calls refuse them while disk cleanup runs.
+pub fn claim_unreferenced_bases() -> Vec<WorkspaceBase> needs { sql.Db } fails { Error } {
+    let claimed = sql.tx_write(|mut tx: sql.Tx| -> Vec<WorkspaceBase> {
+        let rows = tx_rows(
+            tx,
+            "SELECT id, repo_path, base_path, git_commit, state, created_at FROM workspace_bases WHERE state = 'ready' AND id NOT IN (SELECT DISTINCT base_id FROM sessions WHERE state != 'retired') ORDER BY created_at ASC, id ASC",
+            [],
+        )?
+        let out: Vec<WorkspaceBase> = []
+        for i in 0..rows.items.len() {
+            let base = WorkspaceBase {
+                id: cell_text(rows, i, 0u64),
+                repo_path: cell_text(rows, i, 1u64),
+                base_path: cell_text(rows, i, 2u64),
+                git_commit: cell_text(rows, i, 3u64),
+                state: .Deleting,
+                created_at: cell_i64(rows, i, 5u64),
+            }
+            let _ = tx_exec(
+                tx,
+                "UPDATE workspace_bases SET state = 'deleting' WHERE id = ?",
+                [sql.text(base.id.clone())],
+            )?
+            out.push(base)
+        }
+        out
+    }) catch { err => fail db_err(err) }
+    claimed
+}
+
+/// Finish removing a base row (and its retired sessions) after disk cleanup completes.
+pub fn finalize_deleted_base(id: str) needs { sql.Db } fails { Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx_exec(
+            tx,
+            "UPDATE fs_layers SET parent_id = NULL WHERE session_id IN (SELECT id FROM sessions WHERE base_id = ? AND state = 'retired')",
+            [sql.text(id.clone())],
+        )?
+        let _ = tx_exec(
+            tx,
+            "DELETE FROM fs_layers WHERE session_id IN (SELECT id FROM sessions WHERE base_id = ? AND state = 'retired')",
+            [sql.text(id.clone())],
+        )?
+        let _ = tx_exec(
+            tx,
+            "DELETE FROM sessions WHERE base_id = ? AND state = 'retired'",
+            [sql.text(id.clone())],
+        )?
+        let _ = tx_exec(
+            tx,
+            "DELETE FROM workspace_bases WHERE id = ?",
+            [sql.text(id.clone())],
+        )?
+    }) catch { err => fail db_err(err) }
 }
 
 /// List every persisted session ordered by creation time.
 pub fn all_sessions() -> Vec<Session> needs { sql.Db } fails { Error } {
     let rows = sql.query_as<SessionRow>(
-        "SELECT id, base_id, active_head, next_seq, created_at FROM sessions ORDER BY created_at ASC, id ASC",
+        "SELECT id, base_id, active_head, next_seq, state, created_at FROM sessions ORDER BY created_at ASC, id ASC",
         [],
     ) catch { err => fail db_err(err) }
     let out: Vec<Session> = []
@@ -438,7 +788,7 @@ pub fn all_sessions() -> Vec<Session> needs { sql.Db } fails { Error } {
 /// Return every persisted layer across all sessions, newest sequence first.
 pub fn all_layers_desc() -> Vec<Layer> needs { sql.Db } fails { Error } {
     let rows = sql.query_as<LayerRow>(
-        "SELECT id, session_id, parent_id, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers ORDER BY created_at DESC, seq DESC",
+        "SELECT id, session_id, parent_id, logical_parent_id, squashed_from_head, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers ORDER BY created_at DESC, seq DESC",
         [],
     ) catch { err => fail db_err(err) }
     let out: Vec<Layer> = []
@@ -448,11 +798,14 @@ pub fn all_layers_desc() -> Vec<Layer> needs { sql.Db } fails { Error } {
     out
 }
 
-/// Return all layer IDs reachable from any session's current `active_head`.
+/// Return all layer IDs reachable via `parent_id` from any non-retired session's `active_head`.
 pub fn reachable_layer_ids() -> Set<str> needs { sql.Db } fails { Error } {
     let reachable: Set<str> = Set.new()
     let sessions = all_sessions()?
     for session in sessions {
+        if session.state == .Retired {
+            continue
+        }
         let cursor = session.active_head.clone()
         loop {
             match cursor {
@@ -471,39 +824,75 @@ pub fn reachable_layer_ids() -> Set<str> needs { sql.Db } fails { Error } {
     reachable
 }
 
-/// Delete unreachable `fs_layers` rows older than `ttl_seconds` (relative to `now_ts`)
-/// and return the deleted rows so callers can remove their upper directories on disk.
-/// Loops until no more expired leaf layers qualify, so dead multi-layer branches clear cleanly.
+/// Atomically delete unreachable expired `fs_layers` rows inside ONE write
+/// transaction (DB-first GC) and return deleted rows for post-commit disk cleanup.
 pub fn gc_expired_layers(now_ts: i64, ttl_seconds: i64) -> Vec<Layer> needs { sql.Db } fails { Error } {
-    let reachable = reachable_layer_ids()?
-    let removed: Vec<Layer> = []
-    loop {
-        let layers = all_layers_desc()?
-        let deleted_any = false
-        for layer in layers {
-            if reachable.contains(layer.id.clone()) {
-                continue
+    let deleted = sql.tx_write(|mut tx: sql.Tx| -> Vec<Layer> {
+        let sess_rows = tx_rows(
+            tx,
+            "SELECT active_head FROM sessions WHERE state != 'retired' AND active_head IS NOT NULL",
+            [],
+        )?
+        let reachable: Set<str> = Set.new()
+        for i in 0..sess_rows.items.len() {
+            let cursor = cell_opt_text(sess_rows, i, 0u64)
+            loop {
+                match cursor {
+                    .None => break,
+                    .Some(id) => {
+                        if reachable.contains(id.clone()) {
+                            break
+                        }
+                        let _ = reachable.insert(id.clone())
+                        let p_rows = tx_rows(
+                            tx,
+                            "SELECT parent_id FROM fs_layers WHERE id = ?",
+                            [sql.text(id)],
+                        )?
+                        if p_rows.items.is_empty() {
+                            break
+                        }
+                        cursor = cell_opt_text(p_rows, 0u64, 0u64)
+                    },
+                }
             }
-            if layer.created_at + ttl_seconds > now_ts {
-                continue
-            }
-            let child_count = sql.scalar<i64>(
-                "SELECT count(*) FROM fs_layers WHERE parent_id = ?",
-                [sql.text(layer.id.clone())],
-            ) catch { err => fail db_err(err) }
-            if child_count > 0i64 {
-                continue
-            }
-            let _ = sql.exec(
-                "DELETE FROM fs_layers WHERE id = ?",
-                [sql.text(layer.id.clone())],
-            ) catch { err => fail db_err(err) }
-            removed.push(layer.clone())
-            deleted_any = true
         }
-        if !deleted_any {
-            break
+
+        let removed: Vec<Layer> = []
+        loop {
+            let all = tx_rows(
+                tx,
+                "SELECT id, session_id, parent_id, logical_parent_id, squashed_from_head, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers ORDER BY created_at DESC, seq DESC",
+                [],
+            )?
+            let deleted_any = false
+            for i in 0..all.items.len() {
+                let layer = layer_from_tx_row(all, i)
+                if reachable.contains(layer.id.clone()) {
+                    continue
+                }
+                if layer.created_at + ttl_seconds > now_ts {
+                    continue
+                }
+                let child_count = tx.scalar_opt<i64>(
+                    sql"SELECT count(*) FROM fs_layers WHERE parent_id = ${layer.id.clone()}",
+                )? ?? 0i64
+                if child_count > 0i64 {
+                    continue
+                }
+                let _ = tx_exec(
+                    tx,
+                    "DELETE FROM fs_layers WHERE id = ?",
+                    [sql.text(layer.id.clone())],
+                )?
+                removed.push(layer)
+                deleted_any = true
+            }
+            if !deleted_any {
+                break
+            }
         }
-    }
-    removed
+        removed
+    }) catch { err => fail db_err(err) }
+    deleted
 }

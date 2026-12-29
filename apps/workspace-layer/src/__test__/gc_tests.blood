@@ -107,7 +107,7 @@ test "auto-squash keeps stack bounded across 7 turns and orphan recovery cleans 
         let repo = std.path.join(scratch.clone(), "repo")
         let store = std.path.join(scratch.clone(), "store")
         std.sys.Fs.make_dir_all(repo.clone())?
-        run_gc_sh("cd '${repo}' && echo base > count.txt && echo drop > drop.txt")?
+        run_gc_sh("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo base > count.txt && echo drop > drop.txt && git add . && git commit -qm init")?
 
         let cfg = RunnerConfig { max_stack: 4u64, unshare_net: true }
         provide { sql.sqlite.Memory, BwrapRunner(cfg), XattrBridge } {
@@ -137,18 +137,35 @@ test "auto-squash keeps stack bounded across 7 turns and orphan recovery cleans 
                 assert resolve_stack("s1")?.len() <= cfg.max_stack
             }
 
+            // Logical undo history remains intact across auto-squash (contains earlier layer IDs).
+            let logical = resolve_logical_history("s1")?
+            assert logical.len() > 4u64
+
             let out = OverlayRunner.exec_ro(
                 resolve_stack("s1")?.view_of(),
                 "test ! -e drop.txt && echo \"c=$(cat count.txt) f7=$(cat f7.txt) f2=$(cat f2.txt)\"",
             )?
             assert out.stdout.trim() == "c=7 f7=step7 f2=step2"
 
-            // Plant an unregistered crash scratch dir and verify orphan recovery removes only it.
+            // Plant unregistered seq, ghost session, .tmp base, and unrecorded base.
             let crash_u = layer_paths(store.clone(), "s1", 999i64).upper_dir
             std.sys.Fs.make_dir_all(crash_u.clone())?
+            let ghost_ov = session_ov_dir(store.clone(), "ghost")
+            std.sys.Fs.make_dir_all(ghost_ov.clone())?
+            let tmp_base = "${base_dir(store.clone(), "r1", 99u64)}.tmp"
+            std.sys.Fs.make_dir_all(tmp_base.clone())?
+            let orphan_base = base_dir(store.clone(), "r1", 98u64)
+            std.sys.Fs.make_dir_all(orphan_base.clone())?
+
             let removed = recover_all_orphans(store.clone())?
-            assert removed == ["s1/999"]
+            assert removed.contains("s1/999")
+            assert removed.contains("ov/ghost")
+            assert removed.contains("bases/r1/g99.tmp")
+            assert removed.contains("bases/r1/g98")
             assert !(std.sys.Fs.exists(crash_u)?)
+            assert !(std.sys.Fs.exists(ghost_ov)?)
+            assert !(std.sys.Fs.exists(tmp_base)?)
+            assert !(std.sys.Fs.exists(orphan_base)?)
 
             // Old pre-squash layers become eligible for TTL GC while active head stays intact.
             let pruned_ids = gc_expired_layer_dirs(1000i64, 100i64)?

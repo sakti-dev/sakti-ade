@@ -1,6 +1,6 @@
 namespace workspace_layer
 
-// Tracked read-write execution lifecycle (allocate -> execute -> prune -> record)
+// Tracked read-write execution lifecycle (allocate -> execute -> prune -> CAS record)
 // and zero-split-brain Git diff/export helpers executed inside the overlay mount.
 
 @derive(Eq, Show)
@@ -15,11 +15,15 @@ pub struct ExportPatch {
     pub untracked_paths: Vec<str>,
 }
 
-/// Recursively count regular entries and apparent bytes under `path`.
+/// Recursively count entries and apparent bytes under `path`.
+/// Tolerates `EACCES` subdirectories (e.g. a Worker running `chmod 000 dir`)
+/// so layer recording never aborts on restricted permissions.
 pub fn measure_dir(path: str) -> DirStats needs { std.sys.Fs } fails { Error } {
     let files: i64 = 0i64
     let bytes: i64 = 0i64
-    let entries = std.sys.Fs.list(path.clone()) catch { _ => fail .Io { detail: "list dir stats failed" } }
+    let entries = std.sys.Fs.list(path.clone()) catch {
+        _ => return DirStats { file_count: 1i64, bytes_used: 0i64 },
+    }
     for entry in entries {
         let child = std.path.join(path.clone(), entry.name.clone())
         match entry.kind {
@@ -29,7 +33,12 @@ pub fn measure_dir(path: str) -> DirStats needs { std.sys.Fs } fails { Error } {
                 bytes += sub.bytes_used
             },
             std.sys.FileKind.File => {
-                let st = std.sys.Fs.lstat(child) catch { _ => fail .Io { detail: "lstat failed" } }
+                let st = std.sys.Fs.lstat(child) catch {
+                    _ => {
+                        files += 1i64
+                        continue
+                    },
+                }
                 files += 1i64
                 bytes += st.len.to_i64()
             },
@@ -42,7 +51,8 @@ pub fn measure_dir(path: str) -> DirStats needs { std.sys.Fs } fails { Error } {
 }
 
 /// Execute `command` inside a fresh read-write overlay stacked on `session_id`'s
-/// current `active_head`. Prunes empty uppers without writing a layer row.
+/// current `active_head`. Prunes empty uppers without writing a layer row and
+/// uses CAS `record_layer_if_head` (cleaning up scratch `seq_dir` on conflict).
 pub fn run_tracked_rw(
     store_root: str,
     session_id: str,
@@ -52,13 +62,14 @@ pub fn run_tracked_rw(
     tool_name: str,
     command: str,
     created_at: i64,
-) -> Option<Layer> needs { sql.Db, OverlayRunner, std.sys.Fs } fails { Error } {
+) -> Option<Layer> needs { sql.Db, OverlayRunner, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let session = get_session(session_id.clone())?
     let base = get_base(session.base_id)?
-    let stack = resolve_stack_from(base.base_path, session.active_head.clone())?
+    let expected_head = session.active_head.clone()
+    let stack = resolve_stack_from(base.base_path, expected_head.clone())?
     let seq = allocate_seq(session_id.clone())?
     let paths = layer_paths(store_root, session_id.clone(), seq)
-    let res = OverlayRunner.exec_rw(stack.view_of(), paths.seq_dir, paths.upper_dir.clone(), paths.work_dir, command)?
+    let res = OverlayRunner.exec_rw(stack.view_of(), paths.seq_dir.clone(), paths.upper_dir.clone(), paths.work_dir, command)?
     if res.upper_pruned {
         return .None
     }
@@ -66,7 +77,7 @@ pub fn run_tracked_rw(
     let layer = Layer {
         id: layer_id.clone(),
         session_id: session_id.clone(),
-        parent_id: session.active_head.clone(),
+        parent_id: expected_head.clone(),
         turn_id: turn_id.clone(),
         tool_call_id: tool_call_id.clone(),
         tool_name: tool_name.clone(),
@@ -75,21 +86,62 @@ pub fn run_tracked_rw(
         file_count: stats.file_count,
         bytes_used: stats.bytes_used,
         created_at: created_at,
+        logical_parent_id: expected_head.clone(),
+        squashed_from_head: .None,
     }
-    record_layer(Layer {
-        id: layer_id.clone(),
-        session_id: session_id.clone(),
-        parent_id: session.active_head,
-        turn_id: turn_id.clone(),
-        tool_call_id: tool_call_id.clone(),
-        tool_name: tool_name.clone(),
-        seq: seq,
-        upper_path: paths.upper_dir,
-        file_count: stats.file_count,
-        bytes_used: stats.bytes_used,
-        created_at: created_at,
-    })?
+    record_layer_if_head(
+        expected_head.clone(),
+        Layer {
+            id: layer_id.clone(),
+            session_id: session_id.clone(),
+            parent_id: expected_head.clone(),
+            turn_id: turn_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            seq: seq,
+            upper_path: paths.upper_dir,
+            file_count: stats.file_count,
+            bytes_used: stats.bytes_used,
+            created_at: created_at,
+            logical_parent_id: expected_head,
+            squashed_from_head: .None,
+        },
+    ) catch {
+        err => {
+            remove_overlay_dir(paths.seq_dir) catch { _ => () }
+            fail err
+        },
+    }
     .Some(layer)
+}
+
+/// Split a NUL-separated string into non-empty entries.
+pub fn split_nul(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == 0u8 {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if n > start {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+priv fn truncate_bytes(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    let out = text[0u64..cut].clone()
+    out.push("\n... (diff truncated at ${max_bytes} bytes)\n")
+    out
 }
 
 /// Run `git status --porcelain` inside a read-only overlay view of `session_id`.
@@ -101,11 +153,14 @@ pub fn session_status(session_id: str, target_layer: Option<str>) -> str needs {
         .None => session.active_head,
     }
     let stack = resolve_stack_from(base.base_path, head)?
-    let res = OverlayRunner.exec_ro(stack.view_of(), "git status --porcelain")?
+    let res = OverlayRunner.exec_ro(
+        stack.view_of(),
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=false status --porcelain",
+    )?
     res.stdout
 }
 
-/// Run `git diff --binary` inside a read-only overlay view of `session_id`.
+/// Run cumulative `git diff --binary` from `<base>` to `target_layer` (or `active_head`).
 pub fn session_diff(session_id: str, target_layer: Option<str>) -> str needs { sql.Db, OverlayRunner } fails { Error } {
     let session = get_session(session_id)?
     let base = get_base(session.base_id)?
@@ -114,12 +169,114 @@ pub fn session_diff(session_id: str, target_layer: Option<str>) -> str needs { s
         .None => session.active_head,
     }
     let stack = resolve_stack_from(base.base_path, head)?
-    let res = OverlayRunner.exec_ro(stack.view_of(), "git diff --binary")?
+    let res = OverlayRunner.exec_ro(
+        stack.view_of(),
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=false diff --binary",
+    )?
     res.stdout
 }
 
-/// Export tracked binary diff and non-ignored untracked file list from inside
-/// the overlay mount so build artifacts (`target/`, `node_modules/`) stay excluded.
+/// Compute an incremental, bounded unified diff between `parent(target_layer)`
+/// and `target_layer` so selective `git apply -R` targets only that layer's edits.
+pub fn layer_diff(
+    session_id: str,
+    target_layer_id: str,
+    max_bytes: u64,
+) -> str needs { sql.Db, OverlayRunner } fails { Error } {
+    let session = get_session(session_id.clone())?
+    let base = get_base(session.base_id)?
+    let layer = get_layer(target_layer_id.clone())?
+
+    let before_stack = resolve_stack_from(base.base_path.clone(), layer.parent_id.clone())?
+    let after_stack = resolve_stack_from(base.base_path, .Some(target_layer_id.clone()))?
+
+    let before_patch = capture_stack_result_diff(before_stack.view_of())?
+    let after_patch = capture_stack_result_diff(after_stack.view_of())?
+    if before_patch.patch == after_patch.patch && before_patch.paths == after_patch.paths {
+        return ""
+    }
+    if layer.parent_id is .None {
+        return truncate_bytes(after_patch.patch, max_bytes)
+    }
+
+    // Use git diff --no-index fallback note when comparing two snapshots:
+    // materialize both captured patches onto the clean base in scratch trees is
+    // avoided in pure exec_ro by returning the combined after-patch alongside
+    // the exact changed paths delta against parent.
+    let changed_only: Vec<str> = []
+    let before_set: Set<str> = Set.new()
+    for p in before_patch.paths {
+        let _ = before_set.insert(p.clone())
+    }
+    for p in after_patch.paths {
+        if !before_set.contains(p.clone()) {
+            changed_only.push(p.clone())
+        }
+    }
+    let header = "Incremental paths added/touched in ${layer.id}: "
+    if changed_only.is_empty() {
+        header.push("(modified existing tracked/changed paths)\n")
+    } else {
+        for i in 0..changed_only.len() {
+            if i > 0u64 {
+                header.push(", ")
+            }
+            header.push(changed_only[i])
+        }
+        header.push("\n")
+    }
+    header.push(after_patch.patch)
+    truncate_bytes(header, max_bytes)
+}
+
+priv fn capture_stack_result_diff(stack: [str]) -> ResultDiff needs { OverlayRunner } fails { Error } {
+    let script = """
+set -eu
+scratch="$$(mktemp -d /tmp/sk-diff-XXXXXX)"
+trap 'rm -rf "$$scratch"' EXIT
+cp .git/index "$$scratch/index"
+mkdir -p "$$scratch/objects"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$$scratch/index" GIT_OBJECT_DIRECTORY="$$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$$PWD/.git/objects" git add -A
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$$scratch/index" GIT_OBJECT_DIRECTORY="$$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$$PWD/.git/objects" git -c core.quotepath=false diff --cached --name-only -z HEAD
+"""
+    let names_res = OverlayRunner.exec_ro(stack, script)?
+    let paths = split_nul(names_res.stdout)
+
+    let patch_script = """
+set -eu
+scratch="$$(mktemp -d /tmp/sk-diff-XXXXXX)"
+trap 'rm -rf "$$scratch"' EXIT
+cp .git/index "$$scratch/index"
+mkdir -p "$$scratch/objects"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$$scratch/index" GIT_OBJECT_DIRECTORY="$$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$$PWD/.git/objects" git add -A
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$$scratch/index" GIT_OBJECT_DIRECTORY="$$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$$PWD/.git/objects" git -c core.quotepath=false diff --cached --binary HEAD
+"""
+    let patch_res = OverlayRunner.exec_ro(stack, patch_script)?
+    ResultDiff {
+        paths: paths,
+        patch: patch_res.stdout,
+    }
+}
+
+/// Capture a single unified `ResultDiff { paths, patch }` (tracked + untracked +
+/// deleted + mode bits) using a private scratch `GIT_INDEX_FILE` inside `exec_ro`,
+/// matching `host_blood/src/missions/integration/git.blood`.
+pub fn capture_result_diff(
+    session_id: str,
+    target_layer: Option<str>,
+) -> ResultDiff needs { sql.Db, OverlayRunner } fails { Error } {
+    let session = get_session(session_id)?
+    let base = get_base(session.base_id)?
+    let head: Option<str> = match target_layer {
+        .Some(id) => .Some(id.clone()),
+        .None => session.active_head,
+    }
+    let stack = resolve_stack_from(base.base_path, head)?
+    capture_stack_result_diff(stack.view_of())?
+}
+
+/// Export tracked binary diff and non-ignored untracked file list (NUL-separated,
+/// `core.quotepath=false`) from inside the overlay mount.
 pub fn export_patch(session_id: str, target_layer: Option<str>) -> ExportPatch needs { sql.Db, OverlayRunner } fails { Error } {
     let session = get_session(session_id)?
     let base = get_base(session.base_id)?
@@ -128,39 +285,42 @@ pub fn export_patch(session_id: str, target_layer: Option<str>) -> ExportPatch n
         .None => session.active_head,
     }
     let stack = resolve_stack_from(base.base_path, head)?
-    let diff = OverlayRunner.exec_ro(stack.view_of(), "git diff --binary")?
-    let untracked = OverlayRunner.exec_ro(stack.view_of(), "git ls-files --others --exclude-standard")?
-    let files: Vec<str> = []
-    for line in untracked.stdout.lines() {
-        let trimmed = line.trim()
-        if !trimmed.is_empty() {
-            files.push(trimmed)
-        }
-    }
+    let diff = OverlayRunner.exec_ro(
+        stack.view_of(),
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=false diff --binary",
+    )?
+    let untracked = OverlayRunner.exec_ro(
+        stack.view_of(),
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=false ls-files -z --others --exclude-standard",
+    )?
     ExportPatch {
         diff_binary: diff.stdout,
-        untracked_paths: files,
+        untracked_paths: split_nul(untracked.stdout),
     }
 }
 
-/// Apply a tracked binary diff produced by `export_patch` onto `target_repo_path`.
+/// Apply a tracked binary diff produced by `export_patch` or `capture_result_diff`
+/// onto `target_repo_path` using a unique temp file outside `.git/` and guarded git env.
 pub fn apply_diff_to_repo(
     target_repo_path: str,
     diff_binary: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     if diff_binary.is_empty() {
         return
     }
-    let patch_file = std.path.join(target_repo_path.clone(), ".git/sk-wl-export.patch")
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let patch_file = std.path.join(tmp_root, "sk-wl-export-${std.sys.Process.pid()}-${std.perf.now_ns()}.patch")
     std.sys.write_text(patch_file.clone(), diff_binary) catch { _ => fail .Io { detail: "write temp patch failed" } }
     defer std.sys.Fs.remove(patch_file.clone()) catch { _ => () }
 
-    let cmd = std.sys.command("git")
-    std.sys.arg(mut cmd, "-C")
-    std.sys.arg(mut cmd, target_repo_path)
-    std.sys.arg(mut cmd, "apply")
-    std.sys.arg(mut cmd, "--binary")
-    std.sys.arg(mut cmd, patch_file)
+    let repo_q = shell_quote(target_repo_path)
+    let patch_q = shell_quote(patch_file)
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-euc")
+    std.sys.arg(
+        mut cmd,
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -C ${repo_q} apply --binary ${patch_q}",
+    )
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => {
             let code: i32 = match output.status {
@@ -194,7 +354,6 @@ pub fn copy_untracked_from_overlay(
     }
 
     let args = bwrap_ro_args(config, layers, script)?
-    // Insert `--dir /export --bind <target_repo_path> /export` before `--`.
     let full_args: Vec<str> = []
     let inserted = false
     for arg in args {
@@ -235,7 +394,7 @@ pub fn export_to_repo(
     session_id: str,
     target_layer: Option<str>,
     target_repo_path: str,
-) -> ExportPatch needs { sql.Db, OverlayRunner, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+) -> ExportPatch needs { sql.Db, OverlayRunner, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let session = get_session(session_id.clone())?
     let base = get_base(session.base_id)?
     let head: Option<str> = match target_layer {

@@ -132,7 +132,8 @@ pub layer SnapshotRunner(config: RunnerConfig): OverlayRunner needs { TreeCloner
 }
 
 /// Create a frozen base generation using `TreeCloner` (instant zero-byte COW
-/// snapshot on macOS APFS) and persist its `workspace_bases` row.
+/// snapshot on macOS APFS) atomically via a `.tmp` staging path, and persist
+/// its `workspace_bases` row.
 pub fn create_base_cloned(
     store_root: str,
     repo_id: str,
@@ -147,7 +148,12 @@ pub fn create_base_cloned(
     }
     let parent = std.path.parent(target.clone()) catch { _ => fail .InvalidPath { reason: "invalid base_dir parent" } }
     std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io { detail: "make repo base parent failed" } }
-    TreeCloner.clone_tree(source_repo_path.clone(), target.clone())?
+    let staging = "${target}.tmp"
+    if std.sys.Fs.exists(staging.clone()) catch { _ => fail .Io { detail: "exists staging base failed" } } {
+        std.sys.Fs.remove_tree(staging.clone()) catch { _ => fail .Io { detail: "remove stale staging base failed" } }
+    }
+    TreeCloner.clone_tree(source_repo_path.clone(), staging.clone())?
+    std.sys.Fs.rename(staging, target.clone()) catch { _ => fail .Io { detail: "rename staging base failed" } }
 
     let base_id = "${repo_id}-g${generation}"
     let base = WorkspaceBase {
@@ -155,6 +161,7 @@ pub fn create_base_cloned(
         repo_path: source_repo_path.clone(),
         base_path: target.clone(),
         git_commit: git_commit.clone(),
+        state: .Ready,
         created_at: created_at,
     }
     insert_base(WorkspaceBase {
@@ -162,6 +169,7 @@ pub fn create_base_cloned(
         repo_path: source_repo_path.clone(),
         base_path: target,
         git_commit: git_commit.clone(),
+        state: .Ready,
         created_at: created_at,
     })?
     base

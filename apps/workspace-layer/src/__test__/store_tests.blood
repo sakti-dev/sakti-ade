@@ -70,6 +70,64 @@ test "layer store records stack, supports undo, redo children, and fork" {
             // Registered upper paths reflect only s1's layers.
             let uppers = registered_upper_paths("s1")?
             assert uppers == ["/home/u/.sk/ov/s1/0/u", "/home/u/.sk/ov/s1/1/u"]
+
+            // Forked session s2 can record its own edit and undo back to inherited l1 without SessionMismatch.
+            record_layer_if_head(
+                .Some("l1"),
+                Layer {
+                    id: "l2_fork",
+                    session_id: "s2",
+                    parent_id: .Some("l1"),
+                    turn_id: "tf1",
+                    tool_call_id: .Some("cf1"),
+                    tool_name: "bash",
+                    seq: 0i64,
+                    upper_path: "/home/u/.sk/ov/s2/0/u",
+                    file_count: 1i64,
+                    bytes_used: 5i64,
+                    created_at: 201i64,
+                },
+            )?
+            let stale_cas = try record_layer_if_head(
+                .Some("l1"),
+                Layer {
+                    id: "l2_stale",
+                    session_id: "s2",
+                    parent_id: .Some("l1"),
+                    turn_id: "tf2",
+                    tool_call_id: .None,
+                    tool_name: "bash",
+                    seq: 1i64,
+                    upper_path: "/home/u/.sk/ov/s2/1/u",
+                    file_count: 1i64,
+                    bytes_used: 5i64,
+                    created_at: 202i64,
+                },
+            )
+            assert stale_cas is .Err(Error.Conflict { .. })
+            rewind_to_if_head("s2", .Some("l2_fork"), .Some("l1"))?
+            assert get_session("s2")?.active_head == .Some("l1")
+
+            // Cross-base fork hijacking is rejected.
+            insert_base(WorkspaceBase {
+                id: "r2-g1",
+                repo_path: "/repos/other",
+                base_path: "/home/u/.sk/bases/r2/g1",
+                git_commit: "def456",
+                created_at: 203i64,
+            })?
+            let _ = create_session("s_other", "r2-g1", 204i64)?
+            let bad_fork = try fork_session("s_bad", "s_other", .Some("l1"), 205i64)
+            assert bad_fork is .Err(Error.SessionMismatch { .. })
+
+            // DB-first base GC only claims bases with zero non-retired sessions.
+            retire_session("s_other")?
+            let claimed = claim_unreferenced_bases()?
+            assert claimed.len() == 1u64
+            assert claimed[0].id == "r2-g1"
+            let blocked = try create_session("s_new", "r2-g1", 206i64)
+            assert blocked is .Err(Error.InvalidTransition { .. })
+            finalize_deleted_base("r2-g1")?
         }
     }
 }

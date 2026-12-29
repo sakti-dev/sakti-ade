@@ -1,7 +1,7 @@
 namespace workspace_layer
 
-// Auto-squash wrapper, startup crash-recovery orphan sweeps, and TTL garbage
-// collection for unreachable layer branches and unreferenced frozen bases.
+// Auto-squash wrapper (depth + mount-option byte budget), comprehensive startup
+// crash-recovery orphan sweeps, and DB-first garbage collection.
 
 /// Remove unregistered scratch directories under `<store_root>/ov/<session_id>`.
 pub fn recover_session_orphans(
@@ -13,24 +13,64 @@ pub fn recover_session_orphans(
     cleanup_orphan_layers(ov_dir, registered.view_of())?
 }
 
-/// Sweep unregistered scratch directories across every persisted session.
-/// Returns `"<session_id>/<seq>"` labels for removed directories.
+/// Sweep all crash leftovers across `<store_root>`:
+/// 1. unregistered `ov/<session>/<seq>` dirs for known sessions
+/// 2. unregistered `ov/<ghost_session>` dirs not present in `sessions`
+/// 3. `bases/<repo>/g*.tmp` staging dirs and unrecorded `bases/<repo>/g<N>` dirs
 pub fn recover_all_orphans(
     store_root: str,
 ) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let removed: Vec<str> = []
     let sessions = all_sessions()?
+    let known_sessions: Set<str> = Set.new()
     for session in sessions {
+        let _ = known_sessions.insert(session.id.clone())
         let names = recover_session_orphans(store_root.clone(), session.id.clone())?
         for name in names {
             removed.push("${session.id}/${name}")
         }
     }
+
+    let ov_root = std.path.join(store_root.clone(), "ov")
+    if std.sys.Fs.exists(ov_root.clone()) catch { _ => fail .Io { detail: "exists ov_root failed" } } {
+        let entries = std.sys.Fs.list(ov_root.clone()) catch { _ => fail .Io { detail: "list ov_root failed" } }
+        for entry in entries {
+            if !known_sessions.contains(entry.name.clone()) {
+                let ghost = std.path.join(ov_root.clone(), entry.name.clone())
+                remove_overlay_dir(ghost)?
+                removed.push("ov/${entry.name}")
+            }
+        }
+    }
+
+    let bases = all_bases()?
+    let known_base_paths: Set<str> = Set.new()
+    for base in bases {
+        let _ = known_base_paths.insert(base.base_path.clone())
+    }
+    let bases_root = std.path.join(store_root, "bases")
+    if std.sys.Fs.exists(bases_root.clone()) catch { _ => fail .Io { detail: "exists bases_root failed" } } {
+        let repos = std.sys.Fs.list(bases_root.clone()) catch { _ => fail .Io { detail: "list bases_root failed" } }
+        for repo in repos {
+            let repo_dir = std.path.join(bases_root.clone(), repo.name.clone())
+            if !(repo.kind is std.sys.FileKind.Dir) {
+                continue
+            }
+            let gens = std.sys.Fs.list(repo_dir.clone()) catch { _ => fail .Io { detail: "list repo bases failed" } }
+            for gen in gens {
+                let gen_path = std.path.join(repo_dir.clone(), gen.name.clone())
+                if gen.name.ends_with(".tmp") || !known_base_paths.contains(gen_path.clone()) {
+                    remove_overlay_dir(gen_path)?
+                    removed.push("bases/${repo.name}/${gen.name}")
+                }
+            }
+        }
+    }
     removed
 }
 
-/// Delete unreachable expired `fs_layers` rows and remove their `seq_dir` trees
-/// from disk. Returns the deleted layer IDs.
+/// Atomically delete unreachable expired `fs_layers` rows (DB-first inside one
+/// write tx) and remove their `seq_dir` trees from disk after commit.
 pub fn gc_expired_layer_dirs(
     now_ts: i64,
     ttl_seconds: i64,
@@ -47,25 +87,26 @@ pub fn gc_expired_layer_dirs(
     ids
 }
 
-/// Delete unreferenced `g<N>` directories and their `workspace_bases` rows.
-/// Returns the deleted base IDs (`<repo_id>-g<N>`).
+/// DB-first GC for unreferenced bases:
+/// 1. Atomically marks unreferenced ready bases as `state = 'deleting'` in SQLite.
+/// 2. Removes each claimed base directory from disk.
+/// 3. Deletes the base row and its retired sessions from SQLite.
 pub fn gc_all_unreferenced_bases(
-    store_root: str,
-    repo_id: str,
+    _store_root: str,
+    _repo_id: str,
 ) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
-    let active = active_base_ids()?
-    let removed_gens = gc_unreferenced_bases(store_root, repo_id.clone(), active.view_of())?
+    let claimed = claim_unreferenced_bases()?
     let removed_ids: Vec<str> = []
-    for gen in removed_gens {
-        let base_id = "${repo_id}-${gen}"
-        delete_base(base_id.clone())?
-        removed_ids.push(base_id)
+    for base in claimed {
+        remove_overlay_dir(base.base_path.clone())?
+        finalize_deleted_base(base.id.clone())?
+        removed_ids.push(base.id.clone())
     }
     removed_ids
 }
 
 /// Execute `run_tracked_rw`, automatically calling `squash_session_head` first
-/// whenever `session_id`'s stack depth has reached `config.max_stack`.
+/// whenever `session_id` reaches either `config.max_stack` OR `config.max_arg_bytes`.
 pub fn run_tracked_rw_auto_squash(
     store_root: str,
     config: RunnerConfig,
@@ -78,7 +119,8 @@ pub fn run_tracked_rw_auto_squash(
     created_at: i64,
 ) -> Option<Layer> needs { sql.Db, OverlayRunner, std.sys.Fs, std.sys.Process, std.sys.Clock, XattrBridge } fails { Error } {
     let stack = resolve_stack(session_id.clone())?
-    if stack.len() >= config.max_stack {
+    let need_squash = stack.len() >= config.max_stack || stack_option_bytes(stack.view_of()) >= config.max_arg_bytes
+    if need_squash && stack.len() >= 2u64 {
         let _ = squash_session_head(
             store_root.clone(),
             config,

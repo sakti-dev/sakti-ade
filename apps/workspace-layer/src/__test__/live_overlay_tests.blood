@@ -35,7 +35,7 @@ test "live bwrap overlay supports empty pruning, undo, redo, fork, diff, and bas
         let repo = std.path.join(scratch.clone(), "repo")
         let store = std.path.join(scratch.clone(), "store")
         std.sys.Fs.make_dir_all(repo.clone())?
-        sh_ok("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo hello > a.txt && mkdir -p dir && echo inside > dir/f.txt && git add . && git commit -qm init")?
+        sh_ok("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo hello > a.txt && mkdir -p dir && echo inside > dir/f.txt && git add . && git commit -qm init && echo DIRTY_SECRET > a.txt && echo UNTRACKED_JUNK > dirty.tmp && git config sakti.secret supersecret")?
 
         let cfg = RunnerConfig { unshare_net: true }
         provide { sql.sqlite.Memory, BwrapRunner(cfg) } {
@@ -43,6 +43,12 @@ test "live bwrap overlay supports empty pruning, undo, redo, fork, diff, and bas
             let base = create_base(store.clone(), "r1", 1u64, repo.clone(), "HEAD", 1i64)?
             assert base.id == "r1-g1"
             let _ = create_base(store.clone(), "r1", 2u64, repo.clone(), "HEAD", 2i64)?
+
+            // Clean git archive base must exclude dirty edits, untracked junk, and .git/config secrets.
+            assert std.sys.Fs.read_text(std.path.join(base.base_path.clone(), "a.txt"))?.trim() == "hello"
+            assert !(std.sys.Fs.exists(std.path.join(base.base_path.clone(), "dirty.tmp"))?)
+            let cfg_text = std.sys.Fs.read_text(std.path.join(base.base_path.clone(), ".git/config"))?
+            assert !cfg_text.contains("supersecret")
 
             let _ = create_session("s1", "r1-g1", 3i64)?
 
@@ -89,6 +95,14 @@ test "live bwrap overlay supports empty pruning, undo, redo, fork, diff, and bas
             let s1_t2 = resolve_stack("s1")?
             let check_t2 = OverlayRunner.exec_ro(s1_t2.view_of(), "echo \"a=$(cat a.txt) b=$(cat b.txt) d=$(cat dir_moved/f.txt)\"")?
             assert check_t2.stdout.trim() == "a=back b=v2 d=inside"
+
+            // Unified ResultDiff includes both tracked edits and untracked files, excluding target/junk.
+            let rdiff = capture_result_diff("s1", .None)?
+            assert rdiff.paths.contains("a.txt")
+            assert rdiff.paths.contains("b.txt")
+            assert !rdiff.paths.contains("target/junk")
+            assert rdiff.patch.contains("back")
+            assert rdiff.patch.contains("v2")
 
             // Export patch sees tracked diff + untracked b.txt/dir_moved, excludes target/junk.
             let patch = export_patch("s1", .None)?

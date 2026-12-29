@@ -1,10 +1,25 @@
 namespace workspace_layer
 
-// Core domain types and errors for stacked workspace layers.
+// Core domain types, state enums, and errors for stacked workspace layers.
 
 pub const DEFAULT_MOUNT_PATH: str = "/workspace"
 pub const DEFAULT_BWRAP_MAX_STACK: u64 = 15u64
 pub const DEFAULT_BWRAP_MAX_ARG_BYTES: u64 = 3800u64
+
+@derive(Eq, Show)
+pub enum SessionState {
+    Active,
+    Completed,
+    Failed,
+    Retired,
+}
+
+@derive(Eq, Show)
+pub enum BaseState {
+    Warming,
+    Ready,
+    Deleting,
+}
 
 @derive(Eq, Show)
 pub enum Error {
@@ -13,6 +28,9 @@ pub enum Error {
     MountOptionsTooLarge { bytes: u64, max_bytes: u64 },
     NotFound { id: str },
     SessionMismatch { layer_id: str, session_id: str },
+    Conflict { detail: str },
+    BaseBusy { id: str },
+    InvalidTransition { detail: str },
     ProcessFailed { exit_code: i32, stderr: str },
     Io { detail: str },
     Db { detail: str },
@@ -24,6 +42,7 @@ pub struct WorkspaceBase {
     pub repo_path: str,
     pub base_path: str,
     pub git_commit: str,
+    pub state: BaseState = .Ready,
     pub created_at: i64,
 }
 
@@ -33,6 +52,7 @@ pub struct Session {
     pub base_id: str,
     pub active_head: Option<str>,
     pub next_seq: i64,
+    pub state: SessionState = .Active,
     pub created_at: i64,
 }
 
@@ -49,6 +69,15 @@ pub struct Layer {
     pub file_count: i64,
     pub bytes_used: i64,
     pub created_at: i64,
+    pub logical_parent_id: Option<str> = .None,
+    pub squashed_from_head: Option<str> = .None,
+}
+
+/// Unified tracked + untracked + deleted patch matching `missions/integration/git.blood`.
+@derive(Eq, Show)
+pub struct ResultDiff {
+    pub paths: Vec<str>,
+    pub patch: str,
 }
 
 @derive(Eq, Show)
@@ -68,4 +97,38 @@ pub struct RunResult {
     pub stderr: str,
     pub elapsed_ms: u64,
     pub upper_pruned: bool,
+}
+
+pub fn session_state_label(state: SessionState) -> str {
+    match state {
+        .Active => "active",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Retired => "retired",
+    }
+}
+
+pub fn session_state_from_label(label: str) -> SessionState {
+    match label {
+        "completed" => .Completed,
+        "failed" => .Failed,
+        "retired" => .Retired,
+        _ => .Active,
+    }
+}
+
+pub fn base_state_label(state: BaseState) -> str {
+    match state {
+        .Warming => "warming",
+        .Ready => "ready",
+        .Deleting => "deleting",
+    }
+}
+
+pub fn base_state_from_label(label: str) -> BaseState {
+    match label {
+        "warming" => .Warming,
+        "deleting" => .Deleting,
+        _ => .Ready,
+    }
 }

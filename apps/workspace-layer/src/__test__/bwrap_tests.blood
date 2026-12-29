@@ -31,6 +31,14 @@ test "bwrap arg builders enforce path rules, reverse overlay order, and stack li
 
     let too_deep = try bwrap_ro_args(cfg, ["/l3", "/l2", "/l1"], "ls")
     assert too_deep is .Err(_)
+
+    // Pure append_bwrap_overlay_args helper composes cleanly into an existing arg list.
+    let composed: Vec<str> = ["--unshare-all"]
+    append_bwrap_overlay_args(cfg, ["/u0", "/base"], "/u1", "/w1", false, mut composed)?
+    assert composed[0] == "--unshare-all"
+    assert composed[1] == "--dir"
+    assert composed.contains("--overlay")
+    assert stack_option_bytes(["/u0", "/base"]) == 10u64
 }
 
 test "prune_empty_upper removes empty seq dirs and keeps non-empty ones" {

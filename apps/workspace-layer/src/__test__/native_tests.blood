@@ -70,7 +70,10 @@ test "AutoRunner supports tracked rw, whiteout, empty pruning, undo, and redo" {
         let repo = std.path.join(scratch.clone(), "repo")
         let store = std.path.join(scratch.clone(), "store")
         std.sys.Fs.make_dir_all(repo.clone())?
-        std.sys.write_text(std.path.join(repo.clone(), "a.txt"), "base\n")?
+        let init_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut init_cmd, "-euc")
+        std.sys.arg(mut init_cmd, "cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo base > a.txt && git add . && git commit -qm init")
+        let _ = std.sys.Process.run(init_cmd)?
 
         let cfg = RunnerConfig { max_stack: DEFAULT_NATIVE_MAX_STACK, unshare_net: true }
         provide { sql.sqlite.Memory, AutoRunner(cfg) } {

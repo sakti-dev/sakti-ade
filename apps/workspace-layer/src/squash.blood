@@ -347,6 +347,7 @@ pub fn squash_session_head(
     remove_overlay_dir(paths.work_dir)?
     let stats = measure_dir(paths.upper_dir.clone())?
 
+    let prev_head = session.active_head.clone()
     let layer = Layer {
         id: new_layer_id.clone(),
         session_id: session_id.clone(),
@@ -359,19 +360,31 @@ pub fn squash_session_head(
         file_count: stats.file_count,
         bytes_used: stats.bytes_used,
         created_at: created_at,
+        logical_parent_id: prev_head.clone(),
+        squashed_from_head: prev_head.clone(),
     }
-    record_layer(Layer {
-        id: new_layer_id.clone(),
-        session_id: session_id.clone(),
-        parent_id: .None,
-        turn_id: turn_id.clone(),
-        tool_call_id: .None,
-        tool_name: "squash",
-        seq: seq,
-        upper_path: paths.upper_dir,
-        file_count: stats.file_count,
-        bytes_used: stats.bytes_used,
-        created_at: created_at,
-    })?
+    record_layer_if_head(
+        prev_head.clone(),
+        Layer {
+            id: new_layer_id.clone(),
+            session_id: session_id.clone(),
+            parent_id: .None,
+            turn_id: turn_id.clone(),
+            tool_call_id: .None,
+            tool_name: "squash",
+            seq: seq,
+            upper_path: paths.upper_dir,
+            file_count: stats.file_count,
+            bytes_used: stats.bytes_used,
+            created_at: created_at,
+            logical_parent_id: prev_head.clone(),
+            squashed_from_head: prev_head,
+        },
+    ) catch {
+        err => {
+            remove_overlay_dir(paths.seq_dir) catch { _ => () }
+            fail err
+        },
+    }
     layer
 }

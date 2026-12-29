@@ -1,7 +1,8 @@
 namespace workspace_layer
 
-// FrozenBase directory layout, persistent-filesystem probing, base creation,
-// and unreferenced generation cleanup.
+// FrozenBase directory layout, persistent-filesystem probing, clean
+// `git archive` base creation (sanitized `.git`, never copying dirty working
+// trees or `.git/config` secrets/hooks), and unreferenced generation cleanup.
 
 @derive(Eq, Show)
 pub struct LayerPaths {
@@ -71,8 +72,25 @@ pub fn require_persistent_fs(path: str) needs { std.sys.Process, std.sys.Clock }
     }
 }
 
-/// Snapshot `source_repo_path` into a new frozen base generation and persist it
-/// in `workspace_bases`. Fails if the target generation directory already exists.
+priv fn run_base_sh(script: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-euc")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "base shell invocation failed" },
+    }
+}
+
+/// Snapshot a clean, committed tree from `source_repo_path` at `git_commit`
+/// into a new frozen base generation with a sanitized standalone `.git/` repo
+/// (no dirty working-tree files, no `.git/config` remote tokens, no hooks).
 pub fn create_base(
     store_root: str,
     repo_id: str,
@@ -99,18 +117,21 @@ pub fn create_base(
     }
     std.sys.Fs.make_dir_all(staging.clone()) catch { _ => fail .Io { detail: "make staging base failed" } }
 
-    let cp_cmd = std.sys.command("cp")
-    std.sys.arg(mut cp_cmd, "-a")
-    std.sys.arg(mut cp_cmd, "${source_repo_path}/.")
-    std.sys.arg(mut cp_cmd, staging.clone())
-    let _ = std.sys.Process.run(cp_cmd) catch {
-        std.sys.Nonzero { output } => {
+    let src_q = shell_quote(source_repo_path.clone())
+    let dst_q = shell_quote(staging.clone())
+    let ref_q = shell_quote(git_commit.clone())
+    let script = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${src_q} archive --format=tar ${ref_q} | tar -xf - -C ${dst_q}\n"
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} init -q\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} config core.hooksPath /dev/null\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} config core.autocrlf false\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} config user.email sakti@localhost\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} config user.name sakti\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} add -f -A\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${dst_q} commit -q --allow-empty -m 'sakti frozen base'\n")
+    run_base_sh(script) catch {
+        err => {
             remove_overlay_dir(staging) catch { _ => () }
-            fail .Io { detail: "copy frozen base failed: ${output.stderr}" }
-        },
-        std.sys.IoError { .. } => {
-            remove_overlay_dir(staging) catch { _ => () }
-            fail .Io { detail: "cp invocation failed" }
+            fail err
         },
     }
 
@@ -122,6 +143,7 @@ pub fn create_base(
         repo_path: source_repo_path.clone(),
         base_path: target.clone(),
         git_commit: git_commit.clone(),
+        state: .Ready,
         created_at: created_at,
     }
     insert_base(WorkspaceBase {
@@ -129,6 +151,7 @@ pub fn create_base(
         repo_path: source_repo_path.clone(),
         base_path: target,
         git_commit: git_commit.clone(),
+        state: .Ready,
         created_at: created_at,
     })?
     base
