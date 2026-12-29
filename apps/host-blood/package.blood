@@ -10,5 +10,6 @@ Package {
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "workspace_layer", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
     ]
 }

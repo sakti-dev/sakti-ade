@@ -1,0 +1,106 @@
+namespace host_blood.projects
+
+// Host-side runtime owner for `workspace_layer`.
+//
+// Uses `<DataRoot>/workspaces` (`~/.sakti/workspaces` in production, or
+// `$SAKTI_WORKSPACES_DIR` when overridden) with a dedicated sidecar SQLite DB
+// (`layers.db`) and store lock (`.lock`) so parallel Hosts and tests never
+// collide, and so `workspace_layer` tables stay separate from the Rust/Reylo
+// Host database.
+
+pub const WORKSPACES_DIR_ENV: str = "SAKTI_WORKSPACES_DIR"
+pub const WORKSPACES_SUBDIR: str = "workspaces"
+pub const LAYERS_DB_FILENAME: str = "layers.db"
+pub const LAYERS_LOCK_FILENAME: str = ".lock"
+
+@derive(Eq, Show)
+pub struct LayerRuntime {
+    pub store_root: str,
+    pub db_path: str,
+    pub lock_path: str,
+}
+
+@derive(Eq, Show)
+pub struct LayerStartupReport {
+    pub runtime: LayerRuntime,
+    pub recovered_orphans: Vec<str>,
+}
+
+/// Resolve the workspace store root: `$SAKTI_WORKSPACES_DIR` when non-empty,
+/// otherwise `<data_root>/workspaces` (`~/.sakti/workspaces` in prod).
+pub fn resolve_workspaces_root(data_root: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(WORKSPACES_DIR_ENV) {
+        .Some(raw) if !raw.trim().is_empty() => raw.trim(),
+        _ => std.path.join(data_root, WORKSPACES_SUBDIR),
+    }
+}
+
+pub fn layer_runtime_for_root(store_root: str) -> LayerRuntime {
+    LayerRuntime {
+        store_root: store_root.clone(),
+        db_path: std.path.join(store_root.clone(), LAYERS_DB_FILENAME),
+        lock_path: std.path.join(store_root, LAYERS_LOCK_FILENAME),
+    }
+}
+
+/// Prepare `<DataRoot>/workspaces`, validate persistent disk storage, apply
+/// the sidecar `layers.db` schema, and run `recover_all_orphans` ONCE under
+/// `<store_root>/.lock`.
+///
+/// NOTE: Never calls `workspace_layer.migrate_schema()` against the Rust/Reylo
+/// Host database (`sakti.db`).
+pub fn startup_layer_runtime(
+    data_root: str,
+) -> LayerStartupReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { workspace_layer.Error, sql.Error } {
+    let store_root = resolve_workspaces_root(data_root)
+    std.sys.Fs.make_dir_all(store_root.clone()) catch {
+        _ => fail workspace_layer.Error.Io { detail: "make workspaces root failed" },
+    }
+    workspace_layer.require_persistent_fs(store_root.clone())?
+
+    let runtime = layer_runtime_for_root(store_root.clone())
+    let lock = std.sys.Fs.lock_path(runtime.lock_path.clone(), .Exclusive) catch {
+        _ => fail workspace_layer.Error.Io { detail: "lock workspaces root failed" },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let recovered = provide { sql.sqlite.Open(runtime.db_path.clone(), host_blood.db.db_open_options()) } {
+        workspace_layer.migrate_schema()?
+        workspace_layer.recover_all_orphans(store_root)?
+    }
+
+    LayerStartupReport {
+        runtime: runtime,
+        recovered_orphans: recovered,
+    }
+}
+
+/// Return all persisted sessions from the sidecar `layers.db` (read-only helper).
+pub fn list_layer_sessions(
+    runtime: LayerRuntime,
+) -> Vec<workspace_layer.Session> needs { std.sys.Fs, std.sys.Clock } fails { workspace_layer.Error, sql.Error } {
+    provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+        workspace_layer.enable_foreign_keys()?
+        workspace_layer.all_sessions()?
+    }
+}
+
+/// Run post-worker-join maintenance GC under `<store_root>/.lock`.
+/// Safe to invoke only when no Workers are actively executing inside this store.
+pub fn run_idle_layer_gc(
+    runtime: LayerRuntime,
+    now_ts: i64,
+    ttl_seconds: i64,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { workspace_layer.Error, sql.Error } {
+    let lock = std.sys.Fs.lock_path(runtime.lock_path.clone(), .Exclusive) catch {
+        _ => fail workspace_layer.Error.Io { detail: "lock workspaces root for gc failed" },
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+        workspace_layer.enable_foreign_keys()?
+        let expired = workspace_layer.gc_expired_layer_dirs(now_ts, ttl_seconds)?
+        let bases = workspace_layer.gc_all_unreferenced_bases(runtime.store_root, "")?
+        (expired, bases)
+    }
+}

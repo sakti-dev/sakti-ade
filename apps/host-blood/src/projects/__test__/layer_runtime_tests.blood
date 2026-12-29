@@ -1,0 +1,39 @@
+namespace host_blood.projects
+
+test "resolve_workspaces_root prefers env override and defaults to DataRoot/workspaces" {
+    provide { std.sys.Env.Test } {
+        assert resolve_workspaces_root("/home/u/.sakti") == "/home/u/.sakti/workspaces"
+        std.sys.Env.TestControl.set(WORKSPACES_DIR_ENV, "/mnt/fast/ws")
+        assert resolve_workspaces_root("/home/u/.sakti") == "/mnt/fast/ws"
+        std.sys.Env.TestControl.set(WORKSPACES_DIR_ENV, "   ")
+        assert resolve_workspaces_root("/home/u/.sakti") == "/home/u/.sakti/workspaces"
+    }
+}
+
+test "startup_layer_runtime creates sidecar layers.db, isolates DataRoots, and sweeps crash orphans" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let root_a = std.path.join(home.clone(), ".sk-hr-a-${std.perf.now_ns()}")
+        let root_b = std.path.join(home, ".sk-hr-b-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(root_a.clone()) catch { _ => () }
+        defer workspace_layer.remove_overlay_dir(root_b.clone()) catch { _ => () }
+
+        // Plant a ghost session orphan under root_a before startup.
+        let ghost = std.path.join(std.path.join(root_a.clone(), "workspaces/ov"), "ghost")
+        std.sys.Fs.make_dir_all(ghost.clone())?
+
+        let report_a = startup_layer_runtime(root_a.clone())?
+        let report_b = startup_layer_runtime(root_b.clone())?
+
+        assert report_a.runtime.db_path != report_b.runtime.db_path
+        assert std.sys.Fs.exists(report_a.runtime.db_path.clone())?
+        assert std.sys.Fs.exists(report_b.runtime.db_path.clone())?
+        assert report_a.recovered_orphans.contains("ov/ghost")
+        assert !(std.sys.Fs.exists(ghost)?)
+        assert report_b.recovered_orphans.is_empty()
+
+        // Sidecar DB schema is ready immediately with zero rows.
+        let sessions = list_layer_sessions(report_a.runtime)?
+        assert sessions.is_empty()
+    }
+}
