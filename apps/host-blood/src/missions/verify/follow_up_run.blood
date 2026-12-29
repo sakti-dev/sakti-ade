@@ -25,6 +25,49 @@ priv struct PriorVerificationCheck {
 
 priv enum FollowUpPreparationError { Stale, CheckUnavailable, EvidenceIncomplete }
 
+priv layer VcFollowUpObserver(path: str, run: VerifyFollowUpRun): host_blood.agents.runtime.AgentObserver needs {
+    std.sys.Fs, std.sys.Clock, host_blood.toolkits.codemode.Cancellation,
+} {
+    fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP && vc_follow_up_stopped(run) {
+            return .StopCancelled
+        }
+        .Continue
+    }
+
+    fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
+        host_blood.conversations.record_raw_update(
+            path, run.run.clone(), "text_delta", "agent_message_chunk",
+            "{\"text\":${std.json.encode(text.clone())}}",
+        )
+        let saved = vc_append_follow_up(path, run, text) catch {
+            _ => return .StopFailed { code: "store_unavailable".clone() },
+        }
+        if !saved { return .StopStale }
+        .Continue
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str, _frame: str, _reply_frame: str, _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str, _final_text: str, _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        host_blood.conversations.close_raw_trace(
+            path, run.run.clone(), true, "Provider turn completed",
+        )
+        if vc_follow_up_stopped(run) { return .StopCancelled }
+        .Continue
+    }
+}
+
 /// Drive a queued legacy Vibe follow-up under its frozen reviewer. Native
 /// continuation owns attempts that carry an adapter checkpoint.
 pub fn drive_verify_follow_up(path: str) -> i32 needs {
@@ -60,56 +103,42 @@ pub fn drive_verify_follow_up(path: str) -> i32 needs {
             path, run.run.clone(), "verify_follow_up", host_blood.harnesses.providers.vibe.prompt_blocks(request.clone()),
         )
     }
-    let raw_completed = false
-    defer {
-        if !raw_completed {
-            host_blood.conversations.close_raw_trace(
-                path, run.run.clone(), false, "Provider turn interrupted",
-            )
-        }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: .Verify,
+        request: request.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: .TotalMs(30_000u64),
+            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large".clone() }),
+            codemode_policy: .Fail { code: "invalid_response".clone() },
+            tool_call_policy: .Fail { code: "invalid_response".clone() },
+            poll_wait_ms: 100u64,
+        },
+        existing_run_id: .Some(runtime.clone()),
+        close_on_exit: false,
     }
-    let start = std.sys.Clock.now()
+    let outcome = provide { VcFollowUpObserver(path.clone(), run.clone()) } {
+        host_blood.agents.runtime.run_agent_tool_free(spec)
+    }
+    if !(outcome is .Completed { .. }) {
+        host_blood.conversations.close_raw_trace(
+            path, run.run.clone(), false, "Provider turn interrupted",
+        )
+    }
     let reply = ""
-    loop {
-        if vc_follow_up_stopped(run) {
-            return vc_retire_follow_up(path, run.run, "running", "interrupted", "host_interrupted", true)
-        }
-        if std.sys.Clock.now() - start >= 30_000_000_000u64 {
-            return vc_retire_follow_up(path, run.run, "running", "failed", "harness_timeout", true)
-        }
-        let frame = host_blood.agents.Adapter.next(runtime, 100u64) catch {
-            _ => return vc_retire_follow_up(path, run.run, "running", "failed", "harness_failed", true),
-        }
-        match frame {
-            .Pending => (),
-            .TextDelta(delta) => {
-                if delta.len() > 32768u64 - reply.len() {
-                    return vc_retire_follow_up(path, run.run, "running", "failed", "reply_too_large", true)
-                }
-                host_blood.conversations.record_raw_update(
-                    path, run.run.clone(), "text_delta", "agent_message_chunk",
-                    "{\"text\":${std.json.encode(delta.clone())}}",
-                )
-                let saved = vc_append_follow_up(path, run, delta) catch {
-                    _ => return vc_retire_follow_up(path, run.run, "running", "interrupted", "store_unavailable", true),
-                }
-                if !saved {
-                    return vc_retire_follow_up(path, run.run, "running", "interrupted", "stale_state", true)
-                }
-                reply.push(delta)
-            },
-            .Completed => {
-                raw_completed = true
-                host_blood.conversations.close_raw_trace(
-                    path, run.run.clone(), true, "Provider turn completed",
-                )
-                break
-            },
-            _ => return vc_retire_follow_up(path, run.run, "running", "failed", "invalid_response", true),
-        }
-    }
-    if vc_follow_up_stopped(run) {
-        return vc_retire_follow_up(path, run.run, "running", "interrupted", "host_interrupted", true)
+    match outcome {
+        .Completed { text, .. } => { reply = text },
+        .Cancelled { .. } => return vc_retire_follow_up(path, run.run, "running", "interrupted", "host_interrupted", true),
+        .Stale { .. } => return vc_retire_follow_up(path, run.run, "running", "interrupted", "stale_state", true),
+        .TimedOut { .. } => return vc_retire_follow_up(path, run.run, "running", "failed", "harness_timeout", true),
+        .Unavailable { .. } => return vc_retire_follow_up(path, run.run, "running", "failed", "harness_failed", true),
+        .Failed { code, .. } => {
+            let retire_code = match code {
+                "harness_unavailable" | "harness_auth_required" | "harness_timeout" => "harness_failed".clone(),
+                _ => code.clone(),
+            }
+            let retire_state = if retire_code == "store_unavailable" { "interrupted" } else { "failed" }
+            return vc_retire_follow_up(path, run.run, "running", retire_state, retire_code, true)
+        },
     }
     let verdict = vc_combined_follow_up(run, reply)
     let .Some(verdict) = verdict else {

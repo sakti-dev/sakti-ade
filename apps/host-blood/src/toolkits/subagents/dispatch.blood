@@ -907,6 +907,86 @@ priv fn child_stopped(
     }
 }
 
+/// Raw trace capture, cancellation and empty-reply validation for one Explore
+/// child turn, preserving the pre-runtime `context_capture.blood` call sites.
+priv layer ExploreObserver(
+    path: str,
+    attempt_id: str,
+    tracing: bool,
+    parent: Parent,
+    parent_stamp: str,
+    background: bool,
+    child_id: str,
+    raw_completed: view std.sync.Shared<std.sync.Mutex<bool>>,
+): host_blood.agents.runtime.AgentObserver needs {
+    SubagentHost, std.sys.Fs, std.sys.Clock,
+} {
+    fn check_continue(_request_id: str, _checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if child_stopped(
+            parent_copy(parent),
+            parent_stamp.clone(),
+            background,
+            child_id.clone(),
+            attempt_id.clone(),
+        ) { return .StopCancelled }
+        .Continue
+    }
+
+    fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), attempt_id.clone(), "text_delta", "agent_message_chunk",
+                "{\"text\":${std.json.encode(text.clone())}}",
+            )
+        }
+        .Continue
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str,
+        frame: str,
+        reply_frame: str,
+        _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), attempt_id.clone(), "provider_call", "session/request", frame.clone(),
+            )
+            if !reply_frame.is_empty() {
+                host_blood.conversations.record_raw_reply(
+                    path.clone(), attempt_id.clone(), .None, "session/response", reply_frame.clone(),
+                )
+            }
+        }
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str,
+        final_text: str,
+        _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        let empty = final_text.trim().is_empty()
+        if tracing {
+            std.sync.Shared.with_mutex(raw_completed) { mut state =>
+                state = true
+            }
+            host_blood.conversations.close_raw_trace(
+                path.clone(),
+                attempt_id.clone(),
+                !empty,
+                if empty { "Provider turn failed" } else { "Provider turn completed" },
+            )
+        }
+        if empty { return .StopFailed { code: "empty_reply".clone() } }
+        .Continue
+    }
+}
+
 enum TurnStatus {
     Completed { reply: str, truncated: bool },
     Failed,
@@ -948,107 +1028,64 @@ priv fn run_turn(
         path, "subagent", host_blood.conversations.prepare_acp_input(request.clone()),
     )
     let tracing = host_blood.conversations.open_raw_trace(
-        path, attempt_id.clone(), request.effective_selection.configuration.agent_id.clone(),
+        path.clone(), attempt_id.clone(), request.effective_selection.configuration.agent_id.clone(),
     )
-    let raw_completed = false
+    let raw_completed = std.sync.Shared.new_mutex(false)
     defer {
-        if tracing && !raw_completed {
+        let done = std.sync.Shared.with_mutex(raw_completed) { state => state }
+        if tracing && !done {
             host_blood.conversations.close_raw_trace(
-                path, attempt_id.clone(), false, "Provider turn interrupted",
+                path.clone(), attempt_id.clone(), false, "Provider turn interrupted",
             )
         }
+        std.sync.Shared.release_mutex(move raw_completed)
     }
     if tracing {
         host_blood.conversations.record_raw_prompt(
-            path, attempt_id.clone(), "subagent", host_blood.harnesses.providers.vibe.prompt_blocks(request),
+            path.clone(), attempt_id.clone(), "subagent", host_blood.harnesses.providers.vibe.prompt_blocks(request.clone()),
         )
     }
-    let ledger = host_blood.agents.empty_ledger()
-    let start = std.sys.Clock.now()
-    let reply = ""
-    let written = 0u64
-    let truncated = false
-    loop {
-        if child_stopped(
-            prepared.parent,
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: .Explore,
+        request: request.clone(),
+        grant: .Some(turn_grant(
+            prepared.grant.clone(),
+            child_id.clone(),
+            attempt_id.clone(),
+            CHILD_TURN_BUDGET_NS / 1_000_000u64,
+        )),
+        binding: attempt_id.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: .TotalMs(CHILD_TURN_BUDGET_NS / 1_000_000u64),
+            reply_limit: .Some(.TruncateChars(MAX_REPLY_CHARS)),
+            codemode_policy: .Fail { code: "unexpected_codemode".clone() },
+            poll_wait_ms: READ_WAIT_MS,
+        },
+        existing_run_id: .Some(run_id.clone()),
+        close_on_exit: false,
+        record_trace: false,
+    }
+    let outcome = provide {
+        ExploreObserver(
+            path.clone(),
+            attempt_id.clone(),
+            tracing,
+            parent_copy(prepared.parent),
             prepared.parent_stamp.clone(),
             prepared.background,
             child_id.clone(),
-            attempt_id.clone(),
-        ) { return .Interrupted }
-        let elapsed = std.sys.Clock.now() - start
-        if elapsed >= CHILD_TURN_BUDGET_NS { return .Failed }
-        let update = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) catch { _ => return .Failed }
-        match update {
-            .Pending => (),
-            .Completed => {
-                if tracing {
-                    raw_completed = true
-                    host_blood.conversations.close_raw_trace(
-                        path, attempt_id.clone(), !reply.trim().is_empty(),
-                        if reply.trim().is_empty() { "Provider turn failed" } else { "Provider turn completed" },
-                    )
-                }
-                if reply.trim().is_empty() { return .Failed }
-                return .Completed { reply: reply, truncated: truncated }
-            },
-            .TextDelta(delta) => {
-                if tracing {
-                    host_blood.conversations.record_raw_update(
-                        path, attempt_id.clone(), "text_delta", "agent_message_chunk",
-                        "{\"text\":${std.json.encode(delta.clone())}}",
-                    )
-                }
-                for ch in delta.chars() {
-                    if written >= MAX_REPLY_CHARS {
-                        truncated = true
-                        break
-                    }
-                    std.text.push_scalar(mut reply, ch)
-                    written += 1u64
-                }
-            },
-            .CodeMode(_) => return .Failed,
-            .ProviderCall { session_id, frame } => {
-                if tracing {
-                    host_blood.conversations.record_raw_update(
-                        path, attempt_id.clone(), "provider_call", "session/request", frame.clone(),
-                    )
-                }
-                let elapsed = std.sys.Clock.now() - start
-                if elapsed >= CHILD_TURN_BUDGET_NS { return .Failed }
-                let remaining_ms = (CHILD_TURN_BUDGET_NS - elapsed) / 1_000_000u64
-                let grant = turn_grant(
-                    prepared.grant.clone(),
-                    child_id.clone(),
-                    attempt_id.clone(),
-                    remaining_ms,
-                )
-                let transport = host_blood.agents.TurnTransport {
-                    session_id: session_id,
-                    binding: attempt_id.clone(),
-                    version: host_blood.agents.TRANSPORT_VERSION,
-                    list_method: host_blood.agents.LIST_METHOD,
-                    call_method: host_blood.agents.CALL_METHOD,
-                }
-                let answered = host_blood.agents.answer(
-                    transport,
-                    grant,
-                    move ledger,
-                    frame,
-                    std.sys.Clock.now() / 1_000_000u64,
-                )
-                ledger = answered.ledger
-                if !answered.frame.is_empty() {
-                    if tracing {
-                        host_blood.conversations.record_raw_reply(
-                            path, attempt_id.clone(), .None, "session/response", answered.frame.clone(),
-                        )
-                    }
-                    host_blood.agents.AcpReply.reply(run_id, answered.frame) catch { _ => return .Failed }
-                }
-            },
-        }
+            raw_completed,
+        )
+    } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { text, truncated, .. } => .Completed { reply: text, truncated: truncated },
+        .Cancelled { .. } => .Interrupted,
+        .Stale { .. } => .Interrupted,
+        .Unavailable { .. } => .Failed,
+        .TimedOut { .. } => .Failed,
+        .Failed { .. } => .Failed,
     }
 }
 

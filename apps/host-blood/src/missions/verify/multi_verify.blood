@@ -614,26 +614,31 @@ priv fn mv_review_turn(
     }
     record_review_input(input.db_path, input.review_id, request)
     let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
-    defer { host_blood.agents.Adapter.close(run_id) ?? () }
-    let reply: str = ""
-    let start = std.sys.Clock.now()
-    loop {
-        if std.sys.Clock.now() - start >= REVIEW_BUDGET_NS {
-            return .Blocked { code: "harness_timeout" }
-        }
-        let update = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Blocked { code: "harness_failed" }
-        match update {
-            .Pending => (),
-            .Completed => return judge(reply),
-            .TextDelta(delta) => {
-                if delta.len() > REPLY_LIMIT - reply.len() {
-                    return .Blocked { code: "reply_too_large" }
-                }
-                reply.push(delta)
-            },
-            .CodeMode(_) => return .Blocked { code: "tool_not_permitted" },
-            .ProviderCall { .. } => return .Blocked { code: "tool_not_permitted" },
-        }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: host_blood.agents.runtime.AgentRole.Verify,
+        request: request.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(REVIEW_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: false,
+            max_frames: .None,
+            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "tool_not_permitted" },
+            tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Fail { code: "tool_not_permitted" },
+            poll_wait_ms: READ_WAIT_MS,
+        },
+        existing_run_id: .Some(run_id),
+        close_on_exit: true,
+    }
+    let outcome = provide { host_blood.agents.runtime.NoopAgentObserver } {
+        host_blood.agents.runtime.run_agent_tool_free(spec)
+    }
+    match outcome {
+        .Completed { text, .. } => judge(text),
+        .TimedOut { .. } => .Blocked { code: "harness_timeout" },
+        .Failed { code, .. } => .Blocked { code: review_failure_code(code) },
+        .Cancelled { .. } => .Blocked { code: "harness_failed" },
+        .Stale { .. } => .Blocked { code: "harness_failed" },
+        .Unavailable { .. } => .Blocked { code: "harness_failed" },
     }
 }
 
@@ -697,48 +702,33 @@ priv fn mv_review_turn_tools(
     }
     record_review_input(input.db_path, input.review_id, request)
     let run_id = host_blood.agents.Adapter.start(request) ?? return .Some("harness_failed")
-    defer { host_blood.agents.Adapter.close(run_id) ?? () }
-    let ledger = host_blood.agents.empty_ledger()
-    let start = std.sys.Clock.now()
-    loop {
-        if std.sys.Clock.now() - start >= REVIEW_BUDGET_NS {
-            return .Some("harness_timeout")
-        }
-        let pulled = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Some("harness_failed")
-        match pulled {
-            .Pending => (),
-            .Completed => return .None,
-            .TextDelta(_) => (),
-            .CodeMode(_) => return .Some("tool_not_permitted"),
-            .ProviderCall { session_id, frame } => {
-                let elapsed = std.sys.Clock.now() - start
-                if elapsed >= REVIEW_BUDGET_NS { return .Some("harness_timeout") }
-                let remaining_ms = (REVIEW_BUDGET_NS - elapsed) / 1_000_000u64
-                grant.timeout_ms = remaining_ms
-                let transport = host_blood.agents.TurnTransport {
-                    session_id: session_id,
-                    binding: scope.attempt_id.clone(),
-                    version: host_blood.agents.TRANSPORT_VERSION,
-                    list_method: host_blood.agents.LIST_METHOD,
-                    call_method: host_blood.agents.CALL_METHOD,
-                }
-                let result = host_blood.agents.answer(
-                    transport,
-                    grant,
-                    move ledger,
-                    frame,
-                    std.sys.Clock.now() / 1_000_000u64,
-                )
-                ledger = result.ledger
-                if !result.frame.is_empty() {
-                    let sent = try host_blood.agents.AcpReply.reply(run_id, result.frame)
-                    match sent {
-                        .Ok(_) => (),
-                        .Err(_) => return .Some("harness_failed"),
-                    }
-                }
-            },
-        }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: host_blood.agents.runtime.AgentRole.Verify,
+        request: request.clone(),
+        grant: .Some(grant),
+        binding: scope.attempt_id.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(REVIEW_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: false,
+            max_frames: .None,
+            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "tool_not_permitted" },
+            tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
+            poll_wait_ms: READ_WAIT_MS,
+        },
+        existing_run_id: .Some(run_id),
+        close_on_exit: true,
+    }
+    let outcome = provide { host_blood.agents.runtime.NoopAgentObserver } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { .. } => .None,
+        .TimedOut { .. } => .Some("harness_timeout"),
+        .Failed { code, .. } => .Some(review_failure_code(code)),
+        .Cancelled { .. } => .Some("harness_failed"),
+        .Stale { .. } => .Some("harness_failed"),
+        .Unavailable { .. } => .Some("harness_failed"),
     }
 }
 
