@@ -66,7 +66,7 @@ priv fn print_rollups(rollups: Vec<host_blood.evals.CaseRollup>) needs { std.sys
 
 priv fn print_usage() needs { std.sys.Stdio } {
     err_line("usage:")
-    err_line("  sakti-eval run --suite <id> [--target <id>] [--case <id>] [--provider <vibe|pi|codex>] [--model <id>] [--thinking <level>] [--judge-provider <vibe|pi|codex>] [--judge-model <id>] [--judge-thinking <level>] [--trials N] [--concurrency N] [--tag <name>] [--no-judge] [--db <path>]")
+    err_line("  sakti-eval run --suite <id> [--target <id>] [--case <id>] [--provider <vibe|pi|codex>] [--model <id>] [--thinking <level>] [--judge-provider <vibe|pi|codex>] [--judge-model <id>] [--judge-thinking <level>] [--trials N] [--tag <name>] [--no-judge] [--db <path>]")
     err_line("  sakti-eval replay --suite <id> --from <run_id_or_tag> [--tiers trace,toolkit,dag,judge] [--tag <name>] [--db <path>]")
     err_line("  sakti-eval diff <run_a> <run_b> [--db <path>]")
     err_line("  sakti-eval inspect <trial_id> [--db <path>]")
@@ -151,13 +151,6 @@ pub fn main() -> u8 {
                         "--trials" => {
                             if next_arg(args.clone(), j) is .Some(v) {
                                 opts.trials = (try std.num.parse_u64(v)).ok().unwrap_or(1u64)
-                                j += 2u64
-                                continue
-                            }
-                        },
-                        "--concurrency" => {
-                            if next_arg(args.clone(), j) is .Some(v) {
-                                opts.concurrency = (try std.num.parse_u64(v)).ok().unwrap_or(1u64)
                                 j += 2u64
                                 continue
                             }

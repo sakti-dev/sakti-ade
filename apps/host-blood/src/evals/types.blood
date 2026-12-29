@@ -308,7 +308,6 @@ pub struct EvalRunOptions {
     pub judge_model: Option<str> = .None,
     pub judge_thinking: Option<str> = .None,
     pub trials: u64 = 1u64,
-    pub concurrency: u64 = 1u64,
     pub tag: Option<str> = .None,
     pub no_judge: bool = false,
 }

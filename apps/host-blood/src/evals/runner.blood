@@ -254,9 +254,6 @@ pub fn run_live_matrix(
     if opts.trials == 0u64 {
         fail .InvalidConfig { message: "trials must be >= 1" }
     }
-    if opts.concurrency == 0u64 {
-        fail .InvalidConfig { message: "concurrency must be >= 1" }
-    }
     let targets = resolve_targets(suite.clone(), opts.clone())?
     let cases = resolve_cases(suite.clone(), opts.clone())?
     let tasks = expand_matrix(targets, cases, opts.trials)
