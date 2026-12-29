@@ -282,6 +282,7 @@ pub fn pump_bound(mut run: Run, wait_ms: u64, bound: bool) -> Step needs { Store
 pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate, bound: bool) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
     match update {
         .Pending => .Pending,
+        .Usage(_) => .Pending,
         .TextDelta(delta) => save_delta(mut run, delta),
         .CodeMode(code) => .CodeMode(code.clone()),
         .ProviderCall { session_id, frame } => if bound {
@@ -289,6 +290,7 @@ pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate, bound: bo
         } else {
             finish_step(run, .Failed, .Some("harness_failed"))
         },
+        .ToolRequest(_) => finish_step(run, .Failed, .Some("harness_failed")),
         .Completed => finish_step(run, .Completed, .None),
     }
 }

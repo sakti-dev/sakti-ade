@@ -182,6 +182,10 @@ priv layer SrAdapter(cell: view std.sync.Shared<std.sync.Mutex<SrTurn>>): host_b
         }
     }
 
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
     fn close(run_id: str) {
         std.sync.Shared.with_mutex(cell) { mut state =>
             state.closed.push(run_id.clone())

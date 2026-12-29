@@ -553,6 +553,125 @@ priv fn refuse(move ledger: Ledger, call_id: str, error: BridgeError) -> Answere
     Answered { ledger: ledger, frame: error_frame(.Some(call_id.clone()), code, message) }
 }
 
+/// Host-safe normalized tool-request handler sharing the exact same `Ledger`,
+/// session fencing, `ForgedScope` checks, and `ProviderCodeMode` dispatch as
+/// [[answer]] across Vibe (ACP), Pi (Unix socket), and Codex (MCP relay).
+pub fn answer_tool_request(
+    t: TurnTransport,
+    grant: host_blood.toolkits.codemode.TurnGrant,
+    move ledger: Ledger,
+    req: ProviderToolRequest,
+    now_ms: u64,
+) -> (Ledger, ProviderToolReply) needs { host_blood.toolkits.codemode.ProviderCodeMode } {
+    ledger.expire(now_ms)
+    let remaining_ms: u64 = ledger.remaining_ms(grant.timeout_ms, now_ms)
+    let session: Option<str> = if t.binding.is_empty() || t.binding.len() > MAX_ID_BYTES {
+        .None
+    } else if authenticated_session_id(t.session_id.clone()) is .Some(id) {
+        let identity: Vec<str> = [t.binding.clone(), id]
+        .Some(std.json.encode(identity))
+    } else {
+        .None
+    }
+    let granted = host_blood.toolkits.codemode.TurnGrant {
+        scope: grant.scope.clone(),
+        tools: grant.tools.clone(),
+        timeout_ms: remaining_ms,
+        shell_allowed: grant.shell_allowed,
+        session_id: session,
+        context_operation_id: grant.context_operation_id.clone(),
+    }
+    if req.session_id.clone() is .Some(sid) {
+        if sid != t.session_id {
+            let (code, message) = refusal(.WrongSession)
+            return (ledger, ProviderToolReply.ProtocolError {
+                request_id: req.request_id.clone(),
+                code: code,
+                message: message,
+                raw_frame: req.raw_frame.clone(),
+            })
+        }
+    }
+    if req.binding.clone() is .Some(b) {
+        if b != t.binding {
+            let (code, message) = refusal(.StaleBinding)
+            return (ledger, ProviderToolReply.ProtocolError {
+                request_id: req.request_id.clone(),
+                code: code,
+                message: message,
+                raw_frame: req.raw_frame.clone(),
+            })
+        }
+    }
+    match req.kind {
+        .ListTools => {
+            let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
+            let description: str = "Run bounded JavaScript against the tools granted for this turn."
+            if !catalog.tools.is_empty() {
+                description = "Run bounded JavaScript against this turn's granted tools."
+            }
+            let payload = "{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}"
+            (ledger, ProviderToolReply.Ok {
+                request_id: req.request_id.clone(),
+                result_json: payload,
+                is_error: false,
+                raw_frame: req.raw_frame.clone(),
+            })
+        },
+        .CallCodeMode { call_id, args_json } => {
+            let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(call_id.clone())},\"method\":${std.json.encode(CALL_METHOD)},\"params\":{\"sessionId\":${std.json.encode(t.session_id.clone())},\"binding\":${std.json.encode(t.binding.clone())},\"name\":${std.json.encode(CODEMODE_NAME)},\"arguments\":${args_json}}}"
+            let answered = answer(t, grant, move ledger, wrapped, now_ms)
+            let decoded = (try std.json.decode<std.json.Value>(answered.frame.clone())).ok()
+            if decoded is .Some(val) {
+                if val.get_view("error") is .Some(err_val) {
+                    let code = match err_val.get_view("code") {
+                        .Some(c) => c.as_i64() ?? ERR_INTERNAL,
+                        .None => ERR_INTERNAL,
+                    }
+                    let msg = match err_val.get_view("message") {
+                        .Some(m) => m.as_str() ?? "Code Mode request refused.",
+                        .None => "Code Mode request refused.",
+                    }
+                    return (answered.ledger, ProviderToolReply.ProtocolError {
+                        request_id: req.request_id.clone(),
+                        code: code,
+                        message: msg,
+                        raw_frame: .Some(answered.frame),
+                    })
+                }
+                if val.get_view("result") is .Some(res_val) {
+                    let is_err = match res_val.get_view("isError") {
+                        .Some(flag) => flag.as_bool() ?? false,
+                        .None => false,
+                    }
+                    let text_out = match res_val.get_view("content") {
+                        .Some(content) => match content.at_view(0u64) {
+                            .Some(item) => match item.get_view("text") {
+                                .Some(t_val) => t_val.as_str() ?? "{}",
+                                .None => "{}",
+                            },
+                            .None => "{}",
+                        },
+                        .None => "{}",
+                    }
+                    return (answered.ledger, ProviderToolReply.Ok {
+                        request_id: req.request_id.clone(),
+                        result_json: text_out,
+                        is_error: is_err,
+                        raw_frame: .Some(answered.frame),
+                    })
+                }
+            }
+            (answered.ledger, ProviderToolReply.ProtocolError {
+                request_id: req.request_id.clone(),
+                code: ERR_INTERNAL,
+                message: "Malformed internal bridge reply.",
+                raw_frame: .Some(answered.frame),
+            })
+        },
+    }
+}
+
 /// The default contract implementation: the grant's catalog and a script built
 /// from the grant's own scope, tools and timeout. The provider contributes only
 /// `code` and its correlation ID, so there is no argument that could change what

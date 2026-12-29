@@ -229,6 +229,10 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): host_blood.agents.Ad
         if !sent { fail .Failed }
     }
 
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {
         state.with { mut st =>
             close_run_by_id(mut st, run_id)

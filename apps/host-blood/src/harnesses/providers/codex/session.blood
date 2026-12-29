@@ -979,6 +979,10 @@ pub layer Codex(
         fail .Failed
     }
 
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {
         state.with { mut st =>
             codex_adapter_close(mut st, run_id)
@@ -1021,6 +1025,10 @@ pub layer Codex.WithProgram(
     }
 
     fn reply(_run_id: str, _frame: str) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
         fail .Failed
     }
 

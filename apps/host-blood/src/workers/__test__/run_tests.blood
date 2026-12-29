@@ -189,6 +189,9 @@ priv layer IgnoredReply: host_blood.agents.AcpReply {
     fn reply(_run_id: str, _frame: str) fails { host_blood.agents.AdapterError } {
         ()
     }
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        ()
+    }
 }
 
 /// The Worker turn never runs a Code Mode script in these fakes.

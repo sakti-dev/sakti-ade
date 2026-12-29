@@ -124,6 +124,10 @@ pub layer ManagedProviders(
         }
     }
 
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {
         if run_id.starts_with("pi-run-") {
             pi_state.with { mut st =>

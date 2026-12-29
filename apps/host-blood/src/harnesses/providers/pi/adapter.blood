@@ -532,6 +532,10 @@ pub layer Pi(root: str, cwd: str): host_blood.agents.Adapter, host_blood.agents.
         fail .Failed
     }
 
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {
         state.with { mut st =>
             pi_adapter_close(mut st, run_id)
@@ -572,6 +576,10 @@ pub layer Pi.WithProgram(executable: str, root: str, cwd: str): host_blood.agent
     }
 
     fn reply(_run_id: str, _frame: str) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
         fail .Failed
     }
 

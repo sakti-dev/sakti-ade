@@ -347,7 +347,9 @@ pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate) -> Step n
     match update {
         .Pending => .Pending,
         .CodeMode(_) => .Pending,
+        .Usage(_) => .Pending,
         .ProviderCall { .. } => finish_step(run, Terminal.Failed { code: .HarnessFailed, project_id: .None }),
+        .ToolRequest(_) => finish_step(run, Terminal.Failed { code: .HarnessFailed, project_id: .None }),
         .TextDelta(delta) => save_delta(mut run, delta),
         .Completed => finish_step(run, Terminal.Completed),
     }

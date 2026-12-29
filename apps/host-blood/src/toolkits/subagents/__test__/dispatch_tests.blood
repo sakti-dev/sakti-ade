@@ -340,6 +340,9 @@ priv layer DtAcp(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood
             state.replies.push(frame.clone())
         }
     }
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
 }
 
 priv layer DtProvider(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood.toolkits.codemode.ProviderCodeMode {

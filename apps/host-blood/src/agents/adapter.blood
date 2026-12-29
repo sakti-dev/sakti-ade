@@ -34,12 +34,64 @@ pub enum AdapterError {
     TimedOut,
 }
 
+/// Distinguishes per-step deltas (Pi), cumulative thread totals (Codex),
+/// and context-window occupancy snapshots (Vibe).
+@derive(std.Json, Copy, Eq)
+pub enum AdapterUsageMode {
+    Delta,
+    Cumulative,
+    ContextSnapshot,
+}
+
+@derive(std.Json)
+pub struct AdapterUsageSample {
+    pub mode: AdapterUsageMode,
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub context_used_tokens: Option<u64> = .None,
+    pub context_size_tokens: Option<u64> = .None,
+    pub cost_usd: Option<f64> = .None,
+}
+
+pub enum ToolRequestKind {
+    ListTools,
+    CallCodeMode { call_id: str, args_json: str },
+}
+
+/// Host-safe normalized tool request across Vibe (ACP), Pi (Unix socket),
+/// and Codex (MCP relay socket). Preserves session fencing and raw audit frames.
+pub struct ProviderToolRequest {
+    pub request_id: str,
+    pub session_id: Option<str> = .None,
+    pub binding: Option<str> = .None,
+    pub kind: ToolRequestKind,
+    pub raw_frame: Option<str> = .None,
+}
+
+pub enum ProviderToolReply {
+    Ok {
+        request_id: str,
+        result_json: str,
+        is_error: bool,
+        raw_frame: Option<str> = .None,
+    },
+    ProtocolError {
+        request_id: str,
+        code: i64,
+        message: str,
+        raw_frame: Option<str> = .None,
+    },
+}
+
 /// One bounded read from an active provider run.
 pub enum RunUpdate {
     Pending,
     TextDelta(str),
     CodeMode(str),
     ProviderCall { session_id: str, frame: str },
+    ToolRequest(ProviderToolRequest),
+    Usage(AdapterUsageSample),
     Completed,
 }
 
@@ -60,4 +112,5 @@ pub service Adapter {
 
 pub service AcpReply {
     fn reply(run_id: str, frame: str) fails { AdapterError }
+    fn reply_tool(run_id: str, reply: ProviderToolReply) fails { AdapterError }
 }
