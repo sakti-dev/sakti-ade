@@ -1,0 +1,103 @@
+namespace host_blood.toolkits.workspace
+
+priv layer TestUndoGuard: host_blood.toolkits.undo.UndoGuard {
+    fn is_attempt_active(_auth: host_blood.toolkits.undo.UndoAuthorization) -> bool { true }
+    fn on_workspace_rewound(_auth: host_blood.toolkits.undo.UndoAuthorization, _new_head: Option<str>) -> () {}
+}
+
+test "layered_bash runs inside single hardened bwrap, blocks symlink cwd escapes, and pairs with workspace_undo" {
+    provide { std.sys.Host, workspace_layer.XattrBridge, TestUndoGuard } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-lb-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        let init = std.sys.command("/bin/sh")
+        std.sys.arg(mut init, "-euc")
+        std.sys.arg(mut init, "cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo 'hello world' > app.txt && git add . && git commit -qm init")
+        let _ = std.sys.Process.run(init)?
+
+        provide { sql.sqlite.Memory, workspace_layer.BwrapRunner(workspace_layer.RunnerConfig {}) } {
+            workspace_layer.migrate_schema()?
+            let _ = workspace_layer.create_base(store.clone(), "r1", 1u64, repo, "HEAD", 1i64)?
+            let _ = workspace_layer.create_session("s1", "r1-g1", 2i64)?
+
+            // 1. Read-only command inside rw mode is pruned with empty receipt.
+            let ro = run_layered_bash(LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: "s1",
+                layer_id: "l0",
+                turn_id: "t0",
+                tool_call_id: .Some("c0"),
+                command: "cat app.txt",
+                created_at: 3i64,
+            })?
+            assert ro.exit_code == .Some(0i64)
+            assert ro.output.trim() == "hello world"
+            assert ro.layer is .None
+            assert ro.receipt == ""
+
+            // 2. Layer 1 creates subdir + symlink trap + mutates app.txt.
+            let l1 = run_layered_bash(LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: "s1",
+                layer_id: "l1",
+                turn_id: "t1",
+                tool_call_id: .Some("c1"),
+                command: "mkdir -p sub && echo inside > sub/note.txt && ln -s /etc evil && echo good_v1 > app.txt",
+                created_at: 4i64,
+            })?
+            assert l1.exit_code == .Some(0i64)
+            assert l1.layer is .Some(_)
+            assert l1.receipt.contains("layer l1")
+            assert l1.receipt.contains("workspace_undo")
+
+            // 3. Running with cwd inside layer-created `sub` succeeds (no host lab_cwd failure).
+            let sub_out = run_layered_ro_command("s1", "sub", "cat note.txt", workspace_layer.RunnerConfig {})?
+            assert sub_out.trim() == "inside"
+
+            // 4. Symlink cwd escape is blocked inside the sandbox.
+            let esc = run_layered_bash(LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: "s1",
+                layer_id: "l_esc",
+                turn_id: "t_esc",
+                cwd: "evil",
+                command: "pwd",
+                read_only: true,
+                created_at: 5i64,
+            })?
+            assert esc.exit_code == .Some(125i64)
+
+            // 5. Bad sed/string replace in layer 2 is undone cleanly via `toolkits/undo`.
+            let l2 = run_layered_bash(LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: "s1",
+                layer_id: "l2",
+                turn_id: "t2",
+                tool_call_id: .Some("c2"),
+                command: "echo CORRUPTED > app.txt",
+                created_at: 6i64,
+            })?
+            assert l2.layer is .Some(_)
+            assert run_layered_ro_command("s1", "", "cat app.txt", workspace_layer.RunnerConfig {})?.trim() == "CORRUPTED"
+
+            let auth = host_blood.toolkits.undo.UndoAuthorization {
+                mission_id: "m1",
+                attempt_id: "a1",
+                session_id: "s1",
+            }
+            let undone = host_blood.toolkits.undo.execute_undo(
+                auth,
+                host_blood.toolkits.undo.UndoRequest {
+                    action: .Undo,
+                    target: .Some("c2"),
+                },
+            )?
+            assert undone.status == .Ok
+            assert run_layered_ro_command("s1", "", "cat app.txt", workspace_layer.RunnerConfig {})?.trim() == "good_v1"
+        }
+    }
+}

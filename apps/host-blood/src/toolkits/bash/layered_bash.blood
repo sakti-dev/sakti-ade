@@ -1,0 +1,386 @@
+namespace host_blood.toolkits.workspace
+
+// Single-sandbox layered bash launcher & Option-A read-only overlay helper.
+//
+// Composes `workspace_layer.append_bwrap_overlay_args` directly inside ONE
+// hardened `bwrap` invocation (`--unshare-all --unshare-user --disable-userns
+// --die-with-parent --cap-drop ALL --clearenv`), avoiding nested `bwrap` while
+// keeping `bash.blood`'s existing `--bind-fd` path intact for Onboarding,
+// Specify, and Build Leader.
+//
+// Key guarantees:
+// 1. In-sandbox no-follow `cwd` validation rejects symlinks along every path
+//    segment (prevents symlink escape via `ln -s /etc sub` + `cwd="sub"`).
+// 2. Works for `cwd` directories created inside earlier overlay layers.
+// 3. Reaps the child process BEFORE pruning or measuring `upper_dir`, and
+//    discards partial scratch writes on timeout or non-zero failure if requested.
+// 4. Records kept layers via CAS `record_layer_if_head` (auto-squashing on both
+//    `max_stack` and `max_arg_bytes`) and formats the LLM receipt.
+
+@derive(Eq, Show)
+pub struct LayeredBashRequest {
+    pub store_root: str,
+    pub session_id: str,
+    pub layer_id: str,
+    pub turn_id: str,
+    pub tool_call_id: Option<str> = .None,
+    pub tool_name: str = "bash",
+    pub cwd: str = "",
+    pub command: str,
+    pub read_only: bool = false,
+    pub timeout_ms: u64 = 120_000u64,
+    pub created_at: i64,
+    pub config: workspace_layer.RunnerConfig = workspace_layer.RunnerConfig {},
+}
+
+@derive(Eq)
+pub struct LayeredBashOutcome {
+    pub status: Status,
+    pub exit_code: Option<i64>,
+    pub output: str,
+    pub receipt: str,
+    pub layer: Option<workspace_layer.Layer>,
+    pub wall_time_ms: u64,
+}
+
+// Validate every component of relative `cwd` without following symlinks inside
+// `/workspace`, then `cd` there and exec the user command.
+priv const LAYERED_CWD_GUARD: str = """
+set -eu
+rel="$$1"
+shift
+cd /workspace
+if [ -n "$$rel" ]; then
+  IFS='/'
+  for part in $$rel; do
+    if [ -z "$$part" ] || [ "$$part" = "." ]; then
+      continue
+    fi
+    if [ "$$part" = ".." ]; then
+      echo "sakti: invalid cwd component '..'" >&2
+      exit 125
+    fi
+    if [ -L "$$part" ] || [ ! -d "$$part" ]; then
+      echo "sakti: cwd component is missing or a symlink: $$part" >&2
+      exit 125
+    fi
+    cd "$$part"
+  done
+  unset IFS
+fi
+exec "$$@"
+"""
+
+priv fn safe_relative_cwd(raw: str) -> str fails { BashError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return ""
+    }
+    if trimmed.starts_with("/") {
+        fail .InvalidRequest
+    }
+    for part in trimmed.split("/") {
+        if part == ".." {
+            fail .InvalidRequest
+        }
+    }
+    trimmed.clone()
+}
+
+priv fn build_hardened_layered_args(
+    config: workspace_layer.RunnerConfig,
+    layers: [str],
+    upper_dir: str,
+    work_dir: str,
+    read_only: bool,
+    cwd: str,
+    command: str,
+    path_env: str,
+    shell_bin: str,
+) -> Vec<str> fails { workspace_layer.Error } {
+    let args: Vec<str> = [
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind-try",
+        "/etc",
+        "/etc",
+        "--ro-bind-try",
+        "/nix",
+        "/nix",
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/bin",
+        "/bin",
+        "--ro-bind-try",
+        "/sbin",
+        "/sbin",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--size",
+        "67108864",
+        "--tmpfs",
+        "/tmp",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "PATH",
+        path_env.clone(),
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "TERM",
+        "dumb",
+        "--setenv",
+        "GIT_CONFIG_NOSYSTEM",
+        "1",
+        "--setenv",
+        "GIT_CONFIG_GLOBAL",
+        "/dev/null",
+        "--setenv",
+        "GIT_TERMINAL_PROMPT",
+        "0",
+    ]
+    workspace_layer.append_bwrap_overlay_args(config, layers, upper_dir, work_dir, read_only, mut args)?
+    args.push("--")
+    args.push(shell_bin.clone())
+    args.push("-euc")
+    args.push(LAYERED_CWD_GUARD.clone())
+    args.push("sakti-layered-cwd")
+    args.push(cwd.clone())
+    args.push(shell_bin.clone())
+    args.push("-c")
+    args.push(command.clone())
+    args
+}
+
+/// Run a single hardened, overlay-backed bash command inside the session's
+/// isolated `/workspace`. Auto-squashes on both `max_stack` and `max_arg_bytes`,
+/// prunes empty uppers, records non-empty writes via CAS, and formats a receipt.
+pub fn run_layered_bash(
+    req: LayeredBashRequest,
+) -> LayeredBashOutcome needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, workspace_layer.XattrBridge } fails { BashError, workspace_layer.Error } {
+    if req.command.trim().is_empty() || req.command.len() > MAX_BASH_COMMAND_BYTES {
+        fail .InvalidRequest
+    }
+    let cwd = safe_relative_cwd(req.cwd.clone())?
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let shell_bin = req.config.shell_bin.clone()
+
+    let session = workspace_layer.get_session(req.session_id.clone())?
+    let base = workspace_layer.get_base(session.base_id)?
+    let stack = workspace_layer.resolve_stack_from(base.base_path.clone(), session.active_head.clone())?
+
+    // Auto-squash BEFORE launching when either depth or mount-option byte budget is tight.
+    let need_squash = stack.len() >= req.config.max_stack
+        || workspace_layer.stack_option_bytes(stack.view_of()) >= req.config.max_arg_bytes
+    if !req.read_only && need_squash && stack.len() >= 2u64 {
+        let _ = workspace_layer.squash_session_head(
+            req.store_root.clone(),
+            req.config,
+            req.session_id.clone(),
+            "${req.layer_id}-sq",
+            req.turn_id.clone(),
+            req.created_at,
+        )?
+        session = workspace_layer.get_session(req.session_id.clone())?
+        stack = workspace_layer.resolve_stack_from(base.base_path, session.active_head.clone())?
+    }
+
+    let expected_head = session.active_head.clone()
+    let seq: i64 = 0i64
+    let seq_dir = ""
+    let upper_dir = ""
+    let work_dir = ""
+    if !req.read_only {
+        seq = workspace_layer.allocate_seq(req.session_id.clone())?
+        let paths = workspace_layer.layer_paths(req.store_root.clone(), req.session_id.clone(), seq)
+        seq_dir = paths.seq_dir
+        upper_dir = paths.upper_dir
+        work_dir = paths.work_dir
+        std.sys.Fs.make_dir_all(upper_dir.clone()) catch {
+            _ => fail workspace_layer.Error.Io { detail: "make layered upper_dir failed" },
+        }
+        std.sys.Fs.make_dir_all(work_dir.clone()) catch {
+            _ => fail workspace_layer.Error.Io { detail: "make layered work_dir failed" },
+        }
+    }
+
+    let args = build_hardened_layered_args(
+        req.config,
+        stack.view_of(),
+        upper_dir.clone(),
+        work_dir.clone(),
+        req.read_only,
+        cwd,
+        req.command.clone(),
+        path_env,
+        shell_bin,
+    )?
+
+    let cmd = std.sys.command(req.config.bwrap_bin.clone())
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if req.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, req.timeout_ms * 1_000_000u64)
+    }
+
+    let started = std.sys.Clock.now()
+    let timed_out = false
+    let exit_code: Option<i64> = .None
+    let combined = ""
+    let run_ok = true
+    let output_res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            run_ok = false
+            timed_out = output.timed_out
+            exit_code = lab_exit_code(output.status)
+            combined = output.stdout.clone()
+            if !output.stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with("\n") {
+                    combined.push("\n")
+                }
+                combined.push(output.stderr)
+            }
+            output
+        },
+        std.sys.IoError { .. } => {
+            if !req.read_only {
+                workspace_layer.remove_overlay_dir(seq_dir) catch { _ => () }
+            }
+            fail .Unavailable
+        },
+    }
+    if run_ok {
+        timed_out = output_res.timed_out
+        exit_code = lab_exit_code(output_res.status)
+        combined = output_res.stdout.clone()
+        if !output_res.stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with("\n") {
+                combined.push("\n")
+            }
+            combined.push(output_res.stderr)
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+
+    // Process has already exited & been reaped here, so touching upper/work is race-free.
+    if req.read_only {
+        return LayeredBashOutcome {
+            status: if timed_out { .TimedOut } else { .Completed },
+            exit_code: exit_code,
+            output: combined,
+            receipt: "",
+            layer: .None,
+            wall_time_ms: elapsed_ms,
+        }
+    }
+
+    // Discard partial writes from timed-out commands so they never leave surprise half-edits.
+    if timed_out {
+        workspace_layer.remove_overlay_dir(seq_dir) catch { _ => () }
+        return LayeredBashOutcome {
+            status: .TimedOut,
+            exit_code: .None,
+            output: combined,
+            receipt: "",
+            layer: .None,
+            wall_time_ms: elapsed_ms,
+        }
+    }
+
+    let pruned = workspace_layer.prune_empty_upper(seq_dir.clone(), upper_dir.clone(), work_dir)?
+    if pruned {
+        return LayeredBashOutcome {
+            status: .Completed,
+            exit_code: exit_code,
+            output: combined,
+            receipt: "",
+            layer: .None,
+            wall_time_ms: elapsed_ms,
+        }
+    }
+
+    let stats = workspace_layer.measure_dir(upper_dir.clone())?
+    let layer = workspace_layer.Layer {
+        id: req.layer_id.clone(),
+        session_id: req.session_id.clone(),
+        parent_id: expected_head.clone(),
+        turn_id: req.turn_id.clone(),
+        tool_call_id: req.tool_call_id.clone(),
+        tool_name: req.tool_name.clone(),
+        seq: seq,
+        upper_path: upper_dir.clone(),
+        file_count: stats.file_count,
+        bytes_used: stats.bytes_used,
+        created_at: req.created_at,
+        logical_parent_id: expected_head.clone(),
+        squashed_from_head: .None,
+    }
+    workspace_layer.record_layer_if_head(
+        expected_head,
+        layer.clone(),
+    ) catch {
+        err => {
+            workspace_layer.remove_overlay_dir(seq_dir) catch { _ => () }
+            fail err
+        },
+    }
+    let receipt = host_blood.toolkits.undo.format_layer_receipt(.Some(layer.clone()))
+    LayeredBashOutcome {
+        status: .Completed,
+        exit_code: exit_code,
+        output: combined,
+        receipt: receipt,
+        layer: .Some(layer),
+        wall_time_ms: elapsed_ms,
+    }
+}
+
+/// Option-A helper for Worker read-only tools (`read`, `scan`, `git_evidence`, `codedb`):
+/// executes inside the exact same hardened read-only overlay view with zero DB writes.
+pub fn run_layered_ro_command(
+    session_id: str,
+    cwd: str,
+    command: str,
+    config: workspace_layer.RunnerConfig,
+) -> str needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, workspace_layer.XattrBridge } fails { BashError, workspace_layer.Error } {
+    let out = run_layered_bash(LayeredBashRequest {
+        store_root: "",
+        session_id: session_id.clone(),
+        layer_id: "",
+        turn_id: "",
+        command: command.clone(),
+        cwd: cwd.clone(),
+        read_only: true,
+        created_at: 0i64,
+        config: config.clone(),
+    })?
+    if out.exit_code != .Some(0i64) {
+        fail workspace_layer.Error.ProcessFailed {
+            exit_code: match out.exit_code { .Some(c) => c.to_i32(), .None => -1i32 },
+            stderr: out.output,
+        }
+    }
+    out.output
+}

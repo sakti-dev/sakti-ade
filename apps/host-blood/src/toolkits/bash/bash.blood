@@ -58,6 +58,8 @@ while (($#)); do
             shift 2
             ;;
         --ro-bind|--symlink|--setenv) args+=("$1" "$2"); shift 2 ;;
+        --overlay-src|--ro-overlay) args+=("$1"); shift ;;
+        --overlay) args+=("$1" "$2" "$3"); shift 3 ;;
         --cap-drop|--chdir|--dev|--dir|--remount-ro|--size|--tmpfs) args+=("$1"); shift ;;
         --unshare-all|--unshare-user|--die-with-parent|--disable-userns|--clearenv) ;;
         --) break ;;
