@@ -1,0 +1,286 @@
+namespace workspace_layer
+
+// Language-agnostic `deps_fingerprint` calculation and overlay-generated
+// `commit_delta` builder for per-Project `FrozenBase` reuse across Mission Builds.
+
+@derive(Eq, Show)
+pub struct DepsFingerprint {
+    pub hash: str,
+    pub matched_files: Vec<str>,
+    pub fallback_to_commit: bool,
+}
+
+@derive(Eq, Show)
+priv struct DiffEntry {
+    pub status: str,
+    pub path: str,
+}
+
+priv fn is_default_watch_basename(name: str) -> bool {
+    match name {
+        // Rust
+        "Cargo.lock" => true,
+        "Cargo.toml" => true,
+        "rust-toolchain.toml" => true,
+        "rust-toolchain" => true,
+        // JS / TS
+        "bun.lock" => true,
+        "bun.lockb" => true,
+        "package-lock.json" => true,
+        "pnpm-lock.yaml" => true,
+        "yarn.lock" => true,
+        "tsconfig.json" => true,
+        // Python
+        "uv.lock" => true,
+        "poetry.lock" => true,
+        "Pipfile.lock" => true,
+        "pyproject.toml" => true,
+        "requirements.txt" => true,
+        // Go
+        "go.sum" => true,
+        "go.mod" => true,
+        // Blood
+        "package.lock" => true,
+        "workspace.blood" => true,
+        "package.blood" => true,
+        // Nix
+        "flake.lock" => true,
+        "flake.nix" => true,
+        // Other ecosystems
+        "Gemfile.lock" => true,
+        "composer.lock" => true,
+        "mix.lock" => true,
+        "gradle.lockfile" => true,
+        "Podfile.lock" => true,
+        _ => false,
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    let slash: u8 = '/'
+    for i in 0..path.len() {
+        if path.byte(i) == slash {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) if idx + 1u64 < path.len() => path[(idx + 1u64)..path.len()].clone(),
+        _ => path.clone(),
+    }
+}
+
+priv fn matches_watch_list(path: str, extra_watch_paths: [str]) -> bool {
+    if is_default_watch_basename(path_basename(path.clone())) {
+        return true
+    }
+    for i in 0..extra_watch_paths.len() {
+        if path == extra_watch_paths[i] {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_hex(text: str) -> str {
+    let hash: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0..text.len() {
+        hash = (hash ^ text.byte(i).to_u64()) * prime
+    }
+    "fp_${hash}"
+}
+
+priv fn run_fp_git(repo_path: str, args: [str]) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotepath=false")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_path)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "git fingerprint invocation failed" },
+    }
+    output.stdout
+}
+
+/// Compute a language-agnostic dependency fingerprint at `commit` by scanning
+/// `git ls-tree -r -z <commit>` for root and nested lockfiles/manifests plus
+/// `extra_watch_paths` and `toolchain_tag`. Falls back to `"commit:<commit>"`
+/// when no lockfile or manifest matches so stale bases are never reused blindly.
+pub fn compute_deps_fingerprint(
+    repo_path: str,
+    commit: str,
+    extra_watch_paths: [str],
+    toolchain_tag: str,
+) -> DepsFingerprint needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let raw = run_fp_git(repo_path, ["ls-tree", "-r", "-z", commit.clone()])?
+    let entries = split_nul(raw)
+    let matched_lines: Vec<str> = []
+    let matched_files: Vec<str> = []
+
+    for entry in entries {
+        // Format: "<mode> <type> <oid>\t<path>"
+        let tab_pos: Option<u64> = .None
+        let tab: u8 = '\t'
+        for i in 0..entry.len() {
+            if entry.byte(i) == tab {
+                tab_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = tab_pos else { continue }
+        if idx + 1u64 >= entry.len() {
+            continue
+        }
+        let meta = entry[0u64..idx].clone()
+        let path = entry[(idx + 1u64)..entry.len()].clone()
+        if matches_watch_list(path.clone(), extra_watch_paths) {
+            matched_files.push(path.clone())
+            matched_lines.push("${path}\t${meta}")
+        }
+    }
+
+    if matched_files.is_empty() {
+        return DepsFingerprint {
+            hash: "commit:${commit}",
+            matched_files: [],
+            fallback_to_commit: true,
+        }
+    }
+
+    matched_lines.sort()
+    matched_files.sort()
+    let material = "toolchain:${toolchain_tag}\n"
+    for line in matched_lines {
+        material.push(line)
+        material.push("\n")
+    }
+    DepsFingerprint {
+        hash: fnv1a_64_hex(material),
+        matched_files: matched_files,
+        fallback_to_commit: false,
+    }
+}
+
+priv fn parse_name_status_z(raw: str) -> Vec<DiffEntry> {
+    let parts = split_nul(raw)
+    let out: Vec<DiffEntry> = []
+    let i: u64 = 0u64
+    loop {
+        if i + 1u64 >= parts.len() {
+            break
+        }
+        out.push(DiffEntry {
+            status: parts[i].clone(),
+            path: parts[i + 1u64].clone(),
+        })
+        i += 2u64
+    }
+    out
+}
+
+/// Build an overlay-generated `commit_delta` upper layer advancing `base_path`
+/// from `old_commit` to `new_commit` without touching ignored build artifacts
+/// (`target/`, `node_modules/`, `.venv/`) in `base_path`.
+///
+/// Runs inside a single `bwrap` overlay so deletions create real kernel `0/0`
+/// whiteouts, file<->dir swaps create real `user.overlay.opaque` markers, and
+/// `.git/` is synced to `new_commit` so Workers diff against `new_commit`.
+pub fn build_commit_delta(
+    config: RunnerConfig,
+    base_path: str,
+    repo_path: str,
+    old_commit: str,
+    new_commit: str,
+    delta_upper_dir: str,
+    delta_work_dir: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    validate_overlay_path(base_path.clone())?
+    validate_overlay_path(delta_upper_dir.clone())?
+    validate_overlay_path(delta_work_dir.clone())?
+
+    let diff_raw = run_fp_git(
+        repo_path.clone(),
+        ["diff", "--name-status", "-z", "--no-renames", old_commit.clone(), new_commit.clone()],
+    )?
+    let entries = parse_name_status_z(diff_raw)
+
+    std.sys.Fs.make_dir_all(delta_upper_dir.clone()) catch { _ => fail .Io { detail: "make delta_upper_dir failed" } }
+    std.sys.Fs.make_dir_all(delta_work_dir.clone()) catch { _ => fail .Io { detail: "make delta_work_dir failed" } }
+
+    let script = "set -eu\n"
+    let upsert_paths: Vec<str> = []
+    for entry in entries {
+        let target = shell_quote("/workspace/${entry.path}")
+        if entry.status.starts_with("D") {
+            script.push("rm -rf ${target}\n")
+        } else {
+            script.push("rm -rf ${target}\n")
+            upsert_paths.push(entry.path.clone())
+        }
+    }
+    if !upsert_paths.is_empty() {
+        let repo_q = shell_quote("/src-repo")
+        let commit_q = shell_quote(new_commit)
+        script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C ${repo_q} archive --format=tar ${commit_q} --")
+        for p in upsert_paths {
+            script.push(" ")
+            script.push(shell_quote(p))
+        }
+        script.push(" | tar -xf - -C /workspace\n")
+    }
+    // Sync standalone sanitized .git in the delta layer so Workers diff against new_commit.
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C /workspace add -A\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C /workspace config user.email sakti@localhost\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C /workspace config user.name sakti\n")
+    script.push("GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C /workspace commit -q --allow-empty -m 'sakti commit delta'\n")
+
+    let args = bwrap_rw_args(config, [base_path.clone()], delta_upper_dir, delta_work_dir.clone(), script)?
+    let full_args: Vec<str> = []
+    let inserted = false
+    for arg in args {
+        if !inserted && arg == "--" {
+            full_args.push("--dir")
+            full_args.push("/src-repo")
+            full_args.push("--ro-bind")
+            full_args.push(repo_path.clone())
+            full_args.push("/src-repo")
+            inserted = true
+        }
+        full_args.push(arg.clone())
+    }
+
+    let cmd = std.sys.command(config.bwrap_bin.clone())
+    for arg in full_args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if config.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ns)
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            remove_overlay_dir(delta_work_dir.clone()) catch { _ => () }
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => {
+            remove_overlay_dir(delta_work_dir.clone()) catch { _ => () }
+            fail .Io { detail: "build_commit_delta invocation failed" }
+        },
+    }
+    remove_overlay_dir(delta_work_dir)?
+}

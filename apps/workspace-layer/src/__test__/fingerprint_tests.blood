@@ -1,0 +1,100 @@
+namespace workspace_layer
+
+priv fn fp_sh(script: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-euc")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn fp_rev(repo: str, rev: str) -> str needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, rev)
+    std.sys.Process.run(cmd)?.stdout.trim()
+}
+
+test "compute_deps_fingerprint detects nested lockfiles, toolchain changes, and falls back when empty" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-wl-fp-u-${std.perf.now_ns()}")
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+        std.sys.Fs.make_dir_all(scratch.clone())?
+
+        // Repo with NO lockfiles falls back to commit hash.
+        let bare = std.path.join(scratch.clone(), "bare")
+        std.sys.Fs.make_dir_all(bare.clone())?
+        fp_sh("cd '${bare}' && git init -q && git config user.email t@t && git config user.name t && echo hi > README.md && git add . && git commit -qm init")?
+        let bare_c1 = fp_rev(bare.clone(), "HEAD")?
+        let bare_fp = compute_deps_fingerprint(bare, bare_c1.clone(), [], "v1")?
+        assert bare_fp.fallback_to_commit
+        assert bare_fp.hash == "commit:${bare_c1}"
+
+        // Repo with root + nested lockfiles produces identical hash across source-only commit.
+        let repo = std.path.join(scratch, "repo")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        fp_sh("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && mkdir -p sub && echo lock1 > Cargo.lock && echo sublock1 > sub/bun.lock && echo src1 > app.rs && git add . && git commit -qm c1")?
+        let c1 = fp_rev(repo.clone(), "HEAD")?
+        fp_sh("cd '${repo}' && echo src2 > app.rs && git add . && git commit -qm c2")?
+        let c2 = fp_rev(repo.clone(), "HEAD")?
+        fp_sh("cd '${repo}' && echo sublock2 > sub/bun.lock && git add . && git commit -qm c3")?
+        let c3 = fp_rev(repo.clone(), "HEAD")?
+
+        let f1 = compute_deps_fingerprint(repo.clone(), c1, [], "rust-1.97")?
+        let f2 = compute_deps_fingerprint(repo.clone(), c2.clone(), [], "rust-1.97")?
+        let f2_tc = compute_deps_fingerprint(repo.clone(), c2, [], "rust-1.98")?
+        let f3 = compute_deps_fingerprint(repo, c3, [], "rust-1.97")?
+        assert !f1.fallback_to_commit
+        assert f1.matched_files.contains("Cargo.lock")
+        assert f1.matched_files.contains("sub/bun.lock")
+        assert f1.hash == f2.hash
+        assert f2.hash != f2_tc.hash
+        assert f1.hash != f3.hash
+    }
+}
+
+test "build_commit_delta handles deletes, edits, file-to-dir swaps, preserves warmed artifacts, and syncs .git" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-wl-fp-d-${std.perf.now_ns()}")
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        fp_sh("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo lock > Cargo.lock && echo keep > keep.txt && echo gone > delete_me.txt && echo old > modify_me.txt && echo file_form > swap_me && git add . && git commit -qm c1")?
+        let c1 = fp_rev(repo.clone(), "HEAD")?
+
+        fp_sh("cd '${repo}' && rm delete_me.txt swap_me && mkdir swap_me && echo child > swap_me/child.txt && echo new > modify_me.txt && echo fresh > added.txt && git add -A && git commit -qm c2")?
+        let c2 = fp_rev(repo.clone(), "HEAD")?
+
+        assert compute_deps_fingerprint(repo.clone(), c1.clone(), [], "v1")?.hash == compute_deps_fingerprint(repo.clone(), c2.clone(), [], "v1")?.hash
+
+        let cfg = RunnerConfig { unshare_net: true }
+        provide { sql.sqlite.Memory, BwrapRunner(cfg) } {
+            migrate_schema()?
+            let base = create_base(store.clone(), "r1", 1u64, repo.clone(), c1.clone(), 1i64)?
+
+            // Simulate pre-warmed ignored artifact sitting in FrozenBase.
+            let target_dir = std.path.join(base.base_path.clone(), "target")
+            std.sys.Fs.make_dir_all(target_dir.clone())?
+            std.sys.write_text(std.path.join(target_dir, "warmed.o"), "compiled")?
+
+            let delta_u = std.path.join(scratch.clone(), "delta_u")
+            let delta_w = std.path.join(scratch, "delta_w")
+            build_commit_delta(cfg, base.base_path.clone(), repo, c1, c2, delta_u.clone(), delta_w)?
+
+            // Warmed artifact must NOT be duplicated into delta_u.
+            assert !(std.sys.Fs.exists(std.path.join(delta_u.clone(), "target/warmed.o"))?)
+
+            let stack: Vec<str> = [delta_u, base.base_path]
+            let check = OverlayRunner.exec_ro(
+                stack.view_of(),
+                "test ! -e delete_me.txt && test -d swap_me && echo \"m=$(cat modify_me.txt) s=$(cat swap_me/child.txt) a=$(cat added.txt) w=$(cat target/warmed.o) st=[$(git status --porcelain)]\"",
+            )?
+            assert check.stdout.trim() == "m=new s=child a=fresh w=compiled st=[]"
+        }
+    }
+}
