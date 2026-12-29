@@ -131,7 +131,7 @@ priv layer OnboardingSubagentTools(
             OnboardingChildAuthority(path, root, scope, stamp, deadline),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
         } {
-            let prepared = host_blood.toolkits.subagents.prepare_child(grant, call.args_json, host_blood.plan.now_ms()) catch {
+            let prepared = host_blood.toolkits.subagents.prepare_child(grant, call.args_json, host_blood.util.now_ms()) catch {
                 error => return onboarding_tool_refused(host_blood.toolkits.subagents.error_code(error)),
             }
             let selected = !prepared.grant.mounts.is_empty()

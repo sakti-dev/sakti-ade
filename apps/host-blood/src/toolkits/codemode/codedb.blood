@@ -507,18 +507,8 @@ priv struct CdBinding {
     pub worker: bool,
 }
 
-priv fn cd_hex_lower(bytes: [u8; 32]) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    for byte in bytes {
-        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
-        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
-    }
-    out
-}
-
 priv fn cd_digest(material: str) -> str {
-    cd_hex_lower(std.hash.blake3(std.bytes.of_str(material)))
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(material)))
 }
 
 priv fn cd_basename(path: str) -> str {
@@ -611,15 +601,6 @@ priv fn cd_full_oid(value: str) -> bool {
     true
 }
 
-priv fn cd_uuid4(text: str) -> bool {
-    if text.len() != 36u64 { return false }
-    let parsed = std.Uuid.parse(text.clone()) ?? return false
-    if std.Uuid.version(parsed) != 4 { return false }
-    let variant = text.byte(19u64)
-    if variant != 56u8 && variant != 57u8 && variant != 65u8 && variant != 66u8 && variant != 97u8 && variant != 98u8 { return false }
-    std.Uuid.text(parsed) == text
-}
-
 priv fn cd_worker_parts(path: str) -> Option<(str, str)> {
     let parts = cb_split_path(path)
     let n = parts.len()
@@ -634,7 +615,7 @@ priv fn cd_worker_binding(
     mission_id: str,
     attempt_id: str,
 ) -> CdBinding needs { std.sys.Fs } fails { CodeDbError } {
-    if !cd_uuid4(mission_id.clone()) || !cd_uuid4(attempt_id.clone())
+    if !host_blood.util.valid_uuid_v4_exact(mission_id.clone()) || !host_blood.util.valid_uuid_v4_exact(attempt_id.clone())
     {
         fail .Forbidden
     }
@@ -817,7 +798,7 @@ pub fn verify_proof(proof: CodeDbProof) -> () needs { std.sys.Fs } fails { CodeD
     match cd_worker_parts(proof.worktree_root.clone()) {
         .Some(parts) => {
             let (mission_id, attempt_id) = parts
-            if !cd_uuid4(mission_id.clone()) || !cd_uuid4(attempt_id.clone())
+            if !host_blood.util.valid_uuid_v4_exact(mission_id.clone()) || !host_blood.util.valid_uuid_v4_exact(attempt_id.clone())
             {
                 fail .Stale
             }

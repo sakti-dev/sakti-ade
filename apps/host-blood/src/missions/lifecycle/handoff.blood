@@ -139,18 +139,7 @@ priv fn hh_count(tx: sql.Tx, s: str, params: [sql.Val]) -> bool needs { sql.Db }
 }
 
 priv fn hh_full_oid(value: str) -> bool {
-    if value.len() != 40 && value.len() != 64 {
-        return false
-    }
-    for index in 0..value.len() {
-        let byte = value.byte(index)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
+    host_blood.util.is_full_oid(value)
 }
 
 priv fn hh_without_newline(text: str) -> str {

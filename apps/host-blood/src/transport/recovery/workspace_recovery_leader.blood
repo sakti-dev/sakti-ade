@@ -841,8 +841,7 @@ priv fn ldr_git_run(
 ) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let git = ldr_git_program() ?? return .None
     let cmd = std.sys.command(git)
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    host_blood.util.git_guard_base(mut cmd)
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, path)
     for i in 0..args.len() {

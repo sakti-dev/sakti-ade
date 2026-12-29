@@ -657,17 +657,10 @@ priv fn attempt_uuid(text: str) -> str fails { Error } {
 /// the Rust route checks it — including the RFC 9562 version and variant nibbles — rather than
 /// trusting any 36 characters.
 priv fn uuid4(text: str) -> Option<str> {
-    if text.len() != 36 {
+    if !host_blood.util.valid_uuid(text) {
         return .None
     }
     let uuid = std.Uuid.parse(text) ?? return .None
-    if std.Uuid.version(uuid) != 4 {
-        return .None
-    }
-    let variant = text.byte(19)
-    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
-        return .None
-    }
     .Some(std.Uuid.text(uuid))
 }
 

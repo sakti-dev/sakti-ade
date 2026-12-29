@@ -482,21 +482,8 @@ fn ref_budget(items: Vec<ResolvedReference>) -> () fails { ReferenceError } {
     }
 }
 
-fn ref_hex_lower(bytes: [u8; 32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for i in 0..32 {
-        let byte = bytes[i]
-        let high = byte >> 4u8
-        let low = byte & 15u8
-        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
-        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
-    }
-    out.to_str() ?? ""
-}
-
 pub fn reference_digest(text: str) -> str {
-    let bytes = std.bytes.of_str(text.clone())
-    ref_hex_lower(std.crypto.sha256(bytes.view_of()))
+    host_blood.util.sha256_hex(text)
 }
 
 fn ref_valid_members(ids: Vec<str>) -> bool {
@@ -820,7 +807,7 @@ priv fn ref_load_check_tx(tx: sql.Tx, revision: ReferenceRevision) -> Option<Ver
 }
 
 pub fn reference_digest_bytes(bytes: Vec<u8>) -> str {
-    ref_hex_lower(std.crypto.sha256(bytes.view_of()))
+    host_blood.util.sha256_bytes_hex(bytes.view_of())
 }
 
 // --- Public reads -----------------------------------------------------------
@@ -905,23 +892,7 @@ priv fn ref_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn ref_git_guard(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "gc.auto=0")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "submodule.recurse=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    host_blood.util.git_guard_probe(mut cmd)
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "core.quotePath=false")
     std.sys.arg(mut cmd, "--literal-pathspecs")
@@ -968,18 +939,7 @@ priv fn ref_git_text(program: str, where: str, args: Vec<str>, limit: u64) -> Op
 }
 
 priv fn ref_full_oid(value: str) -> bool {
-    if value.len() != 40 && value.len() != 64 {
-        return false
-    }
-    for index in 0..value.len() {
-        let byte = value.byte(index)
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
+    host_blood.util.is_full_oid(value)
 }
 
 priv struct RefRegistration {

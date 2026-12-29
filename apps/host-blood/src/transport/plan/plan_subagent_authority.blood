@@ -105,7 +105,7 @@ priv layer PlanCaptainTools(
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
         } {
-            let child = host_blood.toolkits.subagents.prepare_child(allowed_parent, call.args_json, host_blood.plan.now_ms()) catch {
+            let child = host_blood.toolkits.subagents.prepare_child(allowed_parent, call.args_json, host_blood.util.now_ms()) catch {
                 error => return captain_tool_error(host_blood.toolkits.subagents.error_code(error)),
             }
             let external = host_blood.toolkits.subagents.external_scan_scope(allowed_parent, child.grant)

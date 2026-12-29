@@ -120,13 +120,10 @@ pub layer Selections.Live: Selections needs {
 // --- Identity and validation helpers ---------------------------------------
 
 priv fn preferences_uuid(value: str) -> Option<str> {
-    if value.len() != 36 {
+    if !host_blood.util.valid_uuid(value) {
         return .None
     }
     let parsed = try { std.Uuid.parse(value)? } catch { _ => return .None }
-    if std.Uuid.version(parsed) != 4 {
-        return .None
-    }
     .Some(std.Uuid.text(parsed))
 }
 

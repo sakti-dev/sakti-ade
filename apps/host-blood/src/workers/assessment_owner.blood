@@ -306,7 +306,7 @@ pub fn worker_assessment_assignment(
     notice_id: str,
     parked: bool,
 ) -> Option<WorkerAssessmentAssignment> needs { std.sys.Fs, sql.Db } fails { WorkerAssessmentError } {
-    if !woa_valid_uuid(notice_id.clone()) { return .None }
+    if !host_blood.util.valid_uuid_v4_exact(notice_id.clone()) { return .None }
     let row = tx.query_opt<WoaAssignmentRow>(
         sql"SELECT b.mission_id AS mission_id,w.build_id AS build_id,b.revision AS revision,
                    w.slice_id AS slice_id,w.project_id AS project_id,w.attempt_id AS attempt_id
@@ -539,7 +539,7 @@ priv fn woa_evidence(
     if !woa_authorized(tx, mission.clone(), build.clone(), spec_revision)? {
         return .None
     }
-    if !woa_valid_uuid(attempt_id.clone()) { return .None }
+    if !host_blood.util.valid_uuid_v4_exact(attempt_id.clone()) { return .None }
     let graph_row = tx.query_opt<WoaGraphRow>(
         sql"SELECT b.build_id AS build_id,g.state AS state,g.graph AS graph
             FROM mission_approvals a
@@ -609,7 +609,7 @@ priv fn woa_evidence(
     let generation = evidence_row.generation
     let .Some(evidence_base) = evidence_row.base_commit.clone() else { return .None }
     let .Some(evidence_branch) = evidence_row.branch.clone() else { return .None }
-    if !woa_oid(evidence_base.clone()) { return .None }
+    if !host_blood.util.is_full_oid(evidence_base.clone()) { return .None }
     let worker_branch = "sakti/w/${mission}/${attempt_id}"
     let builder_branch = "sakti/m/${mission}/${project_id}"
     if evidence_branch != worker_branch && !(slice_id == "builder" && evidence_branch == builder_branch) {
@@ -653,7 +653,7 @@ priv fn woa_evidence(
               AND t.decision='allow')",
     ) catch { _ => fail .Unavailable }
     if allowed_receipt != 0i64 { return .None }
-    if !woa_valid_uuid(operation.clone()) { return .None }
+    if !host_blood.util.valid_uuid_v4_exact(operation.clone()) { return .None }
     let .Some(approved) = woa_approved_selection(tx, mission.clone())? else { return .None }
     let .Some(approved_raw) = woa_approved_selection_raw(tx, mission.clone())? else { return .None }
     let resolved = match declaration.worker.clone() {
@@ -692,7 +692,7 @@ priv fn woa_authorized(
     build: str,
     spec_revision: u32,
 ) -> bool needs { std.sys.Fs, sql.Db } fails { WorkerAssessmentError } {
-    if !woa_valid_uuid(mission.clone()) || !woa_valid_uuid(build.clone()) { return false }
+    if !host_blood.util.valid_uuid_v4_exact(mission.clone()) || !host_blood.util.valid_uuid_v4_exact(build.clone()) { return false }
     let ledger_row = tx.query_opt<WoaLedgerRow>(
         sql"SELECT b.mission_id AS mission_id,b.revision AS revision,b.specification AS specification
             FROM build_authorizations b
@@ -728,7 +728,7 @@ priv fn woa_authorized(
         let .Some(directory) = row.directory_id.clone() else { return false }
         let present = row.present
         if present == 0i64 { return false }
-        if !woa_valid_uuid(id.clone()) || !woa_oid(base_commit.clone()) || !woa_branch(base_branch.clone()) {
+        if !host_blood.util.valid_uuid_v4_exact(id.clone()) || !host_blood.util.is_full_oid(base_commit.clone()) || !woa_branch(base_branch.clone()) {
             return false
         }
         if branch != "sakti/m/${mission}/${id}" { return false }
@@ -857,31 +857,7 @@ priv fn woa_q(value: str) -> str {
 }
 
 priv fn woa_sha256_text(text: str) -> str {
-    let bytes = std.bytes.of_str(text)
-    woa_hex_lower(std.crypto.sha256(bytes.view_of()))
-}
-
-priv fn woa_hex_lower(bytes: [u8; 32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for i in 0..32 {
-        let byte = bytes[i]
-        let high = byte >> 4u8
-        let low = byte & 15u8
-        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
-        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
-    }
-    out.to_str() ?? ""
-}
-
-priv fn woa_oid(value: str) -> bool {
-    if value.len() != 40u64 && value.len() != 64u64 { return false }
-    for i in 0..value.len() {
-        let byte = value.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower { return false }
-    }
-    true
+    host_blood.util.sha256_hex(text)
 }
 
 priv fn woa_branch(value: str) -> bool {
@@ -897,25 +873,6 @@ priv fn woa_branch(value: str) -> bool {
         if byte == '~' || byte == '^' || byte == ':' || byte == '?' || byte == '*'
             || byte == '[' || byte == '\\' {
             return false
-        }
-    }
-    true
-}
-
-priv fn woa_valid_uuid(value: str) -> bool {
-    if value.len() != 36u64 { return false }
-    for i in 0..36u64 {
-        let byte = value.byte(i)
-        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
-            if byte != '-' { return false }
-        } else if i == 14u64 {
-            if byte != '4' { return false }
-        } else if i == 19u64 {
-            if byte != '8' && byte != '9' && byte != 'a' && byte != 'b' { return false }
-        } else {
-            let digit = byte >= '0' && byte <= '9'
-            let lower = byte >= 'a' && byte <= 'f'
-            if !digit && !lower { return false }
         }
     }
     true

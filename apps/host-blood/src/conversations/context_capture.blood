@@ -31,7 +31,7 @@ pub fn record_started_acp_input(
     path: str, purpose: str, input: PreparedAcpInput,
 ) -> () needs { std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(path) ?? false) { return }
-    let captured_ms = host_blood.projects.onboarding.now_ms()
+    let captured_ms = host_blood.util.now_ms()
     if input.selection.agent_id == host_blood.agents.providers.vibe.VIBE_AGENT_ID {
         let saved = try record_fresh_vibe_input(path, purpose, input, captured_ms)
         if saved is .Ok(true) { return }
@@ -113,7 +113,7 @@ pub fn start_context_tool(
                 [
                     sql.text(operation),
                     sql.text(tool),
-                    sql.int(host_blood.projects.onboarding.now_ms().to_i64()),
+                    sql.int(host_blood.util.now_ms().to_i64()),
                     bounded_tool_payload(arguments),
                 ],
             )?
@@ -137,7 +137,7 @@ pub fn finish_context_tool(
                  WHERE ordinal=?1 AND status='running'",
                 [
                     sql.int(ordinal),
-                    sql.int(host_blood.projects.onboarding.now_ms().to_i64()),
+                    sql.int(host_blood.util.now_ms().to_i64()),
                     sql.text(if ok { "completed" } else { "failed" }),
                     bounded_tool_payload(payload),
                 ],
@@ -228,11 +228,11 @@ fn raw_event_json(
     let payload_json = if payload.is_empty() { "null".clone() } else { payload }
     let redacted_json = if redacted { "true" } else { "false" }
     let truncated_json = if truncated { "true" } else { "false" }
-    "{\"seq\":${seq},\"observed_ms\":${host_blood.projects.onboarding.now_ms()},\"channel\":${std.json.encode(channel)},\"direction\":${dir},\"kind\":${std.json.encode(kind)},\"label\":${std.json.encode(label)},\"script_id\":${script},\"call_id\":${call},\"payload\":${payload_json},\"redacted\":${redacted_json},\"truncated\":${truncated_json}}"
+    "{\"seq\":${seq},\"observed_ms\":${host_blood.util.now_ms()},\"channel\":${std.json.encode(channel)},\"direction\":${dir},\"kind\":${std.json.encode(kind)},\"label\":${std.json.encode(label)},\"script_id\":${script},\"call_id\":${call},\"payload\":${payload_json},\"redacted\":${redacted_json},\"truncated\":${truncated_json}}"
 }
 
 priv fn raw_gap_json(seq: i64, label: str) -> str needs { std.sys.Clock } {
-    "{\"seq\":${seq},\"observed_ms\":${host_blood.projects.onboarding.now_ms()},\"channel\":\"adapter\",\"direction\":null,\"kind\":\"capture_gap\",\"label\":${std.json.encode(label)},\"script_id\":null,\"call_id\":null,\"payload\":null,\"redacted\":false,\"truncated\":false}"
+    "{\"seq\":${seq},\"observed_ms\":${host_blood.util.now_ms()},\"channel\":\"adapter\",\"direction\":null,\"kind\":\"capture_gap\",\"label\":${std.json.encode(label)},\"script_id\":null,\"call_id\":null,\"payload\":null,\"redacted\":false,\"truncated\":false}"
 }
 
 /// Open the durable raw evidence stream for one physical provider operation.

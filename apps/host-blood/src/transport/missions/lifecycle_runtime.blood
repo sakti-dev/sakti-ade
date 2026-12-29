@@ -49,7 +49,7 @@ priv fn lifecycle_route_for_action(action: str, ctx: RequestCtx) -> Option<str> 
             return .Some(iroh_error(422, "legacy_resume_unsupported"))
         }
         let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
-        let fresh = host_blood.missions.lifecycle.resume_all(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+        let fresh = host_blood.missions.lifecycle.resume_all(path, mission, input.body, host_blood.util.now_ms()) catch {
             error => return .Some(multi_error(error)),
         }
         return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
@@ -57,7 +57,7 @@ priv fn lifecycle_route_for_action(action: str, ctx: RequestCtx) -> Option<str> 
     if multi_enabled() && action == "work_slices_adjust" {
         let path = build_db() ?? return .Some(iroh_error(503, "store_unavailable"))
         let input = std.json.decode<AdjustmentEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
-        let accepted = host_blood.missions.delivery.adjust_slices(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+        let accepted = host_blood.missions.delivery.adjust_slices(path, mission, input.body, host_blood.util.now_ms()) catch {
             error => return .Some(multi_error(error)),
         }
         return .Some(iroh_reply(if accepted.replayed { 200 } else { 202 }, accepted.receipt))
@@ -66,7 +66,7 @@ priv fn lifecycle_route_for_action(action: str, ctx: RequestCtx) -> Option<str> 
     if action == "spec_put" {
         match try std.json.decode<SpecifySaveEnvelope>(text) {
             .Ok(input) => {
-                let review = host_blood.missions.specify.save_revision(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+                let review = host_blood.missions.specify.save_revision(path, mission, input.body, host_blood.util.now_ms()) catch {
                     error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
                 }
                 return .Some(iroh_reply(200, review))
@@ -75,7 +75,7 @@ priv fn lifecycle_route_for_action(action: str, ctx: RequestCtx) -> Option<str> 
         }
         match try std.json.decode<SpecifyPlainSaveEnvelope>(text) {
             .Ok(input) => {
-                let outcome = host_blood.missions.specify.save_plain(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+                let outcome = host_blood.missions.specify.save_plain(path, mission, input.body, host_blood.util.now_ms()) catch {
                     error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
                 }
                 return .Some(iroh_reply(if outcome.replayed { 200 } else { 201 }, outcome.saved))
@@ -87,7 +87,7 @@ priv fn lifecycle_route_for_action(action: str, ctx: RequestCtx) -> Option<str> 
     if action == "turns_cancel" {
         let input = std.json.decode<SpecifyCancelEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
-        let fresh = host_blood.missions.specify.cancel_turn(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+        let fresh = host_blood.missions.specify.cancel_turn(path, mission, input.body, host_blood.util.now_ms()) catch {
             error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
         }
         return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
@@ -102,7 +102,7 @@ priv fn lifecycle_route_for_action(action: str, ctx: RequestCtx) -> Option<str> 
 priv fn specify_recovery_reply(path: str, mission: str, request: host_blood.missions.lifecycle.RecoverSpecifyRequest) -> str needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
-    let accepted = host_blood.missions.specify.recover_for_build_with_outcome(path, mission, request, host_blood.projects.onboarding.now_ms()) catch {
+    let accepted = host_blood.missions.specify.recover_for_build_with_outcome(path, mission, request, host_blood.util.now_ms()) catch {
         error => return specify_error(host_blood.missions.specify.public_error(error)),
     }
     let turn = specify_wire_turn(host_blood.missions.specify.public_turn(accepted.turn))

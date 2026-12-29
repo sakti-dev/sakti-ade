@@ -15,18 +15,11 @@ const OBS_MAX_ID: u64 = 64
 
 /// Canonical lowercase UUIDv4, matching `work_slices::store::uuid`.
 pub fn canonical_uuid(value: str) -> bool {
-    if value.len() != 36 {
-        return false
-    }
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4 {
+    if !host_blood.util.valid_uuid_v4_exact(value) {
         return false
     }
     let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
-        return false
-    }
-    std.Uuid.text(parsed) == value
+    variant == 56 || variant == 57 || variant == 65 || variant == 66 || variant == 97 || variant == 98
 }
 
 @derive(sql.Row)

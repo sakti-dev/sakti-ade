@@ -264,7 +264,7 @@ pub fn pi_context_occupancy(
     let model_id = ps_str_field(model_raw, "id") ?? return .None
     let thinking_raw = pi_object_field_raw_last(state_json, "thinkingLevel") ?? "null"
     let measured = "[\"pi.context_usage.v1\",${std.json.encode(session_id)},${std.json.encode(stamp)},${std.json.encode(provider)},${std.json.encode(model_id)},${thinking_raw.trim()},${window}]"
-    let digest = pi_profile_hex_lower(std.crypto.sha256(std.bytes.of_str(measured).view_of()))
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(measured).view_of()))
     .Some(PiUsageSample {
         basis: "pi:contextUsage:${digest}",
         occupied_tokens,

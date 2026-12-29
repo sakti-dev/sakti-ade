@@ -211,13 +211,10 @@ priv fn resolve_scope(ids: Vec<str>) -> Vec<ProjectScope> needs { host_blood.pro
 /// version and variant nibbles, so an unusual spelling is `invalid_request` rather than a
 /// fresh turn.
 pub fn request_uuid(text: str) -> Option<str> {
-    if text.len() != 36 {
+    if !host_blood.util.valid_uuid(text) {
         return .None
     }
     let uuid = std.Uuid.parse(text) ?? return .None
-    if std.Uuid.version(uuid) != 4 { return .None }
-    let variant = text.byte(19)
-    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 { return .None }
     .Some(std.Uuid.text(uuid))
 }
 

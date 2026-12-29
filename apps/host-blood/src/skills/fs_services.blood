@@ -13,29 +13,9 @@ pub fn valid_relative_path(path: str) -> bool {
     true
 }
 
-pub fn valid_uuid_text(value: str) -> bool {
-    if value.len() != 36 {
-        return false
-    }
-    for index in 0..36 {
-        let byte = value.byte(index)
-        if index == 8 || index == 13 || index == 18 || index == 23 {
-            if byte != 45 { return false }
-        } else if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)) {
-            return false
-        }
-    }
-    true
-}
-
 pub fn canonical_uuid_text(value: str) -> Option<str> {
-    if !valid_uuid_text(value) { return .None }
+    if !host_blood.util.valid_uuid(value) { return .None }
     let parsed = try { std.Uuid.parse(value)? } catch { _ => return .None }
-    if std.Uuid.version(parsed) != 4 { return .None }
-    let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
-        return .None
-    }
     .Some(std.Uuid.text(parsed))
 }
 
@@ -124,8 +104,7 @@ pub layer PackageSource.Git(data_dir: str): PackageSource needs {
         }
         let url = "https://github.com/${source}.git"
         let cmd = std.sys.command(git.clone())
-        std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+        host_blood.util.git_guard_base(mut cmd)
         std.sys.arg(mut cmd, "clone")
         std.sys.arg(mut cmd, "--depth=1")
         std.sys.arg(mut cmd, "--no-tags")

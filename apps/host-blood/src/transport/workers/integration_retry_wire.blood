@@ -58,7 +58,7 @@ priv fn integration_retry_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     } {
         host_blood.missions.integration.retry_integration(
             path, mission, attempt, request_id.clone(),
-            host_blood.projects.onboarding.now_ms(),
+            host_blood.util.now_ms(),
         ) catch {
             error => return .Some(integration_retry_error(error)),
         }

@@ -290,10 +290,6 @@ priv fn wrc_git_branch(value: str) -> bool {
     true
 }
 
-priv fn wrc_canonical_uuid(value: str) -> bool {
-    host_blood.workers.attempt_details.canonical_uuid(value)
-}
-
 priv fn wrc_decode_spec(raw: str) -> WrcSpec fails { WorkspaceRecoveryError } {
     let decoded = std.json.decode<host_blood.missions.specify.ReferenceRevision>(raw) ?? fail .Store
     if decoded.origin != "user" && decoded.origin != "leader" { fail .Store }
@@ -396,12 +392,12 @@ priv fn wrc_authorized(
             branch: branch, location: location, path: path, directory_id: directory_id,
         })
     }
-    if !wrc_canonical_uuid(mission.clone()) || !wrc_canonical_uuid(build.clone()) {
+    if !host_blood.util.valid_uuid_v4_exact(mission.clone()) || !host_blood.util.valid_uuid_v4_exact(build.clone()) {
         fail .Store
     }
     if members.len() < 1u64 || members.len() > 8u64 { fail .Store }
     for member in members.view_of() {
-        if !wrc_canonical_uuid(member.id.clone())
+        if !host_blood.util.valid_uuid_v4_exact(member.id.clone())
             || member.branch != "sakti/m/${mission}/${member.id}"
             || !wrc_git_branch(member.base_branch.clone())
             || !host_blood.util.is_full_oid(member.base_commit.clone())
@@ -686,21 +682,6 @@ priv fn wrc_current_selection(
     .Some(WrcCurrent { declaration: declaration, selection: expected })
 }
 
-priv fn wrc_hex_lower(bytes: [u8; 32]) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    for byte in bytes {
-        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
-        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
-    }
-    out
-}
-
-priv fn wrc_sha256(text: str) -> str {
-    let bytes = std.bytes.of_str(text)
-    wrc_hex_lower(std.crypto.sha256(bytes.view_of()))
-}
-
 priv fn wrc_json_opt(value: Option<str>) -> str {
     match value {
         .Some(text) => std.json.encode(text),
@@ -888,7 +869,7 @@ priv fn wrc_authority(
 
     let part1 = "[${std.json.encode(build)},${std.json.encode(attempt)},${wrc_slice_json(current.declaration)},${wrc_spec_json(ledger.spec)},${selection_json},null,${std.json.encode(mode)}]"
     let part2 = "[${std.json.encode(row_directory)},${std.json.encode(row_branch)},${std.json.encode(row_pin)},${std.json.encode(row_cwd)},${members_json},${selection_json},${wrc_slice_json(assign_slice)},${std.json.encode(assign_spec)},${std.json.encode(assign_req)},${refs_json},${workflow_json}]"
-    wrc_sha256("[${part1},${part2}]")
+    host_blood.util.sha256_hex("[${part1},${part2}]")
 }
 
 // --- Durable check and boundary ---------------------------------------------
@@ -1281,7 +1262,7 @@ pub fn worker_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryC
                     let title = wr_sql_text_cell(rows, index, 2u64)?
                     let worker_attempt = wr_sql_text_cell(rows, index, 3u64)?
                     let generation = wrc_u64(rows, index, 4u64)?
-                    if !recovery_wire_uuid(mission_id.clone()) || !recovery_wire_uuid(attempt_id.clone()) {
+                    if !host_blood.util.valid_uuid_v4_exact(mission_id.clone()) || !host_blood.util.valid_uuid_v4_exact(attempt_id.clone()) {
                         continue
                     }
                     if wrc_exists_one(
@@ -1367,9 +1348,9 @@ pub fn resume_worker_workspace_recovery(
     std.sys.Fs, std.sys.Clock, std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if target.scope != "worker"
-        || !wrc_canonical_uuid(request_id.clone())
-        || !wrc_canonical_uuid(target.mission_id.clone())
-        || !wrc_canonical_uuid(target.attempt_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(target.mission_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(target.attempt_id.clone())
     { fail .Store }
 
     let existing = stored_workspace_recovery_receipt(

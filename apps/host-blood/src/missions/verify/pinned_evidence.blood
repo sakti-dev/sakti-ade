@@ -218,17 +218,7 @@ priv fn pe_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn pe_guards(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
     std.sys.arg(mut cmd, "--literal-pathspecs")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "core.quotePath=false")

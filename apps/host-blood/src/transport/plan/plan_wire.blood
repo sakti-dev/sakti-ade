@@ -132,7 +132,7 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
 priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     provide { host_blood.plan.Store.Sqlite(path) } {
         if recover {
-            if (try host_blood.plan.Store.recover(host_blood.plan.now_ms())).is_err() {
+            if (try host_blood.plan.Store.recover(host_blood.util.now_ms())).is_err() {
                 return -1
             }
             return 0
@@ -325,8 +325,8 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
         if recover == 1 {
             WorkerRecoveryStop.set(0u8)
             host_blood.toolkits.codemode.recover_approval_leases(path) ?? return -17
-            let _ = host_blood.toolkits.codemode.interrupt_durable_runs(path, host_blood.plan.now_ms()) ?? return -19
-            let _ = host_blood.toolkits.subagents.recover_children(path, host_blood.plan.now_ms()) ?? return -20
+            let _ = host_blood.toolkits.codemode.interrupt_durable_runs(path, host_blood.util.now_ms()) ?? return -19
+            let _ = host_blood.toolkits.subagents.recover_children(path, host_blood.util.now_ms()) ?? return -20
             host_blood.toolkits.codemode.recover_assessment_attempts(path) ?? return -21
             if merge_enabled() || multi_enabled() {
                 host_blood.missions.merge.reconcile_interrupted_merge_repairs(path) ?? return -21
@@ -353,8 +353,8 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             return captain + leader
         }
         if recover == 4 {
-            host_blood.toolkits.subagents.interrupt_plan_background(path, host_blood.plan.now_ms()) ?? return -20
-            interrupt_leader_background(path, host_blood.plan.now_ms()) ?? return -20
+            host_blood.toolkits.subagents.interrupt_plan_background(path, host_blood.util.now_ms()) ?? return -20
+            interrupt_leader_background(path, host_blood.util.now_ms()) ?? return -20
             return 0
         }
         if recover == 5 { return dispatch_worker_recovery(path) }

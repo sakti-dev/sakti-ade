@@ -190,17 +190,7 @@ priv const SP_GIT_TIMEOUT_NS: u64 = 8000000000
 priv const SP_GIT_OUTPUT_LIMIT: u64 = 16384
 
 priv fn sp_git_guard(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
 }
 
 priv fn sp_head_commit(where: str, expected: str) -> bool needs {

@@ -55,7 +55,7 @@ priv fn publish_worker_overflow(
                         scope: .Worker, conversation_id: scope.mission_id.clone(),
                         turn_id: scope.attempt_id.clone(), script_id: script_id.clone(),
                     },
-                    artifact_id.clone(), content, host_blood.plan.now_ms(),
+                    artifact_id.clone(), content, host_blood.util.now_ms(),
                 ) ?? fail .Unavailable
                 slot.with(|mut held: Option<host_blood.toolkits.codemode.OverflowArtifact>| -> () {
                     held = .Some(artifact)

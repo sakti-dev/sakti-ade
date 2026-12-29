@@ -34,21 +34,6 @@ priv fn inv_percent_decode(value: str) -> Option<str> {
     }
 }
 
-priv fn inv_canonical_uuid(value: str) -> bool {
-    if value.len() != 36 {
-        return false
-    }
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4 {
-        return false
-    }
-    let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
-        return false
-    }
-    std.Uuid.text(parsed) == value
-}
-
 priv fn inv_parse_limit(value: str) -> Option<u64> {
     if value.is_empty() {
         return .None
@@ -120,7 +105,7 @@ priv fn inv_parse_query(raw: str, proposals: bool) -> Option<InvQuery> {
             return .None
         }
         if origin is .Some(id) {
-            if !inv_canonical_uuid(id) {
+            if !host_blood.util.valid_uuid_v4_exact(id) {
                 return .None
             }
         }

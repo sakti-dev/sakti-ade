@@ -365,7 +365,7 @@ pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallb
         text: request.text.clone(),
         selection_json: std.json.encode(effective),
         requested_json: .Some(raw),
-    }, revision, host_blood.projects.onboarding.now_ms())?
+    }, revision, host_blood.util.now_ms())?
 }
 
 // --- Running a turn ---------------------------------------------------------

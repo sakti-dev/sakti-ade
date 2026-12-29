@@ -135,16 +135,6 @@ priv const CAPTAIN_EFFECTS_SQL: str =
        OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='plan'
             AND turn_id IN (?1,(SELECT attempt_id FROM captain_attempts WHERE logical_id=?1)))"
 
-/// Canonical lowercase UUIDv4, matching Rust's Captain attempt check.
-priv fn cp_uuid(value: str) -> bool {
-    if !host_blood.missions.specify.valid_uuid(value) { return false }
-    for i in 0..value.len() {
-        let byte = value.byte(i)
-        if byte >= 65 && byte <= 70 { return false }
-    }
-    true
-}
-
 priv fn cp_candidate(tx: sql.Tx) -> Option<(str, str)> needs {
     sql.Db,
 } fails { WorkspaceRecoveryError } {
@@ -236,7 +226,7 @@ pub fn list_captain_workspace_recovery(
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Vec<str> {
                 let .Some((logical, attempt)) = cp_candidate(tx)? else { return [] }
-                if !cp_uuid(attempt.clone()) { return [] }
+                if !host_blood.util.valid_uuid_v4_exact(attempt.clone()) { return [] }
                 let mission = cp_mission(tx)?
                 let reason: Option<str> = cp_blocker(tx, path.clone(), logical.clone())?
                 // Discovery is advisory. Keep authority inspection outside a write lock and
@@ -531,8 +521,7 @@ priv fn cpt_git_text(
         .None => return .None,
     }
     let cmd = std.sys.command(git)
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    host_blood.util.git_guard_base(mut cmd)
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, root)
     for i in 0..args.len() {

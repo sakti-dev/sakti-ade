@@ -93,18 +93,9 @@ pub fn workspace_recovery_scopes() -> Vec<str> {
     ]
 }
 
-priv fn recovery_wire_uuid(value: str) -> bool {
-    if !host_blood.missions.specify.valid_uuid(value) { return false }
-    for i in 0..value.len() {
-        let byte = value.byte(i)
-        if byte >= 65 && byte <= 70 { return false }
-    }
-    true
-}
-
 /// Requests that reorder the same targets produce the same stored identity.
 pub fn canonical_workspace_recovery_items(input: WorkspaceRecoverySubmission) -> Option<Vec<WorkspaceRecoveryTarget>> {
-    if !recovery_wire_uuid(input.request_id) || input.items.is_empty() { return .None }
+    if !host_blood.util.valid_uuid_v4_exact(input.request_id) || input.items.is_empty() { return .None }
     let items = input.items.clone()
     items.sort_by { left, right =>
         if left.mission_id < right.mission_id { .Less }
@@ -114,8 +105,8 @@ pub fn canonical_workspace_recovery_items(input: WorkspaceRecoverySubmission) ->
     for i in 0..items.len() {
         let item = items[i]
         if !known_workspace_recovery_scope(item.scope)
-            || !recovery_wire_uuid(item.mission_id)
-            || !recovery_wire_uuid(item.attempt_id) { return .None }
+            || !host_blood.util.valid_uuid_v4_exact(item.mission_id)
+            || !host_blood.util.valid_uuid_v4_exact(item.attempt_id) { return .None }
         if i > 0 && items[i - 1].mission_id == item.mission_id { return .None }
     }
     .Some(items)
@@ -178,9 +169,9 @@ priv fn wr_decode_row_inner(
     let scope = wire_str(wire_field(root, "scope")?)?
     if scope != expected_scope { fail .Invalid }
     let mission_id = wire_str(wire_field(root, "mission_id")?)?
-    if !recovery_wire_uuid(mission_id.clone()) { fail .Invalid }
+    if !host_blood.util.valid_uuid_v4_exact(mission_id.clone()) { fail .Invalid }
     let attempt_id = wire_str(wire_field(root, "attempt_id")?)?
-    if !recovery_wire_uuid(attempt_id.clone()) { fail .Invalid }
+    if !host_blood.util.valid_uuid_v4_exact(attempt_id.clone()) { fail .Invalid }
     let title = wire_str(wire_field(root, "title")?)?
     if title.trim().is_empty() { fail .Invalid }
     let state = wire_str(wire_field(root, "state")?)?
@@ -222,8 +213,8 @@ pub fn valid_workspace_recovery_row(
     row: WorkspaceRecoveryRow, expected_scope: str,
 ) -> bool {
     let scope_ok = row.scope == expected_scope
-    let mission_ok = recovery_wire_uuid(row.mission_id.clone())
-    let attempt_ok = recovery_wire_uuid(row.attempt_id.clone())
+    let mission_ok = host_blood.util.valid_uuid_v4_exact(row.mission_id.clone())
+    let attempt_ok = host_blood.util.valid_uuid_v4_exact(row.attempt_id.clone())
     let title_ok = !row.title.trim().is_empty()
     let state = row.state.clone()
     let reason_ok = match row.reason {
@@ -379,7 +370,7 @@ pub fn workspace_recovery_candidate_rows(path: str, query: str) -> Vec<Workspace
     for i in 0..rows.len() {
         let mission_id = wr_sql_text_cell(rows, i, 0)?
         let attempt_id = wr_sql_text_cell(rows, i, 1)?
-        if recovery_wire_uuid(mission_id.clone()) && recovery_wire_uuid(attempt_id.clone()) {
+        if host_blood.util.valid_uuid_v4_exact(mission_id.clone()) && host_blood.util.valid_uuid_v4_exact(attempt_id.clone()) {
             out.push(WorkspaceRecoveryCandidate {
                 mission_id, attempt_id, title: wr_sql_text_cell(rows, i, 2)?,
             })

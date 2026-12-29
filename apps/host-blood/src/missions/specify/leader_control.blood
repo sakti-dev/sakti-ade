@@ -204,7 +204,7 @@ pub fn leader_rework_current(path: str, mission_id: str, turn_id: str) -> bool n
 }
 
 priv fn lc_valid_uuid(value: str) -> bool {
-    valid_uuid(value)
+    host_blood.util.valid_uuid(value)
 }
 
 priv fn lc_valid_slice_id(id: str) -> bool {

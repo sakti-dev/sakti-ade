@@ -2,11 +2,7 @@ namespace host_blood.plan
 
 /// Full lowercase Git object ID guard from the typed starter.
 pub fn valid_commit_id(id: str) -> bool {
-    if id.len() != 40 && id.len() != 64 { return false }
-    for byte in id.chars() {
-        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return false }
-    }
-    true
+    host_blood.util.is_full_oid(id)
 }
 
 /// One Project's durable registry identity, including the private Git common directory.
@@ -98,17 +94,7 @@ priv const PINS_GIT_OUTPUT_LIMIT: u64 = 16384
 
 /// The same global guards the Project checkout policy applies to every Git child.
 priv fn pins_git_guard(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
 }
 
 /// A replaced environment: locale, no inherited search path, no repository-steering config, and

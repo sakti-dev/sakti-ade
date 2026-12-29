@@ -322,23 +322,7 @@ priv fn git_tool() -> Option<GitTool> needs { std.sys.Env, std.sys.Fs, std.sys.C
 /// hooks, no filesystem monitor, no protocol transport, no automatic maintenance, no submodule
 /// recursion, and no gitattributes outside the repository.
 priv fn guards(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "gc.auto=0")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "submodule.recurse=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    host_blood.util.git_guard_probe(mut cmd)
     std.sys.arg(mut cmd, "--literal-pathspecs")
 }
 

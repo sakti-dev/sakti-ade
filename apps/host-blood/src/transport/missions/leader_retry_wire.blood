@@ -1,20 +1,5 @@
 namespace host_blood
 
-priv fn leader_retry_canonical_uuid(value: str) -> bool {
-    if value.len() != 36 {
-        return false
-    }
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4 {
-        return false
-    }
-    let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
-        return false
-    }
-    std.Uuid.text(parsed) == value
-}
-
 priv fn leader_retry_error(
     error: host_blood.missions.approval.LeaderRetryError,
 ) -> str {
@@ -63,14 +48,14 @@ pub fn leader_retry_route_ctx(
 } {
     let mission_id = ctx.param("mission_id") ?? return .None
     let text = ctx.body
-    if !leader_retry_canonical_uuid(mission_id) {
+    if !host_blood.util.valid_uuid_v4_exact(mission_id) {
         return .Some(iroh_error(400, "invalid_request"))
     }
     let .Some(request) = leader_retry_body(text) else {
         return .Some(iroh_error(400, "invalid_request"))
     }
-    if !leader_retry_canonical_uuid(request.request_id.clone())
-        || !leader_retry_canonical_uuid(request.expected_attempt_id.clone())
+    if !host_blood.util.valid_uuid_v4_exact(request.request_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request.expected_attempt_id.clone())
     {
         return .Some(iroh_error(400, "invalid_request"))
     }

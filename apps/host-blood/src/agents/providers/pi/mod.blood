@@ -172,7 +172,7 @@ pub fn pi_ambient_identity_from_env(env: Vec<str>, salt: str) -> str {
             buf.push_str(value)
         }
     }
-    pi_profile_hex_lower(std.crypto.sha256(buf.view_of()))
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
 }
 
 /// Re-bind a replacement launch's credential profile against a prior salted

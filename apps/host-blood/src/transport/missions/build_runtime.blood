@@ -30,7 +30,7 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
 } {
     if build_db().is_none() { return 0 }
     provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
-        let now = host_blood.projects.onboarding.now_ms()
+        let now = host_blood.util.now_ms()
         if recover {
             let _ = host_blood.missions.work_slices.Slices.recover(now) ?? return -1
             let _ = host_blood.missions.build.interrupt_started_preparing(path)
@@ -54,7 +54,7 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
         let .Some(claim) = claimed else { return 0 }
         if vibe_worker_blocker(path, claim.build.mission_id) is .Some(code) {
             let _ = host_blood.missions.work_slices.Slices.finish(
-                claim, .Failed { code }, host_blood.projects.onboarding.now_ms(),
+                claim, .Failed { code }, host_blood.util.now_ms(),
             ) ?? return -1
             return 1
         }
@@ -72,7 +72,7 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             }),
         } {
             let outcome = host_blood.workers.Worker.run(claim)
-            let _ = host_blood.missions.work_slices.Slices.finish(claim, outcome, host_blood.projects.onboarding.now_ms()) ?? return -1
+            let _ = host_blood.missions.work_slices.Slices.finish(claim, outcome, host_blood.util.now_ms()) ?? return -1
             return 1
         }
     }

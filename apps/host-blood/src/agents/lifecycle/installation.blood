@@ -356,21 +356,7 @@ pub fn harness_install_relative(agent_id: str, command: str, is_npx: bool) -> st
 
 /// Validate a canonical lowercase RFC4122 UUIDv4 string.
 pub fn harness_install_valid_v4_uuid(value: str) -> bool {
-    if value.len() != 36u64 {
-        return false
-    }
-    let parsed = std.Uuid.parse(value.clone()) ?? return false
-    if std.Uuid.version(parsed) != 4u8 {
-        return false
-    }
-    if std.Uuid.text(parsed) != value {
-        return false
-    }
-    if value.byte(14u64) != '4' {
-        return false
-    }
-    let variant = value.byte(19u64)
-    variant == '8' || variant == '9' || variant == 'a' || variant == 'b'
+    host_blood.util.valid_uuid_v4_exact(value)
 }
 
 /// Initial status for a record before any install operation exists.

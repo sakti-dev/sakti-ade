@@ -78,17 +78,10 @@ pub layer Registry.Sqlite(path: str): Registry needs { std.sys.Fs, std.sys.Clock
 
 /// Accept an RFC 4122 UUIDv4 spelling in either case and return lowercase text.
 priv fn registry_uuid(value: str) -> Option<str> {
-    if value.len() != 36 {
+    if !host_blood.util.valid_uuid(value) {
         return .None
     }
-    let parsed = try { std.Uuid.parse(value)? } catch { std.Malformed => return .None }
-    if std.Uuid.version(parsed) != 4 {
-        return .None
-    }
-    let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
-        return .None
-    }
+    let parsed = try { std.Uuid.parse(value)? } catch { _ => return .None }
     .Some(std.Uuid.text(parsed))
 }
 

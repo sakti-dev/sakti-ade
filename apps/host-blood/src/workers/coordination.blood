@@ -675,7 +675,7 @@ pub layer WorkerCoordinationTools(db_path: str, run: CoordinationRun): host_bloo
         if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {
             return coord_refused("stale_attempt")
         }
-        let now = host_blood.projects.onboarding.now_ms()
+        let now = host_blood.util.now_ms()
         match call.name {
             "worker.update_todos" => {
                 let value = worker_update_todos(db_path.clone(), run.clone(), call.args_json, now) catch {

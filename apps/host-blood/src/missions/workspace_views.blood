@@ -801,17 +801,7 @@ priv fn ws_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn ws_git_guard(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
 }
 
 priv fn ws_git_text(git: str, where: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process } {
@@ -840,15 +830,7 @@ priv fn ws_git_text(git: str, where: str, args: [str], limit: u64) -> Option<str
 // --- Small guards -----------------------------------------------------------
 
 priv fn ws_valid_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40 && n != 64 { return false }
-    for index in 0..n {
-        let byte = text.byte(index)
-        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) {
-            return false
-        }
-    }
-    true
+    host_blood.util.is_full_oid(text)
 }
 
 priv fn ws_safe_component(value: str) -> bool {

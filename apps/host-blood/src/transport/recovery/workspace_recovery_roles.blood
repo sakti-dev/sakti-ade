@@ -25,15 +25,6 @@ pub layer AssessmentRecoveryOwner: host_blood.toolkits.codemode.AssessmentSubmis
     }
 }
 
-priv fn wr_assessment_uuid(value: str) -> bool {
-    if !host_blood.missions.specify.valid_uuid(value) { return false }
-    for i in 0..value.len() {
-        let byte = value.byte(i)
-        if byte >= 65 && byte <= 70 { return false }
-    }
-    true
-}
-
 /// Public discovery rows for the Assessment recovery scope, encoded with the
 /// shared six-field shape.
 pub fn list_assessment_workspace_recovery(
@@ -73,9 +64,9 @@ pub fn resume_assessment_workspace_recovery(
     host_blood.toolkits.codemode.AssessmentRecoveryVerifier,
 } fails { WorkspaceRecoveryError } {
     if target.scope != "assessment"
-        || !wr_assessment_uuid(request_id.clone())
-        || !wr_assessment_uuid(target.mission_id.clone())
-        || !wr_assessment_uuid(target.attempt_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(target.mission_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(target.attempt_id.clone())
     {
         fail .Invalid
     }

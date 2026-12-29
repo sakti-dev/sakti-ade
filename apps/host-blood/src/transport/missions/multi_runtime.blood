@@ -203,7 +203,7 @@ priv fn multi_tick(path: str, recover: bool) -> i32 needs {
         host_blood.missions.merge.Git.Host, host_blood.missions.delivery.Merger.Sqlite(path, true),
     } {
         if recover {
-            let _ = host_blood.missions.delivery.Scheduler.recover(host_blood.projects.onboarding.now_ms()) ?? return -1
+            let _ = host_blood.missions.delivery.Scheduler.recover(host_blood.util.now_ms()) ?? return -1
             host_blood.missions.delivery.recover_reviews(path) ?? return -1
             return 0
         }
@@ -215,7 +215,7 @@ priv fn multi_tick(path: str, recover: bool) -> i32 needs {
                 .Err(.Conflict) => return multi_block_integration(job, "integration_conflict"),
                 .Err(_) => return multi_block_integration(job, "integration_unavailable"),
             }
-            host_blood.missions.delivery.Scheduler.finish_integration(job, .Applied(receipt), host_blood.projects.onboarding.now_ms()) ?? return -1
+            host_blood.missions.delivery.Scheduler.finish_integration(job, .Applied(receipt), host_blood.util.now_ms()) ?? return -1
             return 1
         }
         let merged = host_blood.missions.delivery.Merger.tick() ?? return 0
@@ -243,7 +243,7 @@ priv fn multi_tick(path: str, recover: bool) -> i32 needs {
 }
 
 priv fn multi_block_integration(job: host_blood.missions.delivery.IntegrationJob, code: str) -> i32 needs { host_blood.missions.delivery.Scheduler, std.sys.Clock } {
-    host_blood.missions.delivery.Scheduler.finish_integration(job, .Blocked { code: code.clone() }, host_blood.projects.onboarding.now_ms()) ?? return -1
+    host_blood.missions.delivery.Scheduler.finish_integration(job, .Blocked { code: code.clone() }, host_blood.util.now_ms()) ?? return -1
     1
 }
 
@@ -285,7 +285,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
     host_blood.toolkits.scripts.ScriptBridge, std.os.Libc,
 } {
     if !multi_enabled() { return 0 }
-    let now = host_blood.projects.onboarding.now_ms()
+    let now = host_blood.util.now_ms()
     let adopted = host_blood.missions.lifecycle.adopt_ready_launch(path, now)
     if !multi_worker_ready(path) { return if adopted { 1 } else { 0 } }
     let advanced = host_blood.missions.delivery.advance_leader_adjustments(path, now)
@@ -398,7 +398,7 @@ priv fn multi_finish_worker(claim: host_blood.missions.work_slices.Claim, outcom
     host_blood.missions.delivery.Scheduler, std.sys.Clock,
 } {
     for _ in 0..25 {
-        let result = try host_blood.missions.delivery.Scheduler.finish_worker(claim, outcome, host_blood.projects.onboarding.now_ms())
+        let result = try host_blood.missions.delivery.Scheduler.finish_worker(claim, outcome, host_blood.util.now_ms())
         match result {
             .Ok(_) => return 1,
             .Err(.StaleAttempt) => return 0,

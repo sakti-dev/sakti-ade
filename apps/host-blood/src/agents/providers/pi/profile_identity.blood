@@ -3,21 +3,6 @@ namespace host_blood.agents.providers.pi
 priv const PI_PROFILE_LIMIT: u64 = 1024 * 1024
 priv const PI_PROFILE_KEY_LIMIT: u64 = 4096
 
-fn pi_profile_hex_lower(bytes: [u8; 32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(64)
-    for i in 0..32 {
-        let byte = bytes[i]
-        let high = byte >> 4u8
-        let low = byte & 15u8
-        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
-        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
-    }
-    match try out.to_str() {
-        .Ok(text) => text,
-        .Err(_) => "",
-    }
-}
-
 pub fn pi_split_model(value: str) -> Option<(str, str)> {
     host_blood.agents.split_provider_slash_model(value)
 }
@@ -526,7 +511,7 @@ fn pi_identity_material(source: str, definition: str, key: str, salt: str) -> st
     buf.push_str(definition.clone())
     buf.push_byte(0)
     buf.push_str(key.clone())
-    pi_profile_hex_lower(std.crypto.sha256(buf.view_of()))
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
 }
 
 /// Salted ambient provider profile from the sorted provider-key subset.
@@ -548,7 +533,7 @@ fn pi_ambient_identity(salt: str) -> str needs { std.sys.Env } {
             buf.push_str(value)
         }
     }
-    pi_profile_hex_lower(std.crypto.sha256(buf.view_of()))
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
 }
 
 /// Resolve the private Pi profile fingerprint for the pinned selection model

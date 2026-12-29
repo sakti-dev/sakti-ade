@@ -752,23 +752,12 @@ priv fn wc_authorized(
     let oid = row.clean_oid.clone()
     let op = row.operation_id.clone()
     if oid is .Some(value) {
-        if !wc_full_oid(value) { return false }
+        if !host_blood.util.is_full_oid(value) { return false }
     }
     if op is .Some(value) {
         if !wc_canonical(value) { return false }
     }
     wc_approved(tx, scope, selection)?
-}
-
-priv fn wc_full_oid(value: str) -> bool {
-    if value.len() != 40u64 && value.len() != 64u64 { return false }
-    for index in 0..value.len() {
-        let byte = value.byte(index)
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower { return false }
-    }
-    true
 }
 
 priv fn wc_state(tx: sql.Tx, aid: str) -> Option<str> needs {

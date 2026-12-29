@@ -292,18 +292,8 @@ priv fn preset_explore_tools() -> Vec<str> {
     ["read", "ls", "find", "grep", "web_fetch"]
 }
 
-priv fn hex_lower(bytes: [u8; 32]) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    for byte in bytes {
-        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
-        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
-    }
-    out
-}
-
 priv fn digest_text(material: str) -> str {
-    hex_lower(std.hash.blake3(std.bytes.of_str(material)))
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(material)))
 }
 
 priv fn paths_overlap(a: str, b: str) -> bool {

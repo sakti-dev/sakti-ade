@@ -75,12 +75,6 @@ pub fn path_under(root: str, path: str) -> bool {
     path.byte(root.len()) == '/'
 }
 
-/// Remove one trailing `\n`, or return `.None` if `text` does not end with `\n`.
-pub fn strip_trailing_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") { return .None }
-    .Some(text[0..text.len() - 1u64].clone())
-}
-
 /// Constant-style byte slice equality without panicking on mismatched lengths.
 pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {

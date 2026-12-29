@@ -175,8 +175,7 @@ priv fn clone_command_succeeds(git: str, parent: str, url: str, path: str) -> bo
     cmd.env = .Some(clone_environment())
     cmd.stdout = .Null
     cmd.stderr = .Null
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    host_blood.util.git_guard_base(mut cmd)
     std.sys.arg(mut cmd, "clone")
     std.sys.arg(mut cmd, "--no-recurse-submodules")
     std.sys.arg(mut cmd, "--")

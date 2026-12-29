@@ -366,7 +366,7 @@ priv layer WorkerTurnObserver(
                 "{\"text\":${std.json.encode(text.clone())}}",
             )
         }
-        let now = host_blood.projects.onboarding.now_ms()
+        let now = host_blood.util.now_ms()
         let appended = if message is .Some(sequence) {
             update_graph_chat(path.clone(), graph_chat_owner(claim.clone()), sequence, text.clone(), false) catch {
                 _ => return .StopUnavailable,

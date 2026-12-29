@@ -28,22 +28,6 @@ priv fn continuation_mode_label(mode: host_blood.missions.delivery.PermissionMod
     }
 }
 
-priv fn hex_digit(n: u8) -> u8 {
-    if n < 10u8 { 48u8 + n } else { 87u8 + n }
-}
-
-priv fn hex_lower(bytes: [u8; 32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    let i: u64 = 0u64
-    while i < 32u64 {
-        let b = bytes[i]
-        out.push_byte(hex_digit(b >> 4u8))
-        out.push_byte(hex_digit(b & 15u8))
-        i += 1u64
-    }
-    out.to_str() ?? ""
-}
-
 /// The Host-selected permission ID for one validated action in one run.
 ///
 /// The provider never supplies this ID. The same exact action in the same run
@@ -65,7 +49,7 @@ pub fn host_permission_id(run: PermissionRun, action: PermissionAction) -> str {
     }
     let encoded = std.json.encode(key)
     let digest = std.hash.blake3(std.bytes.of_str(encoded))
-    "hp_${hex_lower(digest)}"
+    "hp_${std.enc.hex_32(digest)}"
 }
 
 priv fn continuation_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {

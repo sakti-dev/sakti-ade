@@ -383,17 +383,7 @@ priv fn ps_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn ps_guards(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "gc.auto=0")
     std.sys.arg(mut cmd, "-c")
@@ -488,7 +478,7 @@ priv fn ps_object_is_commit(git: PsGit, where: str, oid: str) -> bool needs {
     ) else {
         return false
     }
-    let .Some(line) = host_blood.util.strip_trailing_newline(resolved) else { return false }
+    let .Some(line) = host_blood.util.without_final_newline(resolved) else { return false }
     std.text.ascii_lower_str(line) == oid
 }
 
@@ -518,7 +508,7 @@ priv fn ps_verify_checkout(tree: ViewRoot, git: PsGit) -> Option<PsStamp> needs 
         ["rev-parse", "--path-format=absolute", "--show-toplevel"],
         PS_PATH_LIMIT,
     ) else { return .None }
-    let .Some(top_line) = host_blood.util.strip_trailing_newline(top_text) else { return .None }
+    let .Some(top_line) = host_blood.util.without_final_newline(top_text) else { return .None }
     let top = std.path.resolve(top_line) ?? return .None
     if top != root { return .None }
     let .Some(common_text) = ps_git_text(
@@ -527,7 +517,7 @@ priv fn ps_verify_checkout(tree: ViewRoot, git: PsGit) -> Option<PsStamp> needs 
         ["rev-parse", "--path-format=absolute", "--git-common-dir"],
         PS_PATH_LIMIT,
     ) else { return .None }
-    let .Some(common_line) = host_blood.util.strip_trailing_newline(common_text) else { return .None }
+    let .Some(common_line) = host_blood.util.without_final_newline(common_text) else { return .None }
     let current_common = std.path.resolve(common_line) ?? return .None
     if current_common != common { return .None }
     .Some(PsStamp {

@@ -1,16 +1,5 @@
 namespace host_blood.projects
 
-/// Lowercase hex from raw Git path bytes, adapted from the typed starter.
-priv fn workspace_path_hex(bytes: [u8]) -> str {
-    let digits = "0123456789abcdef"
-    let result = ""
-    for byte in bytes {
-        std.text.push_scalar(mut result, digits.byte((byte / 16).to_u64()).to_u32())
-        std.text.push_scalar(mut result, digits.byte((byte % 16).to_u64()).to_u32())
-    }
-    result
-}
-
 // ---------------------------------------------------------------------------------------------
 // Read-only workspace views: WorkspaceRead.Git and RegisteredWorkspace.Sqlite
 // ---------------------------------------------------------------------------------------------
@@ -205,17 +194,7 @@ priv fn view_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn view_git_guards(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "gc.auto=0")
     std.sys.arg(mut cmd, "-c")
@@ -806,7 +785,7 @@ priv fn view_capture_listing(git: ViewGit, where: str, range: DiffRange, base: s
                 path: path,
                 path_raw: view_copy_bytes(raw),
                 path_utf8: utf8,
-                path_hex: workspace_path_hex(raw),
+                path_hex: host_blood.util.hex_bytes(raw),
                 observed: view_observation_none(),
             })
         } else {
@@ -846,7 +825,7 @@ priv fn view_capture_listing(git: ViewGit, where: str, range: DiffRange, base: s
                 path: path,
                 path_raw: view_copy_bytes(raw),
                 path_utf8: utf8,
-                path_hex: workspace_path_hex(raw),
+                path_hex: host_blood.util.hex_bytes(raw),
                 observed: view_observation_none(),
             }
             let found = false

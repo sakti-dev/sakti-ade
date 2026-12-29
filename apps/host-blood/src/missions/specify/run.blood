@@ -830,7 +830,7 @@ priv layer SpecifyLeaderObserver(
     }
 
     fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
-        let now_ms = host_blood.projects.onboarding.now_ms()
+        let now_ms = host_blood.util.now_ms()
         match try Store.append(mission_id.clone(), turn_id.clone(), text.clone(), now_ms) {
             .Ok(_) => (),
             .Err(.StaleAttempt) => return .StopCancelled,
@@ -971,14 +971,14 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs {
         host_blood.projects.onboarding.Review.Git
     } {
         if recover {
-            let _ = Store.recover(host_blood.projects.onboarding.now_ms()) ?? return -1
+            let _ = Store.recover(host_blood.util.now_ms()) ?? return -1
             return 0
         }
         let next = next_job(config.db) ?? return -1
-        if next.is_none() && queue_graph_kickoff(config.db, host_blood.projects.onboarding.now_ms()) {
+        if next.is_none() && queue_graph_kickoff(config.db, host_blood.util.now_ms()) {
             next = next_job(config.db) ?? return -1
         }
-        if next.is_none() && queue_leader_rework(config.db, host_blood.projects.onboarding.now_ms()) {
+        if next.is_none() && queue_leader_rework(config.db, host_blood.util.now_ms()) {
             next = next_job(config.db) ?? return -1
         }
         let .Some(job) = next else { return 0 }
@@ -988,7 +988,7 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs {
             .Err(_) => return -1,
         }
         let terminal = run_job(config, job, turn)
-        let now = host_blood.projects.onboarding.now_ms()
+        let now = host_blood.util.now_ms()
         let settled = try Store.finish(job.mission_id, job.turn_id, terminal, now)
         let check_error: Option<str> = match settled {
             .Err(.CheckUnavailable) => .Some("contract_freeze_check_unavailable"),

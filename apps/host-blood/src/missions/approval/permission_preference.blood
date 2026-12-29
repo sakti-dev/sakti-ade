@@ -28,18 +28,7 @@ pub enum PermissionPreferenceError {
 }
 
 priv fn pp_canonical_uuid(value: str) -> bool {
-    if value.len() != 36 {
-        return false
-    }
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4 {
-        return false
-    }
-    let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
-        return false
-    }
-    std.Uuid.text(parsed) == value
+    host_blood.util.valid_uuid_v4_exact(value)
 }
 
 /// Effective mode over an already-open transaction, matching the canonical

@@ -59,17 +59,7 @@ priv const GIT_OUTPUT_LIMIT: u64 = 16384
 /// Global guards every query carries: no pager, no lazy fetch, no replace objects, no hooks,
 /// no filesystem monitor, no protocol transport, and no automatic maintenance.
 priv fn git_guard(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
 }
 
 /// The canonical working directory a request path names, or nothing when the path does not

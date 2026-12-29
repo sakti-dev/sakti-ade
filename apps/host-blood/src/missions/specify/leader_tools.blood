@@ -251,18 +251,8 @@ priv fn lt_adjustment_pending_tx(tx: sql.Tx, build_id: str) -> bool needs {
     !rows.is_empty()
 }
 
-priv fn lt_hex_lower(bytes: [u8; 32]) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    for byte in bytes {
-        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
-        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
-    }
-    out
-}
-
 priv fn lt_state_uuid(material: str) -> str {
-    let hex = lt_hex_lower(std.hash.blake3(std.bytes.of_str(material)))
+    let hex = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(material)))
     let out = ""
     for index in 0..32u64 {
         if index == 8u64 || index == 12u64 || index == 16u64 || index == 20u64 {
@@ -1921,7 +1911,7 @@ pub layer LeaderCoordinationTools(
         if !build_id.is_empty() && capabilities.build_id != build_id {
             return lt_refused("stale_leader_turn")
         }
-        let now = host_blood.projects.onboarding.now_ms()
+        let now = host_blood.util.now_ms()
         let live_tools: Vec<str> = [
             "orchestration.status", "worker.message", "work_slice.manage",
         ]

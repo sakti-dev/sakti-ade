@@ -385,7 +385,7 @@ pub fn send_graph_chat(
                     .Some(closing) => {
                         if closing { fail ChatError.Closed }
                         let woke = wake_parked_graph_chat(
-                            tx, owner.clone(), host_blood.plan.now_ms(),
+                            tx, owner.clone(), host_blood.util.now_ms(),
                         )?
                         let .Some(next) = woke else { fail ChatError.Closed }
                         message_generation = next
@@ -462,7 +462,7 @@ pub fn finish_graph_chat(path: str, mission: str, slice: str, attempt: str, requ
                             sql"UPDATE blood_graph_chat_parked SET closing=1 WHERE attempt_id=${attempt.clone()}",
                         )?
                         let woke = wake_parked_graph_chat(
-                            tx, owner.clone(), host_blood.plan.now_ms(),
+                            tx, owner.clone(), host_blood.util.now_ms(),
                         )?
                         let .Some(next) = woke else { fail ChatError.Closed }
                         let _ = next
@@ -536,7 +536,7 @@ priv fn graph_chat_release_completion(path: str, run: CoordinationRun, state: st
 priv fn graph_chat_event(tx: sql.Tx, owner: GraphChatOwner, event: host_blood.conversations.Event) needs {
     sql.Db, std.sys.Clock,
 } fails { sql.Error } {
-    graph_chat_append_activity(tx, owner.build.clone(), owner.attempt.clone(), host_blood.plan.now_ms(), event)?
+    graph_chat_append_activity(tx, owner.build.clone(), owner.attempt.clone(), host_blood.util.now_ms(), event)?
 }
 
 priv fn graph_chat_reply_generation(tx: sql.Tx, owner: GraphChatOwner) -> i64 needs {
@@ -701,7 +701,7 @@ pub fn park_graph_chat(
                           AND status IN ('queued','dispatching') LIMIT 1",
                 )?
                 if pending is .Some(_) { return false }
-                let now = host_blood.plan.now_ms().to_i64()
+                let now = host_blood.util.now_ms().to_i64()
                 let _ = tx.exec(
                     sql"INSERT INTO blood_graph_chat_parked(
                             attempt_id,build_id,slice_id,mission_id,history_json,closing,created_ms)

@@ -962,14 +962,7 @@ priv fn maj_graph_park(
 }
 
 priv fn maj_uuid(value: str) -> bool {
-    if value.len() != 36u64 { return false }
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4u8 { return false }
-    let variant = value.byte(19)
-    if variant != 56u8 && variant != 57u8 && variant != 97u8 && variant != 98u8 {
-        return false
-    }
-    std.Uuid.text(parsed) == value
+    host_blood.util.valid_uuid_v4_exact(value)
 }
 
 priv fn maj_owner_error(

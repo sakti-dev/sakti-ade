@@ -85,13 +85,10 @@ pub layer Profiles.Sqlite(path: str): Profiles needs {
 /// Accept a version 4 RFC 4122 UUID in either case and return its canonical
 /// lowercase spelling, matching `validation::uuid` in the Rust Host.
 priv fn profiles_uuid(value: str) -> Option<str> {
-    if value.len() != 36 {
+    if !host_blood.util.valid_uuid(value) {
         return .None
     }
     let parsed = try { std.Uuid.parse(value)? } catch { _ => return .None }
-    if std.Uuid.version(parsed) != 4 {
-        return .None
-    }
     .Some(std.Uuid.text(parsed))
 }
 

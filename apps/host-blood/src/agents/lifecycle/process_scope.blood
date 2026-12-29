@@ -178,7 +178,7 @@ pub fn harness_scope_is_scratch_name(name: str) -> bool {
         return false
     }
     let candidate = inner[0u64..inner.len() - 4u64].clone()
-    scope_uuid_v4(candidate)
+    host_blood.util.valid_uuid_v4_exact(candidate)
 }
 
 pub fn harness_scope_valid_binding(receipt: ScopeReceipt) -> bool {
@@ -293,18 +293,4 @@ pub fn harness_scope_parse_scope_props(text: str) -> Option<ScopeProps> {
         control_group: control_group,
         delegate: delegate,
     })
-}
-
-/// Canonical lowercase RFC 4122 version 4 UUID text.
-priv fn scope_uuid_v4(value: str) -> bool {
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4u8 {
-        return false
-    }
-    let canonical = std.Uuid.text(parsed)
-    if canonical != value {
-        return false
-    }
-    let variant = canonical.byte(19u64)
-    (variant >= 56u8 && variant <= 57u8) || variant == 97u8 || variant == 98u8
 }

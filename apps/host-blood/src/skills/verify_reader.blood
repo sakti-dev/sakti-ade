@@ -429,19 +429,6 @@ priv struct VrLocalSkill {
     pub directory: str,
 }
 
-priv fn vr_sha256_hex(text: str) -> str {
-    let raw: [u8] = text
-    let digest = std.crypto.sha256(raw)
-    let out = std.bytes.Bytes.new()
-    for byte in digest {
-        let high = byte / 16u8
-        let low = byte % 16u8
-        out.push_byte(if high < 10u8 { 48u8 + high } else { 97u8 + high - 10u8 })
-        out.push_byte(if low < 10u8 { 48u8 + low } else { 97u8 + low - 10u8 })
-    }
-    out.to_str() ?? ""
-}
-
 /// Port of the Rust `skill_inventory::scan`: every `skills/<slug>/SKILL.md`
 /// under `roots`, deduplicated by canonical directory. Between aliases of one
 /// directory a lock source wins, then the shortest slug. Entries are ordered
@@ -485,7 +472,7 @@ priv fn vr_scan_local(roots: Vec<str>) -> Option<Vec<VrLocalSkill>> needs { Skil
                 .None => (),
             }
             let _ = entries.insert(directory.clone(), VrLocalSkill {
-                id: vr_sha256_hex(directory.clone()), blood_id: local_id_text(directory.clone()),
+                id: host_blood.util.sha256_hex(directory.clone()), blood_id: local_id_text(directory.clone()),
                 source: source, slug: name.clone(), directory: directory.clone(),
             })
         }

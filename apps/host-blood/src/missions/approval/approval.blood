@@ -414,18 +414,7 @@ priv fn approval_approve(path: str, proposal_id: str, request: ApproveRequest) -
 
 /// Canonical lowercase version 4 UUID with the RFC 4122 variant.
 priv fn canonical_uuid(value: str) -> bool {
-    if value.len() != 36 {
-        return false
-    }
-    let parsed = std.Uuid.parse(value) ?? return false
-    if std.Uuid.version(parsed) != 4 {
-        return false
-    }
-    let variant = value.byte(19)
-    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
-        return false
-    }
-    std.Uuid.text(parsed) == value
+    host_blood.util.valid_uuid_v4_exact(value)
 }
 
 priv fn valid_propose_shape(request: ProposeRequest) -> bool {
@@ -1428,13 +1417,7 @@ priv fn pf_basename(path: str) -> str {
 }
 
 priv fn pf_git_guard(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    host_blood.util.git_guard_base(mut cmd)
 }
 
 priv fn pf_git(program: str, root: str, args: [str]) -> Option<PfGitOut> needs { std.sys.Process } {
@@ -1460,19 +1443,7 @@ priv fn pf_git(program: str, root: str, args: [str]) -> Option<PfGitOut> needs {
 }
 
 priv fn pf_valid_oid(value: str) -> bool {
-    let n = value.len()
-    if n != 40 && n != 64 {
-        return false
-    }
-    for index in 0..n {
-        let byte = value.byte(index)
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
+    host_blood.util.is_full_oid(value)
 }
 
 priv fn pf_tip(root: str, branch: str) -> Option<str> needs {

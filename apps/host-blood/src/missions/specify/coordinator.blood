@@ -17,7 +17,7 @@ pub layer Specify.Live: Specify needs { Store, std.sys.Random, std.sys.Clock } {
         let id = std.Uuid.v4() ?? fail Error.StoreUnavailable
         let selection = request.selection ?? host_blood.agents.managed_default()
         let accepted = Store.start(mission_id, request.request_id, std.Uuid.text(id), request.text,
-            std.json.encode(selection), revision, host_blood.projects.onboarding.now_ms()) catch {
+            std.json.encode(selection), revision, host_blood.util.now_ms()) catch {
             error => fail public_error(error),
         }
         AcceptedTurn { turn: public_turn(accepted.turn), replayed: accepted.replayed }
@@ -28,14 +28,14 @@ pub layer Specify.Live: Specify needs { Store, std.sys.Random, std.sys.Clock } {
     }
 
     fn propose(scope: host_blood.toolkits.codemode.RunScope, proposal: Proposal) -> Review fails { Error } {
-        Store.propose(scope.mission_id, scope.attempt_id, proposal, host_blood.projects.onboarding.now_ms()) catch {
+        Store.propose(scope.mission_id, scope.attempt_id, proposal, host_blood.util.now_ms()) catch {
             error => fail public_error(error),
         }
     }
 
     fn confirm(mission_id: str, revision: u64) -> Review fails { Error } {
         let id = std.Uuid.v4() ?? fail Error.StoreUnavailable
-        Store.confirm(mission_id, std.Uuid.text(id), revision, host_blood.projects.onboarding.now_ms()) catch {
+        Store.confirm(mission_id, std.Uuid.text(id), revision, host_blood.util.now_ms()) catch {
             error => fail public_error(error),
         }
     }

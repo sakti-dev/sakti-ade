@@ -15,17 +15,5 @@ pub fn valid_slice_id(id: str) -> bool {
 
 /// Canonical lowercase RFC 4122 version-4 UUID, matching Rust `canonical`.
 pub fn canonical_uuid(value: str) -> bool {
-    if !host_blood.missions.specify.valid_uuid(value) {
-        return false
-    }
-    for ordinal in 0..36 {
-        if ordinal == 8 || ordinal == 13 || ordinal == 18 || ordinal == 23 {
-            continue
-        }
-        let byte = value.byte(ordinal)
-        if byte >= 65 && byte <= 70 {
-            return false
-        }
-    }
-    true
+    host_blood.util.valid_uuid_v4_exact(value)
 }

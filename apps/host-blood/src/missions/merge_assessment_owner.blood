@@ -1527,33 +1527,12 @@ priv fn ma_q(value: str) -> str {
     std.json.encode(value.clone())
 }
 
-priv fn ma_hex_lower(bytes: [u8; 32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for i in 0..32 {
-        let byte = bytes[i]
-        let high = byte >> 4u8
-        let low = byte & 15u8
-        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
-        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
-    }
-    out.to_str() ?? ""
-}
-
 priv fn ma_sha256_text(value: str) -> str {
-    let bytes = std.bytes.of_str(value)
-    ma_hex_lower(std.crypto.sha256(bytes.view_of()))
+    host_blood.util.sha256_hex(value)
 }
 
 priv fn ma_oid(value: str) -> bool {
-    let n = value.len()
-    if n != 40u64 && n != 64u64 { return false }
-    for i in 0..n {
-        let byte = value.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower { return false }
-    }
-    true
+    host_blood.util.is_full_oid(value)
 }
 
 priv fn ma_branch(value: str) -> bool {
@@ -1575,22 +1554,7 @@ priv fn ma_branch(value: str) -> bool {
 }
 
 priv fn ma_valid_uuid(value: str) -> bool {
-    if value.len() != 36u64 { return false }
-    for i in 0..36u64 {
-        let byte = value.byte(i)
-        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
-            if byte != '-' { return false }
-        } else if i == 14u64 {
-            if byte != '4' { return false }
-        } else if i == 19u64 {
-            if byte != '8' && byte != '9' && byte != 'a' && byte != 'b' { return false }
-        } else {
-            let digit = byte >= '0' && byte <= '9'
-            let lower = byte >= 'a' && byte <= 'f'
-            if !digit && !lower { return false }
-        }
-    }
-    true
+    host_blood.util.valid_uuid_v4_exact(value)
 }
 
 // --- Read-only checkout and Git evidence ----------------------------------
@@ -1721,17 +1685,7 @@ priv fn ma_git_raw(where: str, args: Vec<str>, limit: u64) -> Option<str> needs 
 
 priv fn ma_git(where: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command("git")
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
     std.sys.arg(mut cmd, "--literal-pathspecs")
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, where)

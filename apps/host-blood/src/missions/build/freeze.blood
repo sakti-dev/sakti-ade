@@ -90,13 +90,7 @@ priv struct FzMemberRow {
 }
 
 priv fn fz_full_oid(value: str) -> bool {
-    if value.len() != 40u64 && value.len() != 64u64 { return false }
-    for byte in std.bytes.of_str(value).view_of() {
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower { return false }
-    }
-    true
+    host_blood.util.is_full_oid(value)
 }
 
 priv fn fz_portable(path: str) -> bool {
@@ -124,17 +118,7 @@ priv fn fz_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn fz_git_args(mut cmd: std.sys.Command) {
-    std.sys.arg(mut cmd, "--no-pager")
-    std.sys.arg(mut cmd, "--no-lazy-fetch")
-    std.sys.arg(mut cmd, "--no-replace-objects")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "core.fsmonitor=false")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "protocol.allow=never")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "maintenance.auto=false")
+    host_blood.util.git_guard_offline(mut cmd)
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "gc.auto=0")
     std.sys.arg(mut cmd, "-c")

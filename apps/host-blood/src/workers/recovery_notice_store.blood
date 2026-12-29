@@ -362,7 +362,7 @@ priv fn rn_current(
     tx: sql.Tx,
     notice: str,
 ) -> Option<WorkerRecoveryClaim> needs { sql.Db } fails { sql.Error } {
-    if !rn_canonical_uuid(notice.clone()) {
+    if !host_blood.util.valid_uuid_v4_exact(notice.clone()) {
         return .None
     }
     let saved = tx.query_opt<RnCurrentRow>(
@@ -446,7 +446,7 @@ priv fn rn_current(
         process_group: process_group,
         mode: mode,
         round: round_raw.to_u32(),
-        output_digest: rn_sha256_hex(output.view_of()),
+        output_digest: host_blood.util.sha256_bytes_hex(output.view_of()),
         selection: selection,
         evidence: evidence,
     })
@@ -504,7 +504,7 @@ priv fn rn_evidence(
     project_id: str,
     attempt_id: str,
 ) -> Option<WorkerRecoveryEvidence> needs { sql.Db } fails { sql.Error } {
-    if !rn_canonical_uuid(attempt_id.clone()) {
+    if !host_blood.util.valid_uuid_v4_exact(attempt_id.clone()) {
         return .None
     }
     if !rn_authorized(tx, mission.clone(), build.clone(), spec_revision)? {
@@ -587,7 +587,7 @@ priv fn rn_evidence(
     let operation = row.operation_id.clone()
     let generation = row.generation
     let output = row.output.clone()
-    if !rn_canonical_uuid(operation.clone()) {
+    if !host_blood.util.valid_uuid_v4_exact(operation.clone()) {
         return .None
     }
     let newer = tx.scalar_opt<i64>(
@@ -681,27 +681,13 @@ priv fn rn_tail(output: str) -> Option<str> {
     .Some(output[first..output.len()].clone())
 }
 
-/// Lowercase hexadecimal SHA-256, the Rust `output_digest` encoding.
-priv fn rn_sha256_hex(bytes: [u8]) -> str {
-    let digest = std.crypto.sha256(bytes)
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for i in 0..32 {
-        let byte = digest[i]
-        let high = byte >> 4u8
-        let low = byte & 15u8
-        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
-        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
-    }
-    out.to_str() ?? ""
-}
-
 priv fn rn_authorized(
     tx: sql.Tx,
     mission: str,
     build: str,
     spec_revision: u32,
 ) -> bool needs { sql.Db } fails { sql.Error } {
-    if !rn_canonical_uuid(mission.clone()) || !rn_canonical_uuid(build.clone()) {
+    if !host_blood.util.valid_uuid_v4_exact(mission.clone()) || !host_blood.util.valid_uuid_v4_exact(build.clone()) {
         return false
     }
     let ledger = tx.query_opt<RnLedgerRow>(
@@ -747,7 +733,7 @@ priv fn rn_authorized(
         if present == 0i64 {
             return false
         }
-        if !rn_canonical_uuid(id.clone()) || !rn_oid(base_commit.clone()) || !rn_branch(base_branch.clone()) {
+        if !host_blood.util.valid_uuid_v4_exact(id.clone()) || !host_blood.util.is_full_oid(base_commit.clone()) || !rn_branch(base_branch.clone()) {
             return false
         }
         if branch != "sakti/m/${mission}/${id}" {
@@ -984,21 +970,6 @@ priv fn rn_plain(text: str) -> bool {
     !(run >= 24u64 && has_alpha && has_digit)
 }
 
-priv fn rn_oid(value: str) -> bool {
-    if value.len() != 40u64 && value.len() != 64u64 {
-        return false
-    }
-    for i in 0..value.len() {
-        let byte = value.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
-}
-
 priv fn rn_branch(value: str) -> bool {
     if value.len() == 0u64 || value.len() > 255u64 {
         return false
@@ -1022,35 +993,6 @@ priv fn rn_branch(value: str) -> bool {
         if byte == '~' || byte == '^' || byte == ':' || byte == '?' || byte == '*'
             || byte == '[' || byte == '\\' {
             return false
-        }
-    }
-    true
-}
-
-priv fn rn_canonical_uuid(value: str) -> bool {
-    if value.len() != 36u64 {
-        return false
-    }
-    for i in 0..36u64 {
-        let byte = value.byte(i)
-        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
-            if byte != '-' {
-                return false
-            }
-        } else if i == 14u64 {
-            if byte != '4' {
-                return false
-            }
-        } else if i == 19u64 {
-            if byte != '8' && byte != '9' && byte != 'a' && byte != 'b' {
-                return false
-            }
-        } else {
-            let digit = byte >= '0' && byte <= '9'
-            let lower = byte >= 'a' && byte <= 'f'
-            if !digit && !lower {
-                return false
-            }
         }
     }
     true

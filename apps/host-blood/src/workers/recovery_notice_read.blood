@@ -122,7 +122,7 @@ priv fn wrr_lookup(
         let aid = row.attempt_id.clone()
         let base = row.base_commit.clone()
         let branch = row.branch.clone()
-        if !rn_canonical_uuid(aid.clone()) || !rn_oid(base.clone()) {
+        if !host_blood.util.valid_uuid_v4_exact(aid.clone()) || !host_blood.util.is_full_oid(base.clone()) {
             return .Invalid
         }
         let worker_branch = "sakti/w/${mission}/${aid}"
@@ -242,7 +242,7 @@ priv fn wrr_lookup(
             },
         }
     }
-    if attempts.len() > 0u64 || !rn_canonical_uuid(build.clone()) {
+    if attempts.len() > 0u64 || !host_blood.util.valid_uuid_v4_exact(build.clone()) {
         return .Invalid
     }
     let .Some(project_id) = target_project else {

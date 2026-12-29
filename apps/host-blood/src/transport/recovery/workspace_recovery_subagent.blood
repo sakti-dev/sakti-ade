@@ -209,15 +209,6 @@ priv struct SgrOutcome {
     pub launch: Option<SgrLaunch>,
 }
 
-priv fn sgr_uuid(value: str) -> bool {
-    if !host_blood.missions.specify.valid_uuid(value) { return false }
-    for i in 0..value.len() {
-        let byte = value.byte(i)
-        if byte >= 65 && byte <= 70 { return false }
-    }
-    true
-}
-
 priv fn sgr_table_exists(
     tx: sql.Tx, name: str,
 ) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
@@ -415,7 +406,7 @@ priv fn sgr_current(
 ) -> bool needs {
     sql.Db, std.sys.Fs, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    if !sgr_uuid(row.id.clone()) || !sgr_uuid(row.op.clone()) || row.stamp.is_empty() {
+    if !host_blood.util.valid_uuid_v4_exact(row.id.clone()) || !host_blood.util.valid_uuid_v4_exact(row.op.clone()) || row.stamp.is_empty() {
         return false
     }
     let current = sgr_parent_stamp(
@@ -632,9 +623,9 @@ pub fn resume_subagent_workspace_recovery(
     std.sys.Fs, std.sys.Clock, std.sys.Random, SubagentRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
     if target.scope != "subagent"
-        || !sgr_uuid(request_id.clone())
-        || !sgr_uuid(target.mission_id.clone())
-        || !sgr_uuid(target.attempt_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(target.mission_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(target.attempt_id.clone())
     {
         fail .Invalid
     }
