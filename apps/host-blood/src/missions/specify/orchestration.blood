@@ -166,6 +166,7 @@ priv fn preview_parallel(nodes: Vec<PreviewNode>, projects: Vec<str>, max: bool)
         (max && (freezes.len() == 0u64 || freezes.len() > projects.len())) || (!max && freezes.len() != 0u64) {
         return PreviewGraph { ancestors, error: .Some("invalid_parallel_steps") }
     }
+    let freeze_projects: Vec<str> = []
     for node in nodes.view_of() {
         let unique: Vec<str> = []
         for dependency in node.dependencies.view_of() {
@@ -176,7 +177,14 @@ priv fn preview_parallel(nodes: Vec<PreviewNode>, projects: Vec<str>, max: bool)
         }
         if node.kind == .Todo { return PreviewGraph { ancestors, error: .Some("invalid_parallel_step_kind") } }
         if node.project.clone() is .Some(project) {
-            if !projects.contains(project) { return PreviewGraph { ancestors, error: .Some("unknown_orchestration_project") } }
+            if !projects.contains(project.clone()) { return PreviewGraph { ancestors, error: .Some("unknown_orchestration_project") } }
+            if node.kind == .Freeze {
+                // Reconciled with `leader_control.blood::lc_validate_parallel`.
+                if freeze_projects.contains(project.clone()) {
+                    return PreviewGraph { ancestors, error: .Some("duplicate_contract_freeze_project") }
+                }
+                freeze_projects.push(project)
+            }
         }
         if node.kind == .Freeze && (node.summary.trim().len() == 0u64 ||
             node.summary.len() > 1024u64 || node.dependencies.len() != 0u64) {
@@ -339,6 +347,41 @@ pub fn validate_orchestration_preview(
         return .Some(issue)
     }
     preview_coverage("max", max, max_graph, coverage.max, deliverables)
+}
+
+/// Pure `pub` wrapper for evaluating sequential orchestration steps independently.
+pub fn validate_seq_steps(steps: Vec<OrchestrationStep>) -> Option<str> {
+    let graph = preview_seq(preview_nodes(steps))
+    graph.error
+}
+
+/// Pure `pub` wrapper for evaluating `dag` / `max` orchestration steps.
+/// Returns the computed `ancestors` map so evals can measure antichain width & critical path.
+pub fn validate_parallel_steps(
+    steps: Vec<OrchestrationStep>, projects: Vec<str>, max: bool,
+) -> Result<Map<str, Vec<str>>, str> {
+    let graph = preview_parallel(preview_nodes(steps), projects, max)
+    if graph.error.clone() is .Some(err) {
+        return .Err(err)
+    }
+    .Ok(graph.ancestors)
+}
+
+/// Pure `pub` wrapper for validating deliverable coverage against a mode's `ancestors` map.
+pub fn validate_mode_coverage(
+    mode: str,
+    steps: Vec<OrchestrationStep>,
+    ancestors: Map<str, Vec<str>>,
+    coverage: Map<str, Vec<str>>,
+    deliverables: Vec<Deliverable>,
+) -> Option<PreviewIssue> {
+    preview_coverage(
+        mode,
+        preview_nodes(steps),
+        PreviewGraph { ancestors: ancestors.clone() },
+        coverage,
+        deliverables,
+    )
 }
 
 pub fn preview_agents(modes: OrchestrationModes) -> Vec<host_blood.agents.Configuration> {

@@ -1,0 +1,87 @@
+namespace host_blood.agents.runtime
+
+/// Control signal returned by `AgentObserver` callbacks without widening `fails`.
+/// `StopCompleted` and `StopUnavailable` let Plan recover mid-run `save_delta`
+/// errors without smuggling terminal states through `StopFailed`.
+@derive(Eq)
+pub enum ObserverAction {
+    Continue,
+    StopCancelled,
+    StopStale,
+    StopCompleted,
+    StopUnavailable,
+    StopFailed { code: str },
+}
+
+/// Stateful observers MUST store mutable state in linear `Shared<Mutex<T>>`
+/// (layers cannot capture `mut` borrows in Blood 0.0.25).
+/// Waves 1-3 keep `on_provider_call` on the existing `ProviderCall`/`AcpReply`
+/// seam; Wave 3.5A upgrades it once `runner.blood` is the sole loop caller.
+pub service AgentObserver {
+    fn check_continue(request_id: str, checkpoint: str) -> ObserverAction
+    fn on_text_delta(request_id: str, text: str) -> ObserverAction
+    fn on_codemode(request_id: str, code: str) -> ObserverAction
+    fn on_provider_call(request_id: str, frame: str, reply_frame: str, duration_ms: u64) -> ObserverAction
+    fn on_completed(request_id: str, final_text: str, truncated: bool) -> ObserverAction
+}
+
+pub layer NoopAgentObserver: AgentObserver {
+    fn check_continue(_request_id: str, _checkpoint: str) -> ObserverAction {
+        .Continue
+    }
+    fn on_text_delta(_request_id: str, _text: str) -> ObserverAction {
+        .Continue
+    }
+    fn on_codemode(_request_id: str, _code: str) -> ObserverAction {
+        .Continue
+    }
+    fn on_provider_call(_request_id: str, _frame: str, _reply_frame: str, _duration_ms: u64) -> ObserverAction {
+        .Continue
+    }
+    fn on_completed(_request_id: str, _final_text: str, _truncated: bool) -> ObserverAction {
+        .Continue
+    }
+}
+
+/// Optional inner Code Mode observer used by `ProcessRuntime.Observed` /
+/// `execute_process_observed` so evals capture real `tool_search` (`api()`),
+/// inner `ToolCall`/`ToolReply`, `error_kind`, `console_output`, and `error_line`.
+pub service CodeModeObserver {
+    fn on_search(query: str, returned_tools: Vec<str>)
+    fn on_tool_call(
+        tool_name: str,
+        args_json: str,
+        ok: bool,
+        error_kind: Option<str>,
+        result_preview: str,
+        duration_ms: u64,
+    )
+    fn on_script_done(
+        script: str,
+        ok: bool,
+        error_kind: Option<str>,
+        error_line: Option<u64>,
+        console_preview: str,
+        duration_ms: u64,
+    )
+}
+
+pub layer NoopCodeModeObserver: CodeModeObserver {
+    fn on_search(_query: str, _returned_tools: Vec<str>) {}
+    fn on_tool_call(
+        _tool_name: str,
+        _args_json: str,
+        _ok: bool,
+        _error_kind: Option<str>,
+        _result_preview: str,
+        _duration_ms: u64,
+    ) {}
+    fn on_script_done(
+        _script: str,
+        _ok: bool,
+        _error_kind: Option<str>,
+        _error_line: Option<u64>,
+        _console_preview: str,
+        _duration_ms: u64,
+    ) {}
+}

@@ -1,0 +1,162 @@
+namespace host_blood.agents.runtime
+
+@derive(std.Json, Eq)
+pub enum SpanRole {
+    Root,
+    Worker { role: str },
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum ToolSource {
+    SaktiSdk,
+    Codemode,
+    Mcp,
+    BuiltinNative,
+}
+
+@derive(std.Json, Eq)
+pub enum ToolStatus {
+    Ok,
+    Error { kind: str },
+    Blocked { reason: str },
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum SkillAction {
+    Listed,
+    Read,
+    ResourceRead,
+}
+
+@derive(std.Json, Eq)
+pub enum TerminationReason {
+    Completed,
+    Cancelled,
+    Stale,
+    Timeout,
+    MaxFrames,
+    Error { code: str },
+}
+
+/// Distinguishes per-step deltas (Pi), cumulative thread totals (Codex),
+/// and context-window occupancy snapshots (Vibe).
+@derive(std.Json, Copy, Eq)
+pub enum UsageMode {
+    Delta,
+    Cumulative,
+    ContextSnapshot,
+}
+
+@derive(std.Json)
+pub struct UsageSample {
+    pub mode: UsageMode,
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub context_used_tokens: Option<u64> = .None,
+    pub context_size_tokens: Option<u64> = .None,
+    pub cost_usd: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub enum TraceEvent {
+    InvokeAgent {
+        seq: u64,
+        ts_ms: u64,
+        span_id: str,
+        parent_span_id: Option<str>,
+        role: SpanRole,
+        provider: str,
+        model: str,
+        prompt: str,
+    },
+    ToolCallEvent {
+        seq: u64,
+        ts_ms: u64,
+        span_id: str,
+        parent_span_id: Option<str>,
+        role: SpanRole,
+        tool_name: str,
+        call_id: str,
+        source: ToolSource,
+        args_json: str,
+        args_hash: str,
+        status: ToolStatus,
+        output_preview: str,
+        duration_ms: u64,
+    },
+    CodeModeSearch {
+        seq: u64,
+        ts_ms: u64,
+        span_id: str,
+        parent_span_id: Option<str>,
+        role: SpanRole,
+        query: str,
+        returned_tools: Vec<str>,
+    },
+    CodeModeExec {
+        seq: u64,
+        ts_ms: u64,
+        span_id: str,
+        parent_span_id: Option<str>,
+        role: SpanRole,
+        script: str,
+        ok: bool,
+        error_kind: Option<str>,
+        error_line: Option<u64>,
+        console_preview: str,
+        duration_ms: u64,
+    },
+    SkillEvent {
+        seq: u64,
+        ts_ms: u64,
+        span_id: str,
+        parent_span_id: Option<str>,
+        role: SpanRole,
+        action: SkillAction,
+        skill_name: str,
+        path: str,
+        content_hash: str,
+    },
+    TurnUsage {
+        seq: u64,
+        ts_ms: u64,
+        span_id: str,
+        parent_span_id: Option<str>,
+        role: SpanRole,
+        sample: UsageSample,
+    },
+}
+
+/// Normalized trace emitted by `run_agent` / `run_agent_tool_free`.
+/// `ts_ms` values inside `events` are monotonic elapsed ms from run start.
+@derive(std.Json)
+pub struct EvalTrace {
+    pub schema_version: u32 = 1u32,
+    pub trial_id: str = "",
+    pub target_id: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub skill_bundle_hash: str = "",
+    pub policy_hash: str = "",
+    pub termination: TerminationReason = .Completed,
+    pub final_text: str = "",
+    pub events: Vec<TraceEvent> = [],
+    pub duration_ms: u64 = 0u64,
+    pub total_turns: u64 = 0u64,
+    pub total_tool_calls: u64 = 0u64,
+    pub has_usage: bool = false,
+    pub input_tokens: u64 = 0u64,
+    pub output_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub context_used_tokens: Option<u64> = .None,
+    pub context_size_tokens: Option<u64> = .None,
+    pub cost_usd: f64 = 0.0,
+}
+
+pub fn empty_trace(provider: str, model: str) -> EvalTrace {
+    EvalTrace {
+        provider: provider.clone(),
+        model: model.clone(),
+    }
+}

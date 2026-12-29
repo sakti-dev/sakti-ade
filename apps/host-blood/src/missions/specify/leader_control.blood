@@ -1368,3 +1368,70 @@ pub fn leader_rework_outcome(
     } catch { _ => return .None }
     found
 }
+
+priv fn lc_normalize_owned_path(path: str) -> str {
+    let trimmed = path.trim()
+    let start: u64 = 0u64
+    let end: u64 = trimmed.len()
+    while end > start && trimmed.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let cleaned: str = trimmed[start..end].clone()
+    while cleaned.starts_with("./") {
+        let next = cleaned[2u64..cleaned.len()].clone()
+        cleaned = next
+    }
+    while cleaned.starts_with("/") {
+        let next = cleaned[1u64..cleaned.len()].clone()
+        cleaned = next
+    }
+    cleaned
+}
+
+priv fn lc_paths_overlap(left: str, right: str) -> bool {
+    let a = lc_normalize_owned_path(left)
+    let b = lc_normalize_owned_path(right)
+    if a.is_empty() || b.is_empty() || a == "." || b == "." { return true }
+    if a == b { return true }
+    let a_prefix = "${a}/"
+    let b_prefix = "${b}/"
+    b.starts_with(a_prefix) || a.starts_with(b_prefix)
+}
+
+priv fn lc_incomparable(ancestors: Map<str, Vec<str>>, left: str, right: str) -> bool {
+    let left_anc = ancestors.lookup(left.clone()).unwrap_or([])
+    if left_anc.contains(right.clone()) { return false }
+    let right_anc = ancestors.lookup(right).unwrap_or([])
+    !right_anc.contains(left)
+}
+
+/// Validates that parallel handoffs (incomparable in `ancestors`) within the
+/// same `project_id` own disjoint directory/file prefixes.
+pub fn validate_handoffs_disjoint(
+    handoffs: Vec<LeaderControlHandoff>,
+    step_projects: Map<str, str>,
+    ancestors: Map<str, Vec<str>>,
+) -> Option<str> {
+    let count = handoffs.len()
+    for i in 0u64..count {
+        let .Some(left) = handoffs.get_view(i) else { continue }
+        let .Some(left_proj) = step_projects.lookup(left.step_id.clone()) else { continue }
+        for j in (i + 1u64)..count {
+            let .Some(right) = handoffs.get_view(j) else { continue }
+            if left.step_id == right.step_id { continue }
+            let .Some(right_proj) = step_projects.lookup(right.step_id.clone()) else { continue }
+            if left_proj != right_proj { continue }
+            if !lc_incomparable(ancestors.clone(), left.step_id.clone(), right.step_id.clone()) {
+                continue
+            }
+            for lp in left.owned_paths.view_of() {
+                for rp in right.owned_paths.view_of() {
+                    if lc_paths_overlap(lp.clone(), rp.clone()) {
+                        return .Some("overlapping_owned_paths:${left.step_id}:${right.step_id}:${lp}:${rp}")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}

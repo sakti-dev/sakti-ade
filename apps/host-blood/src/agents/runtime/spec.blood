@@ -1,0 +1,134 @@
+namespace host_blood.agents.runtime
+
+/// Decoupled from wire-bound `ToolkitRole` (`Plan | Specify | Worker | Verify`).
+@derive(std.Json, Copy, Eq)
+pub enum AgentRole {
+    Plan,
+    Specify,
+    Worker,
+    Verify,
+    Explore,
+    Onboarding,
+    Assessment,
+    Judge,
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum ProviderKind {
+    Vibe,
+    Pi,
+    Codex,
+}
+
+pub struct ProviderCapabilities {
+    pub provider: ProviderKind,
+    pub supports_codemode: bool,
+    pub supports_thinking: bool,
+    pub thinking_key: str,
+    pub thinking_values: Vec<str>,
+    pub supports_usage: bool,
+    pub supports_sampling_params: bool,
+    pub max_options: u64,
+    pub max_prompt_bytes: u64,
+    pub max_reply_bytes: u64,
+}
+
+@derive(std.Json, Eq)
+pub enum BuildError {
+    MissingProvider,
+    InvalidModel { provider: ProviderKind, model: str, reason: str },
+    UnsupportedThinking { provider: ProviderKind, level: str },
+    UnsupportedSamplingParams { provider: ProviderKind },
+    CodeModeUnsupported { provider: ProviderKind },
+    TooManyOptions { provider: ProviderKind, count: u64, max: u64 },
+    PromptTooLarge { provider: ProviderKind, bytes: u64, max_bytes: u64 },
+}
+
+@derive(Copy, Eq)
+pub enum TimeoutMode {
+    TotalMs(u64),
+    IdleMs(u64),
+}
+
+// NO `Copy` — `str` is owned affine in Blood 0.0.25.
+@derive(Eq)
+pub enum ReplyLimitMode {
+    Fail { code: str },
+    TruncateChars(u64),
+}
+
+@derive(Eq)
+pub enum CodeModePolicy {
+    Ignore,
+    Fail { code: str },
+    DispatchObserver,
+}
+
+@derive(Eq)
+pub enum ToolCallPolicy {
+    Allow,
+    Fail { code: str },
+}
+
+pub const CHECKPOINT_LOOP_TOP: str = "loop_top"
+pub const CHECKPOINT_BEFORE_TOOL_CALL: str = "before_tool_call"
+pub const CHECKPOINT_BEFORE_COMPLETED: str = "before_completed"
+
+pub struct LoopPolicy {
+    pub timeout: TimeoutMode,
+    pub reset_ledger_deadline_per_call: bool = false,
+    pub max_frames: Option<u64> = .None,
+    pub reply_limit: Option<ReplyLimitMode> = .None,
+    pub codemode_policy: CodeModePolicy = .Ignore,
+    pub tool_call_policy: ToolCallPolicy = .Allow,
+    pub poll_wait_ms: u64 = 100u64,
+}
+
+pub struct RolePreset {
+    pub role: AgentRole,
+    pub default_policy: LoopPolicy,
+    pub allowed_tools: Vec<str> = [],
+    pub withheld_tools: Vec<str> = [],
+    pub default_timeout_ms: u64 = 60_000u64,
+    pub shell_allowed: bool = false,
+}
+
+pub struct AgentSpec {
+    pub role: AgentRole,
+    pub request: host_blood.agents.RunRequest,
+    pub grant: Option<host_blood.toolkits.codemode.TurnGrant> = .None,
+    pub binding: str = "",
+    pub policy: LoopPolicy,
+    pub existing_run_id: Option<str> = .None,
+    pub close_on_exit: bool = true,
+    pub span_id: str = "root",
+    pub parent_span_id: Option<str> = .None,
+    pub record_trace: bool = true,
+}
+
+pub enum AgentOutcome {
+    Completed { run_id: str, text: str, truncated: bool, trace: Option<EvalTrace> },
+    Cancelled { run_id: str, partial_text: str, trace: Option<EvalTrace> },
+    Stale { run_id: str, partial_text: str, trace: Option<EvalTrace> },
+    Unavailable { run_id: str, partial_text: str, trace: Option<EvalTrace> },
+    TimedOut { run_id: str, partial_text: str, trace: Option<EvalTrace> },
+    Failed { run_id: str, code: str, partial_text: str, trace: Option<EvalTrace> },
+}
+
+/// Maps runtime `ProviderKind` to the worker agent_id expected by
+/// `leader_control.blood::lc_valid_worker` (`"mistral-vibe"` vs `"vibe"`).
+pub fn provider_to_leader_worker_id(provider: ProviderKind) -> str {
+    match provider {
+        .Vibe => "mistral-vibe",
+        .Pi => "pi",
+        .Codex => "codex",
+    }
+}
+
+pub fn provider_to_agent_id(provider: ProviderKind) -> str {
+    match provider {
+        .Vibe => "vibe",
+        .Pi => "pi",
+        .Codex => "codex",
+    }
+}

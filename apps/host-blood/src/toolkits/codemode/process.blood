@@ -14,8 +14,29 @@ pub layer ProcessRuntime(program: str): Runtime needs { ToolDispatcher, Cancella
     }
 }
 
+/// Observed variant preserving existing `ProcessRuntime` callers unchanged.
+/// Callers provide `host_blood.agents.runtime.CodeModeObserver` to capture
+/// `tool_search` (`api()`), inner `ToolCall`/`ToolReply`, `console_output`, and `error_line`.
+pub layer ProcessRuntime.Observed(program: str): Runtime needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
+} {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        execute_process_observed(program, script)?
+    }
+}
+
 pub fn execute_process(program: str, script: Script) -> Outcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+} fails { RuntimeError } {
+    provide { host_blood.agents.runtime.NoopCodeModeObserver } {
+        execute_process_observed(program, script)?
+    }
+}
+
+pub fn execute_process_observed(program: str, script: Script) -> Outcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
 } fails { RuntimeError } {
     let state: StatefulOutcome = execute_inner(program, script, .None, .Legacy)?
     state.outcome
@@ -27,6 +48,17 @@ pub fn execute_process_with_store(
     program: str, script: Script, snapshot: Vec<StoreEntry>, kind: OverflowScope,
 ) -> StatefulOutcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+} fails { RuntimeError } {
+    provide { host_blood.agents.runtime.NoopCodeModeObserver } {
+        execute_process_with_store_observed(program, script, snapshot, kind)?
+    }
+}
+
+pub fn execute_process_with_store_observed(
+    program: str, script: Script, snapshot: Vec<StoreEntry>, kind: OverflowScope,
+) -> StatefulOutcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
 } fails { RuntimeError } {
     let role = match kind {
         .Plan => SubagentDocumentRole.Captain,
@@ -41,6 +73,7 @@ priv fn execute_inner(
     program: str, script: Script, snapshot: Option<Vec<StoreEntry>>, role: SubagentDocumentRole,
 ) -> StatefulOutcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
 } fails { RuntimeError } {
     if script.code.len() > 65536 || script.timeout_ms == 0 || script.timeout_ms > MAX_SCRIPT_TIMEOUT_MS { fail .InvalidFrame }
     let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
@@ -57,11 +90,28 @@ priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError 
     std.sys.IoChild.write_all(mut child, std.bytes.of_str(line)) ?? fail RuntimeError.Unavailable
 }
 
+priv const OBSERVED_PREVIEW_BYTES: u64 = 4096u64
+
+priv fn cm_preview(text: str) -> str {
+    if text.len() <= OBSERVED_PREVIEW_BYTES { return text.clone() }
+    let end = text.floor_char_boundary(OBSERVED_PREVIEW_BYTES)
+    text[0u64..end]
+}
+
+priv fn cm_error_kind(reply: ToolReply) -> Option<str> {
+    if reply.ok { return .None }
+    if reply.result_json.contains("\"unknown_tool\"") { return .Some("unknown_tool") }
+    if reply.result_json.contains("\"invalid_request\"") { return .Some("invalid_request") }
+    .Some("tool_error")
+}
+
 priv fn exchange(
     mut child: std.sys.IoChild, script: Script, snapshot: Option<Vec<StoreEntry>>, role: SubagentDocumentRole,
 ) -> StatefulOutcome needs {
     ToolDispatcher, Cancellation, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
 } fails { RuntimeError } {
+    let started_ns = std.sys.Clock.now()
     let budget = deadline_in(script.timeout_ms)
     let line_count = script.code.lines().len()
     let code = std.json.encode(script.code)
@@ -100,8 +150,24 @@ priv fn exchange(
         let text = std.text.from_utf8_slice(bytes) ?? fail RuntimeError.InvalidFrame
         match parse_helper_frame(text.trim())? {
             .Finished { status, result_json, store_delta, console_output, error_line } => {
-                if status is .TimedOut { fail .TimedOut }
                 let completed: bool = status is .Completed
+                let script_err: Option<str> = if completed {
+                    .None
+                } else if status is .TimedOut {
+                    .Some("timed_out")
+                } else {
+                    .Some("runtime_error")
+                }
+                let elapsed_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+                host_blood.agents.runtime.CodeModeObserver.on_script_done(
+                    script.code.clone(),
+                    completed,
+                    script_err,
+                    error_line.clone(),
+                    cm_preview(console_output.clone().unwrap_or("")),
+                    elapsed_ms,
+                )
+                if status is .TimedOut { fail .TimedOut }
                 let published: Option<StoreDelta> = if completed { store_delta } else { .None }
                 return StatefulOutcome {
                     outcome: Outcome {
@@ -127,10 +193,22 @@ priv fn exchange(
     }
 }
 
-priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocumentRole, call: ToolCall) -> ToolReply needs { ToolDispatcher } {
+priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocumentRole, call: ToolCall) -> ToolReply needs {
+    ToolDispatcher, std.sys.Clock, host_blood.agents.runtime.CodeModeObserver,
+} {
     let invalid = ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }
     if call.name == "tool_search" {
-        let query = parse_tool_search_args(call.args_json) ?? return invalid
+        let query = parse_tool_search_args(call.args_json) ?? {
+            host_blood.agents.runtime.CodeModeObserver.on_tool_call(
+                "tool_search",
+                cm_preview(call.args_json),
+                false,
+                .Some("invalid_request"),
+                cm_preview(invalid.result_json.clone()),
+                0u64,
+            )
+            return invalid
+        }
         let declared = documents()
         let workspace = workspace_documents()
         for tool in workspace.view_of() { declared.push(tool.clone()) }
@@ -165,20 +243,62 @@ priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocument
         let names: Vec<str> = []
         for tool in matches.view_of() { names.push(tool.name.clone()) }
         let json = discovery_json(
-            Catalog { tools: names }, matches.view_of(), [namespace_declaration(), git_namespace_declaration()],
+            Catalog { tools: names.clone() }, matches.view_of(), [namespace_declaration(), git_namespace_declaration()],
         ) ?? return invalid
+        host_blood.agents.runtime.CodeModeObserver.on_search(query, names)
         return ToolReply { ok: true, result_json: json }
     }
     if call.name == "tool_call" {
-        let target = parse_tool_call_args(catalog, call.args_json) catch {
+        let target = parse_tool_call_args(catalog, call.args_json.clone()) catch {
             DiscoveryError.OutsideGrant { .. } => {
-                return ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
+                let out = ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
+                host_blood.agents.runtime.CodeModeObserver.on_tool_call(
+                    "tool_call",
+                    cm_preview(call.args_json),
+                    false,
+                    .Some("unknown_tool"),
+                    cm_preview(out.result_json.clone()),
+                    0u64,
+                )
+                return out
             },
-            _ => return invalid,
+            _ => {
+                host_blood.agents.runtime.CodeModeObserver.on_tool_call(
+                    "tool_call",
+                    cm_preview(call.args_json),
+                    false,
+                    .Some("invalid_request"),
+                    cm_preview(invalid.result_json.clone()),
+                    0u64,
+                )
+                return invalid
+            },
         }
-        return ToolDispatcher.invoke(scope, ToolCall {
-            call_id: call.call_id, name: target.name, args_json: target.arguments_json, source_line: call.source_line,
+        let call_start_ns = std.sys.Clock.now()
+        let out = ToolDispatcher.invoke(scope, ToolCall {
+            call_id: call.call_id, name: target.name.clone(), args_json: target.arguments_json.clone(), source_line: call.source_line,
         })
+        let call_ms = (std.sys.Clock.now() - call_start_ns) / 1_000_000u64
+        host_blood.agents.runtime.CodeModeObserver.on_tool_call(
+            target.name,
+            cm_preview(target.arguments_json),
+            out.ok,
+            cm_error_kind(out.clone()),
+            cm_preview(out.result_json.clone()),
+            call_ms,
+        )
+        return out
     }
-    ToolDispatcher.invoke(scope, call)
+    let call_start_ns = std.sys.Clock.now()
+    let out = ToolDispatcher.invoke(scope, call.clone())
+    let call_ms = (std.sys.Clock.now() - call_start_ns) / 1_000_000u64
+    host_blood.agents.runtime.CodeModeObserver.on_tool_call(
+        call.name,
+        cm_preview(call.args_json),
+        out.ok,
+        cm_error_kind(out.clone()),
+        cm_preview(out.result_json.clone()),
+        call_ms,
+    )
+    out
 }
