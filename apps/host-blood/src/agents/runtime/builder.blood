@@ -23,7 +23,7 @@ pub struct AgentBuilder {
 }
 
 pub fn AgentBuilder.new(role: AgentRole) -> AgentBuilder {
-    let preset = preset_for(role)
+    let defaults = role_spec(role)
     AgentBuilder {
         role: role,
         provider: .None,
@@ -31,7 +31,7 @@ pub fn AgentBuilder.new(role: AgentRole) -> AgentBuilder {
         thinking: .None,
         temperature: .None,
         seed: .None,
-        policy: preset.default_policy,
+        policy: defaults.default_policy,
         grant: .None,
         binding: "",
         request_id: "",

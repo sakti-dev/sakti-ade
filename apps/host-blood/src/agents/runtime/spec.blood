@@ -64,8 +64,13 @@ pub struct LoopPolicy {
     pub poll_wait_ms: u64 = 100u64,
 }
 
-pub struct RolePreset {
+/// Single source of truth describing one agent role's trace label, wire-bound
+/// role mappings, default loop policy, tool catalog, and shell capability.
+pub struct RoleSpec {
     pub role: AgentRole,
+    pub label: str,
+    pub config_role: Option<host_blood.agents.AgentRole> = .None,
+    pub toolkit_role: Option<host_blood.toolkits.codemode.ToolkitRole> = .None,
     pub default_policy: LoopPolicy,
     pub allowed_tools: Vec<str> = [],
     pub withheld_tools: Vec<str> = [],

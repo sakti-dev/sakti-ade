@@ -1,12 +1,15 @@
 namespace host_blood.agents.runtime
 
-/// One per-role preset matching the Host turn-loop matrix. `allowed_tools` is the
-/// candidate catalog for the role; `withheld_tools` always wins when a grant is
-/// built through `build_preset_grant`.
-pub fn preset_for(role: AgentRole) -> RolePreset {
+/// Return the canonical `RoleSpec` matching the Host turn-loop matrix.
+/// `allowed_tools` is the candidate catalog for the role; `withheld_tools`
+/// always wins when a grant is built through `build_role_grant`.
+pub fn role_spec(role: AgentRole) -> RoleSpec {
     match role {
-        .Plan => RolePreset {
+        .Plan => RoleSpec {
             role: .Plan,
+            label: "plan",
+            config_role: .Some(.Plan),
+            toolkit_role: .Some(.Plan),
             default_policy: LoopPolicy {
                 timeout: .TotalMs(30_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -37,8 +40,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 30_000u64,
             shell_allowed: false,
         },
-        .Specify => RolePreset {
+        .Specify => RoleSpec {
             role: .Specify,
+            label: "specify",
+            config_role: .Some(.Specify),
+            toolkit_role: .Some(.Specify),
             default_policy: LoopPolicy {
                 timeout: .TotalMs(30_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -66,8 +72,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 30_000u64,
             shell_allowed: true,
         },
-        .Worker => RolePreset {
+        .Worker => RoleSpec {
             role: .Worker,
+            label: "worker",
+            config_role: .Some(.Worker),
+            toolkit_role: .Some(.Worker),
             default_policy: LoopPolicy {
                 timeout: .IdleMs(55_000u64),
                 reset_ledger_deadline_per_call: true,
@@ -94,8 +103,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 55_000u64,
             shell_allowed: true,
         },
-        .Verify => RolePreset {
+        .Verify => RoleSpec {
             role: .Verify,
+            label: "verify",
+            config_role: .Some(.Verify),
+            toolkit_role: .Some(.Verify),
             default_policy: LoopPolicy {
                 timeout: .TotalMs(30_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -125,8 +137,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 30_000u64,
             shell_allowed: false,
         },
-        .Explore => RolePreset {
+        .Explore => RoleSpec {
             role: .Explore,
+            label: "explore",
+            config_role: .None,
+            toolkit_role: .None,
             default_policy: LoopPolicy {
                 timeout: .TotalMs(300_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -153,8 +168,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 300_000u64,
             shell_allowed: false,
         },
-        .Onboarding => RolePreset {
+        .Onboarding => RoleSpec {
             role: .Onboarding,
+            label: "onboarding",
+            config_role: .None,
+            toolkit_role: .None,
             default_policy: LoopPolicy {
                 timeout: .TotalMs(30_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -183,8 +201,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 30_000u64,
             shell_allowed: true,
         },
-        .Assessment => RolePreset {
+        .Assessment => RoleSpec {
             role: .Assessment,
+            label: "assessment",
+            config_role: .None,
+            toolkit_role: .None,
             default_policy: LoopPolicy {
                 timeout: .TotalMs(30_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -208,8 +229,11 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
             default_timeout_ms: 30_000u64,
             shell_allowed: false,
         },
-        .Judge => RolePreset {
+        .Judge => RoleSpec {
             role: .Judge,
+            label: "judge",
+            config_role: .None,
+            toolkit_role: .None,
             default_policy: LoopPolicy {
                 timeout: .TotalMs(60_000u64),
                 reset_ledger_deadline_per_call: false,
@@ -234,17 +258,41 @@ pub fn preset_for(role: AgentRole) -> RolePreset {
     }
 }
 
+/// Return all registered `RoleSpec` entries in canonical order.
+pub fn all_role_specs() -> Vec<RoleSpec> {
+    [
+        role_spec(.Plan),
+        role_spec(.Specify),
+        role_spec(.Worker),
+        role_spec(.Verify),
+        role_spec(.Explore),
+        role_spec(.Onboarding),
+        role_spec(.Assessment),
+        role_spec(.Judge),
+    ]
+}
+
+/// Look up a `RoleSpec` by its canonical lowercase trace label.
+pub fn role_spec_by_label(label: str) -> Option<RoleSpec> {
+    for spec in all_role_specs() {
+        if spec.label == label {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
 /// Build a role's TurnGrant, removing any withheld tool from the candidate
 /// allowed list while preserving order and skipping duplicates.
-pub fn build_preset_grant(
-    preset: RolePreset,
+pub fn build_role_grant(
+    spec: RoleSpec,
     scope: host_blood.toolkits.codemode.RunScope,
     session_id: Option<str>,
     context_operation_id: Option<str>,
 ) -> host_blood.toolkits.codemode.TurnGrant {
     let tools: Vec<str> = []
-    for candidate in preset.allowed_tools.view_of() {
-        if preset.withheld_tools.contains(candidate.clone()) {
+    for candidate in spec.allowed_tools.view_of() {
+        if spec.withheld_tools.contains(candidate.clone()) {
             continue
         }
         if tools.contains(candidate.clone()) {
@@ -255,8 +303,8 @@ pub fn build_preset_grant(
     host_blood.toolkits.codemode.TurnGrant {
         scope: scope.clone(),
         tools: tools,
-        timeout_ms: preset.default_timeout_ms,
-        shell_allowed: preset.shell_allowed,
+        timeout_ms: spec.default_timeout_ms,
+        shell_allowed: spec.shell_allowed,
         session_id: session_id.clone(),
         context_operation_id: context_operation_id.clone(),
     }

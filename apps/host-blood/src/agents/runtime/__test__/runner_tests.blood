@@ -113,7 +113,7 @@ priv fn must_build(move b: host_blood.agents.runtime.AgentBuilder) -> host_blood
                     text: "",
                     history: [],
                 },
-                policy: host_blood.agents.runtime.preset_for(.Verify).default_policy,
+                policy: host_blood.agents.runtime.role_spec(.Verify).default_policy,
             }
         },
     }
@@ -192,19 +192,30 @@ test "AgentBuilder validates capabilities and maps thinking keys" {
     assert host_blood.agents.provider_spec(.Codex).leader_worker_id == "codex"
 }
 
-test "build_preset_grant filters withheld tools and deduplicates" {
+test "role_registry matches toolkit shell rules and build_role_grant filters withheld tools" {
+    let specs = host_blood.agents.runtime.all_role_specs()
+    assert specs.len() == 8u64
+    for spec in specs {
+        let found = host_blood.agents.runtime.role_spec_by_label(spec.label.clone()) ?? assert false
+        assert found.role == spec.role
+        if spec.toolkit_role is .Some(tk_role) {
+            assert spec.shell_allowed == host_blood.toolkits.codemode.role_shell_allowed(tk_role)
+        }
+    }
+    assert host_blood.agents.runtime.role_spec_by_label("missing") is .None
+
     let scope = host_blood.toolkits.codemode.RunScope {
         mission_id: "m1",
         attempt_id: "a1",
     }
-    let worker_preset = host_blood.agents.runtime.preset_for(.Worker)
-    let worker_grant = host_blood.agents.runtime.build_preset_grant(worker_preset, scope.clone(), .None, .None)
+    let worker_spec = host_blood.agents.runtime.role_spec(.Worker)
+    let worker_grant = host_blood.agents.runtime.build_role_grant(worker_spec, scope.clone(), .None, .None)
     assert worker_grant.tools.contains("read")
     assert !worker_grant.tools.contains("specify.submit")
     assert !worker_grant.tools.contains("subagent.run")
 
-    let plan_preset = host_blood.agents.runtime.preset_for(.Plan)
-    let plan_grant = host_blood.agents.runtime.build_preset_grant(plan_preset, scope, .None, .None)
+    let plan_spec = host_blood.agents.runtime.role_spec(.Plan)
+    let plan_grant = host_blood.agents.runtime.build_role_grant(plan_spec, scope, .None, .None)
     assert plan_grant.tools.contains("mission.propose")
     assert !plan_grant.tools.contains("bash")
     assert !plan_grant.tools.contains("write")

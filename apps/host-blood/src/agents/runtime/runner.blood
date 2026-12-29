@@ -287,19 +287,6 @@ pub fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
     }
 }
 
-priv fn role_name(role: AgentRole) -> str {
-    match role {
-        .Plan => "plan",
-        .Specify => "specify",
-        .Worker => "worker",
-        .Verify => "verify",
-        .Explore => "explore",
-        .Onboarding => "onboarding",
-        .Assessment => "assessment",
-        .Judge => "judge",
-    }
-}
-
 priv fn init_trace(spec: AgentSpec) -> TraceState needs { std.sys.Clock } {
     let started_ns: u64 = std.sys.Clock.now()
     let provider: str = spec.request.effective_selection.configuration.agent_id.clone()
@@ -312,7 +299,7 @@ priv fn init_trace(spec: AgentSpec) -> TraceState needs { std.sys.Clock } {
     let span_role: SpanRole = if span_id == "root" {
         .Root
     } else {
-        .Worker { role: role_name(spec.role) }
+        .Worker { role: role_spec(spec.role).label }
     }
     let trace: TraceState = TraceState {
         enabled: spec.record_trace,
