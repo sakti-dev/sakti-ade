@@ -142,3 +142,109 @@ pub fn export_patch(session_id: str, target_layer: Option<str>) -> ExportPatch n
         untracked_paths: files,
     }
 }
+
+/// Apply a tracked binary diff produced by `export_patch` onto `target_repo_path`.
+pub fn apply_diff_to_repo(
+    target_repo_path: str,
+    diff_binary: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    if diff_binary.is_empty() {
+        return
+    }
+    let patch_file = std.path.join(target_repo_path.clone(), ".git/sk-wl-export.patch")
+    std.sys.write_text(patch_file.clone(), diff_binary) catch { _ => fail .Io { detail: "write temp patch failed" } }
+    defer std.sys.Fs.remove(patch_file.clone()) catch { _ => () }
+
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, target_repo_path)
+    std.sys.arg(mut cmd, "apply")
+    std.sys.arg(mut cmd, "--binary")
+    std.sys.arg(mut cmd, patch_file)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "git apply invocation failed" },
+    }
+}
+
+/// Copy non-ignored untracked files out of a read-only overlay mount into
+/// `target_repo_path` without ever reading raw `upperdir` entries on the host.
+pub fn copy_untracked_from_overlay(
+    config: RunnerConfig,
+    layers: [str],
+    target_repo_path: str,
+    untracked_paths: [str],
+) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if untracked_paths.is_empty() {
+        return
+    }
+    let script = "set -eu\n"
+    for i in 0..untracked_paths.len() {
+        let src = shell_quote("/workspace/${untracked_paths[i]}")
+        let dst = shell_quote("/export/${untracked_paths[i]}")
+        script.push("mkdir -p \"$(dirname ${dst})\"\n")
+        script.push("rm -rf ${dst}\n")
+        script.push("cp -a ${src} ${dst}\n")
+    }
+
+    let args = bwrap_ro_args(config, layers, script)?
+    // Insert `--dir /export --bind <target_repo_path> /export` before `--`.
+    let full_args: Vec<str> = []
+    let inserted = false
+    for arg in args {
+        if !inserted && arg == "--" {
+            full_args.push("--dir")
+            full_args.push("/export")
+            full_args.push("--bind")
+            full_args.push(target_repo_path.clone())
+            full_args.push("/export")
+            inserted = true
+        }
+        full_args.push(arg.clone())
+    }
+
+    let cmd = std.sys.command(config.bwrap_bin.clone())
+    for arg in full_args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if config.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ns)
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "copy untracked invocation failed" },
+    }
+}
+
+/// Export tracked changes and non-ignored untracked files from `session_id`
+/// (at `target_layer` or current `active_head`) into `target_repo_path`.
+pub fn export_to_repo(
+    config: RunnerConfig,
+    session_id: str,
+    target_layer: Option<str>,
+    target_repo_path: str,
+) -> ExportPatch needs { sql.Db, OverlayRunner, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let session = get_session(session_id.clone())?
+    let base = get_base(session.base_id)?
+    let head: Option<str> = match target_layer {
+        .Some(id) => .Some(id.clone()),
+        .None => session.active_head,
+    }
+    let stack = resolve_stack_from(base.base_path, head.clone())?
+    let patch = export_patch(session_id, head)?
+    apply_diff_to_repo(target_repo_path.clone(), patch.diff_binary.clone())?
+    copy_untracked_from_overlay(config, stack.view_of(), target_repo_path, patch.untracked_paths.view_of())?
+    patch
+}

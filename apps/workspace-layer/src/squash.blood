@@ -1,0 +1,377 @@
+namespace workspace_layer
+
+// Dual-Overlay Squash: collapses a stacked session into a single immutable
+// upper layer over the frozen base while preserving whiteouts, opaque
+// directories (`user.overlay.opaque = "y"`), symlinks, permissions, and mtimes.
+
+extern service XattrBridge {
+    fn is_opaque_dir(path: [u8]) -> i32 = "sk_wl_is_opaque_dir"
+}
+
+@derive(Eq, Show)
+pub struct SquashPlan {
+    pub opaque_dirs: Vec<str>,
+    pub touched_paths: Vec<str>,
+}
+
+/// POSIX single-quote escaping safe for any path without NUL bytes.
+pub fn shell_quote(value: str) -> str {
+    let escaped = value.replace("'", "'\\''")
+    "'${escaped}'"
+}
+
+priv fn path_depth(path: str) -> u64 {
+    let slash: u32 = '/'
+    let depth: u64 = 0u64
+    for c in path.chars() {
+        if c == slash {
+            depth += 1u64
+        }
+    }
+    depth
+}
+
+priv fn is_strict_child(path: str, parent: str) -> bool {
+    if !path.starts_with(parent) {
+        return false
+    }
+    if path.len() <= parent.len() {
+        return false
+    }
+    let slash: u8 = '/'
+    path.byte(parent.len()) == slash
+}
+
+priv fn sort_by_depth(mut items: Vec<str>) {
+    items.sort_by(|a: str, b: str| -> Ordering {
+        let da = path_depth(a)
+        let db = path_depth(b)
+        if da < db {
+            return .Less
+        }
+        if da > db {
+            return .Greater
+        }
+        if a < b {
+            return .Less
+        }
+        if a > b {
+            return .Greater
+        }
+        .Equal
+    })
+}
+
+priv fn covered_by_opaque(path: str, opaque_dirs: [str]) -> bool {
+    for i in 0..opaque_dirs.len() {
+        if path == opaque_dirs[i] || is_strict_child(path, opaque_dirs[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true when `abs_path` carries the `user.overlay.opaque = "y"` xattr.
+pub fn is_opaque_dir(abs_path: str) -> bool needs { XattrBridge } {
+    let raw = std.bytes.of_str(abs_path)
+    XattrBridge.is_opaque_dir(raw.view_of()) == 1i32
+}
+
+priv fn walk_upper(
+    root: str,
+    rel_prefix: str,
+    mut opaque_set: Set<str>,
+    mut touched_set: Set<str>,
+) needs { std.sys.Fs, XattrBridge } fails { Error } {
+    let current = if rel_prefix.is_empty() {
+        root.clone()
+    } else {
+        std.path.join(root.clone(), rel_prefix.clone())
+    }
+    let entries = std.sys.Fs.list(current) catch { _ => fail .Io { detail: "list upper for squash failed" } }
+    for entry in entries {
+        let rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            std.path.join(rel_prefix.clone(), entry.name.clone())
+        }
+        let abs = std.path.join(root.clone(), rel.clone())
+        let _ = touched_set.insert(rel.clone())
+        if entry.kind is std.sys.FileKind.Dir {
+            if is_opaque_dir(abs) {
+                let _ = opaque_set.insert(rel.clone())
+            }
+            walk_upper(root.clone(), rel, mut opaque_set, mut touched_set)?
+        }
+    }
+}
+
+/// Scan `upper_dirs` (never `base`) to collect deduplicated opaque directories
+/// and touched relative paths, collapsing children inside opaque roots.
+pub fn collect_squash_plan(upper_dirs: [str]) -> SquashPlan needs { std.sys.Fs, XattrBridge } fails { Error } {
+    let opaque_set: Set<str> = Set.new()
+    let touched_set: Set<str> = Set.new()
+    for i in 0..upper_dirs.len() {
+        if !(std.sys.Fs.exists(upper_dirs[i].clone()) catch { _ => fail .Io { detail: "exists upper failed" } }) {
+            continue
+        }
+        walk_upper(upper_dirs[i].clone(), "", mut opaque_set, mut touched_set)?
+    }
+
+    let all_opaque: Vec<str> = []
+    for p in opaque_set.items_view() {
+        all_opaque.push(p.clone())
+    }
+    sort_by_depth(mut all_opaque)
+
+    // Keep only outermost opaque directories (nested opaque dirs are copied
+    // whole by their ancestor's `cp -a`).
+    let opaque_dirs: Vec<str> = []
+    for p in all_opaque {
+        let nested = false
+        for i in 0..opaque_dirs.len() {
+            if is_strict_child(p, opaque_dirs[i]) {
+                nested = true
+                break
+            }
+        }
+        if !nested {
+            opaque_dirs.push(p.clone())
+        }
+    }
+
+    let touched_paths: Vec<str> = []
+    for p in touched_set.items_view() {
+        if !covered_by_opaque(p, opaque_dirs.view_of()) {
+            touched_paths.push(p.clone())
+        }
+    }
+    sort_by_depth(mut touched_paths)
+
+    SquashPlan {
+        opaque_dirs: opaque_dirs,
+        touched_paths: touched_paths,
+    }
+}
+
+/// Generate the `/src` -> `/dst` synchronization script executed inside a
+/// dual-overlay `bwrap` namespace.
+pub fn build_squash_script(plan: SquashPlan) -> str {
+    let script = "set -eu\n"
+
+    // Phase 1: opaque directories must wipe `/dst/<p>` first so files present
+    // only in `base` disappear, then copy `/src/<p>` whole (preserving symlinks,
+    // modes, and mtimes) if it still exists in the final merged view.
+    for p in plan.opaque_dirs {
+        let src = shell_quote("/src/${p}")
+        let dst = shell_quote("/dst/${p}")
+        script.push("rm -rf ${dst}\n")
+        script.push("if [ -e ${src} ] || [ -L ${src} ]; then\n")
+        script.push("  mkdir -p \"$(dirname ${dst})\"\n")
+        script.push("  cp -a ${src} ${dst}\n")
+        script.push("fi\n")
+    }
+
+    // Phase 2: sync remaining touched paths shallowest-first.
+    for p in plan.touched_paths {
+        let src = shell_quote("/src/${p}")
+        let dst = shell_quote("/dst/${p}")
+        script.push("if [ ! -e ${src} ] && [ ! -L ${src} ]; then\n")
+        script.push("  rm -rf ${dst}\n")
+        script.push("elif [ -d ${src} ] && [ ! -L ${src} ]; then\n")
+        script.push("  if ([ -e ${dst} ] || [ -L ${dst} ]) && ([ ! -d ${dst} ] || [ -L ${dst} ]); then\n")
+        script.push("    rm -f ${dst}\n")
+        script.push("  fi\n")
+        script.push("  mkdir -p ${dst}\n")
+        script.push("  chmod --reference=${src} ${dst} 2>/dev/null || true\n")
+        script.push("  touch -r ${src} ${dst} 2>/dev/null || true\n")
+        script.push("else\n")
+        script.push("  if [ -d ${dst} ] && [ ! -L ${dst} ]; then\n")
+        script.push("    rm -rf ${dst}\n")
+        script.push("  fi\n")
+        script.push("  mkdir -p \"$(dirname ${dst})\"\n")
+        script.push("  rm -f ${dst}\n")
+        script.push("  cp -a ${src} ${dst}\n")
+        script.push("fi\n")
+    }
+
+    script
+}
+
+/// Build `bwrap` arguments mounting `[layers]` read-only at `/src` and
+/// `[base_path]` + `out_upper`/`out_work` read-write at `/dst` in one namespace.
+pub fn bwrap_squash_args(
+    config: RunnerConfig,
+    layers: [str],
+    base_path: str,
+    out_upper: str,
+    out_work: str,
+    script: str,
+) -> Vec<str> fails { Error } {
+    validate_overlay_path(base_path)?
+    validate_overlay_path(out_upper)?
+    validate_overlay_path(out_work)?
+    if layers.len() < 2u64 {
+        fail .InvalidPath { reason: "squash requires at least one upper layer plus base" }
+    }
+    if layers.len() > config.max_stack {
+        fail .StackTooDeep { depth: layers.len(), max_depth: config.max_stack }
+    }
+    for i in 0..layers.len() {
+        validate_overlay_path(layers[i])?
+    }
+
+    let args: Vec<str> = []
+    args.push("--ro-bind")
+    args.push("/usr")
+    args.push("/usr")
+    args.push("--ro-bind-try")
+    args.push("/etc")
+    args.push("/etc")
+    args.push("--ro-bind-try")
+    args.push("/nix")
+    args.push("/nix")
+    args.push("--ro-bind-try")
+    args.push("/lib")
+    args.push("/lib")
+    args.push("--ro-bind-try")
+    args.push("/lib64")
+    args.push("/lib64")
+    args.push("--ro-bind-try")
+    args.push("/bin")
+    args.push("/bin")
+    args.push("--ro-bind-try")
+    args.push("/sbin")
+    args.push("/sbin")
+    args.push("--dev")
+    args.push("/dev")
+    args.push("--proc")
+    args.push("/proc")
+    args.push("--tmpfs")
+    args.push("/tmp")
+    args.push("--dir")
+    args.push("/src")
+    args.push("--dir")
+    args.push("/dst")
+    args.push("--unshare-pid")
+    args.push("--die-with-parent")
+
+    // Emit oldest-first because bwrap prepends each --overlay-src.
+    let n = layers.len()
+    for i in 0..n {
+        let idx = n - 1u64 - i
+        args.push("--overlay-src")
+        args.push(layers[idx].clone())
+    }
+    args.push("--ro-overlay")
+    args.push("/src")
+
+    args.push("--overlay-src")
+    args.push(base_path.clone())
+    args.push("--overlay")
+    args.push(out_upper.clone())
+    args.push(out_work.clone())
+    args.push("/dst")
+
+    args.push("--")
+    args.push(config.shell_bin.clone())
+    args.push("-lc")
+    args.push(script.clone())
+    args
+}
+
+/// Collapse `session_id`'s active stack into a single new `"squash"` layer
+/// sitting directly on the frozen base. Existing layer nodes stay immutable so
+/// earlier checkpoints and forked sessions remain valid.
+pub fn squash_session_head(
+    store_root: str,
+    config: RunnerConfig,
+    session_id: str,
+    new_layer_id: str,
+    turn_id: str,
+    created_at: i64,
+) -> Layer needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, XattrBridge } fails { Error } {
+    let session = get_session(session_id.clone())?
+    let base = get_base(session.base_id)?
+    let stack = resolve_stack_from(base.base_path.clone(), session.active_head)?
+    if stack.len() < 2u64 {
+        fail .InvalidPath { reason: "session has no upper layers to squash" }
+    }
+
+    // `stack` is `[newest_upper, ..., oldest_upper, base_path]`; exclude base.
+    let uppers: Vec<str> = []
+    let upper_count = stack.len() - 1u64
+    for i in 0..upper_count {
+        uppers.push(stack[i].clone())
+    }
+
+    let plan = collect_squash_plan(uppers.view_of())?
+    let script = build_squash_script(plan)
+
+    let seq = allocate_seq(session_id.clone())?
+    let paths = layer_paths(store_root, session_id.clone(), seq)
+    std.sys.Fs.make_dir_all(paths.upper_dir.clone()) catch { _ => fail .Io { detail: "make squash upper failed" } }
+    std.sys.Fs.make_dir_all(paths.work_dir.clone()) catch { _ => fail .Io { detail: "make squash work failed" } }
+
+    let args = bwrap_squash_args(
+        config,
+        stack.view_of(),
+        base.base_path,
+        paths.upper_dir.clone(),
+        paths.work_dir.clone(),
+        script,
+    )?
+
+    let cmd = std.sys.command(config.bwrap_bin.clone())
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if config.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ns)
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            remove_overlay_dir(paths.seq_dir.clone()) catch { _ => () }
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => {
+            remove_overlay_dir(paths.seq_dir.clone()) catch { _ => () }
+            fail .Io { detail: "bwrap squash invocation failed" }
+        },
+    }
+
+    remove_overlay_dir(paths.work_dir)?
+    let stats = measure_dir(paths.upper_dir.clone())?
+
+    let layer = Layer {
+        id: new_layer_id.clone(),
+        session_id: session_id.clone(),
+        parent_id: .None,
+        turn_id: turn_id.clone(),
+        tool_call_id: .None,
+        tool_name: "squash",
+        seq: seq,
+        upper_path: paths.upper_dir.clone(),
+        file_count: stats.file_count,
+        bytes_used: stats.bytes_used,
+        created_at: created_at,
+    }
+    record_layer(Layer {
+        id: new_layer_id.clone(),
+        session_id: session_id.clone(),
+        parent_id: .None,
+        turn_id: turn_id.clone(),
+        tool_call_id: .None,
+        tool_name: "squash",
+        seq: seq,
+        upper_path: paths.upper_dir,
+        file_count: stats.file_count,
+        bytes_used: stats.bytes_used,
+        created_at: created_at,
+    })?
+    layer
+}

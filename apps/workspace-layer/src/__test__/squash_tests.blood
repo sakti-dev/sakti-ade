@@ -1,0 +1,154 @@
+namespace workspace_layer
+
+priv fn run_sh(script: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn make_squash_scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+    let root = std.path.join(home, ".sk-wl-sq-${label}-${std.perf.now_ns()}")
+    std.sys.Fs.make_dir_all(root.clone())?
+    root
+}
+
+test "shell_quote escapes single quotes and preserves spaces" {
+    assert shell_quote("simple.txt") == "'simple.txt'"
+    assert shell_quote("my dir/it's.txt") == "'my dir/it'\\''s.txt'"
+}
+
+test "bwrap_squash_args mounts /src ro and /dst rw with oldest-first overlay order" {
+    let cfg = RunnerConfig { max_stack: 8u64 }
+    let args = bwrap_squash_args(
+        cfg,
+        ["/ov/s1/1/u", "/ov/s1/0/u", "/bases/r1/g1"],
+        "/bases/r1/g1",
+        "/ov/s1/2/u",
+        "/ov/s1/2/w",
+        "true",
+    )?
+    assert args.contains("/src")
+    assert args.contains("/dst")
+    assert args.contains("--ro-overlay")
+    assert args.contains("--overlay")
+
+    let base_idx: u64 = 0u64
+    let u0_idx: u64 = 0u64
+    let u1_idx: u64 = 0u64
+    for i in 0..args.len() {
+        if args[i] == "/bases/r1/g1" && base_idx == 0u64 {
+            base_idx = i
+        }
+        if args[i] == "/ov/s1/0/u" {
+            u0_idx = i
+        }
+        if args[i] == "/ov/s1/1/u" {
+            u1_idx = i
+        }
+    }
+    assert base_idx < u0_idx
+    assert u0_idx < u1_idx
+
+    let too_short = try bwrap_squash_args(cfg, ["/bases/r1/g1"], "/bases/r1/g1", "/u", "/w", "true")
+    assert too_short is .Err(_)
+}
+
+test "squash_session_head collapses opaque dirs, whiteouts, symlinks, modes, and keeps base-only files out of upper" {
+    provide { std.sys.Host } {
+        let scratch = make_squash_scratch("opaque")?
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        let target_repo = std.path.join(scratch.clone(), "export_repo")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        run_sh("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo keep > keep.txt && echo untouched > untouched.txt && echo del > del.txt && echo '#!/bin/sh' > run.sh && chmod 644 run.sh && mkdir -p mods && echo old_mod > mods/old.txt && git add . && git commit -qm init")?
+        run_sh("cp -a '${repo}' '${target_repo}'")?
+
+        let cfg = RunnerConfig { unshare_net: true }
+        provide { sql.sqlite.Memory, BwrapRunner(cfg), XattrBridge } {
+            migrate_schema()?
+            let _ = create_base(store.clone(), "r1", 1u64, repo.clone(), "HEAD", 1i64)?
+            let _ = create_session("s1", "r1-g1", 2i64)?
+
+            // Turn 1: replace mods/ (creates user.overlay.opaque=y), symlink, whiteout, chmod.
+            let l1 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l1",
+                "t1",
+                .Some("c1"),
+                "bash",
+                "rm -rf mods && mkdir mods && echo new_v1 > mods/new.txt && ln -s new.txt mods/link.txt && rm del.txt && chmod 755 run.sh",
+                3i64,
+            )?
+            assert l1 is .Some(_)
+
+            // Confirm opaque xattr detection directly against host upperdir.
+            let l1_u = layer_paths(store.clone(), "s1", 0i64).upper_dir
+            assert is_opaque_dir(std.path.join(l1_u, "mods"))
+
+            // Turn 2: overwrite file inside opaque dir, add temp file and ignored build artifact.
+            let l2 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l2",
+                "t2",
+                .Some("c2"),
+                "bash",
+                "echo new_v2 > mods/new.txt && echo tmp > temp.txt && echo added > added.txt && mkdir -p target && echo junk > target/junk",
+                4i64,
+            )?
+            assert l2 is .Some(_)
+
+            // Turn 3: remove temp.txt and edit keep.txt.
+            let l3 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l3",
+                "t3",
+                .Some("c3"),
+                "bash",
+                "rm temp.txt && echo edited > keep.txt",
+                5i64,
+            )?
+            assert l3 is .Some(_)
+
+            // Fork s2 at l1 to verify squash never disturbs earlier branches.
+            let _ = fork_session("s2", "s1", .Some("l1"), 6i64)?
+
+            let pre_stack = resolve_stack("s1")?
+            assert pre_stack.len() == 4u64
+            let verify_cmd = "test ! -e mods/old.txt && test ! -e del.txt && test ! -e temp.txt && test -L mods/link.txt && test -x run.sh && echo \"m=$(cat mods/new.txt) k=$(cat keep.txt) a=$(cat added.txt) u=$(cat untouched.txt) l=$(readlink mods/link.txt)\""
+            let pre_out = OverlayRunner.exec_ro(pre_stack.view_of(), verify_cmd)?
+
+            // Squash active stack into a single immutable upper layer directly over base.
+            let sq = squash_session_head(store.clone(), cfg, "s1", "lsq", "tsq", 7i64)?
+            assert sq.tool_name == "squash"
+            assert sq.parent_id is .None
+
+            let post_stack = resolve_stack("s1")?
+            assert post_stack.len() == 2u64
+            let post_out = OverlayRunner.exec_ro(post_stack.view_of(), verify_cmd)?
+            assert post_out.stdout == pre_out.stdout
+
+            // Untouched base-only file must NOT be copied into the squashed upper layer.
+            assert !(std.sys.Fs.exists(std.path.join(sq.upper_path, "untouched.txt"))?)
+
+            // Earlier fork s2 still sees l1 state.
+            let s2_out = OverlayRunner.exec_ro(resolve_stack("s2")?.view_of(), "cat mods/new.txt")?
+            assert s2_out.stdout.trim() == "new_v1"
+
+            // Export squashed state to target_repo (tracked diff + untracked files, no target/junk).
+            let patch = export_to_repo(cfg, "s1", .None, target_repo.clone())?
+            assert patch.untracked_paths.contains("added.txt")
+            assert !patch.untracked_paths.contains("target/junk")
+            assert std.sys.Fs.read_text(std.path.join(target_repo.clone(), "keep.txt"))?.trim() == "edited"
+            assert std.sys.Fs.read_text(std.path.join(target_repo.clone(), "added.txt"))?.trim() == "added"
+            assert !(std.sys.Fs.exists(std.path.join(target_repo.clone(), "del.txt"))?)
+            assert !(std.sys.Fs.exists(std.path.join(target_repo.clone(), "target/junk"))?)
+        }
+    }
+}

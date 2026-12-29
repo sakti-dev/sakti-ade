@@ -2,6 +2,10 @@ Package {
     name: "workspace_layer"
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {
+        symbols: ["sk_wl_is_opaque_dir"],
+        common: Link { c_sources: ["src/xattr.c"] },
+    }
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
