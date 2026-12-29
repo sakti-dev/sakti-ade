@@ -1,0 +1,318 @@
+namespace host_blood.evals
+
+/// Plain score wrapper avoiding `where` refinement friction with `@derive(std.Json)`
+/// and `@derive(sql.Row)`. Always construct via `UnitScore.clamp`.
+@derive(std.Json, Copy)
+pub struct UnitScore {
+    pub value: f64,
+}
+
+pub fn UnitScore.clamp(raw: f64) -> UnitScore {
+    if !std.f64.is_finite(raw) {
+        return UnitScore { value: 0.0 }
+    }
+    if raw < 0.0 {
+        return UnitScore { value: 0.0 }
+    }
+    if raw > 1.0 {
+        return UnitScore { value: 1.0 }
+    }
+    UnitScore { value: raw }
+}
+
+pub fn UnitScore.pass() -> UnitScore {
+    UnitScore { value: 1.0 }
+}
+
+pub fn UnitScore.fail() -> UnitScore {
+    UnitScore { value: 0.0 }
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum Verdict {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+pub fn verdict_label(v: Verdict) -> str {
+    match v {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn verdict_from_label(label: str) -> Verdict {
+    match label {
+        "pass" => .Pass,
+        "fail" => .Fail,
+        _ => .Unknown,
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum GraderTier {
+    Trace,
+    Toolkit,
+    Dag,
+    Judge,
+}
+
+pub fn tier_label(t: GraderTier) -> str {
+    match t {
+        .Trace => "trace",
+        .Toolkit => "toolkit",
+        .Dag => "dag",
+        .Judge => "judge",
+    }
+}
+
+pub fn tier_from_label(label: str) -> GraderTier {
+    match label {
+        "trace" => .Trace,
+        "toolkit" => .Toolkit,
+        "dag" => .Dag,
+        _ => .Judge,
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+pub enum EvalMode {
+    Live,
+    Replay,
+}
+
+pub fn eval_mode_label(m: EvalMode) -> str {
+    match m {
+        .Live => "live",
+        .Replay => "replay",
+    }
+}
+
+@derive(std.Json)
+pub struct Grade {
+    pub grader_name: str,
+    pub tier: GraderTier,
+    pub is_gate: bool,
+    pub score: UnitScore,
+    pub verdict: Verdict,
+    pub reason: str,
+    pub evidence_seqs: Vec<u64> = [],
+}
+
+/// Pure-data deterministic trace & discipline gates (no `fn` fields).
+@derive(std.Json, Eq)
+pub enum Gate {
+    ReadSkill { skill: str },
+    NoSkill { skill: str },
+    RootReadBefore { skill: str, tool: str },
+    RootNoSkill { skill: str },
+    WorkerReadSkill { role: str, skill: str },
+    CalledTool { name: str },
+    NoTool { name: str },
+    NoBlockedTools,
+    NoRetryLoops { max_repeats: u64 },
+    MaxToolCalls { limit: u64 },
+    Subagents { min: u64, max: u64 },
+    NoOrphanSubagents,
+    WallTimeSec { limit_sec: u64 },
+    CompletedCleanly,
+    /// Specify DAG gates (Wave 5C).
+    ValidOrchestrationMode { mode: str, projects: Vec<str> },
+    NoCycles { mode: str, projects: Vec<str> },
+    CoversAllDeliverables {
+        mode: str,
+        projects: Vec<str>,
+        deliverable_ids: Vec<str>,
+        deliverable_projects: Vec<str>,
+    },
+    DisjointParallelScopes {
+        mode: str,
+        projects: Vec<str>,
+    },
+}
+
+/// Pure-data scored graders across Toolkit, DAG, and Tier 3 Judge tiers.
+@derive(std.Json)
+pub enum Scorer {
+    ToolCallAccuracy { expected_tools: Vec<str> },
+    TrajectoryAccuracy { ordered_tools: Vec<str> },
+    SchemaErrorRate { max_error_rate: f64 },
+    TurnsEfficiency { ideal_calls: u64, max_calls: u64 },
+    DagParallelismQuality { mode: str, projects: Vec<str>, min_width: u64 },
+    SkillJudge { skill_name: str, skill_content: str, skill_hash: str, rubric: str },
+    RubricJudge { name: str, rubric: str },
+}
+
+/// Mocked tool response served by `ToolMockExec.Static` (`ToolDispatcher` layer).
+@derive(std.Json)
+pub struct ToolMock {
+    pub tool_name: str,
+    pub ok: bool = true,
+    pub result_json: str = "{}",
+    /// Optional substring match on `args_json`; empty matches every call to `tool_name`.
+    pub match_args_contains: str = "",
+}
+
+/// One evaluation case. Note: `{seq, dag, max}` Specify modes are modeled as
+/// separate `Case`s so `--provider` without `--target` still tests all 3 modes.
+pub struct Case {
+    pub id: str,
+    pub description: str,
+    pub prompt: str,
+    pub allowed_tools: Vec<str> = [],
+    pub mocks: Vec<ToolMock> = [],
+    pub gates: Vec<Gate> = [],
+    pub scorers: Vec<Scorer> = [],
+    pub expected_skill_hashes: Map<str, str> = Map.new(),
+}
+
+/// Eval target wrapping a pure-data `AgentBuilder` so CLI overrides clone,
+/// patch (`--provider` / `--model` / `--thinking`), and re-`.build()` cleanly.
+pub struct EvalTarget {
+    pub id: str,
+    pub builder: host_blood.agents.runtime.AgentBuilder,
+}
+
+pub struct Suite {
+    pub id: str,
+    pub description: str,
+    pub default_role: host_blood.agents.runtime.AgentRole,
+    pub default_timeout_ms: u64 = 60_000u64,
+    pub default_allowed_tools: Vec<str> = [],
+    pub targets: Vec<EvalTarget> = [],
+    pub cases: Vec<Case> = [],
+    pub skill_bundle_hash: str = "",
+    pub policy_hash: str = "",
+    pub tool_catalog_hash: str = "",
+}
+
+pub struct GradeCtx {
+    pub case_id: str,
+    pub prompt: str,
+    pub trace: host_blood.agents.runtime.EvalTrace,
+    pub allowed_tools: Vec<str> = [],
+}
+
+pub struct RunMeta {
+    pub run_id: str,
+    pub tag: Option<str> = .None,
+    pub suite_id: str,
+    pub mode: EvalMode,
+    pub source_run_id: Option<str> = .None,
+    pub git_sha: str,
+    pub git_dirty: bool,
+    pub skill_bundle_hash: str,
+    pub policy_hash: str,
+    pub tool_catalog_hash: str,
+    pub judge_provider: Option<str> = .None,
+    pub judge_model: Option<str> = .None,
+    pub judge_thinking: Option<str> = .None,
+    pub trials_k: u64,
+    pub created_at_ms: u64,
+}
+
+pub struct TrialRecord {
+    pub trial_id: str,
+    pub run_id: str,
+    pub target_id: str,
+    pub case_id: str,
+    pub trial_index: u64,
+    pub provider: str,
+    pub model: str,
+    pub thinking: Option<str> = .None,
+    pub termination: str,
+    pub duration_ms: u64,
+    pub has_usage: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+    pub trace_schema_version: u32,
+    pub trace_codec: str,
+    pub trace: host_blood.agents.runtime.EvalTrace,
+    pub created_at_ms: u64,
+}
+
+pub struct StoredGrade {
+    pub run_id: str,
+    pub trial_id: str,
+    pub grade: Grade,
+}
+
+/// Pure `Portable` result returned by each `std.tasks.for_n_bounded` trial task.
+/// Flushed into the single shared `sql.sqlite.Open` AFTER `for_n_bounded` returns.
+pub struct TrialOutcome {
+    pub trial: TrialRecord,
+    pub grades: Vec<Grade>,
+}
+
+pub struct JudgeRequest {
+    pub grader_name: str,
+    pub rubric: str,
+    pub skill_name: Option<str> = .None,
+    pub skill_content: Option<str> = .None,
+    pub skill_hash: Option<str> = .None,
+    pub prompt: str,
+    pub trace: host_blood.agents.runtime.EvalTrace,
+}
+
+@derive(std.Json)
+pub struct CaseRollup {
+    pub target_id: str,
+    pub case_id: str,
+    pub total_trials: u64,
+    pub passed_trials: u64,
+    pub unknown_trials: u64,
+    pub pass_at_k: f64,
+    pub pass_pow_k: f64,
+    pub mean_score: f64,
+    pub mean_duration_ms: f64,
+    pub schema_error_rate: f64,
+    pub total_cost_usd: f64,
+}
+
+@derive(std.Json)
+pub struct CaseDiffRow {
+    pub target_id: str,
+    pub case_id: str,
+    pub pass_at_k_a: f64,
+    pub pass_at_k_b: f64,
+    pub delta_pass_at_k: f64,
+    pub mean_score_a: f64,
+    pub mean_score_b: f64,
+    pub delta_score: f64,
+    pub delta_duration_ms: f64,
+    pub delta_cost_usd: f64,
+}
+
+@derive(std.Json)
+pub struct RunDiff {
+    pub run_id_a: str,
+    pub run_id_b: str,
+    pub matched: Vec<CaseDiffRow> = [],
+    pub added_cases: Vec<str> = [],
+    pub removed_cases: Vec<str> = [],
+    pub drift_warnings: Vec<str> = [],
+}
+
+pub struct EvalRunOptions {
+    pub suite_id: str,
+    pub target_id: Option<str> = .None,
+    pub case_id: Option<str> = .None,
+    pub override_provider: Option<host_blood.agents.runtime.ProviderKind> = .None,
+    pub override_model: Option<str> = .None,
+    pub override_thinking: Option<str> = .None,
+    pub judge_provider: Option<host_blood.agents.runtime.ProviderKind> = .None,
+    pub judge_model: Option<str> = .None,
+    pub judge_thinking: Option<str> = .None,
+    pub trials: u64 = 1u64,
+    pub concurrency: u64 = 1u64,
+    pub tag: Option<str> = .None,
+    pub no_judge: bool = false,
+}
+
+pub fn finite_or_zero(value: f64) -> f64 {
+    if std.f64.is_finite(value) { value } else { 0.0 }
+}

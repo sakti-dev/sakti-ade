@@ -1,0 +1,55 @@
+namespace host_blood.evals
+
+@derive(Eq)
+pub enum EvalError {
+    NotFound { id: str },
+    AmbiguousTag { tag: str },
+    DuplicateTag { tag: str },
+    StoreError { message: str },
+    CompressionError { message: str },
+    InvalidConfig { message: str },
+    ExecutionFailed { message: str },
+    CorruptTrace { message: str },
+}
+
+pub service EvalStore {
+    fn save_run(meta: RunMeta) fails { EvalError }
+    fn save_trial(trial: TrialRecord) fails { EvalError }
+    fn save_grades(run_id: str, trial_id: str, grades: Vec<Grade>) fails { EvalError }
+    fn find_run(id_or_tag: str) -> RunMeta fails { EvalError }
+    /// Resolves `trials` by walking `source_run_id` chains (replay-of-replay safe).
+    fn load_trials_for_run(run_id: str) -> Vec<TrialRecord> fails { EvalError }
+    fn load_grades_for_run(run_id: str) -> Vec<StoredGrade> fails { EvalError }
+    fn load_trial(trial_id: str) -> TrialRecord fails { EvalError }
+    fn load_grades_for_trial(trial_id: str) -> Vec<StoredGrade> fails { EvalError }
+}
+
+pub service TargetExec {
+    fn execute(
+        target: EvalTarget,
+        case_item: Case,
+        trial_index: u64,
+    ) -> host_blood.agents.runtime.EvalTrace fails { EvalError }
+}
+
+pub service ToolMockExec {
+    fn reply(tool_name: str, args_json: str) -> host_blood.toolkits.codemode.ToolReply
+}
+
+pub service Judge {
+    fn evaluate(req: JudgeRequest) -> Grade
+}
+
+pub layer NoopJudge: Judge {
+    fn evaluate(req: JudgeRequest) -> Grade {
+        Grade {
+            grader_name: req.grader_name.clone(),
+            tier: .Judge,
+            is_gate: false,
+            score: UnitScore.fail(),
+            verdict: .Unknown,
+            reason: "judge_disabled",
+            evidence_seqs: [],
+        }
+    }
+}
