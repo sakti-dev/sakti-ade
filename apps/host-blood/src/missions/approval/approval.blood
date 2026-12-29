@@ -90,7 +90,7 @@ priv struct Receipt {
 /// rows and its request receipt. The adapter never migrates schema; a fixture
 /// or the Host migration prepares the file first.
 pub layer Missions.Sqlite(path: str): Missions needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.Store,
     std.sys.Fs,
     std.sys.Clock,
@@ -136,7 +136,7 @@ pub layer Missions.Sqlite(path: str): Missions needs {
 // --- Proposal ---------------------------------------------------------------
 
 priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.Store,
     std.sys.Fs,
     std.sys.Clock,
@@ -159,7 +159,7 @@ priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal
         return AcceptedProposal { proposal: proposal, replayed: true }
     }
 
-    let found = host_blood.plan.Store.find(request.plan_request_id) catch {
+    let found = host_blood.captain.Store.find(request.plan_request_id) catch {
         _ => fail Error.StoreUnavailable,
     }
     let .Some(turn) = found else {
@@ -628,7 +628,7 @@ priv struct PfGitOut {
 /// transaction. Revision replays exact requests, fences the current open
 /// proposal, and appends the next revision without rewriting old evidence.
 pub layer ProposalDrafts.Sqlite(path: str): ProposalDrafts needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -694,7 +694,7 @@ pub layer ProposalDrafts.Sqlite(path: str): ProposalDrafts needs {
 }
 
 priv fn pf_create(path: str, request: CreateMissionProposal) -> AcceptedFullProposal needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -761,7 +761,7 @@ priv fn pf_create(path: str, request: CreateMissionProposal) -> AcceptedFullProp
 }
 
 priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -> MissionProposal needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -861,8 +861,8 @@ priv fn pf_read_full(path: str, proposal_id: str) -> Option<MissionProposal> nee
     .Some(entry.0)
 }
 
-priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionProposal, Vec<host_blood.plan.Exploration>) needs {
-    host_blood.plan.Store,
+priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionProposal, Vec<host_blood.captain.Exploration>) needs {
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -873,7 +873,7 @@ priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionPropos
     std.sys.Process,
 } fails { sql.Error, ProposalWriteError } {
     pf_input(input.clone())?
-    let found_turn = host_blood.plan.Store.find(origin.clone()) catch {
+    let found_turn = host_blood.captain.Store.find(origin.clone()) catch {
         _ => fail ProposalWriteError.StoreUnavailable,
     }
     let .Some(turn) = found_turn else {
@@ -883,12 +883,12 @@ priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionPropos
         .Some(.Completed) => (),
         _ => fail ProposalWriteError.OriginTurnNotCompleted,
     }
-    let evidence: Vec<host_blood.plan.Exploration> = []
+    let evidence: Vec<host_blood.captain.Exploration> = []
     for index in 0..input.brief.exploration_ids.len() {
         let .Some(exploration_id) = input.brief.exploration_ids.get_cloned(index) else {
             fail ProposalWriteError.InvalidRequest
         }
-        let found = host_blood.plan.read_exploration(path, exploration_id.clone()) catch {
+        let found = host_blood.captain.read_exploration(path, exploration_id.clone()) catch {
             _ => fail ProposalWriteError.StoreUnavailable,
         }
         let .Some(record) = found else {
@@ -945,7 +945,7 @@ priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionPropos
     (draft, evidence)
 }
 
-priv fn pf_snapshot_tx(tx: sql.Tx, proposal: MissionProposal, evidence: Vec<host_blood.plan.Exploration>) -> () needs { sql.Db } fails { sql.Error, ProposalWriteError } {
+priv fn pf_snapshot_tx(tx: sql.Tx, proposal: MissionProposal, evidence: Vec<host_blood.captain.Exploration>) -> () needs { sql.Db } fails { sql.Error, ProposalWriteError } {
     let draft_text = std.json.encode(proposal.clone())
     let evidence_text = std.json.encode(evidence)
     let _ = tx.exec(

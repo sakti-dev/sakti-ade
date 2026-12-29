@@ -139,10 +139,10 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
     sql.Error,
     std.sys.IoError,
     std.sys.Nonzero,
-    host_blood.plan.StoreError,
+    host_blood.captain.StoreError,
 } {
     canw_exec(path, CANW_HOST_SCHEMA)?
-    canw_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    canw_exec(path, host_blood.captain.PLAN_SQLITE_SCHEMA)?
     canw_exec(path, host_blood.missions.approval.MISSION_APPROVAL_SQLITE_SCHEMA)?
     std.sys.Fs.make_dir_all(repo)?
     canw_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
@@ -161,23 +161,23 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
             sql.text(common),
         ],
     )?
-    provide { host_blood.plan.Store.Sqlite(path) } {
-        let submission = host_blood.plan.Submission {
+    provide { host_blood.captain.Store.Sqlite(path) } {
+        let submission = host_blood.captain.Submission {
             request_id: CANW_PLAN_TURN,
             text: "Plan the fixture",
             project_ids: [CANW_PROJECT],
             agent_selection: .Some(host_blood.agents.managed_default()),
         }
-        let scope: Vec<host_blood.plan.ProjectScope> = [
-            host_blood.plan.ProjectScope { project_id: CANW_PROJECT, name: "Fixture Repo", commit: .None },
+        let scope: Vec<host_blood.captain.ProjectScope> = [
+            host_blood.captain.ProjectScope { project_id: CANW_PROJECT, name: "Fixture Repo", commit: .None },
         ]
-        let _ = host_blood.plan.Store.accept(
+        let _ = host_blood.captain.Store.accept(
             submission,
             scope,
             host_blood.agents.managed_default(),
             100,
         )?
-        host_blood.plan.Store.finish(CANW_PLAN_TURN, .Completed, 200)?
+        host_blood.captain.Store.finish(CANW_PLAN_TURN, .Completed, 200)?
     }
     canw_exec_params(
         path,
@@ -205,7 +205,7 @@ priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 priv fn canw_proposal(path: str) -> host_blood.missions.approval.MissionProposal needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -216,7 +216,7 @@ priv fn canw_proposal(path: str) -> host_blood.missions.approval.MissionProposal
     std.sys.Process,
 } fails { host_blood.missions.approval.ProposalWriteError } {
     let accepted = provide {
-        host_blood.plan.Store.Sqlite(path),
+        host_blood.captain.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.agents.Catalog.ManagedVibe("", ""),
         host_blood.agents.Profiles.Sqlite(path),
@@ -266,7 +266,7 @@ test "canonical approval wire keeps legacy approve separate and enforces strict 
         let repo = dir.join("repo")?
         let _ = canw_fixture(path, repo.clone())?
         let proposal = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),

@@ -177,10 +177,10 @@ priv fn wr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
 priv fn wr_fixture(path: str, repo: str) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process,
 } fails {
-    sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError,
+    sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.captain.StoreError,
 } {
     wr_exec(path, WR_HOST_SCHEMA)?
-    wr_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    wr_exec(path, host_blood.captain.PLAN_SQLITE_SCHEMA)?
     wr_exec(path, host_blood.missions.approval.MISSION_APPROVAL_SQLITE_SCHEMA)?
     std.sys.Fs.make_dir_all(repo)?
     wr_git(repo, ["init", "--quiet", "--initial-branch=main"])?
@@ -202,23 +202,23 @@ priv fn wr_fixture(path: str, repo: str) needs {
             sql.text(common),
         ],
     )?
-    provide { host_blood.plan.Store.Sqlite(path) } {
-        let submission = host_blood.plan.Submission {
+    provide { host_blood.captain.Store.Sqlite(path) } {
+        let submission = host_blood.captain.Submission {
             request_id: WR_PLAN_TURN,
             text: "Plan the fixture",
             project_ids: [WR_PROJECT],
             agent_selection: .Some(host_blood.agents.managed_default()),
         }
-        let scope: Vec<host_blood.plan.ProjectScope> = [
-            host_blood.plan.ProjectScope { project_id: WR_PROJECT, name: "Fixture Repo", commit: .None },
+        let scope: Vec<host_blood.captain.ProjectScope> = [
+            host_blood.captain.ProjectScope { project_id: WR_PROJECT, name: "Fixture Repo", commit: .None },
         ]
-        let _ = host_blood.plan.Store.accept(
+        let _ = host_blood.captain.Store.accept(
             submission,
             scope,
             host_blood.agents.managed_default(),
             100,
         )?
-        host_blood.plan.Store.finish(WR_PLAN_TURN, .Completed, 200)?
+        host_blood.captain.Store.finish(WR_PLAN_TURN, .Completed, 200)?
     }
 }
 

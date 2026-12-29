@@ -81,7 +81,7 @@ CREATE TABLE build_authorizations (
 priv fn a_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(A_HOST_SCHEMA)?
-        sql.exec_script(host_blood.plan.PLAN_SQLITE_SCHEMA)?
+        sql.exec_script(host_blood.captain.PLAN_SQLITE_SCHEMA)?
         sql.exec_script(MISSION_APPROVAL_SQLITE_SCHEMA)?
     }
 }
@@ -97,20 +97,20 @@ priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs
     }
 }
 
-priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.plan.StoreError } {
-    provide { host_blood.plan.Store.Sqlite(path) } {
-        let submission = host_blood.plan.Submission {
+priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.captain.StoreError } {
+    provide { host_blood.captain.Store.Sqlite(path) } {
+        let submission = host_blood.captain.Submission {
             request_id: A_PLAN_TURN,
             text: "Plan both Projects",
             project_ids: [A_PROJECT_BETA, A_PROJECT_ALPHA],
             agent_selection: .Some(host_blood.agents.managed_default()),
         }
-        let scope: Vec<host_blood.plan.ProjectScope> = [
-            host_blood.plan.ProjectScope { project_id: A_PROJECT_ALPHA, name: "Alpha", commit: .None },
-            host_blood.plan.ProjectScope { project_id: A_PROJECT_BETA, name: "Beta", commit: .None },
+        let scope: Vec<host_blood.captain.ProjectScope> = [
+            host_blood.captain.ProjectScope { project_id: A_PROJECT_ALPHA, name: "Alpha", commit: .None },
+            host_blood.captain.ProjectScope { project_id: A_PROJECT_BETA, name: "Beta", commit: .None },
         ]
-        let _ = host_blood.plan.Store.accept(submission, scope, host_blood.agents.managed_default(), 100)?
-        host_blood.plan.Store.finish(A_PLAN_TURN, .Completed, 200)?
+        let _ = host_blood.captain.Store.accept(submission, scope, host_blood.agents.managed_default(), 100)?
+        host_blood.captain.Store.finish(A_PLAN_TURN, .Completed, 200)?
     }
 }
 
@@ -156,7 +156,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         a_seed_completed_plan(path)?
 
         let first = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -171,7 +171,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert canonical_uuid(proposal_id)
 
         let replayed = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -182,7 +182,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert replayed.proposal.revision == 1
 
         let read = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -192,7 +192,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert read.draft.title == "Ship both"
 
         let changed = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -208,7 +208,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert !changed
 
         let approved = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -224,7 +224,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         let mission_id = approved.mission.mission_id.clone()
 
         let approved_replay = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -234,7 +234,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert approved_replay.mission.mission_id == mission_id
 
         let stale = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -250,7 +250,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert stale
 
         let changed_approval = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -297,7 +297,7 @@ test "validate distinct registered Projects inside the completed Plan scope and 
         let _ = a_seed_completed_plan(path)?
 
         let duplicate = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -311,7 +311,7 @@ test "validate distinct registered Projects inside the completed Plan scope and 
         assert duplicate
 
         let outside = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -325,7 +325,7 @@ test "validate distinct registered Projects inside the completed Plan scope and 
         assert outside
 
         let blank = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -337,7 +337,7 @@ test "validate distinct registered Projects inside the completed Plan scope and 
         assert blank
 
         let unknown_plan = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {
@@ -351,7 +351,7 @@ test "validate distinct registered Projects inside the completed Plan scope and 
         assert unknown_plan
 
         let unknown_proposal = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.SqliteStore(path),
             Missions.Sqlite(path),
         } {

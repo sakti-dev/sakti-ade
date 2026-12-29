@@ -454,7 +454,7 @@ def check_subscription(probe, library, database, fixture):
 
 def plan_schema_statements():
     """The Blood-owned DDL the Host migration must apply, from its own source."""
-    source = (Path(__file__).resolve().parents[1] / "src/plan/sqlite.blood").read_text()
+    source = (Path(__file__).resolve().parents[1] / "src/captain/sqlite.blood").read_text()
     statements = {}
     for statement in source.split('"""', 2)[1].split(";"):
         statement = " ".join(statement.split())

@@ -62,7 +62,7 @@ priv fn proposal_revision_request_ctx(ctx: RequestCtx) -> str needs {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide {
-        host_blood.plan.Store.Sqlite(path),
+        host_blood.captain.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
@@ -79,7 +79,7 @@ priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide {
-        host_blood.plan.Store.Sqlite(path),
+        host_blood.captain.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),

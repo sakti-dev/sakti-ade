@@ -460,7 +460,7 @@ priv fn wrc_decode_mode(
     let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     if cell.is_null() { fail .Store }
     let .Some(label) = cell.as_str() else { fail .Store }
-    let .Some(mode) = host_blood.plan.permission_mode_from_label(label.to_owned()) else {
+    let .Some(mode) = host_blood.captain.permission_mode_from_label(label.to_owned()) else {
         fail .Store
     }
     .Some(mode)
@@ -512,7 +512,7 @@ priv fn wrc_mode(tx: sql.Tx, build: str) -> str needs {
         .None => {
             let effective = wrc_effective_mode(tx, mission)?
             match effective {
-                .Some(mode) => host_blood.plan.permission_mode_label(mode),
+                .Some(mode) => host_blood.captain.permission_mode_label(mode),
                 .None => "full_access",
             }
         },

@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // The cancellation transaction shares the Host schema with the Plan Store. This
 // fixture carries the same Plan tables plus the additive cancellation receipt

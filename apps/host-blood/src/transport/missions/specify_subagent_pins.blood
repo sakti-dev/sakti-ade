@@ -4,11 +4,11 @@ namespace host_blood
 /// member. The caller must first resolve the member from the Mission scope.
 pub fn capture_specify_subagent_pin(
     path: str, project_id: str, name: str,
-) -> host_blood.plan.EvidencePin needs {
+) -> host_blood.captain.EvidencePin needs {
     host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
-    provide { host_blood.plan.ExplorationPins.Git(path) } {
-        host_blood.plan.ExplorationPins.pin(host_blood.plan.ProjectScope {
+    provide { host_blood.captain.ExplorationPins.Git(path) } {
+        host_blood.captain.ExplorationPins.pin(host_blood.captain.ProjectScope {
             project_id: project_id.clone(), name: name.clone(), commit: .None,
         }) ?? fail .ParentRevalidationFailed
     }
@@ -25,13 +25,13 @@ pub fn reopen_specify_subagent_pin(
     name: str,
     commit: str,
     multiple: bool,
-) -> host_blood.plan.EvidencePin needs {
+) -> host_blood.captain.EvidencePin needs {
     host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
-    if !host_blood.plan.valid_commit_id(commit.clone()) {
+    if !host_blood.captain.valid_commit_id(commit.clone()) {
         fail .ParentRevalidationFailed
     }
-    let pin = host_blood.plan.reopen_exploration_pin(path, host_blood.plan.ProjectScope {
+    let pin = host_blood.captain.reopen_exploration_pin(path, host_blood.captain.ProjectScope {
         project_id: project_id.clone(), name: name.clone(), commit: .Some(commit.clone()),
     }) ?? fail .ParentRevalidationFailed
     prefer_specify_subagent_pin(pin, data_dir, mission_id, project_id, multiple)
@@ -41,12 +41,12 @@ pub fn reopen_specify_subagent_pin(
 /// registered checkout and selected commit when it is identity-verified. A
 /// missing or moved draft is ignored in favor of the registered checkout.
 pub fn prefer_specify_subagent_pin(
-    pin: host_blood.plan.EvidencePin,
+    pin: host_blood.captain.EvidencePin,
     data_dir: Option<str>,
     mission_id: str,
     project_id: str,
     multiple: bool,
-) -> host_blood.plan.EvidencePin needs {
+) -> host_blood.captain.EvidencePin needs {
     std.sys.Fs, std.sys.Process, std.sys.Env,
 } {
     let .Some(raw_data) = data_dir else { return pin.clone() }
@@ -67,7 +67,7 @@ pub fn prefer_specify_subagent_pin(
         pin.common_dir.clone(), pin.commit.clone(), rust_tree.clone(),
     ) {
         let candidate = sp_with_root(pin.clone(), rust_tree)
-        if host_blood.plan.evidence_pin_is_available(candidate.clone()) {
+        if host_blood.captain.evidence_pin_is_available(candidate.clone()) {
             return candidate
         }
     }
@@ -86,9 +86,9 @@ pub fn prefer_specify_subagent_pin(
 }
 
 priv fn sp_with_root(
-    pin: host_blood.plan.EvidencePin, root: str,
-) -> host_blood.plan.EvidencePin {
-    host_blood.plan.EvidencePin {
+    pin: host_blood.captain.EvidencePin, root: str,
+) -> host_blood.captain.EvidencePin {
+    host_blood.captain.EvidencePin {
         project_id: pin.project_id.clone(), name: pin.name.clone(), root: root.clone(),
         common_dir: pin.common_dir.clone(), commit: pin.commit.clone(),
     }
@@ -157,10 +157,10 @@ priv fn sp_reservation_valid(
         || reservation.directory != "${tree_stat.dev}:${tree_stat.inode}" {
         return false
     }
-    let pin = host_blood.plan.EvidencePin {
+    let pin = host_blood.captain.EvidencePin {
         project_id: project_id.clone(), name: "", root: tree.clone(), common_dir: common.clone(), commit: commit.clone(),
     }
-    if !host_blood.plan.evidence_pin_is_available(pin) {
+    if !host_blood.captain.evidence_pin_is_available(pin) {
         return false
     }
     sp_head_commit(tree, commit)
@@ -177,10 +177,10 @@ priv fn sp_draft_valid(
     if stat.kind != .Dir {
         return false
     }
-    let pin = host_blood.plan.EvidencePin {
+    let pin = host_blood.captain.EvidencePin {
         project_id: "", name: "", root: tree.clone(), common_dir: common.clone(), commit: commit.clone(),
     }
-    if !host_blood.plan.evidence_pin_is_available(pin) {
+    if !host_blood.captain.evidence_pin_is_available(pin) {
         return false
     }
     sp_head_commit(tree, commit)

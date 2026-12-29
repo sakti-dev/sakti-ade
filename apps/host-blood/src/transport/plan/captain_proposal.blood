@@ -13,7 +13,7 @@ priv layer CaptainProposalTools(
     staged: view std.sync.Shared<std.sync.Mutex<Option<host_blood.missions.approval.ProposalInput>>>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
-    host_blood.plan.Store, host_blood.projects.CheckoutResolver,
+    host_blood.captain.Store, host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
 } {
     fn invoke(
@@ -23,7 +23,7 @@ priv layer CaptainProposalTools(
         if scope.mission_id != request || scope.attempt_id != request {
             return worker_scan_error("stale_attempt")
         }
-        let .Some(turn) = host_blood.plan.Store.find(request) ?? return worker_scan_error("store_unavailable") else {
+        let .Some(turn) = host_blood.captain.Store.find(request) ?? return worker_scan_error("store_unavailable") else {
             return worker_scan_error("stale_attempt")
         }
         if turn.terminal.is_some() { return worker_scan_error("stale_attempt") }
@@ -52,7 +52,7 @@ priv layer CaptainProposalTools(
                 | host_blood.missions.approval.ProposalWriteError.RequestTooLarge => return captain_proposal_refused("Invalid brief, selection, or Project branch"),
             _ => return worker_scan_error("store_unavailable"),
         }
-        if !(host_blood.plan.run_is_active(request) ?? false) { return worker_scan_error("stale_attempt") }
+        if !(host_blood.captain.run_is_active(request) ?? false) { return worker_scan_error("stale_attempt") }
         let accepted = std.sync.Shared.with_mutex(staged) { mut slot =>
             if slot.is_some() { false } else {
                 slot = .Some(input.clone())
@@ -70,7 +70,7 @@ priv layer CaptainProposalTools(
 /// writer. The origin is unique, so restart after the draft commits only
 /// needs to settle the journal, even if the writer response was lost.
 priv fn prepare_captain_proposal(path: str) -> i32 needs {
-    host_blood.plan.Store, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.captain.Store, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""

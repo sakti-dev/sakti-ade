@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 @derive(std.Json, Eq)
 pub struct Submission {

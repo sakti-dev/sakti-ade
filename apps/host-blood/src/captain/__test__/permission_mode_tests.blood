@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 priv const PERMISSION_SCHEMA: str = """
 CREATE TABLE captain_identity (

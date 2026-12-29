@@ -28,7 +28,7 @@ priv struct PlanWireSnapshot {
     pub cursor: u64,
 }
 
-priv fn plan_failure_code(code: host_blood.plan.TurnFailure) -> str {
+priv fn plan_failure_code(code: host_blood.captain.TurnFailure) -> str {
     match code {
         .IndexUnavailable => "index_unavailable",
         .HarnessUnavailable => "harness_unavailable",
@@ -40,7 +40,7 @@ priv fn plan_failure_code(code: host_blood.plan.TurnFailure) -> str {
     }
 }
 
-priv fn plan_wire_turn(turn: host_blood.plan.Turn) -> PlanWireTurn {
+priv fn plan_wire_turn(turn: host_blood.captain.Turn) -> PlanWireTurn {
     let (status, error_code, error_project_id): (str, Option<str>, Option<str>) =
         match turn.terminal {
             .None => ("running", .None, .None),
@@ -71,7 +71,7 @@ priv fn plan_wire_turn(turn: host_blood.plan.Turn) -> PlanWireTurn {
     }
 }
 
-priv fn plan_wire_snapshot(snapshot: host_blood.plan.Snapshot) -> PlanWireSnapshot {
+priv fn plan_wire_snapshot(snapshot: host_blood.captain.Snapshot) -> PlanWireSnapshot {
     let turns: Vec<PlanWireTurn> = []
     for turn in snapshot.turns {
         turns.push(plan_wire_turn(turn))
@@ -83,10 +83,10 @@ priv fn plan_wire_snapshot(snapshot: host_blood.plan.Snapshot) -> PlanWireSnapsh
 priv struct PlanSubmissionRequest {
     pub method: str,
     pub path: str,
-    pub body: host_blood.plan.Submission,
+    pub body: host_blood.captain.Submission,
 }
 
-priv fn plan_route_error(error: host_blood.plan.SubmitError) -> str {
+priv fn plan_route_error(error: host_blood.captain.SubmitError) -> str {
     match error {
         .InvalidRequest => iroh_error(400, "invalid_request"),
         .RequestTooLarge => iroh_error(413, "request_too_large"),
@@ -101,8 +101,8 @@ priv fn plan_route_error(error: host_blood.plan.SubmitError) -> str {
 priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return iroh_error(503, "store_unavailable")
     if route.path == "/v1/plan" && route.method == "GET" {
-        provide { host_blood.plan.Store.Sqlite(path) } {
-            let snapshot = host_blood.plan.Store.snapshot() ?? return iroh_error(503, "store_unavailable")
+        provide { host_blood.captain.Store.Sqlite(path) } {
+            let snapshot = host_blood.captain.Store.snapshot() ?? return iroh_error(503, "store_unavailable")
             return iroh_reply(200, plan_wire_snapshot(snapshot))
         }
     }
@@ -114,12 +114,12 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let default: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
-        host_blood.plan.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
+        host_blood.captain.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
         host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
         host_blood.agents.Selections.Live,
     } {
-        let accepted = host_blood.plan.submit_configured(default, input.body) catch {
+        let accepted = host_blood.captain.submit_configured(default, input.body) catch {
             error => return plan_route_error(error),
         }
         match accepted {
@@ -130,14 +130,14 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
 }
 
 priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    provide { host_blood.plan.Store.Sqlite(path) } {
+    provide { host_blood.captain.Store.Sqlite(path) } {
         if recover {
-            if (try host_blood.plan.Store.recover(host_blood.util.now_ms())).is_err() {
+            if (try host_blood.captain.Store.recover(host_blood.util.now_ms())).is_err() {
                 return -1
             }
             return 0
         }
-        let snapshot = host_blood.plan.Store.snapshot() ?? return -1
+        let snapshot = host_blood.captain.Store.snapshot() ?? return -1
         for turn in snapshot.turns {
             if turn.terminal is .None {
                 if turn.exploration_id.is_some() || std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER").is_some() {
@@ -151,20 +151,20 @@ priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.
 }
 
 priv struct PlanPumpDrive {
-    pub run: host_blood.plan.Run
+    pub run: host_blood.captain.Run
 }
 
 priv layer PlanPumpObserver(
     request_id: str,
     run_cell: view std.sync.Shared<std.sync.Mutex<PlanPumpDrive>>,
 ): host_blood.agents.runtime.AgentObserver needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.agents.Adapter,
     std.sys.Clock,
 } {
     fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP
-            && !(host_blood.plan.run_is_active(request_id.clone()) ?? true) {
+            && !(host_blood.captain.run_is_active(request_id.clone()) ?? true) {
             return .StopCancelled
         }
         .Continue
@@ -172,7 +172,7 @@ priv layer PlanPumpObserver(
 
     fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
         let step = std.sync.Shared.with_mutex(run_cell) { mut state =>
-            host_blood.plan.apply_update(
+            host_blood.captain.apply_update(
                 mut state.run,
                 host_blood.agents.RunUpdate.TextDelta(text.clone()),
             )
@@ -201,7 +201,7 @@ priv layer PlanPumpObserver(
     }
 }
 
-priv fn plan_run_failure(code: str) -> host_blood.plan.TurnFailure {
+priv fn plan_run_failure(code: str) -> host_blood.captain.TurnFailure {
     if code == "harness_unavailable" { return .HarnessUnavailable }
     if code == "harness_auth_required" { return .HarnessAuthRequired }
     if code == "harness_timeout" { return .HarnessTimeout }
@@ -209,13 +209,13 @@ priv fn plan_run_failure(code: str) -> host_blood.plan.TurnFailure {
 }
 
 priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
-    host_blood.plan.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
+    host_blood.captain.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide { host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd) } {
-        let started = host_blood.plan.begin_with_context(request_id, context.clone(), .None) ?? return -1
+        let started = host_blood.captain.begin_with_context(request_id, context.clone(), .None) ?? return -1
         let .Running(run) = started else { return 1 }
         let prepared_selection: Option<host_blood.agents.Configuration> = match run.prepared_input.clone() {
             .Some(input) => .Some(input.selection.clone()),
@@ -273,7 +273,7 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
         match outcome {
             .Completed { .. } => {
                 let result = std.sync.Shared.with_mutex(run_cell) { state =>
-                    host_blood.plan.finish_run(state.run, .Completed)
+                    host_blood.captain.finish_run(state.run, .Completed)
                 }
                 if result is .Unavailable { return -1 }
                 if tracing {
@@ -285,7 +285,7 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
             .Failed { code, .. } => {
                 let terminal_code = plan_run_failure(code)
                 let result = std.sync.Shared.with_mutex(run_cell) { state =>
-                    host_blood.plan.finish_run(state.run, .Failed { code: terminal_code })
+                    host_blood.captain.finish_run(state.run, .Failed { code: terminal_code })
                 }
                 if result is .Unavailable { return -1 }
                 if tracing {
@@ -297,19 +297,19 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
             .Unavailable { .. } => return -1,
             .Cancelled { .. } => {
                 let _ = std.sync.Shared.with_mutex(run_cell) { state =>
-                    host_blood.plan.abort(state.run)
+                    host_blood.captain.abort(state.run)
                 }
                 return 1
             },
             .Stale { .. } => {
                 let _ = std.sync.Shared.with_mutex(run_cell) { state =>
-                    host_blood.plan.abort(state.run)
+                    host_blood.captain.abort(state.run)
                 }
                 return 1
             },
             .TimedOut { .. } => {
                 let result = std.sync.Shared.with_mutex(run_cell) { state =>
-                    host_blood.plan.abort(state.run)
+                    host_blood.captain.abort(state.run)
                 }
                 if result is .Unavailable { return -1 }
                 return 1

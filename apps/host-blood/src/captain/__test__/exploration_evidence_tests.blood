@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // Evidence reads immutable Git objects from disposable repositories. No fixture stands in for
 // Git, the checkout identity check, the tool dispatcher, or the byte budget.

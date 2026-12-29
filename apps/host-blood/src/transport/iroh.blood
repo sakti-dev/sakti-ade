@@ -123,7 +123,7 @@ priv fn poll_subscription(request: [u8], mut state: [u64], mut output: [u8]) -> 
     } else if subscription.scope == "verify" || subscription.scope == "subagent" {
         chat_stream_poll_env(subscription, cursor)
     } else if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") is .Some(path) {
-        provide { host_blood.plan.PlanJournal.Sqlite(path) } { host_blood.conversations.poll_journal(subscription, cursor) }
+        provide { host_blood.captain.PlanJournal.Sqlite(path) } { host_blood.conversations.poll_journal(subscription, cursor) }
     } else { host_blood.conversations.poll(subscription, cursor) }
     match event {
         .Idle => 0,

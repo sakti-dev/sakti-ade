@@ -1,7 +1,7 @@
 namespace host_blood
 
 priv fn child_view(
-    pins: [host_blood.plan.EvidencePin], project: Option<str>,
+    pins: [host_blood.captain.EvidencePin], project: Option<str>,
 ) -> host_blood.toolkits.workspace.ViewRoot fails { host_blood.toolkits.workspace.Error } {
     let id = match project {
         .Some(id) => id,
@@ -22,10 +22,10 @@ priv fn child_view(
 }
 
 pub layer CaptainRoleTools(
-    db_path: str, pins: Vec<host_blood.plan.EvidencePin>, project_ids: Vec<str>,
+    db_path: str, pins: Vec<host_blood.captain.EvidencePin>, project_ids: Vec<str>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.skills.Registry, host_blood.skills.SkillInstall,
     host_blood.agents.Catalog,
     host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
@@ -44,7 +44,7 @@ pub layer CaptainRoleTools(
             return host_blood.agents.provider_list_tool(db_path, call.args_json)
         }
         if call.name == "project.list" || call.name == "project.open" {
-            if scope.attempt_id != scope.mission_id || !(host_blood.plan.run_is_active(scope.attempt_id) ?? false) {
+            if scope.attempt_id != scope.mission_id || !(host_blood.captain.run_is_active(scope.attempt_id) ?? false) {
                 return worker_scan_error("stale_attempt")
             }
             return captain_project_tool(db_path, project_ids, call)
@@ -54,7 +54,7 @@ pub layer CaptainRoleTools(
         }
         if call.name == "read" || call.name == "ls" || call.name == "find" || call.name == "grep" {
             if external_workspace_operand(call) {
-                if scope.attempt_id != scope.mission_id || !(host_blood.plan.run_is_active(scope.attempt_id) ?? false) {
+                if scope.attempt_id != scope.mission_id || !(host_blood.captain.run_is_active(scope.attempt_id) ?? false) {
                     return worker_scan_error("stale_attempt")
                 }
                 let root = host_blood.toolkits.codemode.artifacts_data_root()
@@ -163,13 +163,13 @@ priv fn captain_project_tool(
 /// Bind a Captain's index to the same immutable Project commits as its
 /// exploration tools. It cannot use a live checkout or another Plan turn.
 pub layer CaptainCodeDbAccess(
-    request_id: str, pins: Vec<host_blood.plan.EvidencePin>,
-): host_blood.toolkits.codemode.CodeDbAccess needs { host_blood.plan.Store } {
+    request_id: str, pins: Vec<host_blood.captain.EvidencePin>,
+): host_blood.toolkits.codemode.CodeDbAccess needs { host_blood.captain.Store } {
     fn grant(
         scope: host_blood.toolkits.codemode.RunScope, project_id: str,
     ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
         if scope.mission_id != request_id || scope.attempt_id != request_id
-            || !(host_blood.plan.run_is_active(request_id) ?? false) {
+            || !(host_blood.captain.run_is_active(request_id) ?? false) {
             fail .StaleAttempt
         }
         for pin in pins.view_of() {
@@ -186,7 +186,7 @@ pub layer CaptainCodeDbAccess(
     }
 }
 
-priv layer PlanChildTools(pins: Vec<host_blood.plan.EvidencePin>): host_blood.toolkits.codemode.ToolDispatcher needs {
+priv layer PlanChildTools(pins: Vec<host_blood.captain.EvidencePin>): host_blood.toolkits.codemode.ToolDispatcher needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     fn invoke(
@@ -241,7 +241,7 @@ priv layer ForegroundChildExternalReads(
 }
 
 priv fn child_scan(
-    pins: [host_blood.plan.EvidencePin], call: host_blood.toolkits.codemode.ToolCall,
+    pins: [host_blood.captain.EvidencePin], call: host_blood.toolkits.codemode.ToolCall,
 ) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails {
     host_blood.toolkits.workspace.Error,
 } {

@@ -136,7 +136,7 @@ pub fn observe(
                 }
                 match op {
                     .MissionList => {
-                        return host_blood.plan.mission_observe_in_tx(
+                        return host_blood.captain.mission_observe_in_tx(
                             tx,
                             ob_scope_key(scope),
                             parent_turn.clone(),
@@ -146,7 +146,7 @@ pub fn observe(
                         ) ?? fail .StoreUnavailable
                     },
                     .MissionGet => {
-                        return host_blood.plan.mission_observe_in_tx(
+                        return host_blood.captain.mission_observe_in_tx(
                             tx,
                             ob_scope_key(scope),
                             parent_turn.clone(),
@@ -302,14 +302,14 @@ priv fn resolve_viewer(
     }
     match scope {
         .Plan => {
-            let .Some(allowed) = host_blood.plan.captain_grant_in_tx(
+            let .Some(allowed) = host_blood.captain.captain_grant_in_tx(
                 tx,
                 parent_turn.clone(),
                 projects,
             )? else {
                 return .None
             }
-            let missions = host_blood.plan.visible_missions_in_tx(tx, allowed)?
+            let missions = host_blood.captain.visible_missions_in_tx(tx, allowed)?
             .Some(Viewer {
                 kind: "captain".clone(),
                 parent_scope: "plan".clone(),
@@ -321,7 +321,7 @@ priv fn resolve_viewer(
         .Specify => {
             let .Some(mission_view) = mission else { return .None }
             let mission_id = mission_view.clone()
-            if !host_blood.plan.canonical_uuid(mission_id.clone()) {
+            if !host_blood.captain.canonical_uuid(mission_id.clone()) {
                 return .None
             }
             let rows = ob_rows(tx, sql"SELECT a.conversation_id AS conversation_id FROM specify_turns t

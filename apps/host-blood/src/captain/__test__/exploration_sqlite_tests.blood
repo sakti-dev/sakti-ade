@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // Full adopted Host Plan/Exploration schema: the CHECKs and the deferred
 // composite Project-error foreign key match `apps/host/reylo/schema.sql`, and

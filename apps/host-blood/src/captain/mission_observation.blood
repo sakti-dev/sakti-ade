@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // Read-only `mission.list` and `mission.get` authority and projection.
 // This mirrors `captain_missions_sqlx` in `apps/host/src/plan/codemode.rs`:

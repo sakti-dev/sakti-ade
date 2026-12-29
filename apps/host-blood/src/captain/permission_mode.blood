@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields)

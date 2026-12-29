@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 /// Full lowercase Git object ID guard from the typed starter.
 pub fn valid_commit_id(id: str) -> bool {

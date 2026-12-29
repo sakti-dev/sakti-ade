@@ -37,7 +37,7 @@ priv fn leader_child_parent_material(
 /// can answer pinned reads for it.
 pub struct LeaderBackgroundGrant {
     pub grant: host_blood.toolkits.subagents.ParentGrant,
-    pub pins: Vec<host_blood.plan.EvidencePin>,
+    pub pins: Vec<host_blood.captain.EvidencePin>,
 }
 
 /// Dispatch subagents from the current Leader turn. Other tool names keep
@@ -62,7 +62,7 @@ pub layer LeaderSubagentTools(
         let resolved = leader_parent_grant(path.clone(), mission.clone(), turn.clone()) catch {
             error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
         }
-        let selected: Vec<host_blood.plan.EvidencePin> = []
+        let selected: Vec<host_blood.captain.EvidencePin> = []
         if spec.preset == "explore" {
             for pin in resolved.pins.view_of() {
                 let keep = match spec.projects.clone() {
@@ -187,7 +187,7 @@ priv struct LeaderCandidateRow {
 }
 
 priv struct LeaderProjects {
-    pub pins: Vec<host_blood.plan.EvidencePin>,
+    pub pins: Vec<host_blood.captain.EvidencePin>,
     pub others: Vec<str>,
 }
 
@@ -250,7 +250,7 @@ priv fn leader_projects_build(
                 [sql.text(mission_id)],
             )?
             if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
-            let pins: Vec<host_blood.plan.EvidencePin> = []
+            let pins: Vec<host_blood.captain.EvidencePin> = []
             let seen = Set.new<str>()
             for index in 0..rows.len() {
                 let project_id = leader_required_text(rows[index].project_id.clone())?
@@ -283,14 +283,14 @@ priv fn leader_projects_build(
                     fail .ParentRevalidationFailed
                 }
                 let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
-                let pin = host_blood.plan.EvidencePin {
+                let pin = host_blood.captain.EvidencePin {
                     project_id: project_id.clone(),
                     name: name,
                     root: root,
                     common_dir: common,
                     commit,
                 }
-                if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
+                if !host_blood.captain.evidence_pin_is_available(pin.clone()) {
                     fail .ParentRevalidationFailed
                 }
                 pins.push(pin)
@@ -379,7 +379,7 @@ priv fn leader_projects_specify(
             .None => [],
         }
         let data_dir = leader_data_dir(path.clone())
-        let pins: Vec<host_blood.plan.EvidencePin> = []
+        let pins: Vec<host_blood.captain.EvidencePin> = []
         let seen = Set.new<str>()
         for index in 0..rows.len() {
             let project_id = leader_required_text(rows[index].project_id.clone())?
@@ -458,10 +458,10 @@ priv fn leader_projects_specify(
                 }
                 selected
             }
-            if pin.root.is_empty() || pin.common_dir.is_empty() || !host_blood.plan.valid_commit_id(pin.commit.clone()) {
+            if pin.root.is_empty() || pin.common_dir.is_empty() || !host_blood.captain.valid_commit_id(pin.commit.clone()) {
                 fail .ParentRevalidationFailed
             }
-            if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
+            if !host_blood.captain.evidence_pin_is_available(pin.clone()) {
                 fail .ParentRevalidationFailed
             }
             pins.push(pin)
@@ -957,7 +957,7 @@ pub fn leader_background_tick(path: str) -> i32 needs {
         ) catch {
             _ => return leader_interrupt_candidate(path, candidate),
         }
-        let selected: Vec<host_blood.plan.EvidencePin> = []
+        let selected: Vec<host_blood.captain.EvidencePin> = []
         for pin in resolved.pins.view_of() {
             for mount in job.prepared.grant.mounts.view_of() {
                 if mount.project_id == pin.project_id { selected.push(pin.clone()) }

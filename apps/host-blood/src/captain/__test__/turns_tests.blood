@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // The Plan turn coordinator is exercised against two deterministic layers: an in-memory Store
 // that follows the same interface as SQLite, and a scripted Agent Adapter. The layers borrow

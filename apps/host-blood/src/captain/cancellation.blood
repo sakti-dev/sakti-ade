@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 pub const PLAN_CANCEL_SQLITE_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS blood_plan_cancellations (

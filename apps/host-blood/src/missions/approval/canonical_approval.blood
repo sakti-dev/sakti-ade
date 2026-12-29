@@ -54,7 +54,7 @@ pub service CanonicalApproval {
 /// tips, then writes the Mission, membership, permission mode, Explore pins and
 /// queued Leader attempt in one immediate transaction.
 pub layer CanonicalApproval.Sqlite(path: str): CanonicalApproval needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -217,7 +217,7 @@ priv fn ca_preflight(
     proposal: MissionProposal,
     request: CanonicalApprovalRequest,
 ) -> Vec<ChangedProposalProject> needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -226,7 +226,7 @@ priv fn ca_preflight(
     std.sys.Clock,
     std.sys.Process,
 } fails { CanonicalApprovalError } {
-    let found_turn = host_blood.plan.Store.find(proposal.origin_request_id.clone()) catch {
+    let found_turn = host_blood.captain.Store.find(proposal.origin_request_id.clone()) catch {
         _ => fail .StoreUnavailable,
     }
     let .Some(turn) = found_turn else {
@@ -241,7 +241,7 @@ priv fn ca_preflight(
         let .Some(exploration_id) = proposal.brief.exploration_ids.get_cloned(index) else {
             fail .ExplorationUnavailable
         }
-        let found = host_blood.plan.read_exploration(path, exploration_id.clone()) catch {
+        let found = host_blood.captain.read_exploration(path, exploration_id.clone()) catch {
             _ => fail .StoreUnavailable,
         }
         let .Some(record) = found else {
@@ -295,7 +295,7 @@ priv fn ca_approve(
     proposal_id: str,
     request: CanonicalApprovalRequest,
 ) -> AcceptedCanonicalApproval needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,

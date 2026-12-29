@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 /// Round-robin byte grants. A short participant releases its unused share.
 priv fn fair_shares(wanted: [u64], budget: u64) -> Vec<u64> {

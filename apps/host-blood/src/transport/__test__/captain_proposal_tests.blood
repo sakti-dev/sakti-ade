@@ -109,7 +109,7 @@ test "Captain stages one scoped decision and the real writer publishes its froze
             CREATE TABLE mission_proposals (proposal_id TEXT PRIMARY KEY, origin_id TEXT UNIQUE, current_revision INTEGER);
             CREATE TABLE mission_revisions (proposal_id TEXT, revision INTEGER, draft_json TEXT, evidence_json TEXT);
             CREATE TABLE mission_operations (request_id TEXT PRIMARY KEY, operation TEXT, target TEXT, payload TEXT, result_id TEXT)")?
-        let _ = sql.exec_script(host_blood.plan.PLAN_SQLITE_SCHEMA)?
+        let _ = sql.exec_script(host_blood.captain.PLAN_SQLITE_SCHEMA)?
         let _ = sql.exec("INSERT INTO projects VALUES(?1,'Project',?2,?3)", [
             sql.text(CAPTAIN_DRAFT_PROJECT), sql.text(repo),
             sql.text(std.path.join(repo, ".git")),
@@ -128,12 +128,12 @@ test "Captain stages one scoped decision and the real writer publishes its froze
         defer std.sync.Shared.release_mutex(move staged)
         let scope = host_blood.toolkits.codemode.RunScope { mission_id: CAPTAIN_DRAFT_TURN, attempt_id: CAPTAIN_DRAFT_TURN }
         provide {
-            host_blood.plan.Store.Sqlite(path.clone()), host_blood.projects.GitCheckoutResolver,
+            host_blood.captain.Store.Sqlite(path.clone()), host_blood.projects.GitCheckoutResolver,
             CaptainNoTools, CaptainProposalTools(path.clone(), CAPTAIN_DRAFT_TURN, staged),
         } {
-            let _ = host_blood.plan.Store.accept(
-                host_blood.plan.Submission { request_id: CAPTAIN_DRAFT_TURN, text: "Propose", project_ids: [CAPTAIN_DRAFT_PROJECT] },
-                [host_blood.plan.ProjectScope { project_id: CAPTAIN_DRAFT_PROJECT, name: "Project" }],
+            let _ = host_blood.captain.Store.accept(
+                host_blood.captain.Submission { request_id: CAPTAIN_DRAFT_TURN, text: "Propose", project_ids: [CAPTAIN_DRAFT_PROJECT] },
+                [host_blood.captain.ProjectScope { project_id: CAPTAIN_DRAFT_PROJECT, name: "Project" }],
                 host_blood.agents.managed_default(), 10u64,
             )?
             let call = host_blood.toolkits.codemode.ToolCall {
@@ -148,7 +148,7 @@ test "Captain stages one scoped decision and the real writer publishes its froze
                 assert false
                 return
             }
-            host_blood.plan.finish_captain_turn(path, CAPTAIN_DRAFT_TURN, .Some(saved), 20u64)?
+            host_blood.captain.finish_captain_turn(path, CAPTAIN_DRAFT_TURN, .Some(saved), 20u64)?
             assert prepare_captain_proposal(path) == 1i32
             assert prepare_captain_proposal(path) == 0i32
             assert sql.scalar<i64>("SELECT count(*) FROM mission_revisions WHERE

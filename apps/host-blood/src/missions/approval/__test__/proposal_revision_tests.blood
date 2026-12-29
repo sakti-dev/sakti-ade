@@ -154,9 +154,9 @@ priv fn pr_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.
     pr_git(dir, ["commit", "--quiet", "-m", "fixture"])?
 }
 
-priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError } {
+priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.captain.StoreError } {
     pr_exec(path, PR_HOST_SCHEMA)?
-    pr_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    pr_exec(path, host_blood.captain.PLAN_SQLITE_SCHEMA)?
     pr_exec(path, MISSION_APPROVAL_SQLITE_SCHEMA)?
     pr_repo(repo)?
     let root = std.path.resolve(repo.clone()) ?? repo.clone()
@@ -171,23 +171,23 @@ priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.
             sql.text(common),
         ],
     )?
-    provide { host_blood.plan.Store.Sqlite(path) } {
-        let submission = host_blood.plan.Submission {
+    provide { host_blood.captain.Store.Sqlite(path) } {
+        let submission = host_blood.captain.Submission {
             request_id: PR_PLAN_TURN,
             text: "Plan the fixture",
             project_ids: [PR_PROJECT],
             agent_selection: .Some(host_blood.agents.managed_default()),
         }
-        let scope: Vec<host_blood.plan.ProjectScope> = [
-            host_blood.plan.ProjectScope { project_id: PR_PROJECT, name: "Fixture Repo", commit: .None },
+        let scope: Vec<host_blood.captain.ProjectScope> = [
+            host_blood.captain.ProjectScope { project_id: PR_PROJECT, name: "Fixture Repo", commit: .None },
         ]
-        let _ = host_blood.plan.Store.accept(
+        let _ = host_blood.captain.Store.accept(
             submission,
             scope,
             host_blood.agents.managed_default(),
             100,
         )?
-        host_blood.plan.Store.finish(PR_PLAN_TURN, .Completed, 200)?
+        host_blood.captain.Store.finish(PR_PLAN_TURN, .Completed, 200)?
     }
 }
 
@@ -245,7 +245,7 @@ test "full proposal create pins evidence and revision replays before revalidatio
         )?
 
         let created = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -287,7 +287,7 @@ test "full proposal create pins evidence and revision replays before revalidatio
             input: pr_input("Revised proposal", [PR_EXPLORATION]),
         }
         let revised = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -307,7 +307,7 @@ test "full proposal create pins evidence and revision replays before revalidatio
         // Moving the branch again does not disturb an exact replay.
         pr_git(repo, ["commit", "--allow-empty", "-qm", "third"])?
         let replayed = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -320,7 +320,7 @@ test "full proposal create pins evidence and revision replays before revalidatio
         assert pr_query_int(path, "SELECT count(*) FROM mission_revisions")? == 2
 
         let changed = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -344,7 +344,7 @@ test "full proposal create pins evidence and revision replays before revalidatio
         assert changed
 
         let stale = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -384,7 +384,7 @@ test "full proposal create pins evidence and revision replays before revalidatio
             ],
         )?
         let approved = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -427,7 +427,7 @@ test "full proposal create refuses unknown and incomplete evidence and invalid p
         let _ = pr_fixture(path, repo)?
 
         let missing_evidence = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -448,7 +448,7 @@ test "full proposal create refuses unknown and incomplete evidence and invalid p
         assert missing_evidence
 
         let missing_branch = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -476,7 +476,7 @@ test "full proposal create refuses unknown and incomplete evidence and invalid p
         assert missing_branch
 
         let unknown_origin = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),

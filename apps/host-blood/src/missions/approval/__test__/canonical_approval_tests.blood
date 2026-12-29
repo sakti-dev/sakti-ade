@@ -126,10 +126,10 @@ priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.
     sql.Error,
     std.sys.IoError,
     std.sys.Nonzero,
-    host_blood.plan.StoreError,
+    host_blood.captain.StoreError,
 } {
     ca_exec(path, CA_HOST_SCHEMA)?
-    ca_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    ca_exec(path, host_blood.captain.PLAN_SQLITE_SCHEMA)?
     ca_exec(path, MISSION_APPROVAL_SQLITE_SCHEMA)?
     std.sys.Fs.make_dir_all(repo)?
     ca_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
@@ -148,23 +148,23 @@ priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.
             sql.text(common),
         ],
     )?
-    provide { host_blood.plan.Store.Sqlite(path) } {
-        let submission = host_blood.plan.Submission {
+    provide { host_blood.captain.Store.Sqlite(path) } {
+        let submission = host_blood.captain.Submission {
             request_id: CA_PLAN_TURN,
             text: "Plan the fixture",
             project_ids: [CA_PROJECT],
             agent_selection: .Some(host_blood.agents.managed_default()),
         }
-        let scope: Vec<host_blood.plan.ProjectScope> = [
-            host_blood.plan.ProjectScope { project_id: CA_PROJECT, name: "Fixture Repo", commit: .None },
+        let scope: Vec<host_blood.captain.ProjectScope> = [
+            host_blood.captain.ProjectScope { project_id: CA_PROJECT, name: "Fixture Repo", commit: .None },
         ]
-        let _ = host_blood.plan.Store.accept(
+        let _ = host_blood.captain.Store.accept(
             submission,
             scope,
             host_blood.agents.managed_default(),
             100,
         )?
-        host_blood.plan.Store.finish(CA_PLAN_TURN, .Completed, 200)?
+        host_blood.captain.Store.finish(CA_PLAN_TURN, .Completed, 200)?
     }
     ca_exec_params(
         path,
@@ -198,7 +198,7 @@ priv fn ca_input(title: str) -> ProposalInput {
 }
 
 priv fn ca_create(path: str, input: ProposalInput) -> MissionProposal needs {
-    host_blood.plan.Store,
+    host_blood.captain.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
@@ -209,7 +209,7 @@ priv fn ca_create(path: str, input: ProposalInput) -> MissionProposal needs {
     std.sys.Process,
 } fails { ProposalWriteError } {
     let accepted = provide {
-        host_blood.plan.Store.Sqlite(path),
+        host_blood.captain.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.agents.Catalog.ManagedVibe("", ""),
         host_blood.agents.Profiles.Sqlite(path),
@@ -256,7 +256,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
         let input = ca_input("Canonical approval")
         input.brief.explore_worker_ids = [ER_WORKER_1]
         let proposal = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -272,7 +272,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
 
         let request = ca_request(1, .Some(.AcceptEdits))
         let first = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -322,7 +322,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
 
         ca_git(repo.clone(), ["commit", "--allow-empty", "-qm", "moved after review"])?
         let replay = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -342,7 +342,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
         wrong_mode.permission_mode = .Some(.AskForApproval)
         let mode_conflict = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),
@@ -361,7 +361,7 @@ test "canonical approval replays the same Mission, preserves evidence, and queue
         wrong_selection.leader_selection.configuration.model = .Some("different-model")
         let selection_conflict = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),
@@ -393,7 +393,7 @@ test "canonical approval refuses stale pins and stale revisions without writing 
         let repo = dir.join("repo")?
         let _ = ca_fixture(path, repo.clone())?
         let proposal = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -405,7 +405,7 @@ test "canonical approval refuses stale pins and stale revisions without writing 
         let base = proposal.projects[0].base_commit.clone()
         let stale_outcome: Option<ProposalConflict> = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),
@@ -426,7 +426,7 @@ test "canonical approval refuses stale pins and stale revisions without writing 
         ca_git(repo.clone(), ["commit", "--allow-empty", "-qm", "moved before approval"])?
         let moved_outcome: Option<ProposalConflict> = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),
@@ -466,7 +466,7 @@ test "canonical approval validates selection and permission mode and fences an a
         let repo = dir.join("repo")?
         let _ = ca_fixture(path, repo.clone())?
         let proposal = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -480,7 +480,7 @@ test "canonical approval validates selection and permission mode and fences an a
         unknown.leader_selection.configuration.agent_id = "not-an-agent"
         let refused = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),
@@ -497,7 +497,7 @@ test "canonical approval validates selection and permission mode and fences an a
         assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 0
 
         let approved = provide {
-            host_blood.plan.Store.Sqlite(path),
+            host_blood.captain.Store.Sqlite(path),
             host_blood.projects.GitCheckoutResolver,
             host_blood.agents.Catalog.ManagedVibe("", ""),
             host_blood.agents.Profiles.Sqlite(path),
@@ -512,7 +512,7 @@ test "canonical approval validates selection and permission mode and fences an a
 
         let stale_outcome: Option<ProposalConflict> = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),
@@ -533,7 +533,7 @@ test "canonical approval validates selection and permission mode and fences an a
 
         let mode_conflict = try {
             let _ = provide {
-                host_blood.plan.Store.Sqlite(path),
+                host_blood.captain.Store.Sqlite(path),
                 host_blood.projects.GitCheckoutResolver,
                 host_blood.agents.Catalog.ManagedVibe("", ""),
                 host_blood.agents.Profiles.Sqlite(path),

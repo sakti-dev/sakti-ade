@@ -21,7 +21,7 @@ priv fn captain_project_mutations() -> Vec<str> {
 }
 
 priv layer CaptainProjectChanges(path: str, owner: str, unscoped: bool): host_blood.toolkits.codemode.ToolDispatcher needs {
-    host_blood.toolkits.codemode.ToolDispatcher, host_blood.plan.Store,
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.captain.Store,
     host_blood.projects.CheckoutResolver, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
     fn invoke(
@@ -31,7 +31,7 @@ priv layer CaptainProjectChanges(path: str, owner: str, unscoped: bool): host_bl
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
         if !unscoped { return worker_scan_error("forbidden") }
-        if scope.mission_id != owner || scope.attempt_id != owner || !(host_blood.plan.run_is_active(owner) ?? false) {
+        if scope.mission_id != owner || scope.attempt_id != owner || !(host_blood.captain.run_is_active(owner) ?? false) {
             return worker_scan_error("stale_attempt")
         }
         let home = std.sys.Env.var("HOME") ?? return worker_scan_error("forbidden")

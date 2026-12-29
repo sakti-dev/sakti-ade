@@ -97,7 +97,7 @@ priv fn workspace_route_for_action(route_action: str, ctx: RequestCtx) -> Option
         "project_git" | "mission_git" => "git",
         _ => "scripts",
     }
-    let id = host_blood.plan.request_uuid(raw_id) ?? return .Some(iroh_error(400, "invalid_request"))
+    let id = host_blood.captain.request_uuid(raw_id) ?? return .Some(iroh_error(400, "invalid_request"))
     let method = match route_action {
         "project_scripts_post" | "mission_scripts_post" => "POST",
         _ => "GET",
@@ -137,7 +137,7 @@ priv fn workspace_route_for_action(route_action: str, ctx: RequestCtx) -> Option
         }
         let target = if member {
             let raw_project = ctx.param("project_id") ?? return .None
-            let project = host_blood.plan.request_uuid(raw_project) ?? return .Some(iroh_error(400, "invalid_request"))
+            let project = host_blood.captain.request_uuid(raw_project) ?? return .Some(iroh_error(400, "invalid_request"))
             host_blood.toolkits.workspace.MissionWorkspace.project(id, project) catch {
                 host_blood.toolkits.workspace.ViewError.BuildNotFound => {
                     if action == "diff" && delivery_enabled() { return .None }

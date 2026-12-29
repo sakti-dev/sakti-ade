@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 /// Largest accepted user message, in UTF-8 bytes.
 ///

@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // The Store and Journal adapters share one database with the Host schema. These
 // fixtures repeat the `projects`, `plan_turns`, `plan_index_failures`,

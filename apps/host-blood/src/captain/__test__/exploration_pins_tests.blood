@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 // Git pins are verified at the service boundary against real disposable repositories and a
 // migrated-shape SQLite file. No fixture stands in for the resolver, Git, or the registry row.

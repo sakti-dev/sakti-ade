@@ -1,7 +1,7 @@
 namespace host_blood
 
 priv layer PlanSubagentAuthority(request_id: str, stamp: str, background_db: Option<str>): host_blood.toolkits.subagents.SubagentHost needs {
-    host_blood.plan.Store, host_blood.agents.Adapter, std.sys.Fs, std.sys.Clock,
+    host_blood.captain.Store, host_blood.agents.Adapter, std.sys.Fs, std.sys.Clock,
 } {
     fn parent_current(parent: host_blood.toolkits.subagents.Parent, parent_stamp: str) -> bool {
         parent.scope is .Plan && parent.conversation_id == "captain"
@@ -36,17 +36,17 @@ priv layer PlanSubagentAuthority(request_id: str, stamp: str, background_db: Opt
     }
 }
 
-priv layer PlanChildCancellation(request_id: str): host_blood.toolkits.codemode.Cancellation needs { host_blood.plan.Store } {
+priv layer PlanChildCancellation(request_id: str): host_blood.toolkits.codemode.Cancellation needs { host_blood.captain.Store } {
     fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
-        !(host_blood.plan.run_is_active(request_id) ?? false)
+        !(host_blood.captain.run_is_active(request_id) ?? false)
     }
 }
 
 priv layer PlanCaptainTools(
     path: str, request_id: str, helper: str, selection: host_blood.agents.Selection,
-    pins: Vec<host_blood.plan.EvidencePin>, program: str, cwd: str,
+    pins: Vec<host_blood.captain.EvidencePin>, program: str, cwd: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
-    host_blood.toolkits.codemode.ToolDispatcher, host_blood.plan.Store,
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.captain.Store,
     host_blood.agents.Adapter, host_blood.agents.AcpReply,
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
 } {
@@ -71,7 +71,7 @@ priv layer PlanCaptainTools(
         let .Some(spec) = host_blood.toolkits.subagents.parse_child_spec(call.args_json) else {
             return captain_tool_error("invalid_child_arguments")
         }
-        let selected: Vec<host_blood.plan.EvidencePin> = []
+        let selected: Vec<host_blood.captain.EvidencePin> = []
         let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
         for pin in pins.view_of() {
             projects.push(host_blood.toolkits.subagents.ParentProject {

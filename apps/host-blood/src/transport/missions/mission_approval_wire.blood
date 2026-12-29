@@ -56,7 +56,7 @@ priv fn mission_approval_request_ctx(action: str, ctx: RequestCtx) -> str needs 
     }
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return iroh_error(503, "store_unavailable")
     provide {
-        host_blood.plan.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
+        host_blood.captain.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
         host_blood.missions.approval.Missions.Sqlite(path),
     } {
         mission_approval_wire_ctx(action, ctx)
@@ -209,7 +209,7 @@ priv fn canonical_approval_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let reply = provide {
-        host_blood.plan.Store.Sqlite(path),
+        host_blood.captain.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),

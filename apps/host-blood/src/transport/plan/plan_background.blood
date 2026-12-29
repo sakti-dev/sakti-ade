@@ -1,7 +1,7 @@
 namespace host_blood
 
-priv fn captain_parent_live(request: str, background: bool) -> bool needs { host_blood.plan.Store } {
-    let found = host_blood.plan.Store.find(request) ?? return false
+priv fn captain_parent_live(request: str, background: bool) -> bool needs { host_blood.captain.Store } {
+    let found = host_blood.captain.Store.find(request) ?? return false
     let .Some(turn) = found else { return false }
     turn.terminal.is_none() || (background && turn.terminal is .Some(.Completed))
 }
@@ -16,7 +16,7 @@ priv struct CaptainCurrentAttemptRow {
 
 priv fn captain_background_live(
     path: str, parent: host_blood.toolkits.subagents.Parent, child: str, attempt: str,
-) -> bool needs { host_blood.plan.Store, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { host_blood.captain.Store, std.sys.Fs, std.sys.Clock } {
     if !captain_parent_live(parent.turn_id, true) { return false }
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let found = try {
@@ -43,7 +43,7 @@ priv fn captain_background_live(
 
 priv layer CaptainBackgroundCancellation(
     path: str, parent: host_blood.toolkits.subagents.Parent, child: str, attempt: str,
-): host_blood.toolkits.codemode.Cancellation needs { host_blood.plan.Store, std.sys.Fs, std.sys.Clock } {
+): host_blood.toolkits.codemode.Cancellation needs { host_blood.captain.Store, std.sys.Fs, std.sys.Clock } {
     fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
         scope.mission_id != child || scope.attempt_id != attempt
             || !captain_background_live(path, parent, child, attempt)
@@ -52,7 +52,7 @@ priv layer CaptainBackgroundCancellation(
 
 priv struct CaptainBackgroundGrant {
     pub grant: host_blood.toolkits.subagents.ParentGrant,
-    pub pins: Vec<host_blood.plan.EvidencePin>,
+    pub pins: Vec<host_blood.captain.EvidencePin>,
 }
 
 /// Resolve the Candidate from the saved Plan turn. A successful Captain turn
@@ -61,24 +61,24 @@ priv struct CaptainBackgroundGrant {
 priv fn captain_background_grant(
     path: str, candidate: host_blood.toolkits.subagents.BackgroundCandidate,
 ) -> CaptainBackgroundGrant needs {
-    host_blood.plan.Store, host_blood.projects.CheckoutResolver,
+    host_blood.captain.Store, host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(candidate.parent.scope is .Plan) || candidate.parent.conversation_id != "captain"
         || candidate.parent.turn_id != candidate.parent_stamp {
         fail .ParentRevalidationFailed
     }
-    let found = host_blood.plan.Store.find(candidate.parent.turn_id) ?? fail .JournalUnavailable
+    let found = host_blood.captain.Store.find(candidate.parent.turn_id) ?? fail .JournalUnavailable
     let .Some(turn) = found else { fail .ParentRevalidationFailed }
     if turn.terminal.is_some() && !(turn.terminal is .Some(.Completed)) { fail .ParentStopped }
     let .Some(id) = turn.exploration_id else { fail .ParentRevalidationFailed }
-    let evidence = host_blood.plan.read_exploration(path, id) ?? fail .JournalUnavailable
+    let evidence = host_blood.captain.read_exploration(path, id) ?? fail .JournalUnavailable
     let .Some(exploration) = evidence else { fail .ParentRevalidationFailed }
     if exploration.request_id != candidate.parent.turn_id { fail .ParentRevalidationFailed }
-    let pins: Vec<host_blood.plan.EvidencePin> = []
+    let pins: Vec<host_blood.captain.EvidencePin> = []
     let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
     for project in exploration.project_scope.view_of() {
-        let pin = host_blood.plan.reopen_exploration_pin(path, project) ?? fail .ParentRevalidationFailed
+        let pin = host_blood.captain.reopen_exploration_pin(path, project) ?? fail .ParentRevalidationFailed
         projects.push(host_blood.toolkits.subagents.ParentProject {
             project_id: pin.project_id.clone(), worktree_root: pin.root.clone(),
             pinned_commit: .Some(pin.commit.clone()),
@@ -119,7 +119,7 @@ priv fn captain_background_tick(path: str) -> i32 needs {
     let .Some(candidate) = next else { return 0 }
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide {
-        host_blood.plan.Store.Sqlite(path),
+        host_blood.captain.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
         PlanSubagentAuthority(candidate.parent.turn_id, candidate.parent_stamp, .Some(path.clone())),
@@ -131,7 +131,7 @@ priv fn captain_background_tick(path: str) -> i32 needs {
         let job = host_blood.toolkits.subagents.restore_background_job(path, candidate, resolved.grant) catch {
             _ => return interrupt_background_candidate(path, candidate),
         }
-        let selected: Vec<host_blood.plan.EvidencePin> = []
+        let selected: Vec<host_blood.captain.EvidencePin> = []
         for pin in resolved.pins.view_of() {
             for mount in job.prepared.grant.mounts.view_of() {
                 if mount.project_id == pin.project_id { selected.push(pin.clone()) }

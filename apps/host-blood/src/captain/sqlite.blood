@@ -1,4 +1,4 @@
-namespace host_blood.plan
+namespace host_blood.captain
 
 /// Additive Host-schema tables this adapter owns.
 ///

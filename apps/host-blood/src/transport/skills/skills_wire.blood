@@ -146,7 +146,7 @@ pub fn skill_registry_wire_ctx(action: str, ctx: RequestCtx) -> Option<str> need
     if action != "managed_enable" { return .None }
     let raw_id = ctx.param("rest") ?? return .None
     if raw_id.contains("/") { return .None }
-    let id = host_blood.plan.request_uuid(raw_id) ?? return .Some(iroh_error(400, "invalid_request"))
+    let id = host_blood.captain.request_uuid(raw_id) ?? return .Some(iroh_error(400, "invalid_request"))
     if skill_is_canonical_enable(text) {
         let input = std.json.decode<CanonicalEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         let view = host_blood.skills.Registry.set_enabled_current(id, input.body.enabled) catch {
@@ -155,7 +155,7 @@ pub fn skill_registry_wire_ctx(action: str, ctx: RequestCtx) -> Option<str> need
         return .Some(iroh_reply(200, skill_managed_response(view)))
     }
     let input = std.json.decode<SkillEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
-    if host_blood.plan.request_uuid(input.body.skill_id) != .Some(id) {
+    if host_blood.captain.request_uuid(input.body.skill_id) != .Some(id) {
         return .Some(iroh_error(400, "invalid_request"))
     }
     let saved = host_blood.skills.Registry.set_enabled(input.body) catch { error => return .Some(skill_wire_error(error)) }
