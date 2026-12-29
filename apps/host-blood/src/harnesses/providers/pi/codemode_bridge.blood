@@ -345,6 +345,235 @@ priv fn pl_handle_frame(
     }
 }
 
+/// One pending JSON-RPC tool request arriving from Pi's `lifecycle.mjs`
+/// extension over the private Unix domain socket, awaiting a Host decision.
+pub enum PiLifecycleRequest {
+    ListTools {
+        client_fd: i32,
+        request_id: str,
+        raw_frame: str,
+    },
+    CallCodeMode {
+        client_fd: i32,
+        request_id: str,
+        args_json: str,
+        raw_frame: str,
+    },
+}
+
+priv fn pl_os_read(client_fd: i32, mut buf: [u8]) -> i32 needs { std.os.Libc } {
+    if client_fd < 0 { return -2 }
+    let fd = std.os.from_raw(client_fd)
+    let outcome: Result<u64, std.os.Errno> = try { std.os.recv(fd, mut buf)? }
+    let _ = std.os.into_raw(fd)
+    match outcome {
+        .Ok(n) => {
+            if n == 0u64 { 0i32 } else if n > 2147483647u64 { -2 } else { n.to_i32() }
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { -2 }
+        },
+    }
+}
+
+priv fn pl_os_send(client_fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    if client_fd < 0 { return false }
+    let fd = std.os.from_raw(client_fd)
+    let outcome: Result<(), std.os.Errno> = try { std.os.send_all(fd, bytes)? }
+    let _ = std.os.into_raw(fd)
+    outcome.is_ok()
+}
+
+priv fn pl_os_accept(listen_fd: i32) -> i32 needs { std.os.Libc } {
+    if listen_fd < 0 { return -1 }
+    let listener = std.os.from_raw(listen_fd)
+    let outcome: Result<i32, std.os.Errno> = try {
+        let accepted: std.os.Fd = std.os.accept_nonblocking(listener)?
+        std.os.into_raw(move accepted)
+    }
+    let _ = std.os.into_raw(listener)
+    match outcome {
+        .Ok(raw) => raw,
+        .Err(_) => -1,
+    }
+}
+
+priv fn pl_os_close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 {
+        std.os.close_quiet(move std.os.from_raw(fd))
+    }
+}
+
+priv fn pl_send_json_os(client_fd: i32, payload: str) -> bool needs { std.os.Libc } {
+    let bytes = std.bytes.of_str("${payload}\n")
+    pl_os_send(client_fd, bytes.view_of())
+}
+
+priv fn pl_adapter_handle_frame(
+    mut bridge: PiLifecycleBridge,
+    frame: str,
+    emit_list: bool,
+) -> Option<PiLifecycleRequest> needs { std.os.Libc } {
+    let ok_json: Option<std.json.Value> = try std.json.decode<std.json.Value>(frame.clone())
+    if ok_json is .None { return .None }
+    let method = ps_str_field(frame.clone(), "method") ?? return .None
+    let id_raw = pi_object_field_raw_last(frame.clone(), "id") ?? ""
+    if method == "notifications/initialized" || id_raw.is_empty() {
+        return .None
+    }
+    let id_trimmed = id_raw.trim()
+    let params_raw = pi_object_field_raw_last(frame.clone(), "params") ?? "{}"
+    match method {
+        "initialize" => {
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"result\":{\"protocolVersion\":\"${PI_BRIDGE_PROTOCOL_VERSION}\",\"capabilities\":{},\"serverInfo\":{\"name\":\"sakti-blood-host\",\"version\":\"0.1.0\"}}}"
+            let _ = pl_send_json_os(bridge.client_fd, reply)
+            .None
+        },
+        "tools/list" => {
+            if emit_list {
+                return .Some(PiLifecycleRequest.ListTools {
+                    client_fd: bridge.client_fd,
+                    request_id: id_trimmed.clone(),
+                    raw_frame: frame.clone(),
+                })
+            }
+            let desc = std.json.encode(bridge.tool_description.clone())
+            let schema = bridge.tool_schema_json.clone()
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"result\":{\"tools\":[{\"name\":\"sakti_codemode\",\"description\":${desc},\"inputSchema\":${schema}}]}}"
+            let _ = pl_send_json_os(bridge.client_fd, reply)
+            .None
+        },
+        "_sakti/ready" => {
+            if pl_ready_names_valid(params_raw) {
+                bridge.ready = true
+                let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"result\":{\"ok\":true}}"
+                let _ = pl_send_json_os(bridge.client_fd, reply)
+            } else {
+                let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"error\":{\"code\":-32602,\"message\":\"invalid ready grant\"}}"
+                let _ = pl_send_json_os(bridge.client_fd, reply)
+            }
+            .None
+        },
+        "tools/call" => {
+            let name = ps_str_field(params_raw.clone(), "name") ?? ""
+            if !bridge.armed || !bridge.ready || name != "sakti_codemode" {
+                bridge.rejected_calls += 1u64
+                let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"error\":{\"code\":-32010,\"message\":\"tool outside active grant\"}}"
+                let _ = pl_send_json_os(bridge.client_fd, reply)
+                return .None
+            }
+            let args_raw = pi_object_field_raw_last(params_raw, "arguments") ?? "{}"
+            .Some(PiLifecycleRequest.CallCodeMode {
+                client_fd: bridge.client_fd,
+                request_id: id_trimmed.clone(),
+                args_json: args_raw,
+                raw_frame: frame.clone(),
+            })
+        },
+        _ => {
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"error\":{\"code\":-32601,\"message\":\"method not supported\"}}"
+            let _ = pl_send_json_os(bridge.client_fd, reply)
+            .None
+        },
+    }
+}
+
+priv fn pl_adapter_poll(
+    mut bridge: PiLifecycleBridge,
+    emit_list: bool,
+) -> Option<PiLifecycleRequest> needs { std.os.Libc } {
+    if bridge.client_fd < 0 {
+        let accepted = pl_os_accept(bridge.listen_fd)
+        if accepted >= 0 {
+            bridge.client_fd = accepted
+            bridge.pending.clear()
+            bridge.pending_pos = 0u64
+        } else {
+            return .None
+        }
+    }
+    if bridge.client_fd < 0 { return .None }
+    let chunk: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = pl_os_read(bridge.client_fd, mut chunk)
+        if n > 0 {
+            bridge.pending.push_bytes(chunk[0u64..n.to_u64()])
+            loop {
+                let .Some(frame) = pl_take_line(mut bridge) else { break }
+                if pl_adapter_handle_frame(mut bridge, frame, emit_list) is .Some(req) {
+                    return .Some(req)
+                }
+            }
+            continue
+        }
+        if n == 0 || n == -2 {
+            pl_os_close(bridge.client_fd)
+            bridge.client_fd = -1
+            bridge.pending.clear()
+            bridge.pending_pos = 0u64
+        }
+        break
+    }
+    .None
+}
+
+/// Poll the lifecycle socket during Pi adapter startup and reply to
+/// `tools/list`/`_sakti/ready` internally so `session_start` cannot deadlock
+/// before the Host reaches its `next` loop.
+pub fn pi_lifecycle_poll_auto(
+    mut bridge: PiLifecycleBridge,
+) -> Option<PiLifecycleRequest> needs { std.os.Libc } {
+    pl_adapter_poll(mut bridge, false)
+}
+
+/// Poll the lifecycle socket for one Host-answered tool request (`tools/list`
+/// becomes `ListTools`, `tools/call` becomes `CallCodeMode`).
+pub fn pi_lifecycle_poll_request(
+    mut bridge: PiLifecycleBridge,
+) -> Option<PiLifecycleRequest> needs { std.os.Libc } {
+    pl_adapter_poll(mut bridge, true)
+}
+
+/// Write one JSON-RPC reply from `ProviderToolReply`, close the short-lived
+/// client connection, and release its buffered frame state.
+pub fn pi_lifecycle_complete_tool_call(
+    mut bridge: PiLifecycleBridge,
+    payload: str,
+    count: bool,
+) -> bool needs { std.os.Libc } {
+    if bridge.client_fd < 0 { return false }
+    let bytes = std.bytes.of_str("${payload}\n")
+    let ok = pl_os_send(bridge.client_fd, bytes.view_of())
+    pl_os_close(bridge.client_fd)
+    bridge.client_fd = -1
+    bridge.pending.clear()
+    bridge.pending_pos = 0u64
+    if ok && count {
+        bridge.calls_served += 1u64
+    }
+    ok
+}
+
+/// Close a `PiLifecycleBridge` without needing the `PiLifecycleSocket` extern
+/// service (used by `PiAdapterState` teardown, which already has `Libc`/`Fs`).
+pub fn pi_lifecycle_close_os(mut bridge: PiLifecycleBridge) -> () needs { std.sys.Fs, std.os.Libc } {
+    pl_os_close(bridge.client_fd)
+    bridge.client_fd = -1
+    pl_os_close(bridge.listen_fd)
+    bridge.listen_fd = -1
+    if !bridge.socket_path.is_empty() {
+        std.os.unlink_quiet(bridge.socket_path.clone())
+    }
+    if bridge.socket_dir_owned is .Some(short_dir) {
+        std.sys.Fs.remove_tree(short_dir.clone()) catch {
+            std.sys.IoError { .. } => (),
+        }
+        bridge.socket_dir_owned = .None
+    }
+    bridge.armed = false
+    bridge.ready = false
+}
+
 /// Non-blocking pump of the Unix socket bridge: accepts incoming connections
 /// from `lifecycle.mjs`, reads complete JSONL frames, and dispatches replies.
 pub fn pi_lifecycle_poll(

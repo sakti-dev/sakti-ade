@@ -20,9 +20,21 @@ priv enum PiAdapterPhase {
     Failed,
 }
 
+priv struct PiPendingTool {
+    pub client_fd: i32,
+    pub request_id: str,
+    pub is_list: bool,
+    pub args_json: str = "",
+    pub raw_frame: str = "",
+    pub emitted: bool = true,
+}
+
 pub struct PiAdapterState {
     conn: Option<PiRpcConn> = .None,
     guard: Option<PiSessionGuard> = .None,
+    bridge: Option<PiLifecycleBridge> = .None,
+    pending_tool: Option<PiPendingTool> = .None,
+    tool_ran: bool = false,
     run_id: str = "",
     session_id: str = "",
     effective_model: str = "",
@@ -54,13 +66,84 @@ priv fn pa_map_error(err: PiSessionError) -> host_blood.agents.AdapterError {
     }
 }
 
-priv fn pa_clear_run(mut st: PiAdapterState, abort_child: bool) -> () needs { std.sys.Process, std.sys.Fs } {
+priv fn pa_usage_u64(usage_raw: str, key: str) -> u64 {
+    let raw = pi_object_field_raw_last(usage_raw, key) ?? return 0u64
+    std.num.parse_u64(raw.trim()) ?? 0u64
+}
+
+priv fn pa_usage_cost(usage_raw: str) -> Option<f64> {
+    let cost_raw = match pi_object_field_raw_last(usage_raw.clone(), "cost") {
+        .Some(raw) => raw,
+        .None => pi_object_field_raw_last(usage_raw, "cost_usd") ?? return .None,
+    }
+    let value_raw = if pi_json_kind(cost_raw.clone()) is .Some(.Object) {
+        pi_object_field_raw_last(cost_raw, "total") ?? return .None
+    } else {
+        cost_raw
+    }
+    let value = std.num.parse_f64(value_raw.trim()) ?? return .None
+    if std.f64.is_finite(value) && value >= 0.0 { .Some(value) } else { .None }
+}
+
+priv fn pa_usage_sample(message_raw: str) -> Option<host_blood.agents.AdapterUsageSample> {
+    let usage_raw = pi_object_field_raw_last(message_raw, "usage") ?? return .None
+    if pi_json_kind(usage_raw.clone()) != .Some(.Object) { return .None }
+    let input_tokens = pa_usage_u64(usage_raw.clone(), "input")
+    let output_tokens = pa_usage_u64(usage_raw.clone(), "output")
+    let cached_tokens = pa_usage_u64(usage_raw.clone(), "cacheRead")
+        + pa_usage_u64(usage_raw.clone(), "cacheWrite")
+    .Some(host_blood.agents.AdapterUsageSample {
+        mode: host_blood.agents.AdapterUsageMode.Delta,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cost_usd: pa_usage_cost(usage_raw),
+    })
+}
+
+priv fn pa_poll_bridge_request(
+    mut st: PiAdapterState,
+) -> Option<PiLifecycleRequest> needs { std.os.Libc } {
+    let old_bridge = move st.bridge
+    st.bridge = .None
+    match move old_bridge {
+        .Some(bridge) => {
+            let req = pi_lifecycle_poll_request(mut bridge)
+            st.bridge = .Some(move bridge)
+            req
+        },
+        .None => .None,
+    }
+}
+
+priv fn pa_bridge_reply(mut st: PiAdapterState, payload: str, count: bool) -> bool needs { std.os.Libc } {
+    let old_bridge = move st.bridge
+    st.bridge = .None
+    match move old_bridge {
+        .Some(bridge) => {
+            let ok = pi_lifecycle_complete_tool_call(mut bridge, payload, count)
+            st.bridge = .Some(move bridge)
+            ok
+        },
+        .None => false,
+    }
+}
+
+priv fn pa_clear_run(mut st: PiAdapterState, abort_child: bool) -> () needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let old_conn = move st.conn
     st.conn = .None
     match move old_conn {
         .Some(conn) => ps_reap(move conn, abort_child),
         .None => (),
     }
+    let old_bridge = move st.bridge
+    st.bridge = .None
+    match move old_bridge {
+        .Some(bridge) => pi_lifecycle_close_os(mut bridge),
+        .None => (),
+    }
+    st.pending_tool = .None
+    st.tool_ran = false
     let old_guard = move st.guard
     st.guard = .None
     if old_guard is .Some(guard) {
@@ -74,11 +157,15 @@ priv fn pa_clear_run(mut st: PiAdapterState, abort_child: bool) -> () needs { st
     st.failure_code = .None
 }
 
-pub fn pi_adapter_release(move state: std.sync.Mutex<PiAdapterState>) -> () needs { std.sys.Process, std.sys.Fs } {
+pub fn pi_adapter_release(move state: std.sync.Mutex<PiAdapterState>) -> () needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let inner = std.sync.Mutex.into_inner(move state)
-    let PiAdapterState { conn, guard, .. } = move inner
+    let PiAdapterState { conn, guard, bridge, .. } = move inner
     match move conn {
         .Some(c) => ps_reap(move c, true),
+        .None => (),
+    }
+    match move bridge {
+        .Some(b) => pi_lifecycle_close_os(mut b),
         .None => (),
     }
     match move guard {
@@ -207,8 +294,314 @@ pub fn pi_adapter_start(
         .Some(old_conn) => ps_reap(move old_conn, true),
         .None => (),
     }
+    let stale_bridge = move st.bridge
+    st.bridge = .None
+    match move stale_bridge {
+        .Some(old_bridge) => pi_lifecycle_close_os(mut old_bridge),
+        .None => (),
+    }
     st.conn = .Some(move conn)
     st.guard = .Some(guard)
+    st.pending_tool = .None
+    st.tool_ran = false
+    st.run_id = run_id.clone()
+    st.session_id = session_id
+    st.effective_model = full_model
+    st.provider = provider
+    st.model_id = model_id
+    st.answer = ""
+    st.streamed = ""
+    st.pending_tail = ""
+    st.output_bytes = 0u64
+    st.explicit_settle = explicit_settle
+    st.failure_code = .None
+    st.buffered = .None
+    st.boundary = boundary
+    st.phase = .Active
+    st.turn_deadline = turn_deadline
+    run_id
+}
+
+priv fn pa_call_frame_sliced(
+    mut conn: PiRpcConn,
+    mut bridge: PiLifecycleBridge,
+    mut staged: Option<PiLifecycleRequest>,
+    command: str,
+    extra_fields: Vec<(str, str)>,
+    deadline: u64,
+) -> str needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { PiSessionError } {
+    let id = "pi-${conn.next_id}"
+    conn.next_id += 1u64
+    let frame = pi_encode_rpc_command(id.clone(), command.clone(), extra_fields) catch {
+        PiRpcWireError.ReplyTooLarge => fail .UnsupportedConfiguration,
+    }
+    ps_send_raw(mut conn, frame)?
+    loop {
+        let slice_deadline = ps_deadline(15u64)
+        let maybe_frame = try ps_read_frame(mut conn, slice_deadline)
+        match maybe_frame {
+            .Ok(candidate) => {
+                let _ = std.json.decode<std.json.Value>(candidate.clone()) ?? fail .Protocol
+                if command == "set_thinking_level"
+                    && ps_str_field(candidate.clone(), "type") == .Some("thinking_level_changed")
+                {
+                    continue
+                }
+                if ps_str_field(candidate.clone(), "type") != .Some("response")
+                    || ps_str_field(candidate.clone(), "id") != .Some(id.clone())
+                    || ps_str_field(candidate.clone(), "command") != .Some(command.clone())
+                {
+                    fail .Protocol
+                }
+                return candidate.clone()
+            },
+            .Err(.TimedOut) => {
+                if std.sys.Clock.now() >= deadline {
+                    fail .TimedOut
+                }
+                match pi_lifecycle_poll_auto(mut bridge) {
+                    .Some(req) => {
+                        if staged is .None {
+                            staged = .Some(req)
+                        }
+                    },
+                    .None => (),
+                }
+                continue
+            },
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn pa_call_sliced(
+    mut conn: PiRpcConn,
+    mut bridge: PiLifecycleBridge,
+    mut staged: Option<PiLifecycleRequest>,
+    command: str,
+    extra_fields: Vec<(str, str)>,
+    deadline: u64,
+) -> str needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { PiSessionError } {
+    let reply = pa_call_frame_sliced(
+        mut conn, mut bridge, mut staged, command, extra_fields, deadline,
+    )?
+    if ps_bool_field(reply.clone(), "success") != .Some(true) {
+        let err_msg = ps_str_field(reply, "error") ?? ""
+        fail ps_map_wire_error(pi_classify_error_message(err_msg))
+    }
+    pi_object_field_raw_last(reply, "data") ?? "null"
+}
+
+priv fn pa_flag_sliced(
+    mut conn: PiRpcConn,
+    mut bridge: PiLifecycleBridge,
+    mut staged: Option<PiLifecycleRequest>,
+    command: str,
+    extra_fields: Vec<(str, str)>,
+    deadline: u64,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { PiSessionError } {
+    let reply = pa_call_frame_sliced(
+        mut conn, mut bridge, mut staged, command, extra_fields, deadline,
+    )?
+    ps_bool_field(reply, "success") == .Some(true)
+}
+
+priv fn pa_configure_sliced(
+    mut conn: PiRpcConn,
+    mut bridge: PiLifecycleBridge,
+    mut staged: Option<PiLifecycleRequest>,
+    selection: host_blood.agents.Selection,
+    deadline: u64,
+) -> (str, str, str, str) needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { PiSessionError } {
+    conn.retry = pa_flag_sliced(
+        mut conn, mut bridge, mut staged, "set_auto_retry", [("enabled", "true")], deadline,
+    )?
+    let _ = pa_call_sliced(
+        mut conn, mut bridge, mut staged, "set_auto_compaction", [("enabled", "false")], deadline,
+    )?
+    if selection.configuration.model is .Some(model_id) {
+        let .Some((provider, id)) = pi_split_model(model_id) else {
+            fail .UnsupportedConfiguration
+        }
+        let _ = pa_call_sliced(mut conn, mut bridge, mut staged, "set_model", [
+            ("provider", std.json.encode(provider)),
+            ("modelId", std.json.encode(id)),
+        ], deadline)?
+    }
+    let level = ps_extract_option_level(selection.clone())?
+    if level is .Some(lvl) {
+        let _ = pa_call_sliced(mut conn, mut bridge, mut staged, "set_thinking_level", [
+            ("level", std.json.encode(lvl)),
+        ], deadline)?
+    }
+    let state_json = pa_call_sliced(mut conn, mut bridge, mut staged, "get_state", [], deadline)?
+    let model_raw = pi_object_field_raw_last(state_json.clone(), "model") ?? fail .Protocol
+    let provider = ps_str_field(model_raw.clone(), "provider") ?? fail .Protocol
+    let .Some(provider) = pi_required_string(provider) else { fail .Protocol }
+    let model_id = ps_str_field(model_raw, "id") ?? fail .Protocol
+    let .Some(model_id) = pi_required_string(model_id) else { fail .Protocol }
+    if ps_bool_field(state_json.clone(), "isStreaming") != .Some(false)
+        || ps_bool_field(state_json.clone(), "isCompacting") != .Some(false)
+        || ps_u64_field(state_json.clone(), "pendingMessageCount") != .Some(0u64)
+    {
+        fail .UnsupportedConfiguration
+    }
+    if level is .Some(expected_level) {
+        if ps_str_field(state_json.clone(), "thinkingLevel") != .Some(expected_level) {
+            fail .UnsupportedConfiguration
+        }
+    }
+    let full_model = "${provider}/${model_id}"
+    if selection.configuration.model is .Some(expected_model) {
+        if expected_model != full_model {
+            fail .UnsupportedConfiguration
+        }
+    }
+    (state_json, provider, model_id, full_model)
+}
+
+/// Start a native Pi RPC run with the private `sakti_codemode` lifecycle socket
+/// opened before spawn. Setup RPCs multiplex short stdout reads with the socket
+/// poll so `tools/list` during `session_start` cannot deadlock the Host.
+pub fn pi_adapter_start_codemode(
+    mut st: PiAdapterState,
+    request: host_blood.agents.RunRequest,
+    executable_override: Option<str>,
+    root: str,
+    cwd: str,
+    tool_description: str,
+    tool_schema_json: str,
+) -> str needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+    PiLifecycleSocket,
+} fails { host_blood.agents.AdapterError } {
+    if st.phase is .Active { fail .Failed }
+    if request.request_id.is_empty()
+        || request.text.is_empty()
+        || request.text.len() > PI_MAX_PROMPT_BYTES
+        || request.history.len() > PA_MAX_HISTORY_EXCHANGES
+    {
+        fail .Unavailable
+    }
+    let resolved = pi_adapter_resolve(request.effective_selection.clone())?
+    let executable = match executable_override {
+        .Some(path) => path.clone(),
+        .None => pi_rpc_program() catch { _ => fail .Unavailable },
+    }
+    let maybe_guard = pi_prepare_private_launch(
+        root, cwd.clone(), resolved.configuration.model.clone(), .NativeRpc, .None, false, .None,
+    ) catch { err => fail pa_map_error(ps_map_witness_error(err)) }
+    let .Some(guard) = maybe_guard else { fail .Unavailable }
+    let bridge = pi_lifecycle_open(
+        guard.dir.clone(), tool_description, tool_schema_json,
+    ) catch {
+        err => {
+            pi_cleanup_guard(guard)
+            fail pa_map_error(err)
+        },
+    }
+    pi_lifecycle_attach_launch(bridge.clone(), mut guard) catch {
+        err => {
+            let closed = move bridge
+            pi_lifecycle_close_os(mut closed)
+            pi_cleanup_guard(guard)
+            fail pa_map_error(err)
+        },
+    }
+    let child = ps_spawn_pi(executable, cwd, guard.args.clone(), guard.env.clone()) catch {
+        err => {
+            let closed = move bridge
+            pi_lifecycle_close_os(mut closed)
+            pi_cleanup_guard(guard)
+            fail pa_map_error(err)
+        },
+    }
+    let conn = PiRpcConn {
+        child: .Some(move child),
+        pending: std.bytes.Bytes.new(),
+        budget: PiRpcBudget {},
+        persistent: false,
+    }
+    let setup_deadline = ps_deadline(PA_SETUP_TIMEOUT_MS)
+    let turn_deadline = ps_deadline(PA_TURN_TIMEOUT_MS)
+    let boundary = PiSessionBoundary {}
+    let provider = ""
+    let model_id = ""
+    let full_model = ""
+    let session_id = ""
+    let explicit_settle = false
+    let staged: Option<PiLifecycleRequest> = .None
+    let setup: Result<(), PiSessionError> = try {
+        let models_json = pa_call_sliced(
+            mut conn, mut bridge, mut staged, "get_available_models", [], setup_deadline,
+        )?
+        let _ = pi_parse_descriptor(models_json)?
+        let (state_json, p, m, fm) = pa_configure_sliced(
+            mut conn, mut bridge, mut staged, resolved, setup_deadline,
+        )?
+        let sid_raw = ps_str_field(state_json, "sessionId") ?? fail PiSessionError.Protocol
+        let .Some(sid) = pi_required_string(sid_raw) else { fail PiSessionError.Protocol }
+        provider = p
+        model_id = m
+        full_model = fm
+        session_id = sid
+        boundary.confirmed_session = true
+        pi_lifecycle_arm(mut bridge)
+        boundary.offered_tools = true
+        let history_json = pa_history_json(request.history.clone())
+        let (prompt, _) = pi_native_prompt(history_json, request.text.clone(), .None, false)?
+        if prompt.len() > PI_MAX_PROMPT_BYTES { fail PiSessionError.ReplyTooLarge }
+        boundary.sent = true
+        let prompt_data = pa_call_sliced(
+            mut conn, mut bridge, mut staged, "prompt", [
+                ("message", std.json.encode(prompt)),
+            ], turn_deadline,
+        )?
+        explicit_settle = match ps_str_field(prompt_data, "disposition") {
+            .None => false,
+            .Some("started") => true,
+            .Some(_) => fail PiSessionError.Protocol,
+        }
+    }
+    if setup is .Err(err) {
+        pi_lifecycle_close_os(mut bridge)
+        ps_reap(move conn, true)
+        pi_cleanup_guard(guard)
+        fail pa_map_error(err)
+    }
+    let seq = st.next_sequence
+    st.next_sequence += 1u64
+    let run_id = "pi-run-${seq}"
+    let stale_conn = move st.conn
+    match move stale_conn {
+        .Some(old_conn) => ps_reap(move old_conn, true),
+        .None => (),
+    }
+    let stale_bridge = move st.bridge
+    st.bridge = .None
+    match move stale_bridge {
+        .Some(old_bridge) => pi_lifecycle_close_os(mut old_bridge),
+        .None => (),
+    }
+    let pending_tool: Option<PiPendingTool> = match staged {
+        .Some(.CallCodeMode { client_fd, request_id, args_json, raw_frame }) => {
+            .Some(PiPendingTool {
+                client_fd,
+                request_id,
+                is_list: false,
+                args_json,
+                raw_frame,
+                emitted: false,
+            })
+        },
+        .Some(.ListTools { .. }) => .None,
+        .None => .None,
+    }
+    st.conn = .Some(move conn)
+    st.guard = .Some(guard)
+    st.bridge = .Some(move bridge)
+    st.pending_tool = pending_tool
+    st.tool_ran = false
     st.run_id = run_id.clone()
     st.session_id = session_id
     st.effective_model = full_model
@@ -291,11 +684,22 @@ priv fn pa_poll_frame(
     }
 }
 
+priv fn pa_completion_rem(answer: str, streamed: str, tool_ran: bool) -> Option<str> {
+    if answer.trim().is_empty() {
+        if tool_ran { return .Some("") }
+        return .None
+    }
+    if !answer.starts_with(streamed.clone()) { return .None }
+    .Some(answer[streamed.len()..].clone())
+}
+
 pub fn pi_adapter_next(
     mut st: PiAdapterState,
     run_id: str,
     wait_ms: u64,
-) -> host_blood.agents.RunUpdate needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { host_blood.agents.AdapterError } {
+) -> host_blood.agents.RunUpdate needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
     if st.run_id != run_id { fail .Failed }
     if st.phase is .Completed {
         return .Completed
@@ -310,16 +714,119 @@ pub fn pi_adapter_next(
         st.phase = .Completed
         return .TextDelta(tail)
     }
-    if std.sys.Clock.now() >= st.turn_deadline {
-        pa_clear_run(mut st, true)
-        st.phase = .Failed
-        fail .TimedOut
+    if st.pending_tool is .Some(_) {
+        let old_pending = move st.pending_tool
+        st.pending_tool = .None
+        match move old_pending {
+            .Some(pending) => {
+                let PiPendingTool {
+                    client_fd, request_id, is_list, args_json, raw_frame, emitted,
+                } = pending
+                if emitted {
+                    st.pending_tool = .Some(PiPendingTool {
+                        client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
+                    })
+                    return .Pending
+                }
+                let kind: host_blood.agents.ToolRequestKind = match is_list {
+                    true => .ListTools,
+                    false => .CallCodeMode {
+                        call_id: request_id.clone(),
+                        args_json: args_json.clone(),
+                    },
+                }
+                let request = host_blood.agents.ProviderToolRequest {
+                    request_id: request_id.clone(),
+                    session_id: .Some(st.session_id.clone()),
+                    binding: .None,
+                    kind,
+                    raw_frame: .Some(raw_frame.clone()),
+                }
+                st.pending_tool = .Some(PiPendingTool {
+                    client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
+                })
+                return .ToolRequest(request)
+            },
+            .None => (),
+        }
     }
+    let wait_deadline = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    let waited_slice = false
     loop {
-        let maybe_event = try pa_poll_frame(mut st, wait_ms)
+        if st.bridge is .Some(_) {
+            match pa_poll_bridge_request(mut st) {
+                .Some(req) => {
+                    match req {
+                        .ListTools { client_fd, request_id, raw_frame } => {
+                            st.pending_tool = .Some(PiPendingTool {
+                                client_fd,
+                                request_id: request_id.clone(),
+                                is_list: true,
+                                args_json: "",
+                                raw_frame: raw_frame.clone(),
+                                emitted: true,
+                            })
+                            return .ToolRequest(host_blood.agents.ProviderToolRequest {
+                                request_id: request_id.clone(),
+                                session_id: .Some(st.session_id.clone()),
+                                binding: .None,
+                                kind: .ListTools,
+                                raw_frame: .Some(raw_frame),
+                            })
+                        },
+                        .CallCodeMode { client_fd, request_id, args_json, raw_frame } => {
+                            st.pending_tool = .Some(PiPendingTool {
+                                client_fd,
+                                request_id: request_id.clone(),
+                                is_list: false,
+                                args_json: args_json.clone(),
+                                raw_frame: raw_frame.clone(),
+                                emitted: true,
+                            })
+                            return .ToolRequest(host_blood.agents.ProviderToolRequest {
+                                request_id: request_id.clone(),
+                                session_id: .Some(st.session_id.clone()),
+                                binding: .None,
+                                kind: .CallCodeMode {
+                                    call_id: request_id.clone(),
+                                    args_json,
+                                },
+                                raw_frame: .Some(raw_frame),
+                            })
+                        },
+                    }
+                },
+                .None => (),
+            }
+        }
+        if std.sys.Clock.now() >= st.turn_deadline {
+            pa_clear_run(mut st, true)
+            st.phase = .Failed
+            fail .TimedOut
+        }
+        let now = std.sys.Clock.now()
+        let rem_ns = if wait_deadline > now { wait_deadline - now } else { 0u64 }
+        if waited_slice && rem_ns == 0u64 {
+            return .Pending
+        }
+        let slice_ms = if rem_ns == 0u64 {
+            0u64
+        } else {
+            let ceil_ms = (rem_ns + 999_999u64) / 1_000_000u64
+            if ceil_ms > 15u64 { 15u64 } else { ceil_ms }
+        }
+        waited_slice = true
+        let maybe_event = try pa_poll_frame(mut st, slice_ms)
         let event_json = match maybe_event {
-            .Ok(.Some(line)) => line,
-            .Ok(.None) => return .Pending,
+            .Ok(.Some(line)) => {
+                waited_slice = false
+                wait_deadline = std.sys.Clock.now() + wait_ms * 1_000_000u64
+                line
+            },
+            .Ok(.None) => {
+                if wait_ms == 0u64 { return .Pending }
+                continue
+            },
             .Err(err) => {
                 pa_clear_run(mut st, true)
                 st.phase = .Failed
@@ -336,6 +843,17 @@ pub fn pi_adapter_next(
             pa_clear_run(mut st, true)
             st.phase = .Failed
             fail .Failed
+        }
+        if kind == "tool_call" || kind == "tool_execution_start" || kind == "tool_execution_end" {
+            if st.bridge is .Some(_) && !pi_admit_codemode_event(event_json.clone()) {
+                pa_clear_run(mut st, true)
+                st.phase = .Failed
+                fail .Unavailable
+            }
+            if kind == "tool_execution_start" {
+                st.tool_ran = true
+            }
+            continue
         }
         match kind {
             "message_start" => {
@@ -376,9 +894,10 @@ pub fn pi_adapter_next(
                             st.phase = .Failed
                             fail .Unavailable
                         }
+                        let ok_stop = false
                         match ps_str_field(msg_raw.clone(), "stopReason") {
                             .Some("stop") => {
-                                let extracted = try ps_extract_text_content(msg_raw)
+                                let extracted = try ps_extract_text_content(msg_raw.clone())
                                 match extracted {
                                     .Ok(text) => st.answer = text,
                                     .Err(err) => {
@@ -387,6 +906,12 @@ pub fn pi_adapter_next(
                                         fail pa_map_error(err)
                                     },
                                 }
+                                ok_stop = true
+                            },
+                            .Some("toolUse") => {
+                                st.tool_ran = true
+                                st.answer = ""
+                                ok_stop = true
                             },
                             .Some("error") => {
                                 let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
@@ -409,6 +934,12 @@ pub fn pi_adapter_next(
                                 fail .Failed
                             },
                         }
+                        if ok_stop {
+                            match pa_usage_sample(msg_raw.clone()) {
+                                .Some(sample) => return .Usage(sample),
+                                .None => (),
+                            }
+                        }
                     }
                 }
             },
@@ -416,12 +947,14 @@ pub fn pi_adapter_next(
                 if !st.explicit_settle {
                     match st.failure_code {
                         .None => {
-                            if st.answer.trim().is_empty() || !st.answer.starts_with(st.streamed.clone()) {
+                            let rem_opt = pa_completion_rem(
+                                st.answer.clone(), st.streamed.clone(), st.tool_ran,
+                            )
+                            let .Some(rem) = rem_opt else {
                                 pa_clear_run(mut st, true)
                                 st.phase = .Failed
                                 fail .Failed
                             }
-                            let rem = st.answer[st.streamed.len()..].clone()
                             if !rem.is_empty() {
                                 st.pending_tail = rem
                                 return .Pending
@@ -450,12 +983,14 @@ pub fn pi_adapter_next(
                     st.phase = .Failed
                     fail pa_map_error(code)
                 }
-                if st.answer.trim().is_empty() || !st.answer.starts_with(st.streamed.clone()) {
+                let rem_opt = pa_completion_rem(
+                    st.answer.clone(), st.streamed.clone(), st.tool_ran,
+                )
+                let .Some(rem) = rem_opt else {
                     pa_clear_run(mut st, true)
                     st.phase = .Failed
                     fail .Failed
                 }
-                let rem = st.answer[st.streamed.len()..].clone()
                 if !rem.is_empty() {
                     st.pending_tail = rem
                     return .Pending
@@ -487,7 +1022,43 @@ pub fn pi_adapter_next(
     }
 }
 
-pub fn pi_adapter_close(mut st: PiAdapterState, run_id: str) -> () needs { std.sys.Process, std.sys.Fs } {
+pub fn pi_adapter_reply_tool(
+    mut st: PiAdapterState,
+    run_id: str,
+    reply: host_blood.agents.ProviderToolReply,
+) -> () needs {
+    std.sys.Process, std.sys.Clock, std.os.Libc,
+} fails { host_blood.agents.AdapterError } {
+    if st.run_id != run_id || !(st.phase is .Active) { fail .Failed }
+    let old_pending = move st.pending_tool
+    st.pending_tool = .None
+    let .Some(pending) = move old_pending else { fail .Failed }
+    let payload = ""
+    let count_served = false
+    match reply {
+        .Ok { request_id, result_json, is_error, .. } => {
+            if request_id != pending.request_id { fail .Failed }
+            if pending.is_list {
+                payload = "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"result\":${result_json}}"
+            } else {
+                let is_err = if is_error { "true" } else { "false" }
+                let text_json = std.json.encode(result_json)
+                payload = "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"result\":{\"isError\":${is_err},\"content\":[{\"type\":\"text\",\"text\":${text_json}}]}}"
+                count_served = true
+            }
+        },
+        .ProtocolError { request_id, code, message, .. } => {
+            if request_id != pending.request_id { fail .Failed }
+            payload = "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+            count_served = !pending.is_list
+        },
+    }
+    if !pa_bridge_reply(mut st, payload, count_served) {
+        fail .Failed
+    }
+}
+
+pub fn pi_adapter_close(mut st: PiAdapterState, run_id: str) -> () needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     if st.run_id == run_id {
         pa_clear_run(mut st, true)
         st.phase = .Idle
@@ -532,8 +1103,14 @@ pub layer Pi(root: str, cwd: str): host_blood.agents.Adapter, host_blood.agents.
         fail .Failed
     }
 
-    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
-        fail .Failed
+    fn reply_tool(run_id: str, reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        let outcome: Result<(), host_blood.agents.AdapterError> = state.with { mut st =>
+            try { pi_adapter_reply_tool(mut st, run_id, reply)? }
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
     }
 
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {
@@ -579,8 +1156,14 @@ pub layer Pi.WithProgram(executable: str, root: str, cwd: str): host_blood.agent
         fail .Failed
     }
 
-    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
-        fail .Failed
+    fn reply_tool(run_id: str, reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        let outcome: Result<(), host_blood.agents.AdapterError> = state.with { mut st =>
+            try { pi_adapter_reply_tool(mut st, run_id, reply)? }
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
     }
 
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {

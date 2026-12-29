@@ -107,6 +107,14 @@ pub fn vibe_adapter_reply(
     if !(st.run.id == run_id && send(mut st, frame)) { fail .Failed }
 }
 
+pub fn vibe_adapter_reply_tool(
+    mut st: VibeState, run_id: str, reply: host_blood.agents.ProviderToolReply,
+) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+    if st.run.id != run_id { fail .Failed }
+    let frame = tool_reply_frame(reply)
+    if !send(mut st, frame) { fail .Failed }
+}
+
 pub fn vibe_adapter_close(mut st: VibeState, run_id: str) -> () needs { std.sys.Process } {
     close_run_by_id(mut st, run_id)
 }
@@ -155,6 +163,7 @@ priv enum Frame {
     Response(ResponseFrame),
     Failure { id: u64, code: i64 },
     Text { session_id: str, text: str },
+    Usage { session_id: str, used: u64, size: u64 },
     CodeMode { session_id: str, code: str },
     Request { id: u64, method: str },
     ToolRequest(str),
@@ -229,8 +238,14 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): host_blood.agents.Ad
         if !sent { fail .Failed }
     }
 
-    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
-        fail .Failed
+    fn reply_tool(run_id: str, reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        let outcome: Result<(), host_blood.agents.AdapterError> = state.with { mut st =>
+            try { vibe_adapter_reply_tool(mut st, run_id.clone(), reply.clone())? }
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(error) => fail error,
+        }
     }
 
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {
@@ -524,6 +539,14 @@ priv fn advance(mut st: VibeState, wait_ms: u64) -> Step needs { std.sys.Process
                     if session_id != st.run.session_id { continue }
                     return .Update(.CodeMode(code))
                 },
+                .Usage { session_id, used, size } => {
+                    if session_id != st.run.session_id { continue }
+                    return .Update(.Usage(host_blood.agents.AdapterUsageSample {
+                        mode: host_blood.agents.AdapterUsageMode.ContextSnapshot,
+                        context_used_tokens: .Some(used),
+                        context_size_tokens: .Some(size),
+                    }))
+                },
                 .Text { session_id, text } => {
                     if session_id != st.run.session_id { continue }
                     if text.is_empty() { continue }
@@ -553,7 +576,12 @@ priv fn advance(mut st: VibeState, wait_ms: u64) -> Step needs { std.sys.Process
                     stop_completed(mut st)
                     return .Update(.Completed)
                 },
-                .ToolRequest(frame) => return .Update(.ProviderCall { session_id: st.run.session_id.clone(), frame }),
+                .ToolRequest(frame) => {
+                    match parse_tool_request(frame.clone()) {
+                        .Some(request) => return .Update(.ToolRequest(request)),
+                        .None => return .Update(.ProviderCall { session_id: st.run.session_id.clone(), frame }),
+                    }
+                },
                 .Other => continue,
             }
         }
@@ -734,6 +762,125 @@ priv fn line_text(bytes: [u8]) -> Option<str> {
     .Some(text.clone())
 }
 
+/// Decode one outbound tool reply into the ACP JSON-RPC frame the provider reads.
+/// A prepared response `raw_frame` wins; otherwise ListTools results are emitted
+/// verbatim under `result`, and Code Mode results use the shared content wrapper.
+priv fn tool_reply_frame(reply: host_blood.agents.ProviderToolReply) -> str {
+    match reply {
+        .Ok { request_id, result_json, is_error, raw_frame } => {
+            match raw_frame.clone() {
+                .Some(frame) => {
+                    if is_response_frame(frame.clone()) { return frame }
+                },
+                .None => (),
+            }
+            let id = tool_reply_id(request_id)
+            if is_list_frame(raw_frame.clone()) || is_tools_payload(result_json.clone()) {
+                return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result_json}}"
+            }
+            let error_text: str = if is_error { "true" } else { "false" }
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json)}}],\"isError\":${error_text}}}"
+        },
+        .ProtocolError { request_id, code, message, raw_frame } => {
+            match raw_frame.clone() {
+                .Some(frame) => {
+                    if is_response_frame(frame.clone()) { return frame }
+                },
+                .None => (),
+            }
+            let id = tool_reply_id(request_id)
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+        },
+    }
+}
+
+/// Embed a provider correlation token verbatim when it is already a numeric or
+/// string JSON-RPC id token, and quote other synthetic ids.
+priv fn tool_reply_id(request_id: str) -> str {
+    if request_id.is_empty() { return "null" }
+    if request_id.starts_with("\"") { return request_id.clone() }
+    let digits = true
+    for c in request_id.chars() {
+        if c < 0x30 || c > 0x39 { digits = false }
+    }
+    if digits { return request_id.clone() }
+    std.json.encode(request_id)
+}
+
+/// A JSON-RPC response (no method member, with `result` or `error`).
+priv fn is_response_frame(frame: str) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(frame))
+    if (peek_str(cursor, "jsonrpc") ?? "") != "2.0" { return false }
+    if (peek_str(cursor, "method") ?? "") != "" { return false }
+    if peek_field(cursor, "result") is .Some(_) { return true }
+    if peek_field(cursor, "error") is .Some(_) { return true }
+    false
+}
+
+/// The raw frame was an inbound ListTools request, so its result is not a
+/// prepared response but the tool catalog payload to emit under `result`.
+priv fn is_list_frame(frame: Option<str>) -> bool {
+    match frame {
+        .Some(text) => {
+            let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+            (peek_str(cursor, "method") ?? "") == host_blood.agents.LIST_METHOD
+        },
+        .None => false,
+    }
+}
+
+priv fn is_tools_payload(payload: str) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(payload))
+    match peek_field(cursor, "tools") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Parse a normalized `_sakti/tools/*` JSON-RPC request. Anything else (legacy
+/// notification, unknown tool, or malformed frame) returns `None` so the
+/// existing `ProviderCall` path handles it unchanged.
+priv fn parse_tool_request(frame: str) -> Option<host_blood.agents.ProviderToolRequest> {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(frame))
+    let method = peek_str(cursor, "method") ?? ""
+    if method != host_blood.agents.LIST_METHOD && method != host_blood.agents.CALL_METHOD {
+        return .None
+    }
+    let request_id = host_blood.agents.frame_call_id(frame.clone()) ?? return .None
+    let .Some(params) = peek_field(cursor, "params") else { return .None }
+    let .Some(session_id) = peek_str(params, "sessionId") else { return .None }
+    let .Some(binding) = peek_str(params, "binding") else { return .None }
+    let raw_frame: Option<str> = .Some(frame.clone())
+    if method == host_blood.agents.LIST_METHOD {
+        return .Some(host_blood.agents.ProviderToolRequest {
+            request_id: request_id,
+            session_id: .Some(session_id),
+            binding: .Some(binding),
+            kind: host_blood.agents.ToolRequestKind.ListTools,
+            raw_frame: raw_frame,
+        })
+    }
+    let name = peek_str(params, "name") ?? ""
+    if name != host_blood.agents.CODEMODE_NAME { return .None }
+    let .Some(arguments) = peek_field(params, "arguments") else { return .None }
+    let .Some(args_json) = peek_raw(arguments) else { return .None }
+    let call_id = peek_str(cursor, "id") ?? request_id.clone()
+    .Some(host_blood.agents.ProviderToolRequest {
+        request_id: request_id,
+        session_id: .Some(session_id),
+        binding: .Some(binding),
+        kind: host_blood.agents.ToolRequestKind.CallCodeMode { call_id: call_id, args_json: args_json },
+        raw_frame: raw_frame,
+    })
+}
+
+/// Borrow one whole JSON value as owned UTF-8 text.
+priv fn peek_raw(cursor: std.json.Cursor) -> Option<str> {
+    let raw = try { cursor.raw()? } catch { std.json.Bad { .. } => return .None }
+    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    .Some(text.clone())
+}
+
 /// Decode one ACP frame. Anything that is not a JSON-RPC 2.0 object is `None`.
 priv fn parse_line(line: str) -> Option<Frame> {
     let cursor = std.json.Cursor.new(std.bytes.of_str(line))
@@ -750,7 +897,14 @@ priv fn parse_line(line: str) -> Option<Frame> {
     if method == "session/update" {
         let .Some(params) = peek_field(cursor, "params") else { return .Some(.Other) }
         let .Some(update) = peek_field(params, "update") else { return .Some(.Other) }
-        if (peek_str(update, "sessionUpdate") ?? "") != "agent_message_chunk" { return .Some(.Other) }
+        let update_kind = peek_str(update, "sessionUpdate") ?? ""
+        if update_kind == "usage_update" {
+            let session_id = peek_str(params, "sessionId") ?? ""
+            let .Some(used) = peek_u64(update, "used") else { return .Some(.Other) }
+            let .Some(size) = peek_u64(update, "size") else { return .Some(.Other) }
+            return .Some(.Usage { session_id, used, size })
+        }
+        if update_kind != "agent_message_chunk" { return .Some(.Other) }
         let .Some(content) = peek_field(update, "content") else { return .Some(.Other) }
         if (peek_str(content, "type") ?? "") != "text" { return .Some(.Other) }
         let .Some(text) = peek_str(content, "text") else { return .None }
@@ -828,6 +982,7 @@ priv fn await_reply(mut st: VibeState, id: u64, wait_ms: u64) -> Reply needs { s
                     continue
                 },
                 .Text { .. } => continue,
+                .Usage { .. } => continue,
                 .CodeMode { .. } => continue,
                 .ToolRequest(_) => continue,
                 .Other => continue,

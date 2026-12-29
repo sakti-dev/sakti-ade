@@ -209,6 +209,35 @@ pub fn codex_map_rpc_error_code(code: i64) -> CodexClientError {
     }
 }
 
+/// Tiny self-contained MCP stdio relay (`mcp_relay.mjs`) that forwards
+/// line-delimited JSON-RPC between Codex's MCP client pipes and the Host's
+/// private `0o600` Unix domain socket.
+pub fn codex_mcp_relay_script() -> str {
+    r#"import net from "node:net";
+const address = process.env.SAKTI_LIFECYCLE_SOCKET;
+delete process.env.SAKTI_LIFECYCLE_SOCKET;
+if (typeof address !== "string" || address.length === 0) process.exit(1);
+const socket = net.createConnection(address);
+socket.setEncoding("utf8");
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", chunk => {
+    if (!socket.writable) process.exit(1);
+    socket.write(chunk);
+});
+process.stdin.on("end", () => socket.end());
+socket.on("data", chunk => process.stdout.write(chunk));
+socket.on("error", () => process.exit(1));
+socket.on("close", () => process.exit(0));
+"#
+}
+
+/// Build the `mcp_servers.sakti` entry for Codex's `thread/start` config.
+pub fn codex_mcp_servers_json(relay_path: str, socket_path: str) -> str {
+    let relay = std.json.encode(relay_path)
+    let socket = std.json.encode(socket_path)
+    "{\"sakti\":{\"command\":\"node\",\"args\":[${relay}],\"env\":{\"SAKTI_LIFECYCLE_SOCKET\":${socket}}}}"
+}
+
 /// Classify a failed resume diagnostic string (always returns a static tag).
 /// Port from `client/transport.rs:300-318`.
 pub fn codex_resume_error_reason(thread: str, message: str) -> str {

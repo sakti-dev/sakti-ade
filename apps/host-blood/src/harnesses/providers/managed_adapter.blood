@@ -124,8 +124,32 @@ pub layer ManagedProviders(
         }
     }
 
-    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
-        fail .Failed
+    fn reply_tool(run_id: str, reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        if run_id.starts_with("pi-run-") {
+            let outcome: Result<(), host_blood.agents.AdapterError> = pi_state.with { mut st =>
+                try { host_blood.harnesses.providers.pi.pi_adapter_reply_tool(mut st, run_id, reply)? }
+            }
+            return match outcome {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+        }
+        if run_id.starts_with("codex-run-") {
+            let outcome: Result<(), host_blood.agents.AdapterError> = codex_state.with { mut st =>
+                try { host_blood.harnesses.providers.codex.codex_adapter_reply_tool(mut st, run_id, reply)? }
+            }
+            return match outcome {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+        }
+        let outcome: Result<(), host_blood.agents.AdapterError> = vibe_state.with { mut st =>
+            try { host_blood.harnesses.providers.vibe.vibe_adapter_reply_tool(mut st, run_id, reply)? }
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(err) => fail err,
+        }
     }
 
     fn close(run_id: str) fails { host_blood.agents.AdapterError } {

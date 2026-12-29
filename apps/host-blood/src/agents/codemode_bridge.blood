@@ -615,11 +615,17 @@ pub fn answer_tool_request(
                 request_id: req.request_id.clone(),
                 result_json: payload,
                 is_error: false,
-                raw_frame: req.raw_frame.clone(),
+                raw_frame: .None,
             })
         },
         .CallCodeMode { call_id, args_json } => {
-            let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(call_id.clone())},\"method\":${std.json.encode(CALL_METHOD)},\"params\":{\"sessionId\":${std.json.encode(t.session_id.clone())},\"binding\":${std.json.encode(t.binding.clone())},\"name\":${std.json.encode(CODEMODE_NAME)},\"arguments\":${args_json}}}"
+            let trimmed_id = call_id.trim()
+            let id_token = if trimmed_id.starts_with("\"") || (!trimmed_id.is_empty() && (trimmed_id.byte(0u64) >= 48u8 && trimmed_id.byte(0u64) <= 57u8 || trimmed_id.byte(0u64) == 45u8)) {
+                trimmed_id
+            } else {
+                std.json.encode(call_id.clone())
+            }
+            let wrapped = "{\"jsonrpc\":\"2.0\",\"id\":${id_token},\"method\":${std.json.encode(CALL_METHOD)},\"params\":{\"sessionId\":${std.json.encode(t.session_id.clone())},\"binding\":${std.json.encode(t.binding.clone())},\"name\":${std.json.encode(CODEMODE_NAME)},\"arguments\":${args_json}}}"
             let answered = answer(t, grant, move ledger, wrapped, now_ms)
             let decoded = (try std.json.decode<std.json.Value>(answered.frame.clone())).ok()
             if decoded is .Some(val) {
