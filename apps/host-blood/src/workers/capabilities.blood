@@ -1,24 +1,5 @@
 namespace host_blood.workers
 
-/// The managing Worker runtime modes from `worker_runtime_contract`.
-@derive(Copy, Eq, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum CapabilityMode {
-    AskForApproval,
-    AcceptEdits,
-    FullAccess,
-}
-
-/// Decode a stored canonical capability mode label. Unknown text is refused.
-pub fn capability_mode_from_label(label: str) -> Option<CapabilityMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
-}
-
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum Enforcement {
@@ -38,7 +19,7 @@ pub enum Resume {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct ModeCapability {
-    pub mode: CapabilityMode,
+    pub mode: host_blood.contracts.PermissionMode,
     pub enforcement: Enforcement,
     pub restart_on_change: bool,
     pub pending_action_resume: Resume,
@@ -68,7 +49,7 @@ pub enum CatalogError {
 priv const VIBE: str = "mistral-vibe"
 priv const STORE_UNAVAILABLE: str = "store_unavailable"
 
-priv fn mode_rank(mode: CapabilityMode) -> u64 {
+priv fn mode_rank(mode: host_blood.contracts.PermissionMode) -> u64 {
     match mode {
         .AskForApproval => 0,
         .AcceptEdits => 1,
@@ -82,7 +63,7 @@ priv fn capability_text_order(left: str, right: str) -> Ordering {
     .Equal
 }
 
-priv fn capability_mode_order(left: CapabilityMode, right: CapabilityMode) -> Ordering {
+priv fn capability_mode_order(left: host_blood.contracts.PermissionMode, right: host_blood.contracts.PermissionMode) -> Ordering {
     let a = mode_rank(left)
     let b = mode_rank(right)
     if a < b { return .Less }

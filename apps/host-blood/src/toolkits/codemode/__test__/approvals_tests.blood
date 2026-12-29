@@ -235,7 +235,7 @@ priv fn cmappr_lease(
     lease_id: str,
     script_id: str,
     turn_id: str,
-    mode: host_blood.missions.delivery.PermissionMode,
+    mode: host_blood.contracts.PermissionMode,
     session: Option<str>,
 ) -> ApprovalLease {
     ApprovalLease {
@@ -295,7 +295,7 @@ test "approval service stages a ticket, persists strict decisions and resolves o
 
         let lease = cmappr_lease(
             "lease-1", "script-1", "turn-1",
-            host_blood.missions.delivery.PermissionMode.AskForApproval,
+            host_blood.contracts.PermissionMode.AskForApproval,
             .Some("native-1"),
         )
         let action = cmappr_action("bash", "{\"command\":\"echo ok\",\"cwd\":\"/workspace/api\"}")
@@ -426,7 +426,7 @@ test "approval service refuses stale leases and interrupts tickets on lease or t
         cmappr_seed_call(path, "worker", "turn-2", 1, "script-2")?
         let lease2 = cmappr_lease(
             "lease-2", "script-2", "turn-2",
-            host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+            host_blood.contracts.PermissionMode.AskForApproval, .None,
         )
         let action2 = cmappr_action("bash", "{\"command\":\"echo stale\"}")
         provide { Approvals.Sqlite(path.clone()) } {
@@ -456,7 +456,7 @@ test "approval service refuses stale leases and interrupts tickets on lease or t
             cmappr_seed_call(path, "worker", "turn-3", 1, "script-3")?
             let lease3 = cmappr_lease(
                 "lease-3", "script-3", "turn-3",
-                host_blood.missions.delivery.PermissionMode.AcceptEdits, .None,
+                host_blood.contracts.PermissionMode.AcceptEdits, .None,
             )
             let action3 = cmappr_action("bash", "{\"command\":\"echo close\"}")
             assert Approvals.open_lease(lease3)?
@@ -483,11 +483,11 @@ test "approval service refuses stale leases and interrupts tickets on lease or t
             cmappr_seed_call(path, "worker", "turn-4", 3, "script-4a")?
             let lease4a = cmappr_lease(
                 "lease-4a", "script-4a", "turn-4",
-                host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+                host_blood.contracts.PermissionMode.AskForApproval, .None,
             )
             let lease4b = cmappr_lease(
                 "lease-4b", "script-4b", "turn-4",
-                host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+                host_blood.contracts.PermissionMode.AskForApproval, .None,
             )
             let lease4c = cmappr_lease("lease-4c", "script-4a", "turn-4", .AskForApproval, .None)
             let action4a = cmappr_action("write", "{\"path\":\"a\"}")
@@ -535,7 +535,7 @@ test "approval service binds session grants and narrows modes without executing 
         cmappr_seed_call(path, "worker", "turn-5", 1, "script-5")?
         let lease_session = cmappr_lease(
             "lease-5", "script-5", "turn-5",
-            host_blood.missions.delivery.PermissionMode.AskForApproval,
+            host_blood.contracts.PermissionMode.AskForApproval,
             .Some("native-5"),
         )
         let action5 = cmappr_action("bash", "{\"command\":\"echo ok\"}")
@@ -572,7 +572,7 @@ test "approval service binds session grants and narrows modes without executing 
             cmappr_seed_call(path, "worker", "turn-6", 1, "script-6")?
             let lease_no_session = cmappr_lease(
                 "lease-6", "script-6", "turn-6",
-                host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+                host_blood.contracts.PermissionMode.AskForApproval, .None,
             )
             let action6 = cmappr_action("bash", "{\"command\":\"echo no-session\"}")
             assert Approvals.open_lease(lease_no_session)?
@@ -610,7 +610,7 @@ test "approval service binds session grants and narrows modes without executing 
             cmappr_seed_call(path, "worker", "turn-7", 1, "script-7")?
             let lease_full = cmappr_lease(
                 "lease-7", "script-7", "turn-7",
-                host_blood.missions.delivery.PermissionMode.FullAccess, .None,
+                host_blood.contracts.PermissionMode.FullAccess, .None,
             )
             let action7 = cmappr_action("bash", "{\"command\":\"echo narrow\"}")
             assert Approvals.open_lease(lease_full)?
@@ -652,7 +652,7 @@ test "Specify approval events commit with receipts and replay once" {
             turn_id: "turn-1",
             script_id: "script-1",
             mission_id: "mission-1",
-            mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+            mode: host_blood.contracts.PermissionMode.AskForApproval,
             can_switch_mode: true,
             session_id: .None,
             session_target: .None,
@@ -728,7 +728,7 @@ test "Specify approval events commit with receipts and replay once" {
             turn_id: "turn-2",
             script_id: "script-2",
             mission_id: "mission-1",
-            mode: host_blood.missions.delivery.PermissionMode.FullAccess,
+            mode: host_blood.contracts.PermissionMode.FullAccess,
             can_switch_mode: true,
             session_id: .None,
             session_target: .None,
@@ -752,7 +752,7 @@ test "Specify approval events commit with receipts and replay once" {
             turn_id: "turn-3",
             script_id: "script-3",
             mission_id: "mission-1",
-            mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+            mode: host_blood.contracts.PermissionMode.AskForApproval,
             can_switch_mode: true,
             session_id: .None,
             session_target: .None,
@@ -775,7 +775,7 @@ test "Specify approval events commit with receipts and replay once" {
             turn_id: "turn-4",
             script_id: "script-4",
             mission_id: "mission-1",
-            mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+            mode: host_blood.contracts.PermissionMode.AskForApproval,
             can_switch_mode: true,
             session_id: .None,
             session_target: .None,

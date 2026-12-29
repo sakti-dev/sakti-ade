@@ -12,7 +12,7 @@ pub fn draft_is_current(db: str, scope: host_blood.toolkits.codemode.RunScope) -
     turn_authority(db, scope.mission_id, scope.attempt_id) is .Ok(.Specify)
 }
 
-priv fn draft_mode(db: str, mission: str) -> host_blood.missions.delivery.PermissionMode needs {
+priv fn draft_mode(db: str, mission: str) -> host_blood.contracts.PermissionMode needs {
     std.sys.Fs, std.sys.Clock,
 } fails { host_blood.toolkits.codemode.ApprovalError } {
     let mode = host_blood.missions.approval.effective_permission_mode(db, mission) catch {

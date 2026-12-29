@@ -5,7 +5,7 @@ namespace host_blood.workers
 // stay Unsupported even in FullAccess.
 
 test "workspace reads are allowed in every mode" {
-    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits, host_blood.missions.delivery.PermissionMode.FullAccess] {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits, host_blood.contracts.PermissionMode.FullAccess] {
         assert worker_tool_policy(mode, "workspace.read_text") == .Allowed
         assert worker_tool_policy(mode, "workspace.search_text") == .Allowed
         assert worker_tool_policy(mode, "read") == .Allowed
@@ -43,7 +43,7 @@ test "unknown Worker tools are unsupported in every mode" {
         "workspace.write_text ",
         "",
     ]
-    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits, host_blood.missions.delivery.PermissionMode.FullAccess] {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits, host_blood.contracts.PermissionMode.FullAccess] {
         for name in names {
             assert worker_tool_policy(mode, name) == .Unsupported
         }

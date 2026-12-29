@@ -55,7 +55,7 @@ priv fn worker_toolkit_context(items: Vec<host_blood.skills.SkillItem>) -> str {
 }
 
 priv layer WorkerToolkitAuthority(
-    path: str, claim: host_blood.missions.work_slices.Claim, expected_mode: host_blood.missions.delivery.PermissionMode,
+    path: str, claim: host_blood.missions.work_slices.Claim, expected_mode: host_blood.contracts.PermissionMode,
 ): host_blood.toolkits.codemode.ToolkitAuthority needs {
     std.sys.Fs, std.sys.Clock,
 } {

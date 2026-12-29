@@ -365,7 +365,7 @@ test "build leader approval grant binds exact turn build version pin and mode" {
             assert grant.base_commit == base
             assert grant.fenced_version == 1u64
             assert grant.worker_attempt_id == LAT_ATTEMPT
-            assert grant.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            assert grant.mode is host_blood.contracts.PermissionMode.AskForApproval
             let stat = std.sys.Fs.lstat(worktree.clone())?
             assert grant.directory_id == "${stat.dev}:${stat.inode}"
             assert leader_approval_grant_matches(grant.clone(), grant.clone())
@@ -376,7 +376,7 @@ test "build leader approval grant binds exact turn build version pin and mode" {
                 assert false
                 return
             }
-            assert verified.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            assert verified.mode is host_blood.contracts.PermissionMode.AskForApproval
             let lease = leader_approval_lease(
                 grant.clone(), "lat-lease".clone(), LAT_CONVERSATION.clone(), LAT_SCRIPT.clone(), .None,
             )
@@ -385,7 +385,7 @@ test "build leader approval grant binds exact turn build version pin and mode" {
             )
             assert lease.turn_id == LAT_TURN
             assert lease.mission_id == LAT_MISSION
-            assert lease.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            assert lease.mode is host_blood.contracts.PermissionMode.AskForApproval
             assert lease.can_switch_mode
             let target = lease.session_target ?? "".clone()
             assert target == leader_approval_binding_key(grant.clone())
@@ -484,7 +484,7 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
                 assert false
                 return
             }
-            assert updated.mode is host_blood.missions.delivery.PermissionMode.AcceptEdits
+            assert updated.mode is host_blood.contracts.PermissionMode.AcceptEdits
             assert leader_approval_tool_needs_approval(updated.clone(), "bash".clone())
             assert !leader_approval_tool_needs_approval(updated.clone(), "workspace.write_text".clone())
         }
@@ -531,7 +531,7 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
                 assert false
                 return
             }
-            assert full.mode is host_blood.missions.delivery.PermissionMode.FullAccess
+            assert full.mode is host_blood.contracts.PermissionMode.FullAccess
             assert !leader_approval_tool_needs_approval(full.clone(), "workspace.write_text".clone())
             assert !leader_approval_tool_needs_approval(full.clone(), "bash".clone())
             let .Ok(_) = lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), full.clone()) else {

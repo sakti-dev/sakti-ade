@@ -87,7 +87,7 @@ pub struct TakeoverMount {
     pub admin_id: str,
     pub root_id: str,
     pub common_id: str,
-    pub permission_mode: host_blood.missions.delivery.PermissionMode,
+    pub permission_mode: host_blood.contracts.PermissionMode,
     pub can_write: bool,
 }
 
@@ -98,13 +98,13 @@ pub fn effective_takeover_permission_mode(
     db_path: str,
     mission_id: str,
     build_id: str,
-) -> Result<host_blood.missions.delivery.PermissionMode, TakeoverAccessError> needs {
+) -> Result<host_blood.contracts.PermissionMode, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
 } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Unavailable) }
     let outcome = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Result<host_blood.missions.delivery.PermissionMode, TakeoverAccessError> {
+            sql.tx(|mut tx: sql.Tx| -> Result<host_blood.contracts.PermissionMode, TakeoverAccessError> {
                 if ta_table_exists(tx, "worker_modes") {
                     let rows = match try host_blood.db.sql_rows_tx(tx,
                         "SELECT mode FROM worker_modes WHERE build_id=?",
@@ -134,7 +134,7 @@ pub fn effective_takeover_permission_mode(
 /// Whether the effective mode grants workspace writes without an approval
 /// callback. Ask For Approval stays read-only here until the parent dispatcher
 /// supplies the exact-action approval admission.
-pub fn takeover_mode_can_write(mode: host_blood.missions.delivery.PermissionMode) -> bool {
+pub fn takeover_mode_can_write(mode: host_blood.contracts.PermissionMode) -> bool {
     match mode {
         .AskForApproval => false,
         .AcceptEdits => true,
@@ -375,7 +375,7 @@ priv fn ta_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.F
 
 priv fn ta_effective_mode_tx(
     tx: sql.Tx, mission_id: str,
-) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+) -> Option<host_blood.contracts.PermissionMode> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if ta_table_exists(tx, "mission_delivery_gate") && ta_table_exists(tx, "worker_modes") {
         let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT w.mode FROM mission_delivery_gate g
@@ -432,8 +432,8 @@ priv fn ta_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
 }
 
 priv fn ta_mode_from_capability(
-    mode: host_blood.workers.CapabilityMode,
-) -> host_blood.missions.delivery.PermissionMode {
+    mode: host_blood.contracts.PermissionMode,
+) -> host_blood.contracts.PermissionMode {
     match mode {
         .AskForApproval => .AskForApproval,
         .AcceptEdits => .AcceptEdits,

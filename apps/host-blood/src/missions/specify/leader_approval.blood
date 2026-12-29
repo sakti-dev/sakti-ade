@@ -54,7 +54,7 @@ pub struct LeaderApprovalBinding {
     pub base_commit: str,
     pub fenced_version: u64,
     pub worker_attempt_id: str,
-    pub mode: host_blood.missions.delivery.PermissionMode,
+    pub mode: host_blood.contracts.PermissionMode,
 }
 
 priv struct LaAuthority {
@@ -84,8 +84,8 @@ priv const LA_TAKEOVER_SQL: str =
        AND a.state!='active' AND c.mission_id=b.mission_id"
 
 priv fn la_from_capability(
-    mode: host_blood.workers.CapabilityMode,
-) -> host_blood.missions.delivery.PermissionMode {
+    mode: host_blood.contracts.PermissionMode,
+) -> host_blood.contracts.PermissionMode {
     match mode {
         .AskForApproval => .AskForApproval,
         .AcceptEdits => .AcceptEdits,
@@ -273,7 +273,7 @@ priv fn la_effective_mode_sql_tx(
     tx: sql.Tx,
     mission_id: str,
     build_id: str,
-) -> Result<host_blood.missions.delivery.PermissionMode, LeaderApprovalError> needs { sql.Db, std.sys.Fs } {
+) -> Result<host_blood.contracts.PermissionMode, LeaderApprovalError> needs { sql.Db, std.sys.Fs } {
     if lc_table_exists(tx, "worker_modes") {
         let rows = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT mode FROM worker_modes WHERE build_id=?",
@@ -288,7 +288,7 @@ priv fn la_effective_mode_sql_tx(
             return .Ok(mode)
         }
     }
-    let canonical: Option<host_blood.workers.CapabilityMode> =
+    let canonical: Option<host_blood.contracts.PermissionMode> =
         ta_effective_mode_tx(tx, mission_id) catch { _ => .None }
     match canonical {
         .Some(mode) => .Ok(la_from_capability(mode)),

@@ -3,7 +3,7 @@ namespace host_blood.plan
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct PermissionPick {
-    pub permission_mode: host_blood.workers.CapabilityMode,
+    pub permission_mode: host_blood.contracts.PermissionMode,
 }
 
 @derive(sql.Row)
@@ -12,17 +12,13 @@ priv struct PermissionModeRow {
 }
 
 /// The stored `captain_identity.permission_mode` spelling from the Rust Host.
-pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
-    match mode {
-        .AskForApproval => "ask_for_approval",
-        .AcceptEdits => "accept_edits",
-        .FullAccess => "full_access",
-    }
+pub fn permission_mode_label(mode: host_blood.contracts.PermissionMode) -> str {
+    host_blood.contracts.permission_mode_label(mode)
 }
 
 /// Decode the stored spelling. Unknown text is not a default; callers refuse it.
-pub fn permission_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
-    host_blood.workers.capability_mode_from_label(label)
+pub fn permission_mode_from_label(label: str) -> Option<host_blood.contracts.PermissionMode> {
+    host_blood.contracts.permission_mode_from_label(label)
 }
 
 priv fn permission_require_existing(path: str) needs { std.sys.Fs } fails { StoreError } {
@@ -35,8 +31,8 @@ priv fn permission_require_existing(path: str) needs { std.sys.Fs } fails { Stor
 
 priv fn permission_preference_io(
     path: str,
-    mode: Option<host_blood.workers.CapabilityMode>,
-) -> host_blood.workers.CapabilityMode needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+    mode: Option<host_blood.contracts.PermissionMode>,
+) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
     permission_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         match mode {
@@ -87,8 +83,8 @@ priv fn permission_preference_io(
 /// [[StoreError.Unavailable]] just as Rust maps them to `StoreUnavailable`.
 pub fn permission_preference(
     path: str,
-    mode: Option<host_blood.workers.CapabilityMode>,
-) -> host_blood.workers.CapabilityMode needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    mode: Option<host_blood.contracts.PermissionMode>,
+) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     permission_preference_io(path, mode) catch {
         _ => fail .Unavailable,
     }

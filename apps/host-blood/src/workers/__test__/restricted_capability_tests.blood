@@ -24,13 +24,13 @@ test "full access selects the native route when ready" {
 
 test "restricted modes need the exact descriptor and ready runtime" {
     let valid = restricted_capability(true, true, true)
-    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits] {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits] {
         assert select_worker_dispatch(mode, .Some(valid), true) == .RestrictedHostBridge
     }
 }
 
 test "restricted modes reject missing capability before readiness" {
-    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits] {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits] {
         assert select_worker_dispatch(mode, .None, true) == .PolicyUnsupported
         assert select_worker_dispatch(mode, .None, false) == .PolicyUnsupported
     }
@@ -43,7 +43,7 @@ test "restricted modes reject invalid descriptor before readiness" {
         restricted_capability(true, true, false),
         restricted_capability(false, false, false),
     ]
-    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits] {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits] {
         for capability in invalid {
             assert select_worker_dispatch(mode, .Some(capability), true) == .PolicyUnsupported
             assert select_worker_dispatch(mode, .Some(capability), false) == .PolicyUnsupported
@@ -53,7 +53,7 @@ test "restricted modes reject invalid descriptor before readiness" {
 
 test "restricted modes report temporary unavailability separately" {
     let valid = restricted_capability(true, true, true)
-    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits] {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits] {
         assert select_worker_dispatch(mode, .Some(valid), false) == .RuntimeUnavailable
     }
 }

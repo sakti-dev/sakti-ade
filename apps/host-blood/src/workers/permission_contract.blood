@@ -53,7 +53,7 @@ pub struct PermissionRun {
     pub attempt_id: str,
     pub generation: u64,
     pub project_id: str,
-    pub mode: host_blood.missions.delivery.PermissionMode,
+    pub mode: host_blood.contracts.PermissionMode,
 }
 
 /// Bind the decision to the exact validated arguments as well as its safe display fields.

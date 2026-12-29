@@ -95,7 +95,7 @@ pub struct DeliveryMission {
     pub leader_selection: host_blood.agents.Selection,
     pub leader_attempt: LeaderAttempt,
     @std.Json(omit_empty)
-    pub permission_mode: Option<host_blood.workers.CapabilityMode> = .None,
+    pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
 }
 
 @derive(std.Json)
@@ -756,7 +756,7 @@ priv fn inv_mission_tx(
 priv fn inv_permission_mode(
     tx: sql.Tx,
     mission_id: str,
-) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db } fails { sql.Error, InventoryError } {
+) -> Option<host_blood.contracts.PermissionMode> needs { sql.Db } fails { sql.Error, InventoryError } {
     let mode = pp_sql_effective_mode(tx, mission_id) catch {
         _ => fail InventoryError.StoreUnavailable,
     }

@@ -119,7 +119,7 @@ priv fn cw_lease(lease_id: str, script_id: str, turn_id: str) -> host_blood.tool
         turn_id: turn_id.clone(),
         script_id: script_id.clone(),
         mission_id: "mission-1",
-        mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+        mode: host_blood.contracts.PermissionMode.AskForApproval,
         can_switch_mode: true,
         session_id: .Some("native-wire"),
         session_target: .Some("bash:echo ok"),
@@ -488,7 +488,7 @@ priv fn cw_seed_leader(
 priv fn cw_leader_binding(
     tree_root: str,
     directory_id: str,
-    mode: host_blood.missions.delivery.PermissionMode,
+    mode: host_blood.contracts.PermissionMode,
 ) -> host_blood.missions.specify.LeaderApprovalBinding {
     host_blood.missions.specify.LeaderApprovalBinding {
         mission_id: CW_LEADER_MISSION,
@@ -537,7 +537,7 @@ test "approval wire routes Build Leader switch mode and preserves Worker refusal
         // A Build Leader ticket switches through leader_approval_persist_mode_tx.
         let leader = cw_leader_binding(
             tree_root, directory_id,
-            host_blood.missions.delivery.PermissionMode.AskForApproval,
+            host_blood.contracts.PermissionMode.AskForApproval,
         )
         let leader_lease = host_blood.missions.specify.leader_approval_lease(
             leader, "cw-leader-lease", CW_LEADER_CONVERSATION,
@@ -571,7 +571,7 @@ test "approval wire routes Build Leader switch mode and preserves Worker refusal
         // A retired Leader turn refuses the switch and rolls back the receipt.
         let stale_binding = cw_leader_binding(
             tree_root, directory_id,
-            host_blood.missions.delivery.PermissionMode.AcceptEdits,
+            host_blood.contracts.PermissionMode.AcceptEdits,
         )
         let stale_lease = host_blood.missions.specify.leader_approval_lease(
             stale_binding, "cw-leader-lease-stale", CW_LEADER_CONVERSATION,

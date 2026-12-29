@@ -239,7 +239,7 @@ priv fn ps_run_other() -> PermissionRun {
     }
 }
 
-priv fn ps_run(generation: u64, mode: host_blood.missions.delivery.PermissionMode) -> PermissionRun {
+priv fn ps_run(generation: u64, mode: host_blood.contracts.PermissionMode) -> PermissionRun {
     PermissionRun {
         mission_id: PS_MISSION,
         build_id: PS_BUILD,

@@ -157,7 +157,7 @@ priv fn canonical_approval_request_body(
         wire_check_object(body, ["revision", "leader_selection", "permission_mode"], ["revision", "leader_selection"])?
         let revision = wire_u64(wire_field(body, "revision")?)?
         let selection = wire_selection(wire_field(body, "leader_selection")?)?
-        let permission: Option<host_blood.workers.CapabilityMode> = .None
+        let permission: Option<host_blood.contracts.PermissionMode> = .None
         let field = wire_get_field(body, "permission_mode")?
         if field is .Some(cursor) {
             let label = wire_str(cursor)?

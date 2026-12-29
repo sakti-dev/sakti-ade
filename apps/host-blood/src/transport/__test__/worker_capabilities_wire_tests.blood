@@ -22,7 +22,7 @@ priv fn wc_request(method: str, path: str) -> IrohRoute {
 }
 
 priv fn wc_mode(
-    mode: host_blood.workers.CapabilityMode,
+    mode: host_blood.contracts.PermissionMode,
     enforcement: host_blood.workers.Enforcement,
     resume: host_blood.workers.Resume,
 ) -> host_blood.workers.ModeCapability {

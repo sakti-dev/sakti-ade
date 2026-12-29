@@ -20,7 +20,7 @@ priv struct HostPermissionKey {
     pub args_json: str,
 }
 
-priv fn continuation_mode_label(mode: host_blood.missions.delivery.PermissionMode) -> str {
+priv fn continuation_mode_label(mode: host_blood.contracts.PermissionMode) -> str {
     match mode {
         .AskForApproval => "ask_for_approval",
         .AcceptEdits => "accept_edits",

@@ -30,7 +30,7 @@ priv fn plan_permission_route(route: IrohRoute, text: str) -> Option<str> needs 
     if route.method != "GET" && route.method != "PUT" {
         return .Some(iroh_error(405, "invalid_request"))
     }
-    let requested: Option<host_blood.workers.CapabilityMode> = if route.method == "PUT" {
+    let requested: Option<host_blood.contracts.PermissionMode> = if route.method == "PUT" {
         let .Some(pick) = plan_permission_pick(text) else {
             return .Some(iroh_error(400, "invalid_request"))
         }

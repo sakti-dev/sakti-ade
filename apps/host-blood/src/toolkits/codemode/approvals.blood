@@ -174,7 +174,7 @@ pub struct ApprovalLease {
     pub turn_id: str,
     pub script_id: str,
     pub mission_id: str,
-    pub mode: host_blood.missions.delivery.PermissionMode,
+    pub mode: host_blood.contracts.PermissionMode,
     pub can_switch_mode: bool,
     pub session_id: Option<str> = .None,
     pub session_target: Option<str> = .None,
@@ -240,7 +240,7 @@ pub service Approvals {
     fn session_granted(lease: ApprovalLease, ticket: ApprovalTicket) -> bool fails { ApprovalError }
 }
 
-pub fn approval_mode_key(mode: host_blood.missions.delivery.PermissionMode) -> str {
+pub fn approval_mode_key(mode: host_blood.contracts.PermissionMode) -> str {
     match mode {
         .AskForApproval => "ask_for_approval",
         .AcceptEdits => "accept_edits",
@@ -248,7 +248,7 @@ pub fn approval_mode_key(mode: host_blood.missions.delivery.PermissionMode) -> s
     }
 }
 
-pub fn parse_approval_mode(label: str) -> Option<host_blood.missions.delivery.PermissionMode> {
+pub fn parse_approval_mode(label: str) -> Option<host_blood.contracts.PermissionMode> {
     match label {
         "ask_for_approval" => .Some(.AskForApproval),
         "accept_edits" => .Some(.AcceptEdits),

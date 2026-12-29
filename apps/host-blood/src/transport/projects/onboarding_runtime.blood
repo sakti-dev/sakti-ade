@@ -24,7 +24,7 @@ priv fn onboarding_admit_action(
     ordinal: u64,
     source_line: Option<u32>,
     project: str,
-    mode: host_blood.missions.delivery.PermissionMode,
+    mode: host_blood.contracts.PermissionMode,
     script_id: str,
     conversation_id: str,
     native_session: Option<str>,

@@ -205,7 +205,7 @@ priv layer FakeAccess(cell: view std.sync.Shared<std.sync.Mutex<AccessState>>): 
     }
 }
 
-priv fn run_with(mode: host_blood.missions.delivery.PermissionMode) -> PermissionRun {
+priv fn run_with(mode: host_blood.contracts.PermissionMode) -> PermissionRun {
     PermissionRun {
         mission_id: "mission-1",
         build_id: "build-1",
@@ -660,7 +660,7 @@ test "provider supplied permission ids and other projects are rejected as argume
 }
 
 test "accept edits and full access writes skip the approval gate" {
-    let modes = [host_blood.missions.delivery.PermissionMode.AcceptEdits, host_blood.missions.delivery.PermissionMode.FullAccess]
+    let modes = [host_blood.contracts.PermissionMode.AcceptEdits, host_blood.contracts.PermissionMode.FullAccess]
     for mode in modes {
         let run = run_with(mode)
         let scope = scope_for(run)
@@ -762,7 +762,7 @@ priv layer GuardScanNames: host_blood.toolkits.workspace.ProjectNames {
 }
 
 test "scan reads are allowed without consent and malformed or foreign requests stay downstream-free in both restricted modes" {
-    let modes = [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits]
+    let modes = [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits]
     for mode in modes {
         let run = run_with(mode)
         let scope = scope_for(run)

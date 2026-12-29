@@ -102,7 +102,7 @@ priv fn pm_finish_slice(path: str, build_id: str) needs { std.sys.Fs, std.sys.Cl
     }
 }
 
-priv fn pm_request(request_id: str, mode: PermissionMode) -> PermissionModeRequest {
+priv fn pm_request(request_id: str, mode: host_blood.contracts.PermissionMode) -> PermissionModeRequest {
     PermissionModeRequest { request_id: request_id.clone(), permission_mode: mode }
 }
 

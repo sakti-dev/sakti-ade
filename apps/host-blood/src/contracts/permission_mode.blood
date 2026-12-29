@@ -1,0 +1,30 @@
+namespace host_blood.contracts
+
+/// Canonical Permission Mode shared across Captain, Mission Leader, Worker,
+/// Project Onboarding, Code Mode approvals, and recovery contracts.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionMode {
+    AskForApproval,
+    AcceptEdits,
+    FullAccess,
+}
+
+/// Canonical snake_case storage and wire spelling for a [[PermissionMode]].
+pub fn permission_mode_label(mode: PermissionMode) -> str {
+    match mode {
+        .AskForApproval => "ask_for_approval",
+        .AcceptEdits => "accept_edits",
+        .FullAccess => "full_access",
+    }
+}
+
+/// Decode a stored canonical [[PermissionMode]] label. Unknown text is refused.
+pub fn permission_mode_from_label(label: str) -> Option<PermissionMode> {
+    match label {
+        "ask_for_approval" => .Some(.AskForApproval),
+        "accept_edits" => .Some(.AcceptEdits),
+        "full_access" => .Some(.FullAccess),
+        _ => .None,
+    }
+}

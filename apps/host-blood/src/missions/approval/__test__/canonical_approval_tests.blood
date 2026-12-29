@@ -228,7 +228,7 @@ priv fn ca_selection() -> host_blood.agents.Selection {
     host_blood.agents.managed_default()
 }
 
-priv fn ca_request(revision: u64, permission: Option<host_blood.workers.CapabilityMode>) -> CanonicalApprovalRequest {
+priv fn ca_request(revision: u64, permission: Option<host_blood.contracts.PermissionMode>) -> CanonicalApprovalRequest {
     CanonicalApprovalRequest {
         revision: revision,
         leader_selection: ca_selection(),

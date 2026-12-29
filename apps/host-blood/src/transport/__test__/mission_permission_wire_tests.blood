@@ -170,7 +170,7 @@ priv fn mpw_call(method: str, path: str, text: str) -> Option<str> needs {
     mission_permission_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
 }
 
-priv fn mpw_pick(reply: str) -> (u16, host_blood.workers.CapabilityMode) fails { std.json.Bad } {
+priv fn mpw_pick(reply: str) -> (u16, host_blood.contracts.PermissionMode) fails { std.json.Bad } {
     let decoded = std.json.decode<MpwPickReply>(reply)?
     (decoded.status, decoded.body.permission_mode)
 }

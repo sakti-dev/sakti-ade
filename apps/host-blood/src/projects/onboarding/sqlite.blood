@@ -218,15 +218,15 @@ priv fn stored_phase(tx: sql.Tx, project_id: str) -> Option<str> needs { sql.Db 
 ///
 /// The stored spelling is the Rust `PermissionMode` serde form, which matches
 /// this interface's `snake_case` wire form.
-priv fn stored_permission_mode(tx: sql.Tx, project_id: str) -> Option<PermissionMode> needs { sql.Db } fails { sql.Error } {
+priv fn stored_permission_mode(tx: sql.Tx, project_id: str) -> Option<host_blood.contracts.PermissionMode> needs { sql.Db } fails { sql.Error } {
     let .Some(found) = tx.query_opt<OnboardingTextRow>(
         sql"SELECT json_extract(document, '$.permission_mode') AS text_value FROM project_onboarding WHERE project_id = ${project_id.clone()}",
     )? else { return .None }
     let .Some(text) = found.text_value.clone() else { return .None }
     match text.clone() {
-        "ask_for_approval" => .Some(PermissionMode.AskForApproval),
-        "accept_edits" => .Some(PermissionMode.AcceptEdits),
-        "full_access" => .Some(PermissionMode.FullAccess),
+        "ask_for_approval" => .Some(host_blood.contracts.PermissionMode.AskForApproval),
+        "accept_edits" => .Some(host_blood.contracts.PermissionMode.AcceptEdits),
+        "full_access" => .Some(host_blood.contracts.PermissionMode.FullAccess),
         _ => .None,
     }
 }
@@ -330,7 +330,7 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } {
     /// Prepare that follows a Rust-created Mission adopts that Mission instead of
     /// allocating a second one. An adopted Mission keeps its recorded permission
     /// mode and phase; a new one records the requested mode and starts discussing.
-    fn prepare(project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session fails { Error } {
+    fn prepare(project_id: str, candidate_mission_id: str, mode: host_blood.contracts.PermissionMode) -> Session fails { Error } {
         if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
         let result = try {
             provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

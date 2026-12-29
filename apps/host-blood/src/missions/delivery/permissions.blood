@@ -22,21 +22,12 @@ CREATE INDEX IF NOT EXISTS blood_multi_permission_modes_by_mission
     ON blood_multi_permission_modes(mission_id, sequence);
 """
 
-priv fn permission_mode_label(mode: PermissionMode) -> str {
-    match mode {
-        .AskForApproval => "ask_for_approval",
-        .AcceptEdits => "accept_edits",
-        .FullAccess => "full_access",
-    }
+priv fn permission_mode_label(mode: host_blood.contracts.PermissionMode) -> str {
+    host_blood.contracts.permission_mode_label(mode)
 }
 
-priv fn permission_mode_from_label(label: str) -> Option<PermissionMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
+priv fn permission_mode_from_label(label: str) -> Option<host_blood.contracts.PermissionMode> {
+    host_blood.contracts.permission_mode_from_label(label)
 }
 
 @derive(sql.Row)
@@ -125,14 +116,14 @@ pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRe
 /// Existing and unconfigured Missions inherit `FullAccess`. An old database
 /// without the permission table also reads as `FullAccess` until the setter
 /// initializes it.
-pub fn permission_mode(path: str, mission_id: str) -> PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn permission_mode(path: str, mission_id: str) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail .InvalidRequest
     }
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> PermissionMode {
+            sql.tx(|mut tx: sql.Tx| -> host_blood.contracts.PermissionMode {
                 // Canonical Rust composer/initial/Build rows take precedence over the
                 // Blood-only recovery history, while existing Blood records still read.
                 let canonical = host_blood.missions.approval.effective_mode_in_db(tx, mission_id.clone()) catch {

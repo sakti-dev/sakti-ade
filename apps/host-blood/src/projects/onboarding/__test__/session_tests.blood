@@ -128,7 +128,7 @@ priv fn setup_find_mission(data: SetupState, mission_id: str) -> Option<Session>
 }
 
 /// Get-or-create, exactly as the contract requires: the Project keeps its Mission and its mode.
-priv fn setup_prepare(mut data: SetupState, project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session {
+priv fn setup_prepare(mut data: SetupState, project_id: str, candidate_mission_id: str, mode: host_blood.contracts.PermissionMode) -> Session {
     for mission in data.missions {
         if mission.session.project_id == project_id {
             return mission.session.clone()
@@ -378,7 +378,7 @@ priv layer Store.SetupMemory(cell: view std.sync.Shared<std.sync.Mutex<SetupStat
         setup_find_mission(setup_data(cell), mission_id)
     }
 
-    fn prepare(project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session fails { Error } {
+    fn prepare(project_id: str, candidate_mission_id: str, mode: host_blood.contracts.PermissionMode) -> Session fails { Error } {
         std.sync.Shared.with_mutex(cell) { mut data =>
             setup_prepare(mut data, project_id.clone(), candidate_mission_id.clone(), mode)
         }
@@ -824,7 +824,7 @@ priv fn setup_prepare_in(
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
     registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
     configured: Option<host_blood.agents.Selection>,
-    mode: Option<PermissionMode>,
+    mode: Option<host_blood.contracts.PermissionMode>,
 ) -> Result<Session, Error> {
     provide {
         Store.SetupMemory(state),

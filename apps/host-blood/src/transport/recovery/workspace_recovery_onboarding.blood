@@ -166,7 +166,7 @@ priv struct ObSeal {
     pub tree: str
     pub staged: str
     pub dirty: str
-    pub mode: host_blood.projects.onboarding.PermissionMode
+    pub mode: host_blood.contracts.PermissionMode
     pub selection: host_blood.agents.Selection
     pub checkpoint: Option<str> = .None
 }
@@ -195,7 +195,7 @@ priv struct ObCheckpoint {
 
 @derive(std.Json)
 priv struct ObDocument {
-    pub permission_mode: host_blood.projects.onboarding.PermissionMode = .AcceptEdits
+    pub permission_mode: host_blood.contracts.PermissionMode = .AcceptEdits
     pub branch: str = ""
     pub attempt: str = ""
     pub state: str = ""

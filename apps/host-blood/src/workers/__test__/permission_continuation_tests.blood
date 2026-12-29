@@ -504,8 +504,8 @@ test "continuation: scan reads need no permission row in both restricted modes" 
         let tmp = std.test.TempDir.with_prefix("sakti-scan-continuation")?
         defer std.test.TempDir.close_quiet(move tmp)
         let modes = [
-            host_blood.missions.delivery.PermissionMode.AskForApproval,
-            host_blood.missions.delivery.PermissionMode.AcceptEdits,
+            host_blood.contracts.PermissionMode.AskForApproval,
+            host_blood.contracts.PermissionMode.AcceptEdits,
         ]
         let labels = ["ask_for_approval", "accept_edits"]
         for i in 0..modes.len() {

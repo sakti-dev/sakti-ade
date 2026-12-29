@@ -299,7 +299,7 @@ test "takeover mount resolves and pins the live Leader worktree with its mode" {
             assert first.fenced_version == 1u64
             assert first.base_commit == base
             assert first.worktree_root == worktree
-            assert first.permission_mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            assert first.permission_mode is host_blood.contracts.PermissionMode.AskForApproval
             assert !first.can_write
             assert ta_count(db.clone(), "SELECT count(*) FROM blood_takeover_mount_pins")? == 1u64
             let .Ok(active) = active_takeover_mounts(db.clone(), ta_scope()) else { assert false; return }
@@ -330,7 +330,7 @@ test "takeover mount resolves and pins the live Leader worktree with its mode" {
 
             ta_exec(db.clone(), "INSERT INTO worker_modes(build_id,mode) VALUES('${TA_BUILD}','accept_edits')")?
             let .Ok(editable) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
-            assert editable.permission_mode is host_blood.missions.delivery.PermissionMode.AcceptEdits
+            assert editable.permission_mode is host_blood.contracts.PermissionMode.AcceptEdits
             assert editable.can_write
             let written: Result<(), host_blood.toolkits.workspace.Error> = provide {
                 TakeoverAccess(db.clone()),
@@ -345,13 +345,13 @@ test "takeover mount resolves and pins the live Leader worktree with its mode" {
 
             ta_exec(db.clone(), "UPDATE worker_modes SET mode='full_access' WHERE build_id='${TA_BUILD}'")?
             let .Ok(full) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
-            assert full.permission_mode is host_blood.missions.delivery.PermissionMode.FullAccess
+            assert full.permission_mode is host_blood.contracts.PermissionMode.FullAccess
             assert full.can_write
 
             // An invalid stored label falls back to Ask For Approval, not write.
             ta_exec(db.clone(), "UPDATE worker_modes SET mode='bogus' WHERE build_id='${TA_BUILD}'")?
             let .Ok(fallback) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
-            assert fallback.permission_mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            assert fallback.permission_mode is host_blood.contracts.PermissionMode.AskForApproval
             assert !fallback.can_write
 
             // Without a Build row the canonical Mission override is preserved.
@@ -359,7 +359,7 @@ test "takeover mount resolves and pins the live Leader worktree with its mode" {
             ta_exec(db.clone(), "CREATE TABLE mission_permission_overrides(mission_id TEXT PRIMARY KEY,mode TEXT NOT NULL)")?
             ta_exec(db.clone(), "INSERT INTO mission_permission_overrides(mission_id,mode) VALUES('${TA_MISSION}','accept_edits')")?
             let .Ok(override) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
-            assert override.permission_mode is host_blood.missions.delivery.PermissionMode.AcceptEdits
+            assert override.permission_mode is host_blood.contracts.PermissionMode.AcceptEdits
             assert override.can_write
         }
     }

@@ -79,8 +79,8 @@ pub fn onboarding_live_session(
 
 /// Convert the durable Onboarding mode to the shared delivery vocabulary.
 pub fn onboarding_delivery_mode(
-    mode: PermissionMode,
-) -> host_blood.missions.delivery.PermissionMode {
+    mode: host_blood.contracts.PermissionMode,
+) -> host_blood.contracts.PermissionMode {
     match mode {
         .AskForApproval => .AskForApproval,
         .AcceptEdits => .AcceptEdits,

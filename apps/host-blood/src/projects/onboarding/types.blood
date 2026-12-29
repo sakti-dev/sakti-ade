@@ -1,13 +1,5 @@
 namespace host_blood.projects.onboarding
 
-@derive(Copy, Eq, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum PermissionMode {
-    AskForApproval,
-    AcceptEdits,
-    FullAccess,
-}
-
 @derive(Copy, Eq)
 pub enum Error {
     InvalidRequest,
@@ -44,7 +36,7 @@ pub struct Turn {
 pub struct Session {
     pub project_id: str,
     pub mission_id: str,
-    pub permission_mode: PermissionMode,
+    pub permission_mode: host_blood.contracts.PermissionMode,
     pub turns: Vec<Turn>,
     pub pending_proposal_id: Option<str> = .None,
     pub cursor: u64 = 0,
@@ -67,7 +59,7 @@ pub struct TurnInput {
 pub service Store {
     fn for_project(project_id: str) -> Option<Session> fails { Error }
     fn for_mission(mission_id: str) -> Option<Session> fails { Error }
-    fn prepare(project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session fails { Error }
+    fn prepare(project_id: str, candidate_mission_id: str, mode: host_blood.contracts.PermissionMode) -> Session fails { Error }
     fn accept(mission_id: str, input: TurnInput) -> Turn fails { Error }
     fn append_text(mission_id: str, attempt_id: str, delta: str, ts_ms: u64) fails { Error }
     fn finish(mission_id: str, attempt_id: str, status: TurnStatus, error_code: Option<str>, ts_ms: u64) fails { Error }

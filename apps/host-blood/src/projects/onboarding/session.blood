@@ -32,7 +32,7 @@ pub const STORE_FAILED_CODE: str = "store_unavailable"
 pub struct PrepareRequest {
     pub project_id: str,
     /// The Captain card's choice. A new Mission snapshots it; an existing one keeps its own.
-    pub permission_mode: Option<PermissionMode> = .None,
+    pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
 }
 
 /// One `start` request: open the conversation with the kickoff turn.
@@ -44,7 +44,7 @@ pub struct StartRequest {
     pub project_id: str,
     pub mission_id: Option<str> = .None,
     pub attempt_id: str,
-    pub permission_mode: Option<PermissionMode> = .None,
+    pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
     /// Legacy preflight metadata. It is kept out of authorization entirely, as the Rust Host
     /// keeps it: a token alone cannot start a turn, approve a draft, or commit anything.
     pub token: Option<str> = .None,
@@ -374,7 +374,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
 // ---------------------------------------------------------------------------------------------
 
 /// Mint the Project's Mission after the Project and default agent are known to be usable.
-priv fn create_mission(configured: Option<host_blood.agents.Selection>, project_id: str, mode: Option<PermissionMode>) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
+priv fn create_mission(configured: Option<host_blood.agents.Selection>, project_id: str, mode: Option<host_blood.contracts.PermissionMode>) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
     let _ = resolve_project(project_id)?
     ensure_agent(configured)?
     let mission_id = candidate_mission_id()?

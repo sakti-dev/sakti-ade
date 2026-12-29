@@ -1,6 +1,6 @@
 namespace host_blood.workers
 
-priv fn cap_mode(mode: CapabilityMode, enforcement: Enforcement, resume: Resume) -> ModeCapability {
+priv fn cap_mode(mode: host_blood.contracts.PermissionMode, enforcement: Enforcement, resume: Resume) -> ModeCapability {
     ModeCapability {
         mode: mode,
         enforcement: enforcement,

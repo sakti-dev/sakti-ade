@@ -9,7 +9,7 @@ priv fn mutation(tool: str) -> bool {
     }
 }
 
-pub fn needs_approval(mode: host_blood.missions.delivery.PermissionMode, tool: str) -> bool {
+pub fn needs_approval(mode: host_blood.contracts.PermissionMode, tool: str) -> bool {
     match mode {
         .AskForApproval => mutation(tool),
         .AcceptEdits => tool == "bash" || tool == "script.manage",
@@ -23,7 +23,7 @@ pub fn needs_approval(mode: host_blood.missions.delivery.PermissionMode, tool: s
 /// names above. Reads, including the scan tools, are always allowed; write,
 /// edit and patch map to the Rust mutation rule. Bash and script management
 /// require consent in Ask For Approval and Accept Edits.
-pub fn worker_tool_policy(mode: host_blood.missions.delivery.PermissionMode, tool: str) -> WorkerToolPolicy {
+pub fn worker_tool_policy(mode: host_blood.contracts.PermissionMode, tool: str) -> WorkerToolPolicy {
     match tool {
         "read" | "ls" | "find" | "grep" | "workspace.read_text" | "workspace.search_text" => .Allowed,
         "edit" | "write" | "hashline_edit" | "apply_patch" =>

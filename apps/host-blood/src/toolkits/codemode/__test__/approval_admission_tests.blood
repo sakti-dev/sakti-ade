@@ -302,7 +302,7 @@ priv fn ad_lease(lease_id: str, script_id: str, turn_id: str) -> ApprovalLease {
         turn_id: turn_id.clone(),
         script_id: script_id.clone(),
         mission_id: AD_MISSION.clone(),
-        mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+        mode: host_blood.contracts.PermissionMode.AskForApproval,
         can_switch_mode: true,
         session_id: .Some("native-1"),
         session_target: .Some("bash:echo ok"),

@@ -12,11 +12,11 @@ pub fn restricted_descriptor_valid(capability: RestrictedCapability) -> bool {
 /// confined runtime. A missing or invalid descriptor is a policy failure,
 /// distinct from a valid but temporarily unavailable runtime.
 pub fn select_worker_dispatch(
-    mode: host_blood.missions.delivery.PermissionMode,
+    mode: host_blood.contracts.PermissionMode,
     capability: Option<RestrictedCapability>,
     ready: bool,
 ) -> WorkerDispatch {
-    if mode is host_blood.missions.delivery.PermissionMode.FullAccess {
+    if mode is host_blood.contracts.PermissionMode.FullAccess {
         if ready {
             return .NativeFullAccess
         }

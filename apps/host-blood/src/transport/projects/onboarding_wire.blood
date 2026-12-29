@@ -6,7 +6,7 @@ priv struct OnboardingAction {
     pub attempt_id: Option<str> = .None,
     pub attempt: Option<str> = .None,
     pub proposal_id: Option<str> = .None,
-    pub permission_mode: Option<host_blood.projects.onboarding.PermissionMode> = .None,
+    pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
     pub token: Option<str> = .None,
     pub text: Option<str> = .None,
     pub selection: Option<host_blood.agents.Selection> = .None,
@@ -100,7 +100,7 @@ priv struct WireSession {
     pub project_id: str,
     pub mission_id: str,
     pub attempt: str,
-    pub permission_mode: host_blood.projects.onboarding.PermissionMode,
+    pub permission_mode: host_blood.contracts.PermissionMode,
     pub state: str,
     pub history: Vec<WireHistory>,
     pub workflow_summary: str,
@@ -737,7 +737,7 @@ pub fn onboarding_action_wire(path: str, mission_id: str, project_route: bool, c
     }
 }
 
-priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>, mode: Option<host_blood.projects.onboarding.PermissionMode>) -> str needs {
+priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>, mode: Option<host_blood.contracts.PermissionMode>) -> str needs {
     host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
     host_blood.projects.Store, host_blood.projects.onboarding.Review, host_blood.agents.Adapter,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, host_blood.projects.CheckoutResolver

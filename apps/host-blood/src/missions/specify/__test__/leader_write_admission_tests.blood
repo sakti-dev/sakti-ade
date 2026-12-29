@@ -539,7 +539,7 @@ test "leader write admission grants an approved write with the exact rechecked a
         assert binding.base_commit == base
         assert binding.fenced_version == 1u64
         assert binding.worker_attempt_id == LWA_ATTEMPT
-        assert binding.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+        assert binding.mode is host_blood.contracts.PermissionMode.AskForApproval
         assert lwa_wait_calls(cell) == 1u64
         assert lwa_receipt(db.clone())? == "approved"
         // The decision bound the exact tool, arguments and Build authority.
@@ -892,7 +892,7 @@ test "leader write admission grants a switched mode only when the write no longe
                 assert false
                 return
         }
-        assert binding.mode is host_blood.missions.delivery.PermissionMode.AcceptEdits
+        assert binding.mode is host_blood.contracts.PermissionMode.AcceptEdits
         assert !leader_approval_tool_needs_approval(binding.clone(), "workspace.write_text".clone())
         assert lwa_text(db.clone(), "SELECT mode FROM worker_modes WHERE build_id='${LWA_BUILD}'")? == "accept_edits"
         assert lwa_receipt(db.clone())? == "mode_switched"

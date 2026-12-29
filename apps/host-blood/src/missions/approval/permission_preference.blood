@@ -3,11 +3,11 @@ namespace host_blood.missions.approval
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct MissionPermissionPick {
-    pub permission_mode: host_blood.workers.CapabilityMode,
+    pub permission_mode: host_blood.contracts.PermissionMode,
 }
 
 /// The canonical Host permission spellings shared with Rust.
-pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
+pub fn permission_mode_label(mode: host_blood.contracts.PermissionMode) -> str {
     match mode {
         .AskForApproval => "ask_for_approval",
         .AcceptEdits => "accept_edits",
@@ -16,8 +16,8 @@ pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
 }
 
 /// Decode a stored canonical permission label. Unknown text is refused.
-pub fn permission_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
-    host_blood.workers.capability_mode_from_label(label)
+pub fn permission_mode_from_label(label: str) -> Option<host_blood.contracts.PermissionMode> {
+    host_blood.contracts.permission_mode_from_label(label)
 }
 
 @derive(Copy)
@@ -40,7 +40,7 @@ priv fn pp_canonical_uuid(value: str) -> bool {
 pub fn effective_mode_in_db(
     tx: sql.Tx,
     mission_id: str,
-) -> Option<host_blood.workers.CapabilityMode> needs {
+) -> Option<host_blood.contracts.PermissionMode> needs {
     sql.Db,
 } fails { sql.Error, PermissionPreferenceError } {
     pp_sql_effective_mode(tx, mission_id)?
@@ -58,7 +58,7 @@ priv fn pp_sql_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fail
     count > 0i64
 }
 
-priv fn pp_decode_mode_row(row: Option<PpModeRow>) -> Result<Option<host_blood.workers.CapabilityMode>, PermissionPreferenceError> {
+priv fn pp_decode_mode_row(row: Option<PpModeRow>) -> Result<Option<host_blood.contracts.PermissionMode>, PermissionPreferenceError> {
     let .Some(saved) = row else { return .Ok(.None) }
     let .Some(label) = saved.mode else { return .Err(.StoreUnavailable) }
     let .Some(mode) = permission_mode_from_label(label) else {
@@ -70,7 +70,7 @@ priv fn pp_decode_mode_row(row: Option<PpModeRow>) -> Result<Option<host_blood.w
 priv fn pp_sql_effective_mode(
     tx: sql.Tx,
     mission_id: str,
-) -> Option<host_blood.workers.CapabilityMode> needs {
+) -> Option<host_blood.contracts.PermissionMode> needs {
     sql.Db,
 } fails { sql.Error, PermissionPreferenceError } {
     if pp_sql_table_exists(tx, "mission_delivery_gate")?
@@ -105,7 +105,7 @@ priv fn pp_sql_effective_mode(
 pub fn effective_permission_mode(
     path: str,
     mission_id: str,
-) -> Option<host_blood.workers.CapabilityMode> needs {
+) -> Option<host_blood.contracts.PermissionMode> needs {
     std.sys.Fs,
     std.sys.Clock,
 } fails { PermissionPreferenceError } {
@@ -119,7 +119,7 @@ pub fn effective_permission_mode(
     if !exists { fail .StoreUnavailable }
     let saved = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.workers.CapabilityMode> {
+            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.contracts.PermissionMode> {
                 pp_sql_effective_mode(tx, mission_id.clone())?
             })?
         }
@@ -141,7 +141,7 @@ pub fn effective_permission_mode(
 pub fn set_permission_mode(
     path: str,
     mission_id: str,
-    mode: host_blood.workers.CapabilityMode,
+    mode: host_blood.contracts.PermissionMode,
 ) needs { std.sys.Fs, std.sys.Clock } fails { PermissionPreferenceError } {
     if !pp_canonical_uuid(mission_id) {
         fail .InvalidRequest

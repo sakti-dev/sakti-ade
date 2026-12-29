@@ -990,7 +990,7 @@ priv fn ldr_bool_query(
 
 priv fn ldr_decode_mode(
     rows: sql.Rows,
-) -> Option<host_blood.workers.CapabilityMode> fails { WorkspaceRecoveryError } {
+) -> Option<host_blood.contracts.PermissionMode> fails { WorkspaceRecoveryError } {
     if rows.is_empty() { return .None }
     let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     if cell.is_null() { fail .Store }
@@ -1003,7 +1003,7 @@ priv fn ldr_decode_mode(
 
 priv fn ldr_effective_mode(
     tx: sql.Tx, mission_id: str,
-) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db } fails { WorkspaceRecoveryError } {
+) -> Option<host_blood.contracts.PermissionMode> needs { sql.Db } fails { WorkspaceRecoveryError } {
     if ldr_table_exists(tx, "mission_delivery_gate") && ldr_table_exists(tx, "worker_modes") {
         let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT w.mode FROM mission_delivery_gate g
@@ -1199,7 +1199,7 @@ priv fn ldr_current_authority_at(
                             if !rows.is_empty() {
                                 .Some(ldr_opt_text(rows, 0u64, 0u64) ?? return false)
                             } else {
-                                let eff: Option<Option<host_blood.workers.CapabilityMode>> = try ldr_effective_mode(tx, seal.mission.clone())
+                                let eff: Option<Option<host_blood.contracts.PermissionMode>> = try ldr_effective_mode(tx, seal.mission.clone())
                                 match eff {
                                     .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
                                     .Some(.None) => .None,
@@ -1207,7 +1207,7 @@ priv fn ldr_current_authority_at(
                                 }
                             }
                         } else {
-                            let eff: Option<Option<host_blood.workers.CapabilityMode>> = try ldr_effective_mode(tx, seal.mission.clone())
+                            let eff: Option<Option<host_blood.contracts.PermissionMode>> = try ldr_effective_mode(tx, seal.mission.clone())
                             match eff {
                                 .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
                                 .Some(.None) => .None,
@@ -1216,7 +1216,7 @@ priv fn ldr_current_authority_at(
                         }
                     },
                     .None => {
-                        let eff: Option<Option<host_blood.workers.CapabilityMode>> = try ldr_effective_mode(tx, seal.mission.clone())
+                        let eff: Option<Option<host_blood.contracts.PermissionMode>> = try ldr_effective_mode(tx, seal.mission.clone())
                         match eff {
                             .Some(.Some(m)) => .Some(host_blood.missions.approval.permission_mode_label(m)),
                             .Some(.None) => .None,
