@@ -255,13 +255,6 @@ priv const WR_INSERT_RESULT_SQL: str =
     "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
      VALUES(?1,?2,?3,?4,?5)"
 
-priv fn wr_rows_auto(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
 priv fn wr_sql_text_cell(
     rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
@@ -375,7 +368,7 @@ pub fn workspace_recovery_candidate_rows(path: str, query: str) -> Vec<Workspace
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     let fetched = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            wr_rows_auto(query, [])?
+            host_blood.db.sql_rows_auto(query, [])?
         }
     }
     let rows = match fetched {

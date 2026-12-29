@@ -84,3 +84,16 @@ pub fn utf8_text(move out: Vec<u8>) -> Option<str> {
 pub fn sha256_hex(text: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
 }
+
+/// Whether `path` exists, or `.None` when the filesystem cannot answer.
+pub fn fs_present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(present) => .Some(present),
+        .Err(_) => .None,
+    }
+}
+
+/// Best-effort `unlinkat`, ignoring errors (e.g. ENOENT during cleanup).
+pub fn unlink_quiet(dir: std.os.DirFd, name: str) needs { std.os.Libc } {
+    std.os.DirFd.unlink_at(dir, name.clone(), 0) catch { _ => () }
+}

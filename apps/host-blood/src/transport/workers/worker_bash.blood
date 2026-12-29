@@ -195,16 +195,6 @@ priv fn worker_bash_pipe_failure_status(
     worker_bash_pipe_error(error)
 }
 
-priv fn worker_bash_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    let index: u64 = 0u64
-    while index < a.len() {
-        if a[index] != b[index] { return false }
-        index += 1u64
-    }
-    true
-}
-
 priv fn worker_bash_same_target(
     a: host_blood.toolkits.workspace.Authorization,
     b: host_blood.toolkits.workspace.Authorization,
@@ -215,10 +205,10 @@ priv fn worker_bash_same_target(
     if a.command != b.command || a.read_only != b.read_only {
         return false
     }
-    if !worker_bash_bytes_eq(a.root_identity.view_of(), b.root_identity.view_of()) {
+    if !host_blood.util.bytes_eq(a.root_identity.view_of(), b.root_identity.view_of()) {
         return false
     }
-    worker_bash_bytes_eq(a.cwd_identity.view_of(), b.cwd_identity.view_of())
+    host_blood.util.bytes_eq(a.cwd_identity.view_of(), b.cwd_identity.view_of())
 }
 
 priv fn worker_bash_recheck(

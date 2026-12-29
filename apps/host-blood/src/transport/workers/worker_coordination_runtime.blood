@@ -41,12 +41,6 @@ priv fn wcr_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails {
     found is .Some(_)
 }
 
-priv fn wcr_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    let .Some(value) = cell.as_str() else { return .None }
-    .Some(value.to_owned())
-}
-
 priv fn wcr_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
     let .Some(cell) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
     let .Some(value) = cell.as_i64() else { return .None }
@@ -92,9 +86,9 @@ pub fn worker_coordination_live(
                     if controls.is_empty() {
                         if run.generation != 0u64 { return false }
                     } else {
-                        let .Some(cbuild) = wcr_text_cell(controls, 0, 0) else { return false }
-                        let .Some(cslice) = wcr_text_cell(controls, 0, 1) else { return false }
-                        let .Some(cmission) = wcr_text_cell(controls, 0, 2) else { return false }
+                        let .Some(cbuild) = host_blood.db.sql_opt_text_at(controls, 0, 0) else { return false }
+                        let .Some(cslice) = host_blood.db.sql_opt_text_at(controls, 0, 1) else { return false }
+                        let .Some(cmission) = host_blood.db.sql_opt_text_at(controls, 0, 2) else { return false }
                         let .Some(generation) = wcr_u64_cell(controls, 0, 4) else { return false }
                         if cbuild != run.build_id || cslice != run.slice_id
                             || cmission != run.mission_id || generation != run.generation
@@ -138,7 +132,7 @@ pub fn worker_completion_witness(
                     sql.int(run.generation.to_i64()),
                 ])?
                 if rows.is_empty() { return .None }
-                let .Some(witness) = wcr_text_cell(rows, 0, 0) else { return .None }
+                let .Some(witness) = host_blood.db.sql_opt_text_at(rows, 0, 0) else { return .None }
                 if witness.is_empty() { return .None }
                 .Some(witness)
             })?

@@ -43,3 +43,81 @@ pub fn valid_uuid(value: str) -> bool {
     }
     true
 }
+
+/// Canonical lowercase RFC 4122 v4 UUID check using `std.Uuid.parse`.
+pub fn valid_uuid_v4_exact(value: str) -> bool {
+    let parsed = std.Uuid.parse(value) ?? return false
+    std.Uuid.version(parsed) == 4u8 && std.Uuid.text(parsed) == value
+}
+
+/// True when `values` contains an element equal to `needle`.
+pub fn contains_str(values: Vec<str>, needle: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `path` equals `root` or lies strictly beneath `root` on a `/` boundary.
+pub fn path_within(root: str, path: str) -> bool {
+    if path == root { return true }
+    if !path.starts_with(root.clone()) { return false }
+    if root.ends_with("/") { return true }
+    path.len() > root.len() && path.byte(root.len()) == '/'
+}
+
+/// True when `path` lies strictly beneath `root` on a `/` boundary.
+pub fn path_under(root: str, path: str) -> bool {
+    if path.len() <= root.len() || !path.starts_with(root) { return false }
+    if root.ends_with("/") { return true }
+    path.byte(root.len()) == '/'
+}
+
+/// Remove one trailing `\n`, or return `.None` if `text` does not end with `\n`.
+pub fn strip_trailing_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") { return .None }
+    .Some(text[0..text.len() - 1u64].clone())
+}
+
+/// Constant-style byte slice equality without panicking on mismatched lengths.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True when `value` is non-blank, within `limit` bytes, and free of NUL bytes.
+pub fn non_empty_field(value: str, limit: u64) -> bool {
+    !value.trim().is_empty() && value.len() <= limit && !value.contains("\0")
+}
+
+/// True when `byte` is allowed inside a Pi-style `provider/model` component.
+pub fn is_model_component_byte(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57)
+        || (byte >= 65 && byte <= 90)
+        || (byte >= 97 && byte <= 122)
+        || byte == 45
+        || byte == 95
+        || byte == 46
+        || byte == 47
+        || byte == 58
+}
+
+/// True when `value` is a trimmed, bounded string free of C0/C1 control chars.
+pub fn is_clean_label(value: str, limit: u64) -> bool {
+    if value.trim().is_empty() || value.len() > limit { return false }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) { return false }
+    }
+    true
+}
