@@ -1,0 +1,9 @@
+Package {
+    name: "workspace_layer"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

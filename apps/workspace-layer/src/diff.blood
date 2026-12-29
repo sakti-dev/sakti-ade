@@ -1,0 +1,144 @@
+namespace workspace_layer
+
+// Tracked read-write execution lifecycle (allocate -> execute -> prune -> record)
+// and zero-split-brain Git diff/export helpers executed inside the overlay mount.
+
+@derive(Eq, Show)
+pub struct DirStats {
+    pub file_count: i64,
+    pub bytes_used: i64,
+}
+
+@derive(Eq, Show)
+pub struct ExportPatch {
+    pub diff_binary: str,
+    pub untracked_paths: Vec<str>,
+}
+
+/// Recursively count regular entries and apparent bytes under `path`.
+pub fn measure_dir(path: str) -> DirStats needs { std.sys.Fs } fails { Error } {
+    let files: i64 = 0i64
+    let bytes: i64 = 0i64
+    let entries = std.sys.Fs.list(path.clone()) catch { _ => fail .Io { detail: "list dir stats failed" } }
+    for entry in entries {
+        let child = std.path.join(path.clone(), entry.name.clone())
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                let sub = measure_dir(child)?
+                files += sub.file_count
+                bytes += sub.bytes_used
+            },
+            std.sys.FileKind.File => {
+                let st = std.sys.Fs.lstat(child) catch { _ => fail .Io { detail: "lstat failed" } }
+                files += 1i64
+                bytes += st.len.to_i64()
+            },
+            _ => {
+                files += 1i64
+            },
+        }
+    }
+    DirStats { file_count: files, bytes_used: bytes }
+}
+
+/// Execute `command` inside a fresh read-write overlay stacked on `session_id`'s
+/// current `active_head`. Prunes empty uppers without writing a layer row.
+pub fn run_tracked_rw(
+    store_root: str,
+    session_id: str,
+    layer_id: str,
+    turn_id: str,
+    tool_call_id: Option<str>,
+    tool_name: str,
+    command: str,
+    created_at: i64,
+) -> Option<Layer> needs { sql.Db, OverlayRunner, std.sys.Fs } fails { Error } {
+    let session = get_session(session_id.clone())?
+    let base = get_base(session.base_id)?
+    let stack = resolve_stack_from(base.base_path, session.active_head.clone())?
+    let seq = allocate_seq(session_id.clone())?
+    let paths = layer_paths(store_root, session_id.clone(), seq)
+    let res = OverlayRunner.exec_rw(stack.view_of(), paths.seq_dir, paths.upper_dir.clone(), paths.work_dir, command)?
+    if res.upper_pruned {
+        return .None
+    }
+    let stats = measure_dir(paths.upper_dir.clone())?
+    let layer = Layer {
+        id: layer_id.clone(),
+        session_id: session_id.clone(),
+        parent_id: session.active_head.clone(),
+        turn_id: turn_id.clone(),
+        tool_call_id: tool_call_id.clone(),
+        tool_name: tool_name.clone(),
+        seq: seq,
+        upper_path: paths.upper_dir.clone(),
+        file_count: stats.file_count,
+        bytes_used: stats.bytes_used,
+        created_at: created_at,
+    }
+    record_layer(Layer {
+        id: layer_id.clone(),
+        session_id: session_id.clone(),
+        parent_id: session.active_head,
+        turn_id: turn_id.clone(),
+        tool_call_id: tool_call_id.clone(),
+        tool_name: tool_name.clone(),
+        seq: seq,
+        upper_path: paths.upper_dir,
+        file_count: stats.file_count,
+        bytes_used: stats.bytes_used,
+        created_at: created_at,
+    })?
+    .Some(layer)
+}
+
+/// Run `git status --porcelain` inside a read-only overlay view of `session_id`.
+pub fn session_status(session_id: str, target_layer: Option<str>) -> str needs { sql.Db, OverlayRunner } fails { Error } {
+    let session = get_session(session_id)?
+    let base = get_base(session.base_id)?
+    let head: Option<str> = match target_layer {
+        .Some(id) => .Some(id.clone()),
+        .None => session.active_head,
+    }
+    let stack = resolve_stack_from(base.base_path, head)?
+    let res = OverlayRunner.exec_ro(stack.view_of(), "git status --porcelain")?
+    res.stdout
+}
+
+/// Run `git diff --binary` inside a read-only overlay view of `session_id`.
+pub fn session_diff(session_id: str, target_layer: Option<str>) -> str needs { sql.Db, OverlayRunner } fails { Error } {
+    let session = get_session(session_id)?
+    let base = get_base(session.base_id)?
+    let head: Option<str> = match target_layer {
+        .Some(id) => .Some(id.clone()),
+        .None => session.active_head,
+    }
+    let stack = resolve_stack_from(base.base_path, head)?
+    let res = OverlayRunner.exec_ro(stack.view_of(), "git diff --binary")?
+    res.stdout
+}
+
+/// Export tracked binary diff and non-ignored untracked file list from inside
+/// the overlay mount so build artifacts (`target/`, `node_modules/`) stay excluded.
+pub fn export_patch(session_id: str, target_layer: Option<str>) -> ExportPatch needs { sql.Db, OverlayRunner } fails { Error } {
+    let session = get_session(session_id)?
+    let base = get_base(session.base_id)?
+    let head: Option<str> = match target_layer {
+        .Some(id) => .Some(id.clone()),
+        .None => session.active_head,
+    }
+    let stack = resolve_stack_from(base.base_path, head)?
+    let diff = OverlayRunner.exec_ro(stack.view_of(), "git diff --binary")?
+    let untracked = OverlayRunner.exec_ro(stack.view_of(), "git ls-files --others --exclude-standard")?
+    let files: Vec<str> = []
+    for line in untracked.stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            files.push(trimmed)
+        }
+    }
+    ExportPatch {
+        diff_binary: diff.stdout,
+        untracked_paths: files,
+    }
+}

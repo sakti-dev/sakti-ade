@@ -1,0 +1,71 @@
+namespace workspace_layer
+
+// Core domain types and errors for stacked workspace layers.
+
+pub const DEFAULT_MOUNT_PATH: str = "/workspace"
+pub const DEFAULT_BWRAP_MAX_STACK: u64 = 15u64
+pub const DEFAULT_BWRAP_MAX_ARG_BYTES: u64 = 3800u64
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidPath { reason: str },
+    StackTooDeep { depth: u64, max_depth: u64 },
+    MountOptionsTooLarge { bytes: u64, max_bytes: u64 },
+    NotFound { id: str },
+    SessionMismatch { layer_id: str, session_id: str },
+    ProcessFailed { exit_code: i32, stderr: str },
+    Io { detail: str },
+    Db { detail: str },
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceBase {
+    pub id: str,
+    pub repo_path: str,
+    pub base_path: str,
+    pub git_commit: str,
+    pub created_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str,
+    pub base_id: str,
+    pub active_head: Option<str>,
+    pub next_seq: i64,
+    pub created_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct Layer {
+    pub id: str,
+    pub session_id: str,
+    pub parent_id: Option<str>,
+    pub turn_id: str,
+    pub tool_call_id: Option<str>,
+    pub tool_name: str,
+    pub seq: i64,
+    pub upper_path: str,
+    pub file_count: i64,
+    pub bytes_used: i64,
+    pub created_at: i64,
+}
+
+@derive(Eq, Show)
+pub struct RunnerConfig {
+    pub bwrap_bin: str = "bwrap",
+    pub shell_bin: str = "/bin/sh",
+    pub mount_path: str = "/workspace",
+    pub max_stack: u64 = 15u64,
+    pub max_arg_bytes: u64 = 3800u64,
+    pub unshare_net: bool = false,
+    pub timeout_ns: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct RunResult {
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: u64,
+    pub upper_pruned: bool,
+}

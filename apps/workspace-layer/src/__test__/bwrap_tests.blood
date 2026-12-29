@@ -1,0 +1,81 @@
+namespace workspace_layer
+
+test "bwrap arg builders enforce path rules, reverse overlay order, and stack limits" {
+    let cfg = RunnerConfig { max_stack: 2u64, unshare_net: true }
+    let ro = bwrap_ro_args(cfg, ["/ov/s1/0/u", "/bases/r1/g1"], "git status")?
+    assert ro.contains("--unshare-net")
+    assert ro.contains("--ro-overlay")
+    assert ro.contains("--dir")
+    assert ro.contains("/workspace")
+
+    // bwrap prepends each --overlay-src, so base must appear before upper.
+    let base_idx: u64 = 0u64
+    let upper_idx: u64 = 0u64
+    for i in 0..ro.len() {
+        if ro[i] == "/bases/r1/g1" {
+            base_idx = i
+        }
+        if ro[i] == "/ov/s1/0/u" {
+            upper_idx = i
+        }
+    }
+    assert base_idx < upper_idx
+
+    let rw = bwrap_rw_args(cfg, ["/bases/r1/g1"], "/ov/s1/0/u", "/ov/s1/0/w", "touch a")?
+    assert rw.contains("--overlay")
+    assert rw.contains("/ov/s1/0/u")
+    assert rw.contains("/ov/s1/0/w")
+
+    let bad_colon = try bwrap_ro_args(cfg, ["/bad:path"], "ls")
+    assert bad_colon is .Err(_)
+
+    let too_deep = try bwrap_ro_args(cfg, ["/l3", "/l2", "/l1"], "ls")
+    assert too_deep is .Err(_)
+}
+
+test "prune_empty_upper removes empty seq dirs and keeps non-empty ones" {
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("ws-layer-prune")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let empty_seq = std.path.join(tmp.path(), "0")
+        let empty_u = std.path.join(empty_seq.clone(), "u")
+        let empty_w = std.path.join(empty_seq.clone(), "w")
+        std.sys.Fs.make_dir_all(empty_u.clone())?
+        std.sys.Fs.make_dir_all(empty_w.clone())?
+        assert prune_empty_upper(empty_seq.clone(), empty_u, empty_w)?
+        assert !(std.sys.Fs.exists(empty_seq)?)
+
+        let dirty_seq = std.path.join(tmp.path(), "1")
+        let dirty_u = std.path.join(dirty_seq.clone(), "u")
+        let dirty_w = std.path.join(dirty_seq.clone(), "w")
+        std.sys.Fs.make_dir_all(dirty_u.clone())?
+        std.sys.Fs.make_dir_all(dirty_w.clone())?
+        std.sys.write_text(std.path.join(dirty_u.clone(), "a.txt"), "hi")?
+        assert !(prune_empty_upper(dirty_seq.clone(), dirty_u.clone(), dirty_w.clone())?)
+        assert std.sys.Fs.exists(dirty_u)?
+        assert !(std.sys.Fs.exists(dirty_w)?)
+    }
+}
+
+test "cleanup_orphan_layers deletes unregistered dirs and preserves mnt" {
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("ws-layer-orphan")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let kept_seq = std.path.join(tmp.path(), "0")
+        let kept_u = std.path.join(kept_seq.clone(), "u")
+        let orphan_seq = std.path.join(tmp.path(), "1")
+        let orphan_u = std.path.join(orphan_seq.clone(), "u")
+        let mnt_dir = std.path.join(tmp.path(), "mnt")
+        std.sys.Fs.make_dir_all(kept_u.clone())?
+        std.sys.Fs.make_dir_all(orphan_u)?
+        std.sys.Fs.make_dir_all(mnt_dir.clone())?
+
+        let removed = cleanup_orphan_layers(tmp.path(), [kept_u])?
+        assert removed == ["1"]
+        assert std.sys.Fs.exists(kept_seq)?
+        assert std.sys.Fs.exists(mnt_dir)?
+        assert !(std.sys.Fs.exists(orphan_seq)?)
+    }
+}

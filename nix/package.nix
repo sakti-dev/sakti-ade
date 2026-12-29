@@ -81,9 +81,12 @@ let
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
+        ../workspace.blood
+        ../package.lock
         ../apps/host-blood/package.blood
-        ../apps/host-blood/package.lock
         ../apps/host-blood/src
+        ../apps/workspace-layer/package.blood
+        ../apps/workspace-layer/src
       ];
     };
     nativeBuildInputs = [ blood pkgs.git ];
@@ -98,7 +101,7 @@ let
       export BLOOD_PKG_OFFICIAL_REPO="file://$TMPDIR/official"
       cp -R "$src/." "$TMPDIR/build"
       chmod -R u+w "$TMPDIR/build"
-      cd "$TMPDIR/build/apps/host-blood"
+      cd "$TMPDIR/build"
       blood pkg fetch
       blood load --stage-only .
       blood build host_blood --emit cdylib --emit-header iroh_abi.h -o libhost_blood.so

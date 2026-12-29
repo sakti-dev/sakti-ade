@@ -1,0 +1,75 @@
+namespace workspace_layer
+
+test "layer store records stack, supports undo, redo children, and fork" {
+    provide { std.sys.Clock.Live } {
+        provide { sql.sqlite.Memory } {
+            migrate_schema()?
+            insert_base(WorkspaceBase {
+                id: "r1-g1",
+                repo_path: "/repos/sakti",
+                base_path: "/home/u/.sk/bases/r1/g1",
+                git_commit: "abc123",
+                created_at: 100i64,
+            })?
+            let s1 = create_session("s1", "r1-g1", 101i64)?
+            assert s1.active_head is .None
+            assert s1.next_seq == 0i64
+
+            let seq0 = allocate_seq("s1")?
+            let seq1 = allocate_seq("s1")?
+            assert seq0 == 0i64
+            assert seq1 == 1i64
+
+            record_layer(Layer {
+                id: "l1",
+                session_id: "s1",
+                parent_id: .None,
+                turn_id: "t1",
+                tool_call_id: .Some("c1"),
+                tool_name: "bash",
+                seq: seq0,
+                upper_path: "/home/u/.sk/ov/s1/0/u",
+                file_count: 1i64,
+                bytes_used: 42i64,
+                created_at: 102i64,
+            })?
+            record_layer(Layer {
+                id: "l2",
+                session_id: "s1",
+                parent_id: .Some("l1"),
+                turn_id: "t1",
+                tool_call_id: .Some("c2"),
+                tool_name: "edit_file",
+                seq: seq1,
+                upper_path: "/home/u/.sk/ov/s1/1/u",
+                file_count: 1i64,
+                bytes_used: 12i64,
+                created_at: 103i64,
+            })?
+
+            let stack = resolve_stack("s1")?
+            assert stack == ["/home/u/.sk/ov/s1/1/u", "/home/u/.sk/ov/s1/0/u", "/home/u/.sk/bases/r1/g1"]
+
+            let rewound = undo_tool_call("s1", "c2")?
+            assert rewound == .Some("l1")
+            let children = list_children("s1", .Some("l1"))?
+            assert children.len() == 1u64
+            assert children[0].id == "l2"
+
+            // Redo back to l2, then undo entire turn t1.
+            rewind_to("s1", .Some("l2"))?
+            let after_turn_undo = undo_turn("s1", "t1")?
+            assert after_turn_undo is .None
+            assert resolve_stack("s1")? == ["/home/u/.sk/bases/r1/g1"]
+
+            // Fork a sibling session from l1.
+            let s2 = fork_session("s2", "s1", .Some("l1"), 200i64)?
+            assert s2.base_id == "r1-g1"
+            assert resolve_stack("s2")? == ["/home/u/.sk/ov/s1/0/u", "/home/u/.sk/bases/r1/g1"]
+
+            // Registered upper paths reflect only s1's layers.
+            let uppers = registered_upper_paths("s1")?
+            assert uppers == ["/home/u/.sk/ov/s1/0/u", "/home/u/.sk/ov/s1/1/u"]
+        }
+    }
+}

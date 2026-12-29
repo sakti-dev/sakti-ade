@@ -1,0 +1,138 @@
+namespace workspace_layer
+
+priv fn sh_ok(script: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn make_ext4_scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+    let root = std.path.join(home, ".sk-wl-test-${label}-${std.perf.now_ns()}")
+    std.sys.Fs.make_dir_all(root.clone())?
+    root
+}
+
+test "is_persistent_fstype accepts disk filesystems and rejects tmpfs" {
+    assert is_persistent_fstype("ext2/ext3")
+    assert is_persistent_fstype("ext4\n")
+    assert is_persistent_fstype("btrfs")
+    assert is_persistent_fstype("xfs")
+    assert is_persistent_fstype("apfs")
+    assert !is_persistent_fstype("tmpfs")
+    assert !is_persistent_fstype("ramfs")
+}
+
+test "live bwrap overlay supports empty pruning, undo, redo, fork, diff, and base gc" {
+    provide { std.sys.Host } {
+        let scratch = make_ext4_scratch("live")?
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let fstype = probe_fstype(scratch.clone())?
+        assert is_persistent_fstype(fstype)
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        sh_ok("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo hello > a.txt && mkdir -p dir && echo inside > dir/f.txt && git add . && git commit -qm init")?
+
+        let cfg = RunnerConfig { unshare_net: true }
+        provide { sql.sqlite.Memory, BwrapRunner(cfg) } {
+            migrate_schema()?
+            let base = create_base(store.clone(), "r1", 1u64, repo.clone(), "HEAD", 1i64)?
+            assert base.id == "r1-g1"
+            let _ = create_base(store.clone(), "r1", 2u64, repo.clone(), "HEAD", 2i64)?
+
+            let _ = create_session("s1", "r1-g1", 3i64)?
+
+            // Read-only command inside exec_rw prunes empty upper and records no layer.
+            let noop = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l0",
+                "t0",
+                .Some("c0"),
+                "bash",
+                "cat a.txt",
+                4i64,
+            )?
+            assert noop is .None
+            assert get_session("s1")?.active_head is .None
+
+            // Turn t1: delete a.txt, create b.txt, write ignored target/junk.
+            let l1 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l1",
+                "t1",
+                .Some("c1"),
+                "bash",
+                "rm a.txt && echo v1 > b.txt && mkdir -p target && echo cache > target/junk",
+                5i64,
+            )?
+            assert l1 is .Some(_)
+
+            // Turn t2: overwrite b.txt, recreate a.txt, rename lowerdir directory (EXDEV).
+            let l2 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l2",
+                "t2",
+                .Some("c2"),
+                "bash",
+                "echo v2 > b.txt && echo back > a.txt && mv dir dir_moved",
+                6i64,
+            )?
+            assert l2 is .Some(_)
+
+            let s1_t2 = resolve_stack("s1")?
+            let check_t2 = OverlayRunner.exec_ro(s1_t2.view_of(), "echo \"a=$(cat a.txt) b=$(cat b.txt) d=$(cat dir_moved/f.txt)\"")?
+            assert check_t2.stdout.trim() == "a=back b=v2 d=inside"
+
+            // Export patch sees tracked diff + untracked b.txt/dir_moved, excludes target/junk.
+            let patch = export_patch("s1", .None)?
+            assert patch.diff_binary.contains("back")
+            assert patch.untracked_paths.contains("b.txt")
+            assert !patch.untracked_paths.contains("target/junk")
+
+            // Undo turn t2: b.txt back to v1, a.txt gone, original dir restored.
+            let rewound = undo_turn("s1", "t2")?
+            assert rewound == .Some("l1")
+            let s1_t1 = resolve_stack("s1")?
+            let check_t1 = OverlayRunner.exec_ro(s1_t1.view_of(), "test ! -e a.txt && test -d dir && cat b.txt")?
+            assert check_t1.stdout.trim() == "v1"
+
+            // Redo back to l2.
+            rewind_to("s1", .Some("l2"))?
+            let status_t2 = session_status("s1", .None)?
+            assert status_t2.contains("a.txt")
+
+            // Fork s2 from l1 and edit independently without affecting s1.
+            let _ = fork_session("s2", "s1", .Some("l1"), 7i64)?
+            let l2b = run_tracked_rw(
+                store.clone(),
+                "s2",
+                "l2b",
+                "t2b",
+                .Some("c2b"),
+                "bash",
+                "echo fork > b.txt",
+                8i64,
+            )?
+            assert l2b is .Some(_)
+
+            let s2_check = OverlayRunner.exec_ro(resolve_stack("s2")?.view_of(), "cat b.txt")?
+            assert s2_check.stdout.trim() == "fork"
+            let s1_still_v2 = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "cat b.txt")?
+            assert s1_still_v2.stdout.trim() == "v2"
+
+            // GC removes unreferenced r1-g2 while preserving active r1-g1.
+            let active = active_base_ids()?
+            assert active == ["r1-g1"]
+            let removed_bases = gc_unreferenced_bases(store, "r1", active.view_of())?
+            assert removed_bases == ["g2"]
+            delete_base("r1-g2")?
+        }
+    }
+}

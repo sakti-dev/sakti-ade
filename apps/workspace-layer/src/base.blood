@@ -1,0 +1,166 @@
+namespace workspace_layer
+
+// FrozenBase directory layout, persistent-filesystem probing, base creation,
+// and unreferenced generation cleanup.
+
+@derive(Eq, Show)
+pub struct LayerPaths {
+    pub seq_dir: str,
+    pub upper_dir: str,
+    pub work_dir: str,
+}
+
+/// Canonical base directory `<store_root>/bases/<repo_id>/g<generation>`.
+pub fn base_dir(store_root: str, repo_id: str, generation: u64) -> str {
+    let bases = std.path.join(store_root, "bases")
+    let repo = std.path.join(bases, repo_id)
+    std.path.join(repo, "g${generation}")
+}
+
+/// Canonical session overlay root `<store_root>/ov/<session_id>`.
+pub fn session_ov_dir(store_root: str, session_id: str) -> str {
+    let ov = std.path.join(store_root, "ov")
+    std.path.join(ov, session_id)
+}
+
+/// Canonical scratch directory layout for one sequence number.
+pub fn layer_paths(store_root: str, session_id: str, seq: i64) -> LayerPaths {
+    let sess = session_ov_dir(store_root, session_id)
+    let seq_dir = std.path.join(sess, "${seq}")
+    LayerPaths {
+        seq_dir: seq_dir.clone(),
+        upper_dir: std.path.join(seq_dir.clone(), "u"),
+        work_dir: std.path.join(seq_dir, "w"),
+    }
+}
+
+/// True when `stat -f -c %T` reports a disk-backed filesystem suitable for
+/// overlay upperdirs (`ext4` reports `"ext2/ext3"` under coreutils).
+pub fn is_persistent_fstype(fstype: str) -> bool {
+    match fstype.trim() {
+        "ext2/ext3" => true,
+        "ext4" => true,
+        "xfs" => true,
+        "btrfs" => true,
+        "f2fs" => true,
+        "apfs" => true,
+        "hfs" => true,
+        _ => false,
+    }
+}
+
+/// Probe the filesystem type backing `path` via `stat -f -c %T`.
+pub fn probe_fstype(path: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command("stat")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "%T")
+    std.sys.arg(mut cmd, path)
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail .Io { detail: "stat fstype failed: ${output.stderr}" },
+        std.sys.IoError { .. } => fail .Io { detail: "stat invocation failed" },
+    }
+    output.stdout.trim()
+}
+
+/// Ensure `path` is not on `tmpfs` or another non-persistent filesystem.
+pub fn require_persistent_fs(path: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let fstype = probe_fstype(path)?
+    if !is_persistent_fstype(fstype.clone()) {
+        fail .InvalidPath { reason: "workspace layer store must be on a persistent disk filesystem, got '${fstype}'" }
+    }
+}
+
+/// Snapshot `source_repo_path` into a new frozen base generation and persist it
+/// in `workspace_bases`. Fails if the target generation directory already exists.
+pub fn create_base(
+    store_root: str,
+    repo_id: str,
+    generation: u64,
+    source_repo_path: str,
+    git_commit: str,
+    created_at: i64,
+) -> WorkspaceBase needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    std.sys.Fs.make_dir_all(store_root.clone()) catch { _ => fail .Io { detail: "make store_root failed" } }
+    require_persistent_fs(store_root.clone())?
+
+    let target = base_dir(store_root.clone(), repo_id.clone(), generation)
+    validate_overlay_path(target.clone())?
+    if std.sys.Fs.exists(target.clone()) catch { _ => fail .Io { detail: "exists base_dir failed" } } {
+        fail .InvalidPath { reason: "frozen base generation already exists: ${target}" }
+    }
+
+    let parent = std.path.parent(target.clone()) catch { _ => fail .InvalidPath { reason: "invalid base_dir parent" } }
+    std.sys.Fs.make_dir_all(parent.clone()) catch { _ => fail .Io { detail: "make repo base parent failed" } }
+
+    let staging = "${target}.tmp"
+    if std.sys.Fs.exists(staging.clone()) catch { _ => fail .Io { detail: "exists staging base failed" } } {
+        remove_overlay_dir(staging.clone())?
+    }
+    std.sys.Fs.make_dir_all(staging.clone()) catch { _ => fail .Io { detail: "make staging base failed" } }
+
+    let cp_cmd = std.sys.command("cp")
+    std.sys.arg(mut cp_cmd, "-a")
+    std.sys.arg(mut cp_cmd, "${source_repo_path}/.")
+    std.sys.arg(mut cp_cmd, staging.clone())
+    let _ = std.sys.Process.run(cp_cmd) catch {
+        std.sys.Nonzero { output } => {
+            remove_overlay_dir(staging) catch { _ => () }
+            fail .Io { detail: "copy frozen base failed: ${output.stderr}" }
+        },
+        std.sys.IoError { .. } => {
+            remove_overlay_dir(staging) catch { _ => () }
+            fail .Io { detail: "cp invocation failed" }
+        },
+    }
+
+    std.sys.Fs.rename(staging, target.clone()) catch { _ => fail .Io { detail: "rename staging base failed" } }
+
+    let base_id = "${repo_id}-g${generation}"
+    let base = WorkspaceBase {
+        id: base_id.clone(),
+        repo_path: source_repo_path.clone(),
+        base_path: target.clone(),
+        git_commit: git_commit.clone(),
+        created_at: created_at,
+    }
+    insert_base(WorkspaceBase {
+        id: base_id,
+        repo_path: source_repo_path.clone(),
+        base_path: target,
+        git_commit: git_commit.clone(),
+        created_at: created_at,
+    })?
+    base
+}
+
+/// Remove old `g<N>` directories under `<store_root>/bases/<repo_id>` whose
+/// `<repo_id>-g<N>` ID is not in `active_ids`. Returns removed generation names.
+pub fn gc_unreferenced_bases(
+    store_root: str,
+    repo_id: str,
+    active_ids: [str],
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let removed: Vec<str> = []
+    let repo_bases = std.path.join(std.path.join(store_root, "bases"), repo_id.clone())
+    if !(std.sys.Fs.exists(repo_bases.clone()) catch { _ => fail .Io { detail: "exists repo bases failed" } }) {
+        return removed
+    }
+    let keep: Set<str> = Set.new()
+    for i in 0..active_ids.len() {
+        let _ = keep.insert(active_ids[i].clone())
+    }
+    let entries = std.sys.Fs.list(repo_bases.clone()) catch { _ => fail .Io { detail: "list repo bases failed" } }
+    for entry in entries {
+        if !entry.name.starts_with("g") {
+            continue
+        }
+        let gen_id = "${repo_id}-${entry.name}"
+        if !keep.contains(gen_id) {
+            let gen_path = std.path.join(repo_bases.clone(), entry.name.clone())
+            remove_overlay_dir(gen_path)?
+            removed.push(entry.name.clone())
+        }
+    }
+    removed
+}

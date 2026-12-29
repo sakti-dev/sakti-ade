@@ -1,0 +1,239 @@
+namespace workspace_layer
+
+// V1 bwrap stacked-overlay runner, mount-argument validation, empty-upper
+// pruning, and crash-recovery orphan cleanup.
+
+pub service OverlayRunner {
+    fn exec_ro(layers: [str], command: str) -> RunResult fails { Error }
+    fn exec_rw(layers: [str], seq_dir: str, upper_dir: str, work_dir: str, command: str) -> RunResult fails { Error }
+}
+
+/// Reject empty paths and overlay mount-option delimiters (`:` and `,`).
+pub fn validate_overlay_path(path: str) fails { Error } {
+    if path.is_empty() {
+        fail .InvalidPath { reason: "overlay path must not be empty" }
+    }
+    if path.contains(":") {
+        fail .InvalidPath { reason: "overlay path must not contain ':'" }
+    }
+    if path.contains(",") {
+        fail .InvalidPath { reason: "overlay path must not contain ','" }
+    }
+}
+
+priv fn validate_layers(config: RunnerConfig, layers: [str]) fails { Error } {
+    if layers.is_empty() {
+        fail .InvalidPath { reason: "overlay stack must include at least a base directory" }
+    }
+    if layers.len() > config.max_stack {
+        fail .StackTooDeep { depth: layers.len(), max_depth: config.max_stack }
+    }
+    let option_bytes: u64 = 0u64
+    for i in 0..layers.len() {
+        validate_overlay_path(layers[i])?
+        option_bytes += layers[i].len() + 1u64
+    }
+    if option_bytes > config.max_arg_bytes {
+        fail .MountOptionsTooLarge { bytes: option_bytes, max_bytes: config.max_arg_bytes }
+    }
+}
+
+priv fn push_common_args(config: RunnerConfig, mut args: Vec<str>) {
+    // Use bwrap's writable tmpfs root so `--dir /workspace` succeeds even when
+    // `/workspace` does not exist on the host root filesystem.
+    args.push("--ro-bind")
+    args.push("/usr")
+    args.push("/usr")
+    args.push("--ro-bind-try")
+    args.push("/etc")
+    args.push("/etc")
+    args.push("--ro-bind-try")
+    args.push("/nix")
+    args.push("/nix")
+    args.push("--ro-bind-try")
+    args.push("/lib")
+    args.push("/lib")
+    args.push("--ro-bind-try")
+    args.push("/lib64")
+    args.push("/lib64")
+    args.push("--ro-bind-try")
+    args.push("/bin")
+    args.push("/bin")
+    args.push("--ro-bind-try")
+    args.push("/sbin")
+    args.push("/sbin")
+    args.push("--dev")
+    args.push("/dev")
+    args.push("--proc")
+    args.push("/proc")
+    args.push("--tmpfs")
+    args.push("/tmp")
+    args.push("--dir")
+    args.push(config.mount_path.clone())
+    args.push("--unshare-pid")
+    if config.unshare_net {
+        args.push("--unshare-net")
+    }
+    args.push("--die-with-parent")
+}
+
+// `bwrap` prepends each `--overlay-src` to `lowerdir`, whereas `resolve_stack`
+// returns `[newest_upper, ..., oldest_upper, base_path]` in mount(2) order.
+// Emit them in reverse so the newest upper sits on top.
+priv fn push_overlay_srcs(layers: [str], mut args: Vec<str>) {
+    let n = layers.len()
+    for i in 0..n {
+        let idx = n - 1u64 - i
+        args.push("--overlay-src")
+        args.push(layers[idx].clone())
+    }
+}
+
+/// Build `bwrap` arguments for a read-only overlay mount (reads, diffs, exports).
+pub fn bwrap_ro_args(config: RunnerConfig, layers: [str], command: str) -> Vec<str> fails { Error } {
+    validate_layers(config, layers)?
+    let args: Vec<str> = []
+    push_common_args(config, mut args)
+    push_overlay_srcs(layers, mut args)
+    args.push("--ro-overlay")
+    args.push(config.mount_path.clone())
+    args.push("--chdir")
+    args.push(config.mount_path.clone())
+    args.push("--")
+    args.push(config.shell_bin.clone())
+    args.push("-lc")
+    args.push(command.clone())
+    args
+}
+
+/// Build `bwrap` arguments for a read-write overlay mount over `layers` into `upper_dir`.
+pub fn bwrap_rw_args(
+    config: RunnerConfig,
+    layers: [str],
+    upper_dir: str,
+    work_dir: str,
+    command: str,
+) -> Vec<str> fails { Error } {
+    validate_layers(config, layers)?
+    validate_overlay_path(upper_dir)?
+    validate_overlay_path(work_dir)?
+    let args: Vec<str> = []
+    push_common_args(config, mut args)
+    push_overlay_srcs(layers, mut args)
+    args.push("--overlay")
+    args.push(upper_dir.clone())
+    args.push(work_dir.clone())
+    args.push(config.mount_path.clone())
+    args.push("--chdir")
+    args.push(config.mount_path.clone())
+    args.push("--")
+    args.push(config.shell_bin.clone())
+    args.push("-lc")
+    args.push(command.clone())
+    args
+}
+
+/// Kernel overlayfs creates `work_dir/work` with mode `0000`, so restore owner
+/// permissions before deleting a workdir or orphan scratch tree.
+pub fn remove_overlay_dir(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    if !(std.sys.Fs.exists(path.clone()) catch { _ => fail .Io { detail: "exists overlay dir failed" } }) {
+        return
+    }
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "-R")
+    std.sys.arg(mut chmod_cmd, "u+rwx")
+    std.sys.arg(mut chmod_cmd, path.clone())
+    let _ = std.sys.Process.run(chmod_cmd) catch { _ => fail .Io { detail: "chmod overlay dir failed" } }
+    std.sys.Fs.remove_tree(path) catch { _ => fail .Io { detail: "remove overlay dir failed" } }
+}
+
+/// Remove `work_dir`, then remove `seq_dir` and return `true` when `upper_dir` is empty.
+pub fn prune_empty_upper(
+    seq_dir: str,
+    upper_dir: str,
+    work_dir: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    remove_overlay_dir(work_dir)?
+    let entries = std.sys.Fs.list(upper_dir) catch { _ => fail .Io { detail: "list upper_dir failed" } }
+    if entries.is_empty() {
+        remove_overlay_dir(seq_dir)?
+        return true
+    }
+    false
+}
+
+/// Remove unregistered scratch subdirectories inside `session_ov_dir` after a crash.
+/// Returns the names of removed directories.
+pub fn cleanup_orphan_layers(
+    session_ov_dir: str,
+    registered_uppers: [str],
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let removed: Vec<str> = []
+    if !(std.sys.Fs.exists(session_ov_dir.clone()) catch { _ => fail .Io { detail: "exists session_ov_dir failed" } }) {
+        return removed
+    }
+    let kept: Set<str> = Set.new()
+    for i in 0..registered_uppers.len() {
+        let _ = kept.insert(registered_uppers[i].clone())
+    }
+    let entries = std.sys.Fs.list(session_ov_dir.clone()) catch { _ => fail .Io { detail: "list session_ov_dir failed" } }
+    for entry in entries {
+        if entry.name == "mnt" {
+            continue
+        }
+        let seq_path = std.path.join(session_ov_dir.clone(), entry.name.clone())
+        let upper_path = std.path.join(seq_path.clone(), "u")
+        if !kept.contains(upper_path) {
+            remove_overlay_dir(seq_path)?
+            removed.push(entry.name.clone())
+        }
+    }
+    removed
+}
+
+priv fn run_bwrap(config: RunnerConfig, args: Vec<str>) -> RunResult needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command(config.bwrap_bin.clone())
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if config.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ns)
+    }
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "bwrap invocation failed" },
+    }
+    RunResult {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        elapsed_ms: output.elapsed_ms,
+        upper_pruned: false,
+    }
+}
+
+pub layer BwrapRunner(config: RunnerConfig): OverlayRunner needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn exec_ro(layers: [str], command: str) -> RunResult fails { Error } {
+        let args = bwrap_ro_args(config, layers, command)?
+        run_bwrap(config, args)?
+    }
+
+    fn exec_rw(layers: [str], seq_dir: str, upper_dir: str, work_dir: str, command: str) -> RunResult fails { Error } {
+        std.sys.Fs.make_dir_all(upper_dir.clone()) catch { _ => fail .Io { detail: "make upper_dir failed" } }
+        std.sys.Fs.make_dir_all(work_dir.clone()) catch { _ => fail .Io { detail: "make work_dir failed" } }
+        let args = bwrap_rw_args(config, layers, upper_dir.clone(), work_dir.clone(), command)?
+        let res = run_bwrap(config, args)?
+        let pruned = prune_empty_upper(seq_dir, upper_dir, work_dir)?
+        RunResult {
+            stdout: res.stdout,
+            stderr: res.stderr,
+            elapsed_ms: res.elapsed_ms,
+            upper_pruned: pruned,
+        }
+    }
+}
