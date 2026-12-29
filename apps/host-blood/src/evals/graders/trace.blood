@@ -1,0 +1,309 @@
+namespace host_blood.evals.graders
+
+priv fn span_is_root(role: host_blood.agents.runtime.SpanRole) -> bool {
+    role is .Root
+}
+
+priv fn span_is_worker_role(role: host_blood.agents.runtime.SpanRole, target: str) -> bool {
+    match role {
+        .Worker { role: r } => r == target,
+        .Root => false,
+    }
+}
+
+priv fn pass_grade(name: str, reason: str, seqs: Vec<u64>) -> host_blood.evals.Grade {
+    host_blood.evals.Grade {
+        grader_name: name.clone(),
+        tier: .Trace,
+        is_gate: true,
+        score: host_blood.evals.UnitScore.pass(),
+        verdict: .Pass,
+        reason: reason.clone(),
+        evidence_seqs: seqs.clone(),
+    }
+}
+
+priv fn fail_grade(name: str, reason: str, seqs: Vec<u64>) -> host_blood.evals.Grade {
+    host_blood.evals.Grade {
+        grader_name: name.clone(),
+        tier: .Trace,
+        is_gate: true,
+        score: host_blood.evals.UnitScore.fail(),
+        verdict: .Fail,
+        reason: reason.clone(),
+        evidence_seqs: seqs.clone(),
+    }
+}
+
+/// Evaluates one deterministic Tier 1 trace gate with exact `evidence_seqs`.
+pub fn eval_trace_gate(
+    gate: host_blood.evals.Gate,
+    ctx: host_blood.evals.GradeCtx,
+) -> Option<host_blood.evals.Grade> {
+    let events = ctx.trace.events.clone()
+    match gate {
+        .ReadSkill { skill } => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .SkillEvent { seq, action, skill_name, .. } => {
+                        if action == .Read && skill_name == skill {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if !seqs.is_empty() {
+                .Some(pass_grade("read_skill:${skill}", "skill was read", seqs))
+            } else {
+                .Some(fail_grade("read_skill:${skill}", "skill was never read", []))
+            }
+        },
+        .NoSkill { skill } => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .SkillEvent { seq, action, skill_name, .. } => {
+                        if action == .Read && skill_name == skill {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if seqs.is_empty() {
+                .Some(pass_grade("no_skill:${skill}", "skill was not read", []))
+            } else {
+                .Some(fail_grade("no_skill:${skill}", "forbidden skill was read", seqs))
+            }
+        },
+        .RootReadBefore { skill, tool } => {
+            let skill_seq: Option<u64> = .None
+            let tool_seq: Option<u64> = .None
+            for ev in events.view_of() {
+                match ev {
+                    .SkillEvent { seq, role, action, skill_name, .. } => {
+                        if span_is_root(role.clone()) && action == .Read && skill_name == skill && skill_seq is .None {
+                            skill_seq = .Some(seq)
+                        }
+                    },
+                    .ToolCallEvent { seq, role, tool_name, .. } => {
+                        if span_is_root(role.clone()) && tool_name == tool && tool_seq is .None {
+                            tool_seq = .Some(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            match (skill_seq, tool_seq) {
+                (.Some(s), .Some(t)) => {
+                    if s < t {
+                        .Some(pass_grade("root_read_before:${skill}:${tool}", "skill read before tool call", [s, t]))
+                    } else {
+                        .Some(fail_grade("root_read_before:${skill}:${tool}", "tool called before reading skill", [t, s]))
+                    }
+                },
+                (.None, .Some(t)) => .Some(fail_grade("root_read_before:${skill}:${tool}", "skill never read before tool", [t])),
+                (.Some(s), .None) => .Some(pass_grade("root_read_before:${skill}:${tool}", "skill read; tool not called", [s])),
+                (.None, .None) => .Some(fail_grade("root_read_before:${skill}:${tool}", "neither skill nor tool observed", [])),
+            }
+        },
+        .RootNoSkill { skill } => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .SkillEvent { seq, role, action, skill_name, .. } => {
+                        if span_is_root(role.clone()) && action == .Read && skill_name == skill {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if seqs.is_empty() {
+                .Some(pass_grade("root_no_skill:${skill}", "root did not read skill", []))
+            } else {
+                .Some(fail_grade("root_no_skill:${skill}", "root read forbidden skill", seqs))
+            }
+        },
+        .WorkerReadSkill { role, skill } => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .SkillEvent { seq, role: ev_role, action, skill_name, .. } => {
+                        if span_is_worker_role(ev_role.clone(), role.clone()) && action == .Read && skill_name == skill {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if !seqs.is_empty() {
+                .Some(pass_grade("worker_read_skill:${role}:${skill}", "worker read skill", seqs))
+            } else {
+                .Some(fail_grade("worker_read_skill:${role}:${skill}", "matching worker never read skill", []))
+            }
+        },
+        .CalledTool { name } => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .ToolCallEvent { seq, tool_name, .. } => {
+                        if tool_name == name {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if !seqs.is_empty() {
+                .Some(pass_grade("called_tool:${name}", "tool was called", seqs))
+            } else {
+                .Some(fail_grade("called_tool:${name}", "expected tool was never called", []))
+            }
+        },
+        .NoTool { name } => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .ToolCallEvent { seq, tool_name, .. } => {
+                        if tool_name == name {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if seqs.is_empty() {
+                .Some(pass_grade("no_tool:${name}", "tool was not called", []))
+            } else {
+                .Some(fail_grade("no_tool:${name}", "forbidden tool was called", seqs))
+            }
+        },
+        .NoBlockedTools => {
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .ToolCallEvent { seq, status, .. } => {
+                        if status is .Blocked { .. } {
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if seqs.is_empty() {
+                .Some(pass_grade("no_blocked_tools", "zero blocked tool calls", []))
+            } else {
+                .Some(fail_grade("no_blocked_tools", "blocked tool call observed", seqs))
+            }
+        },
+        .NoRetryLoops { max_repeats } => {
+            let counts: Map<str, u64> = Map.new()
+            let seqs: Vec<u64> = []
+            let worst: u64 = 0u64
+            for ev in events.view_of() {
+                match ev {
+                    .ToolCallEvent { seq, tool_name, args_json, .. } => {
+                        let key = "${tool_name}\t${args_json}"
+                        let next = counts.lookup(key.clone()).unwrap_or(0u64) + 1u64
+                        counts.insert(key, next)
+                        if next > max_repeats {
+                            seqs.push(seq)
+                        }
+                        if next > worst {
+                            worst = next
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if seqs.is_empty() {
+                .Some(pass_grade("no_retry_loops", "max repeated call=${worst}", []))
+            } else {
+                .Some(fail_grade("no_retry_loops", "repeated identical call ${worst}x (limit ${max_repeats})", seqs))
+            }
+        },
+        .MaxToolCalls { limit } => {
+            let count: u64 = 0u64
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .ToolCallEvent { seq, .. } => {
+                        count += 1u64
+                        if count > limit { seqs.push(seq) }
+                    },
+                    _ => (),
+                }
+            }
+            if count <= limit {
+                .Some(pass_grade("max_tool_calls", "${count}/${limit} tool calls", []))
+            } else {
+                .Some(fail_grade("max_tool_calls", "${count} tool calls exceeded limit ${limit}", seqs))
+            }
+        },
+        .Subagents { min, max } => {
+            let spans: Vec<str> = []
+            let seqs: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .InvokeAgent { seq, span_id, role, .. } => {
+                        if !span_is_root(role.clone()) && !spans.contains(span_id.clone()) {
+                            spans.push(span_id.clone())
+                            seqs.push(seq)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let total = spans.len()
+            if total >= min && total <= max {
+                .Some(pass_grade("subagents", "${total} subagent(s) in [${min}, ${max}]", seqs))
+            } else {
+                .Some(fail_grade("subagents", "${total} subagent(s) outside [${min}, ${max}]", seqs))
+            }
+        },
+        .NoOrphanSubagents => {
+            let seen_spans: Vec<str> = ["root"]
+            let orphans: Vec<u64> = []
+            for ev in events.view_of() {
+                match ev {
+                    .InvokeAgent { seq, span_id, parent_span_id, .. } => {
+                        if parent_span_id is .Some(parent) {
+                            if !seen_spans.contains(parent.clone()) {
+                                orphans.push(seq)
+                            }
+                        }
+                        if !seen_spans.contains(span_id.clone()) {
+                            seen_spans.push(span_id.clone())
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if orphans.is_empty() {
+                .Some(pass_grade("no_orphan_subagents", "all child spans have valid parents", []))
+            } else {
+                .Some(fail_grade("no_orphan_subagents", "orphan child span detected", orphans))
+            }
+        },
+        .WallTimeSec { limit_sec } => {
+            let limit_ms = limit_sec * 1_000u64
+            if ctx.trace.duration_ms <= limit_ms {
+                .Some(pass_grade("wall_time_sec", "${ctx.trace.duration_ms}ms <= ${limit_ms}ms", []))
+            } else {
+                .Some(fail_grade("wall_time_sec", "${ctx.trace.duration_ms}ms > ${limit_ms}ms", []))
+            }
+        },
+        .CompletedCleanly => {
+            if ctx.trace.termination is .Completed {
+                .Some(pass_grade("completed_cleanly", "run completed normally", []))
+            } else {
+                let lbl = host_blood.agents.runtime.termination_label(ctx.trace.termination.clone())
+                .Some(fail_grade("completed_cleanly", "terminated as ${lbl}", []))
+            }
+        },
+        _ => .None,
+    }
+}

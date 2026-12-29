@@ -1,0 +1,434 @@
+namespace host_blood.evals
+
+pub const EVAL_SCHEMA_VERSION: i64 = 1i64
+pub const TRACE_CODEC_ZSTD: str = "zstd"
+pub const MAX_TRACE_DECOMPRESS_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv const EVAL_SCHEMA_DDL: str = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    version INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    tag TEXT UNIQUE,
+    suite_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    source_run_id TEXT REFERENCES runs(run_id),
+    git_sha TEXT NOT NULL,
+    git_dirty INTEGER NOT NULL,
+    skill_bundle_hash TEXT NOT NULL,
+    policy_hash TEXT NOT NULL,
+    tool_catalog_hash TEXT NOT NULL,
+    judge_provider TEXT,
+    judge_model TEXT,
+    judge_thinking TEXT,
+    trials_k INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trials (
+    trial_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    target_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    trial_index INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    thinking TEXT,
+    termination TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    has_usage INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cached_tokens INTEGER NOT NULL,
+    cost_usd REAL NOT NULL,
+    trace_schema_version INTEGER NOT NULL,
+    trace_codec TEXT NOT NULL,
+    trace_blob BLOB NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (run_id, target_id, case_id, trial_index)
+);
+CREATE INDEX IF NOT EXISTS idx_trials_run_id ON trials(run_id);
+CREATE TABLE IF NOT EXISTS grades (
+    grade_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id),
+    trial_id TEXT NOT NULL REFERENCES trials(trial_id),
+    grader_name TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    is_gate INTEGER NOT NULL,
+    score REAL NOT NULL,
+    verdict TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    evidence_seqs_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grades_run_trial ON grades(run_id, trial_id);
+"""
+
+@derive(sql.Row)
+priv struct RunRow {
+    pub run_id: str,
+    pub tag: Option<str>,
+    pub suite_id: str,
+    pub mode: str,
+    pub source_run_id: Option<str>,
+    pub git_sha: str,
+    pub git_dirty: i64,
+    pub skill_bundle_hash: str,
+    pub policy_hash: str,
+    pub tool_catalog_hash: str,
+    pub judge_provider: Option<str>,
+    pub judge_model: Option<str>,
+    pub judge_thinking: Option<str>,
+    pub trials_k: i64,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct TrialRow {
+    pub trial_id: str,
+    pub run_id: str,
+    pub target_id: str,
+    pub case_id: str,
+    pub trial_index: i64,
+    pub provider: str,
+    pub model: str,
+    pub thinking: Option<str>,
+    pub termination: str,
+    pub duration_ms: i64,
+    pub has_usage: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub cost_usd: f64,
+    pub trace_schema_version: i64,
+    pub trace_codec: str,
+    pub trace_blob: Vec<u8>,
+    pub created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct GradeRow {
+    pub run_id: str,
+    pub trial_id: str,
+    pub grader_name: str,
+    pub tier: str,
+    pub is_gate: i64,
+    pub score: f64,
+    pub verdict: str,
+    pub reason: str,
+    pub evidence_seqs_json: str,
+}
+
+pub fn init_eval_db(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { EvalError } {
+    try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.exec_script(EVAL_SCHEMA_DDL)?
+            let ver = EVAL_SCHEMA_VERSION
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO schema_meta(version) VALUES (?)",
+                [sql.int(ver)],
+            )?
+            ()
+        }
+    } catch {
+        _ => fail .StoreError { message: "failed to initialize eval db" },
+    }
+}
+
+pub fn compress_trace(trace: host_blood.agents.runtime.EvalTrace) -> Vec<u8> {
+    let json = std.json.encode(trace)
+    std.compress.zstd.compress(std.bytes.of_str(json).view_of())
+}
+
+pub fn decompress_trace(codec: str, blob: Vec<u8>) -> host_blood.agents.runtime.EvalTrace fails { EvalError } {
+    if codec != TRACE_CODEC_ZSTD {
+        fail .CompressionError { message: "unsupported trace codec: ${codec}" }
+    }
+    let raw = std.compress.zstd.decompress(blob.view_of(), MAX_TRACE_DECOMPRESS_BYTES) catch {
+        _ => fail .CompressionError { message: "zstd decompress failed" },
+    }
+    let text = std.text.from_utf8(raw) catch {
+        _ => fail .CorruptTrace { message: "trace bytes are not valid utf-8" },
+    }
+    std.json.decode<host_blood.agents.runtime.EvalTrace>(text) catch {
+        _ => fail .CorruptTrace { message: "trace json decode failed" },
+    }
+}
+
+priv fn row_to_run_meta(row: RunRow) -> RunMeta {
+    let mode: EvalMode = if row.mode == "replay" { .Replay } else { .Live }
+    RunMeta {
+        run_id: row.run_id.clone(),
+        tag: row.tag.clone(),
+        suite_id: row.suite_id.clone(),
+        mode: mode,
+        source_run_id: row.source_run_id.clone(),
+        git_sha: row.git_sha.clone(),
+        git_dirty: row.git_dirty != 0i64,
+        skill_bundle_hash: row.skill_bundle_hash.clone(),
+        policy_hash: row.policy_hash.clone(),
+        tool_catalog_hash: row.tool_catalog_hash.clone(),
+        judge_provider: row.judge_provider.clone(),
+        judge_model: row.judge_model.clone(),
+        judge_thinking: row.judge_thinking.clone(),
+        trials_k: if row.trials_k > 0i64 { row.trials_k.to_u64() } else { 0u64 },
+        created_at_ms: if row.created_at_ms > 0i64 { row.created_at_ms.to_u64() } else { 0u64 },
+    }
+}
+
+priv fn row_to_trial(row: TrialRow) -> TrialRecord fails { EvalError } {
+    let trace = decompress_trace(row.trace_codec.clone(), row.trace_blob.clone())?
+    TrialRecord {
+        trial_id: row.trial_id.clone(),
+        run_id: row.run_id.clone(),
+        target_id: row.target_id.clone(),
+        case_id: row.case_id.clone(),
+        trial_index: if row.trial_index > 0i64 { row.trial_index.to_u64() } else { 0u64 },
+        provider: row.provider.clone(),
+        model: row.model.clone(),
+        thinking: row.thinking.clone(),
+        termination: row.termination.clone(),
+        duration_ms: if row.duration_ms > 0i64 { row.duration_ms.to_u64() } else { 0u64 },
+        has_usage: row.has_usage != 0i64,
+        input_tokens: if row.input_tokens > 0i64 { row.input_tokens.to_u64() } else { 0u64 },
+        output_tokens: if row.output_tokens > 0i64 { row.output_tokens.to_u64() } else { 0u64 },
+        cached_tokens: if row.cached_tokens > 0i64 { row.cached_tokens.to_u64() } else { 0u64 },
+        cost_usd: finite_or_zero(row.cost_usd),
+        trace_schema_version: if row.trace_schema_version > 0i64 { row.trace_schema_version.to_u32() } else { 1u32 },
+        trace_codec: row.trace_codec.clone(),
+        trace: trace,
+        created_at_ms: if row.created_at_ms > 0i64 { row.created_at_ms.to_u64() } else { 0u64 },
+    }
+}
+
+priv fn row_to_grade(row: GradeRow) -> StoredGrade {
+    let seqs: Vec<u64> = (try std.json.decode<Vec<u64>>(row.evidence_seqs_json.clone())).ok().unwrap_or([])
+    StoredGrade {
+        run_id: row.run_id.clone(),
+        trial_id: row.trial_id.clone(),
+        grade: Grade {
+            grader_name: row.grader_name.clone(),
+            tier: tier_from_label(row.tier.clone()),
+            is_gate: row.is_gate != 0i64,
+            score: UnitScore.clamp(row.score),
+            verdict: verdict_from_label(row.verdict.clone()),
+            reason: row.reason.clone(),
+            evidence_seqs: seqs,
+        },
+    }
+}
+
+priv fn find_run_ambient(id_or_tag: str) -> RunMeta needs { sql.Db } fails { EvalError } {
+    let by_id: Option<RunRow> = try {
+        sql.query_opt<RunRow>(
+            "SELECT run_id, tag, suite_id, mode, source_run_id, git_sha, git_dirty, skill_bundle_hash, policy_hash, tool_catalog_hash, judge_provider, judge_model, judge_thinking, trials_k, created_at_ms FROM runs WHERE run_id = ?",
+            [sql.text(id_or_tag.clone())],
+        )?
+    } catch {
+        _ => fail .StoreError { message: "failed to query run by id" },
+    }
+    if by_id is .Some(row) {
+        return row_to_run_meta(row)
+    }
+    let by_tag: Option<RunRow> = try {
+        sql.query_opt<RunRow>(
+            "SELECT run_id, tag, suite_id, mode, source_run_id, git_sha, git_dirty, skill_bundle_hash, policy_hash, tool_catalog_hash, judge_provider, judge_model, judge_thinking, trials_k, created_at_ms FROM runs WHERE tag = ?",
+            [sql.text(id_or_tag.clone())],
+        )?
+    } catch {
+        _ => fail .StoreError { message: "failed to query run by tag" },
+    }
+    match by_tag {
+        .Some(row) => row_to_run_meta(row),
+        .None => fail .NotFound { id: id_or_tag.clone() },
+    }
+}
+
+priv fn resolve_source_run_id(run_id: str) -> str needs { sql.Db } fails { EvalError } {
+    let current = run_id.clone()
+    let visited: Vec<str> = []
+    loop {
+        if visited.contains(current.clone()) {
+            fail .StoreError { message: "cycle in source_run_id chain" }
+        }
+        visited.push(current.clone())
+        let meta = find_run_ambient(current.clone())?
+        match meta.source_run_id {
+            .Some(src) => {
+                if src.is_empty() { return current }
+                current = src
+            },
+            .None => return current,
+        }
+    }
+}
+
+/// SQLite-backed `EvalStore`. Requires ambient `sql.Db` provided outside
+/// `EvalStore.Sqlite` (lexical `needs { sql.Db }` rule — zero nested opens).
+pub layer EvalStore.Sqlite: EvalStore needs { sql.Db } {
+    fn save_run(meta: RunMeta) fails { EvalError } {
+        let run_id = meta.run_id.clone()
+        let tag_opt = meta.tag.clone()
+        let suite_id = meta.suite_id.clone()
+        let mode_str = eval_mode_label(meta.mode)
+        let source_opt = meta.source_run_id.clone()
+        let git_sha = meta.git_sha.clone()
+        let git_dirty: i64 = if meta.git_dirty { 1i64 } else { 0i64 }
+        let skill_hash = meta.skill_bundle_hash.clone()
+        let policy_hash = meta.policy_hash.clone()
+        let catalog_hash = meta.tool_catalog_hash.clone()
+        let jp = meta.judge_provider.clone()
+        let jm = meta.judge_model.clone()
+        let jt = meta.judge_thinking.clone()
+        let trials_k = meta.trials_k.to_i64()
+        let created_ms = meta.created_at_ms.to_i64()
+        let res: Result<(), sql.Error> = try {
+            sql.tx_retry_write(4u64) { mut tx: sql.Tx =>
+                try {
+                    let _ = tx.exec(sql"INSERT INTO runs(run_id, tag, suite_id, mode, source_run_id, git_sha, git_dirty, skill_bundle_hash, policy_hash, tool_catalog_hash, judge_provider, judge_model, judge_thinking, trials_k, created_at_ms) VALUES (${run_id.clone()}, ${tag_opt.clone()}, ${suite_id.clone()}, ${mode_str.clone()}, ${source_opt.clone()}, ${git_sha.clone()}, ${git_dirty}, ${skill_hash.clone()}, ${policy_hash.clone()}, ${catalog_hash.clone()}, ${jp.clone()}, ${jm.clone()}, ${jt.clone()}, ${trials_k}, ${created_ms})")?
+                    ()
+                }
+            }?
+            ()
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(sql.Error.UniqueViolation) => {
+                if tag_opt is .Some(t) { fail .DuplicateTag { tag: t } }
+                fail .StoreError { message: "duplicate run_id" }
+            },
+            .Err(_) => fail .StoreError { message: "failed to save run" },
+        }
+    }
+
+    fn save_trial(trial: TrialRecord) fails { EvalError } {
+        let blob = compress_trace(trial.trace.clone())
+        let tid = trial.trial_id.clone()
+        let rid = trial.run_id.clone()
+        let target = trial.target_id.clone()
+        let cid = trial.case_id.clone()
+        let t_idx = trial.trial_index.to_i64()
+        let prov = trial.provider.clone()
+        let model = trial.model.clone()
+        let think = trial.thinking.clone()
+        let term = trial.termination.clone()
+        let dur = trial.duration_ms.to_i64()
+        let has_u: i64 = if trial.has_usage { 1i64 } else { 0i64 }
+        let in_tok = trial.input_tokens.to_i64()
+        let out_tok = trial.output_tokens.to_i64()
+        let cache_tok = trial.cached_tokens.to_i64()
+        let cost = finite_or_zero(trial.cost_usd)
+        let schema_v = trial.trace_schema_version.to_i64()
+        let codec = TRACE_CODEC_ZSTD
+        let created_ms = trial.created_at_ms.to_i64()
+        let res: Result<(), sql.Error> = try {
+            sql.tx_retry_write(4u64) { mut tx: sql.Tx =>
+                try {
+                    let _ = tx.exec(sql"INSERT INTO trials(trial_id, run_id, target_id, case_id, trial_index, provider, model, thinking, termination, duration_ms, has_usage, input_tokens, output_tokens, cached_tokens, cost_usd, trace_schema_version, trace_codec, trace_blob, created_at_ms) VALUES (${tid.clone()}, ${rid.clone()}, ${target.clone()}, ${cid.clone()}, ${t_idx}, ${prov.clone()}, ${model.clone()}, ${think.clone()}, ${term.clone()}, ${dur}, ${has_u}, ${in_tok}, ${out_tok}, ${cache_tok}, ${cost}, ${schema_v}, ${codec}, ${blob.clone()}, ${created_ms})")?
+                    ()
+                }
+            }?
+            ()
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(_) => fail .StoreError { message: "failed to save trial" },
+        }
+    }
+
+    fn save_grades(run_id: str, trial_id: str, grades: Vec<Grade>) fails { EvalError } {
+        let rid = run_id.clone()
+        let tid = trial_id.clone()
+        let owned = grades.clone()
+        let res: Result<(), sql.Error> = try {
+            sql.tx_retry_write(4u64) { mut tx: sql.Tx =>
+                try {
+                    for i in 0u64..owned.len() {
+                        let .Some(g) = owned.get_cloned(i) else { continue }
+                        let gname = g.grader_name.clone()
+                        let tier_s = tier_label(g.tier)
+                        let gate_i: i64 = if g.is_gate { 1i64 } else { 0i64 }
+                        let score_f = finite_or_zero(g.score.value)
+                        let verdict_s = verdict_label(g.verdict)
+                        let reason_s = g.reason.clone()
+                        let seqs_s = std.json.encode(g.evidence_seqs)
+                        let _ = tx.exec(sql"INSERT INTO grades(run_id, trial_id, grader_name, tier, is_gate, score, verdict, reason, evidence_seqs_json) VALUES (${rid.clone()}, ${tid.clone()}, ${gname}, ${tier_s}, ${gate_i}, ${score_f}, ${verdict_s}, ${reason_s}, ${seqs_s})")?
+                    }
+                    ()
+                }
+            }?
+            ()
+        }
+        match res {
+            .Ok(_) => (),
+            .Err(_) => fail .StoreError { message: "failed to save grades" },
+        }
+    }
+
+    fn find_run(id_or_tag: str) -> RunMeta fails { EvalError } {
+        find_run_ambient(id_or_tag)?
+    }
+
+    fn load_trials_for_run(run_id: str) -> Vec<TrialRecord> fails { EvalError } {
+        let root_run_id = resolve_source_run_id(run_id)?
+        let rows: Vec<TrialRow> = try {
+            sql.query_as<TrialRow>(
+                "SELECT trial_id, run_id, target_id, case_id, trial_index, provider, model, thinking, termination, duration_ms, has_usage, input_tokens, output_tokens, cached_tokens, cost_usd, trace_schema_version, trace_codec, trace_blob, created_at_ms FROM trials WHERE run_id = ? ORDER BY target_id, case_id, trial_index",
+                [sql.text(root_run_id)],
+            )?
+        } catch {
+            _ => fail .StoreError { message: "failed to load trials" },
+        }
+        let out: Vec<TrialRecord> = []
+        for row in rows {
+            out.push(row_to_trial(row)?)
+        }
+        out
+    }
+
+    fn load_grades_for_run(run_id: str) -> Vec<StoredGrade> fails { EvalError } {
+        let rows: Vec<GradeRow> = try {
+            sql.query_as<GradeRow>(
+                "SELECT run_id, trial_id, grader_name, tier, is_gate, score, verdict, reason, evidence_seqs_json FROM grades WHERE run_id = ? ORDER BY grade_id",
+                [sql.text(run_id.clone())],
+            )?
+        } catch {
+            _ => fail .StoreError { message: "failed to load grades for run" },
+        }
+        let out: Vec<StoredGrade> = []
+        for row in rows {
+            out.push(row_to_grade(row))
+        }
+        out
+    }
+
+    fn load_trial(trial_id: str) -> TrialRecord fails { EvalError } {
+        let found: Option<TrialRow> = try {
+            sql.query_opt<TrialRow>(
+                "SELECT trial_id, run_id, target_id, case_id, trial_index, provider, model, thinking, termination, duration_ms, has_usage, input_tokens, output_tokens, cached_tokens, cost_usd, trace_schema_version, trace_codec, trace_blob, created_at_ms FROM trials WHERE trial_id = ?",
+                [sql.text(trial_id.clone())],
+            )?
+        } catch {
+            _ => fail .StoreError { message: "failed to load trial" },
+        }
+        match found {
+            .Some(row) => row_to_trial(row)?,
+            .None => fail .NotFound { id: trial_id.clone() },
+        }
+    }
+
+    fn load_grades_for_trial(trial_id: str) -> Vec<StoredGrade> fails { EvalError } {
+        let rows: Vec<GradeRow> = try {
+            sql.query_as<GradeRow>(
+                "SELECT run_id, trial_id, grader_name, tier, is_gate, score, verdict, reason, evidence_seqs_json FROM grades WHERE trial_id = ? ORDER BY grade_id",
+                [sql.text(trial_id.clone())],
+            )?
+        } catch {
+            _ => fail .StoreError { message: "failed to load grades for trial" },
+        }
+        let out: Vec<StoredGrade> = []
+        for row in rows {
+            out.push(row_to_grade(row))
+        }
+        out
+    }
+}

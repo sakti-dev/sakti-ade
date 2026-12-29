@@ -1,0 +1,18 @@
+namespace host_blood.evals.suites
+
+pub fn all_suites() -> Vec<host_blood.evals.Suite> {
+    [
+        toolkit_api_suite(),
+        specify_dag_modes_suite(),
+        skill_routing_suite(),
+    ]
+}
+
+pub fn find_suite(id: str) -> Option<host_blood.evals.Suite> {
+    for suite in all_suites() {
+        if suite.id == id {
+            return .Some(suite.clone())
+        }
+    }
+    .None
+}

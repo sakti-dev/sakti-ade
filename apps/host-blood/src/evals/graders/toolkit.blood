@@ -1,0 +1,142 @@
+namespace host_blood.evals.graders
+
+/// Collects tool names called inside either `ToolCallEvent`s or inner
+/// Code Mode calls in chronological sequence.
+priv fn collect_tool_calls(trace: host_blood.agents.runtime.EvalTrace) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for ev in trace.events.view_of() {
+        match ev {
+            .ToolCallEvent { seq, tool_name, .. } => {
+                out.push((seq, tool_name.clone()))
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Evaluates Mastra-style toolkit `api()` clarity scorers consuming real
+/// `CodeModeObserver` events.
+pub fn eval_toolkit_scorer(
+    scorer: host_blood.evals.Scorer,
+    ctx: host_blood.evals.GradeCtx,
+) -> Option<host_blood.evals.Grade> {
+    match scorer {
+        .ToolCallAccuracy { expected_tools } => {
+            if expected_tools.is_empty() {
+                return .Some(host_blood.evals.Grade {
+                    grader_name: "tool_call_accuracy",
+                    tier: .Toolkit,
+                    is_gate: false,
+                    score: host_blood.evals.UnitScore.pass(),
+                    verdict: .Pass,
+                    reason: "no expected tools required",
+                    evidence_seqs: [],
+                })
+            }
+            let calls = collect_tool_calls(ctx.trace.clone())
+            let matched: u64 = 0u64
+            let seqs: Vec<u64> = []
+            for exp in expected_tools.view_of() {
+                let found = false
+                for pair in calls.view_of() {
+                    if pair.1 == exp {
+                        if !found {
+                            matched += 1u64
+                            found = true
+                        }
+                        if !seqs.contains(pair.0) {
+                            seqs.push(pair.0)
+                        }
+                    }
+                }
+            }
+            let ratio = host_blood.evals.finite_or_zero(matched.to_f64() / expected_tools.len().to_f64())
+            let verdict: host_blood.evals.Verdict = if matched == expected_tools.len() { .Pass } else { .Fail }
+            .Some(host_blood.evals.Grade {
+                grader_name: "tool_call_accuracy",
+                tier: .Toolkit,
+                is_gate: false,
+                score: host_blood.evals.UnitScore.clamp(ratio),
+                verdict: verdict,
+                reason: "${matched}/${expected_tools.len()} expected tools called",
+                evidence_seqs: seqs,
+            })
+        },
+        .TrajectoryAccuracy { ordered_tools } => {
+            if ordered_tools.is_empty() {
+                return .Some(host_blood.evals.Grade {
+                    grader_name: "trajectory_accuracy",
+                    tier: .Toolkit,
+                    is_gate: false,
+                    score: host_blood.evals.UnitScore.pass(),
+                    verdict: .Pass,
+                    reason: "empty trajectory",
+                    evidence_seqs: [],
+                })
+            }
+            let calls = collect_tool_calls(ctx.trace.clone())
+            let pos: u64 = 0u64
+            let seqs: Vec<u64> = []
+            for pair in calls.view_of() {
+                if pos >= ordered_tools.len() { break }
+                if ordered_tools.get_view(pos) == .Some(pair.1) {
+                    seqs.push(pair.0)
+                    pos += 1u64
+                }
+            }
+            let ratio = host_blood.evals.finite_or_zero(pos.to_f64() / ordered_tools.len().to_f64())
+            let verdict: host_blood.evals.Verdict = if pos == ordered_tools.len() { .Pass } else { .Fail }
+            .Some(host_blood.evals.Grade {
+                grader_name: "trajectory_accuracy",
+                tier: .Toolkit,
+                is_gate: false,
+                score: host_blood.evals.UnitScore.clamp(ratio),
+                verdict: verdict,
+                reason: "matched ${pos}/${ordered_tools.len()} trajectory steps in order",
+                evidence_seqs: seqs,
+            })
+        },
+        .SchemaErrorRate { max_error_rate } => {
+            let summary = host_blood.agents.runtime.summarize_tool_errors(ctx.trace.clone())
+            let errs = summary.unknown_tool + summary.invalid_request + summary.runtime_error
+            let rate = if summary.total_calls == 0u64 {
+                0.0
+            } else {
+                host_blood.evals.finite_or_zero(errs.to_f64() / summary.total_calls.to_f64())
+            }
+            let score = host_blood.evals.UnitScore.clamp(1.0 - rate)
+            let verdict: host_blood.evals.Verdict = if rate <= max_error_rate { .Pass } else { .Fail }
+            .Some(host_blood.evals.Grade {
+                grader_name: "schema_error_rate",
+                tier: .Toolkit,
+                is_gate: false,
+                score: score,
+                verdict: verdict,
+                reason: "errors=${errs}/${summary.total_calls} (unknown=${summary.unknown_tool}, invalid=${summary.invalid_request}, runtime=${summary.runtime_error}, rate=${rate})",
+                evidence_seqs: [],
+            })
+        },
+        .TurnsEfficiency { ideal_calls, max_calls } => {
+            let calls = collect_tool_calls(ctx.trace.clone()).len()
+            let score_val = if calls <= ideal_calls {
+                1.0
+            } else if max_calls <= ideal_calls || calls >= max_calls {
+                0.0
+            } else {
+                1.0 - ((calls - ideal_calls).to_f64() / (max_calls - ideal_calls).to_f64())
+            }
+            let verdict: host_blood.evals.Verdict = if calls <= max_calls { .Pass } else { .Fail }
+            .Some(host_blood.evals.Grade {
+                grader_name: "turns_efficiency",
+                tier: .Toolkit,
+                is_gate: false,
+                score: host_blood.evals.UnitScore.clamp(score_val),
+                verdict: verdict,
+                reason: "calls=${calls} (ideal<=${ideal_calls}, max<=${max_calls})",
+                evidence_seqs: [],
+            })
+        },
+        _ => .None,
+    }
+}

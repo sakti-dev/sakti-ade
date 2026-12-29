@@ -1,0 +1,76 @@
+namespace host_blood.evals.suites
+
+/// Specify Leader DAG skill evaluation suite.
+/// `{seq, dag, max}` are modeled as separate `Case`s so `--provider` without
+/// `--target` still evaluates all three orchestration modes.
+pub fn specify_dag_modes_suite() -> host_blood.evals.Suite {
+    let projects: Vec<str> = ["proj_a", "proj_b"]
+    let deliv_ids: Vec<str> = ["d_api", "d_ui"]
+    let deliv_projects: Vec<str> = ["proj_a", "proj_b"]
+    host_blood.evals.Suite {
+        id: "specify_dag_modes",
+        description: "Verify Specify Leader produces valid, acyclic, parallelizable seq/dag/max plans.",
+        default_role: .Specify,
+        default_timeout_ms: 90_000u64,
+        default_allowed_tools: ["specify.submit"],
+        targets: host_blood.evals.definitions.all_default_targets(),
+        cases: [
+            host_blood.evals.Case {
+                id: "seq",
+                description: "Produce a valid sequential orchestration covering both deliverables.",
+                prompt: "Emit a valid SubmitOrchestration JSON covering proj_a (d_api) and proj_b (d_ui) in sequential mode.",
+                gates: [
+                    .CompletedCleanly,
+                    .ValidOrchestrationMode { mode: "seq", projects: projects.clone() },
+                    .CoversAllDeliverables {
+                        mode: "seq",
+                        projects: projects.clone(),
+                        deliverable_ids: deliv_ids.clone(),
+                        deliverable_projects: deliv_projects.clone(),
+                    },
+                ],
+                scorers: [],
+            },
+            host_blood.evals.Case {
+                id: "dag",
+                description: "Produce an acyclic parallel DAG covering both deliverables independently.",
+                prompt: "Emit a valid SubmitOrchestration JSON covering proj_a (d_api) and proj_b (d_ui) in parallel DAG mode.",
+                gates: [
+                    .CompletedCleanly,
+                    .ValidOrchestrationMode { mode: "dag", projects: projects.clone() },
+                    .NoCycles { mode: "dag", projects: projects.clone() },
+                    .CoversAllDeliverables {
+                        mode: "dag",
+                        projects: projects.clone(),
+                        deliverable_ids: deliv_ids.clone(),
+                        deliverable_projects: deliv_projects.clone(),
+                    },
+                    .DisjointParallelScopes { mode: "dag", projects: projects.clone() },
+                ],
+                scorers: [
+                    .DagParallelismQuality { mode: "dag", projects: projects.clone(), min_width: 2u64 },
+                ],
+            },
+            host_blood.evals.Case {
+                id: "max",
+                description: "Produce a max-parallelism plan with one ContractFreeze per project before WorkSlices.",
+                prompt: "Emit a valid SubmitOrchestration JSON covering proj_a (d_api) and proj_b (d_ui) in max mode with one contract_freeze per project.",
+                gates: [
+                    .CompletedCleanly,
+                    .ValidOrchestrationMode { mode: "max", projects: projects.clone() },
+                    .NoCycles { mode: "max", projects: projects.clone() },
+                    .CoversAllDeliverables {
+                        mode: "max",
+                        projects: projects.clone(),
+                        deliverable_ids: deliv_ids.clone(),
+                        deliverable_projects: deliv_projects.clone(),
+                    },
+                    .DisjointParallelScopes { mode: "max", projects: projects.clone() },
+                ],
+                scorers: [
+                    .DagParallelismQuality { mode: "max", projects: projects, min_width: 2u64 },
+                ],
+            },
+        ],
+    }
+}

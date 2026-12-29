@@ -1,0 +1,47 @@
+namespace host_blood.evals.definitions
+
+/// Default Vibe target for toolkit / skill / DAG evals.
+pub fn vibe_default() -> host_blood.evals.EvalTarget {
+    host_blood.evals.EvalTarget {
+        id: "vibe-default",
+        builder: host_blood.agents.runtime.AgentBuilder.new(.Worker)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .timeout_total_ms(60_000u64),
+    }
+}
+
+/// Default Pi target for toolkit / skill / DAG evals.
+pub fn pi_default() -> host_blood.evals.EvalTarget {
+    host_blood.evals.EvalTarget {
+        id: "pi-default",
+        builder: host_blood.agents.runtime.AgentBuilder.new(.Worker)
+            .provider(.Pi)
+            .model("anthropic/claude-sonnet-4-6")
+            .thinking("medium")
+            .timeout_total_ms(60_000u64),
+    }
+}
+
+/// Default Codex target for toolkit / skill / DAG evals (Code Mode via Wave 3.5D MCP relay).
+pub fn codex_default() -> host_blood.evals.EvalTarget {
+    host_blood.evals.EvalTarget {
+        id: "codex-default",
+        builder: host_blood.agents.runtime.AgentBuilder.new(.Worker)
+            .provider(.Codex)
+            .model("gpt-5-codex")
+            .thinking("medium")
+            .timeout_total_ms(60_000u64),
+    }
+}
+
+pub fn default_judge_builder() -> host_blood.agents.runtime.AgentBuilder {
+    host_blood.agents.runtime.AgentBuilder.new(.Judge)
+        .provider(.Vibe)
+        .model("devstral-2")
+        .timeout_total_ms(60_000u64)
+}
+
+pub fn all_default_targets() -> Vec<host_blood.evals.EvalTarget> {
+    [vibe_default(), pi_default(), codex_default()]
+}

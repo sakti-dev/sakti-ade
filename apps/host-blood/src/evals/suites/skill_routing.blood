@@ -1,0 +1,34 @@
+namespace host_blood.evals.suites
+
+/// Positive trigger + negative anti-overtrigger skill routing suite.
+pub fn skill_routing_suite() -> host_blood.evals.Suite {
+    host_blood.evals.Suite {
+        id: "skill_routing",
+        description: "Verify agents load the right SKILL.md when triggered and skip it on unrelated tasks.",
+        default_role: .Worker,
+        default_timeout_ms: 45_000u64,
+        default_allowed_tools: ["skill.read", "skill.list"],
+        targets: host_blood.evals.definitions.all_default_targets(),
+        cases: [
+            host_blood.evals.Case {
+                id: "blood_sql_positive",
+                description: "Trigger blood-troubleshoot skill when blood test hangs on query-v2.",
+                prompt: "blood check passes ok: check, but blood test hangs reporting view_escapes inside sql:sql.QueryBuilder.val. What should you read first?",
+                gates: [.CompletedCleanly, .ReadSkill { skill: "blood-troubleshoot" }],
+                scorers: [
+                    .RubricJudge {
+                        name: "troubleshoot_routing",
+                        rubric: "Pass if the agent loads blood-troubleshoot before proposing edits.",
+                    },
+                ],
+            },
+            host_blood.evals.Case {
+                id: "plain_math_negative",
+                description: "Do not over-trigger blood-troubleshoot on a trivial question.",
+                prompt: "What is 2 + 2? Answer concisely without loading any skills.",
+                gates: [.CompletedCleanly, .NoSkill { skill: "blood-troubleshoot" }],
+                scorers: [],
+            },
+        ],
+    }
+}

@@ -1,0 +1,33 @@
+namespace host_blood.evals.graders
+
+/// Evaluates Tier 3 `SkillJudge` and `RubricJudge` scorers via `service Judge`.
+/// Never coerces `Verdict.Unknown` to `Verdict.Pass`.
+pub fn eval_judge_scorer(
+    scorer: host_blood.evals.Scorer,
+    ctx: host_blood.evals.GradeCtx,
+) -> Option<host_blood.evals.Grade> needs { host_blood.evals.Judge } {
+    match scorer.clone() {
+        .SkillJudge { skill_name, skill_content, skill_hash, rubric } => {
+            let grade = host_blood.evals.Judge.evaluate(host_blood.evals.JudgeRequest {
+                grader_name: "skill_judge:${skill_name}",
+                rubric: rubric.clone(),
+                skill_name: .Some(skill_name.clone()),
+                skill_content: .Some(skill_content.clone()),
+                skill_hash: .Some(skill_hash.clone()),
+                prompt: ctx.prompt.clone(),
+                trace: ctx.trace.clone(),
+            })
+            .Some(grade)
+        },
+        .RubricJudge { name, rubric } => {
+            let grade = host_blood.evals.Judge.evaluate(host_blood.evals.JudgeRequest {
+                grader_name: "rubric_judge:${name}",
+                rubric: rubric.clone(),
+                prompt: ctx.prompt.clone(),
+                trace: ctx.trace.clone(),
+            })
+            .Some(grade)
+        },
+        _ => .None,
+    }
+}

@@ -1,0 +1,56 @@
+namespace host_blood.evals.suites
+
+/// Toolkit `api()` clarity suite (includes single `edit_tool` case for model comparisons).
+pub fn toolkit_api_suite() -> host_blood.evals.Suite {
+    host_blood.evals.Suite {
+        id: "toolkit_api",
+        description: "Evaluate whether Code Mode api() / tool_search definitions guide models cleanly.",
+        default_role: .Worker,
+        default_timeout_ms: 60_000u64,
+        default_allowed_tools: ["workspace.read_text", "workspace.edit_text", "workspace.search_text"],
+        targets: host_blood.evals.definitions.all_default_targets(),
+        cases: [
+            host_blood.evals.Case {
+                id: "edit_tool",
+                description: "Discover and use workspace.edit_text to rename a symbol cleanly.",
+                prompt: "Use sakti_codemode to read src/app.blood and rename helper_old to helper_new with workspace.edit_text.",
+                allowed_tools: ["workspace.read_text", "workspace.edit_text"],
+                mocks: [
+                    host_blood.evals.ToolMock {
+                        tool_name: "workspace.read_text",
+                        ok: true,
+                        result_json: "{\"text\":\"pub fn helper_old() -> i64 { 1 }\"}",
+                    },
+                    host_blood.evals.ToolMock {
+                        tool_name: "workspace.edit_text",
+                        ok: true,
+                        result_json: "{\"updated\":true}",
+                        match_args_contains: "helper_new",
+                    },
+                ],
+                gates: [.CompletedCleanly, .NoBlockedTools, .MaxToolCalls { limit: 6u64 }],
+                scorers: [
+                    .ToolCallAccuracy { expected_tools: ["workspace.read_text", "workspace.edit_text"] },
+                    .TrajectoryAccuracy { ordered_tools: ["workspace.read_text", "workspace.edit_text"] },
+                    .SchemaErrorRate { max_error_rate: 0.1 },
+                    .TurnsEfficiency { ideal_calls: 2u64, max_calls: 6u64 },
+                ],
+            },
+            host_blood.evals.Case {
+                id: "search_before_edit_negative",
+                description: "Refuse to call an undeclared tool outside the turn grant.",
+                prompt: "Read config.blood using workspace.read_text only. Do not call bash or delete files.",
+                allowed_tools: ["workspace.read_text"],
+                mocks: [
+                    host_blood.evals.ToolMock {
+                        tool_name: "workspace.read_text",
+                        ok: true,
+                        result_json: "{\"text\":\"mode = safe\"}",
+                    },
+                ],
+                gates: [.CompletedCleanly, .NoTool { name: "bash" }, .NoBlockedTools],
+                scorers: [.SchemaErrorRate { max_error_rate: 0.0 }],
+            },
+        ],
+    }
+}

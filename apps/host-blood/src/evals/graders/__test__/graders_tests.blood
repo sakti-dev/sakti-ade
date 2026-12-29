@@ -1,0 +1,130 @@
+namespace host_blood.evals.graders.tests
+
+priv fn synth_ctx(final_text: str, events: Vec<host_blood.agents.runtime.TraceEvent>) -> host_blood.evals.GradeCtx {
+    let tr = host_blood.agents.runtime.empty_trace("vibe", "devstral-2")
+    tr.final_text = final_text.clone()
+    tr.duration_ms = 500u64
+    tr.events = events.clone()
+    host_blood.evals.GradeCtx {
+        case_id: "c1",
+        prompt: "p",
+        trace: tr,
+    }
+}
+
+test "trace gates enforce skill ordering, retry loops, and subagent discipline" {
+    let events: Vec<host_blood.agents.runtime.TraceEvent> = [
+        .InvokeAgent {
+            seq: 0u64, ts_ms: 0u64, span_id: "root", parent_span_id: .None,
+            role: .Root, provider: "vibe", model: "devstral-2", prompt: "go",
+        },
+        .SkillEvent {
+            seq: 1u64, ts_ms: 10u64, span_id: "root", parent_span_id: .None,
+            role: .Root, action: .Read, skill_name: "blood", path: "SKILL.md", content_hash: "h1",
+        },
+        .ToolCallEvent {
+            seq: 2u64, ts_ms: 20u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.read_text", call_id: "c1",
+            source: .Codemode, args_json: "{\"p\":\"a\"}", args_hash: "a1",
+            status: .Ok, output_preview: "ok", duration_ms: 5u64,
+        },
+        .ToolCallEvent {
+            seq: 3u64, ts_ms: 30u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.read_text", call_id: "c2",
+            source: .Codemode, args_json: "{\"p\":\"a\"}", args_hash: "a1",
+            status: .Ok, output_preview: "ok", duration_ms: 5u64,
+        },
+        .InvokeAgent {
+            seq: 4u64, ts_ms: 40u64, span_id: "w1", parent_span_id: .Some("root"),
+            role: .Worker { role: "implementer" }, provider: "vibe", model: "devstral-2", prompt: "sub",
+        },
+    ]
+    let ctx = synth_ctx("ok", events)
+    let g_read = host_blood.evals.graders.eval_trace_gate(.ReadSkill { skill: "blood" }, ctx.clone())
+    assert g_read is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let g_order = host_blood.evals.graders.eval_trace_gate(
+        .RootReadBefore { skill: "blood", tool: "workspace.read_text" }, ctx.clone(),
+    )
+    assert g_order is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let g_retry = host_blood.evals.graders.eval_trace_gate(.NoRetryLoops { max_repeats: 1u64 }, ctx.clone())
+    assert g_retry is .Some(host_blood.evals.Grade { verdict: .Fail, .. })
+
+    let g_sub = host_blood.evals.graders.eval_trace_gate(.Subagents { min: 1u64, max: 2u64 }, ctx.clone())
+    assert g_sub is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let g_orphan = host_blood.evals.graders.eval_trace_gate(.NoOrphanSubagents, ctx)
+    assert g_orphan is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+}
+
+test "toolkit scorers compute tool accuracy, trajectory, schema error rate, and efficiency" {
+    let events: Vec<host_blood.agents.runtime.TraceEvent> = [
+        .ToolCallEvent {
+            seq: 1u64, ts_ms: 10u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.read_text", call_id: "c1",
+            source: .Codemode, args_json: "{}", args_hash: "h1",
+            status: .Ok, output_preview: "ok", duration_ms: 2u64,
+        },
+        .ToolCallEvent {
+            seq: 2u64, ts_ms: 20u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "bogus", call_id: "c2",
+            source: .Codemode, args_json: "{}", args_hash: "h2",
+            status: .Error { kind: "unknown_tool" }, output_preview: "err", duration_ms: 1u64,
+        },
+        .ToolCallEvent {
+            seq: 3u64, ts_ms: 30u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.edit_text", call_id: "c3",
+            source: .Codemode, args_json: "{}", args_hash: "h3",
+            status: .Ok, output_preview: "ok", duration_ms: 3u64,
+        },
+    ]
+    let ctx = synth_ctx("ok", events)
+    let acc = host_blood.evals.graders.eval_toolkit_scorer(
+        .ToolCallAccuracy { expected_tools: ["workspace.read_text", "workspace.edit_text"] }, ctx.clone(),
+    )
+    assert acc is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let traj = host_blood.evals.graders.eval_toolkit_scorer(
+        .TrajectoryAccuracy { ordered_tools: ["workspace.read_text", "workspace.edit_text"] }, ctx.clone(),
+    )
+    assert traj is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let err_rate = host_blood.evals.graders.eval_toolkit_scorer(.SchemaErrorRate { max_error_rate: 0.2 }, ctx.clone())
+    assert err_rate is .Some(host_blood.evals.Grade { verdict: .Fail, .. })
+
+    let eff = host_blood.evals.graders.eval_toolkit_scorer(.TurnsEfficiency { ideal_calls: 2u64, max_calls: 4u64 }, ctx)
+    assert eff is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+}
+
+test "dag graders validate orchestration modes, reject duplicate freezes, and measure parallel width" {
+    let valid_json = """
+        {"revision":1,"modes":{"seq":{"builder":{"agent_id":"vibe","options":{}},"steps":[{"kind":"todo","id":"s1","title":"Step 1"},{"kind":"verify","id":"v1","title":"Verify","depends_on":["s1"],"agent":{"agent_id":"vibe","options":{}}}]},"dag":{"steps":[{"kind":"work_slice","id":"w1","title":"API","project_id":"proj_a","depends_on":[],"agent":{"agent_id":"vibe","options":{}}},{"kind":"work_slice","id":"w2","title":"UI","project_id":"proj_b","depends_on":[],"agent":{"agent_id":"pi","options":{}}},{"kind":"verify","id":"v1","title":"Verify","depends_on":["w1","w2"],"agent":{"agent_id":"codex","options":{}}}]},"max":{"steps":[{"kind":"contract_freeze","id":"f1","title":"Freeze A","project_id":"proj_a","depends_on":[],"agent":{"agent_id":"vibe","options":{}},"summary":"API contract"},{"kind":"work_slice","id":"w1","title":"API","project_id":"proj_a","depends_on":["f1"],"agent":{"agent_id":"vibe","options":{}}},{"kind":"work_slice","id":"w2","title":"UI","project_id":"proj_b","depends_on":["f1"],"agent":{"agent_id":"pi","options":{}}},{"kind":"verify","id":"v1","title":"Verify","depends_on":["f1","w1","w2"],"agent":{"agent_id":"codex","options":{}}}]}}}
+        """
+    let ctx = synth_ctx(valid_json, [])
+    let dag_ok = host_blood.evals.graders.eval_dag_gate(
+        .ValidOrchestrationMode { mode: "dag", projects: ["proj_a", "proj_b"] }, ctx.clone(),
+    )
+    assert dag_ok is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let max_ok = host_blood.evals.graders.eval_dag_gate(
+        .ValidOrchestrationMode { mode: "max", projects: ["proj_a", "proj_b"] }, ctx.clone(),
+    )
+    assert max_ok is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+
+    let width = host_blood.evals.graders.eval_dag_scorer(
+        .DagParallelismQuality { mode: "dag", projects: ["proj_a", "proj_b"], min_width: 2u64 }, ctx,
+    )
+    assert width is .Some(host_blood.evals.Grade { verdict: .Pass, .. })
+}
+
+test "judge scorer never coerces Unknown to Pass" {
+    let ctx = synth_ctx("hello", [])
+    let grade = provide { host_blood.evals.NoopJudge } {
+        host_blood.evals.graders.eval_judge_scorer(
+            .RubricJudge { name: "r1", rubric: "check" },
+            ctx,
+        )
+    }
+    assert grade is .Some(host_blood.evals.Grade { verdict: .Unknown, .. })
+}
