@@ -13,7 +13,7 @@ priv struct SettledLaunch {
 priv fn launch_project(
     tx: sql.Tx, mission: str, build: str,
 ) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT m.project_id FROM build_members m JOIN mission_members p
          ON p.mission_id=? AND p.project_id=m.project_id
          WHERE m.build_id=? AND m.state='ready' ORDER BY p.ordinal LIMIT 1",
@@ -31,7 +31,7 @@ priv fn launch_freeze_matches(
         match step {
             .ContractFreeze { id, project_id, .. } => {
                 count += 1u64
-                let rows = sql_rows_tx(tx, 
+                let rows = host_blood.db.sql_rows_tx(tx, 
                     "SELECT check_json FROM blood_leader_freeze_checks WHERE build_id=? AND step_id=?",
                     [sql.text(build.clone()), sql.text(id.clone())],
                 )?
@@ -58,12 +58,12 @@ priv fn project_launch(
     let projects = lc_mission_projects(tx, mission)?
     let installed = lc_table_exists(tx, "orchestration_approvals")
         && lc_table_exists(tx, "orchestration_submissions")
-    let rows = if installed { sql_rows_tx(tx, 
+    let rows = if installed { host_blood.db.sql_rows_tx(tx, 
         "SELECT a.revision,a.mode,s.payload FROM orchestration_approvals a
          JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
          WHERE a.mission_id=?",
         [sql.text(mission.clone())],
-    )? } else { sql_rows_tx(tx, "SELECT NULL WHERE 0", [])? }
+    )? } else { host_blood.db.sql_rows_tx(tx, "SELECT NULL WHERE 0", [])? }
     if rows.is_empty() {
         let draft = std.json.decode<LeaderControlPreLaunch>(payload) ?? return .None
         let .Ok(normalized) = lc_validate_pre_launch(draft, projects) else { return .None }
@@ -142,7 +142,7 @@ priv fn settle_leader_launch(
     tx: sql.Tx, turn_id: str, completed: bool, interrupted: bool,
 ) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if !lc_table_exists(tx, "slice_generations") { return }
-    let plan = sql_rows_tx(tx, 
+    let plan = host_blood.db.sql_rows_tx(tx, 
         "SELECT p.build_id,b.mission_id,b.revision,
             (b.state='ready' AND g.build_id=b.build_id AND g.spec_revision=b.revision
              AND g.approved_revision=b.revision)
@@ -161,7 +161,7 @@ priv fn settle_leader_launch(
     let reason = "planning_failed"
     let current = lc_u64(plan, 0u64, 3u64) == .Some(1u64)
     if current && lc_table_exists(tx, "lifecycle_state") {
-        let held = sql_rows_tx(tx, 
+        let held = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM lifecycle_state WHERE build_id=?
              AND (phase!='build' OR resume_required!=0 OR review_id IS NOT NULL OR blocker IS NOT NULL)",
             [sql.text(build)],
@@ -169,7 +169,7 @@ priv fn settle_leader_launch(
         current = held.is_empty()
     }
     if completed && current && staged {
-        let rows = sql_rows_tx(tx, 
+        let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT launch_json,freeze_json FROM blood_leader_launch_stages
              WHERE turn_id=? AND mission_id=? AND build_id=?",
             [sql.text(turn_id), sql.text(mission), sql.text(build)],
@@ -183,17 +183,17 @@ priv fn settle_leader_launch(
     }
     if ready is .Some(accepted) {
         let graph = std.json.encode(SettledLaunchGraph { slices: accepted.slices.clone() })
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "UPDATE slice_generations SET state='ready',graph=? WHERE operation_id=? AND state='planning'",
             [sql.text(graph), sql.text(turn_id)],
         )?
         for handoff in accepted.handoffs.view_of() {
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO orchestration_handoffs(build_id,step_id,payload) VALUES(?,?,?)",
                 [sql.text(build), sql.text(handoff.step_id), sql.text(std.json.encode(handoff))],
             )?
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "UPDATE specify_operations SET payload=json_set(
                  CASE WHEN json_valid(payload) THEN
                      CASE WHEN json_type(payload)='object' THEN payload ELSE '{}' END
@@ -205,12 +205,12 @@ priv fn settle_leader_launch(
     } else {
         let state = if interrupted { "interrupted" } else { "failed" }
         let code = if interrupted { "host_interrupted" } else { reason.clone() }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "UPDATE slice_generations SET state=?,error_code=? WHERE operation_id=? AND state='planning'",
             [sql.text(state), sql.text(code), sql.text(turn_id)],
         )?
     }
     if staged {
-        let _ = sql_exec_tx(tx, "DELETE FROM blood_leader_launch_stages WHERE turn_id=?", [sql.text(turn_id)])?
+        let _ = host_blood.db.sql_exec_tx(tx, "DELETE FROM blood_leader_launch_stages WHERE turn_id=?", [sql.text(turn_id)])?
     }
 }

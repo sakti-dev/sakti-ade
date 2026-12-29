@@ -528,7 +528,7 @@ priv fn mm_tick(path: str, strict_pins: bool) -> bool needs {
                 return true
             },
         }
-        if !mg_full_oid(applied) || applied != chosen {
+        if !host_blood.util.is_full_oid(applied) || applied != chosen {
             mm_mark_terminal(path, request_id, "blocked", merged, .Some(project_id.clone()), .Some("git_failed"))?
             return true
         }
@@ -753,7 +753,7 @@ priv fn mm_receipts_in(tx: sql.Tx, build_id: str, review_id: str, pins: Vec<host
         let branch = row.target_branch.clone()
         let mission = row.mission_commit.clone()
         let oid = row.merged_commit.clone()
-        if !mg_full_oid(oid.clone()) {
+        if !host_blood.util.is_full_oid(oid.clone()) {
             fail .StaleRevision
         }
         let matched = false
@@ -883,9 +883,9 @@ priv fn mm_review_valid(review: host_blood.missions.delivery.Review) -> bool {
         if !mg_heads_ref(pin.project.target_branch) {
             return false
         }
-        if !mg_full_oid(pin.target_commit)
-            || !mg_full_oid(pin.mission_commit)
-            || !mg_full_oid(pin.candidate) {
+        if !host_blood.util.is_full_oid(pin.target_commit)
+            || !host_blood.util.is_full_oid(pin.mission_commit)
+            || !host_blood.util.is_full_oid(pin.candidate) {
             return false
         }
         if pin.conflict && pin.candidate != pin.mission_commit {
@@ -893,7 +893,7 @@ priv fn mm_review_valid(review: host_blood.missions.delivery.Review) -> bool {
         }
         if pin.merged_commit.is_some() {
             let .Some(oid) = pin.merged_commit.clone() else { return false }
-            if !mg_full_oid(oid) {
+            if !host_blood.util.is_full_oid(oid) {
                 return false
             }
         }

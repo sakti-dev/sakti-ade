@@ -77,14 +77,14 @@ pub layer OnboardingRecoveryAuthority.Local: OnboardingRecoveryAuthority needs {
                         sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_onboarding'",
                     )?
                     if table is .None { return false }
-                    let rows = ob_rows_tx(tx,
+                    let rows = host_blood.db.sql_rows_tx(tx,
                         "SELECT EXISTS(SELECT 1 FROM blood_onboarding
                          WHERE project_id=?1
                            AND json_extract(session_json,'$.turns[#-1].status')='running')",
                         [sql.text(project_id)],
                     )?
                     if rows.is_empty() { return false }
-                    let .Some(cell) = ob_val_at(rows, 0u64, 0u64) else { return false }
+                    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { return false }
                     (cell.as_i64() ?? 0i64) != 0i64
                 })?
             }
@@ -223,30 +223,17 @@ priv enum ObObserved {
     },
 }
 
-priv fn ob_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn ob_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
-    let .Some(record) = rows.items.get_view(row) else { return .None }
-    let .Some(val) = record.vals.get_view(column) else { return .None }
-    .Some(val.to_owned())
-}
-
 priv fn ob_text_cell(
     rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = ob_val_at(rows, row, column) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
     text.to_owned()
 }
 
 priv fn ob_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = ob_val_at(rows, 0u64, 0u64) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
 }
@@ -271,7 +258,7 @@ priv fn ob_candidate(doc: ObDocument) -> bool {
 priv fn ob_approval(
     tx: sql.Tx, mission: str, attempt: str,
 ) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
-    let rows = ob_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals
          WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)",
         [
@@ -285,7 +272,7 @@ priv fn ob_approval(
 priv fn ob_has_effects(
     tx: sql.Tx, mission: str, attempt: str,
 ) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
-    let rows = ob_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM codemode_runs
                        WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)
          OR EXISTS(SELECT 1 FROM codemode_pending_approvals
@@ -435,7 +422,7 @@ priv fn ob_document_blocker(
 priv fn ob_mission_project(
     tx: sql.Tx, mission: str,
 ) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
-    let rows = ob_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT project_id FROM onboarding_missions WHERE mission_id=?1",
         [sql.text(mission)],
     ) catch { _ => fail .Store }
@@ -446,7 +433,7 @@ priv fn ob_mission_project(
 priv fn ob_document(
     tx: sql.Tx, project: str,
 ) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
-    let rows = ob_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT document FROM project_onboarding WHERE project_id=?1",
         [sql.text(project)],
     ) catch { _ => fail .Store }

@@ -49,3 +49,26 @@ pub fn sql_opt_text(value: Option<str>) -> sql.Val {
         .None => sql.Val.Null,
     }
 }
+
+/// Clone the cell at `(row, column)` from `sql.Rows`, or return `.None` if out of bounds.
+pub fn sql_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
+    let .Some(record) = rows.items.get_view(row) else { return .None }
+    let .Some(val) = record.vals.get_view(column) else { return .None }
+    .Some(val.to_owned())
+}
+
+/// Run a parameterized query inside an open transaction scope.
+pub fn sql_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Run a parameterized write statement inside an open transaction scope.
+pub fn sql_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}

@@ -245,8 +245,8 @@ priv fn mv_prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<ho
             || !seen.insert(project.project_id.clone()) {
             fail .InvalidRequest
         }
-        if !mv_heads_ref(project.target_branch) || !mv_full_oid(project.base_commit)
-            || !mv_full_oid(tip.mission_commit) {
+        if !mv_heads_ref(project.target_branch) || !host_blood.util.is_full_oid(project.base_commit)
+            || !host_blood.util.is_full_oid(tip.mission_commit) {
             fail .InvalidRequest
         }
         let root = match mv_lookup(project.project_id) {
@@ -278,7 +278,7 @@ priv fn mv_prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<ho
         }
         match tip.merged_commit {
             .Some(merged) => {
-                if !mv_full_oid(merged)
+                if !host_blood.util.is_full_oid(merged)
                     || !mv_commit(git, actual_root, merged)
                     || !mv_ancestor(git, actual_root, merged, target_commit)
                     || !mv_ancestor(git, actual_root, tip.mission_commit, merged) {
@@ -369,15 +369,15 @@ priv fn mv_valid_graph(input: host_blood.missions.delivery.VerifyInput) -> bool 
             return false
         }
         if !mv_heads_ref(pin.project.target_branch)
-            || !mv_full_oid(pin.project.base_commit)
-            || !mv_full_oid(pin.mission_commit)
-            || !mv_full_oid(pin.target_commit)
-            || !mv_full_oid(pin.candidate) {
+            || !host_blood.util.is_full_oid(pin.project.base_commit)
+            || !host_blood.util.is_full_oid(pin.mission_commit)
+            || !host_blood.util.is_full_oid(pin.target_commit)
+            || !host_blood.util.is_full_oid(pin.candidate) {
             return false
         }
         if pin.conflict && pin.candidate != pin.mission_commit { return false }
         match pin.merged_commit {
-            .Some(merged) => if !mv_full_oid(merged) { return false },
+            .Some(merged) => if !host_blood.util.is_full_oid(merged) { return false },
             .None => (),
         }
     }
@@ -877,13 +877,13 @@ priv fn mv_ancestor(git: MvGit, where: str, base: str, descendant: str) -> bool 
 }
 
 priv fn mv_commit(git: MvGit, where: str, commit: str) -> bool needs { std.sys.Process, std.sys.Clock } {
-    if !mv_full_oid(commit) { return false }
+    if !host_blood.util.is_full_oid(commit) { return false }
     let .Some(answer) = mv_run(git, where, ["rev-parse", "--verify", "--end-of-options", "${commit}^{commit}"]) else {
         return false
     }
     if !answer.ok { return false }
     let .Some(text) = mv_text_of(answer.out) else { return false }
-    let .Some(oid) = mv_without_newline(text) else { return false }
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return false }
     oid == commit
 }
 
@@ -896,8 +896,8 @@ priv fn mv_ref_tip(git: MvGit, where: str, reference: str) -> Option<Option<str>
         return .None
     }
     let .Some(text) = mv_text_of(answer.out) else { return .None }
-    let .Some(oid) = mv_without_newline(text) else { return .None }
-    if !mv_full_oid(oid) { return .None }
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) { return .None }
     .Some(.Some(oid))
 }
 
@@ -908,24 +908,7 @@ priv fn mv_text_of(move out: Vec<u8>) -> Option<str> {
     }
 }
 
-priv fn mv_without_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") { return .None }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
-}
-
 priv fn mv_heads_ref(text: str) -> bool {
     text.starts_with("refs/heads/") && text.len() > 11
 }
 
-priv fn mv_full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40 && n != 64 { return false }
-    for i in 0..n {
-        let byte = text.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower { return false }
-    }
-    true
-}

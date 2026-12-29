@@ -596,7 +596,7 @@ priv fn ge_live(git: GeGit, root: str) -> GeLive needs { std.sys.Env, std.sys.Fs
         .Some(path) => {
             if !path.is_empty() {
                 let name = ge_basename(path.clone())
-                let valid_name = name.starts_with("sharedindex.") && ge_full_oid(name[12..name.len()].clone())
+                let valid_name = name.starts_with("sharedindex.") && host_blood.util.is_full_oid(name[12..name.len()].clone())
                 if !valid_name {
                     let _ = ge_discard(scratch.clone())
                     fail .Unavailable
@@ -648,7 +648,7 @@ priv fn ge_mount_root(mount: Mount) -> str needs { std.sys.Fs } fails { Error } 
 }
 
 priv fn ge_validate_pin(pin: str) fails { Error } {
-    if !ge_full_oid(pin) { fail .Unavailable }
+    if !host_blood.util.is_full_oid(pin) { fail .Unavailable }
     ()
 }
 
@@ -693,7 +693,7 @@ priv fn ge_verify_rev(git: GeGit, root: str, value: str, pin: Option<str>) -> st
                 .Some(text) => text,
                 .None => fail .Unavailable,
             }
-            if !ge_full_oid(oid.clone()) { fail .Unavailable }
+            if !host_blood.util.is_full_oid(oid.clone()) { fail .Unavailable }
             oid
         },
     }
@@ -952,18 +952,6 @@ priv fn ge_basename(path: str) -> str {
         if path.byte(index) == 47u8 { last = index + 1u64 }
     }
     path[last..path.len()].clone()
-}
-
-priv fn ge_full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40u64 && n != 64u64 { return false }
-    for index in 0..n {
-        let byte = text.byte(index)
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower { return false }
-    }
-    true
 }
 
 priv fn ge_has_control(text: str) -> bool {

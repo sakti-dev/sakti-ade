@@ -244,18 +244,6 @@ priv fn ck_trim_line(text: str) -> Option<str> {
     .Some(text[0..end].clone())
 }
 
-priv fn ck_full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40u64 && n != 64u64 { return false }
-    for i in 0..n {
-        let byte = text.byte(i)
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower { return false }
-    }
-    true
-}
-
 // ---------------------------------------------------------------------------------------------
 // Durable authority and checked-out identity
 // ---------------------------------------------------------------------------------------------
@@ -336,7 +324,7 @@ priv fn ck_live_authority(db_path: str, run: CoordinationRun) -> Result<ck_Autho
             )?
             let .Some(row) = found else { return .Err(.StaleAttempt) }
             let .Some(base) = row.base_commit else { return .Err(.StaleAttempt) }
-            if !ck_full_oid(base.clone()) { return .Err(.Failed) }
+            if !host_blood.util.is_full_oid(base.clone()) { return .Err(.Failed) }
             if ck_table_exists("blood_multi_worker_control") {
                 let controls = sql.query_opt<CkControlRow>(
                     "SELECT build_id AS build_id, slice_id AS slice_id, mission_id AS mission_id,
@@ -421,7 +409,7 @@ priv fn ck_takeover_authority(
             )?
             let .Some(found) = row else { return .Err(.StaleAttempt) }
             let .Some(base) = found.base_commit else { return .Err(.StaleAttempt) }
-            if !ck_full_oid(base.clone()) { return .Err(.Failed) }
+            if !host_blood.util.is_full_oid(base.clone()) { return .Err(.Failed) }
             .Ok(ck_Authority { base: base })
         }
     } catch {
@@ -688,7 +676,7 @@ pub fn validate_takeover_worktree(
             return .Err(.Failed)
         }
     }
-    if !ck_full_oid(base.clone()) {
+    if !host_blood.util.is_full_oid(base.clone()) {
         return .Err(.Failed)
     }
     let .Some(git) = ck_git_tool() else { return .Err(.Failed) }
@@ -716,7 +704,7 @@ pub fn validate_takeover_worktree(
 priv fn ck_commit_base(git: ck_GitTool, where: str, base: str) -> bool needs {
     std.sys.Process, std.sys.Clock,
 } {
-    if !ck_full_oid(base.clone()) { return false }
+    if !host_blood.util.is_full_oid(base.clone()) { return false }
     let .Some(text) = ck_git_text(
         git,
         where,
@@ -793,7 +781,7 @@ priv fn ck_snapshot_tree(git: ck_GitTool, worktree: str, base: str) -> Result<st
         return .Err(.Failed)
     }
     let .Some(tree) = ck_trim_line(written) else { return .Err(.Failed) }
-    if !ck_full_oid(tree.clone()) { return .Err(.Failed) }
+    if !host_blood.util.is_full_oid(tree.clone()) { return .Err(.Failed) }
     .Ok(tree)
 }
 
@@ -809,7 +797,7 @@ priv fn ck_tree_of_commit(git: ck_GitTool, where: str, commit: str) -> Option<st
         return .None
     }
     let .Some(oid) = ck_trim_line(text) else { return .None }
-    if !ck_full_oid(oid.clone()) { return .None }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .None }
     .Some(oid)
 }
 
@@ -837,7 +825,7 @@ priv fn ck_ref_tip(git: ck_GitTool, where: str, reference: str) -> Option<Option
         return .None
     }
     let .Some(oid) = ck_trim_line(text) else { return .None }
-    if !ck_full_oid(oid.clone()) { return .None }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .None }
     .Some(.Some(oid))
 }
 
@@ -845,7 +833,7 @@ priv fn ck_ref_tip(git: ck_GitTool, where: str, reference: str) -> Option<Option
 priv fn ck_commit_matches(git: ck_GitTool, where: str, commit: str, base: str, tree: str) -> bool needs {
     std.sys.Process, std.sys.Clock,
 } {
-    if !ck_full_oid(commit.clone()) || !ck_full_oid(base.clone()) || !ck_full_oid(tree.clone()) {
+    if !host_blood.util.is_full_oid(commit.clone()) || !host_blood.util.is_full_oid(base.clone()) || !host_blood.util.is_full_oid(tree.clone()) {
         return false
     }
     let .Some(commit_tree) = ck_tree_of_commit(git, where.clone(), commit.clone()) else {
@@ -884,7 +872,7 @@ priv fn ck_make_commit(git: ck_GitTool, where: str, tree: str, base: str) -> Res
         .Err(_) => return .Err(.Failed),
     }
     let .Some(oid) = ck_trim_line(text) else { return .Err(.Failed) }
-    if !ck_full_oid(oid.clone()) { return .Err(.Failed) }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .Err(.Failed) }
     .Ok(oid)
 }
 

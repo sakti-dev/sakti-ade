@@ -782,7 +782,7 @@ priv fn recovery_context(path: str, job: QueuedJob) -> Option<str> needs { std.s
     let outcome = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Option<str> {
-                let rows = sql_rows_tx(tx,
+                let rows = host_blood.db.sql_rows_tx(tx,
                     "SELECT r.build_id,b.revision,substr(b.specification,1,12000),b.state,r.operation_count
                      FROM leader_build_recovery r JOIN build_authorizations b USING(build_id)
                      WHERE r.turn_id=? AND b.mission_id=?",
@@ -794,7 +794,7 @@ priv fn recovery_context(path: str, job: QueuedJob) -> Option<str> needs { std.s
                 let spec = text_cell(rows, 0, 2)?
                 let state = text_cell(rows, 0, 3)?
                 let count = u64_cell(rows, 0, 4)?
-                let blocked = sql_rows_tx(tx,
+                let blocked = host_blood.db.sql_rows_tx(tx,
                     "SELECT slice_id,state,coalesce(error_code,'') FROM blood_multi_slices
                      WHERE build_id=? AND state IN ('failed','interrupted') AND error_code IS NOT 'slice_retired'
                      ORDER BY ordinal LIMIT 20",

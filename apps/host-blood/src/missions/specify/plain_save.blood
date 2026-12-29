@@ -110,7 +110,7 @@ pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms:
             }
         }
         let number = gate.current + 1
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
              VALUES(?,?,'user',NULL,?)",
             [
@@ -119,7 +119,7 @@ pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms:
                 sql.text(std.json.encode(content.clone())),
             ],
         )?
-        let reference_table = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
+        let reference_table = host_blood.db.sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
         if gate.current != 0u64 && !reference_table.is_empty() {
             inherit_reference_rows(tx, mission_id.clone(), gate.current, number) catch {
                 _ => fail StoreError.Unavailable,
@@ -133,7 +133,7 @@ pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms:
             },
         }
         if gate.current == 0 {
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
                 [
                     sql.text(mission_id.clone()),
@@ -141,7 +141,7 @@ pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms:
                 ],
             )?
         } else {
-            let updated = sql_exec_tx(tx, 
+            let updated = host_blood.db.sql_exec_tx(tx, 
                 "UPDATE mission_delivery_gate SET spec_revision=?
                  WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
                 [
@@ -154,7 +154,7 @@ pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms:
                 fail StoreError.StaleRevision
             }
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'save',?,?)",
             [

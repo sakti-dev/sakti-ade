@@ -86,7 +86,7 @@ pub layer ExplorationEvidence.Git(pins: Vec<EvidencePin>): ExplorationEvidence n
     std.sys.Clock,
 } {
     fn excerpts() -> Vec<EvidenceExcerpt> fails { EvidenceError } {
-        let .Some(program) = ev_git_program() else { fail .Unavailable }
+        let .Some(program) = host_blood.util.git_program() else { fail .Unavailable }
         let selected: Vec<ProjectFiles> = []
         for pin in pins.view_of() {
             if !ev_verify_pin(program, pin) { fail .Unavailable }
@@ -126,7 +126,7 @@ pub layer ExplorationEvidence.Git(pins: Vec<EvidencePin>): ExplorationEvidence n
     fn read(project_id: str, path: str) -> str fails { EvidenceError } {
         let .Some(pin) = ev_find_pin(pins, project_id) else { fail .UnknownProject }
         let .Some(cleaned) = ev_relative_path(path) else { fail .InvalidPath }
-        let .Some(program) = ev_git_program() else { fail .Unavailable }
+        let .Some(program) = host_blood.util.git_program() else { fail .Unavailable }
         if !ev_verify_pin(program, pin) { fail .Unavailable }
         let raw = ev_git_dir(program, pin, ["ls-tree", "-l", "-z", pin.commit.clone(), "--", cleaned.clone()], 16384u64, false) ?? fail .Unavailable
         let entries = ev_parse_tree(raw.data)
@@ -150,7 +150,7 @@ pub layer ExplorationEvidence.Git(pins: Vec<EvidencePin>): ExplorationEvidence n
         if query.is_empty() || query.len() > EV_MAX_QUERY_BYTES || ev_has_control(query) {
             fail .InvalidPath
         }
-        let .Some(program) = ev_git_program() else { fail .Unavailable }
+        let .Some(program) = host_blood.util.git_program() else { fail .Unavailable }
         if !ev_verify_pin(program, pin) { fail .Unavailable }
         let raw = ev_git_dir(program, pin, ["ls-tree", "-rzl", "--full-tree", pin.commit.clone()], EV_MAX_TREE_BYTES, true) ?? fail .Unavailable
         let entries = ev_parse_tree(raw.data)
@@ -316,19 +316,6 @@ priv fn ev_regular_mode(mode: str) -> bool {
 }
 
 /// The first regular `git` on an absolute `PATH` entry, matching the Project resolver.
-priv fn ev_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var("PATH") ?? return .None
-    for dir in std.path.split_paths(path) {
-        if std.path.is_abs(dir) {
-            let candidate = std.path.join(dir, "git")
-            let resolved = std.path.resolve(candidate) ?? continue
-            let stat = std.sys.Fs.lstat(resolved) ?? continue
-            if stat.kind is .File { return .Some(candidate) }
-        }
-    }
-    .None
-}
-
 /// Global Git guards shared by every evidence child.
 priv fn ev_git_guard(mut cmd: std.sys.Command) {
     std.sys.arg(mut cmd, "--no-pager")
@@ -353,27 +340,11 @@ priv fn ev_git_guard(mut cmd: std.sys.Command) {
     std.sys.arg(mut cmd, "--literal-pathspecs")
 }
 
-priv fn ev_git_environment() -> Vec<str> {
-    let entries: Vec<str> = []
-    entries.push("LC_ALL=C")
-    entries.push("PATH=/dev/null")
-    entries.push("GIT_EXEC_PATH=/dev/null")
-    entries.push("GIT_CONFIG_NOSYSTEM=1")
-    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
-    entries.push("GIT_ATTR_NOSYSTEM=1")
-    entries.push("GIT_OPTIONAL_LOCKS=0")
-    entries.push("GIT_ALLOW_PROTOCOL=")
-    entries.push("GIT_TERMINAL_PROMPT=0")
-    entries.push("GIT_NO_LAZY_FETCH=1")
-    entries.push("GIT_NO_REPLACE_OBJECTS=1")
-    entries
-}
-
 /// Verify the saved checkout identity and commit object for a resumed reader.
 pub fn evidence_pin_is_available(pin: EvidencePin) -> bool needs {
     std.sys.Process, std.sys.Fs, std.sys.Env,
 } {
-    let .Some(program) = ev_git_program() else { return false }
+    let .Some(program) = host_blood.util.git_program() else { return false }
     if !ev_verify_pin(program, pin) { return false }
     let .Some(kind) = ev_git_in(program, pin.root, ["cat-file", "-t", pin.commit.clone()], 64u64) else { return false }
     kind == "commit\n"
@@ -391,19 +362,13 @@ priv fn ev_verify_pin(program: str, pin: EvidencePin) -> bool needs { std.sys.Pr
     let common_stat = std.sys.Fs.lstat(common) ?? return false
     if common_stat.kind != .Dir { return false }
     let .Some(top_text) = ev_git_in(program, pin.root, ["rev-parse", "--path-format=absolute", "--show-toplevel"], 4096u64) else { return false }
-    let .Some(top_line) = ev_without_newline(top_text) else { return false }
+    let .Some(top_line) = host_blood.util.without_final_newline(top_text) else { return false }
     let top = std.path.resolve(top_line) ?? return false
     if top != pin.root { return false }
     let .Some(common_text) = ev_git_in(program, pin.root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4096u64) else { return false }
-    let .Some(common_line) = ev_without_newline(common_text) else { return false }
+    let .Some(common_line) = host_blood.util.without_final_newline(common_text) else { return false }
     let current_common = std.path.resolve(common_line) ?? return false
     current_common == pin.common_dir
-}
-
-priv fn ev_without_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") { return .None }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
 }
 
 /// Run one guarded query in a worktree with fixed arguments.
@@ -413,7 +378,7 @@ priv fn ev_git_in(program: str, where: str, args: [str], limit: u64) -> Option<s
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, where)
     for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
-    cmd.env = .Some(ev_git_environment())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, EV_GIT_TIMEOUT_NS)
     let out = std.sys.run_bytes(cmd, limit) ?? return .None
     if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
@@ -433,7 +398,7 @@ priv fn ev_git_dir(program: str, pin: EvidencePin, args: [str], limit: u64, allo
     std.sys.arg(mut cmd, "--git-dir")
     std.sys.arg(mut cmd, pin.common_dir)
     for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
-    cmd.env = .Some(ev_git_environment())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, EV_GIT_TIMEOUT_NS)
     let out = std.sys.run_bytes(cmd, limit) ?? return .None
     if out.timed_out || out.spawn.is_some() { return .None }

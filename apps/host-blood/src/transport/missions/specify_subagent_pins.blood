@@ -203,41 +203,10 @@ priv fn sp_git_guard(mut cmd: std.sys.Command) {
     std.sys.arg(mut cmd, "maintenance.auto=false")
 }
 
-priv fn sp_git_environment() -> Vec<str> {
-    let entries: Vec<str> = []
-    entries.push("LC_ALL=C")
-    entries.push("PATH=/dev/null")
-    entries.push("GIT_EXEC_PATH=/dev/null")
-    entries.push("GIT_CONFIG_NOSYSTEM=1")
-    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
-    entries.push("GIT_ATTR_NOSYSTEM=1")
-    entries.push("GIT_OPTIONAL_LOCKS=0")
-    entries.push("GIT_ALLOW_PROTOCOL=")
-    entries.push("GIT_TERMINAL_PROMPT=0")
-    entries.push("GIT_NO_LAZY_FETCH=1")
-    entries.push("GIT_NO_REPLACE_OBJECTS=1")
-    entries
-}
-
-priv fn sp_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var("PATH") ?? return .None
-    for dir in std.path.split_paths(path) {
-        if std.path.is_abs(dir) {
-            let candidate = std.path.join(dir, "git")
-            let target = std.path.resolve(candidate) ?? continue
-            let stat = std.sys.Fs.lstat(target) ?? continue
-            if stat.kind is .File {
-                return .Some(candidate)
-            }
-        }
-    }
-    .None
-}
-
 priv fn sp_head_commit(where: str, expected: str) -> bool needs {
     std.sys.Process, std.sys.Env, std.sys.Fs,
 } {
-    let .Some(git) = sp_git_program() else { return false }
+    let .Some(git) = host_blood.util.git_program() else { return false }
     let cmd = std.sys.command(git)
     sp_git_guard(mut cmd)
     std.sys.arg(mut cmd, "-C")
@@ -246,7 +215,7 @@ priv fn sp_head_commit(where: str, expected: str) -> bool needs {
     std.sys.arg(mut cmd, "--verify")
     std.sys.arg(mut cmd, "--end-of-options")
     std.sys.arg(mut cmd, "HEAD^{commit}")
-    cmd.env = .Some(sp_git_environment())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, SP_GIT_TIMEOUT_NS)
     let out = std.sys.run_bytes(cmd, SP_GIT_OUTPUT_LIMIT) ?? return false
     if out.timed_out || out.truncated || out.spawn.is_some() {

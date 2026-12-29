@@ -344,7 +344,7 @@ priv fn ps_pinned_commit(tree: ViewRoot) -> str fails { Error } {
     let chosen = tree.commit.clone()
     match chosen {
         .Some(pin) => {
-            if !ps_full_oid(pin.clone()) { fail .InvalidPath }
+            if !host_blood.util.is_full_oid(pin.clone()) { fail .InvalidPath }
             pin.clone()
         },
         .None => fail .Forbidden,
@@ -478,22 +478,10 @@ priv fn ps_without_newline(text: str) -> Option<str> {
     .Some(text[0..end].clone())
 }
 
-priv fn ps_full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40u64 && n != 64u64 { return false }
-    for index in 0..n {
-        let byte = text.byte(index)
-        let digit = byte >= 48u8 && byte <= 57u8
-        let lower = byte >= 97u8 && byte <= 102u8
-        if !digit && !lower { return false }
-    }
-    true
-}
-
 priv fn ps_object_is_commit(git: PsGit, where: str, oid: str) -> bool needs {
     std.sys.Process, std.sys.Clock,
 } {
-    if !ps_full_oid(oid.clone()) { return false }
+    if !host_blood.util.is_full_oid(oid.clone()) { return false }
     let .Some(kind) = ps_git_text(git, where.clone(), ["cat-file", "-t", oid.clone()], 64u64) else {
         return false
     }
@@ -655,7 +643,7 @@ priv fn ps_parse_entry(record: [u8]) -> Option<PsEntry> {
         .Ok(text) => text.clone(),
         .Err(_) => return .None,
     }
-    if !ps_full_oid(oid.clone()) { return .None }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .None }
     let size_text = match try std.text.from_utf8_slice(tokens[3].view_of()) {
         .Ok(text) => text.clone(),
         .Err(_) => return .None,

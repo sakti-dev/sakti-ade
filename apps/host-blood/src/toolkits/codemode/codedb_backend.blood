@@ -546,7 +546,7 @@ priv fn cb_git_paths(
         .None => args.push("--exclude-standard"),
     }
     args.push("--")
-    let env = cb_git_env()
+    let env = host_blood.util.git_environment()
     env.push("GIT_DIR=${git_dir}")
     env.push("GIT_WORK_TREE=${root}")
     let out = cb_run_git_raw(program, root, args, env, CODEDB_PATH_LIST_BYTES + 1u64, deadline)?
@@ -628,7 +628,7 @@ priv fn cb_capture_pinned(
     let .Some(program) = cb_git_program() else { fail .Unavailable }
     let root = query.worktree_root.clone()
     let args: Vec<str> = ["ls-tree", "-l", "-z", "-r", commit.clone(), "--"]
-    let env = cb_git_env()
+    let env = host_blood.util.git_environment()
     let out = cb_run_git_raw(program.clone(), root.clone(), args, env.clone(), CODEDB_GIT_INVENTORY_BYTES, deadline)?
     if out.truncated || out.stdout.len() > CODEDB_GIT_INVENTORY_BYTES { fail .Unavailable }
     let ok = match out.status {
@@ -980,22 +980,6 @@ priv fn cb_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
         }
     }
     .None
-}
-
-priv fn cb_git_env() -> Vec<str> {
-    let env: Vec<str> = []
-    env.push("LC_ALL=C")
-    env.push("PATH=/dev/null")
-    env.push("GIT_EXEC_PATH=/dev/null")
-    env.push("GIT_CONFIG_NOSYSTEM=1")
-    env.push("GIT_CONFIG_GLOBAL=/dev/null")
-    env.push("GIT_ATTR_NOSYSTEM=1")
-    env.push("GIT_OPTIONAL_LOCKS=0")
-    env.push("GIT_ALLOW_PROTOCOL=")
-    env.push("GIT_TERMINAL_PROMPT=0")
-    env.push("GIT_NO_LAZY_FETCH=1")
-    env.push("GIT_NO_REPLACE_OBJECTS=1")
-    env
 }
 
 priv fn cb_git_guards(mut cmd: std.sys.Command) {

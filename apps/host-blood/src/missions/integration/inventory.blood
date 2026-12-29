@@ -1013,7 +1013,7 @@ priv fn retry_verify_git(check: IntegrationRetryCheck) -> () needs {
     }
     let root = checkout.root_path.clone()
     let .Some(git) = git_tool() else { fail IntegrationRetryError.Stale }
-    if !full_oid(check.pin_base) || !full_oid(check.pin_tip) {
+    if !host_blood.util.is_full_oid(check.pin_base) || !host_blood.util.is_full_oid(check.pin_tip) {
         fail IntegrationRetryError.Stale
     }
     let .Some(_) = commit_base(git, root.clone(), check.pin_base) else {
@@ -1582,7 +1582,7 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
             _ => fail IntegrationRetryError.Stale,
         }
         let root = checkout.root_path.clone()
-        if !full_oid(member.base_commit)
+        if !host_blood.util.is_full_oid(member.base_commit)
             || commit_base(git, root.clone(), member.base_commit.clone()) is .None
         {
             fail IntegrationRetryError.Stale
@@ -1591,7 +1591,7 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
         let .Some(.Some(tip)) = ref_tip(git, root.clone(), reference) else {
             fail IntegrationRetryError.Stale
         }
-        if !full_oid(tip) || commit_base(git, root.clone(), tip.clone()) is .None {
+        if !host_blood.util.is_full_oid(tip) || commit_base(git, root.clone(), tip.clone()) is .None {
             fail IntegrationRetryError.Stale
         }
         if guarded_text(
@@ -1623,9 +1623,9 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
     if target_tip.is_empty() || target_root.is_empty() {
         fail IntegrationRetryError.Stale
     }
-    if !full_oid(check.attempt_base)
+    if !host_blood.util.is_full_oid(check.attempt_base)
         || commit_base(git, target_root.clone(), check.attempt_base.clone()) is .None
-        || !full_oid(check.result_commit)
+        || !host_blood.util.is_full_oid(check.result_commit)
         || commit_base(git, target_root.clone(), check.result_commit.clone()) is .None
     {
         fail IntegrationRetryError.Stale
@@ -1659,7 +1659,7 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
     }
     match check.before_oid.clone() {
         .Some(before) => {
-            if !full_oid(before)
+            if !host_blood.util.is_full_oid(before)
                 || commit_base(git, target_root.clone(), before.clone()) is .None
             {
                 fail IntegrationRetryError.Stale
@@ -1714,8 +1714,8 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
                 fail IntegrationRetryError.Stale
             }
             if slice.attempt_id != .Some(integration_attempt)
-                || !full_oid(previous_tip.clone())
-                || !full_oid(commit_oid.clone())
+                || !host_blood.util.is_full_oid(previous_tip.clone())
+                || !host_blood.util.is_full_oid(commit_oid.clone())
                 || commit_base(git, slice_root.clone(), previous_tip) is .None
                 || commit_base(git, slice_root.clone(), commit_oid.clone()) is .None
             {
@@ -1732,7 +1732,7 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
             }
             match slice.attempt_base.clone() {
                 .Some(base) => {
-                    if !full_oid(base.clone())
+                    if !host_blood.util.is_full_oid(base.clone())
                         || commit_base(git, slice_root.clone(), base) is .None
                     {
                         fail IntegrationRetryError.Stale
@@ -1750,7 +1750,7 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
         if slice.state == "failed" || slice.state == "interrupted" {
             match slice.attempt_base.clone() {
                 .Some(base) => {
-                    if !full_oid(base.clone())
+                    if !host_blood.util.is_full_oid(base.clone())
                         || commit_base(git, slice_root.clone(), base) is .None
                     {
                         fail IntegrationRetryError.Stale
@@ -1785,9 +1785,9 @@ priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
             },
             .None => (),
         }
-        if !full_oid(attempt_base.clone())
+        if !host_blood.util.is_full_oid(attempt_base.clone())
             || commit_base(git, slice_root.clone(), attempt_base.clone()) is .None
-            || !full_oid(result_commit.clone())
+            || !host_blood.util.is_full_oid(result_commit.clone())
             || commit_base(git, slice_root.clone(), result_commit.clone()) is .None
         {
             fail IntegrationRetryError.Stale

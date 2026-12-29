@@ -111,7 +111,7 @@ priv fn la_authority_sql_tx(
     if mission_id.is_empty() || turn_id.is_empty() {
         return .Err(.InvalidRequest)
     }
-    let turn_rows = match try sql_rows_tx(tx, 
+    let turn_rows = match try host_blood.db.sql_rows_tx(tx, 
         "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,'')
          FROM specify_turns t
          JOIN mission_approvals a ON a.mission_id=t.mission_id
@@ -135,7 +135,7 @@ priv fn la_authority_sql_tx(
     let .Some(build_id) = lc_text(turn_rows, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
     if build_id.is_empty() { return .Err(.RetiredOwner) }
     let admitted_build: Option<str> = if lc_table_exists(tx, "blood_leader_turn_builds") {
-        let admitted = match try sql_rows_tx(tx, 
+        let admitted = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         ) {
@@ -152,7 +152,7 @@ priv fn la_authority_sql_tx(
     }
 
     let stamp = if lc_table_exists(tx, "specify_approvals") {
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),coalesce(s.version,1),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -170,7 +170,7 @@ priv fn la_authority_sql_tx(
             .Err(_) => return .Err(.StoreUnavailable),
         }
     } else {
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),coalesce(s.version,1),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -213,7 +213,7 @@ priv fn la_authority_sql_tx(
     }
 
     if lc_table_exists(tx, "lifecycle_merged_projects") {
-        let merged = match try sql_rows_tx(tx, 
+        let merged = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? LIMIT 1",
             [sql.text(build_id.clone())],
         ) {
@@ -223,7 +223,7 @@ priv fn la_authority_sql_tx(
         if !merged.is_empty() { return .Err(.MergeFence) }
     }
     if lc_table_exists(tx, "mission_merge_operations") {
-        let in_flight = match try sql_rows_tx(tx, 
+        let in_flight = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM mission_merge_operations
              WHERE build_id=? AND state IN ('queued','running','recovering') LIMIT 1",
             [sql.text(build_id.clone())],
@@ -233,7 +233,7 @@ priv fn la_authority_sql_tx(
         }
         if !in_flight.is_empty() { return .Err(.MergeFence) }
         if lc_table_exists(tx, "mission_merge_steps") {
-            let steps = match try sql_rows_tx(tx, 
+            let steps = match try host_blood.db.sql_rows_tx(tx, 
                 "SELECT 1 FROM mission_merge_steps m
                  JOIN mission_merge_operations o USING(operation_id)
                  WHERE o.build_id=? AND m.state IN ('merging','repairing','uncertain') LIMIT 1",
@@ -246,7 +246,7 @@ priv fn la_authority_sql_tx(
         }
     }
     if lc_table_exists(tx, "blood_multi_merge_operations") {
-        let landed = match try sql_rows_tx(tx, 
+        let landed = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_multi_merge_operations
              WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
             [
@@ -275,7 +275,7 @@ priv fn la_effective_mode_sql_tx(
     build_id: str,
 ) -> Result<host_blood.missions.delivery.PermissionMode, LeaderApprovalError> needs { sql.Db, std.sys.Fs } {
     if lc_table_exists(tx, "worker_modes") {
-        let rows = match try sql_rows_tx(tx, 
+        let rows = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT mode FROM worker_modes WHERE build_id=?",
             [sql.text(build_id.clone())],
         ) {
@@ -305,7 +305,7 @@ priv fn la_identity_matches_sql_tx(
         if !lc_table_exists(tx, "blood_work_slice_takeovers") {
             return .Ok(false)
         }
-        let live = match try sql_rows_tx(tx, 
+        let live = match try host_blood.db.sql_rows_tx(tx, 
             LA_TAKEOVER_SQL,
             [
                 sql.text(bound.build_id.clone()),
@@ -331,7 +331,7 @@ priv fn la_identity_matches_sql_tx(
         if !lc_table_exists(tx, "blood_takeover_mount_pins") {
             return .Ok(false)
         }
-        let pins = match try sql_rows_tx(tx, 
+        let pins = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT project_id,path,directory_id,base_commit
              FROM blood_takeover_mount_pins
              WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
@@ -359,7 +359,7 @@ priv fn la_identity_matches_sql_tx(
         }
     } else {
         if !lc_table_exists(tx, "build_members") { return .Ok(false) }
-        let rows = match try sql_rows_tx(tx, 
+        let rows = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT base_commit,coalesce(directory_id,''),coalesce(path,''),state
              FROM build_members WHERE build_id=? AND project_id=?",
             [
@@ -424,7 +424,7 @@ priv fn la_active_takeover_slices(
                 {
                     return .Ok([])
                 }
-                let rows = match try sql_rows_tx(tx,
+                let rows = match try host_blood.db.sql_rows_tx(tx,
                     "SELECT t.slice_id FROM blood_work_slice_takeovers t
                      JOIN blood_multi_builds b ON b.build_id=t.build_id
                      WHERE t.build_id=? AND b.mission_id=? AND t.owner_kind='leader' AND t.state='active'
@@ -462,7 +462,7 @@ priv fn la_build_member_material(
                 if !lc_table_exists(tx, "build_members") {
                     return .Ok("".clone())
                 }
-                let rows = match try sql_rows_tx(tx,
+                let rows = match try host_blood.db.sql_rows_tx(tx,
                     "SELECT project_id,base_commit,coalesce(directory_id,''),coalesce(path,''),state
                      FROM build_members WHERE build_id=? ORDER BY project_id",
                     [sql.text(build_id.clone())],
@@ -585,7 +585,7 @@ pub fn leader_approval_grant(
                     return .Err(.InvalidRequest)
                 }
                 if lc_table_exists(tx, "mission_members") {
-                    let members = match try sql_rows_tx(tx,
+                    let members = match try host_blood.db.sql_rows_tx(tx,
                         "SELECT 1 FROM mission_members WHERE mission_id=? AND project_id=?",
                         [
                             sql.text(before.mission_id.clone()),
@@ -597,7 +597,7 @@ pub fn leader_approval_grant(
                     }
                     if members.is_empty() { return .Err(.InvalidRequest) }
                 }
-                let rows = match try sql_rows_tx(tx,
+                let rows = match try host_blood.db.sql_rows_tx(tx,
                     "SELECT base_commit,coalesce(directory_id,''),coalesce(path,''),state
                      FROM build_members WHERE build_id=? AND project_id=?",
                     [
@@ -950,7 +950,7 @@ priv fn la_persist_mode_sql_tx(
         return .Ok(false)
     }
     let label = host_blood.toolkits.codemode.approval_mode_key(next)
-    let changed = match try sql_exec_tx(tx, 
+    let changed = match try host_blood.db.sql_exec_tx(tx, 
         "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)
          ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
         [

@@ -21,7 +21,7 @@ priv struct ControlReceipt {
 }
 
 priv fn control_receipt(tx: sql.Tx, request_id: str) -> Option<ControlReceipt> needs { sql.Db, std.sys.Fs } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT mission_id,kind,payload,result_key FROM specify_operations WHERE request_id=?",
         [sql.text(request_id)],
     )?
@@ -75,14 +75,14 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
         discard_pending(tx, request.turn_id.clone())?
         settle_leader_launch(tx, request.turn_id, false, false)?
         settle_leader_rework(tx, request.turn_id, false, false, .Some("user_cancelled"), ts_ms)?
-        let updated = sql_exec_tx(tx, 
+        let updated = host_blood.db.sql_exec_tx(tx, 
             update,
             [sql.text(mission_id.clone()), sql.text(request.turn_id.clone())],
         )?
         if updated != 1 {
             fail StoreError.StaleAttempt
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'cancel',?,?)",
             [
@@ -179,7 +179,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
             error => fail StoreError.Rejected { error: error },
         }
         let number = gate.current + 1
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
              VALUES(?,?,'user',NULL,?)",
             [
@@ -188,7 +188,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
                 sql.text(std.json.encode(content)),
             ],
         )?
-        let reference_table = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
+        let reference_table = host_blood.db.sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
         if gate.current != 0u64 && !reference_table.is_empty() {
             inherit_reference_rows(tx, mission_id.clone(), gate.current, number) catch {
                 _ => fail StoreError.Unavailable,
@@ -202,7 +202,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
             },
         }
         if gate.current == 0 {
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
                 [
                     sql.text(mission_id.clone()),
@@ -210,7 +210,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
                 ],
             )?
         } else {
-            let updated = sql_exec_tx(tx, 
+            let updated = host_blood.db.sql_exec_tx(tx, 
                 "UPDATE mission_delivery_gate SET spec_revision=?
                  WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
                 [
@@ -223,7 +223,7 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
                 fail StoreError.StaleRevision
             }
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'save',?,?)",
             [
@@ -290,14 +290,14 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
             }
             return AcceptOutcome { turn, replayed: true }
         }
-        let busy = sql_rows_tx(tx, 
+        let busy = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM specify_turns WHERE mission_id=? AND state IN ('queued','running') LIMIT 1",
             [sql.text(mission_id.clone())],
         )?
         if !busy.is_empty() {
             fail StoreError.Busy
         }
-        let build_rows = sql_rows_tx(tx, 
+        let build_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT b.revision,
                     (SELECT count(*) FROM build_operations WHERE build_id=b.build_id), b.state
              FROM build_authorizations b
@@ -319,9 +319,9 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
         let operation_count = u64_cell(build_rows, 0, 1)?
         let state = text_cell(build_rows, 0, 2)?
         if state == "ready" || state == "preparing" {
-            let multi_tables = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_reviews'", [])?
+            let multi_tables = host_blood.db.sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_reviews'", [])?
             if multi_tables.is_empty() { fail StoreError.StaleRevision }
-            let blocked = sql_rows_tx(tx, 
+            let blocked = host_blood.db.sql_rows_tx(tx, 
                 "SELECT 1 FROM blood_multi_slices s
                  WHERE s.build_id=? AND s.state IN ('failed','interrupted')
                    AND s.error_code IS NOT 'slice_retired'
@@ -331,12 +331,12 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
             )?
             if blocked.is_empty() { fail StoreError.StaleRevision }
         }
-        let latest_selection = sql_rows_tx(tx, 
+        let latest_selection = host_blood.db.sql_rows_tx(tx, 
             "SELECT selection FROM specify_turns WHERE mission_id=? ORDER BY seq DESC LIMIT 1",
             [sql.text(mission_id.clone())],
         )?
         let selection_json = if latest_selection.is_empty() {
-            let mission_selection = sql_rows_tx(tx, 
+            let mission_selection = host_blood.db.sql_rows_tx(tx, 
                 "SELECT selection_json FROM mission_approvals WHERE mission_id=?",
                 [sql.text(mission_id.clone())],
             )?
@@ -348,7 +348,7 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
             text_cell(latest_selection, 0, 0)?
         }
         let turn_id = std.Uuid.text(std.Uuid.v4() ?? fail StoreError.Unavailable)
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
              VALUES(?,?,?,?,?,?,'queued')",
             [
@@ -360,7 +360,7 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
                 sql.int(revision.to_i64()),
             ],
         )?
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO leader_build_recovery(turn_id,build_id,operation_count)
              VALUES(?,?,?)",
             [
@@ -369,7 +369,7 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
                 sql.int(operation_count.to_i64()),
             ],
         )?
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'turn',?,?)",
             [
@@ -379,9 +379,9 @@ pub fn recover_for_build_with_outcome(path: str, mission_id: str, request: host_
                 sql.text(turn_id.clone()),
             ],
         )?
-        let adjustment_table = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'", [])?
+        let adjustment_table = host_blood.db.sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'", [])?
         if !adjustment_table.is_empty() {
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO leader_adjustment_messages
                  SELECT ?1,b.mission_id,a.conversation_id,?2,b.build_id,b.revision,
                         l.phase,l.round,l.version,l.review_id

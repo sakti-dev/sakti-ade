@@ -135,30 +135,10 @@ priv const CAPTAIN_EFFECTS_SQL: str =
        OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='plan'
             AND turn_id IN (?1,(SELECT attempt_id FROM captain_attempts WHERE logical_id=?1)))"
 
-priv fn cp_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn cp_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn cp_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
-    let .Some(record) = rows.items.get_view(row) else { return .None }
-    let .Some(val) = record.vals.get_view(column) else { return .None }
-    .Some(val.to_owned())
-}
-
 priv fn cp_text_cell(
     rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = cp_val_at(rows, row, column) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
     text.to_owned()
 }
@@ -166,7 +146,7 @@ priv fn cp_text_cell(
 priv fn cp_optional_text_cell(
     rows: sql.Rows, row: u64, column: u64,
 ) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = cp_val_at(rows, row, column) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { fail .Store }
     .Some(text.to_owned())
@@ -174,19 +154,19 @@ priv fn cp_optional_text_cell(
 
 priv fn cp_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = cp_val_at(rows, 0u64, 0u64) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
 }
 
 priv fn cp_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = cp_val_at(rows, row, column) else { return .None }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
     let .Some(text) = cell.as_str() else { return .None }
     .Some(text.to_owned())
 }
 
 priv fn cp_opt_i64(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = cp_val_at(rows, row, column) else { return .None }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
     cell.as_i64()
 }
 
@@ -203,7 +183,7 @@ priv fn cp_uuid(value: str) -> bool {
 priv fn cp_candidate(tx: sql.Tx) -> Option<(str, str)> needs {
     sql.Db,
 } fails { WorkspaceRecoveryError } {
-    let rows = cp_rows_tx(tx, CAPTAIN_CANDIDATE_SQL, []) catch { _ => fail .Store }
+    let rows = host_blood.db.sql_rows_tx(tx, CAPTAIN_CANDIDATE_SQL, []) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
     let logical = cp_text_cell(rows, 0u64, 0u64)?
     let attempt = cp_text_cell(rows, 0u64, 1u64)?
@@ -213,7 +193,7 @@ priv fn cp_candidate(tx: sql.Tx) -> Option<(str, str)> needs {
 priv fn cp_mission(tx: sql.Tx) -> str needs {
     sql.Db,
 } fails { WorkspaceRecoveryError } {
-    let rows = cp_rows_tx(tx, "SELECT mission_id FROM captain_identity WHERE singleton=1", []) catch {
+    let rows = host_blood.db.sql_rows_tx(tx, "SELECT mission_id FROM captain_identity WHERE singleton=1", []) catch {
         _ => fail .Store,
     }
     if rows.is_empty() { fail .Store }
@@ -223,7 +203,7 @@ priv fn cp_mission(tx: sql.Tx) -> str needs {
 priv fn cp_effects(tx: sql.Tx, logical: str) -> bool needs {
     sql.Db,
 } fails { WorkspaceRecoveryError } {
-    let rows = cp_rows_tx(tx, CAPTAIN_EFFECTS_SQL, [
+    let rows = host_blood.db.sql_rows_tx(tx, CAPTAIN_EFFECTS_SQL, [
         sql.text(logical),
     ]) catch { _ => fail .Store }
     cp_flag(rows)?
@@ -235,7 +215,7 @@ priv fn cp_blocker(
 ) -> Option<str> needs {
     sql.Db, std.sys.Fs, CaptainRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let rows = cp_rows_tx(tx, CAPTAIN_BLOCKER_SQL, [
+    let rows = host_blood.db.sql_rows_tx(tx, CAPTAIN_BLOCKER_SQL, [
         sql.text(logical.clone()),
     ]) catch { _ => fail .Store }
     if rows.is_empty() { fail .Store }
@@ -404,7 +384,7 @@ pub fn resume_captain_workspace_recovery(
                             if CaptainRecoveryAuthority.continuation_available() {
                                 let next_uuid = std.Uuid.v4() ?? fail .Store
                                 let next = std.Uuid.text(next_uuid)
-                                let updated = cp_exec_tx(tx,
+                                let updated = host_blood.db.sql_exec_tx(tx,
                                     "UPDATE captain_attempts SET attempt_id=?1,prior_proof=proof,proof=NULL
                                      WHERE logical_id=?2 AND attempt_id=?3 AND proof IS NOT NULL",
                                     [
@@ -414,14 +394,14 @@ pub fn resume_captain_workspace_recovery(
                                     ],
                                 ) catch { _ => fail .Store }
                                 if updated != 1i64 { fail .Store }
-                                let updated_turn = cp_exec_tx(tx,
+                                let updated_turn = host_blood.db.sql_exec_tx(tx,
                                     "UPDATE plan_turns SET status='running',error_code=NULL,error_project_id=NULL
                                      WHERE request_id=?1 AND status IN ('interrupted','failed')
                                        AND assistant_text=''",
                                     [sql.text(logical.clone())],
                                 ) catch { _ => fail .Store }
                                 if updated_turn != 1i64 { fail .Store }
-                                let _ = cp_exec_tx(tx,
+                                let _ = host_blood.db.sql_exec_tx(tx,
                                     "UPDATE explorations SET status='running',error_code=NULL,error_project_id=NULL
                                      WHERE request_id=?1 AND status IN ('interrupted','failed')",
                                     [sql.text(logical.clone())],
@@ -521,12 +501,12 @@ priv fn cpt_build_registry(
     match try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Option<(str, Vec<str>)> {
-                let rows = cp_rows_tx(
+                let rows = host_blood.db.sql_rows_tx(
                     tx, CPT_REGISTRY_SQL,
                     [sql.text(logical_id.clone())],
                 ) catch { _ => return .None }
                 if rows.len() > 128u64 { return .None }
-                let kind_rows = cp_rows_tx(
+                let kind_rows = host_blood.db.sql_rows_tx(
                     tx,
                     "SELECT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1)",
                     [sql.text(logical_id)],
@@ -544,7 +524,7 @@ priv fn cpt_build_registry(
                     let name = cp_opt_text(rows, i, 1u64) ?? return .None
                     let root_path = cp_opt_text(rows, i, 2u64) ?? return .None
                     let common = cp_opt_text(rows, i, 3u64) ?? return .None
-                    let pin_cell = cp_val_at(rows, i, 4u64) ?? return .None
+                    let pin_cell = host_blood.db.sql_val_at(rows, i, 4u64) ?? return .None
                     let pin_json = if pin_cell.is_null() {
                         "null"
                     } else {
@@ -618,20 +598,20 @@ priv fn cpt_inputs_current(
     match try {
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> bool {
-                let saved_rows = cp_rows_tx(
+                let saved_rows = host_blood.db.sql_rows_tx(
                     tx,
                     "SELECT inputs_revision FROM captain_attempts WHERE logical_id=?1",
                     [sql.text(logical_id.clone())],
                 ) catch { _ => return false }
                 if saved_rows.is_empty() { return false }
-                let saved_cell = cp_val_at(saved_rows, 0u64, 0u64) ?? return false
+                let saved_cell = host_blood.db.sql_val_at(saved_rows, 0u64, 0u64) ?? return false
                 if saved_cell.is_null() { return false }
                 let saved = (saved_cell.as_str() ?? return false).to_owned()
                 let checked_json = "["
                 let scoped: Vec<str> = []
                 for i in 0..ids.len() {
                     let id = ids[i].clone()
-                    let p_rows = cp_rows_tx(
+                    let p_rows = host_blood.db.sql_rows_tx(
                         tx,
                         "SELECT root_path FROM projects WHERE project_id=?1",
                         [sql.text(id.clone())],
@@ -640,14 +620,14 @@ priv fn cpt_inputs_current(
                     let root_path = cp_opt_text(p_rows, 0u64, 0u64) ?? return false
                     let head = cpt_git_text(root_path.clone(), ["rev-parse", "--verify", "HEAD^{commit}"]) ?? return false
                     let branch = cpt_git_text(root_path, ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? return false
-                    let pin_rows = cp_rows_tx(
+                    let pin_rows = host_blood.db.sql_rows_tx(
                         tx,
                         "SELECT x.commit_id FROM exploration_projects x JOIN explorations e USING(exploration_id)
                          WHERE e.request_id=?1 AND x.project_id=?2",
                         [sql.text(logical_id.clone()), sql.text(id.clone())],
                     ) catch { _ => return false }
                     if !pin_rows.is_empty() {
-                        let pin_cell = cp_val_at(pin_rows, 0u64, 0u64) ?? return false
+                        let pin_cell = host_blood.db.sql_val_at(pin_rows, 0u64, 0u64) ?? return false
                         if !pin_cell.is_null() {
                             let pin = (pin_cell.as_str() ?? return false).to_owned()
                             if pin != head { return false }

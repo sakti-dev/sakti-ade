@@ -99,7 +99,7 @@ priv fn mg_apply(intent: Intent, mission_ref: str, legacy: Option<LegacyGitFence
         || !host_blood.missions.specify.valid_uuid(pin.project_id) {
         fail .InvalidRequest
     }
-    if !mg_full_oid(pin.target_commit) || !mg_full_oid(pin.mission_commit) || !mg_full_oid(candidate) {
+    if !host_blood.util.is_full_oid(pin.target_commit) || !host_blood.util.is_full_oid(pin.mission_commit) || !host_blood.util.is_full_oid(candidate) {
         fail .InvalidRequest
     }
     if !mg_heads_ref(pin.target_branch) {
@@ -349,7 +349,7 @@ pub fn observe_legacy_merge(fence: LegacyGitFence) -> Option<LegacyMergeObservat
     let common = fence.member.location.common
     let candidate = fence.effect.candidate
     let target = fence.project.target_branch
-    if !mg_full_oid(candidate) || !mg_heads_ref(target) { return .None }
+    if !host_blood.util.is_full_oid(candidate) || !mg_heads_ref(target) { return .None }
     let marker = "refs/sakti/mission-merge/${fence.job.operation_id}/${fence.project.project_id}"
     let git = mg_git_tool() ?? return .None
     let listed = mg_run(git, root, ["show-ref", "--exists", marker.clone()]) ?? return .None
@@ -469,7 +469,7 @@ priv fn mg_placement(git: MgGit, root: str, branch: str) -> MgPlacement needs { 
         let .Some(head) = mg_text(git, root, ["symbolic-ref", "--no-recurse", "HEAD"]) else {
             fail .CheckoutUnavailable
         }
-        let .Some(name) = mg_without_newline(head) else { fail .CheckoutUnavailable }
+        let .Some(name) = host_blood.util.without_final_newline(head) else { fail .CheckoutUnavailable }
         if name != branch {
             fail .CheckoutUnavailable
         }
@@ -508,7 +508,7 @@ priv fn mg_clean(git: MgGit, root: str, expected: str) -> bool needs { std.sys.P
 /// Whether the repository has no Git operation already in progress and a regular index.
 priv fn mg_ordinary(git: MgGit, root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let .Some(admin_text) = mg_text(git, root, ["rev-parse", "--absolute-git-dir"]) else { return false }
-    let .Some(admin) = mg_without_newline(admin_text) else { return false }
+    let .Some(admin) = host_blood.util.without_final_newline(admin_text) else { return false }
     let .Some(index) = mg_present(std.path.join(admin, "index")) else { return false }
     if !index {
         return false
@@ -524,7 +524,7 @@ priv fn mg_ordinary(git: MgGit, root: str) -> bool needs { std.sys.Process, std.
         let .Some(text) = mg_text(git, root, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()]) else {
             return false
         }
-        let .Some(path) = mg_without_newline(text) else { return false }
+        let .Some(path) = host_blood.util.without_final_newline(text) else { return false }
         let .Some(present) = mg_present(path) else { return false }
         if present {
             return false
@@ -554,8 +554,8 @@ priv fn mg_ref_tip(git: MgGit, where: str, reference: str) -> Option<Option<str>
         return .None
     }
     let .Some(text) = mg_text_of(answer.out) else { return .None }
-    let .Some(oid) = mg_without_newline(text) else { return .None }
-    if !mg_full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(.Some(oid))
@@ -749,14 +749,6 @@ priv fn mg_text_of(move out: Vec<u8>) -> Option<str> {
 }
 
 /// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
-priv fn mg_without_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") {
-        return .None
-    }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
-}
-
 /// The NUL-separated fields of one Git listing, keeping empty record separators.
 priv fn mg_fields(text: str) -> Vec<str> {
     let fields: Vec<str> = []
@@ -775,19 +767,3 @@ priv fn mg_fields(text: str) -> Vec<str> {
     fields
 }
 
-/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
-priv fn mg_full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40 && n != 64 {
-        return false
-    }
-    for i in 0..n {
-        let byte = text.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
-}

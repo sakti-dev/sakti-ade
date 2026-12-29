@@ -161,10 +161,10 @@ pub layer Reviewer.Tools(data_root: str, helper: str, db_path: str): Reviewer ne
 /// Host-issued review identity, never derived from the current checkout tip.
 pub fn single_review_pin(input: Input, target_branch: str) -> Option<host_blood.missions.delivery.ProjectPin> {
     if input.build.deliverable.project_id.is_empty() || !mv_heads_ref(target_branch) { return .None }
-    if !mv_full_oid(input.build.base_commit) || !mv_full_oid(input.published.commit) { return .None }
+    if !host_blood.util.is_full_oid(input.build.base_commit) || !host_blood.util.is_full_oid(input.published.commit) { return .None }
     let .Some(candidate) = input.merge_candidate else { return .None }
     let .Some(target) = input.target_commit else { return .None }
-    if !mv_full_oid(candidate) || !mv_full_oid(target) { return .None }
+    if !host_blood.util.is_full_oid(candidate) || !host_blood.util.is_full_oid(target) { return .None }
     .Some(host_blood.missions.delivery.ProjectPin {
         project: host_blood.missions.delivery.ProjectBase {
             project_id: input.build.deliverable.project_id.clone(),

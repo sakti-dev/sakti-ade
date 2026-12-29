@@ -128,7 +128,7 @@ priv fn reopen_draft(draft: ManagedDraft) -> str needs { DraftRoot, std.sys.Proc
     if !host_mission_id(draft.mission_id) {
         fail .InvalidDraft
     }
-    if !full_oid(draft.base_oid) {
+    if !host_blood.util.is_full_oid(draft.base_oid) {
         fail .InvalidDraft
     }
     let .Some(git) = git_tool() else { fail .GitFailed }
@@ -175,7 +175,7 @@ priv fn draft_commit(git: GitTool, checkout: CheckoutIdentity, path: str) -> Opt
     let .Some(detached) = guarded_text(git, root, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_META_LIMIT, .None) else {
         return .None
     }
-    let .Some(name) = without_final_newline(detached) else { return .None }
+    let .Some(name) = host_blood.util.without_final_newline(detached) else { return .None }
     if name != "HEAD" {
         return .None
     }

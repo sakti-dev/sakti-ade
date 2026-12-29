@@ -553,13 +553,13 @@ priv fn ref_optional_blob_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Opt
 }
 
 priv fn ref_query(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
-    sql_rows_tx(tx, s, params) catch {
+    host_blood.db.sql_rows_tx(tx, s, params) catch {
         _ => fail ReferenceError.Database,
     }
 }
 
 priv fn ref_exec(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
-    sql_exec_tx(tx, s, params) catch {
+    host_blood.db.sql_exec_tx(tx, s, params) catch {
         _ => fail ReferenceError.Database,
     }
 }
@@ -927,22 +927,6 @@ priv fn ref_git_guard(mut cmd: std.sys.Command) {
     std.sys.arg(mut cmd, "--literal-pathspecs")
 }
 
-priv fn ref_git_environment() -> Vec<str> {
-    let entries: Vec<str> = []
-    entries.push("LC_ALL=C")
-    entries.push("PATH=/dev/null")
-    entries.push("GIT_EXEC_PATH=/dev/null")
-    entries.push("GIT_CONFIG_NOSYSTEM=1")
-    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
-    entries.push("GIT_ATTR_NOSYSTEM=1")
-    entries.push("GIT_OPTIONAL_LOCKS=0")
-    entries.push("GIT_ALLOW_PROTOCOL=")
-    entries.push("GIT_TERMINAL_PROMPT=0")
-    entries.push("GIT_NO_LAZY_FETCH=1")
-    entries.push("GIT_NO_REPLACE_OBJECTS=1")
-    entries
-}
-
 priv fn ref_git_run(program: str, where: str, args: Vec<str>, limit: u64, allow_truncated: bool) -> Option<RefGitOutput> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     ref_git_guard(mut cmd)
@@ -950,7 +934,7 @@ priv fn ref_git_run(program: str, where: str, args: Vec<str>, limit: u64, allow_
     for index in 0..args.len() {
         std.sys.arg(mut cmd, args[index].clone())
     }
-    cmd.env = .Some(ref_git_environment())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, REF_GIT_TIMEOUT_NS)
     let out = std.sys.run_bytes(cmd, limit) ?? return .None
     if out.timed_out || out.spawn.is_some() {

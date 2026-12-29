@@ -41,7 +41,7 @@ pub layer Git.Host: Git needs { host_blood.projects.Store, host_blood.projects.C
         if !host_blood.missions.specify.valid_uuid(project_id) {
             fail .ProjectUnavailable
         }
-        if !full_oid(job.build.base_commit) {
+        if !host_blood.util.is_full_oid(job.build.base_commit) {
             fail .WorktreeChanged
         }
         let .Some(project_path) = project_root(project_id)? else { fail .ProjectUnavailable }
@@ -128,8 +128,8 @@ priv fn commit_base(git: GitTool, where: str, base: str) -> Option<str> needs { 
     let .Some(text) = guarded_text(git, where, ["rev-parse", "--verify", "--end-of-options", "${base}^{commit}"], GIT_META_LIMIT, .None) else {
         return .None
     }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) || oid != base {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) || oid != base {
         return .None
     }
     .Some(oid)
@@ -177,8 +177,8 @@ priv fn apply_patch(git: GitTool, where: str, base: str, patch: str) -> Staged n
     let .Some(text) = guarded_text(git, where, ["write-tree"], GIT_META_LIMIT, .Some(index)) else {
         return .Failed
     }
-    let .Some(tree) = without_final_newline(text) else { return .Failed }
-    if !full_oid(tree) {
+    let .Some(tree) = host_blood.util.without_final_newline(text) else { return .Failed }
+    if !host_blood.util.is_full_oid(tree) {
         return .Failed
     }
     .Tree(tree)
@@ -229,8 +229,8 @@ priv fn make_commit(git: GitTool, where: str, tree: str, parent: str, job: Job) 
         return .None
     }
     let .Some(text) = text_of(answer.out) else { return .None }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(oid)
@@ -249,8 +249,8 @@ priv fn ref_tip(git: GitTool, where: str, reference: str) -> Option<Option<str>>
         return .None
     }
     let .Some(text) = text_of(answer.out) else { return .None }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(.Some(oid))
@@ -487,14 +487,6 @@ priv fn text_of(move out: Vec<u8>) -> Option<str> {
 }
 
 /// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
-priv fn without_final_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") {
-        return .None
-    }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
-}
-
 /// The non-empty NUL-separated fields of one Git listing, in the order Git printed them.
 priv fn split_nul(text: str) -> Vec<str> {
     let fields: Vec<str> = []
@@ -515,19 +507,3 @@ priv fn split_nul(text: str) -> Vec<str> {
     fields
 }
 
-/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
-priv fn full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40 && n != 64 {
-        return false
-    }
-    for i in 0..n {
-        let byte = text.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
-}

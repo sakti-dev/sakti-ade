@@ -51,7 +51,7 @@ pub fn LiveLeaderError.code(error: LiveLeaderError) -> str {
 }
 
 priv fn ll_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.Fs } {
-    let rows = match try sql_rows_tx(tx,
+    let rows = match try host_blood.db.sql_rows_tx(tx,
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
         [sql.text(name)],
     ) {
@@ -74,7 +74,7 @@ priv fn ll_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
 /// live Leader authority.
 priv fn ll_merge_fenced(tx: sql.Tx, build_id: str) -> bool needs { sql.Db, std.sys.Fs } {
     if ll_table_exists(tx, "lifecycle_merged_projects") {
-        let merged = match try sql_rows_tx(tx,
+        let merged = match try host_blood.db.sql_rows_tx(tx,
             "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? LIMIT 1",
             [sql.text(build_id.clone())],
         ) {
@@ -84,7 +84,7 @@ priv fn ll_merge_fenced(tx: sql.Tx, build_id: str) -> bool needs { sql.Db, std.s
         if !merged.is_empty() { return true }
     }
     if ll_table_exists(tx, "mission_merge_operations") {
-        let in_flight = match try sql_rows_tx(tx,
+        let in_flight = match try host_blood.db.sql_rows_tx(tx,
             "SELECT 1 FROM mission_merge_operations
              WHERE build_id=? AND state IN ('queued','running','recovering') LIMIT 1",
             [sql.text(build_id.clone())],
@@ -125,7 +125,7 @@ priv fn ll_classify_tx(
     mission_id: str,
     turn_id: str,
 ) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { sql.Db, std.sys.Fs } {
-    let turn_rows = match try sql_rows_tx(tx,
+    let turn_rows = match try host_blood.db.sql_rows_tx(tx,
         "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,'')
          FROM specify_turns t
          JOIN mission_approvals a ON a.mission_id=t.mission_id
@@ -148,7 +148,7 @@ priv fn ll_classify_tx(
     if !recovery_build.is_empty() { return .Ok(.Recovery) }
     let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
     let admitted_build: Option<str> = if ll_table_exists(tx, "blood_leader_turn_builds") {
-        let admitted = sql_rows_tx(tx, 
+        let admitted = host_blood.db.sql_rows_tx(tx, 
             "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         ) ?? return .Err(.StoreUnavailable)
@@ -162,7 +162,7 @@ priv fn ll_classify_tx(
     if admitted_build != .Some(build_id.clone()) { return .Ok(.Inactive) }
 
     let stamp = if ll_table_exists(tx, "specify_approvals") {
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -180,7 +180,7 @@ priv fn ll_classify_tx(
             .Err(_) => return .Err(.StoreUnavailable),
         }
     } else {
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -210,7 +210,7 @@ priv fn ll_classify_tx(
     let completed = if phase == "done" {
         true
     } else if ll_table_exists(tx, "blood_multi_merge_operations") {
-        let landed = sql_rows_tx(tx, 
+        let landed = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_multi_merge_operations
              WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
             [sql.text(mission_id.clone()), sql.text(build_id.clone()),
@@ -310,7 +310,7 @@ pub struct LeaderTurnCapabilities {
 priv fn ll_source(
     tx: sql.Tx, mission_id: str, turn_id: str,
 ) -> str needs { sql.Db, std.sys.Fs } {
-    let rows = match try sql_rows_tx(tx, 
+    let rows = match try host_blood.db.sql_rows_tx(tx, 
         "SELECT o.payload FROM specify_turns t
          JOIN specify_operations o ON o.mission_id=t.mission_id AND o.request_id=t.request_id
          WHERE t.turn_id=? AND t.mission_id=? AND o.kind='turn' AND o.result_key=t.turn_id",
@@ -343,7 +343,7 @@ priv fn ll_freeze_steps(
     {
         return out
     }
-    let rows = match try sql_rows_tx(tx, 
+    let rows = match try host_blood.db.sql_rows_tx(tx, 
         "SELECT a.mode,s.payload FROM orchestration_approvals a
          JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
          WHERE a.mission_id=?",
@@ -402,7 +402,7 @@ priv fn leader_turn_capabilities_tx(
 ) -> Result<LeaderTurnCapabilities, LiveLeaderError> needs {
     sql.Db, std.sys.Fs, std.sys.Clock,
 } {
-    let turn_rows = match try sql_rows_tx(tx, 
+    let turn_rows = match try host_blood.db.sql_rows_tx(tx, 
         "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,''),t.revision_at_submit
          FROM specify_turns t
          JOIN mission_approvals a ON a.mission_id=t.mission_id
@@ -429,7 +429,7 @@ priv fn leader_turn_capabilities_tx(
     }
     let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
     let admitted_build: Option<str> = if ll_table_exists(tx, "blood_leader_turn_builds") {
-        let admitted = match try sql_rows_tx(tx, 
+        let admitted = match try host_blood.db.sql_rows_tx(tx, 
             "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         ) {
@@ -470,7 +470,7 @@ priv fn leader_turn_capabilities_tx(
         })
     }
     let stamp = if ll_table_exists(tx, "specify_approvals") {
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -488,7 +488,7 @@ priv fn leader_turn_capabilities_tx(
             .Err(_) => return .Err(.StoreUnavailable),
         }
     } else {
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
                     coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
                     g.spec_revision,g.approved_revision
@@ -525,7 +525,7 @@ priv fn leader_turn_capabilities_tx(
     let completed = if raw_phase == "done" {
         true
     } else if ll_table_exists(tx, "blood_multi_merge_operations") {
-        let landed = sql_rows_tx(tx, 
+        let landed = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_multi_merge_operations
              WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
             [sql.text(mission_id.clone()), sql.text(build_id.clone()),

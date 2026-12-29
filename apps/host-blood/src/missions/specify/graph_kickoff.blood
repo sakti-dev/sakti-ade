@@ -30,7 +30,7 @@ priv const GRAPH_KICKOFF_CANDIDATES: str = "
 priv fn begin_graph_kickoff(
     tx: sql.Tx, mission: str, build: str, turn: str,
 ) needs { sql.Db, std.sys.Fs } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, "${GRAPH_KICKOFF_CANDIDATES} AND b.mission_id=? AND b.build_id=?",
+    let rows = host_blood.db.sql_rows_tx(tx, "${GRAPH_KICKOFF_CANDIDATES} AND b.mission_id=? AND b.build_id=?",
         [sql.text(mission), sql.text(build)])?
     if rows.is_empty() { fail StoreError.StaleAttempt }
     let prior = lc_text(rows, 0u64, 4u64)
@@ -38,7 +38,7 @@ priv fn begin_graph_kickoff(
         if saved != turn { fail StoreError.StaleAttempt }
         return
     }
-    let _ = sql_exec_tx(tx, "INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",
+    let _ = host_blood.db.sql_exec_tx(tx, "INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",
         [sql.text(build), sql.text(turn)])?
 }
 
@@ -83,7 +83,7 @@ priv fn graph_kickoff_status(
     tx: sql.Tx, mission: str, build: str,
 ) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if !lc_table_exists(tx, "slice_generations") { return .None }
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT b.specification,b.revision,g.operation_id FROM build_authorizations b
          JOIN mission_delivery_gate d USING(build_id,mission_id)
          JOIN slice_generations g USING(build_id)
@@ -98,7 +98,7 @@ priv fn graph_kickoff_status(
     let projects = lc_mission_projects(tx, mission)?
     let selection = "null"
     if lc_table_exists(tx, "orchestration_approvals") && lc_table_exists(tx, "orchestration_submissions") {
-        let plans = sql_rows_tx(tx, 
+        let plans = host_blood.db.sql_rows_tx(tx, 
             "SELECT a.mode,s.payload FROM orchestration_approvals a
              JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
              WHERE a.mission_id=? AND a.revision=?",

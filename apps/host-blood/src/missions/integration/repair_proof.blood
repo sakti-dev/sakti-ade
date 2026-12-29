@@ -5,7 +5,7 @@ namespace host_blood.missions.integration
 pub fn matches_rust_review_candidate(root: str, target: str, mission: str, candidate: str) -> bool needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
 } {
-    if !full_oid(candidate) || !full_oid(target) || !full_oid(mission) { return false }
+    if !host_blood.util.is_full_oid(candidate) || !host_blood.util.is_full_oid(target) || !host_blood.util.is_full_oid(mission) { return false }
     let git = git_tool() ?? return false
     if !safe_combine_config(git, root) { return false }
     if guarded_text(git, root, ["merge-base", "--is-ancestor", target.clone(), mission.clone()], GIT_META_LIMIT, .None).is_some() {
@@ -16,8 +16,8 @@ pub fn matches_rust_review_candidate(root: str, target: str, mission: str, candi
     }
     let raw_tree = guarded_text(git, root, ["merge-tree", "--write-tree", "--no-messages",
         target.clone(), mission.clone()], GIT_META_LIMIT, .None) ?? return false
-    let tree = without_final_newline(raw_tree) ?? return false
-    if !full_oid(tree) { return false }
+    let tree = host_blood.util.without_final_newline(raw_tree) ?? return false
+    if !host_blood.util.is_full_oid(tree) { return false }
     let body = guarded_text(git, root, ["cat-file", "commit", candidate.clone()], GIT_META_LIMIT, .None) ?? return false
     body == "tree $tree\nparent $target\nparent $mission\nauthor Sakti <mission@localhost> 1000000000 +0000\ncommitter Sakti <mission@localhost> 1000000000 +0000\n\nMerge approved Mission result\n"
 }
@@ -37,7 +37,7 @@ pub fn observe_repair_conflict(
 priv fn repair_conflict(
     git: GitTool, root: str, target: str, mission: str,
 ) -> Option<host_blood.missions.MergeConflict> needs { std.sys.Process, std.sys.Clock } {
-    if !full_oid(target) || !full_oid(mission) || !safe_combine_config(git, root) { return .None }
+    if !host_blood.util.is_full_oid(target) || !host_blood.util.is_full_oid(mission) || !safe_combine_config(git, root) { return .None }
     let answer = run_guarded(git, root, ["merge-tree", "--write-tree", "--name-only",
         "--no-messages", "-z", target.clone(), mission.clone()], 131072u64, .None) ?? return .None
     if answer.exit_code != .Some(1i64) { return .None }
@@ -45,7 +45,7 @@ priv fn repair_conflict(
     if !text.ends_with("\0") { return .None }
     let body = text[0..text.len() - 1u64].clone()
     let parts = body.split("\0")
-    if parts.len() < 2u64 || !full_oid(parts[0]) { return .None }
+    if parts.len() < 2u64 || !host_blood.util.is_full_oid(parts[0]) { return .None }
     let paths: Vec<str> = []
     for index in 1u64..parts.len() {
         if parts[index].is_empty() { return .None }
@@ -61,7 +61,7 @@ pub fn equivalent_merge_repair(
     root: str, pin: host_blood.missions.MergeReviewedProject,
     expected: host_blood.missions.MergeConflict, candidate: str,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !full_oid(candidate) || expected.paths.is_empty() || expected.paths.len() > 32u64 { return false }
+    if !host_blood.util.is_full_oid(candidate) || expected.paths.is_empty() || expected.paths.len() > 32u64 { return false }
     let git = git_tool() ?? return false
     if repair_conflict(git, root, pin.target_commit, pin.mission_commit) != .Some(expected.clone()) { return false }
     let parents = guarded_text(git, root, ["rev-list", "--parents", "-1", candidate.clone()], GIT_META_LIMIT, .None) ?? return false

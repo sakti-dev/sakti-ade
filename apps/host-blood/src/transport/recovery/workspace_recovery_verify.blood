@@ -50,25 +50,12 @@ WHERE r.review_id=?1 AND r.run_id=?2 AND r.kind='review'
     AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=?1)
 """
 
-priv fn verify_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn verify_val_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<sql.Val> {
-    let .Some(row) = rows.items.get_view(ordinal) else { return .None }
-    let .Some(val) = row.vals.get_view(column) else { return .None }
-    .Some(val.to_owned())
-}
-
 // This decision covers durable negative evidence. The Blood Verify pump
 // cannot yet resume a pinned native Pi session at its saved exchange.
 priv fn verify_recovery_blocker(
     tx: sql.Tx, target: WorkspaceRecoveryTarget,
 ) -> Option<str> needs { sql.Db } fails { WorkspaceRecoveryError } {
-    let rows = verify_rows_tx(tx, VERIFY_RECOVERY_DECISION, [
+    let rows = host_blood.db.sql_rows_tx(tx, VERIFY_RECOVERY_DECISION, [
         sql.text(target.mission_id),
         sql.text(target.attempt_id),
         sql.text(VERIFY_RECOVERY_PARKED.clone()),
@@ -77,7 +64,7 @@ priv fn verify_recovery_blocker(
         sql.text(VERIFY_RECOVERY_AMBIGUOUS.clone()),
     ]) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
-    let .Some(cell) = verify_val_at(rows, 0u64, 0u64) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     let .Some(blocker) = cell.as_str() else { fail .Store }
     .Some(blocker.to_owned())
 }

@@ -137,7 +137,7 @@ priv fn clone_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     for dir in std.path.split_paths(search) {
         if std.path.is_abs(dir.clone()) {
             let candidate = std.path.join(dir.clone(), "git")
-            if clone_git_is_file(candidate.clone()) {
+            if host_blood.util.is_regular_file(candidate.clone()) {
                 return .Some(candidate)
             }
         }
@@ -146,12 +146,6 @@ priv fn clone_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Whether `path` resolves to a regular file, following links as Rust's `is_file` does.
-priv fn clone_git_is_file(path: str) -> bool needs { std.sys.Fs } {
-    let target = std.path.resolve(path) ?? return false
-    let stat = std.sys.Fs.lstat(target) ?? return false
-    stat.kind is .File
-}
-
 /// Inherit the Host environment, drop the Git repository overrides, and pin the same clone
 /// guards the Rust Host sets. Keeping the inherited environment lets HTTPS proxies, credential
 /// helpers, and SSH agents work while `GIT_CONFIG_COUNT=0` ignores ambient Git config entries.

@@ -21,25 +21,11 @@ priv fn sql_rows_auto(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fa
     }
 }
 
-priv fn sql_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn sql_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
 priv fn sql_exec_script_tx(tx: sql.Tx, script: str) -> () needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     for part in script.split(";") {
         let stmt = part.trim()
         if stmt.is_empty() { continue }
-        let _ = sql_exec_tx(tx, stmt.clone(), [])?
+        let _ = host_blood.db.sql_exec_tx(tx, stmt.clone(), [])?
     }
 }
 
@@ -245,7 +231,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
         if replay_start(tx, mission_id, request_id, text, strings.requested_json, selection_json)? is .Some(turn) {
             return AcceptOutcome { turn: turn, replayed: true }
         }
-        let busy = sql_rows_tx(tx, 
+        let busy = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM specify_turns WHERE mission_id = ? AND state IN ('queued','running') LIMIT 1",
             [sql.text(mission_id.clone())],
         )?
@@ -257,7 +243,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
             if !valid_uuid(build_id) || gate.approved != .Some(gate.current) {
                 fail StoreError.WrongPhase
             }
-            let bound = sql_rows_tx(tx, 
+            let bound = host_blood.db.sql_rows_tx(tx, 
                 "SELECT 1 FROM build_authorizations b JOIN specify_approvals a USING(mission_id,revision)
                  WHERE b.mission_id=? AND b.build_id=? AND b.revision=?",
                 [sql.text(mission_id.clone()), sql.text(build_id),
@@ -280,7 +266,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
             }
             begin_leader_rework(tx, mission_id, build, turn_id)?
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
              VALUES(?,?,?,?,?,?,'queued')",
             [
@@ -292,7 +278,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
                 sql.int(revision_at_submit.to_i64()),
             ],
         )?
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'turn',?,?)",
             [
@@ -304,16 +290,16 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
         )?
         if gate.build is .Some(build_id) {
             let _ = sql_exec_script_tx(tx, LEADER_TURN_BUILD_SCHEMA)?
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
                 [sql.text(turn_id.clone()), sql.text(build_id)],
             )?
         }
-        let adjustments = sql_rows_tx(tx,
+        let adjustments = host_blood.db.sql_rows_tx(tx,
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'", [],
         )?
         if !adjustments.is_empty() {
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO leader_adjustment_messages
                  SELECT ?1,b.mission_id,a.conversation_id,?2,b.build_id,b.revision,
                         l.phase,l.round,l.version,l.review_id
@@ -342,7 +328,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
 }
 
 priv fn replay_start(tx: sql.Tx, mission_id: str, request_id: str, prompt: str, requested: Option<str>, effective: str) -> Option<TurnRecord> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT t.turn_id,t.prompt,t.selection,t.mission_id,o.payload
          FROM specify_turns t JOIN specify_operations o ON o.request_id=t.request_id
          WHERE t.request_id=?",
@@ -414,14 +400,14 @@ priv fn leader_attempt_sync_claim(
     mission_id: str,
     turn_id: str,
 ) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let table = sql_rows_tx(tx, 
+    let table = host_blood.db.sql_rows_tx(tx, 
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_attempts'",
         [],
     )?
     if table.is_empty() {
         return
     }
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE mission_attempts SET state='running'
          WHERE mission_id=? AND attempt_id=? AND state='queued'",
         [
@@ -439,7 +425,7 @@ priv fn leader_attempt_sync_terminal(
     error: Option<str>,
     reply: str,
 ) needs {sql.Db, std.sys.Fs } fails { sql.Error } {
-    let table = sql_rows_tx(tx, 
+    let table = host_blood.db.sql_rows_tx(tx, 
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_attempts'",
         [],
     )?
@@ -463,7 +449,7 @@ priv fn leader_attempt_sync_terminal(
             .None => .Some("harness_failed"),
         }
     }
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE mission_attempts SET state=?,reply=?,error_code=?
          WHERE mission_id=? AND attempt_id=? AND state IN ('queued','running')",
         [
@@ -487,7 +473,7 @@ priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord need
         if turn.state != .Queued {
             fail StoreError.StaleAttempt
         }
-        let updated = sql_exec_tx(tx, 
+        let updated = host_blood.db.sql_exec_tx(tx, 
             "UPDATE specify_turns SET state='running' WHERE mission_id=? AND turn_id=? AND state='queued'",
             [sql.text(mission_id.clone()), sql.text(turn_id.clone())],
         )?
@@ -516,7 +502,7 @@ priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDel
         if turn.assistant_text.len() + delta.len() > REPLY_LIMIT {
             fail StoreError.InvalidRequest
         }
-        let updated = sql_exec_tx(tx, 
+        let updated = host_blood.db.sql_exec_tx(tx, 
             "UPDATE specify_turns SET reply = reply || ? WHERE mission_id=? AND turn_id=? AND state='running'",
             [
                 sql.text(delta.clone()),
@@ -556,7 +542,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
             discard_pending(tx, turn_id.clone())?
         }
         let (state_text, error) = terminal_columns(terminal.clone())
-        let updated = sql_exec_tx(tx, 
+        let updated = host_blood.db.sql_exec_tx(tx, 
             "UPDATE specify_turns SET state=?, error=?, dispatch_evidence='dispatched'
              WHERE mission_id=? AND turn_id=? AND state='running'",
             [
@@ -603,7 +589,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> u64 {
-        let rows = sql_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT turn_id,mission_id,reply FROM specify_turns WHERE state='running' ORDER BY seq", [],
         )?
         let count: u64 = 0
@@ -611,7 +597,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.
             let turn_id = text_cell(rows, ordinal, 0)?
             let mission_id = text_cell(rows, ordinal, 1)?
             let reply = text_cell(rows, ordinal, 2)?
-            let updated = sql_exec_tx(tx, 
+            let updated = host_blood.db.sql_exec_tx(tx, 
                 "UPDATE specify_turns SET state='interrupted', error='host_interrupted'
                  WHERE mission_id=? AND turn_id=? AND state='running'",
                 [sql.text(mission_id.clone()), sql.text(turn_id.clone())],
@@ -664,7 +650,7 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> ConversationView {
         let conversation_id = mission_conversation(tx, mission_id.clone())?
-        let rows = sql_rows_tx(tx, 
+        let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT turn_id,request_id,prompt,reply,state,error,revision_at_submit
              FROM specify_turns WHERE mission_id=? ORDER BY seq",
             [sql.text(mission_id.clone())],
@@ -696,7 +682,7 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
             turns.push(turn)
         }
         let cursor = journal_head(tx, conversation_id)?
-        let active = sql_rows_tx(tx, 
+        let active = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM specify_turns WHERE mission_id=? AND state IN ('queued','running') LIMIT 1",
             [sql.text(mission_id.clone())],
         )?
@@ -733,7 +719,7 @@ priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Propos
             .Err(_) => fail StoreError.InvalidRequest,
         }
         let payload = std.json.encode(proposal.clone())
-        let existing = sql_rows_tx(tx, 
+        let existing = host_blood.db.sql_rows_tx(tx, 
             "SELECT kind,payload,result_key FROM specify_operations WHERE request_id=?",
             [sql.text(turn_id.clone())],
         )?
@@ -746,7 +732,7 @@ priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Propos
             }
             fail StoreError.RequestIdConflict
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'save',?,'pending')",
             [
@@ -784,7 +770,7 @@ priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> Review {
         let _ = mission_conversation(tx, mission_id.clone())?
-        let replay = sql_rows_tx(tx, 
+        let replay = host_blood.db.sql_rows_tx(tx, 
             "SELECT payload,result_key FROM specify_operations WHERE request_id=?",
             [sql.text(request_id.clone())],
         )?
@@ -811,11 +797,11 @@ priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64
         if gate.build is .Some(_) {
             fail StoreError.WrongPhase
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT OR IGNORE INTO specify_approvals(mission_id,revision) VALUES(?,?)",
             [sql.text(mission_id.clone()), sql.int(revision.to_i64())],
         )?
-        let updated = sql_exec_tx(tx, 
+        let updated = host_blood.db.sql_exec_tx(tx, 
             "UPDATE mission_delivery_gate SET approved_revision=?
              WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
             [
@@ -827,7 +813,7 @@ priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64
         if updated != 1 {
             fail StoreError.StaleRevision
         }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
              VALUES(?,?,'approve',?,?)",
             [
@@ -861,7 +847,7 @@ priv struct LeaderMemberProject {
 /// Host-approved worktree before the revision is written; an omitted check
 /// inherits the prior saved configuration and bytes.
 priv fn promote_proposal(tx: sql.Tx, path: str, mission_id: str, turn: TurnRecord) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT payload FROM specify_operations
          WHERE request_id=? AND kind='save' AND result_key='pending'",
         [sql.text(turn.turn_id)],
@@ -906,7 +892,7 @@ priv fn promote_proposal(tx: sql.Tx, path: str, mission_id: str, turn: TurnRecor
     let snapshot: Option<VerificationCheckSnapshot> = .None
     if explicit_check {
         if content.verification_check is .Some(check) && check.source != "pinned_base" {
-            let project_rows = sql_rows_tx(tx, 
+            let project_rows = host_blood.db.sql_rows_tx(tx, 
                 "SELECT m.project_id,p.root_path,p.common_dir,m.project_json
                  FROM mission_members m JOIN projects p ON p.project_id=m.project_id
                  WHERE m.mission_id=? ORDER BY m.ordinal",
@@ -940,7 +926,7 @@ priv fn promote_proposal(tx: sql.Tx, path: str, mission_id: str, turn: TurnRecor
         }
     }
     let number = gate.current + 1
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
          VALUES(?,?,'leader',?,?)",
         [
@@ -951,12 +937,12 @@ priv fn promote_proposal(tx: sql.Tx, path: str, mission_id: str, turn: TurnRecor
         ],
     )?
     if gate.current == 0 {
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
             [sql.text(mission_id.clone()), sql.int(number.to_i64())],
         )?
     } else {
-        let updated = sql_exec_tx(tx, 
+        let updated = host_blood.db.sql_exec_tx(tx, 
             "UPDATE mission_delivery_gate SET spec_revision=?
              WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
             [
@@ -969,7 +955,7 @@ priv fn promote_proposal(tx: sql.Tx, path: str, mission_id: str, turn: TurnRecor
             fail StoreError.StaleRevision
         }
     }
-    let reference_table = sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
+    let reference_table = host_blood.db.sql_rows_tx(tx, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
     if gate.current != 0u64 && !reference_table.is_empty() {
         inherit_reference_rows(tx, mission_id.clone(), gate.current, number) catch {
             _ => fail StoreError.Unavailable,
@@ -982,14 +968,14 @@ priv fn promote_proposal(tx: sql.Tx, path: str, mission_id: str, turn: TurnRecor
             _ => fail StoreError.Unavailable,
         },
     }
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE specify_operations SET result_key=? WHERE request_id=? AND kind='save' AND result_key='pending'",
         [sql.text("$number"), sql.text(turn.turn_id)],
     )?
 }
 
 priv fn discard_pending(tx: sql.Tx, turn_id: str) needs {sql.Db, std.sys.Fs } fails { sql.Error } {
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "DELETE FROM specify_operations WHERE request_id=? AND kind='save' AND result_key='pending'",
         [sql.text(turn_id.clone())],
     )?
@@ -998,7 +984,7 @@ priv fn discard_pending(tx: sql.Tx, turn_id: str) needs {sql.Db, std.sys.Fs } fa
 
 /// Read a saved revision projected into the public review contract.
 priv fn review_at(tx: sql.Tx, mission_id: str, revision: u64, approved: Option<u64>) -> Review needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
         [sql.text(mission_id), sql.int(revision.to_i64())],
     )?
@@ -1050,7 +1036,7 @@ priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u
             .None => head + 1,
         }
         let page = if limit == 0 || limit > 64 { 32 } else { limit }
-        let rows = sql_rows_tx(tx, 
+        let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT envelope FROM chat_stream_events
              WHERE scope=? AND conversation=? AND seq < ? ORDER BY seq DESC LIMIT ?",
             [
@@ -1086,7 +1072,7 @@ priv fn append_activity(tx: sql.Tx, conversation_id: str, turn_id: str, ts_ms: u
         ts_ms: ts_ms,
         event: event.clone(),
     }
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
          VALUES(?,?,?,?,?,?)",
         [
@@ -1101,7 +1087,7 @@ priv fn append_activity(tx: sql.Tx, conversation_id: str, turn_id: str, ts_ms: u
 }
 
 priv fn journal_head(tx: sql.Tx, conversation_id: str) -> u64 needs {sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT COALESCE(max(last_seq),0) FROM chat_stream_events WHERE scope=? AND conversation=?",
         [sql.text(SPECIFY_SCOPE), sql.text(conversation_id)],
     )?
@@ -1120,7 +1106,7 @@ priv struct Gate {
 }
 
 priv fn mission_conversation(tx: sql.Tx, mission_id: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT conversation_id FROM mission_approvals WHERE mission_id=?",
         [sql.text(mission_id)],
     )?
@@ -1131,7 +1117,7 @@ priv fn mission_conversation(tx: sql.Tx, mission_id: str) -> str needs { sql.Db,
 }
 
 priv fn mission_members(tx: sql.Tx, mission_id: str) -> Vec<str> needs {sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
         [sql.text(mission_id)],
     )?
@@ -1143,7 +1129,7 @@ priv fn mission_members(tx: sql.Tx, mission_id: str) -> Vec<str> needs {sql.Db, 
 }
 
 priv fn read_gate(tx: sql.Tx, mission_id: str) -> Gate needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
         [sql.text(mission_id)],
     )?
@@ -1158,7 +1144,7 @@ priv fn read_gate(tx: sql.Tx, mission_id: str) -> Gate needs { sql.Db, std.sys.F
 }
 
 priv fn read_turn(tx: sql.Tx, mission_id: str, turn_id: str) -> Option<TurnRecord> needs {sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT turn_id,request_id,prompt,reply,state,error,revision_at_submit
          FROM specify_turns WHERE mission_id=? AND turn_id=?",
         [sql.text(mission_id), sql.text(turn_id)],
@@ -1227,17 +1213,17 @@ priv fn terminal_matches(turn: TurnRecord, terminal: Terminal) -> bool {
 priv fn specify_pending_approval_tx(
     tx: sql.Tx, conversation_id: str, turn_id: str,
 ) -> Option<host_blood.toolkits.codemode.ApprovalCard> needs { sql.Db } fails { sql.Error } {
-    let pending = sql_rows_tx(tx,
+    let pending = host_blood.db.sql_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_pending_approvals'",
         [],
     )?
     if pending.is_empty() { return .None }
-    let ticket_table = sql_rows_tx(tx,
+    let ticket_table = host_blood.db.sql_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_codemode_approval_tickets'",
         [],
     )?
     let rows = if ticket_table.is_empty() {
-        sql_rows_tx(tx,
+        host_blood.db.sql_rows_tx(tx,
             "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
                     project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
                     status,created_ms,0
@@ -1247,7 +1233,7 @@ priv fn specify_pending_approval_tx(
             [sql.text("specify"), sql.text(conversation_id), sql.text(turn_id)],
         )?
     } else {
-        sql_rows_tx(tx,
+        host_blood.db.sql_rows_tx(tx,
             "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
                     project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,
                     status,created_ms,
@@ -1351,7 +1337,7 @@ pub fn poll_activity(path: str, mission_id: str, cursor: u64) -> host_blood.conv
                 let head = journal_head(tx, conversation.clone()) ?? return .Unavailable
                 if cursor > head { return .Resync(head) }
                 if cursor == head { return .Idle }
-                let rows = sql_rows_tx(tx, "SELECT envelope FROM chat_stream_events WHERE scope='specify' AND conversation=? AND seq=?",
+                let rows = host_blood.db.sql_rows_tx(tx, "SELECT envelope FROM chat_stream_events WHERE scope='specify' AND conversation=? AND seq=?",
                     [sql.text(conversation), sql.int((cursor + 1).to_i64())]) ?? return .Unavailable
                 let json = text_cell(rows, 0, 0) ?? return .Resync(head)
                 let event = std.json.decode<host_blood.conversations.Activity>(json) ?? return .Unavailable

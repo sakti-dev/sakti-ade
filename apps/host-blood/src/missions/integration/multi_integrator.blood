@@ -46,7 +46,7 @@ pub layer host_blood.missions.delivery.Integrator.Host: host_blood.missions.deli
         }
 
         let base = job.project.base_commit.clone()
-        if !full_oid(base) || !full_oid(job.expected_tip) || job.claim.build.base_commit != job.expected_tip {
+        if !host_blood.util.is_full_oid(base) || !host_blood.util.is_full_oid(job.expected_tip) || job.claim.build.base_commit != job.expected_tip {
             fail .InvalidRequest
         }
 

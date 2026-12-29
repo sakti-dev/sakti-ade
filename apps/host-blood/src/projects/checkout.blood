@@ -106,7 +106,7 @@ priv fn git_absolute_path(probe: GitProbe, where: str, args: [str]) -> Option<st
 /// The commit `HEAD` names, or nothing when `HEAD` is unborn or is not a commit.
 priv fn head_commit(probe: GitProbe, root: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let text = git_text(probe, root, ["--verify", "--end-of-options", r"HEAD^{commit}"]) ?? return .None
-    without_final_newline(text)
+    host_blood.util.without_final_newline(text)
 }
 
 /// Runs one `rev-parse` query in `where` and returns exactly what Git printed.
@@ -140,7 +140,7 @@ priv fn git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     for dir in std.path.split_paths(path) {
         if std.path.is_abs(dir) {
             let candidate = std.path.join(dir, "git")
-            if git_is_file(candidate) {
+            if host_blood.util.is_regular_file(candidate) {
                 return .Some(candidate)
             }
         }
@@ -151,12 +151,6 @@ priv fn git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 /// Whether `path` names a regular file, following symbolic links the way Rust's `is_file`
 /// does: an installed `git` is normally a link into a profile or store, so rejecting links here
 /// would lose the executable. A missing entry or a dangling link is not the executable.
-priv fn git_is_file(path: str) -> bool needs { std.sys.Fs } {
-    let target = std.path.resolve(path) ?? return false
-    let stat = std.sys.Fs.lstat(target) ?? return false
-    stat.kind is .File
-}
-
 /// One Git query as a child process: the global guards, `-C <where>`, `rev-parse`, then the
 /// query's own arguments.
 priv fn git_command(git: str, where: str, args: [str], timeout_ns: u64) -> std.sys.Command {
@@ -168,32 +162,16 @@ priv fn git_command(git: str, where: str, args: [str], timeout_ns: u64) -> std.s
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
-    cmd.env = .Some(git_environment())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, timeout_ns)
     cmd
 }
 
 /// The child's whole environment, replacing the Host's: locale, no inherited search path, and
 /// no system, global, or attribute configuration that a repository could otherwise rely on.
-priv fn git_environment() -> Vec<str> {
-    let entries: Vec<str> = []
-    entries.push("LC_ALL=C")
-    entries.push("PATH=/dev/null")
-    entries.push("GIT_EXEC_PATH=/dev/null")
-    entries.push("GIT_CONFIG_NOSYSTEM=1")
-    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
-    entries.push("GIT_ATTR_NOSYSTEM=1")
-    entries.push("GIT_OPTIONAL_LOCKS=0")
-    entries.push("GIT_ALLOW_PROTOCOL=")
-    entries.push("GIT_TERMINAL_PROMPT=0")
-    entries.push("GIT_NO_LAZY_FETCH=1")
-    entries.push("GIT_NO_REPLACE_OBJECTS=1")
-    entries
-}
-
 /// An absolute path Git printed, with the one trailing newline `rev-parse` ends its line with.
 priv fn absolute_path_line(text: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(line) = without_final_newline(text) else { return .None }
+    let .Some(line) = host_blood.util.without_final_newline(text) else { return .None }
     if !std.path.is_abs(line) {
         return .None
     }
@@ -204,14 +182,6 @@ priv fn absolute_path_line(text: str) -> Option<str> needs { std.sys.Fs } {
 /// `text` with the single line ending `rev-parse` writes, or nothing when the answer is not
 /// exactly one terminated line. A second newline is part of the path and fails later, as it does
 /// in the Rust Host.
-priv fn without_final_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") {
-        return .None
-    }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
-}
-
 /// Whether `path` is `root` itself or one of its descendants. Both are already canonical, so the
 /// comparison is by component, never by raw prefix.
 priv fn is_inside(path: str, root: str) -> bool {

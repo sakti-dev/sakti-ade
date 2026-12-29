@@ -759,19 +759,19 @@ priv fn ws_live_tree(root: str, common_expected: str, base_expected: str, requir
     let .Some(top_text) = ws_git_text(git, root, ["rev-parse", "--path-format=absolute", "--show-toplevel"], WS_GIT_OUTPUT_LIMIT) else {
         return .None
     }
-    let .Some(top_line) = ws_without_newline(top_text) else { return .None }
+    let .Some(top_line) = host_blood.util.without_final_newline(top_text) else { return .None }
     let top = std.path.resolve(top_line) ?? return .None
     if top != root { return .None }
     let .Some(common_text) = ws_git_text(git, root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], WS_GIT_OUTPUT_LIMIT) else {
         return .None
     }
-    let .Some(common_line) = ws_without_newline(common_text) else { return .None }
+    let .Some(common_line) = host_blood.util.without_final_newline(common_text) else { return .None }
     let current_common = std.path.resolve(common_line) ?? return .None
     if current_common != common_expected { return .None }
     let .Some(head_text) = ws_git_text(git, root, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], WS_GIT_OUTPUT_LIMIT) else {
         return .None
     }
-    let .Some(head) = ws_without_newline(head_text) else { return .None }
+    let .Some(head) = host_blood.util.without_final_newline(head_text) else { return .None }
     if head != base_expected { return .None }
     if require_detached {
         let branch = ws_git_text(git, root, ["symbolic-ref", "--quiet", "HEAD"], WS_GIT_OUTPUT_LIMIT)
@@ -792,18 +792,12 @@ priv fn ws_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     for dir in std.path.split_paths(path) {
         if std.path.is_abs(dir) {
             let candidate = std.path.join(dir, "git")
-            if ws_git_is_file(candidate) {
+            if host_blood.util.is_regular_file(candidate) {
                 return .Some(candidate)
             }
         }
     }
     .None
-}
-
-priv fn ws_git_is_file(path: str) -> bool needs { std.sys.Fs } {
-    let target = std.path.resolve(path) ?? return false
-    let stat = std.sys.Fs.lstat(target) ?? return false
-    stat.kind is .File
 }
 
 priv fn ws_git_guard(mut cmd: std.sys.Command) {
@@ -820,22 +814,6 @@ priv fn ws_git_guard(mut cmd: std.sys.Command) {
     std.sys.arg(mut cmd, "maintenance.auto=false")
 }
 
-priv fn ws_git_environment() -> Vec<str> {
-    let entries: Vec<str> = []
-    entries.push("LC_ALL=C")
-    entries.push("PATH=/dev/null")
-    entries.push("GIT_EXEC_PATH=/dev/null")
-    entries.push("GIT_CONFIG_NOSYSTEM=1")
-    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
-    entries.push("GIT_ATTR_NOSYSTEM=1")
-    entries.push("GIT_OPTIONAL_LOCKS=0")
-    entries.push("GIT_ALLOW_PROTOCOL=")
-    entries.push("GIT_TERMINAL_PROMPT=0")
-    entries.push("GIT_NO_LAZY_FETCH=1")
-    entries.push("GIT_NO_REPLACE_OBJECTS=1")
-    entries
-}
-
 priv fn ws_git_text(git: str, where: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command(git)
     ws_git_guard(mut cmd)
@@ -844,7 +822,7 @@ priv fn ws_git_text(git: str, where: str, args: [str], limit: u64) -> Option<str
     for index in 0..args.len() {
         std.sys.arg(mut cmd, args[index])
     }
-    cmd.env = .Some(ws_git_environment())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, WS_GIT_TIMEOUT_NS)
     let out = std.sys.run_bytes(cmd, limit) ?? return .None
     if out.timed_out || out.truncated || out.spawn.is_some() {
@@ -857,12 +835,6 @@ priv fn ws_git_text(git: str, where: str, args: [str], limit: u64) -> Option<str
     if !succeeded { return .None }
     let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return .None
     .Some(text)
-}
-
-priv fn ws_without_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") { return .None }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
 }
 
 // --- Small guards -----------------------------------------------------------

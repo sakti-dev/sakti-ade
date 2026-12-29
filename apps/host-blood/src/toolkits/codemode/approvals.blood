@@ -377,13 +377,6 @@ priv fn approval_cell_bool(rows: sql.Rows, row: u64, column: u64) -> bool {
     approval_cell_u64(rows, row, column) != 0u64
 }
 
-priv fn approval_opt_val(value: Option<str>) -> sql.Val {
-    match value {
-        .Some(text) => sql.text(text),
-        .None => sql.Val.Null,
-    }
-}
-
 priv fn approval_int_val(value: Option<u32>) -> sql.Val {
     match value {
         .Some(number) => sql.int(number.to_i64()),
@@ -627,8 +620,8 @@ priv fn approval_insert_session_grant_tx(
     let grant_mission = lease.mission_id
     let grant_session = session
     let grant_mode = lease.mode
-    let grant_project = approval_opt_val(project)
-    let grant_target = approval_opt_val(.Some(target))
+    let grant_project = host_blood.db.sql_opt_text(project)
+    let grant_target = host_blood.db.sql_opt_text(.Some(target))
     let grant_action = action_key
     let _ = tx.exec(
         sql"INSERT INTO blood_codemode_approval_session_grants(
@@ -1217,8 +1210,8 @@ pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.
                 let insert_scope = scope.clone()
                 let insert_mode = mode.clone()
                 let switch_flag = if lease.can_switch_mode { 1i64 } else { 0i64 }
-                let session_val = approval_opt_val(lease.session_id.clone())
-                let target_val = approval_opt_val(lease.session_target.clone())
+                let session_val = host_blood.db.sql_opt_text(lease.session_id.clone())
+                let target_val = host_blood.db.sql_opt_text(lease.session_target.clone())
                 let _ = approval_exec_tx(
                     tx,
                     "INSERT INTO blood_codemode_approval_leases(
@@ -1309,11 +1302,11 @@ pub fn stage_approval(
                         sql.text(ticket.action.tool.clone()),
                         sql.text(ticket.title.clone()),
                         sql.text(ticket.summary.clone()),
-                        approval_opt_val(ticket.project.clone()),
-                        approval_opt_val(ticket.command.clone()),
-                        approval_opt_val(ticket.cwd.clone()),
-                        approval_opt_val(ticket.path.clone()),
-                        approval_opt_val(ticket.diff_preview.clone()),
+                        host_blood.db.sql_opt_text(ticket.project.clone()),
+                        host_blood.db.sql_opt_text(ticket.command.clone()),
+                        host_blood.db.sql_opt_text(ticket.cwd.clone()),
+                        host_blood.db.sql_opt_text(ticket.path.clone()),
+                        host_blood.db.sql_opt_text(ticket.diff_preview.clone()),
                         approval_int_val(ticket.paused_line),
                         sql.text(lease_mode.clone()),
                         sql.int(can_switch),
@@ -1537,7 +1530,7 @@ pub fn decide_live_approval(
                 }
                 let db_status = approval_status_db_label(response_status)
                 let note_val = match request.decision {
-                    .Deny => approval_opt_val(request.note.clone()),
+                    .Deny => host_blood.db.sql_opt_text(request.note.clone()),
                     _ => sql.Val.Null,
                 }
                 let switched_mode: Option<str> = match request.decision {
@@ -1552,7 +1545,7 @@ pub fn decide_live_approval(
                     [
                         sql.text(db_status),
                         note_val,
-                        approval_opt_val(switched_mode),
+                        host_blood.db.sql_opt_text(switched_mode),
                         sql.int(now),
                         sql.text(approval_id.clone()),
                     ],
@@ -1897,7 +1890,7 @@ priv fn close_approval_owner(
                         sql.text(scope_key.clone()),
                         sql.text(conversation_id.clone()),
                         sql.text(turn_id.clone()),
-                        approval_opt_val(script_id.clone()),
+                        host_blood.db.sql_opt_text(script_id.clone()),
                     ],
                 )?
                 let total = 0u64

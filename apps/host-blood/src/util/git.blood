@@ -1,0 +1,63 @@
+namespace host_blood.util
+
+/// Locate the `git` executable on `PATH`, requiring an absolute path and regular file.
+pub fn git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let target = std.path.resolve(candidate) ?? continue
+            let stat = std.sys.Fs.lstat(target) ?? continue
+            if stat.kind is .File {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+/// Hermetic environment entries used when running read-only / pinned `git` probes.
+pub fn git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+/// Strip exactly one trailing `\n`, or return `.None` if absent.
+pub fn without_final_newline(value: str) -> Option<str> {
+    if !value.ends_with("\n") {
+        return .None
+    }
+    let end = value.len() - 1
+    .Some(value[0..end].clone())
+}
+
+/// True when `path` resolves to an existing regular file.
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.lstat(target) ?? return false
+    stat.kind is .File
+}
+
+/// True when `text` is a lowercase 40-char SHA-1 or 64-char SHA-256 Git object ID.
+pub fn is_full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for index in 0..n {
+        let byte = text.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}

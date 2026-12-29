@@ -306,7 +306,7 @@ test "inherited Verify candidate uses the exact Rust combined commit" {
         let raw = spawn(git, repo, ["commit-tree", tree.clone(), "-p", target.clone(), "-p", mission.clone(),
             "-m", "Merge approved Mission result"], GIT_META_LIMIT, move env, .None) ?? assert false
         assert raw.ok
-        let candidate = without_final_newline(text_of(raw.out) ?? assert false) ?? assert false
+        let candidate = host_blood.util.without_final_newline(text_of(raw.out) ?? assert false) ?? assert false
         let wrong = ig_text(repo, ["commit-tree", tree, "-p", target.clone(), "-p", mission.clone(), "-m", "Different metadata"])
         assert matches_rust_review_candidate(repo, target, mission, candidate)
         assert !matches_rust_review_candidate(repo, target, mission, wrong)

@@ -99,8 +99,8 @@ priv fn stage_dirty_index(git: GitTool, root: str, scratch_index: str) -> str ne
     let _ = guarded_text(git, root, ["add", "-A", "--", "."], GIT_META_LIMIT, .Some(scratch_index.clone()))
         ?? fail .GitFailed
     let text = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(scratch_index.clone())) ?? fail .GitFailed
-    let tree = without_final_newline(text) ?? fail .GitFailed
-    if !full_oid(tree) { fail .GitFailed }
+    let tree = host_blood.util.without_final_newline(text) ?? fail .GitFailed
+    if !host_blood.util.is_full_oid(tree) { fail .GitFailed }
     tree
 }
 
@@ -123,8 +123,8 @@ priv fn dirty_candidate(
     if after.token != token || !after.can_commit { fail .StaleProposal }
     let text = identity_text(git, root, ["commit-tree", tree, "-p", checkout.head_oid.clone(), "-m", message],
         GIT_META_LIMIT) ?? fail .GitFailed
-    let commit = without_final_newline(text) ?? fail .GitFailed
-    if !full_oid(commit) { fail .GitFailed }
+    let commit = host_blood.util.without_final_newline(text) ?? fail .GitFailed
+    if !host_blood.util.is_full_oid(commit) { fail .GitFailed }
     commit
 }
 
@@ -161,7 +161,7 @@ priv fn publish_dirty_commit(
     let branch = checkout.target_ref.clone()
     let live_repo = registered(git, root) ?? fail .CheckoutUnavailable
     if live_repo.root_path != root || live_repo.common_dir != checkout.common_dir
-        || target == base || !full_oid(target) || !external_filters_clear(git, root)
+        || target == base || !host_blood.util.is_full_oid(target) || !external_filters_clear(git, root)
         || branch_ref(git, root) != .Some(branch.clone()) {
         fail .StaleProposal
     }
@@ -209,7 +209,7 @@ priv fn publish_dirty_commit(
         let recovered = std.path.join(scratch, "recovered")
         std.sys.Fs.write(recovered, std.bytes.Bytes.into_vec(move bytes)) ?? fail .GitFailed
         let result = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(recovered)) ?? fail .StaleProposal
-        if without_final_newline(result) != .Some(expected_tree.clone()) { fail .StaleProposal }
+        if host_blood.util.without_final_newline(result) != .Some(expected_tree.clone()) { fail .StaleProposal }
     }
     keep = false
     claim_dirty_lock(saved, index_lock)?

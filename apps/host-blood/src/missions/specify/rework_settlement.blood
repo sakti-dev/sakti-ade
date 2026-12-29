@@ -83,7 +83,7 @@ priv fn begin_leader_rework(
     {
         fail StoreError.StaleAttempt
     }
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "${REWORK_KICKOFF_CANDIDATES} AND b.mission_id=?1 AND b.build_id=?2 AND r.run_id=?3",
         [
             sql.text(mission),
@@ -98,7 +98,7 @@ priv fn rework_sync_claim(
     tx: sql.Tx, turn_id: str,
 ) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if !lc_table_exists(tx, "verify_runs") { return }
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE verify_runs SET state='running' WHERE run_id=?1 AND kind='leader' AND state='queued'",
         [sql.text(turn_id)],
     )?
@@ -121,7 +121,7 @@ pub fn queue_leader_rework(path: str, ts_ms: u64) -> bool needs {
                 {
                     return .None
                 }
-                let rows = sql_rows_tx(tx, "${REWORK_KICKOFF_CANDIDATES} ORDER BY r.seq", []) catch {
+                let rows = host_blood.db.sql_rows_tx(tx, "${REWORK_KICKOFF_CANDIDATES} ORDER BY r.seq", []) catch {
                     _ => return .None,
                 }
                 .Some(rows)
@@ -275,7 +275,7 @@ priv fn rw_finding_signature(
     tx: sql.Tx, review_id: str,
 ) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if lc_table_exists(tx, "verify_check_receipts") {
-        let receipt_rows = sql_rows_tx(tx, 
+        let receipt_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT c.receipt_json FROM verify_check_receipts c JOIN verify_runs r USING(run_id)
              WHERE r.review_id=?1 AND r.kind='review' AND r.state='findings'
                AND r.dispatch='not_dispatched' ORDER BY r.seq DESC LIMIT 1",
@@ -291,7 +291,7 @@ priv fn rw_finding_signature(
             }
         }
     }
-    let verdict_rows = sql_rows_tx(tx, 
+    let verdict_rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT verdict_json FROM lifecycle_reviews WHERE review_id=?1",
         [sql.text(review_id)],
     )?
@@ -319,7 +319,7 @@ priv fn rw_prior_objectives(
 ) -> Vec<(str, str)> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let prior: Vec<(str, str)> = []
     if !lc_table_exists(tx, "verify_rounds") { return prior }
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT objectives FROM verify_rounds WHERE build_id=?1 AND round>?2 AND findings=?3",
         [
             sql.text(build_id),
@@ -344,7 +344,7 @@ priv fn rw_prior_objectives(
 
 priv fn rw_delete_staged(tx: sql.Tx, turn_id: str) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if !lc_table_exists(tx, "blood_leader_rework_outcomes") { return }
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "DELETE FROM blood_leader_rework_outcomes WHERE turn_id=?1",
         [sql.text(turn_id)],
     )?
@@ -353,7 +353,7 @@ priv fn rw_delete_staged(tx: sql.Tx, turn_id: str) needs { sql.Db, std.sys.Fs } 
 priv fn rw_terminal(
     tx: sql.Tx, run_id: str, state: str, error_code: Option<str>, dispatched: bool,
 ) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE verify_runs SET state=?2,error_code=?3,dispatch=?4
          WHERE run_id=?1 AND state IN ('queued','running')",
         [
@@ -375,7 +375,7 @@ priv fn rw_reject_graph(
     reason: str,
 ) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     rw_terminal(tx, run_id, "failed", .Some(reason.clone()), true)?
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE lifecycle_state SET phase='build',blocker=?2,version=version+1
          WHERE build_id=?1 AND round=?3 AND version=?4 AND review_id=?5
            AND version<9223372036854775807",
@@ -402,7 +402,7 @@ priv fn rw_validate_graph_tx(
     let projects = lc_mission_projects(tx, mission_id)?
     let merged: Vec<str> = []
     if lc_table_exists(tx, "lifecycle_merged_projects") {
-        let merged_rows = sql_rows_tx(tx, 
+        let merged_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT project_id FROM lifecycle_merged_projects WHERE build_id=?1",
             [sql.text(build_id.clone())],
         )?
@@ -414,7 +414,7 @@ priv fn rw_validate_graph_tx(
     let retired_ids: Vec<str> = []
     let deps: Map<str, Vec<str>> = Map.new()
     if lc_table_exists(tx, "blood_multi_builds") {
-        let graph_rows = sql_rows_tx(tx, 
+        let graph_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT graph_json FROM blood_multi_builds WHERE build_id=?1 LIMIT 1",
             [sql.text(build_id.clone())],
         )?
@@ -430,7 +430,7 @@ priv fn rw_validate_graph_tx(
         }
     }
     if lc_table_exists(tx, "blood_multi_slices") {
-        let slice_rows = sql_rows_tx(tx, 
+        let slice_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT slice_id,requires_json,coalesce(error_code,'') FROM blood_multi_slices
              WHERE build_id=?1 ORDER BY ordinal",
             [sql.text(build_id.clone())],
@@ -454,7 +454,7 @@ priv fn rw_validate_graph_tx(
         }
     }
     if lc_table_exists(tx, "toolkit_slice_changes") {
-        let retired_rows = sql_rows_tx(tx, 
+        let retired_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT slice_id FROM toolkit_slice_changes WHERE build_id=?1 AND action='cancel'",
             [sql.text(build_id.clone())],
         )?
@@ -536,19 +536,19 @@ priv fn rw_append_multi_slices(
     {
         return
     }
-    let graph_rows = sql_rows_tx(tx, 
+    let graph_rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT graph_json FROM blood_multi_builds WHERE build_id=?1 AND mission_id=?2 LIMIT 1",
         [sql.text(build_id.clone()), sql.text(mission_id.clone())],
     )?
     if graph_rows.is_empty() { return }
-    let max_rows = sql_rows_tx(tx, 
+    let max_rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT coalesce(max(ordinal), -1) FROM blood_multi_slices WHERE build_id=?1",
         [sql.text(build_id.clone())],
     )?
     let max_ordinal: i64 = sql_i64_cell(max_rows, 0u64, 0u64) ?? -1i64
     let ordinal: u64 = if max_ordinal < 0i64 { 0u64 } else { max_ordinal.to_u64() + 1u64 }
     for slice in slices.view_of() {
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO blood_multi_slices(
                 build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
                 state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
@@ -585,7 +585,7 @@ priv fn rw_append_multi_slices(
                 projects: graph.projects,
                 slices: effective,
             }
-            let _ = sql_exec_tx(tx, 
+            let _ = host_blood.db.sql_exec_tx(tx, 
                 "UPDATE blood_multi_builds SET graph_json=?1 WHERE build_id=?2 AND mission_id=?3",
                 [
                     sql.text(std.json.encode(updated_graph)),
@@ -611,7 +611,7 @@ priv fn settle_leader_rework(
     {
         return
     }
-    let rows = sql_rows_tx(tx, 
+    let rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT r.review_id,r.state,v.build_id,b.mission_id,b.state,b.revision,
                 g.spec_revision,g.approved_revision,s.phase,s.round,s.version,
                 s.review_id,s.blocker,s.resume_required,v.round,
@@ -675,7 +675,7 @@ priv fn settle_leader_rework(
         rw_terminal(tx, turn_id, "failed", .Some("invalid_response"), true)?
         return
     }
-    let staged = sql_rows_tx(tx, 
+    let staged = host_blood.db.sql_rows_tx(tx, 
         "SELECT outcome,payload_json FROM blood_leader_rework_outcomes
          WHERE turn_id=?1 AND mission_id=?2 AND build_id=?3 AND review_id=?4",
         [
@@ -712,7 +712,7 @@ priv fn settle_leader_rework(
             return
         }
         rw_terminal(tx, turn_id, "failed", .Some("evidence_required"), true)?
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "UPDATE lifecycle_state SET phase='build',blocker='verify_evidence_required',version=version+1
              WHERE build_id=?1 AND round=?2 AND version=?3 AND review_id=?4
                AND version<9223372036854775807",
@@ -732,7 +732,7 @@ priv fn settle_leader_rework(
     let start_round: i64 = 1i64
     let allowance: i64 = 3i64
     if lc_table_exists(tx, "verify_windows") {
-        let win_rows = sql_rows_tx(tx, 
+        let win_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT start_round,allowance FROM verify_windows WHERE build_id=?1",
             [sql.text(build_id.clone())],
         )?
@@ -791,7 +791,7 @@ priv fn settle_leader_rework(
     let next_round = round + 1i64
     let graph_json = rw_encode_rework_graph(slices.clone())
     if lc_table_exists(tx, "lifecycle_rework") {
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO lifecycle_rework(build_id,round,graph_json) VALUES(?1,?2,?3)",
             [
                 sql.text(build_id.clone()),
@@ -802,7 +802,7 @@ priv fn settle_leader_rework(
     }
     if lc_table_exists(tx, "verify_rounds") {
         let sig_text = signature ?? "[]".clone()
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO verify_rounds(build_id,round,run_id,findings,objectives) VALUES(?1,?2,?3,?4,?5)",
             [
                 sql.text(build_id.clone()),
@@ -815,7 +815,7 @@ priv fn settle_leader_rework(
     }
     rw_append_multi_slices(tx, mission_id, build_id.clone(), slices, ts_ms)?
     rw_terminal(tx, turn_id, "accepted", .None, true)?
-    let _ = sql_exec_tx(tx, 
+    let _ = host_blood.db.sql_exec_tx(tx, 
         "UPDATE lifecycle_state SET phase='build',round=?2,review_id=NULL,blocker=NULL,version=version+1
          WHERE build_id=?1 AND round=?3 AND version=?4 AND review_id=?5
            AND version<9223372036854775807",

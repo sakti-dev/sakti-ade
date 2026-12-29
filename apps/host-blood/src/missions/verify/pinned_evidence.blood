@@ -238,22 +238,6 @@ priv fn pe_guards(mut cmd: std.sys.Command) {
     std.sys.arg(mut cmd, "log.showSignature=false")
 }
 
-priv fn pe_env() -> Vec<str> {
-    let env: Vec<str> = []
-    env.push("LC_ALL=C")
-    env.push("PATH=/dev/null")
-    env.push("GIT_EXEC_PATH=/dev/null")
-    env.push("GIT_CONFIG_NOSYSTEM=1")
-    env.push("GIT_CONFIG_GLOBAL=/dev/null")
-    env.push("GIT_ATTR_NOSYSTEM=1")
-    env.push("GIT_OPTIONAL_LOCKS=0")
-    env.push("GIT_ALLOW_PROTOCOL=")
-    env.push("GIT_TERMINAL_PROMPT=0")
-    env.push("GIT_NO_LAZY_FETCH=1")
-    env.push("GIT_NO_REPLACE_OBJECTS=1")
-    env
-}
-
 priv fn pe_git_pinned(root: str, args: Vec<str>, limit: u64) -> Option<str> needs {
     std.sys.Process, std.sys.Fs, std.sys.Env,
 } {
@@ -263,7 +247,7 @@ priv fn pe_git_pinned(root: str, args: Vec<str>, limit: u64) -> Option<str> need
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, root)
     for value in args.view_of() { std.sys.arg(mut cmd, value.clone()) }
-    cmd.env = .Some(pe_env())
+    cmd.env = .Some(host_blood.util.git_environment())
     std.sys.timeout(mut cmd, PE_GIT_TIMEOUT_NS)
     let out = std.sys.run_bytes(cmd, limit) ?? return .None
     if out.timed_out || out.truncated || out.spawn.is_some() { return .None }

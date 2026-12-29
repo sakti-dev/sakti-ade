@@ -240,30 +240,10 @@ priv enum LeaderCandidate {
     Ready(LeaderEvidence),
 }
 
-priv fn leader_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn leader_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn leader_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
-    let .Some(record) = rows.items.get_view(row) else { return .None }
-    let .Some(val) = record.vals.get_view(column) else { return .None }
-    .Some(val.to_owned())
-}
-
 priv fn leader_text_cell(
     rows: sql.Rows, row: u64, column: u64,
 ) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = leader_val_at(rows, row, column) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
     text.to_owned()
 }
@@ -271,7 +251,7 @@ priv fn leader_text_cell(
 priv fn leader_optional_text_cell(
     rows: sql.Rows, row: u64, column: u64,
 ) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = leader_val_at(rows, row, column) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { fail .Store }
     .Some(text.to_owned())
@@ -279,7 +259,7 @@ priv fn leader_optional_text_cell(
 
 priv fn leader_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     if rows.is_empty() { fail .Store }
-    let .Some(cell) = leader_val_at(rows, 0u64, 0u64) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     let value = cell.as_i64() ?? fail .Store
     value != 0i64
 }
@@ -320,7 +300,7 @@ priv fn leader_same_evidence(a: LeaderEvidence, b: LeaderEvidence) -> bool {
 priv fn leader_accepted(
     tx: sql.Tx, id: str,
 ) -> (str, Option<LeaderStamp>) needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT o.payload FROM specify_turns t JOIN specify_operations o USING(mission_id,request_id)
          WHERE t.turn_id=? AND o.kind='turn' AND o.result_key=t.turn_id",
         [sql.text(id)],
@@ -346,7 +326,7 @@ priv fn leader_accepted(
 priv fn leader_bound_grant(
     tx: sql.Tx, id: str,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT EXISTS (SELECT 1 FROM leader_build_recovery WHERE turn_id=?1)
          OR EXISTS (SELECT 1 FROM leader_adjustment_messages WHERE turn_id=?1)",
         [sql.text(id)],
@@ -359,7 +339,7 @@ priv fn leader_same_attempt(
     seal: LeaderSeal, empty_reply: bool,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
     let encoded_selection = std.json.encode(seal.selection)
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
          WHERE t.turn_id=?1 AND t.mission_id=?2 AND a.conversation_id=?3 AND t.selection=?4
          AND t.state IN ('failed','interrupted') AND t.cancel_requested=0 AND (?5=0 OR t.reply='')
@@ -378,7 +358,7 @@ priv fn leader_same_attempt(
 priv fn leader_no_effects(
     tx: sql.Tx, id: str, conversation: str,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT NOT EXISTS (SELECT 1 FROM codemode_runs WHERE scope='specify' AND turn_id=?1)
          AND NOT EXISTS (SELECT 1 FROM codemode_pending_approvals
              WHERE scope='specify' AND (turn_id=?1 OR (conversation_id=?2 AND status='pending')))
@@ -396,7 +376,7 @@ priv fn leader_no_effects(
 priv fn leader_in_flight(
     tx: sql.Tx, id: str, conversation: str,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT EXISTS(SELECT 1 FROM codemode_runs
          WHERE scope='specify' AND turn_id=?1 AND status='running')
          OR EXISTS(SELECT 1 FROM codemode_pending_approvals
@@ -414,7 +394,7 @@ priv fn leader_spine(
 ) -> Option<str> needs {
     sql.Db, std.sys.Fs, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
         [
             sql.text(id),
@@ -501,7 +481,7 @@ priv fn leader_continuable(
 priv fn leader_evidence(
     tx: sql.Tx, id: str,
 ) -> Option<LeaderEvidence> needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT n.seal,t.selection,n.witness,t.dispatch_evidence
          FROM leader_session_turns n JOIN specify_turns t USING(turn_id) WHERE t.turn_id=?",
         [sql.text(id)],
@@ -548,7 +528,7 @@ priv fn leader_candidate(
 ) -> LeaderCandidate needs {
     sql.Db, std.sys.Fs, LeaderRecoveryAuthority,
 } fails { WorkspaceRecoveryError } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT turn_id,state,selection,cancel_requested FROM specify_turns
          WHERE mission_id=? ORDER BY seq DESC LIMIT 1",
         [sql.text(mid)],
@@ -557,7 +537,7 @@ priv fn leader_candidate(
     let last = leader_text_cell(rows, 0u64, 0u64)?
     let state = leader_text_cell(rows, 0u64, 1u64)?
     let selection_json = leader_text_cell(rows, 0u64, 2u64)?
-    let .Some(cancel_cell) = leader_val_at(rows, 0u64, 3u64) else { fail .Store }
+    let .Some(cancel_cell) = host_blood.db.sql_val_at(rows, 0u64, 3u64) else { fail .Store }
     let cancel_value = cancel_cell.as_i64() ?? fail .Store
     if last != id || cancel_value != 0i64 || (state != "interrupted" && state != "failed") {
         return .Stale
@@ -652,7 +632,7 @@ priv fn leader_launch_successor(
     let mid = target.mission_id.clone()
     let id = target.attempt_id.clone()
     let inserted: i64 = if e.mode == .Unoffered {
-        leader_exec_tx(tx,
+        host_blood.db.sql_exec_tx(tx,
             "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
              SELECT ?,?,mission_id,prompt,selection,revision_at_submit,'queued' FROM specify_turns
              WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
@@ -664,7 +644,7 @@ priv fn leader_launch_successor(
             ],
         ) catch { _ => fail .Store }
     } else {
-        let rows = leader_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
             [
                 sql.text(id.clone()),
@@ -674,7 +654,7 @@ priv fn leader_launch_successor(
         if rows.is_empty() { fail .Store }
         let objective = leader_text_cell(rows, 0u64, 0u64)?
         let prompt = leader_continuation(objective)
-        leader_exec_tx(tx,
+        host_blood.db.sql_exec_tx(tx,
             "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
              SELECT ?,?,mission_id,?,selection,revision_at_submit,'queued' FROM specify_turns
              WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
@@ -701,7 +681,7 @@ priv fn leader_launch_successor(
     let source_json = std.json.encode(source)
     let stamp_json = std.json.encode(e.seal.stamp)
     let tagged = "{\"accepted\":${stamp_json},\"leader_request\":${payload_json},\"source\":${source_json}}"
-    let _ = leader_exec_tx(tx,
+    let _ = host_blood.db.sql_exec_tx(tx,
         "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
          VALUES (?,?,'turn',?,?)",
         [
@@ -711,7 +691,7 @@ priv fn leader_launch_successor(
             sql.text(next.clone()),
         ],
     ) catch { _ => fail .Store }
-    let _ = leader_exec_tx(tx,
+    let _ = host_blood.db.sql_exec_tx(tx,
         "INSERT INTO leader_recovery_successors(prior,successor) VALUES (?,?)",
         [
             sql.text(id),
@@ -1014,19 +994,19 @@ priv fn ldr_clean_mounts_at(
 }
 
 priv fn ldr_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = leader_val_at(rows, row, column) else { return .None }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { return .None }
     .Some(text.to_owned())
 }
 
 priv fn ldr_opt_i64(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = leader_val_at(rows, row, column) else { return .None }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
     cell.as_i64()
 }
 
 priv fn ldr_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } {
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
         [sql.text(name)],
     ) catch { _ => return false }
@@ -1036,9 +1016,9 @@ priv fn ldr_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } {
 priv fn ldr_bool_query(
     tx: sql.Tx, query: str, param: str,
 ) -> Option<bool> needs { sql.Db } {
-    let rows = leader_rows_tx(tx, query, [sql.text(param)]) catch { _ => return .None }
+    let rows = host_blood.db.sql_rows_tx(tx, query, [sql.text(param)]) catch { _ => return .None }
     if rows.is_empty() { return .Some(false) }
-    let .Some(cell) = leader_val_at(rows, 0u64, 0u64) else { return .None }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { return .None }
     .Some((cell.as_i64() ?? return .None) != 0i64)
 }
 
@@ -1046,7 +1026,7 @@ priv fn ldr_decode_mode(
     rows: sql.Rows,
 ) -> Option<host_blood.workers.CapabilityMode> fails { WorkspaceRecoveryError } {
     if rows.is_empty() { return .None }
-    let .Some(cell) = leader_val_at(rows, 0u64, 0u64) else { fail .Store }
+    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
     if cell.is_null() { fail .Store }
     let .Some(label) = cell.as_str() else { fail .Store }
     let .Some(mode) = host_blood.missions.approval.permission_mode_from_label(label.to_owned()) else {
@@ -1059,7 +1039,7 @@ priv fn ldr_effective_mode(
     tx: sql.Tx, mission_id: str,
 ) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db } fails { WorkspaceRecoveryError } {
     if ldr_table_exists(tx, "mission_delivery_gate") && ldr_table_exists(tx, "worker_modes") {
-        let rows = leader_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT w.mode FROM mission_delivery_gate g
              JOIN worker_modes w USING(build_id) WHERE g.mission_id=?1",
             [sql.text(mission_id.clone())],
@@ -1068,7 +1048,7 @@ priv fn ldr_effective_mode(
         if saved is .Some(mode) { return .Some(mode) }
     }
     if ldr_table_exists(tx, "mission_permission_overrides") {
-        let rows = leader_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT mode FROM mission_permission_overrides WHERE mission_id=?1",
             [sql.text(mission_id.clone())],
         ) catch { _ => fail .Store }
@@ -1076,7 +1056,7 @@ priv fn ldr_effective_mode(
         if saved is .Some(mode) { return .Some(mode) }
     }
     if ldr_table_exists(tx, "mission_permission_modes") {
-        let rows = leader_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT mode FROM mission_permission_modes WHERE mission_id=?1",
             [sql.text(mission_id.clone())],
         ) catch { _ => fail .Store }
@@ -1090,7 +1070,7 @@ priv fn ldr_compute_stamp(
     tx: sql.Tx, mission_id: str,
 ) -> Option<LeaderStamp> needs { sql.Db, std.sys.Fs } {
     if !ldr_table_exists(tx, "mission_delivery_gate") { return .None }
-    let gate_rows = leader_rows_tx(tx,
+    let gate_rows = host_blood.db.sql_rows_tx(tx,
         "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?1",
         [sql.text(mission_id.clone())],
     ) catch { _ => return .None }
@@ -1104,7 +1084,7 @@ priv fn ldr_compute_stamp(
     let build: Option<str> = if gate_rows.is_empty() {
         .None
     } else {
-        let .Some(cell) = leader_val_at(gate_rows, 0u64, 1u64) else { return .None }
+        let .Some(cell) = host_blood.db.sql_val_at(gate_rows, 0u64, 1u64) else { return .None }
         if cell.is_null() { .None } else { .Some((cell.as_str() ?? return .None).to_owned()) }
     }
     let .Some(build_id) = build else {
@@ -1120,7 +1100,7 @@ priv fn ldr_compute_stamp(
             delivery_phase: "specify",
         })
     }
-    let rows = leader_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT coalesce(s.phase,'build'),coalesce(s.version,1),s.review_id,coalesce(s.resume_required,0),s.blocker,b.state
          FROM build_authorizations b JOIN mission_delivery_gate g USING(build_id,mission_id)
          JOIN specify_approvals a ON a.mission_id=b.mission_id AND a.revision=b.revision
@@ -1194,7 +1174,7 @@ priv fn ldr_compute_stamp(
 priv fn ldr_registry_digest(
     tx: sql.Tx, mission_id: str,
 ) -> Option<str> needs { sql.Db, std.sys.Fs, std.os.Libc } {
-    let deny_rows = leader_rows_tx(tx,
+    let deny_rows = host_blood.db.sql_rows_tx(tx,
         "SELECT project_id,root_path,common_dir FROM projects ORDER BY project_id",
         [],
     ) catch { _ => return .None }
@@ -1207,7 +1187,7 @@ priv fn ldr_registry_digest(
         deny_json.push("[${std.json.encode(pid)},${std.json.encode(root_path)},${std.json.encode(common)}]")
     }
     deny_json.push("]")
-    let mem_rows = leader_rows_tx(tx,
+    let mem_rows = host_blood.db.sql_rows_tx(tx,
         "SELECT m.project_id,m.project_json,p.root_path,p.common_dir FROM mission_members m
          JOIN projects p USING(project_id) WHERE m.mission_id=?1 ORDER BY m.ordinal",
         [sql.text(mission_id)],
@@ -1246,7 +1226,7 @@ priv fn ldr_current_authority_at(
                 let current_mode: Option<str> = match seal.stamp.build.clone() {
                     .Some(build_id) => {
                         if ldr_table_exists(tx, "worker_modes") {
-                            let rows = leader_rows_tx(tx,
+                            let rows = host_blood.db.sql_rows_tx(tx,
                                 "SELECT mode FROM worker_modes WHERE build_id=?1",
                                 [sql.text(build_id)],
                             ) catch { _ => return false }
@@ -1282,7 +1262,7 @@ priv fn ldr_current_authority_at(
                 let digest = ldr_registry_digest(tx, seal.mission.clone()) ?? return false
                 if digest != seal.registry { return false }
                 let ids: Vec<str> = []
-                let mem_rows = leader_rows_tx(tx,
+                let mem_rows = host_blood.db.sql_rows_tx(tx,
                     "SELECT project_id FROM mission_members WHERE mission_id=?1 ORDER BY ordinal",
                     [sql.text(seal.mission.clone())],
                 ) catch { _ => return false }

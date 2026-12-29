@@ -270,7 +270,7 @@ priv fn registered(git: GitTool, path: str) -> Option<host_blood.projects.Checko
 /// The branch `HEAD` is attached to, as `refs/heads/...`. A detached `HEAD` is no target.
 priv fn branch_ref(git: GitTool, where: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
     let .Some(text) = guarded_text(git, where, ["symbolic-ref", "HEAD"], GIT_META_LIMIT, .None) else { return .None }
-    let .Some(name) = without_final_newline(text) else { return .None }
+    let .Some(name) = host_blood.util.without_final_newline(text) else { return .None }
     if !name.starts_with("refs/heads/") || name.len() <= "refs/heads/".len() {
         return .None
     }
@@ -282,8 +282,8 @@ priv fn head_commit(git: GitTool, where: str) -> Option<str> needs { std.sys.Pro
     let .Some(text) = guarded_text(git, where, ["rev-parse", "--verify", "--end-of-options", r"HEAD^{commit}"], GIT_META_LIMIT, .None) else {
         return .None
     }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(oid)
@@ -318,7 +318,7 @@ priv fn draft_of(git: GitTool, checkout: CheckoutIdentity, draft_root: str) -> O
     let .Some(detached) = guarded_text(git, root, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_META_LIMIT, .None) else {
         return .None
     }
-    let .Some(name) = without_final_newline(detached) else { return .None }
+    let .Some(name) = host_blood.util.without_final_newline(detached) else { return .None }
     if name != "HEAD" {
         return .None
     }
@@ -407,8 +407,8 @@ priv fn staged_tree(git: GitTool, root: str) -> Option<str> needs { std.sys.Proc
     let .Some(index) = absolute_join(scratch, "index") else { return .None }
     let .Some(_) = guarded_text(git, root, ["add", "-A", "--", "."], GIT_META_LIMIT, .Some(index.clone())) else { return .None }
     let .Some(text) = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(index)) else { return .None }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(oid)
@@ -419,8 +419,8 @@ priv fn tree_of(git: GitTool, where: str, commit: str) -> Option<str> needs { st
     let .Some(text) = guarded_text(git, where, ["rev-parse", "--verify", "--end-of-options", "$commit^{tree}"], GIT_META_LIMIT, .None) else {
         return .None
     }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(oid)
@@ -574,8 +574,8 @@ priv fn composed_tree(git: GitTool, where: str, splice: Splice) -> Option<str> n
         return .None
     }
     let .Some(text) = guarded_text(git, where, ["write-tree"], GIT_META_LIMIT, .Some(index)) else { return .None }
-    let .Some(composed) = without_final_newline(text) else { return .None }
-    if !full_oid(composed) {
+    let .Some(composed) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(composed) {
         return .None
     }
     let .Some(wanted) = raw_delta(git, where, splice.base, splice.reviewed) else { return .None }
@@ -610,8 +610,8 @@ priv fn make_commit(git: GitTool, where: str, tree: str, parent: str) -> Option<
     let .Some(text) = identity_text(git, where, ["commit-tree", tree.clone(), "-p", parent.clone(), "-m", REVIEW_MESSAGE], GIT_META_LIMIT) else {
         return .None
     }
-    let .Some(oid) = without_final_newline(text) else { return .None }
-    if !full_oid(oid) {
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid) {
         return .None
     }
     .Some(oid)
@@ -873,7 +873,7 @@ priv fn parent_of(path: str) -> Option<str> needs { std.sys.Fs } {
 
 /// An absolute path Git printed on one terminated line, canonicalized.
 priv fn absolute_line(text: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(line) = without_final_newline(text) else { return .None }
+    let .Some(line) = host_blood.util.without_final_newline(text) else { return .None }
     if !std.path.is_abs(line) {
         return .None
     }
@@ -882,14 +882,6 @@ priv fn absolute_line(text: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
-priv fn without_final_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") {
-        return .None
-    }
-    let end = text.len() - 1
-    .Some(text[0..end].clone())
-}
-
 /// The non-empty NUL-separated fields of one Git listing, in the order Git printed them.
 priv fn split_nul(text: str) -> Vec<str> {
     let fields: Vec<str> = []
@@ -970,19 +962,3 @@ priv fn push_unique(mut values: Vec<str>, value: str) {
     values.push(value.clone())
 }
 
-/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
-priv fn full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40 && n != 64 {
-        return false
-    }
-    for i in 0..n {
-        let byte = text.byte(i)
-        let digit = byte >= '0' && byte <= '9'
-        let lower = byte >= 'a' && byte <= 'f'
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
-}

@@ -126,7 +126,7 @@ test "git evidence: pinned grant reads the reviewed commit while worktree grant 
         ge_test_write(repo.clone(), "README.md", "first\n")?
         ge_test_commit_all(repo.clone(), "first commit")?
         let first = ge_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
-        assert ge_full_oid(first.clone())
+        assert host_blood.util.is_full_oid(first.clone())
 
         ge_test_write(repo.clone(), "README.md", "second\n")?
         ge_test_write(repo.clone(), "second.txt", "second file\n")?
@@ -304,7 +304,7 @@ test "git evidence: committed attributes govern pinned show and live diff" {
         ge_test_write(repo.clone(), "a.txt", "one\n")?
         ge_test_commit_all(repo.clone(), "first")?
         let first = ge_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
-        assert ge_full_oid(first.clone())
+        assert host_blood.util.is_full_oid(first.clone())
 
         // The worktree attribute marks *.txt binary, but HEAD does not.
         ge_test_write(repo.clone(), ".gitattributes", "*.txt binary\n")?

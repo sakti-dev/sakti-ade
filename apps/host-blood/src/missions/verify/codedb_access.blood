@@ -43,7 +43,7 @@ priv fn verify_view(
     }
     for pin in pins {
         if pin.project.project_id != project_id { continue }
-        if project_id.is_empty() || !mv_full_oid(pin.candidate.clone()) { fail .Forbidden }
+        if project_id.is_empty() || !host_blood.util.is_full_oid(pin.candidate.clone()) { fail .Forbidden }
         let root = match mv_lookup(project_id) {
             .Found(path) => path.clone(),
             .Missing => fail .UnknownProject,

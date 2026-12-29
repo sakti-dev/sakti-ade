@@ -93,7 +93,7 @@ pub struct LeaderControlFreezeArgs {
 }
 
 priv fn lc_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.Fs } {
-    let rows = match try sql_rows_tx(tx,
+    let rows = match try host_blood.db.sql_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
         [sql.text(name)],
     ) {
@@ -118,7 +118,7 @@ pub fn leader_terminal_gate_open(path: str, turn_id: str) -> bool needs { std.sy
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> bool {
                 if !lc_table_exists(tx, "blood_leader_tool_gates") { return true }
-                let rows = match try sql_rows_tx(tx,
+                let rows = match try host_blood.db.sql_rows_tx(tx,
                     "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
                     [sql.text(turn_id)],
                 ) {
@@ -140,7 +140,7 @@ pub fn leader_terminal_gate_mark(path: str, turn_id: str, tool: str, ts_ms: u64)
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> i64 {
                 let _ = sql_exec_script_tx(tx, LEADER_CONTROL_SCHEMA)?
-                sql_exec_tx(tx,
+                host_blood.db.sql_exec_tx(tx,
                     "INSERT OR IGNORE INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
                     [
                         sql.text(turn_id.clone()),
@@ -160,7 +160,7 @@ priv fn lc_rework_current_tx(tx: sql.Tx, mission_id: str, turn_id: str) -> bool 
                 if !lc_table_exists(tx, "verify_runs") || !lc_table_exists(tx, "lifecycle_reviews") {
                     return false
                 }
-                let rows = match try sql_rows_tx(tx,
+                let rows = match try host_blood.db.sql_rows_tx(tx,
                     "SELECT a.selection_json,t.selection FROM specify_turns t
                       JOIN mission_approvals a USING(mission_id)
                       JOIN mission_delivery_gate g USING(mission_id)
@@ -468,7 +468,7 @@ priv fn lc_validate_worker_configs(
 
 priv fn lc_mission_projects(tx: sql.Tx, mission_id: str) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let out: Vec<str> = []
-    let rows = sql_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
         [sql.text(mission_id)],
     )?
@@ -483,7 +483,7 @@ priv fn lc_references(
 ) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let out: Vec<str> = []
     if !lc_table_exists(tx, "specify_revision_references") { return out }
-    let rows = sql_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT reference_id FROM specify_revision_references
          WHERE mission_id=? AND revision=? ORDER BY ordinal",
         [
@@ -721,7 +721,7 @@ priv fn lc_stage_launch(
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
                 let _ = sql_exec_script_tx(tx, LEADER_CONTROL_SCHEMA)?
-        let authorized = sql_rows_tx(tx, 
+        let authorized = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM slice_generations p
              JOIN build_authorizations b USING(build_id)
              JOIN mission_delivery_gate g USING(build_id,mission_id)
@@ -732,17 +732,17 @@ priv fn lc_stage_launch(
             [sql.text(turn_id), sql.text(mission_id), sql.text(build_id)],
         )?
         if authorized.is_empty() { return false }
-        let gates = sql_rows_tx(tx, 
+        let gates = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         )?
         if !gates.is_empty() { return false }
-        let stages = sql_rows_tx(tx, 
+        let stages = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_launch_stages WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         )?
         if !stages.is_empty() { return false }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO blood_leader_launch_stages(turn_id,mission_id,build_id,launch_json,freeze_json,created_ms)
              VALUES(?,?,?,?,?,?)",
             [
@@ -757,7 +757,7 @@ priv fn lc_stage_launch(
                 sql.int(ts_ms.to_i64()),
             ],
         )?
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
             [
                 sql.text(turn_id),
@@ -787,7 +787,7 @@ pub fn orchestration_launch(
     let prepared = try {
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Result<LcPreparedLaunch, str> {
-                let planning = sql_rows_tx(tx,
+                let planning = host_blood.db.sql_rows_tx(tx,
                     "SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning' LIMIT 1",
                     [
                         sql.text(build_id.clone()),
@@ -801,7 +801,7 @@ pub fn orchestration_launch(
                 let approved = if lc_table_exists(tx, "orchestration_approvals")
                     && lc_table_exists(tx, "orchestration_submissions")
                 {
-                    let rows = sql_rows_tx(tx,
+                    let rows = host_blood.db.sql_rows_tx(tx,
                         "SELECT a.submission_id,a.revision,a.mode,s.payload
                          FROM orchestration_approvals a
                          JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
@@ -813,7 +813,7 @@ pub fn orchestration_launch(
                     false
                 }
                 if approved {
-                    let rows = sql_rows_tx(tx,
+                    let rows = host_blood.db.sql_rows_tx(tx,
                         "SELECT a.submission_id,a.revision,a.mode,s.payload
                          FROM orchestration_approvals a
                          JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
@@ -833,7 +833,7 @@ pub fn orchestration_launch(
                     {
                         return .Err("orchestration_invalid".clone())
                     }
-                    let gate = sql_rows_tx(tx,
+                    let gate = host_blood.db.sql_rows_tx(tx,
                         "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
                         [sql.text(mission_id.clone())],
                     ) catch { _ => return .Err("leader_state_unavailable".clone()) }
@@ -946,13 +946,13 @@ pub fn build_retry_preparation(
     let checked = try {
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
-                let recovery = sql_rows_tx(tx,
+                let recovery = host_blood.db.sql_rows_tx(tx,
                     "SELECT build_id FROM leader_build_recovery WHERE turn_id=?",
                     [sql.text(turn_id.clone())],
                 ) catch { _ => return .Err("leader_state_unavailable".clone()) }
                 if recovery.is_empty() { return .Err("retry_not_authorized".clone()) }
                 let build_id = lc_text(recovery, 0, 0) ?? return .Err("leader_state_unavailable".clone())
-                let current = sql_rows_tx(tx,
+                let current = host_blood.db.sql_rows_tx(tx,
                     "SELECT EXISTS(SELECT 1 FROM leader_build_recovery r
                       JOIN specify_turns t USING(turn_id)
                       JOIN build_authorizations b USING(build_id,mission_id)
@@ -1024,7 +1024,7 @@ priv fn lc_validate_rework_graph(
     let outcome = try {
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
-    let rows = sql_rows_tx(tx,
+    let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT b.build_id,r.review_id
          FROM specify_turns t
          JOIN mission_approvals a USING(mission_id)
@@ -1047,7 +1047,7 @@ priv fn lc_validate_rework_graph(
     }
     let merged: Vec<str> = []
     if lc_table_exists(tx, "lifecycle_merged_projects") {
-        let merged_rows = sql_rows_tx(tx, 
+        let merged_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT project_id FROM lifecycle_merged_projects WHERE build_id=?",
             [sql.text(build_id.clone())],
         ) catch { _ => return .Err("leader_state_unavailable".clone()) }
@@ -1058,7 +1058,7 @@ priv fn lc_validate_rework_graph(
     let existing_ids: Vec<str> = []
     let deps: Map<str, Vec<str>> = Map.new()
     if lc_table_exists(tx, "blood_multi_builds") {
-        let graph_rows = sql_rows_tx(tx, 
+        let graph_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT graph_json FROM blood_multi_builds WHERE build_id=? LIMIT 1",
             [sql.text(build_id.clone())],
         ) catch { _ => return .Err("leader_state_unavailable".clone()) }
@@ -1077,7 +1077,7 @@ priv fn lc_validate_rework_graph(
         }
     }
     if existing_ids.is_empty() && lc_table_exists(tx, "blood_multi_slices") {
-        let slice_rows = sql_rows_tx(tx, 
+        let slice_rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT slice_id,requires_json FROM blood_multi_slices
              WHERE build_id=? AND coalesce(error_code,'')!='slice_retired' ORDER BY ordinal",
             [sql.text(build_id.clone())],
@@ -1171,17 +1171,17 @@ priv fn lc_stage_rework(
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
                 let _ = sql_exec_script_tx(tx, LEADER_CONTROL_SCHEMA)?
-        let gates = sql_rows_tx(tx, 
+        let gates = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_tool_gates WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         )?
         if !gates.is_empty() { return false }
-        let existing = sql_rows_tx(tx, 
+        let existing = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM blood_leader_rework_outcomes WHERE turn_id=?",
             [sql.text(turn_id.clone())],
         )?
         if !existing.is_empty() { return false }
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO blood_leader_rework_outcomes(turn_id,mission_id,build_id,review_id,outcome,payload_json,created_ms)
              VALUES(?,?,?,?,?,?,?)",
             [
@@ -1197,7 +1197,7 @@ priv fn lc_stage_rework(
                 sql.int(ts_ms.to_i64()),
             ],
         )?
-        let _ = sql_exec_tx(tx, 
+        let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO blood_leader_tool_gates(turn_id,tool,created_ms) VALUES(?,?,?)",
             [
                 sql.text(turn_id),

@@ -106,7 +106,7 @@ pub fn effective_takeover_permission_mode(
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Result<host_blood.missions.delivery.PermissionMode, TakeoverAccessError> {
                 if ta_table_exists(tx, "worker_modes") {
-                    let rows = match try sql_rows_tx(tx,
+                    let rows = match try host_blood.db.sql_rows_tx(tx,
                         "SELECT mode FROM worker_modes WHERE build_id=?",
                         [sql.text(build_id.clone())],
                     ) {
@@ -359,7 +359,7 @@ priv struct TaTakeover {
 }
 
 priv fn ta_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.Fs } {
-    let rows = match try sql_rows_tx(tx,
+    let rows = match try host_blood.db.sql_rows_tx(tx,
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
         [sql.text(name)],
     ) {
@@ -377,7 +377,7 @@ priv fn ta_effective_mode_tx(
     tx: sql.Tx, mission_id: str,
 ) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     if ta_table_exists(tx, "mission_delivery_gate") && ta_table_exists(tx, "worker_modes") {
-        let rows = sql_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT w.mode FROM mission_delivery_gate g
              JOIN worker_modes w USING(build_id) WHERE g.mission_id=?",
             [sql.text(mission_id.clone())],
@@ -391,7 +391,7 @@ priv fn ta_effective_mode_tx(
         }
     }
     if ta_table_exists(tx, "mission_permission_overrides") {
-        let rows = sql_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT mode FROM mission_permission_overrides WHERE mission_id=?",
             [sql.text(mission_id.clone())],
         )?
@@ -404,7 +404,7 @@ priv fn ta_effective_mode_tx(
         }
     }
     if ta_table_exists(tx, "mission_permission_modes") {
-        let rows = sql_rows_tx(tx,
+        let rows = host_blood.db.sql_rows_tx(tx,
             "SELECT mode FROM mission_permission_modes WHERE mission_id=?",
             [sql.text(mission_id.clone())],
         )?
@@ -507,7 +507,7 @@ priv fn ta_pin_status(
                 if !ta_table_exists(tx, "blood_takeover_mount_pins") {
                     return .Ok(false)
                 }
-                let rows = match try sql_rows_tx(tx,
+                let rows = match try host_blood.db.sql_rows_tx(tx,
                     "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
                      FROM blood_takeover_mount_pins
                      WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
@@ -565,7 +565,7 @@ priv fn ta_pin_worktree(
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = sql_exec_script_tx(tx, TAKEOVER_ACCESS_SCHEMA)?
-        let rows = sql_rows_tx(tx, 
+        let rows = host_blood.db.sql_rows_tx(tx, 
             TAKEOVER_ACCESS_SQL,
             [
                 sql.text(build_id.clone()),
@@ -582,7 +582,7 @@ priv fn ta_pin_worktree(
         {
             fail TakeoverAccessError.InactiveTakeover
         }
-        let pinned = sql_rows_tx(tx, 
+        let pinned = host_blood.db.sql_rows_tx(tx, 
             "SELECT project_id,path,directory_id,admin_id,root_id,common_id,base_commit
              FROM blood_takeover_mount_pins
              WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
@@ -617,7 +617,7 @@ priv fn ta_pin_worktree(
         // admission-time identity and must match before the pin is created.
         let lc_path: Option<str> = .None
         let lc_dir: Option<str> = .None
-        match try sql_rows_tx(tx, 
+        match try host_blood.db.sql_rows_tx(tx, 
             "SELECT path,directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?",
             [sql.text(takeover.attempt_id.clone())],
         ) {
@@ -637,7 +637,7 @@ priv fn ta_pin_worktree(
             .Some(directory_id) => if directory_id != worktree.dir_id { fail TakeoverAccessError.ReplacedWorktree },
             .None => (),
         }
-        let inserted = sql_exec_tx(tx, 
+        let inserted = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO blood_takeover_mount_pins(
                 build_id,slice_id,attempt_id,project_id,fenced_version,path,
                 directory_id,admin_id,root_id,common_id,base_commit,created_ms)
