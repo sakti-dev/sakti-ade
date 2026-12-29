@@ -1,0 +1,102 @@
+namespace workspace_layer
+
+priv fn make_native_scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+    let root = std.path.join(home, ".sk-wl-nat-${label}-${std.perf.now_ns()}")
+    std.sys.Fs.make_dir_all(root.clone())?
+    root
+}
+
+test "native request encoding and response decoding round-trip cleanly" {
+    let cfg = RunnerConfig { unshare_net: true }
+    let req = encode_native_request(cfg, true, ["/a:b,c/u", "/base"], "/u", "/w", "echo ok")?
+    assert req[0] == 3u8
+
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_le(0u32)
+    reply.push_u32_le(5u32)
+    reply.push_u32_le(0u32)
+    reply.push_str("hello")
+    let raw = std.bytes.Bytes.into_vec(move reply)
+    let res = decode_native_response(raw.view_of(), raw.len().to_i64(), 7u64)?
+    assert res.stdout == "hello"
+    assert res.stderr == ""
+    assert res.elapsed_ms == 7u64
+
+    let err_reply = std.bytes.Bytes.new()
+    err_reply.push_u32_le(2u32)
+    err_reply.push_u32_le(0u32)
+    err_reply.push_u32_le(4u32)
+    err_reply.push_str("boom")
+    let err_raw = std.bytes.Bytes.into_vec(move err_reply)
+    let failed = try decode_native_response(err_raw.view_of(), err_raw.len().to_i64(), 1u64)
+    assert failed is .Err(Error.ProcessFailed { exit_code: 2i32, stderr: "boom" })
+}
+
+test "native fsopen lowerdir+ supports 40 stacked layers and special path delimiters" {
+    provide { std.sys.Host, NativeOverlayBridge } {
+        assert native_overlay_supported()
+        let scratch = make_native_scratch("stack40")?
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        // Build 40 stacked layers (newest first) including `:` and `,` in a path.
+        let layers: Vec<str> = []
+        for i in 0..40 {
+            let num = 40 - i
+            let name = if num == 40 { "l40:top,dir" } else { "l${num}" }
+            let dir = std.path.join(scratch.clone(), name)
+            std.sys.Fs.make_dir_all(dir.clone())?
+            std.sys.write_text(std.path.join(dir.clone(), "v.txt"), "from_${num}\n")?
+            std.sys.write_text(std.path.join(dir.clone(), "only_${num}.txt"), "${num}")?
+            layers.push(dir)
+        }
+
+        let cfg = RunnerConfig { max_stack: DEFAULT_NATIVE_MAX_STACK, unshare_net: true }
+        provide { NativeRunner(cfg) } {
+            let res = OverlayRunner.exec_ro(
+                layers.view_of(),
+                "echo \"top=$(cat v.txt) bottom=$(cat only_1.txt)\"",
+            )?
+            assert res.stdout.trim() == "top=from_40 bottom=1"
+        }
+    }
+}
+
+test "AutoRunner supports tracked rw, whiteout, empty pruning, undo, and redo" {
+    provide { std.sys.Host, NativeOverlayBridge } {
+        let scratch = make_native_scratch("auto")?
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        std.sys.write_text(std.path.join(repo.clone(), "a.txt"), "base\n")?
+
+        let cfg = RunnerConfig { max_stack: DEFAULT_NATIVE_MAX_STACK, unshare_net: true }
+        provide { sql.sqlite.Memory, AutoRunner(cfg) } {
+            migrate_schema()?
+            let _ = create_base(store.clone(), "r1", 1u64, repo, "HEAD", 1i64)?
+            let _ = create_session("s1", "r1-g1", 2i64)?
+
+            let noop = run_tracked_rw(store.clone(), "s1", "l0", "t0", .None, "bash", "cat a.txt", 3i64)?
+            assert noop is .None
+
+            let l1 = run_tracked_rw(store.clone(), "s1", "l1", "t1", .None, "bash", "rm a.txt && echo v1 > b.txt", 4i64)?
+            assert l1 is .Some(_)
+
+            let l2 = run_tracked_rw(store.clone(), "s1", "l2", "t2", .None, "bash", "echo v2 > b.txt && echo back > a.txt", 5i64)?
+            assert l2 is .Some(_)
+
+            let r2 = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "echo \"a=$(cat a.txt) b=$(cat b.txt)\"")?
+            assert r2.stdout.trim() == "a=back b=v2"
+
+            let _ = undo_turn("s1", "t2")?
+            let r1 = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "test ! -e a.txt && cat b.txt")?
+            assert r1.stdout.trim() == "v1"
+
+            rewind_to("s1", .Some("l2"))?
+            let r2_again = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "cat b.txt")?
+            assert r2_again.stdout.trim() == "v2"
+        }
+    }
+}

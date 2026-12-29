@@ -1,0 +1,212 @@
+namespace workspace_layer
+
+// V2 native Linux 6.8+ overlay runner using unshare + fsopen("overlay") +
+// lowerdir+ file descriptors (supports up to 500 stacked layers and arbitrary
+// paths including `:` and `,`), with automatic fallback to `BwrapRunner`.
+
+pub const DEFAULT_NATIVE_MAX_STACK: u64 = 500u64
+pub const DEFAULT_NATIVE_OUTPUT_CAP: u64 = 1_048_576u64
+
+extern service NativeOverlayBridge {
+    fn probe() -> i32 = "sk_wl_native_probe"
+    fn exec(req: [u8], mut out: [u8]) -> i64 = "sk_wl_native_exec"
+}
+
+/// True when the running kernel supports unprivileged `fsopen("overlay")` + `lowerdir+`.
+pub fn native_overlay_supported() -> bool needs { NativeOverlayBridge } {
+    NativeOverlayBridge.probe() == 1i32
+}
+
+priv fn push_cstr(mut buf: std.bytes.Bytes, value: str) {
+    buf.push_str(value)
+    buf.push_byte(0u8)
+}
+
+/// Encode a native overlay execution request into the binary format expected by
+/// `sk_wl_native_exec`. `layers` must be newest-first (`resolve_stack` order).
+pub fn encode_native_request(
+    config: RunnerConfig,
+    is_rw: bool,
+    layers: [str],
+    upper_dir: str,
+    work_dir: str,
+    command: str,
+) -> Vec<u8> fails { Error } {
+    if layers.is_empty() {
+        fail .InvalidPath { reason: "overlay stack must include at least a base directory" }
+    }
+    if layers.len() > DEFAULT_NATIVE_MAX_STACK {
+        fail .StackTooDeep { depth: layers.len(), max_depth: DEFAULT_NATIVE_MAX_STACK }
+    }
+    if !config.mount_path.starts_with("/") {
+        fail .InvalidPath { reason: "native mount_path must be absolute" }
+    }
+    let flags: u8 = (if is_rw { 1u8 } else { 0u8 }) | (if config.unshare_net { 2u8 } else { 0u8 })
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_byte(flags)
+    push_cstr(mut buf, config.mount_path.clone())
+    push_cstr(mut buf, config.shell_bin.clone())
+    push_cstr(mut buf, command)
+    push_cstr(mut buf, upper_dir)
+    push_cstr(mut buf, work_dir)
+    buf.push_u32_le(layers.len().to_u32())
+    for i in 0..layers.len() {
+        if layers[i].is_empty() {
+            fail .InvalidPath { reason: "overlay path must not be empty" }
+        }
+        push_cstr(mut buf, layers[i].clone())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn load_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32() << 8u32
+    let b2 = bytes[offset + 2u64].to_u32() << 16u32
+    let b3 = bytes[offset + 3u64].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+/// Decode the binary reply produced by `sk_wl_native_exec`.
+pub fn decode_native_response(bytes: [u8], written: i64, elapsed_ms: u64) -> RunResult fails { Error } {
+    if written < 12i64 {
+        fail .Io { detail: "native overlay exec failed with code ${written}" }
+    }
+    let total = written.to_u64()
+    if total > bytes.len() {
+        fail .Io { detail: "native overlay response truncated" }
+    }
+    let exit_code = load_u32_le(bytes, 0u64).to_i32()
+    let stdout_len = load_u32_le(bytes, 4u64).to_u64()
+    let stderr_len = load_u32_le(bytes, 8u64).to_u64()
+    if 12u64 + stdout_len + stderr_len > total {
+        fail .Io { detail: "native overlay response length mismatch" }
+    }
+    let stdout = std.text.from_utf8_slice(bytes[12u64..(12u64 + stdout_len)]) catch {
+        _ => fail .Io { detail: "native overlay stdout is not valid utf-8" },
+    }
+    let stderr = std.text.from_utf8_slice(bytes[(12u64 + stdout_len)..(12u64 + stdout_len + stderr_len)]) catch {
+        _ => fail .Io { detail: "native overlay stderr is not valid utf-8" },
+    }
+    if exit_code != 0i32 {
+        fail .ProcessFailed { exit_code: exit_code, stderr: stderr }
+    }
+    RunResult {
+        stdout: stdout,
+        stderr: stderr,
+        elapsed_ms: elapsed_ms,
+        upper_pruned: false,
+    }
+}
+
+priv fn native_exec(
+    config: RunnerConfig,
+    is_rw: bool,
+    layers: [str],
+    upper_dir: str,
+    work_dir: str,
+    command: str,
+) -> RunResult needs { NativeOverlayBridge } fails { Error } {
+    let req = encode_native_request(config, is_rw, layers, upper_dir, work_dir, command)?
+    let out: Vec<u8> = Vec.filled(DEFAULT_NATIVE_OUTPUT_CAP, 0u8)
+    let started_ns = std.perf.now_ns()
+    let out_slice = out.slice_mut(0u64, DEFAULT_NATIVE_OUTPUT_CAP)
+    let written = NativeOverlayBridge.exec(req.view_of(), mut out_slice)
+    let elapsed_ms = (std.perf.now_ns() - started_ns) / 1_000_000u64
+    decode_native_response(out.view_of(), written, elapsed_ms)?
+}
+
+/// V2 native Linux 6.8+ `OverlayRunner` implementation.
+pub layer NativeRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayBridge, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn exec_ro(layers: [str], command: str) -> RunResult fails { Error } {
+        native_exec(config, false, layers, "", "", command)?
+    }
+
+    fn exec_rw(layers: [str], seq_dir: str, upper_dir: str, work_dir: str, command: str) -> RunResult fails { Error } {
+        std.sys.Fs.make_dir_all(upper_dir.clone()) catch { _ => fail .Io { detail: "make upper_dir failed" } }
+        std.sys.Fs.make_dir_all(work_dir.clone()) catch { _ => fail .Io { detail: "make work_dir failed" } }
+        let res = native_exec(config, true, layers, upper_dir.clone(), work_dir.clone(), command)?
+        let pruned = prune_empty_upper(seq_dir, upper_dir, work_dir)?
+        RunResult {
+            stdout: res.stdout,
+            stderr: res.stderr,
+            elapsed_ms: res.elapsed_ms,
+            upper_pruned: pruned,
+        }
+    }
+}
+
+/// Runtime-selecting `OverlayRunner`: uses `NativeRunner` (up to 500 layers)
+/// when supported by the kernel, otherwise falls back to `BwrapRunner`.
+pub layer AutoRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayBridge, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn exec_ro(layers: [str], command: str) -> RunResult fails { Error } {
+        if native_overlay_supported() {
+            native_exec(config, false, layers, "", "", command)?
+        } else {
+            let args = bwrap_ro_args(config, layers, command)?
+            let cmd = std.sys.command(config.bwrap_bin.clone())
+            for arg in args {
+                std.sys.arg(mut cmd, arg.clone())
+            }
+            if config.timeout_ns > 0u64 {
+                std.sys.timeout(mut cmd, config.timeout_ns)
+            }
+            let output = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output } => {
+                    let code: i32 = match output.status {
+                        std.sys.Exit.Code(c) => c.to_i32(),
+                        _ => -1i32,
+                    }
+                    fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+                },
+                std.sys.IoError { .. } => fail .Io { detail: "bwrap fallback failed" },
+            }
+            RunResult {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                elapsed_ms: output.elapsed_ms,
+                upper_pruned: false,
+            }
+        }
+    }
+
+    fn exec_rw(layers: [str], seq_dir: str, upper_dir: str, work_dir: str, command: str) -> RunResult fails { Error } {
+        std.sys.Fs.make_dir_all(upper_dir.clone()) catch { _ => fail .Io { detail: "make upper_dir failed" } }
+        std.sys.Fs.make_dir_all(work_dir.clone()) catch { _ => fail .Io { detail: "make work_dir failed" } }
+        let res = if native_overlay_supported() {
+            native_exec(config, true, layers, upper_dir.clone(), work_dir.clone(), command)?
+        } else {
+            let args = bwrap_rw_args(config, layers, upper_dir.clone(), work_dir.clone(), command)?
+            let cmd = std.sys.command(config.bwrap_bin.clone())
+            for arg in args {
+                std.sys.arg(mut cmd, arg.clone())
+            }
+            if config.timeout_ns > 0u64 {
+                std.sys.timeout(mut cmd, config.timeout_ns)
+            }
+            let output = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output } => {
+                    let code: i32 = match output.status {
+                        std.sys.Exit.Code(c) => c.to_i32(),
+                        _ => -1i32,
+                    }
+                    fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+                },
+                std.sys.IoError { .. } => fail .Io { detail: "bwrap fallback failed" },
+            }
+            RunResult {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                elapsed_ms: output.elapsed_ms,
+                upper_pruned: false,
+            }
+        }
+        let pruned = prune_empty_upper(seq_dir, upper_dir, work_dir)?
+        RunResult {
+            stdout: res.stdout,
+            stderr: res.stderr,
+            elapsed_ms: res.elapsed_ms,
+            upper_pruned: pruned,
+        }
+    }
+}
