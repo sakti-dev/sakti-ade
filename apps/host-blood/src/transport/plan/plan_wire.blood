@@ -335,7 +335,7 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             host_blood.conversations.recover_context_capture(path) ?? return -21
             host_blood.missions.verify.recover_verify_follow_ups(path) ?? return -21
             host_blood.missions.workers.recover_graph_chat(path) ?? return -21
-            host_blood.recovery.worker_recovery_restart(path) ?? return -22
+            host_blood.missions.recovery.worker_recovery_restart(path) ?? return -22
             match host_blood.toolkits.codemode.artifacts_data_root() {
                 .Some(root) => provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root) } {
                     host_blood.toolkits.codemode.BashOutputStore.recover() ?? return -18

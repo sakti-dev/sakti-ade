@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 test "worker generation advances only within the SQLite signed bound" {
     assert next_worker_generation(0u64) == .Some(1u64)

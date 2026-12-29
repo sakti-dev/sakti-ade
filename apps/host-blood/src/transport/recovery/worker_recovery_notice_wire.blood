@@ -6,7 +6,7 @@ priv fn worker_recovery_notice_route_matches(parts: [str]) -> bool {
 }
 
 priv fn worker_recovery_notice_error(
-    error: host_blood.recovery.WorkerRecoveryReadError,
+    error: host_blood.missions.recovery.WorkerRecoveryReadError,
 ) -> str {
     match error {
         .InvalidRequest => iroh_error(400, "invalid_request"),
@@ -48,7 +48,7 @@ pub fn worker_recovery_notice_route_ctx(
         return .Some(iroh_error(400, "invalid_request"))
     }
     let path = worker_recovery_notice_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
-    let reply = host_blood.recovery.worker_recovery_read(
+    let reply = host_blood.missions.recovery.worker_recovery_read(
         path,
         mission.clone(),
         slice_id.clone(),

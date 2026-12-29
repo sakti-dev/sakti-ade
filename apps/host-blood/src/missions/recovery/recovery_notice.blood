@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 pub fn worker_recovery_error_eligible(code: str) -> bool {
     code == "dirty_worktree" || code == "reply_too_large" || code == "protocol_error"

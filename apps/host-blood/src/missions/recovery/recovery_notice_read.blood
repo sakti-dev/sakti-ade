@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 /// Read-only projection for one Worker attempt's recovery notice. Mirrors the
 /// Rust recovery `wire::Recovery` response and `store::read` fencing.

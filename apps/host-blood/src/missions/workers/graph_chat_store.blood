@@ -778,7 +778,7 @@ priv fn wake_parked_graph_chat(
     let generation = control_row.generation
     let intent = control_row.intent.clone()
     if intent is .Some(_) { return .None }
-    let next = host_blood.recovery.next_persisted_generation(generation.to_u64())
+    let next = host_blood.missions.recovery.next_persisted_generation(generation.to_u64())
     let .Some(next_generation) = next else { return .None }
     if slice_state == "queued" && control_row.requeued == 1i64
         && generation.to_u64() == owner.generation + 1u64 {

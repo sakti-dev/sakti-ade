@@ -39,8 +39,8 @@ pub fn run_reserved_assessment_attempt(
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
             match binding.kind {
                 .Worker => provide {
-                    host_blood.recovery.WorkerAssessmentSubmissionOwner,
-                    host_blood.recovery.WorkerAssessmentPublisher,
+                    host_blood.missions.recovery.WorkerAssessmentSubmissionOwner,
+                    host_blood.missions.recovery.WorkerAssessmentPublisher,
                     host_blood.toolkits.codemode.ProcessRuntime(helper),
                     host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
                     host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),

@@ -24,7 +24,7 @@ priv const WRNW_ADVICE: str = "{\"action\":\"ask_user\",\"reason\":\"Review test
 @derive(std.Json)
 priv struct WrnwReply {
     pub status: u16,
-    pub body: host_blood.recovery.WorkerRecoveryResult,
+    pub body: host_blood.missions.recovery.WorkerRecoveryResult,
 }
 
 @derive(std.Json)

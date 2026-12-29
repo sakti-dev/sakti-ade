@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 /// Provider binding for one claimed recovery notice. The Host owns the
 /// cancellation signal and turns a provider reply into optional advice.

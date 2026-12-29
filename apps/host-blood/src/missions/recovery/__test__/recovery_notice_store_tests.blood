@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 // Focused Worker recovery notice store tests: scan authorization and
 // idempotence, exact claim revalidation, competing claims, and startup parking.

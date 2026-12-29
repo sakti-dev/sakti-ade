@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 /// Worker recovery notices distinguish a live dispatch from a parked successor.
 pub fn worker_assessment_notice_state(parked: bool) -> str {

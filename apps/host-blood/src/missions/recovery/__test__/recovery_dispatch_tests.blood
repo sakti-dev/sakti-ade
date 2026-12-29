@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 // Focused Worker recovery dispatch tick tests: one live claim and publication,
 // one idle tick, and cancellation before and during the advisory turn.

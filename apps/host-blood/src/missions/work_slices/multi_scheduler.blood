@@ -1719,7 +1719,7 @@ pub fn control_worker(
                     if updated != 1i64 {
                         fail Error.StaleAttempt
                     }
-                    let .Some(next_generation) = host_blood.recovery.next_persisted_generation(control.generation) else {
+                    let .Some(next_generation) = host_blood.missions.recovery.next_persisted_generation(control.generation) else {
                         fail Error.StaleAttempt
                     }
                     let bumped = tx.exec(

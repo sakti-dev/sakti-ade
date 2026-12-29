@@ -241,13 +241,13 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
     }
 }
 
-priv fn wra_claim(path: str) -> Option<host_blood.recovery.WorkerRecoveryClaim> needs {
+priv fn wra_claim(path: str) -> Option<host_blood.missions.recovery.WorkerRecoveryClaim> needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
-    let _ = host_blood.recovery.worker_recovery_scan(path.clone(), "".clone()) catch {
+    let _ = host_blood.missions.recovery.worker_recovery_scan(path.clone(), "".clone()) catch {
         _ => return .None,
     }
-    host_blood.recovery.worker_recovery_claim(path) catch { _ => .None }
+    host_blood.missions.recovery.worker_recovery_claim(path) catch { _ => .None }
 }
 
 test "worker recovery adviser reserves original assessment and returns settled advice without publishing notice" {
@@ -271,7 +271,7 @@ test "worker recovery adviser reserves original assessment and returns settled a
             WraNeverEvidence,
             WorkerRecoveryAdviser(runner),
         } {
-            let advice = host_blood.recovery.WorkerRecoveryAdviser.request(claim.clone())
+            let advice = host_blood.missions.recovery.WorkerRecoveryAdviser.request(claim.clone())
             let .Some(value) = advice else { assert false; return }
             assert value.action == "ask_user"
             assert value.reason == "Review test results."
@@ -279,7 +279,7 @@ test "worker recovery adviser reserves original assessment and returns settled a
 
             // A second call against the still-claimed notice cannot reserve or
             // launch again; the dispatch cycle owns publication after the turn.
-            let replay = host_blood.recovery.WorkerRecoveryAdviser.request(claim.clone())
+            let replay = host_blood.missions.recovery.WorkerRecoveryAdviser.request(claim.clone())
             assert replay.is_none()
         }
         assert wra_text("${log}.launches") == "x".clone()
@@ -327,8 +327,8 @@ test "worker recovery adviser stops before reservation when Host cancellation is
             WraNeverEvidence,
             WorkerRecoveryAdviser(runner),
         } {
-            assert host_blood.recovery.WorkerRecoveryAdviser.stopped()
-            assert host_blood.recovery.WorkerRecoveryAdviser.request(claim.clone()).is_none()
+            assert host_blood.missions.recovery.WorkerRecoveryAdviser.stopped()
+            assert host_blood.missions.recovery.WorkerRecoveryAdviser.request(claim.clone()).is_none()
         }
         assert !std.sys.Fs.exists("${log}.launches")?
         assert wra_count(fixture.path.clone(), "assessment_sessions")? == 0u64
@@ -358,7 +358,7 @@ test "worker recovery adviser Host cancellation during the turn reaches the prov
             WraNeverEvidence,
             WorkerRecoveryAdviser(runner),
         } {
-            assert host_blood.recovery.WorkerRecoveryAdviser.request(claim.clone()).is_none()
+            assert host_blood.missions.recovery.WorkerRecoveryAdviser.request(claim.clone()).is_none()
         }
         assert wra_text("${log}.launches") == "x".clone()
         assert std.sys.Fs.exists(marker)?

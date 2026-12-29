@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 /// Durable Worker recovery notice storage. Mirrors the Rust recovery store:
 /// scan only authorized failed attempts with owner evidence, claim at most one

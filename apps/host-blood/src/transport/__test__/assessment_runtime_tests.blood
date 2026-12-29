@@ -262,13 +262,13 @@ priv struct ArtWorkerFixture {
     pub reservation: host_blood.toolkits.codemode.AssessmentReservation,
 }
 
-priv fn art_worker_assignment(path: str) -> Option<host_blood.recovery.WorkerAssessmentAssignment> needs {
+priv fn art_worker_assignment(path: str) -> Option<host_blood.missions.recovery.WorkerAssessmentAssignment> needs {
     std.sys.Fs, std.sys.Clock,
 } {
     let out = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.recovery.WorkerAssessmentAssignment> {
-                host_blood.recovery.worker_assessment_assignment(tx, AR_W_NOTICE.clone(), true) catch {
+            sql.tx(|mut tx: sql.Tx| -> Option<host_blood.missions.recovery.WorkerAssessmentAssignment> {
+                host_blood.missions.recovery.worker_assessment_assignment(tx, AR_W_NOTICE.clone(), true) catch {
                     _ => .None,
                 }
             })?
@@ -324,7 +324,7 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
 INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state,advice_json) VALUES('${AR_W_NOTICE}','${AR_W_ATTEMPT}',2,2,'dirty_worktree','unavailable',NULL);
 ")?
     let .Some(assignment) = art_worker_assignment(path.clone()) else { assert false }
-    let seal = host_blood.recovery.worker_assessment_assignment_seal(assignment.clone(), AR_W_NOTICE.clone())
+    let seal = host_blood.missions.recovery.worker_assessment_assignment_seal(assignment.clone(), AR_W_NOTICE.clone())
     let selection_json = assignment.selection_json.clone()
     let base = std.path.join(root.clone(), "leader-cwd")
     std.sys.Fs.create_dir_mode(base.clone(), 0o700)?

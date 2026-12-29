@@ -1,4 +1,4 @@
-namespace host_blood.recovery
+namespace host_blood.missions.recovery
 
 /// A resumed run advances the saved generation without wrapping.
 pub fn next_worker_generation(current: u64) -> Option<u64> {
