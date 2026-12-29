@@ -54,7 +54,7 @@ priv fn vc_next_follow_up(path: str) -> Option<VerifyFollowUpRun> needs {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Option<VerifyFollowUpRun> {
-                if !vc_table_exists(tx, "verify_chat_attempts") || !vc_table_exists(tx, "verify_native_attempts") {
+                if !(try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_attempts")? } catch { _ => false }) || !(try { host_blood.db.sql_table_exists_tx(tx, "verify_native_attempts")? } catch { _ => false }) {
                 return .None
             }
             let rows = tx.query_as<FollowUpRow>(
@@ -259,7 +259,7 @@ priv fn vc_enqueue_follow_up(
     let _ = tx.exec(
         sql"INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json) VALUES(${next.clone()},${previous.root_run.clone()},${ordinal},${prior.clone()})",
     )?
-    if vc_table_exists(tx, "verify_reviewer_bindings") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "verify_reviewer_bindings")? } catch { _ => false }) {
         let _ = tx.exec(
             sql"INSERT INTO verify_reviewer_bindings(run_id,selection_json) VALUES(${next.clone()},${previous.selection_json.clone()})",
         )?
@@ -271,7 +271,7 @@ pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Cl
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> () {
-                if !vc_table_exists(tx, "verify_chat_attempts") || !vc_table_exists(tx, "verify_native_attempts") { return }
+                if !(try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_attempts")? } catch { _ => false }) || !(try { host_blood.db.sql_table_exists_tx(tx, "verify_native_attempts")? } catch { _ => false }) { return }
             // Restart invalidates even an unoffered intent. A running attempt may
             // have reached the provider before the process disappeared.
             let rows = tx.query_as<RecoverFollowUpRow>(
@@ -302,7 +302,7 @@ pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Cl
                     WHERE r.kind='review' AND r.state IN ('queued','running')
                       AND c.run_id IS NULL AND n.run_id IS NULL",
             )?
-            let has_bindings = vc_table_exists(tx, "verify_reviewer_bindings")
+            let has_bindings = (try { host_blood.db.sql_table_exists_tx(tx, "verify_reviewer_bindings")? } catch { _ => false })
             for row in initial_rows.view_of() {
                 let run = row.run_id.clone()
                 let previous = row.state.clone()

@@ -222,11 +222,11 @@ priv fn lt_table_exists(tx: sql.Tx, name: str) -> bool needs {
         [sql.text(name)],
     ) catch { _ => fail .StoreUnavailable }
     if rows.is_empty() { return false }
-    (sql_i64_cell(rows, 0, 0) ?? 0i64) > 0i64
+    (host_blood.db.sql_int_at(rows, 0, 0) ?? 0i64) > 0i64
 }
 
 priv fn lt_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    sql_text_cell(rows, ordinal, column)
+    host_blood.db.sql_opt_text_at(rows, ordinal, column)
 }
 
 priv fn lt_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
@@ -234,7 +234,7 @@ priv fn lt_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
 }
 
 priv fn lt_optional_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    sql_text_cell(rows, ordinal, column)
+    host_blood.db.sql_opt_text_at(rows, ordinal, column)
 }
 
 priv fn lt_adjustment_pending_tx(tx: sql.Tx, build_id: str) -> bool needs {
@@ -1475,7 +1475,7 @@ priv fn lt_manage_prepare(
 }
 
 priv fn lt_tx_optional_i64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
-    sql_i64_cell(rows, ordinal, column)
+    host_blood.db.sql_int_at(rows, ordinal, column)
 }
 
 /// Run one `work_slice.manage` call against the Build Build/slice/attempt

@@ -14,10 +14,6 @@ priv const REPLY_LIMIT: u64 = 32768
 // `bsqlite` to `sql` + `sql.sqlite`. All calls still go through the active
 // `sql.Db` provided by `sql.sqlite.Open`.
 
-priv fn sql_rows_auto(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    host_blood.db.sql_rows_auto(s, params)?
-}
-
 priv fn sql_exec_script_tx(tx: sql.Tx, script: str) -> () needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     for part in script.split(";") {
         let stmt = part.trim()
@@ -26,19 +22,8 @@ priv fn sql_exec_script_tx(tx: sql.Tx, script: str) -> () needs { sql.Db, std.sy
     }
 }
 
-priv fn sql_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    let .Some(text) = val.as_str() else { return .None }
-    .Some(text.to_owned())
-}
-
-priv fn sql_i64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    val.as_i64()
-}
-
 priv fn sql_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(value) = sql_i64_cell(rows, ordinal, column) else { return .None }
+    let .Some(value) = host_blood.db.sql_int_at(rows, ordinal, column) else { return .None }
     if value < 0i64 { return .None }
     .Some(value.to_u64())
 }
@@ -1240,7 +1225,7 @@ priv fn specify_pending_approval_tx(
     }
     if rows.is_empty() { return .None }
     let paused_line: Option<u32> = .None
-    match sql_i64_cell(rows, 0u64, 13u64) {
+    match host_blood.db.sql_int_at(rows, 0u64, 13u64) {
         .Some(value) => if value >= 1i64 && value <= 4294967295i64 {
             paused_line = .Some(value.to_u32())
         },
@@ -1248,21 +1233,21 @@ priv fn specify_pending_approval_tx(
     }
     let created_ms: u64 = sql_u64_cell(rows, 0u64, 17u64) ?? 0u64
     .Some(host_blood.toolkits.codemode.ApprovalCard {
-        approval_id: sql_text_cell(rows, 0u64, 0u64) ?? "".clone(),
+        approval_id: host_blood.db.sql_opt_text_at(rows, 0u64, 0u64) ?? "".clone(),
         scope: .Specify,
-        conversation_id: sql_text_cell(rows, 0u64, 2u64) ?? "".clone(),
-        turn_id: sql_text_cell(rows, 0u64, 3u64) ?? "".clone(),
-        script_id: sql_text_cell(rows, 0u64, 4u64) ?? "".clone(),
-        tool_name: sql_text_cell(rows, 0u64, 5u64) ?? "".clone(),
-        title: sql_text_cell(rows, 0u64, 6u64) ?? "".clone(),
-        summary: sql_text_cell(rows, 0u64, 7u64) ?? "".clone(),
-        project: sql_text_cell(rows, 0u64, 8u64),
-        command: sql_text_cell(rows, 0u64, 9u64),
-        cwd: sql_text_cell(rows, 0u64, 10u64),
-        path: sql_text_cell(rows, 0u64, 11u64),
-        diff_preview: sql_text_cell(rows, 0u64, 12u64),
+        conversation_id: host_blood.db.sql_opt_text_at(rows, 0u64, 2u64) ?? "".clone(),
+        turn_id: host_blood.db.sql_opt_text_at(rows, 0u64, 3u64) ?? "".clone(),
+        script_id: host_blood.db.sql_opt_text_at(rows, 0u64, 4u64) ?? "".clone(),
+        tool_name: host_blood.db.sql_opt_text_at(rows, 0u64, 5u64) ?? "".clone(),
+        title: host_blood.db.sql_opt_text_at(rows, 0u64, 6u64) ?? "".clone(),
+        summary: host_blood.db.sql_opt_text_at(rows, 0u64, 7u64) ?? "".clone(),
+        project: host_blood.db.sql_opt_text_at(rows, 0u64, 8u64),
+        command: host_blood.db.sql_opt_text_at(rows, 0u64, 9u64),
+        cwd: host_blood.db.sql_opt_text_at(rows, 0u64, 10u64),
+        path: host_blood.db.sql_opt_text_at(rows, 0u64, 11u64),
+        diff_preview: host_blood.db.sql_opt_text_at(rows, 0u64, 12u64),
         paused_line: paused_line,
-        current_mode: sql_text_cell(rows, 0u64, 14u64),
+        current_mode: host_blood.db.sql_opt_text_at(rows, 0u64, 14u64),
         can_switch_mode: (sql_u64_cell(rows, 0u64, 15u64) ?? 0u64) != 0u64,
         can_approve_for_session: (sql_u64_cell(rows, 0u64, 18u64) ?? 0u64) != 0u64,
         status: .Pending,
@@ -1283,11 +1268,11 @@ priv fn store_require_existing(path: str) needs { std.sys.Fs, std.sys.Clock } fa
 }
 
 priv fn text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { StoreError } {
-    sql_text_cell(rows, ordinal, column) ?? fail StoreError.Unavailable
+    host_blood.db.sql_opt_text_at(rows, ordinal, column) ?? fail StoreError.Unavailable
 }
 
 priv fn optional_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    sql_text_cell(rows, ordinal, column)
+    host_blood.db.sql_opt_text_at(rows, ordinal, column)
 }
 
 priv fn u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> u64 fails { StoreError } {
@@ -1312,7 +1297,7 @@ pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Cloc
     if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql_rows_auto("SELECT mission_id, turn_id, selection FROM specify_turns WHERE state='queued' ORDER BY seq LIMIT 1", [])?
+            host_blood.db.sql_rows_auto("SELECT mission_id, turn_id, selection FROM specify_turns WHERE state='queued' ORDER BY seq LIMIT 1", [])?
         }
     } catch { _ => fail StoreError.Unavailable }
     if rows.is_empty() { return .None }

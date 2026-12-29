@@ -66,16 +66,16 @@ priv fn vi_next_initial(path: str) -> Option<VerifyInitialRun> needs {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> Option<VerifyInitialRun> {
-                if !vc_table_exists(tx, "verify_runs")
-                || !vc_table_exists(tx, "lifecycle_reviews")
-                || !vc_table_exists(tx, "verify_inputs")
-                || !vc_table_exists(tx, "lifecycle_state")
+                if !(try { host_blood.db.sql_table_exists_tx(tx, "verify_runs")? } catch { _ => false })
+                || !(try { host_blood.db.sql_table_exists_tx(tx, "lifecycle_reviews")? } catch { _ => false })
+                || !(try { host_blood.db.sql_table_exists_tx(tx, "verify_inputs")? } catch { _ => false })
+                || !(try { host_blood.db.sql_table_exists_tx(tx, "lifecycle_state")? } catch { _ => false })
             {
                 return .None
             }
-            let has_chat = vc_table_exists(tx, "verify_chat_attempts")
-            let has_native = vc_table_exists(tx, "verify_native_attempts")
-            let has_bindings = vc_table_exists(tx, "verify_reviewer_bindings")
+            let has_chat = (try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_attempts")? } catch { _ => false })
+            let has_native = (try { host_blood.db.sql_table_exists_tx(tx, "verify_native_attempts")? } catch { _ => false })
+            let has_bindings = (try { host_blood.db.sql_table_exists_tx(tx, "verify_reviewer_bindings")? } catch { _ => false })
             let rows = tx.query_as<InitialRow>(
                 sql"SELECT r.run_id AS run_id,b.mission_id AS mission_id,r.review_id AS review_id,a.selection_json AS selection_json
                  FROM verify_runs r
@@ -219,7 +219,7 @@ priv fn vi_finish_initial(
             sql.tx_write(|mut tx: sql.Tx| -> bool {
                 if !vi_initial_current(tx, run.clone(), "running")? { return false }
             if check_receipt.clone() is .Some(receipt_json) {
-                if vc_table_exists(tx, "verify_check_receipts") {
+                if (try { host_blood.db.sql_table_exists_tx(tx, "verify_check_receipts")? } catch { _ => false }) {
                     let _ = tx.exec(
                         sql"INSERT OR REPLACE INTO verify_check_receipts(run_id,receipt_json) VALUES(${run.run.clone()},${receipt_json.clone()})",
                     )?
@@ -233,7 +233,7 @@ priv fn vi_finish_initial(
                  WHERE run_id=${run.run.clone()} AND state='running'",
             )?
             if changed != 1i64 { fail VerifyChatError.Stale }
-            if dispatched && vc_table_exists(tx, "verify_chat_messages") && vc_table_exists(tx, "verify_chat_attempts") {
+            if dispatched && (try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_messages")? } catch { _ => false }) && (try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_attempts")? } catch { _ => false }) {
                 let pending = vc_pending_follow_up(tx, run.review.clone())?
                 if pending is .Some(ordinal) {
                     let next = std.Uuid.text(std.Uuid.v4() ?? fail VerifyChatError.Store)
@@ -243,7 +243,7 @@ priv fn vi_finish_initial(
                     let _ = tx.exec(
                         sql"INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json) VALUES(${next.clone()},${run.run.clone()},${ordinal},${raw.clone()})",
                     )?
-                    if vc_table_exists(tx, "verify_reviewer_bindings") {
+                    if (try { host_blood.db.sql_table_exists_tx(tx, "verify_reviewer_bindings")? } catch { _ => false }) {
                         let _ = tx.exec(
                             sql"INSERT INTO verify_reviewer_bindings(run_id,selection_json) VALUES(${next.clone()},${run.selection_json.clone()})",
                         )?
@@ -260,7 +260,7 @@ priv fn vi_finish_initial(
             let round = input.round.to_i64()
             let can_rework = round >= 1i64 && round <= 3i64
             let direction = sql.Val.Null
-            if vc_table_exists(tx, "verify_windows") {
+            if (try { host_blood.db.sql_table_exists_tx(tx, "verify_windows")? } catch { _ => false }) {
                 let budget = tx.query_opt<InitialBudgetRow>(
                     sql"SELECT start_round AS start_round,allowance AS allowance,direction AS direction
                      FROM verify_windows WHERE build_id=${build.clone()}",

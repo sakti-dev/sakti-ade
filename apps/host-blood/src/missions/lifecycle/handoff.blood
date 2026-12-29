@@ -99,7 +99,7 @@ priv fn hh_launch_verify(
         [sql.text(mission)],
     )?
     if rows.is_empty() { return .None }
-    if hh_i64(rows, 0u64, 0u64) != .Some(revision.to_i64()) { fail sql.Error.Usage }
+    if host_blood.db.sql_int_at(rows, 0u64, 0u64) != .Some(revision.to_i64()) { fail sql.Error.Usage }
     let raw = host_blood.db.sql_opt_text_at(rows, 0u64, 2u64) ?? fail sql.Error.Usage
     let saved = std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(raw) ?? fail sql.Error.Usage
     let steps = match host_blood.db.sql_opt_text_at(rows, 0u64, 1u64).unwrap_or("") {
@@ -133,14 +133,9 @@ priv struct HhTip {
 
 const HH_GIT_TIMEOUT_NS: u64 = 10000000000
 
-priv fn hh_i64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    val.as_i64()
-}
-
 priv fn hh_count(tx: sql.Tx, s: str, params: [sql.Val]) -> bool needs { sql.Db } fails { sql.Error } {
     let rows = host_blood.db.sql_rows_tx(tx, s, params)?
-    !rows.is_empty() && (hh_i64(rows, 0, 0) ?? 0) > 0
+    !rows.is_empty() && (host_blood.db.sql_int_at(rows, 0, 0) ?? 0) > 0
 }
 
 priv fn hh_full_oid(value: str) -> bool {
@@ -235,7 +230,7 @@ priv fn hh_bound_tx(
     if build_rows.is_empty() {
         return .None
     }
-    let .Some(revision) = hh_i64(build_rows, 0, 0) else { return .None }
+    let .Some(revision) = host_blood.db.sql_int_at(build_rows, 0, 0) else { return .None }
     if revision <= 0 {
         return .None
     }
@@ -252,8 +247,8 @@ priv fn hh_bound_tx(
     if gate_rows.is_empty() {
         return .None
     }
-    if hh_i64(gate_rows, 0, 0) != .Some(revision)
-        || hh_i64(gate_rows, 0, 1) != .Some(revision)
+    if host_blood.db.sql_int_at(gate_rows, 0, 0) != .Some(revision)
+        || host_blood.db.sql_int_at(gate_rows, 0, 1) != .Some(revision)
         || host_blood.db.sql_opt_text_at(gate_rows, 0, 2) != .Some(build_id.clone()) {
         return .None
     }
@@ -303,7 +298,7 @@ priv fn hh_bound_tx(
         "SELECT count(*) FROM specify_turns WHERE mission_id=? AND state IN ('queued','running')",
         [sql.text(mission_id.clone())],
     )?
-    if (hh_i64(active_turns, 0, 0) ?? 0) > 0 {
+    if (host_blood.db.sql_int_at(active_turns, 0, 0) ?? 0) > 0 {
         return .None
     }
     if pre_worker {
@@ -317,7 +312,7 @@ priv fn hh_bound_tx(
         if host_blood.db.sql_opt_text_at(turn_rows, 0, 0) != .Some(mission_id.clone())
             || host_blood.db.sql_opt_text_at(turn_rows, 0, 1) != .Some("interrupted")
             || host_blood.db.sql_opt_text_at(turn_rows, 0, 2) != .Some("host_interrupted")
-            || hh_i64(turn_rows, 0, 4) != .Some(revision) {
+            || host_blood.db.sql_int_at(turn_rows, 0, 4) != .Some(revision) {
             return .None
         }
         let .Some(dispatch) = host_blood.db.sql_opt_text_at(turn_rows, 0, 3) else { return .None }
@@ -419,7 +414,7 @@ priv fn hh_bound_tx(
         "SELECT count(*) FROM build_members WHERE build_id=?",
         [sql.text(build_id)],
     )?
-    if (hh_i64(member_count_rows, 0, 0) ?? -1) != mission_rows.len().to_i64() {
+    if (host_blood.db.sql_int_at(member_count_rows, 0, 0) ?? -1) != mission_rows.len().to_i64() {
         return .None
     }
     if !host_blood.db.sql_table_exists_tx(tx, "projects")? {

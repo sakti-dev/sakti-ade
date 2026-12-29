@@ -199,7 +199,7 @@ priv fn lc_snapshot_multi(
     let resume_required = false
     for index in 0..slices.len() {
         let slice_state = lc_text(slices, index, 0)?
-        let error_code = lc_text_at(slices, index, 1)
+        let error_code = host_blood.db.sql_opt_text_at(slices, index, 1)
         if slice_state != "integrated" {
             pending = true
         }
@@ -321,8 +321,8 @@ priv fn lc_snapshot_legacy(
         )?
         if !rows.is_empty() {
             result_phase = lc_text(rows, 0, 0)?
-            result_raw = lc_text_at(rows, 0, 1)
-            result_review = lc_text_at(rows, 0, 2)
+            result_raw = host_blood.db.sql_opt_text_at(rows, 0, 1)
+            result_review = host_blood.db.sql_opt_text_at(rows, 0, 2)
         }
     }
 
@@ -336,7 +336,7 @@ priv fn lc_snapshot_legacy(
         )?
         if !rows.is_empty() {
             slice_state = lc_text(rows, 0, 0)?
-            slice_error = lc_text_at(rows, 0, 1)
+            slice_error = host_blood.db.sql_opt_text_at(rows, 0, 1)
         }
     }
 
@@ -347,7 +347,7 @@ priv fn lc_snapshot_legacy(
         )?
         if !generations.is_empty() {
             let generation_state = lc_text(generations, 0, 0)?
-            let generation_error = lc_text_at(generations, 0, 1)
+            let generation_error = host_blood.db.sql_opt_text_at(generations, 0, 1)
             if generation_state == "interrupted" || generation_state == "failed" {
                 let inherited = generation_state == "interrupted" && generation_error == .Some("host_interrupted")
                 let convertible = inherited && handoff_eligible_tx(tx, mission_id.clone(), build_id.clone())
@@ -376,7 +376,7 @@ priv fn lc_snapshot_legacy(
         )?
         if !auth.is_empty() {
             let auth_state = lc_text(auth, 0, 0)?
-            let auth_error = lc_text_at(auth, 0, 1)
+            let auth_error = host_blood.db.sql_opt_text_at(auth, 0, 1)
             if auth_state == "interrupted" || auth_state == "failed" {
                 let blocker: Option<str> = if auth_state == "interrupted"
                     && auth_error == .Some("host_interrupted")
@@ -521,7 +521,7 @@ priv fn lc_read_review(tx: sql.Tx, build_id: str) -> LcReviewRow needs { sql.Db 
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
-            raw = lc_text_at(rows, 0, 1)
+            raw = host_blood.db.sql_opt_text_at(rows, 0, 1)
         }
     }
     let review_id: Option<str> = .None
@@ -576,8 +576,8 @@ priv fn lc_read_multi_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
-            review_id = lc_text_at(rows, 0, 1)
-            error_code = lc_text_at(rows, 0, 2)
+            review_id = host_blood.db.sql_opt_text_at(rows, 0, 1)
+            error_code = host_blood.db.sql_opt_text_at(rows, 0, 2)
         }
         if host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_repairs")?
             && host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_steps")?
@@ -593,9 +593,9 @@ priv fn lc_read_multi_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql
             )?
             if !repairs.is_empty() {
                 let state = lc_text(repairs, 0, 0)?
-                let repair_review = lc_text_at(repairs, 0, 1)
-                let reason = lc_text_at(repairs, 0, 2)
-                let step = lc_text_at(repairs, 0, 3)
+                let repair_review = host_blood.db.sql_opt_text_at(repairs, 0, 1)
+                let reason = host_blood.db.sql_opt_text_at(repairs, 0, 2)
+                let step = host_blood.db.sql_opt_text_at(repairs, 0, 3)
                 let step_accepted = match step.clone() {
                     .Some(value) => value == "accepted",
                     .None => false,
@@ -662,8 +662,8 @@ priv fn lc_read_legacy_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sq
         )?
         if !rows.is_empty() {
             phase = lc_text(rows, 0, 0)?
-            review_id = lc_text_at(rows, 0, 1)
-            error_code = lc_text_at(rows, 0, 2)
+            review_id = host_blood.db.sql_opt_text_at(rows, 0, 1)
+            error_code = host_blood.db.sql_opt_text_at(rows, 0, 2)
         }
     }
     LcMergeRow { phase: phase, review_id: review_id, error_code: error_code }
@@ -707,7 +707,7 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
                 .Some(value) => gate_revision = value,
                 .None => (),
             }
-            gate_build = lc_text_at(rows, 0, 1)
+            gate_build = host_blood.db.sql_opt_text_at(rows, 0, 1)
         }
     }
 
@@ -738,7 +738,7 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
             [sql.text(mission_id)],
         )?
         if !rows.is_empty() {
-            let found_id = lc_text_at(rows, 0, 0)
+            let found_id = host_blood.db.sql_opt_text_at(rows, 0, 0)
             match build_id.clone() {
                 .Some(saved) => {
                     if found_id == .Some(saved.clone()) {
@@ -871,7 +871,7 @@ priv fn lc_prepare_resume(
                 let saved_build: Option<str> = .None
                 if !existing.is_empty() {
                     completed = (host_blood.db.sql_int_at(existing, 0, 0) ?? 0) != 0
-                    saved_build = lc_text_at(existing, 0, 1)
+                    saved_build = host_blood.db.sql_opt_text_at(existing, 0, 1)
                 }
                 if completed {
                     return .None
@@ -1102,9 +1102,9 @@ priv fn lc_resume_worker_item(
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
         let slice_state = lc_text(slice_rows, 0, 0)?
-        let saved_attempt = lc_text_at(slice_rows, 0, 1)
-        let saved_base = lc_text_at(slice_rows, 0, 2)
-        let saved_error = lc_text_at(slice_rows, 0, 3)
+        let saved_attempt = host_blood.db.sql_opt_text_at(slice_rows, 0, 1)
+        let saved_base = host_blood.db.sql_opt_text_at(slice_rows, 0, 2)
+        let saved_error = host_blood.db.sql_opt_text_at(slice_rows, 0, 3)
         let saved_project = lc_text(slice_rows, 0, 4)?
         if slice_state != "interrupted"
             || saved_error != .Some("host_interrupted")
@@ -1140,7 +1140,7 @@ priv fn lc_resume_worker_item(
                 .Some(value) => value,
                 .None => fail host_blood.missions.delivery.Error.StoreUnavailable,
             }
-            (lc_text_at(control_rows, 0, 0), saved_generation)
+            (host_blood.db.sql_opt_text_at(control_rows, 0, 0), saved_generation)
         }
         // A pending explicit pause/cancel/resume/retry intent fences automatic
         // Resume All: only the explicit command path may clear or supersede it.
@@ -1267,7 +1267,7 @@ priv fn lc_resume_multi_verify(
             return ()
         }
         let phase = lc_text(rows, 0, 0)?
-        let raw = lc_text_at(rows, 0, 1)
+        let raw = host_blood.db.sql_opt_text_at(rows, 0, 1)
         let interrupted = phase == "verifying"
         if phase == "verify_blocked" {
             match raw.clone() {
@@ -1370,7 +1370,7 @@ priv fn lc_resume_legacy_verify(
             return ()
         }
         let phase = lc_text(rows, 0, 0)?
-        let raw = lc_text_at(rows, 0, 1)
+        let raw = host_blood.db.sql_opt_text_at(rows, 0, 1)
         let interrupted = phase == "verifying"
         if phase == "verify_blocked" {
             match raw.clone() {
@@ -1440,16 +1440,10 @@ priv fn lc_resume_legacy_verify(
 // --- Cells and helpers ------------------------------------------------------
 
 priv fn lc_text(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { host_blood.missions.delivery.Error } {
-    match lc_text_at(rows, ordinal, column) {
+    match host_blood.db.sql_opt_text_at(rows, ordinal, column) {
         .Some(value) => value,
         .None => fail host_blood.missions.delivery.Error.StoreUnavailable,
     }
-}
-
-priv fn lc_text_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    let .Some(text) = val.as_str() else { return .None }
-    .Some(text.to_owned())
 }
 
 priv fn lc_u64_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {

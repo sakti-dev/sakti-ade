@@ -193,7 +193,7 @@ priv layer DraftCodeDbTools(db: str, root: str): host_blood.toolkits.codemode.To
         if !host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        if !leader_code_db_available() { return refused("unknown_tool") }
+        if !host_blood.missions.verify.verify_code_db_available() { return refused("unknown_tool") }
         let reply = provide { DraftCodeDbAccess(db), host_blood.toolkits.codemode.CodeDbBackend.Pinned(root) } {
             host_blood.toolkits.codemode.tool(scope, call)
         }

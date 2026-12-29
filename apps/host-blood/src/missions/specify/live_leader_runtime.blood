@@ -59,11 +59,11 @@ priv fn ll_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.F
         .Err(_) => return false,
     }
     if rows.is_empty() { return false }
-    (sql_i64_cell(rows, 0, 0) ?? 0i64) > 0i64
+    (host_blood.db.sql_int_at(rows, 0, 0) ?? 0i64) > 0i64
 }
 
 priv fn ll_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    sql_text_cell(rows, ordinal, column)
+    host_blood.db.sql_opt_text_at(rows, ordinal, column)
 }
 
 priv fn ll_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {

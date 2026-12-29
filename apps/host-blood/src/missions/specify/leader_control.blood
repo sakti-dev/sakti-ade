@@ -104,7 +104,7 @@ priv fn lc_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db, std.sys.F
 }
 
 priv fn lc_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    sql_text_cell(rows, ordinal, column)
+    host_blood.db.sql_opt_text_at(rows, ordinal, column)
 }
 
 priv fn lc_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
@@ -1230,7 +1230,7 @@ pub fn work_slice_propose_rework(
     }
     let rows = try {
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
-            sql_rows_auto(
+            host_blood.db.sql_rows_auto(
         "SELECT b.build_id FROM specify_turns t
          JOIN build_authorizations b ON b.mission_id=t.mission_id
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
@@ -1268,7 +1268,7 @@ pub fn work_slice_report_scope_hold(
     }
     let rows = try {
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
-            sql_rows_auto(
+            host_blood.db.sql_rows_auto(
         "SELECT b.build_id,r.review_id FROM specify_turns t
          JOIN build_authorizations b ON b.mission_id=t.mission_id
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
@@ -1314,7 +1314,7 @@ pub fn verify_request_evidence(
     }
     let rows = try {
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
-            sql_rows_auto(
+            host_blood.db.sql_rows_auto(
         "SELECT b.build_id,r.review_id FROM specify_turns t
          JOIN build_authorizations b ON b.mission_id=t.mission_id
          JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id

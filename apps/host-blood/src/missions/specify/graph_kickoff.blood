@@ -50,7 +50,7 @@ pub fn queue_graph_kickoff(path: str, ts_ms: u64) -> bool needs {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql_rows_auto("${GRAPH_KICKOFF_CANDIDATES} ORDER BY b.rowid", [])?
+            host_blood.db.sql_rows_auto("${GRAPH_KICKOFF_CANDIDATES} ORDER BY b.rowid", [])?
         }
     } catch { _ => return false }
     for index in 0..rows.len() {

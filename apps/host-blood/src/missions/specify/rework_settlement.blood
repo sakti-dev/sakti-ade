@@ -545,7 +545,7 @@ priv fn rw_append_multi_slices(
         "SELECT coalesce(max(ordinal), -1) FROM blood_multi_slices WHERE build_id=?1",
         [sql.text(build_id.clone())],
     )?
-    let max_ordinal: i64 = sql_i64_cell(max_rows, 0u64, 0u64) ?? -1i64
+    let max_ordinal: i64 = host_blood.db.sql_int_at(max_rows, 0u64, 0u64) ?? -1i64
     let ordinal: u64 = if max_ordinal < 0i64 { 0u64 } else { max_ordinal.to_u64() + 1u64 }
     for slice in slices.view_of() {
         let _ = host_blood.db.sql_exec_tx(tx, 
@@ -634,12 +634,12 @@ priv fn settle_leader_rework(
     let spec_revision = lc_u64(rows, 0u64, 6u64) ?? fail sql.Error.Usage
     let approved_revision = lc_u64(rows, 0u64, 7u64) ?? fail sql.Error.Usage
     let phase = lc_text(rows, 0u64, 8u64) ?? fail sql.Error.Usage
-    let round: i64 = sql_i64_cell(rows, 0u64, 9u64) ?? fail sql.Error.Usage
-    let version: i64 = sql_i64_cell(rows, 0u64, 10u64) ?? fail sql.Error.Usage
+    let round: i64 = host_blood.db.sql_int_at(rows, 0u64, 9u64) ?? fail sql.Error.Usage
+    let version: i64 = host_blood.db.sql_int_at(rows, 0u64, 10u64) ?? fail sql.Error.Usage
     let gate_review = lc_text(rows, 0u64, 11u64)
     let blocker = lc_text(rows, 0u64, 12u64)
     let resume_required = lc_u64(rows, 0u64, 13u64) ?? 1u64
-    let review_round: i64 = sql_i64_cell(rows, 0u64, 14u64) ?? fail sql.Error.Usage
+    let review_round: i64 = host_blood.db.sql_int_at(rows, 0u64, 14u64) ?? fail sql.Error.Usage
     let is_latest = (lc_u64(rows, 0u64, 15u64) ?? 0u64) != 0u64
     if run_state == "queued" {
         let code = if interrupted { "host_interrupted" } else { "stale_state" }
@@ -737,8 +737,8 @@ priv fn settle_leader_rework(
             [sql.text(build_id.clone())],
         )?
         if !win_rows.is_empty() {
-            start_round = sql_i64_cell(win_rows, 0u64, 0u64) ?? 1i64
-            allowance = sql_i64_cell(win_rows, 0u64, 1u64) ?? 3i64
+            start_round = host_blood.db.sql_int_at(win_rows, 0u64, 0u64) ?? 1i64
+            allowance = host_blood.db.sql_int_at(win_rows, 0u64, 1u64) ?? 3i64
         }
     }
     if round < start_round || round - start_round >= allowance {

@@ -196,15 +196,15 @@ priv layer ClcBackend(cell: view std.sync.Shared<std.sync.Mutex<ClcState>>): hos
 test "completed Leader CodeDB grant exposes only configured read-only model operations" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.unset("SAKTI_CODEDB_BIN")
-        assert !leader_code_db_available()
+        assert !host_blood.missions.verify.verify_code_db_available()
         assert completed_leader_runtime_tools() == completed_leader_tool_names()
 
         std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "")
-        assert !leader_code_db_available()
+        assert !host_blood.missions.verify.verify_code_db_available()
         assert completed_leader_runtime_tools() == completed_leader_tool_names()
 
         std.sys.Env.Test.set("SAKTI_CODEDB_BIN", "/pinned/codedb")
-        assert leader_code_db_available()
+        assert host_blood.missions.verify.verify_code_db_available()
         let tools = completed_leader_runtime_tools()
         let models = host_blood.toolkits.codemode.model_tool_names()
         assert models.len() == 6u64

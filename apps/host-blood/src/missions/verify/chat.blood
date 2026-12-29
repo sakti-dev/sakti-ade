@@ -187,10 +187,6 @@ priv struct RunKindStateRow {
     pub state: str,
 }
 
-priv fn vc_table_exists(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } {
-    try { host_blood.db.sql_table_exists_tx(tx, name)? } catch { _ => false }
-}
-
 priv fn vc_canonical(value: str) -> bool {
     host_blood.workers.attempt_details.canonical_uuid(value)
 }
@@ -334,7 +330,7 @@ priv fn vc_active(
     // The public run id is the root of any follow-up chain.
     let latest_id = latest_row.run_id.clone()
     let root = latest_id.clone()
-    if vc_table_exists(tx, "verify_chat_attempts") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_attempts")? } catch { _ => false }) {
         let attempts = tx.query_opt<RootRunRow>(
             sql"SELECT root_run_id AS root_run_id FROM verify_chat_attempts WHERE run_id=${latest_id.clone()}",
         ) catch { _ => fail .Store }
@@ -342,7 +338,7 @@ priv fn vc_active(
             root = value.root_run_id
         }
     }
-    if root == latest_id && vc_table_exists(tx, "verify_native_successors") {
+    if root == latest_id && (try { host_blood.db.sql_table_exists_tx(tx, "verify_native_successors")? } catch { _ => false }) {
         let successors = tx.query_opt<RootRunRow>(
             sql"SELECT root_run_id AS root_run_id FROM verify_native_successors WHERE successor=${latest_id.clone()}",
         ) catch { _ => fail .Store }
@@ -356,7 +352,7 @@ priv fn vc_active(
     ) catch { _ => fail .Store }
     let .Some(inputs_row) = inputs else { return false }
     let .Some(seal) = inputs_row.seal else { return false }
-    let reviewer: Option<str> = if vc_table_exists(tx, "verify_reviewer_bindings") {
+    let reviewer: Option<str> = if (try { host_blood.db.sql_table_exists_tx(tx, "verify_reviewer_bindings")? } catch { _ => false }) {
         let bindings = tx.query_opt<SelectionOptRow>(
             sql"SELECT selection_json AS selection_json FROM verify_reviewer_bindings WHERE run_id=${latest_id.clone()}",
         ) catch { _ => fail .Store }
@@ -386,7 +382,7 @@ priv fn vc_active(
 priv fn vc_follow_up_authorized(
     tx: sql.Tx, run: str, review: str, seal: str, selection: str,
 ) -> bool needs { std.sys.Fs, sql.Db } fails { VerifyChatError } {
-    if !vc_table_exists(tx, "verify_chat_attempts") { return true }
+    if !(try { host_blood.db.sql_table_exists_tx(tx, "verify_chat_attempts")? } catch { _ => false }) { return true }
     let assigned = tx.query_opt<FollowUpAssignedRow>(
         sql"SELECT a.prior_json AS prior_json,m.seal AS seal,m.selection_json AS selection_json,
                 origin.review_id AS origin_review_id,base.review_id AS base_review_id,
@@ -649,7 +645,7 @@ pub fn verify_chat_send(
             ) catch { _ => fail .Store }
             let .Some(latest_row) = latest_rows else { fail .Stale }
             let latest_run = latest_row.run_id
-            let reviewer: Option<str> = if vc_table_exists(tx, "verify_reviewer_bindings") {
+            let reviewer: Option<str> = if (try { host_blood.db.sql_table_exists_tx(tx, "verify_reviewer_bindings")? } catch { _ => false }) {
                 let bindings = tx.query_opt<SelectionOptRow>(
                     sql"SELECT selection_json AS selection_json FROM verify_reviewer_bindings WHERE run_id=${latest_run.clone()}",
                 ) catch { _ => fail .Store }

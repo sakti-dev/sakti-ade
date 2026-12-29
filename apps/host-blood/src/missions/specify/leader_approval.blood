@@ -496,7 +496,7 @@ priv fn la_slice_target_project(
     }
     let rows = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            sql_rows_auto(
+            host_blood.db.sql_rows_auto(
                 "SELECT project_id FROM blood_work_slice_takeovers WHERE build_id=? AND slice_id=? LIMIT 1",
                 [
                     sql.text(build_id),

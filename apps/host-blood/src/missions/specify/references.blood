@@ -533,11 +533,11 @@ fn ref_from_proposal(error: ProposalError) -> ReferenceError {
 // --- SQLite helpers ---------------------------------------------------------
 
 priv fn ref_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { ReferenceError } {
-    sql_text_cell(rows, ordinal, column) ?? fail .Database
+    host_blood.db.sql_opt_text_at(rows, ordinal, column) ?? fail .Database
 }
 
 priv fn ref_optional_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    sql_text_cell(rows, ordinal, column)
+    host_blood.db.sql_opt_text_at(rows, ordinal, column)
 }
 
 priv fn ref_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> u64 fails { ReferenceError } {

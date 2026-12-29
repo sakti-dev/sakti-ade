@@ -9,7 +9,7 @@ pub fn saved_members(path: str, mission_id: str) -> Vec<str> needs { std.sys.Fs,
     if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql_rows_auto(
+            host_blood.db.sql_rows_auto(
                 "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
                 [sql.text(mission_id)],
             )?
@@ -17,7 +17,7 @@ pub fn saved_members(path: str, mission_id: str) -> Vec<str> needs { std.sys.Fs,
     } catch { _ => fail StoreError.Unavailable }
     let members: Vec<str> = []
     for ordinal in 0..rows.len() {
-        let .Some(text) = sql_text_cell(rows, ordinal, 0u64) else { fail StoreError.Unavailable }
+        let .Some(text) = host_blood.db.sql_opt_text_at(rows, ordinal, 0u64) else { fail StoreError.Unavailable }
         members.push(text)
     }
     members

@@ -1035,7 +1035,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
             if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
                 tools.push("web_fetch")
             }
-            if leader_code_db_available() {
+            if host_blood.missions.verify.verify_code_db_available() {
                 for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
             }
             provide {
@@ -1105,7 +1105,7 @@ priv fn run_leader_job(
         if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
             tools.push("web_fetch")
         }
-        if leader_code_db_available() {
+        if host_blood.missions.verify.verify_code_db_available() {
             for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
         }
     }
@@ -1191,13 +1191,9 @@ priv fn run_completed_leader_job(
     }
 }
 
-priv fn leader_code_db_available() -> bool needs { std.sys.Env } {
-    host_blood.missions.verify.verify_code_db_available()
-}
-
 priv fn completed_leader_runtime_tools() -> Vec<str> needs { std.sys.Env } {
     let tools: Vec<str> = completed_leader_tool_names()
-    if !leader_code_db_available() {
+    if !host_blood.missions.verify.verify_code_db_available() {
         return tools
     }
     for name in host_blood.toolkits.codemode.model_tool_names() {
