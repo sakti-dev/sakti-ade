@@ -51,10 +51,10 @@ priv fn worker_chat_db_path() -> Option<str> needs { std.sys.Env } {
     }
 }
 
-priv fn worker_chat_error(error: host_blood.workers.ChatError) -> str {
+priv fn worker_chat_error(error: host_blood.missions.workers.ChatError) -> str {
     iroh_error(
-        host_blood.workers.chat_error_status(error),
-        host_blood.workers.chat_error_code(error),
+        host_blood.missions.workers.chat_error_status(error),
+        host_blood.missions.workers.chat_error_code(error),
     )
 }
 
@@ -83,7 +83,7 @@ priv fn worker_chat_decode(value: str) -> Option<str> {
     }
 }
 
-priv fn worker_chat_page(query: Option<str>) -> Option<host_blood.workers.ChatPage> {
+priv fn worker_chat_page(query: Option<str>) -> Option<host_blood.missions.workers.ChatPage> {
     let attempt: Option<str> = .None
     let after_message: Option<u64> = .None
     let after_reply: Option<u64> = .None
@@ -97,7 +97,7 @@ priv fn worker_chat_page(query: Option<str>) -> Option<host_blood.workers.ChatPa
                 let key = worker_chat_decode(kv[0].clone()) ?? return .None
                 let value = worker_chat_decode(kv[1].clone()) ?? return .None
                 if key == "attempt_id" && attempt is .None {
-                    if !host_blood.workers.attempt_details.canonical_uuid(value.clone()) {
+                    if !host_blood.missions.workers.attempt_details.canonical_uuid(value.clone()) {
                         return .None
                     }
                     attempt = .Some(value)
@@ -122,7 +122,7 @@ priv fn worker_chat_page(query: Option<str>) -> Option<host_blood.workers.ChatPa
             }
         }
     }
-    .Some(host_blood.workers.ChatPage {
+    .Some(host_blood.missions.workers.ChatPage {
         attempt_id: attempt,
         after_message: after_message ?? 0u64,
         after_reply: after_reply ?? 0u64,
@@ -134,7 +134,7 @@ priv fn worker_chat_handoff_attempt(query: Option<str>) -> Option<str> {
     let .Some(raw) = query else { return .None }
     if !raw.starts_with("attempt_id=") { return .None }
     let attempt = raw[11u64..raw.len()].clone()
-    if !host_blood.workers.attempt_details.canonical_uuid(attempt.clone()) { return .None }
+    if !host_blood.missions.workers.attempt_details.canonical_uuid(attempt.clone()) { return .None }
     .Some(attempt)
 }
 
@@ -179,8 +179,8 @@ pub fn worker_chat_route(
     }
     let mission = parts[3]
     let slice = parts[5]
-    if !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
-        || !host_blood.workers.attempt_details.valid_slice_id(slice.clone())
+    if !host_blood.missions.workers.attempt_details.canonical_uuid(mission.clone())
+        || !host_blood.missions.workers.attempt_details.valid_slice_id(slice.clone())
     {
         return .Some(iroh_error(400, "invalid_request"))
     }
@@ -189,7 +189,7 @@ pub fn worker_chat_route(
         let .Some(page) = worker_chat_page(query) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
-        return match try host_blood.workers.read_chat(
+        return match try host_blood.missions.workers.read_chat(
             path_db, mission.clone(), slice.clone(), page.attempt_id.clone(), page,
         ) {
             .Ok(value) => .Some(iroh_reply(200, value)),
@@ -200,7 +200,7 @@ pub fn worker_chat_route(
         let .Some(attempt) = worker_chat_handoff_attempt(query) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
-        return match try host_blood.workers.read_handoff(
+        return match try host_blood.missions.workers.read_handoff(
             path_db, mission.clone(), slice.clone(), attempt,
         ) {
             .Ok(value) => .Some(iroh_reply(200, value)),
@@ -213,7 +213,7 @@ pub fn worker_chat_route(
     if action == "messages" {
         let envelope = std.json.decode<WorkerChatMessageEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         let body = envelope.body
-        return match try host_blood.workers.send_chat(
+        return match try host_blood.missions.workers.send_chat(
             path_db,
             mission.clone(),
             slice.clone(),
@@ -230,7 +230,7 @@ pub fn worker_chat_route(
     }
     let envelope = std.json.decode<WorkerChatFinishEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
     let body = envelope.body
-    match try host_blood.workers.finish_chat(
+    match try host_blood.missions.workers.finish_chat(
         path_db, mission.clone(), slice.clone(), body.attempt_id.clone(), body.request_id.clone(),
     ) {
         .Ok(value) => .Some(iroh_reply(if value.created { 202 } else { 200 }, value.request)),

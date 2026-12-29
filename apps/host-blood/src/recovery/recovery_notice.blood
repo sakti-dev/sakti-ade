@@ -1,0 +1,9 @@
+namespace host_blood.recovery
+
+pub fn worker_recovery_error_eligible(code: str) -> bool {
+    code == "dirty_worktree" || code == "reply_too_large" || code == "protocol_error"
+}
+
+/// Only the startup owner may park dispatches abandoned by an earlier process.
+pub const WORKER_RECOVERY_PARK_DISPATCHES_SQL: str =
+    "UPDATE worker_recovery_notices SET state='unavailable' WHERE state='dispatching'"

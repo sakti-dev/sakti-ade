@@ -167,42 +167,42 @@ test "multi layout serves two persisted attempts, detail, blockers and strict qu
         wad_multi_enable(path)
 
         let blockers = wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
-        let blocker_reply = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(blockers)?
+        let blocker_reply = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.MissionBlockers>>(blockers)?
         assert blocker_reply.status == 200
         assert blocker_reply.body.build_id == .Some(WAD_BUILD.clone())
         assert blocker_reply.body.blockers.len() == 1
         assert blocker_reply.body.blockers[0].slice_id == "broken"
-        assert blocker_reply.body.blockers[0].source == host_blood.workers.attempt_details.Source.Worker
+        assert blocker_reply.body.blockers[0].source == host_blood.missions.workers.attempt_details.Source.Worker
         assert blocker_reply.body.blockers[0].code == "needs_attention"
 
         let history = wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?limit=1")
-        let page = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(history)?
+        let page = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.SliceAttempts>>(history)?
         assert page.status == 200
         let current = page.body.current ?? assert false
         assert current.attempt_id == WAD_ATTEMPT_C
-        assert current.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Completed)
+        assert current.worker_state == .Some(host_blood.missions.workers.attempt_details.WorkerState.Completed)
         assert current.integrated
         assert page.body.previous.len() == 1
         assert page.body.previous[0].attempt_id == WAD_ATTEMPT_A
         assert page.body.next_cursor is .None
 
         wad_exec(path, "INSERT INTO blood_multi_attempts VALUES('${WAD_ATTEMPT_E}','${WAD_BUILD}','api','failed',9,10);")?
-        let first = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+        let first = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.SliceAttempts>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?limit=1")
         )?
         assert first.body.previous[0].attempt_id == WAD_ATTEMPT_A
         assert first.body.next_cursor == .Some(WAD_ATTEMPT_A.clone())
-        let second = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+        let second = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.SliceAttempts>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?cursor=${WAD_ATTEMPT_A}&limit=1")
         )?
         assert second.body.previous[0].attempt_id == WAD_ATTEMPT_E
         assert second.body.next_cursor is .None
-        let at_current = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+        let at_current = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.SliceAttempts>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?cursor=${WAD_ATTEMPT_E}")
         )?
         assert at_current.body.previous.len() == 0
 
-        let detail = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+        let detail = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.AttemptDetail>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts/${WAD_ATTEMPT_C}")
         )?
         assert detail.status == 200
@@ -212,22 +212,22 @@ test "multi layout serves two persisted attempts, detail, blockers and strict qu
         assert detail.body.latest_run is .None
         assert detail.body.latest_permission is .None
 
-        let broken = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+        let broken = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.AttemptDetail>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/broken/attempts/${WAD_ATTEMPT_D}")
         )?
-        assert broken.body.attempt.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Failed)
+        assert broken.body.attempt.worker_state == .Some(host_blood.missions.workers.attempt_details.WorkerState.Failed)
         assert broken.body.attempt.error_code == .Some("needs_attention")
 
         // Ownership, missing resources, and a known Mission with no attempts.
         assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts/${WAD_ATTEMPT_D}")
             == iroh_error(404, "attempt_not_found")
         assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_EMPTY}/worker-blockers")
-            == iroh_reply(200, host_blood.workers.attempt_details.MissionBlockers {
+            == iroh_reply(200, host_blood.missions.workers.attempt_details.MissionBlockers {
                 mission_id: WAD_MISSION_EMPTY, build_id: .None, blockers: [],
             })
         assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_EMPTY}/work-slices/api/attempts")
             == iroh_error(404, "work_slice_not_found")
-        let queued = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+        let queued = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.SliceAttempts>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION_QUEUED}/work-slices/pending/attempts")
         )?
         assert queued.body.current is .None
@@ -268,7 +268,7 @@ test "multi layout serves two persisted attempts, detail, blockers and strict qu
         assert wad_dispatch("POST", "/v1/missions/${WAD_MISSION}/worker-blockers")
             == iroh_error(405, "method_not_allowed")
         assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_EMPTY}/worker-blockers")
-            == iroh_reply(200, host_blood.workers.attempt_details.MissionBlockers {
+            == iroh_reply(200, host_blood.missions.workers.attempt_details.MissionBlockers {
                 mission_id: WAD_MISSION_EMPTY, build_id: .None, blockers: [],
             })
 
@@ -321,25 +321,25 @@ test "Rust graph layout keeps selection evidence, normalized errors and blockers
             INSERT INTO worker_runs VALUES('op-run','${WAD_ATTEMPT_A}',1,'not_dispatched','auth_required');
         ")?
         wad_multi_enable(path)
-        let blockers = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(
+        let blockers = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.MissionBlockers>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
         )?
         assert blockers.body.blockers.len() == 1
         assert blockers.body.blockers[0].attempt_id == .Some(WAD_ATTEMPT_A.clone())
-        assert blockers.body.blockers[0].source == host_blood.workers.attempt_details.Source.Worker
+        assert blockers.body.blockers[0].source == host_blood.missions.workers.attempt_details.Source.Worker
         assert blockers.body.blockers[0].code == "auth_required"
-        let detail = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+        let detail = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.AttemptDetail>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/desktop/attempts/${WAD_ATTEMPT_A}")
         )?
-        assert detail.body.attempt.preparation_state == .Some(host_blood.workers.attempt_details.Preparation.Prepared)
-        assert detail.body.attempt.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Failed)
+        assert detail.body.attempt.preparation_state == .Some(host_blood.missions.workers.attempt_details.Preparation.Prepared)
+        assert detail.body.attempt.worker_state == .Some(host_blood.missions.workers.attempt_details.WorkerState.Failed)
         assert detail.body.agent_id == .Some("pi")
         assert detail.body.model is .None
         let run = detail.body.latest_run ?? assert false
         assert run.generation == 1
-        assert run.dispatch == host_blood.workers.attempt_details.Dispatch.NotDispatched
+        assert run.dispatch == host_blood.missions.workers.attempt_details.Dispatch.NotDispatched
         assert run.error_code == .Some("auth_required")
-        let history = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+        let history = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.SliceAttempts>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/desktop/attempts")
         )?
         let current_history = history.body.current ?? assert false
@@ -380,32 +380,32 @@ test "multi active permission and interrupted blockers use durable attempt ident
               (1,'perm-1','${WAD_MISSION}','${WAD_BUILD}','active','${active}',1,'${WAD_PROJECT}','full_access','bash','/tmp','{}','pending',1,1);
         ")?
         wad_multi_enable(path)
-        let blockers = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(
+        let blockers = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.MissionBlockers>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
         )?
         assert blockers.body.blockers.len() == 2
         assert blockers.body.blockers[0].slice_id == "active"
-        assert blockers.body.blockers[0].source == host_blood.workers.attempt_details.Source.Permission
+        assert blockers.body.blockers[0].source == host_blood.missions.workers.attempt_details.Source.Permission
         assert blockers.body.blockers[0].code == "permission_required"
         assert blockers.body.blockers[1].slice_id == "stopped"
-        assert blockers.body.blockers[1].source == host_blood.workers.attempt_details.Source.Worker
+        assert blockers.body.blockers[1].source == host_blood.missions.workers.attempt_details.Source.Worker
         assert blockers.body.blockers[1].code == "host_interrupted"
-        let detail = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+        let detail = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.AttemptDetail>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/active/attempts/${active}")
         )?
-        assert detail.body.attempt.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Running)
+        assert detail.body.attempt.worker_state == .Some(host_blood.missions.workers.attempt_details.WorkerState.Running)
         let permission = detail.body.latest_permission ?? assert false
         assert permission.decision is .None
         wad_exec(path, "UPDATE blood_worker_permissions SET status='denied'")?
-        let after = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(
+        let after = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.MissionBlockers>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
         )?
         assert after.body.blockers.len() == 1
         assert after.body.blockers[0].slice_id == "stopped"
-        let answered = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+        let answered = std.json.decode<WadEnvelope<host_blood.missions.workers.attempt_details.AttemptDetail>>(
             wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/active/attempts/${active}")
         )?
-        assert (answered.body.latest_permission ?? assert false).decision == .Some(host_blood.workers.attempt_details.Decision.Deny)
+        assert (answered.body.latest_permission ?? assert false).decision == .Some(host_blood.missions.workers.attempt_details.Decision.Deny)
         wad_disable()
     }
 }

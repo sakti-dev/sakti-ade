@@ -1,0 +1,51 @@
+namespace host_blood.permissions
+
+// Policy matrix over the three permission modes and the Worker tool catalog.
+// The catalog is Host-owned (`worker_tools`), so a Rust-only tool name must
+// stay Unsupported even in FullAccess.
+
+test "workspace reads are allowed in every mode" {
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits, host_blood.contracts.PermissionMode.FullAccess] {
+        assert worker_tool_policy(mode, "workspace.read_text") == .Allowed
+        assert worker_tool_policy(mode, "workspace.search_text") == .Allowed
+        assert worker_tool_policy(mode, "read") == .Allowed
+        assert worker_tool_policy(mode, "ls") == .Allowed
+        assert worker_tool_policy(mode, "find") == .Allowed
+        assert worker_tool_policy(mode, "grep") == .Allowed
+    }
+}
+
+test "workspace write follows the Rust write approval rule" {
+    assert worker_tool_policy(.AskForApproval, "workspace.write_text") == .ApprovalRequired
+    assert worker_tool_policy(.AcceptEdits, "workspace.write_text") == .Allowed
+    assert worker_tool_policy(.FullAccess, "workspace.write_text") == .Allowed
+}
+
+test "structured edits follow the same mutation approval rule as write" {
+    for tool in ["workspace.edit_text", "workspace.apply_patch", "hashline_edit", "edit", "write", "apply_patch"] {
+        assert worker_tool_policy(.AskForApproval, tool) == .ApprovalRequired
+        assert worker_tool_policy(.AcceptEdits, tool) == .Allowed
+        assert worker_tool_policy(.FullAccess, tool) == .Allowed
+    }
+}
+
+test "bash and script management require consent in Ask For Approval and Accept Edits" {
+    for tool in ["bash", "script.manage"] {
+        assert worker_tool_policy(.AskForApproval, tool) == .ApprovalRequired
+        assert worker_tool_policy(.AcceptEdits, tool) == .ApprovalRequired
+        assert worker_tool_policy(.FullAccess, tool) == .Allowed
+    }
+}
+
+test "unknown Worker tools are unsupported in every mode" {
+    let names = [
+        "workspace.delete",
+        "workspace.write_text ",
+        "",
+    ]
+    for mode in [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits, host_blood.contracts.PermissionMode.FullAccess] {
+        for name in names {
+            assert worker_tool_policy(mode, name) == .Unsupported
+        }
+    }
+}

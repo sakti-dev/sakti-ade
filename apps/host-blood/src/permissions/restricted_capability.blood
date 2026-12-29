@@ -1,0 +1,36 @@
+namespace host_blood.permissions
+
+// Adapted from the typed translation of the Rust capability admission guard.
+pub fn restricted_descriptor_valid(capability: RestrictedCapability) -> bool {
+    capability.restart_on_change && capability.host_bridge && capability.requires_fresh_approval
+}
+
+/// Select the Worker runtime route for one permission mode.
+///
+/// Full Access keeps the existing native route when its runtime is ready.
+/// Restricted modes require the exact restricted descriptor and a ready
+/// confined runtime. A missing or invalid descriptor is a policy failure,
+/// distinct from a valid but temporarily unavailable runtime.
+pub fn select_worker_dispatch(
+    mode: host_blood.contracts.PermissionMode,
+    capability: Option<RestrictedCapability>,
+    ready: bool,
+) -> WorkerDispatch {
+    if mode is host_blood.contracts.PermissionMode.FullAccess {
+        if ready {
+            return .NativeFullAccess
+        }
+        return .RuntimeUnavailable
+    }
+    let descriptor = match capability {
+        .Some(descriptor) => descriptor,
+        .None => return .PolicyUnsupported,
+    }
+    if !restricted_descriptor_valid(descriptor) {
+        return .PolicyUnsupported
+    }
+    if !ready {
+        return .RuntimeUnavailable
+    }
+    .RestrictedHostBridge
+}

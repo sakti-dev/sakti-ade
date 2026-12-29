@@ -11,7 +11,7 @@ pub layer AssessmentRecoveryOwner: host_blood.toolkits.codemode.AssessmentSubmis
         binding: host_blood.toolkits.codemode.AssessmentBinding,
     ) -> bool fails { host_blood.toolkits.codemode.AssessmentSubmissionError } {
         match binding.kind {
-            .Worker => provide { host_blood.workers.WorkerAssessmentSubmissionOwner } {
+            .Worker => provide { host_blood.recovery.WorkerAssessmentSubmissionOwner } {
                 host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(
                     tx, binding.clone(),
                 )?

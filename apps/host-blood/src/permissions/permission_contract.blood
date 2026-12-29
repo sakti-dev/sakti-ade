@@ -1,0 +1,66 @@
+namespace host_blood.permissions
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkerToolPolicy {
+    Allowed,
+    ApprovalRequired,
+    Unsupported,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionStatus {
+    Pending,
+    Allowed,
+    Denied,
+    Consumed,
+    Expired,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PermissionDecisionRequest {
+    pub request_id: str,
+    pub decision: PermissionDecision,
+}
+
+@derive(std.Json)
+pub struct PermissionView {
+    pub permission_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+    pub project_id: str,
+    pub tool: str,
+    pub path: str,
+    pub status: PermissionStatus,
+    @std.Json(omit_empty)
+    pub paused_line: Option<u32> = .None,
+}
+
+/// Host-owned identity for a single run. Never decode this from a tool request.
+pub struct PermissionRun {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+    pub project_id: str,
+    pub mode: host_blood.contracts.PermissionMode,
+}
+
+/// Bind the decision to the exact validated arguments as well as its safe display fields.
+pub struct PermissionAction {
+    pub tool: str,
+    pub path: str,
+    pub args_json: str,
+    /// Helper metadata for display. Consent remains keyed to the action.
+    pub source_line: Option<u32> = .None,
+}

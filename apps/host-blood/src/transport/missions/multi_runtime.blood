@@ -314,17 +314,17 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             }
             required = "${required}\nApproved objective: ${plan.declaration.objective}${details}"
         }
-        if !(host_blood.workers.select_worker_dispatch(mode, .None, true) is .NativeFullAccess) {
+        if !(host_blood.permissions.select_worker_dispatch(mode, .None, true) is .NativeFullAccess) {
             return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, worker, required))
         }
         let coordination = coordination_run_for_claim(claim.clone())
         provide {
             host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
-            host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
+            host_blood.projects.onboarding.Review.Git, host_blood.missions.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
             host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), data_dir.clone(), cwd),
-            host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
+            host_blood.missions.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
             WorkerToolkitAuthority(path, claim.clone(), .FullAccess), WorkerScriptWorkspace,
             WorkerGitAccess, host_blood.toolkits.workspace.GitEvidence.Host,
             WorkerCodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_dir),
@@ -336,7 +336,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
             host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
             host_blood.toolkits.workspace.ProjectNames.Host,
-            host_blood.workers.Checkpoint.Host(path),
+            host_blood.missions.workers.Checkpoint.Host(path),
             WorkerToolkitDispatcher,
             WorkerExternalReads(path, data_dir),
             WorkerCoordinationDispatcher(path, coordination.clone()),
@@ -367,14 +367,14 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                 for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
             }
             let outcome = provide {
-                host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
+                host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
                     selection: worker, use_claim_base: true,
                     toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
                     context_db: .Some(path.clone()),
                     graph_chat: true,
                 }),
             } {
-                host_blood.workers.Worker.run(claim.clone())
+                host_blood.missions.workers.Worker.run(claim.clone())
             }
             let frozen = worker_completed_diff(path, claim.clone())
             let completed = frozen is .Some(_)

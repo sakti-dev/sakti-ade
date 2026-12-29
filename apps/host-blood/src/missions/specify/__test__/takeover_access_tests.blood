@@ -289,7 +289,7 @@ test "takeover mount resolves and pins the live Leader worktree with its mode" {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
         } {
             let .Ok(first) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
             assert first.project_id == "slice:a"
@@ -383,7 +383,7 @@ test "takeover mount refuses stale turn, inactive takeover, old generation and f
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
         } {
             let .Ok(_) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
             ta_exec(db.clone(), "UPDATE specify_turns SET state='cancelled' WHERE turn_id='${TA_TURN}'")?
@@ -433,7 +433,7 @@ test "takeover mount refuses a replaced worktree and a mismatched lifecycle iden
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
         } {
             let .Ok(_) = ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) else { assert false; return }
             // Replace the linked worktree at the same path while keeping the old
@@ -466,7 +466,7 @@ test "takeover admission refuses a lifecycle directory that already moved" {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
         } {
             assert ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) is .Err(.ReplacedWorktree)
             let stat = std.sys.Fs.lstat(worktree)?

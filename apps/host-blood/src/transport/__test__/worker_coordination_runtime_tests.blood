@@ -161,7 +161,7 @@ priv fn wcr_worktree(repo: str, data: str, base: str) -> str needs {
     let root = std.path.join(data.clone(), "worker-worktrees")
     std.sys.Fs.make_dir_all(root.clone())?
     let path = std.path.join(root, WCR_ATTEMPT)
-    host_blood.workers.wk_git(repo, ["worktree", "add", "--quiet", "--detach", path.clone(), base.clone()])?
+    host_blood.missions.workers.wk_git(repo, ["worktree", "add", "--quiet", "--detach", path.clone(), base.clone()])?
     path
 }
 
@@ -177,9 +177,9 @@ test "live Worker coordination dispatcher seals, replays and closes the grant" {
         let tmp = std.test.TempDir.with_prefix("sakti-wcr-runtime")?
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = std.path.join(tmp.path(), "repo")
-        host_blood.workers.wk_repo(repo.clone())?
-        let base = host_blood.workers.wk_head(repo.clone())
-        let data = host_blood.workers.wk_data(tmp.path())?
+        host_blood.missions.workers.wk_repo(repo.clone())?
+        let base = host_blood.missions.workers.wk_head(repo.clone())
+        let data = host_blood.missions.workers.wk_data(tmp.path())?
         let db = std.path.join(tmp.path(), "host.sqlite3")
         wcr_seed(db.clone(), repo.clone(), base.clone())?
         let worktree = wcr_worktree(repo.clone(), data.clone(), base.clone())?
@@ -192,9 +192,9 @@ test "live Worker coordination dispatcher seals, replays and closes the grant" {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data.clone()),
             WcrDownstream(state),
-            host_blood.workers.Checkpoint.Host(db.clone()),
+            host_blood.missions.workers.Checkpoint.Host(db.clone()),
             WorkerCoordinationDispatcher(db.clone(), run.clone()),
             WorkerCoordinationCallFence(db.clone(), run.clone()),
         } {
@@ -236,7 +236,7 @@ test "live Worker coordination dispatcher seals, replays and closes the grant" {
             }
             assert witness.len() == 40u64
             let ref_name = "refs/heads/sakti/w/${WCR_MISSION}/${WCR_ATTEMPT}"
-            assert host_blood.workers.wk_git_text(repo.clone(), ["rev-parse", ref_name.clone()]) == witness
+            assert host_blood.missions.workers.wk_git_text(repo.clone(), ["rev-parse", ref_name.clone()]) == witness
 
             // A write after completion is refused, and the frozen witness still
             // names the tree at completion time even if the worktree changes.
@@ -274,7 +274,7 @@ test "live Worker coordination dispatcher seals, replays and closes the grant" {
                 .None => { assert false; "" },
             }
             assert again == witness
-            assert host_blood.workers.wk_git_text(repo.clone(), ["rev-parse", ref_name.clone()]) == witness
+            assert host_blood.missions.workers.wk_git_text(repo.clone(), ["rev-parse", ref_name.clone()]) == witness
 
             let changed = host_blood.toolkits.codemode.ToolDispatcher.invoke(
                 scope.clone(),
@@ -287,7 +287,7 @@ test "live Worker coordination dispatcher seals, replays and closes the grant" {
             assert !changed.ok
             assert changed.result_json.contains("conflict")
 
-            let stale_run = host_blood.workers.CoordinationRun {
+            let stale_run = host_blood.missions.workers.CoordinationRun {
                 mission_id: WCR_MISSION,
                 build_id: WCR_BUILD,
                 slice_id: WCR_SLICE,
@@ -358,9 +358,9 @@ test "live Worker runtime scope fence rejects foreign scope and stale generation
         let tmp = std.test.TempDir.with_prefix("sakti-wcr-runtime-fence")?
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = std.path.join(tmp.path(), "repo")
-        host_blood.workers.wk_repo(repo.clone())?
-        let base = host_blood.workers.wk_head(repo)
-        let data = host_blood.workers.wk_data(tmp.path())?
+        host_blood.missions.workers.wk_repo(repo.clone())?
+        let base = host_blood.missions.workers.wk_head(repo)
+        let data = host_blood.missions.workers.wk_data(tmp.path())?
         let db = std.path.join(tmp.path(), "host.sqlite3")
         wcr_seed(db.clone(), repo, base.clone())?
         let claim = wcr_claim(base)
@@ -398,7 +398,7 @@ test "live Worker runtime scope fence rejects foreign scope and stale generation
                 assert refused
                 assert wcr_inner_calls(state) == 1u64
 
-                let stale_run = host_blood.workers.CoordinationRun {
+                let stale_run = host_blood.missions.workers.CoordinationRun {
                     mission_id: WCR_MISSION,
                     build_id: WCR_BUILD,
                     slice_id: WCR_SLICE,

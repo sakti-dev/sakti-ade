@@ -1,0 +1,2209 @@
+namespace host_blood.missions.workers.attempt_details
+
+// Read-only projection of Worker attempt history, detail and Mission blockers
+// over the accepted graph and durable Worker journals. The Blood multi-Project
+// scheduler layout is preferred when it owns the Mission's current Build; the
+// historical Rust graph/attempt tables and the Blood single-Project delivery
+// layout remain inspectable. Every route reads one deferred transaction.
+
+@derive(Copy, Eq)
+pub enum Error {
+    InvalidRequest,
+    MissingMission,
+    MissingSlice,
+    MissingAttempt,
+    StoreUnavailable,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Preparation {
+    Preparing,
+    Prepared,
+    NeedsAttention,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkerState {
+    Prepared,
+    Starting,
+    Running,
+    WaitingPermission,
+    Pausing,
+    Paused,
+    Completed,
+    Failed,
+    Interrupted,
+    Cancelled,
+    NeedsAttention,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Source {
+    Integration,
+    Permission,
+    Worker,
+    Preparation,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Dispatch {
+    NotDispatched,
+    Unknown,
+    Dispatched,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+@derive(std.Json, Eq)
+pub struct AttemptSummary {
+    pub attempt_id: str,
+    pub preparation_state: Option<Preparation>,
+    pub worker_state: Option<WorkerState>,
+    pub error_code: Option<str>,
+    pub integrated: bool,
+}
+
+@derive(std.Json)
+pub struct Blocker {
+    pub slice_id: str,
+    pub title: str,
+    pub attempt_id: Option<str>,
+    pub source: Source,
+    pub code: str,
+}
+
+@derive(std.Json)
+pub struct MissionBlockers {
+    pub mission_id: str,
+    pub build_id: Option<str>,
+    pub blockers: Vec<Blocker>,
+}
+
+@derive(std.Json)
+pub struct SliceAttempts {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub current: Option<AttemptSummary>,
+    pub previous: Vec<AttemptSummary>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Run {
+    pub generation: u64,
+    pub dispatch: Dispatch,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Permission {
+    pub decision: Option<Decision>,
+}
+
+@derive(std.Json)
+pub struct AttemptDetail {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt: AttemptSummary,
+    pub agent_id: Option<str>,
+    pub model: Option<str>,
+    pub latest_run: Option<Run>,
+    pub latest_permission: Option<Permission>,
+}
+
+// --- Public seams -----------------------------------------------------------
+
+pub fn blockers(path: str, mission: str) -> MissionBlockers needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { Error } {
+    if !canonical_uuid(mission) {
+        fail .InvalidRequest
+    }
+    ad_blockers(path, mission) catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.MissingMission => fail .MissingMission,
+        Error.MissingSlice => fail .MissingSlice,
+        Error.MissingAttempt => fail .MissingAttempt,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+pub fn history(
+    path: str,
+    mission: str,
+    slice_id: str,
+    cursor: Option<str>,
+    limit: u64,
+) -> SliceAttempts needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !canonical_uuid(mission) || !valid_slice_id(slice_id) || limit < 1 || limit > 100 {
+        fail .InvalidRequest
+    }
+    if cursor is .Some(value) {
+        if !canonical_uuid(value) {
+            fail .InvalidRequest
+        }
+    }
+    ad_history(path, mission, slice_id, cursor, limit) catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.MissingMission => fail .MissingMission,
+        Error.MissingSlice => fail .MissingSlice,
+        Error.MissingAttempt => fail .MissingAttempt,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+pub fn detail(
+    path: str,
+    mission: str,
+    slice_id: str,
+    attempt_id: str,
+) -> AttemptDetail needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !canonical_uuid(mission) || !valid_slice_id(slice_id) || !canonical_uuid(attempt_id) {
+        fail .InvalidRequest
+    }
+    ad_detail(path, mission, slice_id, attempt_id) catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.MissingMission => fail .MissingMission,
+        Error.MissingSlice => fail .MissingSlice,
+        Error.MissingAttempt => fail .MissingAttempt,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+// --- Snapshot and layout resolution ----------------------------------------
+
+@derive(Copy, Eq)
+priv enum LayoutKind {
+    Multi,
+    Rust,
+    Single,
+}
+
+priv struct Resolved {
+    pub build_id: str,
+    pub layout: LayoutKind,
+}
+
+priv struct SliceDecl {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+}
+
+priv struct MultiSlice {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub error_code: Option<str>,
+}
+
+priv struct SingleSlice {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub error_code: Option<str>,
+}
+
+priv struct Entry {
+    pub summary: AttemptSummary,
+    pub preparation_error: Option<str>,
+    pub worker_error: Option<str>,
+    pub retiring: bool,
+}
+
+@derive(std.Json)
+priv struct GraphDecl {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+}
+
+@derive(std.Json)
+priv struct GraphDoc {
+    pub slices: Vec<GraphDecl> = [],
+}
+
+@derive(std.Json)
+priv struct SingleDeliverable {
+    pub id: str = "",
+    pub title: str = "",
+}
+
+// --- SQLite helpers ---------------------------------------------------------
+
+priv struct AdRawRow {
+    pub vals: Vec<sql.Val>,
+}
+
+impl sql.Row for AdRawRow {
+    fn columns() -> Vec<str> { Vec.new<str>() }
+    fn from_indexed(r: sql.Record, _map: [u32]) -> AdRawRow fails { sql.Error } {
+        AdRawRow { vals: r.vals.clone() }
+    }
+}
+
+priv fn ad_table_exists(tx: sql.Tx, name: str) -> bool needs {
+    sql.Db,
+} fails { sql.Error } {
+    let count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM sqlite_schema WHERE name=${name.clone()} AND type IN ('table','view')",
+    )?
+    count > 0i64
+}
+
+priv fn ad_optional_text(rows: Vec<AdRawRow>, index: u64, column: u64) -> Option<str> {
+    let .Some(row) = rows.get_cloned(index) else { return .None }
+    let .Some(cell) = row.vals.get_cloned(column) else { return .None }
+    match cell {
+        .Text(value) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn ad_text(rows: Vec<AdRawRow>, index: u64, column: u64) -> str fails { Error } {
+    ad_optional_text(rows, index, column) ?? fail Error.StoreUnavailable
+}
+
+priv fn ad_optional_i64(rows: Vec<AdRawRow>, index: u64, column: u64) -> Option<i64> {
+    let .Some(row) = rows.get_cloned(index) else { return .None }
+    let .Some(cell) = row.vals.get_cloned(column) else { return .None }
+    match cell {
+        .Int(value) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn ad_i64(rows: Vec<AdRawRow>, index: u64, column: u64) -> i64 fails { Error } {
+    ad_optional_i64(rows, index, column) ?? fail Error.StoreUnavailable
+}
+
+// --- Error and provider allowlists -----------------------------------------
+
+/// Never reflect arbitrary journal text (including an unknown provider error).
+priv fn ad_code(value: str) -> str {
+    let known: Vec<str> = [
+        "auth_required",
+        "runtime_unavailable",
+        "index_unavailable",
+        "unsupported_configuration",
+        "policy_unsupported",
+        "protocol_error",
+        "runtime_timeout",
+        "runtime_cancelled",
+        "reply_too_large",
+        "reap_unconfirmed",
+        "host_interrupted",
+        "dispatch_uncertain",
+        "fresh_approval_required",
+        "permission_action_uncertain",
+        "invalid_permission",
+        "unproven_pause",
+        "dirty_worktree",
+        "worktree_changed",
+        "stale_state",
+        "store_unavailable",
+        "user_cancelled",
+        "preparation_failed",
+        "project_unavailable",
+        "needs_attention",
+    ]
+    for candidate in known.view_of() {
+        if candidate.clone() == value {
+            return candidate.clone()
+        }
+    }
+    "needs_attention"
+}
+
+priv fn ad_integration_code(value: str) -> str {
+    if value == "integration_conflict" {
+        return "integration_conflict"
+    }
+    ad_code(value)
+}
+
+priv fn ad_is_control(scalar: u32) -> bool {
+    scalar < 32 || (scalar >= 127 && scalar <= 159)
+}
+
+priv fn ad_valid_model(model: str) -> bool {
+    if model.is_empty() || model.len() > 256 {
+        return false
+    }
+    if model != model.trim() {
+        return false
+    }
+    for scalar in model.chars() {
+        if ad_is_control(scalar) {
+            return false
+        }
+    }
+    if model.starts_with("/") || model.starts_with("~/") {
+        return false
+    }
+    if model.contains("://") || model.contains("\\") {
+        return false
+    }
+    for part in model.split("/") {
+        if part == "." || part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ad_agent_allowed(agent_id: str, allow_managed_vibe: bool) -> bool {
+    if allow_managed_vibe && agent_id == "vibe" {
+        return true
+    }
+    agent_id == "mistral-vibe"
+        || agent_id == "pi"
+        || agent_id == "codex"
+        || agent_id == "antigravity"
+}
+
+// --- Strict selection decode ------------------------------------------------
+
+@derive(Copy)
+priv enum SelectionError {
+    Invalid,
+}
+
+priv fn ad_kind(c: std.json.Cursor) -> std.json.Kind fails { SelectionError } {
+    c.kind() ?? fail .Invalid
+}
+
+priv fn ad_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { SelectionError } {
+    c.field(key) ?? fail .Invalid
+}
+
+priv fn ad_wire_str(c: std.json.Cursor) -> str fails { SelectionError } {
+    if ad_kind(c)? != .Str { fail .Invalid }
+    c.as_str() ?? fail .Invalid
+}
+
+priv fn ad_check_object(
+    c: std.json.Cursor,
+    allowed: Vec<str>,
+    required: Vec<str>,
+) fails { SelectionError } {
+    if ad_kind(c)? != .Object { fail .Invalid }
+    let seen: Set<str> = Set.new()
+    let it = c
+    loop {
+        match it.next_field() ?? fail .Invalid {
+            .Some(f) => {
+                let key = f.key_str() ?? fail .Invalid
+                if !allowed.contains(key.clone()) { fail .Invalid }
+                if seen.contains(key.clone()) { fail .Invalid }
+                let _ = seen.insert(key.clone())
+                ()
+            },
+            .None => break,
+        }
+    }
+    for req in required.view_of() {
+        if !seen.contains(req.clone()) { fail .Invalid }
+    }
+}
+
+priv fn ad_check_string_map(c: std.json.Cursor) fails { SelectionError } {
+    if ad_kind(c)? != .Object { fail .Invalid }
+    let seen: Set<str> = Set.new()
+    let it = c
+    loop {
+        match it.next_field() ?? fail .Invalid {
+            .Some(f) => {
+                let key = f.key_str() ?? fail .Invalid
+                if seen.contains(key.clone()) { fail .Invalid }
+                let _ = seen.insert(key.clone())
+                let value = ad_field(c, key.clone())?
+                let _ = ad_wire_str(value)?
+            },
+            .None => break,
+        }
+    }
+}
+
+priv struct ParsedSelection {
+    pub agent_id: str,
+    pub model: Option<str>,
+}
+
+priv fn ad_parse_selection(raw: str, allow_managed_vibe: bool) -> ParsedSelection fails {
+    SelectionError, Error,
+} {
+    if raw.len() > 65536 {
+        fail Error.StoreUnavailable
+    }
+    let _ = std.json.decode<std.json.Value>(raw.clone()) ?? fail SelectionError.Invalid
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    ad_check_object(c, ["configuration", "profile_id"], ["configuration", "profile_id"])?
+    let config_c = ad_field(c, "configuration")?
+    ad_check_object(config_c, ["agent_id", "model", "options"], ["agent_id", "model", "options"])?
+    let agent_id = ad_wire_str(ad_field(config_c, "agent_id")?)?
+    let model_c = ad_field(config_c, "model")?
+    let model: Option<str> = if ad_kind(model_c)? == .Null {
+        .None
+    } else {
+        .Some(ad_wire_str(model_c)?)
+    }
+    ad_check_string_map(ad_field(config_c, "options")?)?
+    let profile_c = ad_field(c, "profile_id")?
+    if ad_kind(profile_c)? != .Null {
+        let _ = ad_wire_str(profile_c)?
+    }
+    if !ad_agent_allowed(agent_id.clone(), allow_managed_vibe) {
+        fail Error.StoreUnavailable
+    }
+    if model is .Some(value) {
+        if !ad_valid_model(value) {
+            fail Error.StoreUnavailable
+        }
+    }
+    ParsedSelection { agent_id: agent_id, model: model }
+}
+
+// --- Mission, Build and declarations ---------------------------------------
+
+priv fn ad_effective_mode_canonical(
+    tx: sql.Tx, mission_id: str,
+) -> Option<host_blood.contracts.PermissionMode> needs { sql.Db } fails { sql.Error } {
+    if ad_table_exists(tx, "mission_delivery_gate")? && ad_table_exists(tx, "worker_modes")? {
+        let rows = tx.query_as<AdRawRow>(
+            sql"SELECT w.mode FROM mission_delivery_gate g
+                JOIN worker_modes w USING(build_id) WHERE g.mission_id=${sql.text(mission_id.clone())}",
+        )?
+        if !rows.is_empty() {
+            let .Some(label) = ad_optional_text(rows, 0, 0) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.contracts.permission_mode_from_label(label) else { fail sql.Error.Decode }
+            return .Some(parsed)
+        }
+    }
+    if ad_table_exists(tx, "mission_permission_overrides")? {
+        let rows = tx.query_as<AdRawRow>(
+            sql"SELECT mode FROM mission_permission_overrides WHERE mission_id=${sql.text(mission_id.clone())}",
+        )?
+        if !rows.is_empty() {
+            let .Some(label) = ad_optional_text(rows, 0, 0) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.contracts.permission_mode_from_label(label) else { fail sql.Error.Decode }
+            return .Some(parsed)
+        }
+    }
+    if ad_table_exists(tx, "mission_permission_modes")? {
+        let rows = tx.query_as<AdRawRow>(
+            sql"SELECT mode FROM mission_permission_modes WHERE mission_id=${sql.text(mission_id.clone())}",
+        )?
+        if !rows.is_empty() {
+            let .Some(label) = ad_optional_text(rows, 0, 0) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.contracts.permission_mode_from_label(label) else { fail sql.Error.Decode }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn ad_mission_exists(tx: sql.Tx, mission: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if ad_table_exists(tx, "mission_approvals")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT 1 FROM mission_approvals WHERE mission_id=${sql.text(mission.clone())}")?
+        return !rows.is_empty()
+    }
+    if ad_table_exists(tx, "blood_multi_builds")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT 1 FROM blood_multi_builds WHERE mission_id=${sql.text(mission.clone())} LIMIT 1")?
+        if !rows.is_empty() { return true }
+    }
+    if ad_table_exists(tx, "build_authorizations")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT 1 FROM build_authorizations WHERE mission_id=${sql.text(mission.clone())} LIMIT 1")?
+        if !rows.is_empty() { return true }
+    }
+    false
+}
+
+priv fn ad_resolve_build(
+    tx: sql.Tx,
+    mission: str,
+) -> Option<Resolved> needs { sql.Db } fails { sql.Error } {
+    if ad_table_exists(tx, "blood_multi_builds")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT build_id FROM blood_multi_builds
+             WHERE mission_id=${sql.text(mission.clone())} ORDER BY sequence DESC LIMIT 1")?
+        if !rows.is_empty() {
+            let .Some(build_id) = ad_optional_text(rows, 0, 0) else { return .None }
+            return .Some(Resolved { build_id: build_id, layout: .Multi })
+        }
+    }
+    if !ad_table_exists(tx, "build_authorizations")? {
+        return .None
+    }
+    let builds = tx.query_as<AdRawRow>(sql"SELECT build_id FROM build_authorizations WHERE mission_id=${sql.text(mission.clone())} LIMIT 1")?
+    if builds.is_empty() {
+        return .None
+    }
+    let .Some(build_id) = ad_optional_text(builds, 0, 0) else { return .None }
+    let build = build_id
+    if ad_table_exists(tx, "slice_generations")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT 1 FROM slice_generations WHERE build_id=${sql.text(build.clone())}")?
+        if !rows.is_empty() {
+            return .Some(Resolved { build_id: build, layout: .Rust })
+        }
+    }
+    if ad_table_exists(tx, "work_slices")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT 1 FROM work_slices WHERE build_id=${sql.text(build.clone())}")?
+        if !rows.is_empty() {
+            return .Some(Resolved { build_id: build, layout: .Single })
+        }
+    }
+    .Some(Resolved { build_id: build, layout: .Rust })
+}
+
+priv fn ad_declared(slices: Vec<SliceDecl>, sid: str) -> Option<SliceDecl> {
+    for slice in slices.view_of() {
+        if slice.id == sid {
+            return .Some(SliceDecl {
+                id: slice.id.clone(),
+                project_id: slice.project_id.clone(),
+                title: slice.title.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn ad_graph_slices(raw: str) -> Vec<SliceDecl> fails { Error } {
+    let doc = std.json.decode<GraphDoc>(raw) ?? fail Error.StoreUnavailable
+    let out: Vec<SliceDecl> = []
+    for item in doc.slices.view_of() {
+        out.push(SliceDecl {
+            id: item.id.clone(),
+            project_id: item.project_id.clone(),
+            title: item.title.clone(),
+        })
+    }
+    out
+}
+
+priv fn ad_rust_decls(tx: sql.Tx, build_id: str) -> Vec<SliceDecl> needs { sql.Db } fails { sql.Error, Error } {
+    let slices: Vec<SliceDecl> = []
+    if ad_table_exists(tx, "slice_generations")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT graph FROM slice_generations WHERE build_id=${sql.text(build_id.clone())}")?
+        if !rows.is_empty() {
+            if ad_optional_text(rows, 0, 0) is .Some(raw) {
+                let base = ad_graph_slices(raw)?
+                for item in base.view_of() {
+                    slices.push(item.clone())
+                }
+                if ad_table_exists(tx, "lifecycle_state")?
+                    && ad_table_exists(tx, "lifecycle_rework")? {
+                    let patches = tx.query_as<AdRawRow>(sql"SELECT graph_json FROM lifecycle_rework WHERE build_id=${sql.text(build_id.clone())} ORDER BY round")?
+                    for index in 0..patches.len() {
+                        let raw_patch = ad_text(patches, index, 0)?
+                        let extra = std.json.decode<Vec<GraphDecl>>(raw_patch)
+                            ?? fail Error.StoreUnavailable
+                        for item in extra.view_of() {
+                            slices.push(SliceDecl {
+                                id: item.id.clone(),
+                                project_id: item.project_id.clone(),
+                                title: item.title.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ad_table_exists(tx, "slice_attempts")? {
+        let attempts = tx.query_as<AdRawRow>(sql"SELECT slice_id,project_id,attempt_id FROM slice_attempts WHERE build_id=${sql.text(build_id.clone())}")?
+        for index in 0..attempts.len() {
+            let sid = ad_text(attempts, index, 0)?
+            let pid = ad_text(attempts, index, 1)?
+            let aid = ad_text(attempts, index, 2)?
+            if !canonical_uuid(aid.clone()) {
+                fail Error.StoreUnavailable
+            }
+            let .Some(decl) = ad_declared(slices.clone(), sid) else {
+                fail Error.StoreUnavailable
+            }
+            if decl.project_id != pid {
+                fail Error.StoreUnavailable
+            }
+        }
+    }
+    slices
+}
+
+priv fn ad_single_slice(
+    tx: sql.Tx,
+    build_id: str,
+    slice_id: str,
+) -> Option<SingleSlice> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "work_slices")? {
+        return .None
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT build_id,slice_id,project_id,state,attempt_id,error_code
+         FROM work_slices WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice_id.clone())}")?
+    if rows.is_empty() {
+        return .None
+    }
+    let sid = ad_text(rows, 0, 1)?
+    let title = ad_single_title(tx, build_id.clone(), sid)?
+    .Some(SingleSlice {
+        build_id: ad_text(rows, 0, 0)?,
+        slice_id: sid,
+        project_id: ad_text(rows, 0, 2)?,
+        title: title,
+        state: ad_text(rows, 0, 3)?,
+        attempt_id: ad_optional_text(rows, 0, 4),
+        error_code: ad_optional_text(rows, 0, 5),
+    })
+}
+
+priv fn ad_single_title(
+    tx: sql.Tx,
+    build_id: str,
+    slice_id: str,
+) -> str needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "build_admissions")? {
+        return slice_id.clone()
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT deliverable FROM build_admissions WHERE build_id=${sql.text(build_id.clone())}")?
+    if rows.is_empty() {
+        return slice_id.clone()
+    }
+    let raw = ad_text(rows, 0, 0)?
+    let doc = std.json.decode<SingleDeliverable>(raw) ?? fail Error.StoreUnavailable
+    if doc.id == slice_id && !doc.title.is_empty() {
+        return doc.title
+    }
+    slice_id.clone()
+}
+
+priv fn ad_single_slices(
+    tx: sql.Tx,
+    build_id: str,
+) -> Vec<SingleSlice> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "work_slices")? {
+        return []
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT slice_id FROM work_slices WHERE build_id=${sql.text(build_id.clone())} ORDER BY sequence")?
+    let out: Vec<SingleSlice> = []
+    for index in 0..rows.len() {
+        let sid = ad_text(rows, index, 0)?
+        let .Some(slice) = ad_single_slice(tx, build_id, sid)? else {
+            continue
+        }
+        out.push(slice)
+    }
+    out
+}
+
+priv fn ad_multi_slices(
+    tx: sql.Tx,
+    build_id: str,
+) -> Vec<MultiSlice> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "blood_multi_slices")? {
+        return []
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT build_id,slice_id,project_id,title,state,attempt_id,error_code
+         FROM blood_multi_slices
+         WHERE build_id=${sql.text(build_id.clone())} AND error_code IS NOT 'slice_retired'
+         ORDER BY ordinal")?
+    let out: Vec<MultiSlice> = []
+    for index in 0..rows.len() {
+        out.push(MultiSlice {
+            build_id: ad_text(rows, index, 0)?,
+            slice_id: ad_text(rows, index, 1)?,
+            project_id: ad_text(rows, index, 2)?,
+            title: ad_text(rows, index, 3)?,
+            state: ad_text(rows, index, 4)?,
+            attempt_id: ad_optional_text(rows, index, 5),
+            error_code: ad_optional_text(rows, index, 6),
+        })
+    }
+    out
+}
+
+priv fn ad_multi_find(
+    slices: Vec<MultiSlice>,
+    sid: str,
+) -> Option<MultiSlice> {
+    for slice in slices.view_of() {
+        if slice.slice_id == sid {
+            return .Some(MultiSlice {
+                build_id: slice.build_id.clone(),
+                slice_id: slice.slice_id.clone(),
+                project_id: slice.project_id.clone(),
+                title: slice.title.clone(),
+                state: slice.state.clone(),
+                attempt_id: slice.attempt_id.clone(),
+                error_code: slice.error_code.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn ad_single_find(slices: Vec<SingleSlice>, sid: str) -> Option<SingleSlice> {
+    for slice in slices.view_of() {
+        if slice.slice_id == sid {
+            return .Some(SingleSlice {
+                build_id: slice.build_id.clone(),
+                slice_id: slice.slice_id.clone(),
+                project_id: slice.project_id.clone(),
+                title: slice.title.clone(),
+                state: slice.state.clone(),
+                attempt_id: slice.attempt_id.clone(),
+                error_code: slice.error_code.clone(),
+            })
+        }
+    }
+    .None
+}
+
+// --- Rust attempt journal ---------------------------------------------------
+
+priv fn ad_rust_parse_prep(raw: str) -> Preparation fails { Error } {
+    match raw {
+        "preparing" => .Preparing,
+        "prepared" => .Prepared,
+        "needs_attention" => .NeedsAttention,
+        _ => fail Error.StoreUnavailable,
+    }
+}
+
+priv fn ad_rust_parse_worker(raw: str) -> WorkerState fails { Error } {
+    match raw {
+        "prepared" => .Prepared,
+        "starting" => .Starting,
+        "running" => .Running,
+        "waiting_permission" => .WaitingPermission,
+        "pausing" => .Pausing,
+        "paused" => .Paused,
+        "completed" => .Completed,
+        "failed" => .Failed,
+        "interrupted" => .Interrupted,
+        "cancelled" => .Cancelled,
+        "needs_attention" => .NeedsAttention,
+        _ => fail Error.StoreUnavailable,
+    }
+}
+
+priv fn ad_rust_entry(
+    tx: sql.Tx,
+    build_id: str,
+    slice: SliceDecl,
+    aid: str,
+) -> Option<Entry> needs { sql.Db } fails { sql.Error, Error } {
+    if !canonical_uuid(aid.clone()) {
+        fail Error.StoreUnavailable
+    }
+    let has_row = false
+    let preparation_state: Option<Preparation> = .None
+    let preparation_error: Option<str> = .None
+    let worker_state: Option<WorkerState> = .None
+    let worker_error: Option<str> = .None
+
+    if ad_table_exists(tx, "slice_attempts")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT state,error_code FROM slice_attempts
+             WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id=${sql.text(aid.clone())}")?
+        if !rows.is_empty() {
+            has_row = true
+            preparation_state = .Some(ad_rust_parse_prep(ad_text(rows, 0, 0)?)?)
+            if ad_optional_text(rows, 0, 1) is .Some(raw) {
+                preparation_error = .Some(ad_code(raw))
+            }
+        }
+    }
+    if ad_table_exists(tx, "lifecycle_worker_attempts")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT state,error_code FROM lifecycle_worker_attempts
+             WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id=${sql.text(aid.clone())}")?
+        if !rows.is_empty() {
+            has_row = true
+            worker_state = .Some(ad_rust_parse_worker(ad_text(rows, 0, 0)?)?)
+            if ad_optional_text(rows, 0, 1) is .Some(raw) {
+                worker_error = .Some(ad_code(raw))
+            }
+        }
+    }
+    if !has_row {
+        return .None
+    }
+    let integrated = false
+    if ad_table_exists(tx, "lifecycle_integrations")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT 1 FROM lifecycle_integrations
+             WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id=${sql.text(aid.clone())}")?
+        integrated = !rows.is_empty()
+    }
+    if integrated && worker_state != .Some(WorkerState.Completed) {
+        fail Error.StoreUnavailable
+    }
+    let retiring = false
+    if worker_state is .Some(_) && ad_table_exists(tx, "worker_control")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT intent FROM worker_control WHERE attempt_id=${sql.text(aid.clone())}")?
+        if ad_optional_text(rows, 0, 0) is .Some(intent) {
+            if intent == "retry" || intent == "cancel" {
+                retiring = true
+            }
+        }
+    }
+    let error_code: Option<str> = match worker_error.clone() {
+        .Some(value) => .Some(value),
+        .None => preparation_error.clone(),
+    }
+    .Some(Entry {
+        summary: AttemptSummary {
+            attempt_id: aid.clone(),
+            preparation_state: preparation_state,
+            worker_state: worker_state,
+            error_code: error_code,
+            integrated: integrated,
+        },
+        preparation_error: preparation_error,
+        worker_error: worker_error,
+        retiring: retiring,
+    })
+}
+
+priv fn ad_rust_reservation(
+    tx: sql.Tx,
+    build_id: str,
+    slice: SliceDecl,
+) -> Option<str> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "slice_attempts")? {
+        return .None
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT project_id,attempt_id FROM slice_attempts
+         WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())}")?
+    if rows.is_empty() {
+        return .None
+    }
+    if ad_text(rows, 0, 0)? != slice.project_id {
+        fail Error.StoreUnavailable
+    }
+    let aid = ad_text(rows, 0, 1)?
+    if !canonical_uuid(aid.clone()) {
+        fail Error.StoreUnavailable
+    }
+    .Some(aid)
+}
+
+priv fn ad_rust_current(
+    tx: sql.Tx,
+    build_id: str,
+    slice: SliceDecl,
+) -> Option<Entry> needs { sql.Db } fails { sql.Error, Error } {
+    let id: Option<str> = .None
+    let bound = false
+    if ad_table_exists(tx, "lifecycle_current_workers")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT attempt_id,project_id FROM lifecycle_current_workers
+             WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())}")?
+        if !rows.is_empty() {
+            bound = true
+            let aid = ad_text(rows, 0, 0)?
+            let project = ad_text(rows, 0, 1)?
+            if project != slice.project_id {
+                fail Error.StoreUnavailable
+            }
+            let worker_exists = false
+            if ad_table_exists(tx, "lifecycle_worker_attempts")? {
+                let workers = tx.query_as<AdRawRow>(sql"SELECT 1 FROM lifecycle_worker_attempts
+                     WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id=${sql.text(aid.clone())}")?
+                worker_exists = !workers.is_empty()
+            }
+            if !worker_exists {
+                fail Error.StoreUnavailable
+            }
+            id = .Some(aid)
+        }
+    }
+    if !bound {
+        id = ad_rust_reservation(tx, build_id.clone(), slice.clone())?
+    }
+    match id {
+        .Some(aid) => {
+            let .Some(entry) = ad_rust_entry(tx, build_id, slice, aid)? else {
+                fail Error.StoreUnavailable
+            }
+            .Some(entry)
+        },
+        .None => .None,
+    }
+}
+
+priv fn ad_rust_history_ids(
+    tx: sql.Tx,
+    build_id: str,
+    slice: SliceDecl,
+    cursor: str,
+    current: Option<str>,
+    fetch: u64,
+) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let has_slice = ad_table_exists(tx, "slice_attempts")?
+    let has_worker = ad_table_exists(tx, "lifecycle_worker_attempts")?
+    let current_val = host_blood.db.sql_opt_text(current.clone())
+    let rows = if has_slice && has_worker {
+        tx.query_as<AdRawRow>(sql"WITH ids AS (
+                SELECT attempt_id FROM slice_attempts
+                  WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id>${sql.text(cursor.clone())}
+                UNION
+                SELECT attempt_id FROM lifecycle_worker_attempts
+                  WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id>${sql.text(cursor.clone())}
+             )
+             SELECT attempt_id FROM ids WHERE attempt_id IS NOT ${current_val}
+             ORDER BY attempt_id LIMIT ${sql.int(fetch.to_i64())}")?
+    } else if has_slice {
+        tx.query_as<AdRawRow>(sql"SELECT attempt_id FROM slice_attempts
+             WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id>${sql.text(cursor.clone())}
+               AND attempt_id IS NOT ${current_val}
+             ORDER BY attempt_id LIMIT ${sql.int(fetch.to_i64())}")?
+    } else if has_worker {
+        tx.query_as<AdRawRow>(sql"SELECT attempt_id FROM lifecycle_worker_attempts
+             WHERE build_id=${sql.text(build_id.clone())} AND slice_id=${sql.text(slice.id.clone())} AND project_id=${sql.text(slice.project_id.clone())} AND attempt_id>${sql.text(cursor.clone())}
+               AND attempt_id IS NOT ${current_val}
+             ORDER BY attempt_id LIMIT ${sql.int(fetch.to_i64())}")?
+    } else {
+        return []
+    }
+    let ids: Vec<str> = []
+    for index in 0..rows.len() {
+        if ad_optional_text(rows, index, 0) is .Some(aid) {
+            ids.push(aid)
+        }
+    }
+    ids
+}
+
+priv fn ad_rust_selection(
+    tx: sql.Tx,
+    aid: str,
+) -> (Option<str>, Option<str>) needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "worker_control")? {
+        return (.None, .None)
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT CASE WHEN length(CAST(selection_json AS BLOB))<=65536
+                 THEN selection_json END
+         FROM worker_control WHERE attempt_id=${sql.text(aid.clone())}")?
+    if rows.is_empty() {
+        return (.None, .None)
+    }
+    let .Some(raw) = ad_optional_text(rows, 0, 0) else {
+        fail Error.StoreUnavailable
+    }
+    let parsed = try { ad_parse_selection(raw, false)? } catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    (.Some(parsed.agent_id), parsed.model)
+}
+
+priv fn ad_rust_latest_run(
+    tx: sql.Tx,
+    aid: str,
+) -> Option<Run> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "worker_runs")? {
+        return .None
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT generation,dispatch,error_code FROM worker_runs
+         WHERE attempt_id=${sql.text(aid.clone())} ORDER BY generation DESC LIMIT 1")?
+    if rows.is_empty() {
+        return .None
+    }
+    let raw_generation = ad_i64(rows, 0, 0)?
+    if raw_generation <= 0 {
+        fail Error.StoreUnavailable
+    }
+    let dispatch_raw = ad_text(rows, 0, 1)?
+    let dispatch = match dispatch_raw {
+        "not_dispatched" => Dispatch.NotDispatched,
+        "unknown" => Dispatch.Unknown,
+        "dispatched" => Dispatch.Dispatched,
+        _ => fail Error.StoreUnavailable,
+    }
+    let error_code: Option<str> = match ad_optional_text(rows, 0, 2) {
+        .Some(raw) => .Some(ad_code(raw)),
+        .None => .None,
+    }
+    .Some(Run {
+        generation: raw_generation.to_u64(),
+        dispatch: dispatch,
+        error_code: error_code,
+    })
+}
+
+priv struct PermCandidate {
+    pub generation: u64,
+    pub active: bool,
+    pub decision: Option<str>,
+}
+
+priv fn ad_perm_contains(candidates: Vec<PermCandidate>, item: PermCandidate) -> bool {
+    for candidate in candidates.view_of() {
+        if candidate.generation == item.generation
+            && candidate.active == item.active
+            && candidate.decision == item.decision {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ad_rust_permission(
+    tx: sql.Tx,
+    aid: str,
+) -> Option<Permission> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "worker_permissions")?
+        || !ad_table_exists(tx, "worker_runs")? {
+        return .None
+    }
+    let candidates: Vec<PermCandidate> = []
+    let rows = tx.query_as<AdRawRow>(sql"SELECT DISTINCT r.generation,p.decision
+         FROM worker_permissions p
+         JOIN worker_runs r ON r.attempt_id=p.attempt_id AND r.operation_id=p.operation_id
+         WHERE p.attempt_id=${sql.text(aid.clone())}")?
+    for index in 0..rows.len() {
+        let raw_generation = ad_i64(rows, index, 0)?
+        if raw_generation < 0 {
+            fail Error.StoreUnavailable
+        }
+        let item = PermCandidate {
+            generation: raw_generation.to_u64(),
+            active: false,
+            decision: ad_optional_text(rows, index, 1),
+        }
+        if !ad_perm_contains(candidates.clone(), item) {
+            candidates.push(item)
+        }
+    }
+    if ad_table_exists(tx, "worker_action_requests")? {
+        let actions = tx.query_as<AdRawRow>(sql"SELECT DISTINCT r.generation,p.disposition='open',p.decision
+             FROM worker_action_requests p
+             JOIN worker_runs r ON r.attempt_id=p.attempt_id AND r.operation_id=p.operation_id
+             WHERE p.attempt_id=${sql.text(aid.clone())} AND p.automatic=0")?
+        for index in 0..actions.len() {
+            let raw_generation = ad_i64(actions, index, 0)?
+            if raw_generation < 0 {
+                fail Error.StoreUnavailable
+            }
+            let raw_active = ad_i64(actions, index, 1)?
+            let item = PermCandidate {
+                generation: raw_generation.to_u64(),
+                active: raw_active != 0,
+                decision: ad_optional_text(actions, index, 2),
+            }
+            if !ad_perm_contains(candidates.clone(), item) {
+                candidates.push(item)
+            }
+        }
+    }
+    let best: Option<PermCandidate> = .None
+    for candidate in candidates.view_of() {
+        match best {
+            .None => best = .Some(candidate.clone()),
+            .Some(current) => {
+                let better = candidate.generation > current.generation
+                    || (candidate.generation == current.generation && candidate.active && !current.active)
+                if better {
+                    best = .Some(candidate.clone())
+                }
+            },
+        }
+    }
+    let .Some(top) = best else { return .None }
+    let same_rank: u64 = 0
+    for candidate in candidates.view_of() {
+        if candidate.generation == top.generation && candidate.active == top.active {
+            same_rank += 1
+        }
+    }
+    if same_rank > 1 {
+        return .None
+    }
+    let decision: Option<Decision> = match top.decision {
+        .Some(raw) => match raw {
+            "allow" => .Some(Decision.Allow),
+            "deny" => .Some(Decision.Deny),
+            _ => fail Error.StoreUnavailable,
+        },
+        .None => .None,
+    }
+    .Some(Permission { decision: decision })
+}
+
+priv fn ad_rust_conflict(
+    tx: sql.Tx,
+    build_id: str,
+    slice: SliceDecl,
+    aid: str,
+) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "wi_operations")? {
+        return false
+    }
+    let rows = if ad_table_exists(tx, "wi_retries")? {
+        tx.query_as<AdRawRow>(sql"SELECT q.state='conflict' AND r.previous IS NULL
+             FROM wi_operations q LEFT JOIN wi_retries r ON r.previous=q.operation_id
+             WHERE q.build_id=${sql.text(build_id.clone())} AND q.slice_id=${sql.text(slice.id.clone())} AND q.project_id=${sql.text(slice.project_id.clone())} AND q.attempt_id=${sql.text(aid.clone())}
+             ORDER BY q.seq DESC LIMIT 1")?
+    } else {
+        tx.query_as<AdRawRow>(sql"SELECT q.state='conflict'
+             FROM wi_operations q
+             WHERE q.build_id=${sql.text(build_id.clone())} AND q.slice_id=${sql.text(slice.id.clone())} AND q.project_id=${sql.text(slice.project_id.clone())} AND q.attempt_id=${sql.text(aid.clone())}
+             ORDER BY q.seq DESC LIMIT 1")?
+    }
+    if rows.is_empty() {
+        return false
+    }
+    match ad_optional_i64(rows, 0, 0) {
+        .Some(value) => value != 0,
+        .None => false,
+    }
+}
+
+priv fn ad_rust_pending(
+    tx: sql.Tx,
+    aid: str,
+) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    let live_actions = ad_table_exists(tx, "worker_live_actions")?
+    let legacy_ok = ad_table_exists(tx, "worker_control")?
+        && ad_table_exists(tx, "lifecycle_worker_attempts")?
+        && ad_table_exists(tx, "worker_permissions")?
+        && ad_table_exists(tx, "worker_runs")?
+    let pending = false
+    if live_actions {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT EXISTS(
+                SELECT 1 FROM worker_live_actions
+                WHERE attempt_id=${sql.text(aid.clone())} AND automatic=0 AND decision IS NULL
+             )")?
+        if !rows.is_empty() {
+            pending = match ad_optional_i64(rows, 0, 0) {
+                .Some(value) => value != 0,
+                .None => false,
+            }
+        }
+    }
+    if !pending && legacy_ok {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT EXISTS(
+                SELECT 1 FROM worker_control k
+                JOIN lifecycle_worker_attempts w USING(attempt_id)
+                JOIN worker_permissions p USING(attempt_id,permission_id)
+                JOIN worker_runs r USING(attempt_id,operation_id)
+                WHERE k.attempt_id=${sql.text(aid.clone())} AND w.state='waiting_permission'
+                  AND p.decision IS NULL AND p.applied_by IS NULL AND k.intent IS NULL
+                  AND r.generation=(SELECT max(generation) FROM worker_runs WHERE attempt_id=${sql.text(aid.clone())})
+             )")?
+        if !rows.is_empty() {
+            pending = match ad_optional_i64(rows, 0, 0) {
+                .Some(value) => value != 0,
+                .None => false,
+            }
+        }
+    }
+    pending
+}
+
+priv fn ad_rust_reason(
+    tx: sql.Tx,
+    build_id: str,
+    slice: SliceDecl,
+    entry: Entry,
+) -> Option<(Source, str)> needs { sql.Db } fails { sql.Error, Error } {
+    let summary = entry.summary.clone()
+    if summary.integrated || entry.retiring || summary.worker_state == .Some(WorkerState.Cancelled) {
+        return .None
+    }
+    if summary.worker_state == .Some(WorkerState.Completed) {
+        if ad_rust_conflict(tx, build_id, slice.clone(), summary.attempt_id.clone())? {
+            return .Some((Source.Integration, "integration_conflict"))
+        }
+        return .None
+    }
+    if (summary.worker_state == .Some(WorkerState.Running)
+            || summary.worker_state == .Some(WorkerState.WaitingPermission))
+        && ad_rust_pending(tx, summary.attempt_id.clone())? {
+        return .Some((Source.Permission, "permission_required"))
+    }
+    let worker: Option<str> = match summary.worker_state {
+        .Some(WorkerState.Failed) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }),
+        .Some(WorkerState.NeedsAttention) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }),
+        .Some(WorkerState.Interrupted) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "resume_required",
+        }),
+        .Some(WorkerState.Paused) => .Some("worker_paused"),
+        .Some(WorkerState.Running) => .None,
+        .Some(WorkerState.Starting) => .None,
+        .Some(WorkerState.Pausing) => .None,
+        .Some(WorkerState.WaitingPermission) => .None,
+        _ => .None,
+    }
+    if worker is .Some(code) {
+        return .Some((Source.Worker, code))
+    }
+    if summary.preparation_state == .Some(Preparation.NeedsAttention) {
+        let code = match entry.preparation_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }
+        return .Some((Source.Preparation, code))
+    }
+    .None
+}
+
+// --- Blood multi-Project attempt journal -----------------------------------
+
+priv fn ad_multi_state_from_slice(state: str) -> str {
+    match state {
+        "running" => "active",
+        "awaiting_integration" => "finished",
+        "integrated" => "finished",
+        "failed" => "failed",
+        "queued" => "interrupted",
+        _ => "interrupted",
+    }
+}
+
+priv fn ad_multi_entry(
+    tx: sql.Tx,
+    slice: MultiSlice,
+    aid: str,
+) -> Option<Entry> needs { sql.Db } fails { sql.Error, Error } {
+    if !canonical_uuid(aid.clone()) {
+        fail Error.StoreUnavailable
+    }
+    let has_attempts = ad_table_exists(tx, "blood_multi_attempts")?
+    let state: str = ""
+    if has_attempts {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT state FROM blood_multi_attempts
+             WHERE attempt_id=${sql.text(aid.clone())} AND build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())}")?
+        if rows.is_empty() {
+            return .None
+        }
+        state = ad_text(rows, 0, 0)?
+    } else {
+        if slice.attempt_id != .Some(aid.clone()) {
+            return .None
+        }
+        state = ad_multi_state_from_slice(slice.state.clone())
+    }
+    let current = slice.attempt_id == .Some(aid.clone())
+    let raw_error: Option<str> = if current { slice.error_code.clone() } else { .None }
+    let worker_state: WorkerState = .Running
+    if state == "active" {
+        worker_state = .Running
+    } else if state == "finished" {
+        worker_state = .Completed
+    } else if state == "failed" {
+        worker_state = .Failed
+    } else if state == "interrupted" {
+        match raw_error.clone() {
+            .Some(value) => {
+                if value == "user_cancelled" {
+                    worker_state = .Cancelled
+                } else if value == "user_paused" {
+                    worker_state = .Paused
+                } else {
+                    worker_state = .Interrupted
+                }
+            },
+            .None => worker_state = .Interrupted,
+        }
+    } else {
+        fail Error.StoreUnavailable
+    }
+    let receipt_match = false
+    if ad_table_exists(tx, "blood_multi_integrations")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT attempt_id FROM blood_multi_integrations
+             WHERE build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())}")?
+        if !rows.is_empty() {
+            receipt_match = ad_optional_text(rows, 0, 0) == .Some(aid.clone())
+        }
+    }
+    let integrated = receipt_match || (current && slice.state == "integrated")
+    if integrated && worker_state != .Completed {
+        fail Error.StoreUnavailable
+    }
+    let error_code: Option<str> = .None
+    if current && (state == "failed" || state == "interrupted") {
+        match raw_error {
+            .Some(value) => {
+                if value == "user_paused" {
+                    error_code = .None
+                } else if value == "user_cancelled" {
+                    error_code = .Some("user_cancelled")
+                } else {
+                    error_code = .Some(ad_code(value))
+                }
+            },
+            .None => error_code = .None,
+        }
+    }
+    let retiring = false
+    if ad_table_exists(tx, "blood_multi_worker_control")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT intent FROM blood_multi_worker_control WHERE attempt_id=${sql.text(aid.clone())}")?
+        if ad_optional_text(rows, 0, 0) is .Some(intent) {
+            if intent == "retry" || intent == "cancel" {
+                retiring = true
+            }
+        }
+    }
+    .Some(Entry {
+        summary: AttemptSummary {
+            attempt_id: aid.clone(),
+            preparation_state: .None,
+            worker_state: .Some(worker_state),
+            error_code: error_code.clone(),
+            integrated: integrated,
+        },
+        preparation_error: .None,
+        worker_error: error_code,
+        retiring: retiring,
+    })
+}
+
+priv fn ad_multi_current(
+    tx: sql.Tx,
+    slice: MultiSlice,
+) -> Option<Entry> needs { sql.Db } fails { sql.Error, Error } {
+    let .Some(aid) = slice.attempt_id.clone() else { return .None }
+    let .Some(entry) = ad_multi_entry(tx, slice, aid)? else {
+        fail Error.StoreUnavailable
+    }
+    .Some(entry)
+}
+
+priv fn ad_multi_pending(
+    tx: sql.Tx,
+    mission: str,
+    slice: MultiSlice,
+    aid: str,
+) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "blood_worker_permissions")? {
+        return false
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT generation,mode FROM blood_worker_permissions
+         WHERE mission_id=${sql.text(mission.clone())} AND build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())} AND attempt_id=${sql.text(aid.clone())}
+           AND status='pending'
+         ORDER BY sequence DESC LIMIT 64")?
+    for index in 0..rows.len() {
+        let raw_generation = ad_i64(rows, index, 0)?
+        if raw_generation < 0 {
+            fail Error.StoreUnavailable
+        }
+        let mode = ad_text(rows, index, 1)?
+        if ad_multi_live_permission(
+            tx,
+            mission,
+            slice,
+            aid,
+            raw_generation.to_u64(),
+            mode,
+        )? {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ad_multi_live_permission(
+    tx: sql.Tx,
+    mission: str,
+    slice: MultiSlice,
+    aid: str,
+    generation: u64,
+    mode: str,
+) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    if slice.state != "running" || slice.attempt_id != .Some(aid.clone()) {
+        return false
+    }
+    if ad_table_exists(tx, "blood_multi_worker_control")? {
+        let controls = tx.query_as<AdRawRow>(sql"SELECT build_id,slice_id,mission_id,intent,generation
+             FROM blood_multi_worker_control WHERE attempt_id=${sql.text(aid.clone())}")?
+        if controls.is_empty() {
+            if generation != 0 {
+                return false
+            }
+        } else {
+            let cbuild = ad_text(controls, 0, 0)?
+            let cslice = ad_text(controls, 0, 1)?
+            let cmission = ad_text(controls, 0, 2)?
+            let raw_generation = ad_i64(controls, 0, 4)?
+            if raw_generation < 0
+                || cbuild != slice.build_id
+                || cslice != slice.slice_id
+                || cmission != mission
+                || raw_generation.to_u64() != generation {
+                return false
+            }
+            if ad_optional_text(controls, 0, 3) is .Some(_) {
+                return false
+            }
+        }
+    } else if generation != 0 {
+        return false
+    }
+    let effective = "full_access"
+    let canonical = try {
+        ad_effective_mode_canonical(tx, mission.clone())?
+    } catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    if canonical is .Some(saved) {
+        effective = host_blood.missions.approval.permission_mode_label(saved)
+    } else if ad_table_exists(tx, "blood_multi_permission_modes")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT mode FROM blood_multi_permission_modes
+             WHERE mission_id=${sql.text(mission)} ORDER BY sequence DESC LIMIT 1")?
+        if !rows.is_empty() {
+            effective = ad_text(rows, 0, 0)?
+        }
+    }
+    effective == mode
+}
+
+priv fn ad_multi_reason(
+    tx: sql.Tx,
+    mission: str,
+    slice: MultiSlice,
+    entry: Entry,
+) -> Option<(Source, str)> needs { sql.Db } fails { sql.Error, Error } {
+    let summary = entry.summary.clone()
+    if summary.integrated || entry.retiring || summary.worker_state == .Some(WorkerState.Cancelled) {
+        return .None
+    }
+    if summary.worker_state == .Some(WorkerState.Completed) {
+        if slice.state == "awaiting_integration" {
+            if slice.error_code is .Some(raw) {
+                return .Some((Source.Integration, ad_integration_code(raw)))
+            }
+        }
+        return .None
+    }
+    if (summary.worker_state == .Some(WorkerState.Running)
+            || summary.worker_state == .Some(WorkerState.WaitingPermission))
+        && ad_multi_pending(
+            tx,
+            mission,
+            slice.clone(),
+            summary.attempt_id.clone(),
+        )? {
+        return .Some((Source.Permission, "permission_required"))
+    }
+    let worker: Option<str> = match summary.worker_state {
+        .Some(WorkerState.Failed) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }),
+        .Some(WorkerState.NeedsAttention) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }),
+        .Some(WorkerState.Interrupted) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "resume_required",
+        }),
+        .Some(WorkerState.Paused) => .Some("worker_paused"),
+        .Some(WorkerState.Running) => .None,
+        .Some(WorkerState.Starting) => .None,
+        .Some(WorkerState.Pausing) => .None,
+        .Some(WorkerState.WaitingPermission) => .None,
+        _ => .None,
+    }
+    if worker is .Some(code) {
+        return .Some((Source.Worker, code))
+    }
+    .None
+}
+
+priv fn ad_multi_selection(
+    tx: sql.Tx,
+    build_id: str,
+) -> (Option<str>, Option<str>) needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "blood_build_agent_selections")? {
+        return (.None, .None)
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT worker_selection FROM blood_build_agent_selections WHERE build_id=${sql.text(build_id.clone())}")?
+    if rows.is_empty() {
+        return (.None, .None)
+    }
+    let raw = ad_text(rows, 0, 0)?
+    let parsed = try { ad_parse_selection(raw, true)? } catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    (.Some(parsed.agent_id), parsed.model)
+}
+
+priv fn ad_multi_latest_permission(
+    tx: sql.Tx,
+    mission: str,
+    slice: MultiSlice,
+    aid: str,
+) -> Option<Permission> needs { sql.Db } fails { sql.Error, Error } {
+    if !ad_table_exists(tx, "blood_worker_permissions")? {
+        return .None
+    }
+    let rows = tx.query_as<AdRawRow>(sql"SELECT status FROM blood_worker_permissions
+         WHERE mission_id=${sql.text(mission.clone())} AND build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())} AND attempt_id=${sql.text(aid.clone())}
+         ORDER BY sequence DESC LIMIT 1")?
+    if rows.is_empty() {
+        return .None
+    }
+    let status = ad_text(rows, 0, 0)?
+    let decision: Option<Decision> = if status == "pending" {
+        .None
+    } else if status == "allowed" || status == "consumed" {
+        .Some(Decision.Allow)
+    } else if status == "denied" {
+        .Some(Decision.Deny)
+    } else {
+        fail Error.StoreUnavailable
+    }
+    .Some(Permission { decision: decision })
+}
+
+priv fn ad_multi_history_ids(
+    tx: sql.Tx,
+    slice: MultiSlice,
+    cursor: str,
+    current: Option<str>,
+    fetch: u64,
+) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if !ad_table_exists(tx, "blood_multi_attempts")? {
+        return []
+    }
+    let current_val = host_blood.db.sql_opt_text(current.clone())
+    let rows = tx.query_as<AdRawRow>(sql"SELECT attempt_id FROM blood_multi_attempts
+         WHERE build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())} AND attempt_id>${sql.text(cursor.clone())}
+           AND attempt_id IS NOT ${current_val}
+         ORDER BY attempt_id LIMIT ${sql.int(fetch.to_i64())}")?
+    let ids: Vec<str> = []
+    for index in 0..rows.len() {
+        if ad_optional_text(rows, index, 0) is .Some(aid) {
+            ids.push(aid)
+        }
+    }
+    ids
+}
+
+// --- Blood single-Project delivery journal ---------------------------------
+
+priv fn ad_single_entry(
+    tx: sql.Tx,
+    slice: SingleSlice,
+    aid: str,
+) -> Option<Entry> needs { sql.Db } fails { sql.Error, Error } {
+    if !canonical_uuid(aid.clone()) {
+        fail Error.StoreUnavailable
+    }
+    let has_attempts = ad_table_exists(tx, "work_slice_attempts")?
+    let state: str = ""
+    if has_attempts {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT state FROM work_slice_attempts
+             WHERE attempt_id=${sql.text(aid.clone())} AND build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())}")?
+        if rows.is_empty() {
+            return .None
+        }
+        state = ad_text(rows, 0, 0)?
+    } else {
+        if slice.attempt_id != .Some(aid.clone()) {
+            return .None
+        }
+        state = ad_multi_state_from_slice(slice.state.clone())
+    }
+    let current = slice.attempt_id == .Some(aid.clone())
+    let raw_error: Option<str> = if current { slice.error_code.clone() } else { .None }
+    let worker_state: WorkerState = .Running
+    if state == "active" {
+        worker_state = .Running
+    } else if state == "finished" {
+        worker_state = .Completed
+    } else if state == "failed" {
+        worker_state = .Failed
+    } else if state == "interrupted" {
+        match raw_error.clone() {
+            .Some(value) => {
+                if value == "user_cancelled" {
+                    worker_state = .Cancelled
+                } else if value == "user_paused" {
+                    worker_state = .Paused
+                } else {
+                    worker_state = .Interrupted
+                }
+            },
+            .None => worker_state = .Interrupted,
+        }
+    } else {
+        fail Error.StoreUnavailable
+    }
+    let integrated = false
+    if ad_table_exists(tx, "blood_delivery_results")? {
+        let rows = tx.query_as<AdRawRow>(sql"SELECT attempt_id,mission_commit FROM blood_delivery_results WHERE build_id=${sql.text(slice.build_id.clone())}")?
+        if !rows.is_empty() {
+            let result_attempt = ad_optional_text(rows, 0, 0)
+            let commit = ad_optional_text(rows, 0, 1)
+            if result_attempt == .Some(aid.clone()) && commit is .Some(_) {
+                integrated = true
+            }
+        }
+    }
+    if integrated && worker_state != .Completed {
+        fail Error.StoreUnavailable
+    }
+    let error_code: Option<str> = .None
+    if current && (state == "failed" || state == "interrupted") {
+        match raw_error {
+            .Some(value) => {
+                if value == "user_paused" {
+                    error_code = .None
+                } else if value == "user_cancelled" {
+                    error_code = .Some("user_cancelled")
+                } else {
+                    error_code = .Some(ad_code(value))
+                }
+            },
+            .None => error_code = .None,
+        }
+    }
+    .Some(Entry {
+        summary: AttemptSummary {
+            attempt_id: aid.clone(),
+            preparation_state: .None,
+            worker_state: .Some(worker_state),
+            error_code: error_code.clone(),
+            integrated: integrated,
+        },
+        preparation_error: .None,
+        worker_error: error_code,
+        retiring: false,
+    })
+}
+
+priv fn ad_single_current(
+    tx: sql.Tx,
+    slice: SingleSlice,
+) -> Option<Entry> needs { sql.Db } fails { sql.Error, Error } {
+    let .Some(aid) = slice.attempt_id.clone() else { return .None }
+    let .Some(entry) = ad_single_entry(tx, slice, aid)? else {
+        fail Error.StoreUnavailable
+    }
+    .Some(entry)
+}
+
+priv fn ad_single_reason(
+    tx: sql.Tx,
+    slice: SingleSlice,
+    entry: Entry,
+) -> Option<(Source, str)> needs { sql.Db } fails { sql.Error, Error } {
+    let summary = entry.summary.clone()
+    if summary.integrated || entry.retiring || summary.worker_state == .Some(WorkerState.Cancelled) {
+        return .None
+    }
+    if summary.worker_state == .Some(WorkerState.Completed) {
+        if ad_table_exists(tx, "blood_delivery_results")? {
+            let rows = tx.query_as<AdRawRow>(sql"SELECT attempt_id,phase,result FROM blood_delivery_results WHERE build_id=${sql.text(slice.build_id.clone())}")?
+            if !rows.is_empty() {
+                let result_attempt = ad_optional_text(rows, 0, 0)
+                let phase = ad_optional_text(rows, 0, 1)
+                if result_attempt == .Some(summary.attempt_id.clone())
+                    && phase == .Some("integration_blocked") {
+                    let code = ad_single_blocked_code(ad_optional_text(rows, 0, 2))?
+                    return .Some((Source.Integration, ad_integration_code(code)))
+                }
+            }
+        }
+        return .None
+    }
+    let worker: Option<str> = match summary.worker_state {
+        .Some(WorkerState.Failed) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }),
+        .Some(WorkerState.NeedsAttention) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "needs_attention",
+        }),
+        .Some(WorkerState.Interrupted) => .Some(match entry.worker_error {
+            .Some(value) => value.clone(),
+            .None => "resume_required",
+        }),
+        .Some(WorkerState.Paused) => .Some("worker_paused"),
+        .Some(WorkerState.Running) => .None,
+        .Some(WorkerState.Starting) => .None,
+        .Some(WorkerState.Pausing) => .None,
+        .Some(WorkerState.WaitingPermission) => .None,
+        _ => .None,
+    }
+    if worker is .Some(code) {
+        return .Some((Source.Worker, code))
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct SingleBlocked {
+    pub code: str = "stale_state",
+}
+
+priv fn ad_single_blocked_code(raw: Option<str>) -> Option<str> {
+    let .Some(text) = raw else { return .Some("stale_state") }
+    let parsed = std.json.decode<SingleBlocked>(text) ?? return .Some("stale_state")
+    .Some(parsed.code)
+}
+
+priv fn ad_single_history_ids(
+    tx: sql.Tx,
+    slice: SingleSlice,
+    cursor: str,
+    current: Option<str>,
+    fetch: u64,
+) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if !ad_table_exists(tx, "work_slice_attempts")? {
+        return []
+    }
+    let current_val = host_blood.db.sql_opt_text(current.clone())
+    let rows = tx.query_as<AdRawRow>(sql"SELECT attempt_id FROM work_slice_attempts
+         WHERE build_id=${sql.text(slice.build_id.clone())} AND slice_id=${sql.text(slice.slice_id.clone())} AND attempt_id>${sql.text(cursor.clone())}
+           AND attempt_id IS NOT ${current_val}
+         ORDER BY attempt_id LIMIT ${sql.int(fetch.to_i64())}")?
+    let ids: Vec<str> = []
+    for index in 0..rows.len() {
+        if ad_optional_text(rows, index, 0) is .Some(aid) {
+            ids.push(aid)
+        }
+    }
+    ids
+}
+
+// --- Route operations -------------------------------------------------------
+
+priv fn ad_blockers(path: str, mission: str) -> MissionBlockers needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { sql.Error, Error } {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => fail Error.StoreUnavailable }
+    if !exists { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> MissionBlockers {
+        if !ad_mission_exists(tx, mission.clone())? {
+            fail Error.MissingMission
+        }
+        let .Some(resolved) = ad_resolve_build(tx, mission.clone())? else {
+            return MissionBlockers {
+                mission_id: mission.clone(),
+                build_id: .None,
+                blockers: [],
+            }
+        }
+        let blockers: Vec<Blocker> = []
+        if resolved.layout == .Multi {
+            let slices = ad_multi_slices(tx, resolved.build_id.clone())?
+            for slice in slices.view_of() {
+                let .Some(entry) = ad_multi_current(tx, slice.clone())? else {
+                    continue
+                }
+                let .Some(reason) = ad_multi_reason(
+                    tx,
+                    mission.clone(),
+                    slice.clone(),
+                    entry.clone(),
+                )? else {
+                    continue
+                }
+                blockers.push(Blocker {
+                    slice_id: slice.slice_id.clone(),
+                    title: slice.title.clone(),
+                    attempt_id: .Some(entry.summary.attempt_id.clone()),
+                    source: reason.0,
+                    code: reason.1,
+                })
+            }
+        } else if resolved.layout == .Rust {
+            let declarations = ad_rust_decls(tx, resolved.build_id.clone())?
+            for declaration in declarations.view_of() {
+                if !canonical_uuid(declaration.project_id) {
+                    fail Error.StoreUnavailable
+                }
+                let .Some(entry) = ad_rust_current(
+                    tx,
+                    resolved.build_id,
+                    declaration,
+                )? else {
+                    continue
+                }
+                let .Some(reason) = ad_rust_reason(
+                    tx,
+                    resolved.build_id,
+                    declaration,
+                    entry,
+                )? else {
+                    continue
+                }
+                blockers.push(Blocker {
+                    slice_id: declaration.id.clone(),
+                    title: declaration.title.clone(),
+                    attempt_id: .Some(entry.summary.attempt_id.clone()),
+                    source: reason.0,
+                    code: reason.1,
+                })
+            }
+        } else {
+            let slices = ad_single_slices(tx, resolved.build_id.clone())?
+            for slice in slices.view_of() {
+                let .Some(entry) = ad_single_current(tx, slice.clone())? else {
+                    continue
+                }
+                let .Some(reason) = ad_single_reason(
+                    tx,
+                    slice.clone(),
+                    entry.clone(),
+                )? else {
+                    continue
+                }
+                blockers.push(Blocker {
+                    slice_id: slice.slice_id.clone(),
+                    title: slice.title.clone(),
+                    attempt_id: .Some(entry.summary.attempt_id.clone()),
+                    source: reason.0,
+                    code: reason.1,
+                })
+            }
+        }
+        MissionBlockers {
+            mission_id: mission.clone(),
+            build_id: .Some(resolved.build_id.clone()),
+            blockers: blockers,
+        }
+        })?
+    }
+}
+
+priv fn ad_history(
+    path: str,
+    mission: str,
+    slice_id: str,
+    cursor: Option<str>,
+    limit: u64,
+) -> SliceAttempts needs { std.sys.Fs, std.sys.Clock } fails {
+    sql.Error, Error,
+} {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => fail Error.StoreUnavailable }
+    if !exists { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> SliceAttempts {
+        if !ad_mission_exists(tx, mission.clone())? {
+            fail Error.MissingMission
+        }
+        let .Some(resolved) = ad_resolve_build(tx, mission.clone())? else {
+            fail Error.MissingSlice
+        }
+        if resolved.layout == .Multi {
+            let slices = ad_multi_slices(tx, resolved.build_id.clone())?
+            let .Some(slice) = ad_multi_find(slices, slice_id.clone()) else {
+                fail Error.MissingSlice
+            }
+            let current = ad_multi_current(tx, slice.clone())?
+            if cursor is .Some(id) {
+                if ad_multi_entry(tx, slice.clone(), id.clone())? is .None {
+                    fail Error.InvalidRequest
+                }
+            }
+            let current_id: Option<str> = match current {
+                .Some(entry) => .Some(entry.summary.attempt_id.clone()),
+                .None => .None,
+            }
+            let ids = ad_multi_history_ids(
+                tx,
+                slice.clone(),
+                cursor ?? "",
+                current_id,
+                limit + 1,
+            )?
+            let previous: Vec<AttemptSummary> = []
+            let take = if limit < ids.len() { limit } else { ids.len() }
+            for index in 0..take {
+                let .Some(aid) = ids.get_cloned(index) else { fail Error.StoreUnavailable }
+                let .Some(entry) = ad_multi_entry(tx, slice, aid)? else {
+                    fail Error.StoreUnavailable
+                }
+                previous.push(entry.summary)
+            }
+            let next_cursor: Option<str> = if ids.len() > limit {
+                if previous.is_empty() {
+                    fail Error.StoreUnavailable
+                }
+                let .Some(last) = previous.get_view(previous.len() - 1) else {
+                    fail Error.StoreUnavailable
+                }
+                .Some(last.attempt_id.clone())
+            } else {
+                .None
+            }
+            let current_summary: Option<AttemptSummary> = match current {
+                .Some(entry) => .Some(entry.summary),
+                .None => .None,
+            }
+            return SliceAttempts {
+                mission_id: mission.clone(),
+                build_id: resolved.build_id.clone(),
+                slice_id: slice_id.clone(),
+                current: current_summary,
+                previous: previous,
+                next_cursor: next_cursor,
+            }
+        }
+        if resolved.layout == .Rust {
+            let declarations = ad_rust_decls(tx, resolved.build_id.clone())?
+            let .Some(declaration) = ad_declared(declarations.clone(), slice_id.clone()) else {
+                fail Error.MissingSlice
+            }
+            let current = ad_rust_current(
+                tx,
+                resolved.build_id.clone(),
+                declaration.clone(),
+            )?
+            if cursor is .Some(id) {
+                if ad_rust_entry(
+                    tx,
+                    resolved.build_id.clone(),
+                    declaration.clone(),
+                    id.clone(),
+                )? is .None {
+                    fail Error.InvalidRequest
+                }
+            }
+            let current_id: Option<str> = match current {
+                .Some(entry) => .Some(entry.summary.attempt_id.clone()),
+                .None => .None,
+            }
+            let ids = ad_rust_history_ids(
+                tx,
+                resolved.build_id.clone(),
+                declaration.clone(),
+                cursor ?? "",
+                current_id,
+                limit + 1,
+            )?
+            let previous: Vec<AttemptSummary> = []
+            let take = if limit < ids.len() { limit } else { ids.len() }
+            for index in 0..take {
+                let .Some(aid) = ids.get_cloned(index) else { fail Error.StoreUnavailable }
+                let .Some(entry) = ad_rust_entry(
+                    tx,
+                    resolved.build_id,
+                    declaration,
+                    aid,
+                )? else {
+                    fail Error.StoreUnavailable
+                }
+                previous.push(entry.summary)
+            }
+            let next_cursor: Option<str> = if ids.len() > limit {
+                if previous.is_empty() {
+                    fail Error.StoreUnavailable
+                }
+                let .Some(last) = previous.get_view(previous.len() - 1) else {
+                    fail Error.StoreUnavailable
+                }
+                .Some(last.attempt_id.clone())
+            } else {
+                .None
+            }
+            let current_summary: Option<AttemptSummary> = match current {
+                .Some(entry) => .Some(entry.summary),
+                .None => .None,
+            }
+            return SliceAttempts {
+                mission_id: mission.clone(),
+                build_id: resolved.build_id.clone(),
+                slice_id: slice_id.clone(),
+                current: current_summary,
+                previous: previous,
+                next_cursor: next_cursor,
+            }
+        }
+        let slices = ad_single_slices(tx, resolved.build_id.clone())?
+        let .Some(slice) = ad_single_find(slices, slice_id.clone()) else {
+            fail Error.MissingSlice
+        }
+        let current = ad_single_current(tx, slice.clone())?
+        if cursor is .Some(id) {
+            if ad_single_entry(tx, slice.clone(), id.clone())? is .None {
+                fail Error.InvalidRequest
+            }
+        }
+        let current_id: Option<str> = match current {
+            .Some(entry) => .Some(entry.summary.attempt_id.clone()),
+            .None => .None,
+        }
+        let ids = ad_single_history_ids(
+            tx,
+            slice.clone(),
+            cursor ?? "",
+            current_id,
+            limit + 1,
+        )?
+        let previous: Vec<AttemptSummary> = []
+        let take = if limit < ids.len() { limit } else { ids.len() }
+        for index in 0..take {
+            let .Some(aid) = ids.get_cloned(index) else { fail Error.StoreUnavailable }
+            let .Some(entry) = ad_single_entry(tx, slice, aid)? else {
+                fail Error.StoreUnavailable
+            }
+            previous.push(entry.summary)
+        }
+        let next_cursor: Option<str> = if ids.len() > limit {
+            if previous.is_empty() {
+                fail Error.StoreUnavailable
+            }
+            let .Some(last) = previous.get_view(previous.len() - 1) else {
+                fail Error.StoreUnavailable
+            }
+            .Some(last.attempt_id.clone())
+        } else {
+            .None
+        }
+        let current_summary: Option<AttemptSummary> = match current {
+            .Some(entry) => .Some(entry.summary),
+            .None => .None,
+        }
+        SliceAttempts {
+            mission_id: mission.clone(),
+            build_id: resolved.build_id.clone(),
+            slice_id: slice_id.clone(),
+            current: current_summary,
+            previous: previous,
+            next_cursor: next_cursor,
+        }
+        })?
+    }
+}
+
+priv fn ad_detail(
+    path: str,
+    mission: str,
+    slice_id: str,
+    attempt_id: str,
+) -> AttemptDetail needs { std.sys.Fs, std.sys.Clock } fails {
+    sql.Error, Error,
+} {
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => fail Error.StoreUnavailable }
+    if !exists { fail Error.StoreUnavailable }
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.tx(|mut tx: sql.Tx| -> AttemptDetail {
+        if !ad_mission_exists(tx, mission.clone())? {
+            fail Error.MissingMission
+        }
+        let .Some(resolved) = ad_resolve_build(tx, mission.clone())? else {
+            fail Error.MissingSlice
+        }
+        if resolved.layout == .Multi {
+            let slices = ad_multi_slices(tx, resolved.build_id.clone())?
+            let .Some(slice) = ad_multi_find(slices, slice_id.clone()) else {
+                fail Error.MissingSlice
+            }
+            let .Some(entry) = ad_multi_entry(tx, slice.clone(), attempt_id.clone())? else {
+                fail Error.MissingAttempt
+            }
+            let summary = entry.summary.clone()
+            let (agent_id, model, latest_permission): (
+                Option<str>,
+                Option<str>,
+                Option<Permission>,
+            ) = if summary.worker_state is .Some(_) {
+                let selection = ad_multi_selection(tx, resolved.build_id.clone())?
+                let latest = ad_multi_latest_permission(
+                    tx,
+                    mission.clone(),
+                    slice.clone(),
+                    attempt_id.clone(),
+                )?
+                (selection.0, selection.1, latest)
+            } else {
+                (.None, .None, .None)
+            }
+            return AttemptDetail {
+                mission_id: mission.clone(),
+                build_id: resolved.build_id.clone(),
+                slice_id: slice_id.clone(),
+                attempt: summary,
+                agent_id: agent_id,
+                model: model,
+                latest_run: .None,
+                latest_permission: latest_permission,
+            }
+        }
+        if resolved.layout == .Rust {
+            let declarations = ad_rust_decls(tx, resolved.build_id.clone())?
+            let .Some(declaration) = ad_declared(declarations.clone(), slice_id.clone()) else {
+                fail Error.MissingSlice
+            }
+            let .Some(entry) = ad_rust_entry(
+                tx,
+                resolved.build_id.clone(),
+                declaration.clone(),
+                attempt_id.clone(),
+            )? else {
+                fail Error.MissingAttempt
+            }
+            let summary = entry.summary.clone()
+            let (agent_id, model, latest_run, latest_permission): (
+                Option<str>,
+                Option<str>,
+                Option<Run>,
+                Option<Permission>,
+            ) = if summary.worker_state is .Some(_) {
+                let selection = ad_rust_selection(tx, attempt_id.clone())?
+                let run = ad_rust_latest_run(tx, attempt_id.clone())?
+                let permission = ad_rust_permission(tx, attempt_id.clone())?
+                (selection.0, selection.1, run, permission)
+            } else {
+                (.None, .None, .None, .None)
+            }
+            return AttemptDetail {
+                mission_id: mission.clone(),
+                build_id: resolved.build_id.clone(),
+                slice_id: slice_id.clone(),
+                attempt: summary,
+                agent_id: agent_id,
+                model: model,
+                latest_run: latest_run,
+                latest_permission: latest_permission,
+            }
+        }
+        let slices = ad_single_slices(tx, resolved.build_id.clone())?
+        let .Some(slice) = ad_single_find(slices, slice_id.clone()) else {
+            fail Error.MissingSlice
+        }
+        let .Some(entry) = ad_single_entry(tx, slice.clone(), attempt_id.clone())? else {
+            fail Error.MissingAttempt
+        }
+        let summary = entry.summary.clone()
+        AttemptDetail {
+            mission_id: mission.clone(),
+            build_id: resolved.build_id.clone(),
+            slice_id: slice_id.clone(),
+            attempt: summary,
+            agent_id: .None,
+            model: .None,
+            latest_run: .None,
+            latest_permission: .None,
+        }
+        })?
+    }
+}

@@ -1,0 +1,1057 @@
+namespace host_blood.missions.workers
+
+priv fn ck_checkpoint_mode_allowed(mode: u32) -> bool {
+    mode == 0u32 || mode == 33188u32 || mode == 33261u32
+}
+
+/// The two mode fields in a raw Git diff may describe a missing file, a
+/// regular file, or an executable. A changed symlink or Git link needs review.
+pub fn checkpoint_raw_mode_allowed(raw: str) -> bool {
+    if raw.len() != 6 { return false }
+    let mode = 0u32
+    for digit in raw.chars() {
+        if digit < 48u32 || digit > 55u32 { return false }
+        mode = mode * 8u32 + digit - 48u32
+    }
+    ck_checkpoint_mode_allowed(mode)
+}
+
+/// Whether a repository-relative path from a raw Git diff stays inside the
+/// worktree and cannot address Git's administrative directory.
+pub fn checkpoint_path_allowed(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096u64 { return false }
+    if path.starts_with("/") || path.ends_with("/") || path.contains("//") { return false }
+    for ch in path.chars() {
+        if ch <= 31u32 || (ch >= 127u32 && ch <= 159u32) { return false }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == ".git" { return false }
+    }
+    true
+}
+
+/// Validate the complete NUL-separated change set of one guarded `git diff
+/// --cached --raw -z --no-renames` against the frozen parent.
+pub fn checkpoint_raw_diff_allowed(raw: str) -> bool {
+    let fields = ck_split_nul_keep(raw)
+    let index: u64 = 0
+    let entries: u64 = 0
+    loop (round: u64 = 0) {
+        if round > 1024u64 { return false }
+        if index >= fields.len() { return false }
+        let meta = fields[index].clone()
+        index += 1u64
+        if meta.is_empty() {
+            return index == fields.len()
+        }
+        entries += 1u64
+        if entries > 1024u64 { return false }
+        if !meta.starts_with(":") { return false }
+        let head = meta[1..meta.len()].clone()
+        let parts = head.split(" ")
+        if parts.len() < 2u64 { return false }
+        if !checkpoint_raw_mode_allowed(parts[0].clone()) { return false }
+        if !checkpoint_raw_mode_allowed(parts[1].clone()) { return false }
+        if index >= fields.len() { return false }
+        let path = fields[index].clone()
+        index += 1u64
+        if !checkpoint_path_allowed(path) { return false }
+        continue(round + 1u64)
+    }
+    false
+}
+
+priv fn ck_split_nul_keep(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == 0 {
+            fields.push(text[start..index].clone())
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    fields.push(text[start..text.len()].clone())
+    fields
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guarded Git plumbing
+// ---------------------------------------------------------------------------------------------
+
+/// The total time one checkpoint may spend in Git processes.
+priv const ck_GIT_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// The most bytes one Git query or raw change listing may print.
+priv const ck_GIT_LIMIT: u64 = 131072u64
+
+/// The fixed identity and time the checkpoint commit records, matching the
+/// Rust Host's guarded indexed Git helper so a replay produces the same object.
+priv const ck_COMMIT_NAME: str = "Sakti"
+priv const ck_COMMIT_EMAIL: str = "sakti@localhost"
+priv const ck_COMMIT_DATE: str = "@1000000000 +0000"
+priv const ck_CHECKPOINT_MESSAGE: str = "Checkpoint assigned Worker slice"
+
+priv struct ck_GitTool {
+    pub program: str,
+    pub dir: str,
+    pub started: u64,
+}
+
+priv struct ck_GitAnswer {
+    pub ok: bool,
+    pub out: Vec<u8>,
+}
+
+/// Resolve Git the way the Host does: the first regular `git` file on an
+/// absolute `PATH` directory. Relative entries are skipped.
+priv fn ck_git_tool() -> Option<ck_GitTool> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    for index in 0..dirs.len() {
+        let dir = dirs[index]
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, "git")
+        let program = std.path.resolve(candidate) ?? continue
+        let stat = match try std.sys.Fs.lstat(program) {
+            .Ok(stat) => stat,
+            .Err(_) => continue,
+        }
+        if stat.kind is .File {
+            let parent = std.path.resolve(dir) ?? continue
+            return .Some(ck_GitTool {
+                program: program,
+                dir: parent,
+                started: std.sys.Clock.now(),
+            })
+        }
+    }
+    .None
+}
+
+/// Global ck_guards for every checkpoint Git call. Project configuration cannot
+/// install hooks, filters, lazy fetches, a pager, or automatic maintenance.
+priv fn ck_guards(mut cmd: std.sys.Command) {
+    host_blood.util.git_guard_probe(mut cmd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.untrackedCache=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.splitIndex=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgSign=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+priv fn ck_guarded_env(git: ck_GitTool) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=${git.dir}")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+priv fn ck_commit_env(git: ck_GitTool) -> Vec<str> {
+    let env = ck_guarded_env(git)
+    env.push("GIT_AUTHOR_NAME=${ck_COMMIT_NAME}")
+    env.push("GIT_AUTHOR_EMAIL=${ck_COMMIT_EMAIL}")
+    env.push("GIT_AUTHOR_DATE=${ck_COMMIT_DATE}")
+    env.push("GIT_COMMITTER_NAME=${ck_COMMIT_NAME}")
+    env.push("GIT_COMMITTER_EMAIL=${ck_COMMIT_EMAIL}")
+    env.push("GIT_COMMITTER_DATE=${ck_COMMIT_DATE}")
+    env
+}
+
+/// Run one guarded Git call in `where`, optionally with a private index and
+/// replaced environment, bounded in time and output.
+priv fn ck_spawn_git(
+    git: ck_GitTool,
+    where: str,
+    args: [str],
+    move env: Vec<str>,
+    index: Option<str>,
+) -> Option<ck_GitAnswer> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= ck_GIT_TIMEOUT_NS { return .None }
+    match index {
+        .Some(path) => env.push("GIT_INDEX_FILE=${path}"),
+        .None => (),
+    }
+    let cmd = std.sys.command(git.program)
+    ck_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, ck_GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, ck_GIT_LIMIT) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(ck_GitAnswer { ok: ok, out: out.stdout.clone() })
+}
+
+priv fn ck_run_git(git: ck_GitTool, where: str, args: [str], index: Option<str>) -> Option<ck_GitAnswer> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    ck_spawn_git(git, where, args, ck_guarded_env(git), index)
+}
+
+priv fn ck_git_text(git: ck_GitTool, where: str, args: [str], index: Option<str>) -> Option<str> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let .Some(answer) = ck_run_git(git, where, args, index) else { return .None }
+    if !answer.ok { return .None }
+    match try std.text.from_utf8(answer.out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Durable authority and checked-out identity
+// ---------------------------------------------------------------------------------------------
+
+priv struct ck_Authority {
+    pub base: str,
+}
+
+priv fn ck_valid_run(run: CoordinationRun) -> bool {
+    !run.mission_id.is_empty() && run.mission_id.len() <= 128u64
+        && !run.build_id.is_empty() && run.build_id.len() <= 128u64
+        && !run.slice_id.is_empty() && run.slice_id.len() <= 128u64
+        && !run.project_id.is_empty() && run.project_id.len() <= 128u64
+        && !run.attempt_id.is_empty() && run.attempt_id.len() <= 128u64
+        && run.generation <= std.i64.MAX.to_u64()
+}
+
+@derive(sql.Row)
+priv struct CkLiveRow {
+    pub base_commit: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct CkControlRow {
+    pub build_id: Option<str>,
+    pub slice_id: Option<str>,
+    pub mission_id: Option<str>,
+    pub intent: Option<str>,
+    pub generation: Option<i64>,
+}
+
+@derive(sql.Row)
+priv struct CkTakeoverRow {
+    pub base_commit: Option<str>,
+}
+
+priv fn ck_table_exists(name: str) -> bool needs { sql.Db } {
+    let count = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+            [sql.text(name)],
+        )?
+    } catch {
+        _ => return false,
+    }
+    count > 0i64
+}
+
+/// Read the exact live Worker claim. The canonical tables are the authority:
+/// the Build must still name this Mission, the Slice must still be running
+/// with this attempt and Project, the attempt must be active, and the control
+/// row (when present) must carry this generation with no pending intent.
+priv fn ck_live_authority(db_path: str, run: CoordinationRun) -> Result<ck_Authority, CheckpointError> needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    if !ck_valid_run(run.clone()) { return .Err(.StaleAttempt) }
+    if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Failed) }
+    let opened = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            let found = sql.query_opt<CkLiveRow>(
+                "SELECT s.base_commit AS base_commit FROM blood_multi_builds b
+                 JOIN blood_multi_slices s ON s.build_id=b.build_id
+                 JOIN blood_multi_attempts a ON a.attempt_id=?
+                   AND a.build_id=b.build_id AND a.slice_id=s.slice_id
+                 WHERE b.build_id=? AND b.mission_id=?
+                   AND s.slice_id=? AND s.project_id=?
+                   AND s.attempt_id=? AND s.state='running'
+                   AND coalesce(s.error_code,'')!='slice_retired'
+                   AND a.state='active'",
+                [
+                    sql.text(run.attempt_id.clone()),
+                    sql.text(run.build_id.clone()),
+                    sql.text(run.mission_id.clone()),
+                    sql.text(run.slice_id.clone()),
+                    sql.text(run.project_id.clone()),
+                    sql.text(run.attempt_id.clone()),
+                ],
+            )?
+            let .Some(row) = found else { return .Err(.StaleAttempt) }
+            let .Some(base) = row.base_commit else { return .Err(.StaleAttempt) }
+            if !host_blood.util.is_full_oid(base.clone()) { return .Err(.Failed) }
+            if ck_table_exists("blood_multi_worker_control") {
+                let controls = sql.query_opt<CkControlRow>(
+                    "SELECT build_id AS build_id, slice_id AS slice_id, mission_id AS mission_id,
+                            intent AS intent, generation AS generation
+                     FROM blood_multi_worker_control WHERE attempt_id=?",
+                    [sql.text(run.attempt_id.clone())],
+                )?
+                match controls {
+                    .None => if run.generation != 0u64 { return .Err(.StaleAttempt) },
+                    .Some(control) => {
+                        let .Some(cbuild) = control.build_id.clone() else { return .Err(.StaleAttempt) }
+                        let .Some(cslice) = control.slice_id.clone() else { return .Err(.StaleAttempt) }
+                        let .Some(cmission) = control.mission_id.clone() else { return .Err(.StaleAttempt) }
+                        let .Some(generation_raw) = control.generation else { return .Err(.StaleAttempt) }
+                        if generation_raw < 0i64 { return .Err(.StaleAttempt) }
+                        let generation = generation_raw.to_u64()
+                        if cbuild != run.build_id || cslice != run.slice_id
+                            || cmission != run.mission_id || generation != run.generation
+                        {
+                            return .Err(.StaleAttempt)
+                        }
+                        if control.intent is .Some(_) {
+                            return .Err(.StaleAttempt)
+                        }
+                    },
+                }
+            } else if run.generation != 0u64 {
+                return .Err(.StaleAttempt)
+            }
+            .Ok(ck_Authority { base: base })
+        }
+    } catch {
+        _ => return .Err(.Failed),
+    }
+    opened
+}
+
+priv struct ck_CheckoutView {
+    pub root_path: str,
+    pub common_dir: str,
+    pub target_ref: str,
+    pub head_oid: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+priv fn ck_takeover_authority(
+    path: str, run: CoordinationRun, leader_turn: str,
+) -> Result<ck_Authority, CheckpointError> needs { std.sys.Fs, std.sys.Clock } {
+    if !ck_valid_run(run) || run.generation > 9223372036854775807u64 { return .Err(.StaleAttempt) }
+    let grant = match host_blood.missions.specify.current_leader_grant(path, run.mission_id, leader_turn) {
+        .Ok(value) => value,
+        .Err(.StoreUnavailable) => return .Err(.Failed),
+        .Err(_) => return .Err(.StaleAttempt),
+    }
+    if grant.build_id != run.build_id { return .Err(.StaleAttempt) }
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err(.Failed) }
+    let revision = run.generation.to_i64()
+    let opened = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let row = sql.query_opt<CkTakeoverRow>(
+                "SELECT s.base_commit AS base_commit FROM blood_work_slice_takeovers t
+                 JOIN blood_multi_builds b ON b.build_id=t.build_id
+                 JOIN blood_multi_slices s ON s.build_id=t.build_id AND s.slice_id=t.slice_id
+                 JOIN blood_multi_attempts a ON a.attempt_id=t.attempt_id AND a.build_id=t.build_id AND a.slice_id=t.slice_id
+                 JOIN blood_multi_worker_control c ON c.attempt_id=t.attempt_id
+                   AND c.build_id=t.build_id AND c.slice_id=t.slice_id AND c.mission_id=b.mission_id
+                 WHERE b.mission_id=? AND t.build_id=? AND t.slice_id=? AND t.project_id=? AND t.attempt_id=?
+                   AND t.owner_kind='leader' AND t.state='active' AND t.fenced_version=?
+                   AND t.fenced_version=t.prior_version+1 AND c.generation=t.fenced_version AND c.intent IS NULL
+                   AND s.attempt_id=t.attempt_id AND s.project_id=t.project_id
+                   AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
+                   AND a.state!='active'",
+                [
+                    sql.text(run.mission_id.clone()),
+                    sql.text(run.build_id.clone()),
+                    sql.text(run.slice_id.clone()),
+                    sql.text(run.project_id.clone()),
+                    sql.text(run.attempt_id.clone()),
+                    sql.int(revision),
+                ],
+            )?
+            let .Some(found) = row else { return .Err(.StaleAttempt) }
+            let .Some(base) = found.base_commit else { return .Err(.StaleAttempt) }
+            if !host_blood.util.is_full_oid(base.clone()) { return .Err(.Failed) }
+            .Ok(ck_Authority { base: base })
+        }
+    } catch {
+        _ => return .Err(.Failed),
+    }
+    opened
+}
+
+priv fn ck_lstat_id(path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let stat = match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => stat,
+        .Err(_) => return .None,
+    }
+    .Some(("${stat.dev}:${stat.inode}", stat.kind is .Dir))
+}
+
+/// Resolve the assigned Project's registered checkout through the registry and
+/// the Review preflight, then stamp its common and root directories.
+priv fn ck_resolve_checkout(project_id: str) -> Result<ck_CheckoutView, CheckpointError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.onboarding.Review,
+    std.sys.Fs,
+} {
+    let snapshot = host_blood.projects.Store.list() catch {
+        _ => return .Err(.Failed),
+    }
+    let found_project_path: Option<str> = .None
+    for project in snapshot.projects {
+        if project.project_id == project_id {
+            found_project_path = .Some(project.root_path.clone())
+            break
+        }
+    }
+    let root_path = match found_project_path {
+        .Some(path) => path,
+        .None => return .Err(.Failed),
+    }
+    let preflight = host_blood.projects.onboarding.Review.preflight(root_path) catch {
+        _ => return .Err(.Failed),
+    }
+    let checkout = preflight.checkout
+    let .Some(root_info) = ck_lstat_id(checkout.root_path.clone()) else { return .Err(.Failed) }
+    let .Some(common_info) = ck_lstat_id(checkout.common_dir.clone()) else { return .Err(.Failed) }
+    if !root_info.1 || !common_info.1 { return .Err(.Failed) }
+    .Ok(ck_CheckoutView {
+        root_path: checkout.root_path,
+        common_dir: checkout.common_dir,
+        target_ref: checkout.target_ref,
+        head_oid: checkout.head_oid,
+        root_id: root_info.0,
+        common_id: common_info.0,
+    })
+}
+
+priv struct ck_WorktreeView {
+    pub path: str,
+    pub admin: str,
+    pub dir_id: str,
+    pub admin_id: str,
+}
+
+priv fn ck_read_regular_text(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let stat = match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => stat,
+        .Err(_) => return .None,
+    }
+    if !(stat.kind is .File) || stat.len > limit { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { std.sys.IoError { .. } => return .None }
+    match try std.text.from_utf8_slice(bytes.view_of()) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ck_parent_resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = match try std.path.parent(path) {
+        .Ok(parent) => parent,
+        .Err(_) => return .None,
+    }
+    let resolved = std.path.resolve(parent) catch { std.sys.IoError { .. } => return .None }
+    .Some(resolved)
+}
+
+priv fn ck_resolved_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(resolved)
+}
+
+/// Whether the repository defines no external content filter or partial-clone
+/// indirection that could change the bytes `git add` records.
+priv fn ck_filters_clear(git: ck_GitTool, where: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(config) = ck_git_text(git, where, ["config", "--local", "--includes", "--name-only", "--list"], .None) else {
+        return false
+    }
+    for key in config.split("\n") {
+        if key.starts_with("filter.")
+            || key == "core.alternaterefscommand"
+            || key == "extensions.partialclone"
+            || key == "core.attributesfile"
+            || key.starts_with("remote.") && key.ends_with(".promisor")
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Reject an in-progress Git operation, a staged change, or a conflicted index
+/// before reading the worktree. The real index is only read here.
+priv fn ck_ordinary_worktree(git: ck_GitTool, worktree: str, admin: str) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    for name in [
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+        "rebase-apply", "sequencer", "BISECT_START", "MERGE_AUTOSTASH",
+        "AUTO_MERGE", "index.lock", "HEAD.lock",
+    ] {
+        match try std.sys.Fs.lstat(std.path.join(admin, name)) {
+            .Ok(_) => return false,
+            .Err(_) => (),
+        }
+    }
+    let .Some(staged) = ck_run_git(
+        git,
+        worktree.clone(),
+        ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD", "--"],
+        .None,
+    ) else {
+        return false
+    }
+    if !staged.ok || !staged.out.is_empty() { return false }
+    let .Some(unresolved) = ck_run_git(
+        git,
+        worktree.clone(),
+        ["ls-files", "-u", "-z"],
+        .None,
+    ) else {
+        return false
+    }
+    unresolved.ok && unresolved.out.is_empty()
+}
+
+/// Validate the linked detached worktree under the attempt's draft root. Its
+/// Git common directory must be the registered checkout's, its admin
+/// directory must live under `worktrees/`, `.git` must point back to it, its
+/// HEAD must be detached at the frozen base, and its directory identities must
+/// be stable.
+priv fn ck_validate_worktree(
+    git: ck_GitTool,
+    attempt_id: str,
+    base: str,
+    checkout: ck_CheckoutView,
+) -> Result<ck_WorktreeView, CheckpointError> needs {
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let .Some(root) = host_blood.projects.onboarding.DraftRoot.root() else {
+        return .Err(.Failed)
+    }
+    if !std.path.is_abs(root) { return .Err(.Failed) }
+    let .Some(base_root) = ck_resolved_or_none(root) else { return .Err(.Failed) }
+    let expected = std.path.join(
+        std.path.join(base_root, host_blood.projects.onboarding.DraftRoot.directory_name()),
+        attempt_id,
+    )
+    let .Some(path) = ck_resolved_or_none(expected.clone()) else { return .Err(.Failed) }
+    if path != expected || path == checkout.root_path { return .Err(.Failed) }
+    let .Some(path_info) = ck_lstat_id(path.clone()) else { return .Err(.Failed) }
+    if !path_info.1 { return .Err(.Failed) }
+    let resolved = host_blood.projects.CheckoutResolver.resolve(path.clone()) catch {
+        _ => return .Err(.Failed),
+    }
+    if resolved.root_path != path || resolved.common_dir != checkout.common_dir {
+        return .Err(.Failed)
+    }
+    let .Some(admin_text) = ck_git_text(git, path.clone(), ["rev-parse", "--path-format=absolute", "--git-dir"], .None) else {
+        return .Err(.Failed)
+    }
+    let .Some(admin_line) = host_blood.util.without_final_newline(admin_text) else { return .Err(.Failed) }
+    if !std.path.is_abs(admin_line) { return .Err(.Failed) }
+    let .Some(admin) = ck_resolved_or_none(admin_line) else { return .Err(.Failed) }
+    let .Some(admin_info) = ck_lstat_id(admin.clone()) else { return .Err(.Failed) }
+    if !admin_info.1 { return .Err(.Failed) }
+    let .Some(admin_parent) = ck_parent_resolved(admin.clone()) else { return .Err(.Failed) }
+    let .Some(worktrees) = ck_resolved_or_none(std.path.join(checkout.common_dir.clone(), "worktrees")) else {
+        return .Err(.Failed)
+    }
+    if admin_parent != worktrees { return .Err(.Failed) }
+    let expected_git = std.path.join(path.clone(), ".git")
+    let git_stat = match try std.sys.Fs.lstat(expected_git.clone()) {
+        .Ok(stat) => stat,
+        .Err(_) => return .Err(.Failed),
+    }
+    if !(git_stat.kind is .File) { return .Err(.Failed) }
+    let admin_gitdir = std.path.join(admin.clone(), "gitdir")
+    let .Some(gitdir_text) = ck_read_regular_text(admin_gitdir, 8192u64) else {
+        return .Err(.Failed)
+    }
+    let backlink = if gitdir_text.ends_with("\n") {
+        gitdir_text[0..gitdir_text.len() - 1u64].clone()
+    } else {
+        gitdir_text
+    }
+    let actual = if std.path.is_abs(backlink) {
+        backlink
+    } else {
+        std.path.join(admin.clone(), backlink)
+    }
+    let .Some(actual_resolved) = ck_resolved_or_none(actual) else { return .Err(.Failed) }
+    let .Some(expected_git_resolved) = ck_resolved_or_none(expected_git) else { return .Err(.Failed) }
+    if actual_resolved != expected_git_resolved { return .Err(.Failed) }
+    let .Some(detached_text) = ck_git_text(git, path.clone(), ["rev-parse", "--abbrev-ref", "HEAD"], .None) else {
+        return .Err(.Failed)
+    }
+    let .Some(detached) = host_blood.util.without_final_newline(detached_text) else { return .Err(.Failed) }
+    if detached != "HEAD" { return .Err(.Failed) }
+    if !ck_commit_base(git, path.clone(), base.clone()) { return .Err(.Failed) }
+    if !ck_filters_clear(git, path.clone()) { return .Err(.Failed) }
+    if !ck_ordinary_worktree(git, path.clone(), admin.clone()) { return .Err(.Failed) }
+    .Ok(ck_WorktreeView {
+        path: path,
+        admin: admin,
+        dir_id: path_info.0,
+        admin_id: admin_info.0,
+    })
+}
+
+/// The validated old Worker worktree a Leader takeover may mount.
+///
+/// The path is the attempt's draft under the current draft root; the
+/// directory IDs are the lstat identities of the worktree root and Git admin
+/// directory, and the root/common IDs identify the registered checkout.
+pub struct TakeoverWorktree {
+    pub path: str,
+    pub admin: str,
+    pub dir_id: str,
+    pub admin_id: str,
+    pub root_path: str,
+    pub common_dir: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+/// Validate the stopped attempt's Worker worktree for a Leader takeover using
+/// the same registered checkout, linked-worktree metadata, detached-base,
+/// filter and identity checks as the Worker checkpoint.
+pub fn validate_takeover_worktree(
+    project_id: str,
+    attempt_id: str,
+    base: str,
+) -> Result<TakeoverWorktree, CheckpointError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    if attempt_id.is_empty() || attempt_id.len() > 128u64 || attempt_id == "." || attempt_id == ".." {
+        return .Err(.Failed)
+    }
+    for ch in attempt_id.chars() {
+        if ch == '/' || ch == '\\' || ch == '\0' || ch <= 31u32 {
+            return .Err(.Failed)
+        }
+    }
+    if !host_blood.util.is_full_oid(base.clone()) {
+        return .Err(.Failed)
+    }
+    let .Some(git) = ck_git_tool() else { return .Err(.Failed) }
+    let checkout = match ck_resolve_checkout(project_id.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let worktree = match ck_validate_worktree(git, attempt_id, base, checkout.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    .Ok(TakeoverWorktree {
+        path: worktree.path,
+        admin: worktree.admin,
+        dir_id: worktree.dir_id,
+        admin_id: worktree.admin_id,
+        root_path: checkout.root_path,
+        common_dir: checkout.common_dir,
+        root_id: checkout.root_id,
+        common_id: checkout.common_id,
+    })
+}
+
+/// Whether `base` is a full object ID naming the exact commit in `where`.
+priv fn ck_commit_base(git: ck_GitTool, where: str, base: str) -> bool needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    if !host_blood.util.is_full_oid(base.clone()) { return false }
+    let .Some(text) = ck_git_text(
+        git,
+        where,
+        ["rev-parse", "--verify", "--end-of-options", "${base}^{commit}"],
+        .None,
+    ) else {
+        return false
+    }
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return false }
+    oid == base
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot, witness and publication
+// ---------------------------------------------------------------------------------------------
+
+priv fn ck_scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8u64 { return .None }
+        let dir = std.path.join(base, "sakti-worker-checkpoint-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made { return .Some(dir) }
+        continue(attempt + 1u64)
+    }
+}
+
+/// Stage the worktree into a private temporary index, validate the entire raw
+/// change set against the frozen parent, and write its tree object. The real
+/// index and HEAD are never opened for writing.
+priv fn ck_snapshot_tree(git: ck_GitTool, worktree: str, base: str) -> Result<str, CheckpointError> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(scratch) = ck_scratch_dir() else { return .Err(.Failed) }
+    defer host_blood.util.discard_tree(scratch.clone())
+    let index = std.path.join(scratch, "index")
+    let .Some(seed) = ck_run_git(git, worktree.clone(), ["read-tree", base.clone()], .Some(index.clone())) else {
+        return .Err(.Failed)
+    }
+    if !seed.ok { return .Err(.Failed) }
+    let .Some(staged) = ck_run_git(git, worktree.clone(), ["add", "-A", "--", "."], .Some(index.clone())) else {
+        return .Err(.Failed)
+    }
+    if !staged.ok { return .Err(.Failed) }
+    let .Some(raw) = ck_git_text(
+        git,
+        worktree.clone(),
+        [
+            "diff", "--cached", "--raw", "-z", "--no-renames",
+            "--no-ext-diff", "--no-textconv", base.clone(), "--",
+        ],
+        .Some(index.clone()),
+    ) else {
+        return .Err(.Failed)
+    }
+    if !checkpoint_raw_diff_allowed(raw) { return .Err(.Failed) }
+    let .Some(written) = ck_git_text(git, worktree.clone(), ["write-tree"], .Some(index)) else {
+        return .Err(.Failed)
+    }
+    let .Some(tree) = host_blood.util.without_final_newline(written) else { return .Err(.Failed) }
+    if !host_blood.util.is_full_oid(tree.clone()) { return .Err(.Failed) }
+    .Ok(tree)
+}
+
+priv fn ck_tree_of_commit(git: ck_GitTool, where: str, commit: str) -> Option<str> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let .Some(text) = ck_git_text(
+        git,
+        where,
+        ["rev-parse", "--verify", "--end-of-options", "${commit}^{tree}"],
+        .None,
+    ) else {
+        return .None
+    }
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .None }
+    .Some(oid)
+}
+
+/// The tip `reference` names: outer `None` is a Git failure, inner `None` an
+/// absent reference.
+priv fn ck_ref_tip(git: ck_GitTool, where: str, reference: str) -> Option<Option<str>> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let .Some(answer) = ck_run_git(
+        git,
+        where,
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", reference.clone()],
+        .None,
+    ) else {
+        return .None
+    }
+    if !answer.ok {
+        if answer.out.is_empty() { return .Some(.None) }
+        return .None
+    }
+    let .Some(text) = (match try std.text.from_utf8(answer.out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }) else {
+        return .None
+    }
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .None }
+    .Some(.Some(oid))
+}
+
+/// Whether `commit` is exactly a checkpoint of `tree` on top of `base`.
+priv fn ck_commit_matches(git: ck_GitTool, where: str, commit: str, base: str, tree: str) -> bool needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    if !host_blood.util.is_full_oid(commit.clone()) || !host_blood.util.is_full_oid(base.clone()) || !host_blood.util.is_full_oid(tree.clone()) {
+        return false
+    }
+    let .Some(commit_tree) = ck_tree_of_commit(git, where.clone(), commit.clone()) else {
+        return false
+    }
+    if commit_tree != tree { return false }
+    let .Some(parents) = ck_git_text(
+        git,
+        where,
+        ["rev-list", "--parents", "-n", "1", commit.clone()],
+        .None,
+    ) else {
+        return false
+    }
+    let .Some(line) = host_blood.util.without_final_newline(parents) else { return false }
+    let fields = line.split(" ")
+    if fields.len() != 2u64 { return false }
+    fields[0] == commit && fields[1] == base
+}
+
+priv fn ck_make_commit(git: ck_GitTool, where: str, tree: str, base: str) -> Result<str, CheckpointError> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let .Some(answer) = ck_spawn_git(
+        git,
+        where,
+        ["commit-tree", tree.clone(), "-p", base.clone(), "-m", ck_CHECKPOINT_MESSAGE],
+        ck_commit_env(git),
+        .None,
+    ) else {
+        return .Err(.Failed)
+    }
+    if !answer.ok { return .Err(.Failed) }
+    let text = match try std.text.from_utf8(answer.out) {
+        .Ok(text) => text,
+        .Err(_) => return .Err(.Failed),
+    }
+    let .Some(oid) = host_blood.util.without_final_newline(text) else { return .Err(.Failed) }
+    if !host_blood.util.is_full_oid(oid.clone()) { return .Err(.Failed) }
+    .Ok(oid)
+}
+
+/// Move `reference` to `commit` only when it is still absent. The empty old
+/// value is Git's create-only compare-and-set.
+priv fn ck_publish_ref(git: ck_GitTool, where: str, reference: str, commit: str, marker: str) -> bool needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let .Some(answer) = ck_run_git(
+        git,
+        where,
+        [
+            "update-ref", "--no-deref", "-m", marker.clone(),
+            reference.clone(), commit.clone(), "",
+        ],
+        .None,
+    ) else {
+        return false
+    }
+    answer.ok
+}
+
+priv struct ck_Subject {
+    pub authority: ck_Authority,
+    pub checkout: ck_CheckoutView,
+    pub worktree: ck_WorktreeView,
+}
+
+/// Re-read the durable claim and re-verify both directory/checkout identity and
+/// the linked worktree before a witness is published.
+priv fn ck_validate_subject(
+    db_path: str,
+    run: CoordinationRun,
+    git: ck_GitTool,
+    leader_turn: Option<str>,
+) -> Result<ck_Subject, CheckpointError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let authority = match leader_turn {
+        .Some(turn) => ck_takeover_authority(db_path, run, turn)?,
+        .None => ck_live_authority(db_path, run)?,
+    }
+    let checkout = ck_resolve_checkout(run.project_id.clone())?
+    let worktree = ck_validate_worktree(git, run.attempt_id.clone(), authority.base.clone(), checkout.clone())?
+    .Ok(ck_Subject { authority: authority, checkout: checkout, worktree: worktree })
+}
+
+priv fn ck_same_subject(left: ck_Subject, right: ck_Subject) -> bool {
+    left.authority.base == right.authority.base
+        && left.checkout.root_path == right.checkout.root_path
+        && left.checkout.common_dir == right.checkout.common_dir
+        && left.checkout.target_ref == right.checkout.target_ref
+        && left.checkout.head_oid == right.checkout.head_oid
+        && left.checkout.root_id == right.checkout.root_id
+        && left.checkout.common_id == right.checkout.common_id
+        && left.worktree.path == right.worktree.path
+        && left.worktree.admin == right.worktree.admin
+        && left.worktree.dir_id == right.worktree.dir_id
+        && left.worktree.admin_id == right.worktree.admin_id
+}
+
+/// Seal the current attempt's authorized worktree tree as an immutable Git
+/// witness without touching the real index or the registered checkout.
+///
+/// The witness is the attempt's `refs/heads/sakti/w/{mission}/{attempt}` ref,
+/// whose commit is created on top of the frozen base with the guarded
+/// temporary index tree. An exact retry adopts only a witness with the same
+/// base and tree; a stale attempt, generation, checkout, worktree, or an
+/// already divergent witness is refused without advancing it.
+pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { CheckpointError } {
+    ck_seal(db_path, run, ts_ms, .None)?
+}
+
+priv fn ck_seal(db_path: str, run: CoordinationRun, ts_ms: u64, leader_turn: Option<str>) -> str needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { CheckpointError } {
+    let _ = ts_ms
+    let .Some(git) = ck_git_tool() else { fail .Failed }
+    // First live-attempt check happens before any snapshot is captured.
+    let first = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
+        error => fail error,
+    }
+    let base = first.authority.base.clone()
+    let checkout_root = first.checkout.root_path.clone()
+    let tree = ck_snapshot_tree(git, first.worktree.path.clone(), base.clone()) catch {
+        error => fail error,
+    }
+    let .Some(base_tree) = ck_tree_of_commit(git, checkout_root.clone(), base.clone()) else {
+        fail .Failed
+    }
+    let reference = if leader_turn.is_some() {
+        "refs/sakti/leader-checkpoints/${run.mission_id}/${run.attempt_id}/${run.generation}"
+    } else {
+        "refs/heads/sakti/w/${run.mission_id}/${run.attempt_id}"
+    }
+    let existing = match ck_ref_tip(git, checkout_root.clone(), reference.clone()) {
+        .Some(tip) => tip,
+        .None => fail .Failed,
+    }
+    // A pristine worktree is the frozen base tree; no new object or ref is
+    // written, and an existing matching witness is still adopted.
+    if tree == base_tree {
+        let current = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
+            error => fail error,
+        }
+        if !ck_same_subject(first.clone(), current) { fail .Failed }
+        match existing {
+            .Some(tip) => {
+                if ck_commit_matches(git, checkout_root.clone(), tip.clone(), base.clone(), tree) {
+                    return tip
+                }
+                fail .Failed
+            },
+            .None => return base,
+        }
+    }
+    // Retry adoption never creates a second object or advances a divergent ref.
+    match existing {
+        .Some(tip) => {
+            if !ck_commit_matches(git, checkout_root.clone(), tip.clone(), base.clone(), tree) {
+                fail .Failed
+            }
+            let current = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
+                error => fail error,
+            }
+            if !ck_same_subject(first.clone(), current) { fail .Failed }
+            return tip
+        },
+        .None => (),
+    }
+    let target = ck_make_commit(git, first.worktree.path.clone(), tree.clone(), base.clone()) catch {
+        error => fail error,
+    }
+    // Revalidate the live attempt and generation, then both checkout and
+    // worktree identity, before publishing the Git witness.
+    let current = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
+        error => fail error,
+    }
+    if !ck_same_subject(first.clone(), current) { fail .Failed }
+    let verify_tree = ck_snapshot_tree(git, first.worktree.path.clone(), base.clone()) catch {
+        error => fail error,
+    }
+    if verify_tree != tree { fail .Failed }
+    let final_check = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
+        error => fail error,
+    }
+    if !ck_same_subject(first.clone(), final_check) { fail .Failed }
+    let marker = "sakti-worker-checkpoint:${run.attempt_id}"
+    if !ck_publish_ref(git, checkout_root.clone(), reference.clone(), target.clone(), marker) {
+        // A concurrent identical completion may have created the same witness.
+        let raced = match ck_ref_tip(git, checkout_root.clone(), reference.clone()) {
+            .Some(tip) => tip,
+            .None => fail .Failed,
+        }
+        match raced {
+            .Some(tip) => {
+                if ck_commit_matches(git, checkout_root.clone(), tip.clone(), base.clone(), tree) {
+                    return tip
+                }
+                fail .Failed
+            },
+            .None => fail .Failed,
+        }
+    }
+    let confirmed = match ck_ref_tip(git, checkout_root.clone(), reference) {
+        .Some(tip) => tip,
+        .None => fail .Failed,
+    }
+    match confirmed {
+        .Some(tip) => if tip == target { return target } else { fail .Failed },
+        .None => fail .Failed,
+    }
+}
+
+/// Only the live Leader turn can seal a fenced takeover target.
+pub layer Checkpoint.Takeover(db_path: str, leader_turn: str): host_blood.missions.workers.Checkpoint needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn seal(run: CoordinationRun, ts_ms: u64) -> str fails { CheckpointError } {
+        ck_seal(db_path, run, ts_ms, .Some(leader_turn.clone()))?
+    }
+}
+
+/// The Host-owned production checkpoint layer for the Worker runtime.
+pub layer Checkpoint.Host(db_path: str): host_blood.missions.workers.Checkpoint needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn seal(run: CoordinationRun, ts_ms: u64) -> str fails { CheckpointError } {
+        seal_checkpoint(db_path.clone(), run, ts_ms)?
+    }
+}

@@ -35,7 +35,7 @@ priv fn onboarding_admit_action(
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Clock,
 } {
-    if !host_blood.workers.needs_approval(mode, tool.clone()) {
+    if !host_blood.permissions.needs_approval(mode, tool.clone()) {
         return .Ok(())
     }
     if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
@@ -151,7 +151,7 @@ priv layer OnboardingApprovalTools(
             error => return onboarding_tool_refused(host_blood.projects.onboarding.onboarding_error_code(error)),
         }
         let mode = host_blood.projects.onboarding.onboarding_delivery_mode(session.permission_mode)
-        let validated = match host_blood.workers.validate_canonical_mutation(session.project_id.clone(), call) {
+        let validated = match host_blood.permissions.validate_canonical_mutation(session.project_id.clone(), call) {
             .Ok(value) => value,
             .Err(code) => return onboarding_tool_refused(code),
         }

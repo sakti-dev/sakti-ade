@@ -491,10 +491,10 @@ pub layer LeaderWriteTools(
         let canonical = leader_canonical_mutation(call.name.clone())
         let action = if canonical {
             provide { host_blood.toolkits.workspace.ProjectNames.Host } {
-                host_blood.workers.validate_canonical_mutation(project.clone(), call)
+                host_blood.permissions.validate_canonical_mutation(project.clone(), call)
             }
         } else {
-            host_blood.workers.validate_workspace_mutation(project.clone(), call)
+            host_blood.permissions.validate_workspace_mutation(project.clone(), call)
         }
         let validated = match action {
             .Ok(value) => value,
@@ -1120,9 +1120,9 @@ priv fn run_leader_job(
     let build_projects = saved_members(config.db.clone(), job.mission_id.clone()) ?? []
     provide {
         host_blood.agents.providers.ManagedProviders(config.program, ["acp"], config.cwd.clone(), config.data_dir.clone(), config.cwd),
-        host_blood.workers.WorkerDraftRoot(config.data_dir.clone()),
+        host_blood.missions.workers.WorkerDraftRoot(config.data_dir.clone()),
         TakeoverAccess(config.db.clone()), host_blood.toolkits.workspace.Files.Host,
-        host_blood.workers.Checkpoint.Takeover(config.db.clone(), job.turn_id.clone()),
+        host_blood.missions.workers.Checkpoint.Takeover(config.db.clone(), job.turn_id.clone()),
         LeaderCoordinationTools(config.db.clone(), job.mission_id.clone(), build_id),
         LeaderTakeoverTools(config.db.clone(), build_projects),
         host_blood.skills.Registry.Sqlite(config.db.clone()),

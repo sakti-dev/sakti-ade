@@ -35,7 +35,7 @@ priv fn dispatch_worker_recovery(path: str) -> i32 needs {
     } {
         let cursor: str = ""
         loop {
-            let tick = host_blood.workers.worker_recovery_tick(path, cursor) ?? return -23
+            let tick = host_blood.recovery.worker_recovery_tick(path, cursor) ?? return -23
             if tick.action != .Continue { return 0 }
             cursor = tick.next_cursor
         }

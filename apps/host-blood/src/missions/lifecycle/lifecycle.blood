@@ -1187,7 +1187,7 @@ priv fn lc_resume_worker_item(
         if updated != 1 {
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
-        let .Some(next_generation) = host_blood.workers.next_persisted_generation(generation) else {
+        let .Some(next_generation) = host_blood.recovery.next_persisted_generation(generation) else {
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
         let bumped = host_blood.db.sql_exec_tx(tx, 

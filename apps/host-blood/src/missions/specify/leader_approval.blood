@@ -752,7 +752,7 @@ pub fn leader_approval_tool_needs_approval(
         "workspace.apply_patch" => "apply_patch".clone(),
         _ => tool.clone(),
     }
-    host_blood.workers.needs_approval(binding.mode, normalized)
+    host_blood.permissions.needs_approval(binding.mode, normalized)
 }
 
 /// Recheck the exact granted authority after a wait or before executing a

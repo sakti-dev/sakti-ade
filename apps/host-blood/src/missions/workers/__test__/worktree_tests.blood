@@ -1,0 +1,119 @@
+namespace host_blood.missions.workers
+
+test "worker scope comes from the running claim" {
+    let claim = starter_claim(work_attempt())
+    let scope = worker_scope(claim)?
+    assert scope.attempt_id == claim.attempt_id
+    assert scope.mission_id == claim.build.mission_id
+}
+
+test "worker scope rejects a different attempt" {
+    let result = try worker_scope(starter_claim("44444444-4444-4444-8444-444444444444"))
+    assert result is .Err(.StaleAttempt)
+}
+
+priv layer WorktreeStarterFixture: host_blood.projects.onboarding.Worktree {
+    fn provision(attempt_id: str, checkout: host_blood.projects.onboarding.CheckoutIdentity) -> host_blood.projects.onboarding.ManagedDraft {
+        host_blood.projects.onboarding.ManagedDraft {
+            mission_id: attempt_id.clone(), checkout: checkout.clone(), base_oid: checkout.head_oid.clone(),
+        }
+    }
+
+    fn reopen(_draft: host_blood.projects.onboarding.ManagedDraft) -> str fails { host_blood.projects.onboarding.ReviewError } {
+        fail .InvalidDraft
+    }
+}
+
+test "worker provisions the attempt from its frozen base" {
+    let claim = starter_claim(work_attempt())
+    let checkout = host_blood.projects.onboarding.CheckoutIdentity {
+        root_path: "/fixture/project", common_dir: "/fixture/project/.git",
+        target_ref: "refs/heads/main", head_oid: claim.build.base_commit.clone(),
+    }
+    provide { WorktreeStarterFixture } {
+        let draft = provision_worker_worktree(claim, checkout)?
+        assert draft.mission_id == claim.attempt_id
+        assert draft.base_oid == claim.build.base_commit
+        checkout.head_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let moved = try provision_worker_worktree(claim, checkout)
+        assert moved is .Err(.BaseUnavailable)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// On-disk behavior
+// ---------------------------------------------------------------------------------------------
+
+// The starter checks claim identity and the frozen-base fence against a fake
+// Worktree. These tests drive the real [[host_blood.projects.onboarding.Worktree.Host]]
+// over a disposable repository, so they also prove the attempt worktree is a
+// real linked worktree of the Project checkout at the frozen base and that
+// reopening it preserves a Worker's edits.
+
+test "worker provisioning creates an attempt worktree and reopens its edits" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-worktree")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+        } {
+            let attempt = work_attempt()
+            let base = wk_head(repo)
+            let claim = claim_at(base, attempt)
+            let checkout = wk_checkout(repo)?
+            assert checkout.head_oid == base
+
+            let draft = provision_worker_worktree(claim, checkout)?
+            assert draft.mission_id == attempt
+            assert draft.base_oid == base
+
+            let path = host_blood.projects.onboarding.Worktree.reopen(draft)?
+            assert path == wk_worktree_path(data, attempt)
+            assert wk_head(path) == base
+
+            std.sys.write_text(std.path.join(path, "NOTES.md"), "worker edit\n")?
+
+            let again = host_blood.projects.onboarding.Worktree.reopen(draft)?
+            assert again == path
+            assert std.sys.Fs.read_text(std.path.join(path, "NOTES.md"))? == "worker edit\n"
+            assert wk_head(again) == base
+
+            assert wk_status(repo) == ""
+            assert wk_head(repo) == base
+        }
+    }
+}
+
+test "worker provisioning refuses a checkout that advanced past the frozen base" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-moved")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+        } {
+            let base = wk_head(repo)
+            let claim = claim_at(base, work_attempt())
+            std.sys.write_text(std.path.join(repo, "keep.md"), "moved\n")?
+            wk_git(repo, ["add", "-A"])?
+            wk_git(repo, ["commit", "--quiet", "-m", "move"])?
+            let moved = wk_checkout(repo)?
+            assert moved.head_oid != base
+
+            let result = try provision_worker_worktree(claim, moved)
+            assert result is .Err(.BaseUnavailable)
+            assert !std.sys.Fs.exists(std.path.join(data, "worker-worktrees"))?
+        }
+    }
+}

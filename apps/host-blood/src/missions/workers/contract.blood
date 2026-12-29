@@ -1,0 +1,7 @@
+namespace host_blood.missions.workers
+
+/// Receives only a Host-issued claim. A provider cannot select another
+/// Project, base, path, or attempt through its script arguments.
+pub service Worker {
+    fn run(claim: host_blood.missions.work_slices.Claim) -> host_blood.missions.work_slices.Outcome
+}

@@ -71,7 +71,7 @@ pub fn produce_assessment_reservation(
     }
     let reserved = try {
         match request.kind {
-            .Worker => provide { host_blood.workers.WorkerAssessmentSubmissionOwner } {
+            .Worker => provide { host_blood.recovery.WorkerAssessmentSubmissionOwner } {
                 host_blood.toolkits.codemode.reserve_assessment_attempt(
                     request.path.clone(), binding.clone(), identity.clone(),
                 )?
@@ -109,14 +109,14 @@ priv fn arp_load_assignment(
         sql.tx(|mut tx: sql.Tx| -> Option<ArpAssignment> {
             match kind {
                 .Worker => {
-                    let assignment = host_blood.workers.worker_assessment_assignment(
+                    let assignment = host_blood.recovery.worker_assessment_assignment(
                         tx, parent_id.clone(), false,
                     ) catch {
-                        host_blood.workers.WorkerAssessmentError.Unavailable => fail .Unavailable,
+                        host_blood.recovery.WorkerAssessmentError.Unavailable => fail .Unavailable,
                         _ => return .None,
                     }
                     let .Some(assignment) = assignment else { return .None }
-                    let seal = host_blood.workers.worker_assessment_assignment_seal(
+                    let seal = host_blood.recovery.worker_assessment_assignment_seal(
                         assignment.clone(), parent_id,
                     )
                     .Some(ArpAssignment {

@@ -1,4 +1,4 @@
-namespace host_blood.workers
+namespace host_blood.permissions
 
 // Cross-module acceptance fixture for Worker permissions. It wires the real
 // SQLite permission store, the guarded dispatch layer, the real workspace
@@ -331,25 +331,25 @@ test "controlled Worker adapter proves exact approved effects and denies everyth
         let claim = acc_claim(ATTEMPT_A)
         let run = acc_run(ATTEMPT_A, 0)
         provide {
-            host_blood.workers.WorkerDraftRoot(data.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data.clone()),
             DbSlices(db_path.clone()),
-            host_blood.workers.WorkerAccess(claim),
+            host_blood.missions.workers.WorkerAccess(claim),
             host_blood.toolkits.workspace.Files.Host,
             host_blood.toolkits.workspace.ProjectNames.Omitted,
-            host_blood.workers.WorkerTools,
-            host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
+            host_blood.missions.workers.WorkerTools,
+            host_blood.permissions.PermissionGate.Sqlite(db_path.clone()),
         } {
             let scope = acc_scope(ATTEMPT_A)
             // Reads are allowed without a permission row.
-            let read = host_blood.workers.invoke_guarded(
+            let read = host_blood.permissions.invoke_guarded(
                 run, .New { permission_id: "unused-read" }, scope, acc_read("README.md"),
             )
             assert read.ok
             assert read.result_json.contains("fixture read")
-            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?.is_empty()
+            assert host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_A)?.is_empty()
 
             // A guarded write opens a pending row and does not touch disk.
-            let pending = host_blood.workers.invoke_guarded(
+            let pending = host_blood.permissions.invoke_guarded(
                 run, .New { permission_id: PERM_ALLOW.clone() }, scope, acc_write("RESULT.md", "approved\n"),
             )
             assert !pending.ok
@@ -364,13 +364,13 @@ test "controlled Worker adapter proves exact approved effects and denies everyth
             assert !listed.contains("approved")
 
             // Deny never invokes Files.
-            let denied_pending = host_blood.workers.invoke_guarded(
+            let denied_pending = host_blood.permissions.invoke_guarded(
                 run, .New { permission_id: PERM_DENY.clone() }, scope, acc_write("DENIED.md", "no\n"),
             )
             assert !denied_pending.ok
             assert acc_answer_wire(db_path, PERM_DENY, acc_decision(REQ_DENY, .Deny)) == 202u16
             assert acc_answer_wire(db_path, PERM_DENY, acc_decision(REQ_DENY, .Deny)) == 200u16
-            let denied = host_blood.workers.invoke_guarded(
+            let denied = host_blood.permissions.invoke_guarded(
                 run, .Existing { permission_id: PERM_DENY.clone() }, scope, acc_write("DENIED.md", "no\n"),
             )
             assert !denied.ok
@@ -380,33 +380,33 @@ test "controlled Worker adapter proves exact approved effects and denies everyth
             // Allow is consumed exactly once and the exact action is written.
             assert acc_answer_wire(db_path, PERM_ALLOW, acc_decision(REQ_ALLOW, .Allow)) == 202u16
             assert acc_answer_wire(db_path, PERM_ALLOW, acc_decision(REQ_ALLOW, .Allow)) == 200u16
-            let allowed = host_blood.workers.invoke_guarded(
+            let allowed = host_blood.permissions.invoke_guarded(
                 run, .Existing { permission_id: PERM_ALLOW.clone() }, scope, acc_write("RESULT.md", "approved\n"),
             )
             assert allowed.ok
             assert std.sys.Fs.read_text(std.path.join(worktree, "RESULT.md"))? == "approved\n"
-            let after = host_blood.workers.invoke_guarded(
+            let after = host_blood.permissions.invoke_guarded(
                 run, .Existing { permission_id: PERM_ALLOW.clone() }, scope, acc_write("RESULT.md", "approved\n"),
             )
             assert !after.ok
             assert after.result_json.contains("permission_consumed")
 
             // The same approved ID with different arguments cannot write.
-            let mismatch_pending = host_blood.workers.invoke_guarded(
+            let mismatch_pending = host_blood.permissions.invoke_guarded(
                 run, .New { permission_id: PERM_MISMATCH.clone() }, scope, acc_write("MISMATCH.md", "one\n"),
             )
             assert !mismatch_pending.ok
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path, MISSION, ATTEMPT_A, PERM_MISMATCH, acc_decision(REQ_MISMATCH, .Allow),
             )?
-            let mismatch = host_blood.workers.invoke_guarded(
+            let mismatch = host_blood.permissions.invoke_guarded(
                 run, .Existing { permission_id: PERM_MISMATCH.clone() }, scope, acc_write("MISMATCH.md", "two\n"),
             )
             assert !mismatch.ok
             assert !std.sys.Fs.exists(std.path.join(worktree, "MISMATCH.md"))?
 
             // Unsupported tools stay closed even in an otherwise permissive run.
-            let full = host_blood.workers.PermissionRun {
+            let full = host_blood.permissions.PermissionRun {
                 mission_id: MISSION,
                 build_id: BUILD,
                 slice_id: SLICE,
@@ -415,13 +415,13 @@ test "controlled Worker adapter proves exact approved effects and denies everyth
                 project_id: PROJECT,
                 mode: .FullAccess,
             }
-            let unsupported = host_blood.workers.invoke_guarded(
+            let unsupported = host_blood.permissions.invoke_guarded(
                 full, .New { permission_id: "unused-bash" }, scope, acc_bash(),
             )
             assert !unsupported.ok
             assert unsupported.result_json.contains("policy_unsupported")
 
-            let views = host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?
+            let views = host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_A)?
             assert views.len() == 3
             assert views[0].status is .Consumed
             assert views[1].status is .Denied
@@ -443,27 +443,27 @@ test "restart expires consent, retains the draft, and successor generation needs
         let claim_a = acc_claim(ATTEMPT_A)
         let run0 = acc_run(ATTEMPT_A, 0)
         provide {
-            host_blood.workers.WorkerDraftRoot(data.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data.clone()),
             DbSlices(db_path.clone()),
-            host_blood.workers.WorkerAccess(claim_a),
+            host_blood.missions.workers.WorkerAccess(claim_a),
             host_blood.toolkits.workspace.Files.Host,
             host_blood.toolkits.workspace.ProjectNames.Omitted,
-            host_blood.workers.WorkerTools,
-            host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
+            host_blood.missions.workers.WorkerTools,
+            host_blood.permissions.PermissionGate.Sqlite(db_path.clone()),
         } {
             let scope_a = acc_scope(ATTEMPT_A)
-            let opened = host_blood.workers.invoke_guarded(
+            let opened = host_blood.permissions.invoke_guarded(
                 run0, .New { permission_id: PERM_RESTART.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
             )
             assert !opened.ok
-            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?[0].status is .Pending
+            assert host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_A)?[0].status is .Pending
 
             // Host restart interrupts the attempt; unresolved consent is expired.
             acc_retire(db_path)?
-            let expired = host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?
+            let expired = host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_A)?
             assert expired.len() == 1 && expired[0].status is .Expired
             let stale_answer = try {
-                let _ = host_blood.workers.answer_permission(
+                let _ = host_blood.permissions.answer_permission(
                     db_path, MISSION, ATTEMPT_A, PERM_RESTART, acc_decision(REQ_STALE, .Allow),
                 )?
                 false
@@ -472,7 +472,7 @@ test "restart expires consent, retains the draft, and successor generation needs
                 _ => ?,
             }
             assert stale_answer
-            let expired_call = host_blood.workers.invoke_guarded(
+            let expired_call = host_blood.permissions.invoke_guarded(
                 run0, .Existing { permission_id: PERM_RESTART.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
             )
             assert !expired_call.ok
@@ -483,25 +483,25 @@ test "restart expires consent, retains the draft, and successor generation needs
             // Resume keeps the same attempt and draft, but starts generation 1.
             acc_resume(db_path)?
             let run1 = acc_run(ATTEMPT_A, 1)
-            let old_read = host_blood.workers.invoke_guarded(
+            let old_read = host_blood.permissions.invoke_guarded(
                 run0, .New { permission_id: "unused-read" }, scope_a, acc_read("KEEP.md"),
             )
             assert !old_read.ok
             assert old_read.result_json.contains("stale_attempt")
-            let old_generation = host_blood.workers.invoke_guarded(
+            let old_generation = host_blood.permissions.invoke_guarded(
                 run1, .Existing { permission_id: PERM_RESTART.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
             )
             assert !old_generation.ok
             assert old_generation.result_json.contains("stale_attempt")
-            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?[0].status is .Expired
-            let fresh = host_blood.workers.invoke_guarded(
+            assert host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_A)?[0].status is .Expired
+            let fresh = host_blood.permissions.invoke_guarded(
                 run1, .New { permission_id: PERM_FRESH.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
             )
             assert !fresh.ok
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path, MISSION, ATTEMPT_A, PERM_FRESH, acc_decision(REQ_FRESH, .Allow),
             )?
-            let fresh_call = host_blood.workers.invoke_guarded(
+            let fresh_call = host_blood.permissions.invoke_guarded(
                 run1, .Existing { permission_id: PERM_FRESH.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
             )
             assert fresh_call.ok
@@ -510,18 +510,18 @@ test "restart expires consent, retains the draft, and successor generation needs
 
             // A permission still pending in the old attempt cannot be answered
             // after Retry retires that attempt.
-            let retry_pending = host_blood.workers.invoke_guarded(
+            let retry_pending = host_blood.permissions.invoke_guarded(
                 run1, .New { permission_id: PERM_RETRY.clone() }, scope_a, acc_write("RETRY.md", "stale\n"),
             )
             assert !retry_pending.ok
             acc_retry(db_path)?
-            let views_after_retry = host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?
+            let views_after_retry = host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_A)?
             assert views_after_retry.len() == 3
             assert views_after_retry[0].status is .Expired
             assert views_after_retry[1].status is .Consumed
             assert views_after_retry[2].status is .Expired
             let stale_retry_answer = try {
-                let _ = host_blood.workers.answer_permission(
+                let _ = host_blood.permissions.answer_permission(
                     db_path, MISSION, ATTEMPT_A, PERM_RETRY, acc_decision(REQ_RETRY, .Allow),
                 )?
                 false
@@ -540,28 +540,28 @@ test "restart expires consent, retains the draft, and successor generation needs
         let claim_b = acc_claim(ATTEMPT_B)
         let run_b = acc_run(ATTEMPT_B, 0)
         provide {
-            host_blood.workers.WorkerDraftRoot(data.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data.clone()),
             DbSlices(db_path.clone()),
-            host_blood.workers.WorkerAccess(claim_b),
+            host_blood.missions.workers.WorkerAccess(claim_b),
             host_blood.toolkits.workspace.Files.Host,
             host_blood.toolkits.workspace.ProjectNames.Omitted,
-            host_blood.workers.WorkerTools,
-            host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
+            host_blood.missions.workers.WorkerTools,
+            host_blood.permissions.PermissionGate.Sqlite(db_path.clone()),
         } {
             let scope_b = acc_scope(ATTEMPT_B)
-            let pending = host_blood.workers.invoke_guarded(
+            let pending = host_blood.permissions.invoke_guarded(
                 run_b, .New { permission_id: PERM_SUCCESSOR.clone() }, scope_b, acc_write("SUCCESSOR.md", "new\n"),
             )
             assert !pending.ok
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path, MISSION, ATTEMPT_B, PERM_SUCCESSOR, acc_decision(REQ_SUCCESSOR, .Allow),
             )?
-            let written = host_blood.workers.invoke_guarded(
+            let written = host_blood.permissions.invoke_guarded(
                 run_b, .Existing { permission_id: PERM_SUCCESSOR.clone() }, scope_b, acc_write("SUCCESSOR.md", "new\n"),
             )
             assert written.ok
             assert std.sys.Fs.read_text(std.path.join(worktree_b, "SUCCESSOR.md"))? == "new\n"
-            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_B)?.len() == 1
+            assert host_blood.permissions.list_permissions(db_path, MISSION, ATTEMPT_B)?.len() == 1
         }
     }
 }

@@ -18,9 +18,9 @@ priv fn llt_cell() -> std.sync.Shared<std.sync.Mutex<LlSeal>> {
 
 priv layer LlCheckpoint(
     cell: view std.sync.Shared<std.sync.Mutex<LlSeal>>,
-): host_blood.workers.Checkpoint {
-    fn seal(run: host_blood.workers.CoordinationRun, _ts_ms: u64) -> str fails {
-        host_blood.workers.CheckpointError,
+): host_blood.missions.workers.Checkpoint {
+    fn seal(run: host_blood.missions.workers.CoordinationRun, _ts_ms: u64) -> str fails {
+        host_blood.missions.workers.CheckpointError,
     } {
         std.sync.Shared.with_mutex(cell) { mut state =>
             state.seals += 1u64
@@ -166,7 +166,7 @@ priv fn llt_call(
     name: str,
     args_json: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
-    std.sys.Clock, std.sys.Fs, host_blood.workers.Checkpoint,
+    std.sys.Clock, std.sys.Fs, host_blood.missions.workers.Checkpoint,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Env,

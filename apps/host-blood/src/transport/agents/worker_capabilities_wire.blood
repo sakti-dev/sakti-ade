@@ -7,8 +7,8 @@ priv const PI_MODELS_PATH: str = "/v1/worker-runtime-capabilities/pi/models"
 /// rows and model metadata.
 pub fn worker_capabilities_wire(
     route: IrohRoute,
-    extra: Vec<host_blood.workers.ProviderCapability>,
-    built_in: Option<host_blood.workers.ProviderCapability>,
+    extra: Vec<host_blood.agents.ProviderCapability>,
+    built_in: Option<host_blood.agents.ProviderCapability>,
     models: Vec<host_blood.agents.AgentModel>,
 ) -> Option<str> {
     if route.path == PI_MODELS_PATH {
@@ -23,7 +23,7 @@ pub fn worker_capabilities_wire(
     if route.method != "GET" {
         return .Some(iroh_error(405, "method_not_allowed"))
     }
-    let catalog = host_blood.workers.capability_catalog(extra, built_in) catch {
+    let catalog = host_blood.agents.capability_catalog(extra, built_in) catch {
         _ => return .Some(iroh_error(503, "store_unavailable")),
     }
     .Some(iroh_reply(200, catalog))
@@ -40,9 +40,9 @@ priv fn worker_capabilities_route(route: IrohRoute) -> Option<str> needs {
         return .Some(iroh_error(405, "method_not_allowed"))
     }
     if route.path == CAPABILITIES_PATH {
-        let vibe = host_blood.workers.production_vibe()
+        let vibe = host_blood.agents.production_vibe()
         return worker_capabilities_wire(route, [], .Some(vibe), [])
     }
-    let models = host_blood.workers.pi_model_inventory()
+    let models = host_blood.agents.pi_model_inventory()
     worker_capabilities_wire(route, [], .None, models)
 }

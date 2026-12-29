@@ -176,11 +176,11 @@ pub fn resolve_takeover_mount(
         .Ok(.None) => return .Err(.InactiveTakeover),
         .Err(error) => return .Err(error),
     }
-    let worktree = match host_blood.workers.validate_takeover_worktree(
+    let worktree = match host_blood.missions.workers.validate_takeover_worktree(
         takeover.project_id.clone(), takeover.attempt_id.clone(), takeover.base_commit.clone(),
     ) {
         .Ok(value) => value,
-        .Err(host_blood.workers.CheckpointError.StaleAttempt) => return .Err(.StaleTurn),
+        .Err(host_blood.missions.workers.CheckpointError.StaleAttempt) => return .Err(.StaleTurn),
         .Err(_) => return .Err(.ReplacedWorktree),
     }
     // A takeover may complete, cancel, or change generation while Git runs.
@@ -487,7 +487,7 @@ priv fn ta_pin_status(
     build_id: str,
     slice_id: str,
     takeover: TaTakeover,
-    worktree: host_blood.workers.TakeoverWorktree,
+    worktree: host_blood.missions.workers.TakeoverWorktree,
 ) -> Result<bool, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
 } {
@@ -547,7 +547,7 @@ priv fn ta_pin_worktree(
     build_id: str,
     slice_id: str,
     takeover: TaTakeover,
-    worktree: host_blood.workers.TakeoverWorktree,
+    worktree: host_blood.missions.workers.TakeoverWorktree,
 ) -> () needs {
     std.sys.Fs, std.sys.Clock,
 } fails { TakeoverAccessError } {

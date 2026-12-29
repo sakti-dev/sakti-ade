@@ -60,18 +60,18 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
         }
         provide {
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
-            host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
+            host_blood.projects.onboarding.Review.Git, host_blood.missions.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.Host,
             host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), data_dir.clone(), cwd),
-            host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
-            host_blood.workers.WorkerTools, host_blood.toolkits.codemode.NoCancellation,
+            host_blood.missions.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
+            host_blood.missions.workers.WorkerTools, host_blood.toolkits.codemode.NoCancellation,
             host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,
-            host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
+            host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
                 selection: host_blood.agents.managed_default(),
                 context_db: .Some(path.clone()),
             }),
         } {
-            let outcome = host_blood.workers.Worker.run(claim)
+            let outcome = host_blood.missions.workers.Worker.run(claim)
             let _ = host_blood.missions.work_slices.Slices.finish(claim, outcome, host_blood.util.now_ms()) ?? return -1
             return 1
         }

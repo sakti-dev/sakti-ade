@@ -147,8 +147,8 @@ priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn rb_run(generation: u64) -> host_blood.workers.PermissionRun {
-    host_blood.workers.PermissionRun {
+priv fn rb_run(generation: u64) -> host_blood.permissions.PermissionRun {
+    host_blood.permissions.PermissionRun {
         mission_id: RB_MISSION, build_id: RB_BUILD, slice_id: RB_SLICE,
         attempt_id: RB_ATTEMPT, generation: generation, project_id: RB_PROJECT,
         mode: .AskForApproval,
@@ -184,7 +184,7 @@ priv fn rb_replay(id: str, pipe: Option<str>) -> host_blood.toolkits.codemode.To
 priv fn rb_invoke(
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-    run: host_blood.workers.PermissionRun,
+    run: host_blood.permissions.PermissionRun,
     db_path: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.ToolDispatcher,
@@ -201,8 +201,8 @@ priv fn rb_invoke(
     }
 }
 
-priv fn rb_decision(request_id: str, decision: host_blood.workers.PermissionDecision) -> host_blood.workers.PermissionDecisionRequest {
-    host_blood.workers.PermissionDecisionRequest { request_id: request_id.clone(), decision: decision }
+priv fn rb_decision(request_id: str, decision: host_blood.permissions.PermissionDecision) -> host_blood.permissions.PermissionDecisionRequest {
+    host_blood.permissions.PermissionDecisionRequest { request_id: request_id.clone(), decision: decision }
 }
 
 priv fn rb_pending_id(reply: host_blood.toolkits.codemode.ToolReply) -> str {
@@ -242,15 +242,15 @@ test "restricted bash: pending and denied never launch, allow consumes exactly o
             assert rb_file(std.path.join(root.clone(), "denied.txt")) == "missing"
             let denied_id = rb_pending_id(pending)
             assert denied_id.len() > 3u64
-            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Pending
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Pending
+            assert host_blood.permissions.answer_permission(
                 db_path.clone(), RB_MISSION, RB_ATTEMPT, denied_id, rb_decision("rb-deny", .Deny),
             )?
             let denied = rb_invoke(scope, denied_call, run, db_path.clone())
             assert !denied.ok
             assert denied.result_json.contains("permission_denied")
             assert rb_file(std.path.join(root.clone(), "denied.txt")) == "missing"
-            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Denied
+            assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Denied
 
             let allowed_call = rb_command("printf 'one\\n' >> count.txt")
             let pending_allow = rb_invoke(scope, allowed_call, run, db_path.clone())
@@ -258,7 +258,7 @@ test "restricted bash: pending and denied never launch, allow consumes exactly o
             let allowed_id = rb_pending_id(pending_allow)
             assert allowed_id != denied_id
             assert rb_file(std.path.join(root.clone(), "count.txt")) == "missing"
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path.clone(), RB_MISSION, RB_ATTEMPT, allowed_id, rb_decision("rb-allow", .Allow),
             )?
             assert rb_file(std.path.join(root.clone(), "count.txt")) == "missing"
@@ -293,7 +293,7 @@ test "restricted bash: changed command or cwd needs its own consent" {
             let pending = rb_invoke(scope, original, run, db_path.clone())
             assert !pending.ok
             let original_id = rb_pending_id(pending)
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path.clone(), RB_MISSION, RB_ATTEMPT, original_id, rb_decision("rb-arg-allow", .Allow),
             )?
             let changed = rb_invoke(scope, rb_command("printf 'b' > arg.txt"), run, db_path.clone())
@@ -302,18 +302,18 @@ test "restricted bash: changed command or cwd needs its own consent" {
             let changed_id = rb_pending_id(changed)
             assert changed_id != original_id
             assert rb_file(std.path.join(root.clone(), "arg.txt")) == "missing"
-            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 2
+            assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 2
             let exact = rb_invoke(scope, original, run, db_path.clone())
             assert exact.ok
             assert rb_file(std.path.join(root.clone(), "arg.txt")) == "a"
-            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Consumed
+            assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Consumed
 
             let sub_call = rb_command_cwd("printf 'sub' > nested.txt", "sub")
             let sub_pending = rb_invoke(scope, sub_call, run, db_path.clone())
             assert !sub_pending.ok
             assert sub_pending.result_json.contains("approval_required")
             let sub_id = rb_pending_id(sub_pending)
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path.clone(), RB_MISSION, RB_ATTEMPT, sub_id, rb_decision("rb-sub-allow", .Allow),
             )?
             let moved = rb_invoke(scope, rb_command("printf 'sub' > nested.txt"), run, db_path.clone())
@@ -350,7 +350,7 @@ test "restricted bash: changed target identity or generation requires fresh cons
                 rb_pending_id(pending)
             }
         }
-        assert host_blood.workers.answer_permission(
+        assert host_blood.permissions.answer_permission(
             db_path.clone(), RB_MISSION, RB_ATTEMPT, first_id, rb_decision("rb-id-allow", .Allow),
         )?
         let old_root = std.path.join(tmp.path(), "old-worktree")
@@ -363,7 +363,7 @@ test "restricted bash: changed target identity or generation requires fresh cons
             let swapped_id = rb_pending_id(swapped)
             assert swapped_id != first_id
             assert rb_file(std.path.join(root.clone(), "target.txt")) == "missing"
-            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[1].status is .Pending
+            assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[1].status is .Pending
         }
         rb_set_generation(db_path.clone(), 1u64)?
         provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
@@ -379,7 +379,7 @@ test "restricted bash: changed target identity or generation requires fresh cons
             assert fresh.result_json.contains("approval_required")
             let fresh_id = rb_pending_id(fresh)
             assert fresh_id != first_id
-            assert host_blood.workers.answer_permission(
+            assert host_blood.permissions.answer_permission(
                 db_path.clone(), RB_MISSION, RB_ATTEMPT, fresh_id, rb_decision("rb-gen-allow", .Allow),
             )?
             let applied = rb_invoke(scope, call, run1, db_path.clone())
@@ -408,7 +408,7 @@ test "restricted bash: plain saved replay is read-only owner-checked and filter 
                 let pending = rb_invoke(scope, call, run, db_path.clone())
                 assert !pending.ok
                 let permission_id = rb_pending_id(pending)
-                assert host_blood.workers.answer_permission(
+                assert host_blood.permissions.answer_permission(
                     db_path.clone(), RB_MISSION, RB_ATTEMPT, permission_id, rb_decision("rb-replay-allow", .Allow),
                 )?
                 let applied = rb_invoke(scope, call, run, db_path.clone())
@@ -421,7 +421,7 @@ test "restricted bash: plain saved replay is read-only owner-checked and filter 
                 let plain = rb_invoke(scope, rb_replay(output_id.clone(), .None), run, db_path.clone())
                 assert plain.ok
                 assert rb_result(plain).output == "replay-body"
-                assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 1
+                assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 1
 
                 let filter_call = rb_replay(output_id.clone(), .Some("tr a-z A-Z"))
                 let filtered_pending = rb_invoke(scope, filter_call, run, db_path.clone())
@@ -429,8 +429,8 @@ test "restricted bash: plain saved replay is read-only owner-checked and filter 
                 assert filtered_pending.result_json.contains("approval_required")
                 let filter_id = rb_pending_id(filtered_pending)
                 assert filter_id != permission_id
-                assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 2
-                assert host_blood.workers.answer_permission(
+                assert host_blood.permissions.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 2
+                assert host_blood.permissions.answer_permission(
                     db_path.clone(), RB_MISSION, RB_ATTEMPT, filter_id, rb_decision("rb-filter-allow", .Allow),
                 )?
                 let filtered = rb_invoke(scope, filter_call, run, db_path.clone())
@@ -463,8 +463,8 @@ priv struct RbFilterResult {
     pub pipe_exit_code: Option<i64>,
 }
 
-priv fn rb_full_run() -> host_blood.workers.PermissionRun {
-    host_blood.workers.PermissionRun {
+priv fn rb_full_run() -> host_blood.permissions.PermissionRun {
+    host_blood.permissions.PermissionRun {
         mission_id: RB_MISSION, build_id: RB_BUILD, slice_id: RB_SLICE,
         attempt_id: RB_ATTEMPT, generation: 0u64, project_id: RB_PROJECT,
         mode: .FullAccess,

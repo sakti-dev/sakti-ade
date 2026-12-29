@@ -1714,7 +1714,7 @@ pub fn complete_takeover_manage(
     args_json: str,
     ts_ms: u64,
 ) -> str needs {
-    std.sys.Fs, std.sys.Clock, host_blood.workers.Checkpoint,
+    std.sys.Fs, std.sys.Clock, host_blood.missions.workers.Checkpoint,
     host_blood.projects.Store,
     std.sys.Process, std.sys.Env,
 } fails { LeaderToolError } {
@@ -1730,7 +1730,7 @@ pub fn complete_takeover_manage(
         .Done { receipt } => return receipt,
         .Seal { target } => target,
     }
-    let run = host_blood.workers.CoordinationRun {
+    let run = host_blood.missions.workers.CoordinationRun {
         mission_id: mission_id.clone(),
         build_id: build_id.clone(),
         slice_id: target.slice_id.clone(),
@@ -1738,8 +1738,8 @@ pub fn complete_takeover_manage(
         attempt_id: target.attempt_id.clone(),
         generation: target.fenced_version,
     }
-    let result_commit = host_blood.workers.Checkpoint.seal(run, ts_ms) catch {
-        host_blood.workers.CheckpointError.StaleAttempt => return "{\"error\":\"stale\"}",
+    let result_commit = host_blood.missions.workers.Checkpoint.seal(run, ts_ms) catch {
+        host_blood.missions.workers.CheckpointError.StaleAttempt => return "{\"error\":\"stale\"}",
         _ => return "{\"error\":\"blocked\",\"reason\":\"checkpoint_unavailable\"}",
     }
     let .Some(diff) = lt_takeover_diff(target.clone(), result_commit.clone()) else {
@@ -1892,7 +1892,7 @@ pub layer LeaderCoordinationTools(
     mission_id: str,
     build_id: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
-    std.sys.Clock, std.sys.Fs, host_blood.workers.Checkpoint,
+    std.sys.Clock, std.sys.Fs, host_blood.missions.workers.Checkpoint,
     host_blood.projects.Store, host_blood.projects.onboarding.Review,
     std.sys.Process, std.sys.Env,
 } {

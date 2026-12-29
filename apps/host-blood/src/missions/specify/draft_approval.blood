@@ -74,9 +74,9 @@ priv fn draft_mutation(
         id.clone()
     }
     let validated = match if canonical {
-        host_blood.workers.validate_canonical_mutation(project, call)
+        host_blood.permissions.validate_canonical_mutation(project, call)
     } else {
-        host_blood.workers.validate_workspace_mutation(project, call)
+        host_blood.permissions.validate_workspace_mutation(project, call)
     } {
         .Ok(value) => value,
         .Err(code) => return refused(code),
@@ -121,7 +121,7 @@ pub fn admit_draft_action(
     let tool = if leader_approval_workspace_mutation(ticket.action.tool)
         && !leader_canonical_mutation(ticket.action.tool) { "write".clone() }
         else { ticket.action.tool.clone() }
-    if host_blood.workers.needs_approval(mode, tool) {
+    if host_blood.permissions.needs_approval(mode, tool) {
         let ticket = ticket.clone()
         ticket.action.project = .Some(project.clone())
         ticket.action.target = .Some(pin.clone())

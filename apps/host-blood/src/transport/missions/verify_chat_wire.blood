@@ -122,15 +122,15 @@ pub fn verify_follow_route(
     let allowed = if rework || messages { method == "POST" } else { method == "GET" }
     if !allowed { return .Some(iroh_error(405, "invalid_request")) }
     let mission = parts[3]
-    if !host_blood.workers.attempt_details.canonical_uuid(mission.clone()) {
+    if !host_blood.missions.workers.attempt_details.canonical_uuid(mission.clone()) {
         return .Some(iroh_error(400, "invalid_request"))
     }
     let path_db = verify_follow_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
     if rework {
         let envelope = std.json.decode<VerifyReworkEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         let body = envelope.body
-        if !host_blood.workers.attempt_details.canonical_uuid(body.request_id.clone())
-            || !host_blood.workers.attempt_details.canonical_uuid(body.review_id.clone())
+        if !host_blood.missions.workers.attempt_details.canonical_uuid(body.request_id.clone())
+            || !host_blood.missions.workers.attempt_details.canonical_uuid(body.review_id.clone())
         {
             return .Some(iroh_error(400, "invalid_request"))
         }
@@ -150,8 +150,8 @@ pub fn verify_follow_route(
     }
     let review = parts[6]
     let run = parts[8]
-    if !host_blood.workers.attempt_details.canonical_uuid(review.clone())
-        || !host_blood.workers.attempt_details.canonical_uuid(run.clone())
+    if !host_blood.missions.workers.attempt_details.canonical_uuid(review.clone())
+        || !host_blood.missions.workers.attempt_details.canonical_uuid(run.clone())
     {
         return .Some(iroh_error(400, "invalid_request"))
     }

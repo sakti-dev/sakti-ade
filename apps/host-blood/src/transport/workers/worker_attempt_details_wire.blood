@@ -1,12 +1,12 @@
 namespace host_blood
 
-priv fn wad_error(error: host_blood.workers.attempt_details.Error) -> str {
+priv fn wad_error(error: host_blood.missions.workers.attempt_details.Error) -> str {
     match error {
-        host_blood.workers.attempt_details.Error.InvalidRequest => iroh_error(400, "invalid_request"),
-        host_blood.workers.attempt_details.Error.MissingMission => iroh_error(404, "mission_not_found"),
-        host_blood.workers.attempt_details.Error.MissingSlice => iroh_error(404, "work_slice_not_found"),
-        host_blood.workers.attempt_details.Error.MissingAttempt => iroh_error(404, "attempt_not_found"),
-        host_blood.workers.attempt_details.Error.StoreUnavailable => iroh_error(503, "store_unavailable"),
+        host_blood.missions.workers.attempt_details.Error.InvalidRequest => iroh_error(400, "invalid_request"),
+        host_blood.missions.workers.attempt_details.Error.MissingMission => iroh_error(404, "mission_not_found"),
+        host_blood.missions.workers.attempt_details.Error.MissingSlice => iroh_error(404, "work_slice_not_found"),
+        host_blood.missions.workers.attempt_details.Error.MissingAttempt => iroh_error(404, "attempt_not_found"),
+        host_blood.missions.workers.attempt_details.Error.StoreUnavailable => iroh_error(503, "store_unavailable"),
     }
 }
 
@@ -36,7 +36,7 @@ priv fn wad_page(query: Option<str>) -> Option<(Option<str>, u64)> {
         let key = parts[0]
         let value = parts[1]
         if key == "cursor" && cursor.is_none() {
-            if !host_blood.workers.attempt_details.canonical_uuid(value.clone()) {
+            if !host_blood.missions.workers.attempt_details.canonical_uuid(value.clone()) {
                 return .None
             }
             cursor = .Some(value.clone())
@@ -86,39 +86,39 @@ priv fn worker_attempt_details_route_for_action(action: str, ctx: RequestCtx) ->
         if query is .Some(_) {
             return .Some(iroh_error(400, "invalid_request"))
         }
-        if !host_blood.workers.attempt_details.canonical_uuid(mission.clone()) {
+        if !host_blood.missions.workers.attempt_details.canonical_uuid(mission.clone()) {
             return .Some(iroh_error(400, "invalid_request"))
         }
         let path = wad_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
-        let reply = host_blood.workers.attempt_details.blockers(path, mission.clone()) catch {
+        let reply = host_blood.missions.workers.attempt_details.blockers(path, mission.clone()) catch {
             error => return .Some(wad_error(error)),
         }
         return .Some(iroh_reply(200, reply))
     }
     let slice_id = ctx.param("slice_id") ?? return .None
     if history {
-        if !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
-            || !host_blood.workers.attempt_details.valid_slice_id(slice_id.clone()) {
+        if !host_blood.missions.workers.attempt_details.canonical_uuid(mission.clone())
+            || !host_blood.missions.workers.attempt_details.valid_slice_id(slice_id.clone()) {
             return .Some(iroh_error(400, "invalid_request"))
         }
         let .Some(page) = wad_page(query) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
         let path = wad_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
-        let reply = host_blood.workers.attempt_details.history(path, mission.clone(), slice_id.clone(), page.0, page.1) catch {
+        let reply = host_blood.missions.workers.attempt_details.history(path, mission.clone(), slice_id.clone(), page.0, page.1) catch {
             error => return .Some(wad_error(error)),
         }
         return .Some(iroh_reply(200, reply))
     }
     let attempt_id = ctx.param("attempt_id") ?? return .None
     if query is .Some(_)
-        || !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
-        || !host_blood.workers.attempt_details.valid_slice_id(slice_id.clone())
-        || !host_blood.workers.attempt_details.canonical_uuid(attempt_id.clone()) {
+        || !host_blood.missions.workers.attempt_details.canonical_uuid(mission.clone())
+        || !host_blood.missions.workers.attempt_details.valid_slice_id(slice_id.clone())
+        || !host_blood.missions.workers.attempt_details.canonical_uuid(attempt_id.clone()) {
         return .Some(iroh_error(400, "invalid_request"))
     }
     let path = wad_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
-    let reply = host_blood.workers.attempt_details.detail(path, mission.clone(), slice_id.clone(), attempt_id.clone()) catch {
+    let reply = host_blood.missions.workers.attempt_details.detail(path, mission.clone(), slice_id.clone(), attempt_id.clone()) catch {
         error => return .Some(wad_error(error)),
     }
     .Some(iroh_reply(200, reply))

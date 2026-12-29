@@ -1112,22 +1112,22 @@ test "pause races finish, resume uses the same attempt at a greater generation, 
         assert ms_text(path, "SELECT json_extract(envelope,'$.event.delta')
                              FROM chat_stream_events ORDER BY seq DESC LIMIT 1")?
             == .Some("text from resumed Worker")
-        let first_chat = host_blood.workers.read_chat(
+        let first_chat = host_blood.missions.workers.read_chat(
             path, MS_MISSION, "a", .Some(MS_ATTEMPT_A),
-            host_blood.workers.ChatPage { attempt_id: .Some(MS_ATTEMPT_A), after_message: 0u64, after_reply: 0u64, limit: 1u64 },
+            host_blood.missions.workers.ChatPage { attempt_id: .Some(MS_ATTEMPT_A), after_message: 0u64, after_reply: 0u64, limit: 1u64 },
         )?
         assert first_chat.replies.len() == 1u64
         assert !first_chat.replies[0u64].running
         assert first_chat.next_reply_cursor == .Some(1u64)
-        let resumed_chat = host_blood.workers.read_chat(
+        let resumed_chat = host_blood.missions.workers.read_chat(
             path, MS_MISSION, "a", .Some(MS_ATTEMPT_A),
-            host_blood.workers.ChatPage { attempt_id: .Some(MS_ATTEMPT_A), after_message: 0u64, after_reply: 1u64, limit: 1u64 },
+            host_blood.missions.workers.ChatPage { attempt_id: .Some(MS_ATTEMPT_A), after_message: 0u64, after_reply: 1u64, limit: 1u64 },
         )?
         assert resumed_chat.replies.len() == 1u64
         assert resumed_chat.replies[0u64].running
         assert resumed_chat.replies[0u64].text == "text from resumed Worker"
         assert resumed_chat.next_reply_cursor.is_none()
-        let saved_handoff = host_blood.workers.read_handoff(path, MS_MISSION, "a", MS_ATTEMPT_A)?
+        let saved_handoff = host_blood.missions.workers.read_handoff(path, MS_MISSION, "a", MS_ATTEMPT_A)?
         let .Some(handoff) = saved_handoff.handoff else { assert false; return }
         assert saved_handoff.build_id == graph.build_id
         assert handoff.project_id == MS_PROJECT_A

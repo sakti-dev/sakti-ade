@@ -8,7 +8,7 @@ priv struct WorkerMutationProject {
 /// Resolve canonical mutation selectors before Restricted Worker approval
 /// admission. The downstream tool still decodes the complete strict request.
 priv fn worker_mutation_project_error(
-    run: host_blood.workers.PermissionRun,
+    run: host_blood.permissions.PermissionRun,
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> Option<str> needs { host_blood.toolkits.workspace.ProjectNames } {
@@ -242,7 +242,7 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
                 }
                 host_blood.toolkits.workspace.structured_tool(scope, call)
             },
-            _ => host_blood.workers.worker_workspace_tool(scope, call),
+            _ => host_blood.missions.workers.worker_workspace_tool(scope, call),
         }
     }
 }

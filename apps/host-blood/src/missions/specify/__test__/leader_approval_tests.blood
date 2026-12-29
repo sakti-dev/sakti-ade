@@ -280,7 +280,7 @@ priv fn lat_grant(
         host_blood.projects.SqliteStore(db.clone()),
         host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git,
-        host_blood.workers.WorkerDraftRoot(data.clone()),
+        host_blood.missions.workers.WorkerDraftRoot(data.clone()),
     } {
         leader_approval_grant(db, lat_scope(), project_id)
     }
@@ -302,7 +302,7 @@ priv fn lat_verify(
         host_blood.projects.SqliteStore(db.clone()),
         host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git,
-        host_blood.workers.WorkerDraftRoot(data.clone()),
+        host_blood.missions.workers.WorkerDraftRoot(data.clone()),
     } {
         leader_approval_verify_grant(db, lat_scope(), project_id, granted)
     }
@@ -347,7 +347,7 @@ test "build leader approval grant binds exact turn build version pin and mode" {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
             host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
             LeaderApprovalAuthority(db.clone()),
         } {
@@ -447,7 +447,7 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
             host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
             LeaderApprovalAuthority(db.clone()),
         } {
@@ -497,7 +497,7 @@ test "build leader approval switch mode uses exact grant and refuses changed mod
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
             host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
             LeaderApprovalAuthority(db.clone()),
         } {
@@ -562,7 +562,7 @@ test "build leader approval refuses stale owner build pin and fences" {
             host_blood.projects.SqliteStore(db.clone()),
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git,
-            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.missions.workers.WorkerDraftRoot(data_root.clone()),
             LeaderApprovalAuthority(db.clone()),
         } {
             let .Ok(grant) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {

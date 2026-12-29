@@ -16,8 +16,8 @@ priv fn rs_scope() -> host_blood.toolkits.codemode.RunScope {
     }
 }
 
-priv fn rs_run() -> host_blood.workers.PermissionRun {
-    host_blood.workers.PermissionRun {
+priv fn rs_run() -> host_blood.permissions.PermissionRun {
+    host_blood.permissions.PermissionRun {
         mission_id: RS_MISSION,
         build_id: "build-scan",
         slice_id: "slice-scan",
@@ -28,17 +28,17 @@ priv fn rs_run() -> host_blood.workers.PermissionRun {
     }
 }
 
-priv layer RsGate: host_blood.workers.PermissionGate {
-    fn live(_run: host_blood.workers.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
+priv layer RsGate: host_blood.permissions.PermissionGate {
+    fn live(_run: host_blood.permissions.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
         true
     }
 
     fn open_permission(
-        _run: host_blood.workers.PermissionRun,
+        _run: host_blood.permissions.PermissionRun,
         permission_id: str,
-        _action: host_blood.workers.PermissionAction,
-    ) -> host_blood.workers.PermissionView fails { host_blood.missions.delivery.Error } {
-        host_blood.workers.PermissionView {
+        _action: host_blood.permissions.PermissionAction,
+    ) -> host_blood.permissions.PermissionView fails { host_blood.missions.delivery.Error } {
+        host_blood.permissions.PermissionView {
             permission_id: permission_id.clone(),
             attempt_id: "",
             generation: 0u64,
@@ -50,10 +50,10 @@ priv layer RsGate: host_blood.workers.PermissionGate {
     }
 
     fn consume_permission(
-        _run: host_blood.workers.PermissionRun,
+        _run: host_blood.permissions.PermissionRun,
         _permission_id: str,
-        _action: host_blood.workers.PermissionAction,
-    ) -> host_blood.workers.PermissionStatus fails { host_blood.missions.delivery.Error } {
+        _action: host_blood.permissions.PermissionAction,
+    ) -> host_blood.permissions.PermissionStatus fails { host_blood.missions.delivery.Error } {
         .Allowed
     }
 }
@@ -116,7 +116,7 @@ priv fn rs_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { st
 priv fn rs_invoke(
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-    run: host_blood.workers.PermissionRun,
+    run: host_blood.permissions.PermissionRun,
     root: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
     provide {

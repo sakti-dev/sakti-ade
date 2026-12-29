@@ -3,8 +3,8 @@ namespace host_blood
 /// The normal runnable claim supplies every Worker coordination selector.
 pub fn coordination_run_for_claim(
     claim: host_blood.missions.work_slices.Claim,
-) -> host_blood.workers.CoordinationRun {
-    host_blood.workers.CoordinationRun {
+) -> host_blood.missions.workers.CoordinationRun {
+    host_blood.missions.workers.CoordinationRun {
         mission_id: claim.build.mission_id.clone(),
         build_id: claim.build.build_id.clone(),
         slice_id: claim.slice.slice_id.clone(),
@@ -19,13 +19,13 @@ pub fn worker_coordination_tool_names() -> Vec<str> {
 }
 
 pub fn worker_coordination_scope_matches(
-    run: host_blood.workers.CoordinationRun,
+    run: host_blood.missions.workers.CoordinationRun,
     scope: host_blood.toolkits.codemode.RunScope,
 ) -> bool {
     scope.mission_id == run.mission_id && scope.attempt_id == run.attempt_id
 }
 
-priv fn wcr_valid_run(run: host_blood.workers.CoordinationRun) -> bool {
+priv fn wcr_valid_run(run: host_blood.missions.workers.CoordinationRun) -> bool {
     !run.mission_id.is_empty() && run.mission_id.len() <= 128u64
         && !run.build_id.is_empty() && run.build_id.len() <= 128u64
         && !run.slice_id.is_empty() && run.slice_id.len() <= 128u64
@@ -60,7 +60,7 @@ priv fn wcr_optional_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<s
 /// and every tool call regardless of the permission mode.
 pub fn worker_coordination_live(
     db_path: str,
-    run: host_blood.workers.CoordinationRun,
+    run: host_blood.missions.workers.CoordinationRun,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !wcr_valid_run(run.clone()) { return false }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return false }
@@ -116,7 +116,7 @@ pub fn worker_coordination_live(
 /// `worker.complete` for this exact attempt and generation.
 pub fn worker_completion_witness(
     db_path: str,
-    run: host_blood.workers.CoordinationRun,
+    run: host_blood.missions.workers.CoordinationRun,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !wcr_valid_run(run.clone()) { return .None }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .None }
@@ -206,10 +206,10 @@ priv fn wcr_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
 /// the saved result and witness instead of sealing again.
 pub layer WorkerCoordinationDispatcher(
     db_path: str,
-    run: host_blood.workers.CoordinationRun,
+    run: host_blood.missions.workers.CoordinationRun,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
-    host_blood.workers.Checkpoint,
+    host_blood.missions.workers.Checkpoint,
     std.sys.Clock, std.sys.Fs,
 } {
     fn invoke(
@@ -225,7 +225,7 @@ pub layer WorkerCoordinationDispatcher(
             return wcr_refused("stale_attempt")
         }
         provide {
-            host_blood.workers.WorkerCoordinationTools(db_path.clone(), run.clone()),
+            host_blood.missions.workers.WorkerCoordinationTools(db_path.clone(), run.clone()),
         } {
             host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
@@ -237,7 +237,7 @@ pub layer WorkerCoordinationDispatcher(
 /// made inside the same script after `worker.complete` cannot reach an effect.
 pub layer WorkerCoordinationCallFence(
     db_path: str,
-    run: host_blood.workers.CoordinationRun,
+    run: host_blood.missions.workers.CoordinationRun,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     std.sys.Clock, std.sys.Fs,
@@ -280,7 +280,7 @@ pub layer WorkerCoordinationCallFence(
 /// durable Code Mode runtime.
 pub layer WorkerCoordinationRuntime(
     db_path: str,
-    run: host_blood.workers.CoordinationRun,
+    run: host_blood.missions.workers.CoordinationRun,
 ): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.Runtime, std.sys.Fs, std.sys.Clock,
 } {

@@ -1,0 +1,255 @@
+namespace host_blood.permissions
+
+/// The private working directory a confined provider starts in.
+pub const RESTRICTED_SESSION_CWD: str = "/tmp/session"
+
+priv const MAX_PATH_BYTES: u64 = 4096u64
+priv const TMP_TMPFS_BYTES: str = "67108864"
+
+/// Build the verified bubblewrap launch plan for one confined local ACP provider.
+///
+/// The Host supplies every path here; nothing is resolved from PATH or inherited
+/// from the ambient environment. Only the explicitly listed runtime roots are
+/// mounted (read-only at their canonical paths), `/dev` is a fresh device mount,
+/// `/tmp` is a private bounded tmpfs, and all other host paths, sockets, and
+/// namespaces are absent. The provider starts on the ACP stdio pipes with a clean
+/// environment and a writable private session directory.
+pub fn restricted_launch(provider: RestrictedProvider) -> RestrictedLaunch needs {
+    std.sys.Fs
+} fails { host_blood.missions.delivery.Error } {
+    let launcher = canonical_file(provider.launcher)?
+    if !user_namespaces_available() {
+        fail .InvalidRequest
+    }
+    let roots = canonical_runtime_roots(provider.runtime_roots)?
+    let executable = canonical_file(provider.executable)?
+    if !inside_any_root(roots, executable) {
+        fail .InvalidRequest
+    }
+    for i in 0..provider.arguments.len() {
+        if provider.arguments[i].contains("\0") {
+            fail .InvalidRequest
+        }
+    }
+    let sandbox_path = runtime_path(roots, executable)?
+    let arguments: Vec<str> = [
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+    ]
+    for i in 0..roots.len() {
+        let root = roots[i]
+        arguments.push("--ro-bind")
+        arguments.push(root.clone())
+        arguments.push(root.clone())
+    }
+    arguments.push("--dev")
+    arguments.push("/dev")
+    arguments.push("--size")
+    arguments.push(TMP_TMPFS_BYTES.clone())
+    arguments.push("--tmpfs")
+    arguments.push("/tmp")
+    arguments.push("--dir")
+    arguments.push(RESTRICTED_SESSION_CWD.clone())
+    arguments.push("--setenv")
+    arguments.push("HOME")
+    arguments.push("/tmp")
+    arguments.push("--setenv")
+    arguments.push("TMPDIR")
+    arguments.push("/tmp")
+    arguments.push("--setenv")
+    arguments.push("PATH")
+    arguments.push(sandbox_path)
+    arguments.push("--setenv")
+    arguments.push("LC_ALL")
+    arguments.push("C")
+    arguments.push("--chdir")
+    arguments.push(RESTRICTED_SESSION_CWD.clone())
+    arguments.push("--")
+    arguments.push(executable)
+    for i in 0..provider.arguments.len() {
+        arguments.push(provider.arguments[i].clone())
+    }
+    RestrictedLaunch {
+        program: launcher,
+        arguments: arguments,
+        session_cwd: RESTRICTED_SESSION_CWD.clone(),
+    }
+}
+
+/// Whether the kernel currently offers unprivileged user namespaces to the
+/// launcher. Any disabled or unreadable switch fails closed.
+priv fn user_namespaces_available() -> bool needs { std.sys.Fs } {
+    let max_path = "/proc/sys/user/max_user_namespaces"
+    if !(std.sys.Fs.exists(max_path) ?? false) {
+        return false
+    }
+    let max_text = std.sys.Fs.read_text(max_path) ?? return false
+    let maximum = std.num.parse_u64(max_text.trim()) ?? return false
+    if maximum == 0 {
+        return false
+    }
+    let clone_path = "/proc/sys/kernel/unprivileged_userns_clone"
+    if std.sys.Fs.exists(clone_path) ?? true {
+        let clone_text = std.sys.Fs.read_text(clone_path) ?? return false
+        if clone_text.trim() == "0" {
+            return false
+        }
+    }
+    let apparmor_path = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    if std.sys.Fs.exists(apparmor_path) ?? true {
+        let apparmor_text = std.sys.Fs.read_text(apparmor_path) ?? return false
+        if apparmor_text.trim() == "1" {
+            return false
+        }
+    }
+    true
+}
+
+/// Canonical absolute path with no NUL bytes.
+priv fn valid_absolute(raw: str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_PATH_BYTES
+        && std.path.is_abs(raw)
+        && !raw.contains("\0")
+}
+
+/// Resolve an absolute configuration path once so every later decision and
+/// every sandbox mount uses the same target.
+priv fn canonical_absolute(raw: str) -> str needs { std.sys.Fs } fails { host_blood.missions.delivery.Error } {
+    if !valid_absolute(raw) {
+        fail .InvalidRequest
+    }
+    let resolved = std.path.resolve(raw) catch {
+        std.sys.IoError { .. } => fail .InvalidRequest,
+    }
+    if !valid_absolute(resolved) {
+        fail .InvalidRequest
+    }
+    resolved
+}
+
+/// An existing regular file, without trusting a symlink that resolves outside
+/// the caller's allowed roots.
+priv fn canonical_file(raw: str) -> str needs { std.sys.Fs } fails { host_blood.missions.delivery.Error } {
+    let resolved = canonical_absolute(raw)?
+    let stat = std.sys.Fs.lstat(resolved) catch {
+        std.sys.IoError { .. } => fail .InvalidRequest,
+    }
+    if stat.kind != .File {
+        fail .InvalidRequest
+    }
+    resolved
+}
+
+/// The explicit read-only runtime closure, each entry absolute, existing,
+/// canonical, a directory, and not a broad host location.
+priv fn canonical_runtime_roots(raw_roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { host_blood.missions.delivery.Error } {
+    if raw_roots.len() == 0 {
+        fail .InvalidRequest
+    }
+    let roots: Vec<str> = []
+    for i in 0..raw_roots.len() {
+        let resolved = canonical_absolute(raw_roots[i])?
+        let stat = std.sys.Fs.lstat(resolved) catch {
+            std.sys.IoError { .. } => fail .InvalidRequest,
+        }
+        if stat.kind != .Dir || broad_host_path(resolved) {
+            fail .InvalidRequest
+        }
+        if !host_blood.util.contains_str(roots, resolved) {
+            roots.push(resolved.clone())
+        }
+    }
+    roots
+}
+
+/// Paths that would expose host credentials, configuration, devices, or whole
+/// system/package trees rather than one provider runtime closure.
+priv fn broad_host_path(path: str) -> bool {
+    if path == "/"
+        || path == "/nix"
+        || path == "/nix/store"
+        || path == "/tmp"
+    {
+        return true
+    }
+    let prefixes = [
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/media",
+        "/mnt",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/srv",
+        "/sys",
+        "/usr",
+        "/var",
+    ]
+    for i in 0..prefixes.len() {
+        let prefix = prefixes[i]
+        if path == prefix {
+            return true
+        }
+        if path.len() > prefix.len()
+            && path.starts_with(prefix)
+            && path.byte(prefix.len()) == '/'
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `path` sits strictly inside one canonical runtime root.
+priv fn inside_any_root(roots: Vec<str>, path: str) -> bool {
+    for i in 0..roots.len() {
+        let root = roots[i]
+        if path.len() > root.len()
+            && path.starts_with(root)
+            && path.byte(root.len()) == '/'
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// A confined PATH containing only the provider executable's directory and the
+/// runtime roots' own `bin` directories. Ambient PATH entries never enter it.
+priv fn runtime_path(roots: Vec<str>, executable: str) -> str needs { std.sys.Fs } fails { host_blood.missions.delivery.Error } {
+    let dirs: Vec<str> = []
+    match try std.path.parent(executable) {
+        .Ok(parent) => add_existing_dir(mut dirs, parent),
+        .Err(_) => fail .InvalidRequest,
+    }
+    for i in 0..roots.len() {
+        let root = roots[i]
+        add_existing_dir(mut dirs, root)
+        add_existing_dir(mut dirs, std.path.join(root, "bin"))
+    }
+    if dirs.len() == 0 {
+        fail .InvalidRequest
+    }
+    std.text.join(dirs, ":")
+}
+
+priv fn add_existing_dir(mut dirs: Vec<str>, path: str) needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) ?? return
+    if stat.kind != .Dir || host_blood.util.contains_str(dirs, path) {
+        return
+    }
+    dirs.push(path.clone())
+}

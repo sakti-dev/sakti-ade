@@ -19,7 +19,7 @@ priv struct RestrictedBashTarget {
 priv fn restricted_bash_action(
     authorization: host_blood.toolkits.workspace.Authorization,
     input: WorkerBashInput,
-) -> host_blood.workers.PermissionAction {
+) -> host_blood.permissions.PermissionAction {
     let target = RestrictedBashTarget {
         project_id: authorization.project_id.clone(),
         worktree_root: authorization.worktree_root.clone(),
@@ -31,7 +31,7 @@ priv fn restricted_bash_action(
         output_id: input.id.clone(),
         timeout_ms: authorization.timeout_ms,
     }
-    host_blood.workers.PermissionAction {
+    host_blood.permissions.PermissionAction {
         tool: "bash",
         path: if authorization.cwd.is_empty() { "." } else { authorization.cwd.clone() },
         args_json: std.json.encode(target),
@@ -48,7 +48,7 @@ priv fn restricted_bash_refused(code: str) -> host_blood.toolkits.codemode.ToolR
 /// Validate the exact Bash call against the current Worker run and pin its
 /// target Authorization before any permission decision or effect.
 priv fn restricted_bash_prepare(
-    run: host_blood.workers.PermissionRun,
+    run: host_blood.permissions.PermissionRun,
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     script_id: str,
@@ -80,7 +80,7 @@ priv fn restricted_bash_prepare(
 /// with no launch; changed target identity, arguments, cwd, or generation
 /// derives a different permission ID and requires new consent.
 pub fn restricted_bash_tool(
-    run: host_blood.workers.PermissionRun,
+    run: host_blood.permissions.PermissionRun,
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     script_id: str,
@@ -89,7 +89,7 @@ pub fn restricted_bash_tool(
     host_blood.toolkits.workspace.Access,
     host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation,
-    host_blood.workers.PermissionGate,
+    host_blood.permissions.PermissionGate,
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     let prepared = match restricted_bash_prepare(run, scope, call, script_id) {
@@ -98,13 +98,13 @@ pub fn restricted_bash_tool(
     }
     let action = restricted_bash_action(prepared.command, prepared.input)
     action.source_line = call.source_line
-    let policy: host_blood.workers.WorkerToolPolicy = if prepared.read_only {
+    let policy: host_blood.permissions.WorkerToolPolicy = if prepared.read_only {
         .Allowed
     } else {
-        host_blood.workers.worker_tool_policy(run.mode, "bash")
+        host_blood.permissions.worker_tool_policy(run.mode, "bash")
     }
     if policy is .Unsupported { return restricted_bash_refused("policy_unsupported") }
-    if host_blood.workers.admit_validated(run, scope, action, policy, !prepared.read_only) is .Some(reply) {
+    if host_blood.permissions.admit_validated(run, scope, action, policy, !prepared.read_only) is .Some(reply) {
         return reply
     }
     let saved_call = worker_bash_saved_call(scope, script_id, call)
@@ -118,7 +118,7 @@ pub fn restricted_bash_tool(
 /// Non-Bash calls pass through untouched.
 pub layer RestrictedBashTools(
     db_path: str,
-    run: host_blood.workers.PermissionRun,
+    run: host_blood.permissions.PermissionRun,
     script_id: str,
     deadline: host_blood.toolkits.codemode.Deadline,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
@@ -135,7 +135,7 @@ pub layer RestrictedBashTools(
         if call.name != "bash" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        provide { host_blood.workers.PermissionGate.Sqlite(db_path.clone()) } {
+        provide { host_blood.permissions.PermissionGate.Sqlite(db_path.clone()) } {
             restricted_bash_tool(run, scope, call, script_id, deadline)
         }
     }
@@ -148,8 +148,8 @@ pub layer RestrictedCodeModeRuntime(
     program: str,
     db_path: str,
     root: str,
-    run: host_blood.workers.PermissionRun,
-    coordination: host_blood.workers.CoordinationRun,
+    run: host_blood.permissions.PermissionRun,
+    coordination: host_blood.missions.workers.CoordinationRun,
 ): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.Cancellation,

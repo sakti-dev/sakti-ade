@@ -1,0 +1,497 @@
+namespace host_blood.missions.workers
+
+// The Worker turn over fakes at its public boundary: a fake Project registry,
+// a fake Work Slice view, a scripted ACP adapter, and the real
+// [[host_blood.projects.onboarding.Worktree.Host]] and
+// [[host_blood.projects.onboarding.Review.Git]] over a disposable repository.
+//
+// The fake adapter edits the attempt worktree directly, exactly where a real
+// provider would, so the test observes the same provision-then-diff flow the
+// Host runs without a provider process, credential, or Code Mode helper.
+
+// --- Project registry ---------------------------------------------------------
+
+priv layer ProjectFixture(projects: Vec<host_blood.projects.Project>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        host_blood.projects.Snapshot { projects: projects.clone() }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+// --- Work Slice view ----------------------------------------------------------
+
+/// What the fake Slice store answers, and when it starts answering stale.
+priv struct SliceState {
+    pub slice: host_blood.missions.work_slices.Slice,
+    /// `true` makes every `view` fail as an unavailable store.
+    pub unavailable: bool,
+    /// How many `view` calls the store answered.
+    pub views: u64,
+    /// Answer a different attempt from this view onward; `0` never does.
+    pub stale_at: u64,
+}
+
+priv fn slice_state(slice: host_blood.missions.work_slices.Slice) -> std.sync.Shared<std.sync.Mutex<SliceState>> {
+    std.sync.Shared.new_mutex(SliceState { slice: slice.clone(), unavailable: false, views: 0u64, stale_at: 0u64 })
+}
+
+priv fn slice_stale_after(cell: std.sync.Shared<std.sync.Mutex<SliceState>>, views: u64) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.stale_at = views
+    }
+}
+
+/// The same Slice, but owned by a different attempt.
+priv fn stale_slice(slice: host_blood.missions.work_slices.Slice) -> host_blood.missions.work_slices.Slice {
+    let moved = host_blood.missions.work_slices.Slice {
+        build_id: slice.build_id.clone(),
+        slice_id: slice.slice_id.clone(),
+        project_id: slice.project_id.clone(),
+        state: slice.state,
+        attempt_id: .Some("44444444-4444-4444-8444-444444444444"),
+        error_code: .None,
+    }
+    moved
+}
+
+priv fn state_next(mut state: SliceState) -> Option<host_blood.missions.work_slices.View> {
+    state.views += 1u64
+    if state.stale_at != 0u64 && state.views >= state.stale_at {
+        let slice = stale_slice(state.slice)
+        return .Some(host_blood.missions.work_slices.View { slice: slice, diff: .None, cursor: 0u64, events: [] })
+    }
+    .Some(host_blood.missions.work_slices.View { slice: state.slice.clone(), diff: .None, cursor: 0u64, events: [] })
+}
+
+priv layer SliceFixture(cell: view std.sync.Shared<std.sync.Mutex<SliceState>>): host_blood.missions.work_slices.Slices {
+    fn materialize(_build: host_blood.missions.build.Authorization, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn claim(_build: host_blood.missions.build.Authorization, _attempt_id: str, _ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> fails { host_blood.missions.work_slices.Error } {
+        .None
+    }
+
+    fn finish(_claim: host_blood.missions.work_slices.Claim, _outcome: host_blood.missions.work_slices.Outcome, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn recover(_ts_ms: u64) -> u64 fails { host_blood.missions.work_slices.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn view(_build_id: str, _after_seq: u64, _limit: u64) -> Option<host_blood.missions.work_slices.View> fails { host_blood.missions.work_slices.Error } {
+        let unavailable = std.sync.Shared.with_mutex(cell) { mut state => state.unavailable }
+        if unavailable {
+            fail .StoreUnavailable
+        }
+        std.sync.Shared.with_mutex(cell) { mut state => state_next(mut state) }
+    }
+}
+
+// --- Scripted ACP adapter -----------------------------------------------------
+
+/// Writes one file into the attempt worktree, then completes.
+priv layer EditingAdapter(notes: str): host_blood.agents.Adapter needs { std.sys.Fs } {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        std.sys.write_text(notes, "written by the fake worker\n") ?? fail .Failed
+        "run-worker"
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        .Completed
+    }
+
+    fn close(_run_id: str) {}
+}
+
+/// Writes one file into the attempt worktree, then fails the turn.
+priv layer FailingAdapter(notes: str): host_blood.agents.Adapter needs { std.sys.Fs } {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        std.sys.write_text(notes, "half done\n") ?? fail .Failed
+        "run-worker"
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        fail .Failed
+    }
+
+    fn close(_run_id: str) {}
+}
+
+/// A provider turn that writes nothing and completes.
+priv layer IdleAdapter: host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        "run-worker"
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        .Completed
+    }
+
+    fn close(_run_id: str) {}
+}
+
+/// A provider turn with nothing to stream, and a record of what it was asked.
+priv struct AdapterLog {
+    pub starts: u64,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+}
+
+/// Refuses the turn at launch, so a test can prove the harness failure path.
+priv layer RefusingAdapter(cell: view std.sync.Shared<std.sync.Mutex<AdapterLog>>): host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.starts += 1u64
+            state.requests.push(request.clone())
+        }
+        fail .Failed
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        .Completed
+    }
+
+    fn close(_run_id: str) {}
+}
+
+priv fn adapter_log() -> std.sync.Shared<std.sync.Mutex<AdapterLog>> {
+    std.sync.Shared.new_mutex(AdapterLog { starts: 0u64, requests: [] })
+}
+
+priv fn adapter_starts(cell: std.sync.Shared<std.sync.Mutex<AdapterLog>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.starts }
+}
+
+// --- Inert provider plumbing --------------------------------------------------
+
+/// The Worker turn never reaches a reply in these fakes.
+priv layer IgnoredReply: host_blood.agents.AcpReply {
+    fn reply(_run_id: str, _frame: str) fails { host_blood.agents.AdapterError } {
+        ()
+    }
+    fn reply_tool(_run_id: str, _reply: host_blood.agents.ProviderToolReply) fails { host_blood.agents.AdapterError } {
+        ()
+    }
+}
+
+/// The Worker turn never runs a Code Mode script in these fakes.
+priv layer IdleCodeMode: host_blood.toolkits.codemode.ProviderCodeMode {
+    fn catalog(_grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+        host_blood.toolkits.codemode.Catalog.empty()
+    }
+
+    fn run(_grant: host_blood.toolkits.codemode.TurnGrant, _call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+        host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unavailable\"}" }
+    }
+}
+
+priv fn run_config() -> RunConfig {
+    RunConfig { selection: host_blood.agents.managed_default() }
+}
+
+/// The one Project entry a Worker test registers.
+priv fn run_projects(repo: str) -> Vec<host_blood.projects.Project> {
+    [host_blood.projects.Project { project_id: "project", name: "project", root_path: repo.clone() }]
+}
+
+priv fn outcome_code(outcome: host_blood.missions.work_slices.Outcome) -> str {
+    match outcome {
+        .Finished(_) => "finished",
+        .Failed { code } => code.clone(),
+        .Interrupted => "interrupted",
+    }
+}
+
+/// The stable code a workspace write answered.
+priv fn write_code(result: Result<(), host_blood.toolkits.workspace.Error>) -> str {
+    match result {
+        .Ok(()) => "ok",
+        .Err(error) => host_blood.toolkits.workspace.Error.code(error),
+    }
+}
+
+// --- The turn -----------------------------------------------------------------
+
+test "worker run returns a bounded diff from the attempt worktree" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-run")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let base = wk_head(repo)
+        let claim = claim_at(base, attempt)
+        let notes = std.path.join(wk_worktree_path(data, attempt), "NOTES.md")
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            EditingAdapter(notes),
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            match outcome {
+                .Finished(diff) => {
+                    assert wk_has(diff.paths, "NOTES.md")
+                    assert diff.patch.contains("NOTES.md")
+                    assert diff.patch.contains("written by the fake worker")
+                },
+                .Failed { code } => assert code == "expected a finished worker",
+                .Interrupted => assert false,
+            }
+            assert std.sys.Fs.exists(notes)?
+            assert std.sys.Fs.read_text(notes)? == "written by the fake worker\n"
+            assert wk_status(repo) == ""
+            assert wk_head(repo) == base
+        }
+    }
+}
+
+test "worker run reports an empty diff when the provider completes without edits" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-empty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let claim = claim_at(wk_head(repo), attempt)
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            IdleAdapter,
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            match outcome {
+                .Finished(diff) => {
+                    assert diff.paths.is_empty()
+                    assert diff.patch.is_empty()
+                },
+                .Failed { code } => assert code == "expected a finished worker",
+                .Interrupted => assert false,
+            }
+        }
+    }
+}
+
+test "worker run refuses an unknown project before provisioning" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-project")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let claim = claim_at(wk_head(repo), work_attempt())
+        let log = adapter_log()
+        defer std.sync.Shared.release_mutex(move log)
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture([]),
+            SliceFixture(slices),
+            RefusingAdapter(log),
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            assert outcome_code(outcome) == "unknown_project"
+            assert adapter_starts(log) == 0u64
+            assert !std.sys.Fs.exists(std.path.join(data, "worker-worktrees"))?
+        }
+    }
+}
+
+test "worker run refuses a stale durable attempt before provisioning" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let claim = claim_at(wk_head(repo), work_attempt())
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        slice_stale_after(slices, 1u64)
+        let log = adapter_log()
+        defer std.sync.Shared.release_mutex(move log)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            RefusingAdapter(log),
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            assert outcome_code(outcome) == "stale_attempt"
+            assert adapter_starts(log) == 0u64
+            assert !std.sys.Fs.exists(std.path.join(data, "worker-worktrees"))?
+        }
+    }
+}
+
+test "worker run preserves the worktree when the provider fails" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-failed")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let base = wk_head(repo)
+        let claim = claim_at(base, attempt)
+        let notes = std.path.join(wk_worktree_path(data, attempt), "NOTES.md")
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            FailingAdapter(notes),
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            assert outcome_code(outcome) == "harness_failed"
+            assert std.sys.Fs.read_text(notes)? == "half done\n"
+            assert wk_head(wk_worktree_path(data, attempt)) == base
+            assert wk_status(repo) == ""
+        }
+    }
+}
+
+// --- The attempt mount --------------------------------------------------------
+
+test "the attempt mount binds writes to the durable attempt and Project" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-mount")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let root = wk_worktree_path(data, attempt)
+        std.sys.Fs.make_dir_all(root)?
+        let claim = starter_claim(attempt)
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        slice_stale_after(slices, 3u64)
+        provide {
+            WorkerDraftRoot(data),
+            SliceFixture(slices),
+            WorkerAccess(claim),
+            host_blood.toolkits.workspace.Files.Host,
+        } {
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: claim.build.mission_id.clone(),
+                attempt_id: claim.attempt_id.clone(),
+            }
+            let wrong = try host_blood.toolkits.workspace.Files.write_text(scope, "other", "a.txt", .None, "a\n")
+            assert wrong is .Err(.UnknownProject)
+
+            let first = try host_blood.toolkits.workspace.Files.write_text(scope, "project", "a.txt", .None, "a\n")
+            assert write_code(first) == "ok"
+            assert std.sys.Fs.read_text(std.path.join(root, "a.txt"))? == "a\n"
+
+            // The second write's pre-effect recheck answers a different attempt: it is refused
+            // before it reaches the worktree.
+            let stale = try host_blood.toolkits.workspace.Files.write_text(scope, "project", "b.txt", .None, "b\n")
+            assert stale is .Err(.StaleAttempt)
+            assert !std.sys.Fs.exists(std.path.join(root, "b.txt"))?
+        }
+    }
+}
+
+priv layer StopAfterEdit(notes: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        std.sys.Fs.exists(notes) ?? true
+    }
+}
+
+test "worker interrupted after launch retains its draft" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-stop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let base = wk_head(repo)
+        let claim = claim_at(base, attempt)
+        let notes = std.path.join(wk_worktree_path(data, attempt), "NOTES.md")
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            EditingAdapter(notes),
+            IgnoredReply,
+            IdleCodeMode,
+            StopAfterEdit(notes),
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            assert outcome is .Interrupted
+            assert std.sys.Fs.read_text(notes)? == "written by the fake worker\n"
+            assert wk_status(repo) == ""
+            assert wk_head(repo) == base
+        }
+    }
+}

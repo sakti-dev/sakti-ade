@@ -12,7 +12,7 @@ priv struct PermissionModeEnvelope {
 
 @derive(std.Json)
 priv struct PermissionDecisionEnvelope {
-    pub body: host_blood.workers.PermissionDecisionRequest,
+    pub body: host_blood.permissions.PermissionDecisionRequest,
 }
 
 @derive(std.Json)
@@ -29,7 +29,7 @@ priv fn recovery_route_for_action(action: str, ctx: RequestCtx) -> Option<str> n
     let text = ctx.body
     match action {
         "workers_perms_get" => {
-            let history = host_blood.workers.mission_permission_history(path, mission) catch {
+            let history = host_blood.permissions.mission_permission_history(path, mission) catch {
                 error => return .Some(multi_error(error)),
             }
             .Some(iroh_reply(200, history))
@@ -92,7 +92,7 @@ pub fn worker_permission_wire(path: str, method: str, mission: str, attempt: str
 } {
     let .Some(permission_id) = permission else {
         if method != "GET" { return iroh_error(405, "method_not_allowed") }
-        let permissions = host_blood.workers.list_permissions(path, mission, attempt) catch {
+        let permissions = host_blood.permissions.list_permissions(path, mission, attempt) catch {
             error => return multi_error(error),
         }
         return iroh_reply(200, permissions)
@@ -100,7 +100,7 @@ pub fn worker_permission_wire(path: str, method: str, mission: str, attempt: str
     if method != "POST" { return iroh_error(405, "method_not_allowed") }
     let input = std.json.decode<PermissionDecisionEnvelope>(text) ?? return iroh_error(400, "invalid_request")
     let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
-    let fresh = host_blood.workers.answer_permission(path, mission, attempt, permission_id, input.body) catch {
+    let fresh = host_blood.permissions.answer_permission(path, mission, attempt, permission_id, input.body) catch {
         error => return multi_error(error),
     }
     iroh_reply(if fresh { 202 } else { 200 }, ack)

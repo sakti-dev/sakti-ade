@@ -3,7 +3,7 @@ namespace host_blood
 @derive(std.Json)
 priv struct CapabilityWireReply {
     pub status: u16,
-    pub body: host_blood.workers.CapabilityCatalog,
+    pub body: host_blood.agents.CapabilityCatalog,
 }
 
 @derive(std.Json)
@@ -23,10 +23,10 @@ priv fn wc_request(method: str, path: str) -> IrohRoute {
 
 priv fn wc_mode(
     mode: host_blood.contracts.PermissionMode,
-    enforcement: host_blood.workers.Enforcement,
-    resume: host_blood.workers.Resume,
-) -> host_blood.workers.ModeCapability {
-    host_blood.workers.ModeCapability {
+    enforcement: host_blood.agents.Enforcement,
+    resume: host_blood.agents.Resume,
+) -> host_blood.agents.ModeCapability {
+    host_blood.agents.ModeCapability {
         mode: mode,
         enforcement: enforcement,
         restart_on_change: true,
@@ -34,8 +34,8 @@ priv fn wc_mode(
     }
 }
 
-priv fn wc_provider(agent_id: str, ready: bool) -> host_blood.workers.ProviderCapability {
-    host_blood.workers.ProviderCapability {
+priv fn wc_provider(agent_id: str, ready: bool) -> host_blood.agents.ProviderCapability {
+    host_blood.agents.ProviderCapability {
         agent_id: agent_id.clone(),
         ready: ready,
         modes: [wc_mode(.FullAccess, .Native, .NoPendingAction)],
@@ -44,7 +44,7 @@ priv fn wc_provider(agent_id: str, ready: bool) -> host_blood.workers.ProviderCa
 }
 
 test "capability wire serves injected available and unavailable providers in sorted envelope" {
-    let unavailable = host_blood.workers.ProviderCapability {
+    let unavailable = host_blood.agents.ProviderCapability {
         agent_id: "pi",
         ready: false,
         modes: [wc_mode(.AskForApproval, .HostBridge, .RequiresFreshApproval)],
@@ -54,7 +54,7 @@ test "capability wire serves injected available and unavailable providers in sor
     let reply = worker_capabilities_wire(
         wc_request("GET", "/v1/worker-runtime-capabilities"),
         [unavailable, available],
-        .Some(host_blood.workers.built_in_vibe(true)),
+        .Some(host_blood.agents.built_in_vibe(true)),
         [],
     ) ?? fail _wc_none()
     let decoded = std.json.decode<CapabilityWireReply>(reply)?
@@ -93,7 +93,7 @@ test "capability wire reports method errors and leaves foreign paths to other ro
     assert worker_capabilities_wire(
         wc_request("POST", "/v1/worker-runtime-capabilities"),
         [],
-        .Some(host_blood.workers.built_in_vibe(true)),
+        .Some(host_blood.agents.built_in_vibe(true)),
         [],
     ) == .Some(iroh_error(405, "method_not_allowed"))
     assert worker_capabilities_wire(

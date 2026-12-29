@@ -1,0 +1,263 @@
+namespace host_blood.recovery
+
+// Focused Worker recovery dispatch tick tests: one live claim and publication,
+// one idle tick, and cancellation before and during the advisory turn.
+
+priv const WRD_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WRD_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const WRD_PROJECT: str = "33333333-3333-4333-8333-333333333333"
+priv const WRD_SLICE1: str = "slice-1"
+priv const WRD_SLICE2: str = "slice-2"
+priv const WRD_ATTEMPT1: str = "44444444-4444-4444-8444-444444444444"
+priv const WRD_ATTEMPT2: str = "88888888-8888-4888-8888-888888888888"
+priv const WRD_PROPOSAL: str = "55555555-5555-4555-8555-555555555555"
+priv const WRD_GRAPH_OP: str = "66666666-6666-4666-8666-666666666666"
+priv const WRD_RUN_OP1: str = "77777777-7777-4777-8777-777777777777"
+priv const WRD_RUN_OP2: str = "99999999-9999-4999-8999-999999999999"
+priv const WRD_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const WRD_SELECTION: str = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}"
+priv const WRD_ADVICE: str = "{\"action\":\"retry\",\"reason\":\"Inspect the failed check.\",\"suggested_direction\":null}"
+
+priv const WRD_SCHEMA: str = """
+CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);
+CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL, brief_json TEXT NOT NULL, selection_json TEXT NOT NULL);
+CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY, spec_revision INTEGER NOT NULL, approved_revision INTEGER, build_id TEXT UNIQUE);
+CREATE TABLE mission_members(mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, project_json TEXT NOT NULL, PRIMARY KEY(mission_id,ordinal), UNIQUE(mission_id,project_id));
+CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE build_members(build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL, directory_id TEXT, path TEXT, state TEXT NOT NULL, PRIMARY KEY(build_id,project_id));
+CREATE TABLE specify_revisions(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL, source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, state TEXT NOT NULL, graph TEXT);
+CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT);
+CREATE TABLE lifecycle_worker_attempts(attempt_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, directory_id TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, permission_mode TEXT NOT NULL, error_code TEXT);
+CREATE TABLE lifecycle_current_workers(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE lifecycle_completed_attempts(attempt_id TEXT PRIMARY KEY, result_commit TEXT NOT NULL);
+CREATE TABLE lifecycle_integrations(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, previous_mission_commit TEXT NOT NULL, mission_commit TEXT NOT NULL, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE slice_attempts(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL, branch TEXT NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE, directory_id TEXT, state TEXT NOT NULL, error_code TEXT, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE worker_control(attempt_id TEXT PRIMARY KEY, selection_json TEXT NOT NULL, intent TEXT, checkpoint TEXT, permission_id TEXT, safe INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE worker_runs(operation_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, generation INTEGER NOT NULL, dispatch TEXT NOT NULL, reaped INTEGER NOT NULL DEFAULT 0, process_group INTEGER, error_code TEXT, output TEXT NOT NULL DEFAULT '', UNIQUE(attempt_id,generation));
+CREATE TABLE worker_permissions(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, summary TEXT NOT NULL, decision TEXT, applied_by TEXT UNIQUE);
+CREATE TABLE worker_action_requests(permission_id TEXT NOT NULL, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT, disposition TEXT NOT NULL DEFAULT 'open', PRIMARY KEY(permission_id,attempt_id,operation_id,action_sha256,context_sha256,decision));
+CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT NOT NULL);
+CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
+"""
+
+@derive(Copy)
+priv struct WrdAdviserState {
+    pub stopped: bool = false,
+    pub stop_on_request: bool = false,
+    pub calls: u64 = 0,
+}
+
+priv fn wrd_cell() -> std.sync.Shared<std.sync.Mutex<WrdAdviserState>> {
+    std.sync.Shared.new_mutex(WrdAdviserState {})
+}
+
+priv fn wrd_calls(cell: view std.sync.Shared<std.sync.Mutex<WrdAdviserState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { state => state.calls }
+}
+
+priv fn wrd_set_stopped(
+    cell: view std.sync.Shared<std.sync.Mutex<WrdAdviserState>>,
+    value: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.stopped = value }
+}
+
+priv fn wrd_set_stop_on_request(
+    cell: view std.sync.Shared<std.sync.Mutex<WrdAdviserState>>,
+    value: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.stop_on_request = value }
+}
+
+priv layer WrdAdviser(
+    cell: view std.sync.Shared<std.sync.Mutex<WrdAdviserState>>,
+): WorkerRecoveryAdviser {
+    fn stopped() -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.stopped }
+    }
+
+    fn request(
+        _claim: WorkerRecoveryClaim,
+    ) -> Option<host_blood.toolkits.codemode.WorkerAssessmentAdvice> {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls += 1u64
+            if state.stop_on_request {
+                state.stopped = true
+            }
+            .Some(host_blood.toolkits.codemode.WorkerAssessmentAdvice {
+                action: "retry",
+                reason: "Inspect the failed check.",
+                suggested_direction: .None,
+            })
+        }
+    }
+}
+
+priv fn wrd_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(query)?
+    }
+}
+
+priv fn wrd_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.exec_script(WRD_SCHEMA)?
+        let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
+        let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRD_PROJECT}\",\"markdown\":\"Appendix\"}]}"
+        let spec = "{\"mission_id\":\"${WRD_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
+        let project = "{\"project_id\":\"${WRD_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRD_BASE}\"}"
+        let location = "{\"root\":\"/tmp/wrd-project\",\"common\":\"/tmp/wrd-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
+        let graph = "{\"slices\":[{\"id\":\"${WRD_SLICE1}\",\"project_id\":\"${WRD_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]},{\"id\":\"${WRD_SLICE2}\",\"project_id\":\"${WRD_PROJECT}\",\"title\":\"Check second\",\"objective\":\"Do more\",\"depends_on\":[]}]}"
+        let worker_branch = "sakti/w/${WRD_MISSION}/${WRD_ATTEMPT1}"
+        let builder_branch = "sakti/m/${WRD_MISSION}/${WRD_PROJECT}"
+        sql.exec_script("
+    INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRD_PROJECT}','Project','/tmp/wrd-project','/tmp/wrd-project/.git');
+    INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRD_MISSION}','${WRD_PROPOSAL}',1,'conversation-1','${brief}','${WRD_SELECTION}');
+    INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${WRD_MISSION}',0,'${WRD_PROJECT}','${project}');
+    INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('${WRD_MISSION}',1,1,'${WRD_BUILD}');
+    INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES('${WRD_BUILD}','${WRD_MISSION}',1,'${spec}','ready');
+    INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES('${WRD_BUILD}','${WRD_PROJECT}','refs/heads/main','${WRD_BASE}','${builder_branch}','${location}','1:1','/tmp/wrd-project','ready');
+    INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES('${WRD_MISSION}',1,'leader','turn-1','${content}');
+    INSERT INTO specify_approvals(mission_id,revision) VALUES('${WRD_MISSION}',1);
+    INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES('${WRD_BUILD}','${WRD_GRAPH_OP}','ready','${graph}');
+    INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker) VALUES('${WRD_BUILD}','build',1,2,NULL,0,NULL);
+    INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRD_ATTEMPT1}','${WRD_BUILD}','${WRD_SLICE1}','${WRD_PROJECT}','${WRD_BASE}','${worker_branch}','/tmp/wrd-attempt-1','1:1','failed',2,'full_access','dirty_worktree');
+    INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${WRD_BUILD}','${WRD_SLICE1}','${WRD_PROJECT}','${WRD_ATTEMPT1}');
+    INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRD_BUILD}','${WRD_SLICE1}','${WRD_PROJECT}','${WRD_ATTEMPT1}','${WRD_BASE}','${worker_branch}','/tmp/wrd-attempt-1','1:1','prepared',NULL);
+    INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRD_ATTEMPT1}','${WRD_SELECTION}',NULL,NULL,NULL,1);
+    INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRD_RUN_OP1}','${WRD_ATTEMPT1}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
+    ")?
+    }
+}
+
+priv fn wrd_add_second_attempt(path: str) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { sql.Error } {
+    let worker_branch = "sakti/w/${WRD_MISSION}/${WRD_ATTEMPT2}"
+    wrd_exec(path, "
+INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRD_ATTEMPT2}','${WRD_BUILD}','${WRD_SLICE2}','${WRD_PROJECT}','${WRD_BASE}','${worker_branch}','/tmp/wrd-attempt-2','1:1','failed',2,'full_access','reply_too_large');
+INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${WRD_BUILD}','${WRD_SLICE2}','${WRD_PROJECT}','${WRD_ATTEMPT2}');
+INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRD_BUILD}','${WRD_SLICE2}','${WRD_PROJECT}','${WRD_ATTEMPT2}','${WRD_BASE}','${worker_branch}','/tmp/wrd-attempt-2','1:1','prepared',NULL);
+INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRD_ATTEMPT2}','${WRD_SELECTION}',NULL,NULL,NULL,1);
+INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRD_RUN_OP2}','${WRD_ATTEMPT2}',1,'dispatched',1,4343,'reply_too_large','The reply was too large.');
+")?
+}
+
+priv fn wrd_text_cell(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(query, [])?
+    }
+}
+
+priv fn wrd_i64_cell(path: str, query: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<i64>(query, [])?
+    }
+}
+
+priv fn wrd_notice_state(path: str, attempt_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        sql.scalar_opt<str>(
+            "SELECT state FROM worker_recovery_notices WHERE attempt_id=?1",
+            [sql.text(attempt_id)],
+        )?
+    }
+}
+
+test "worker recovery tick claims and publishes at most one notice per cycle" {
+    let cell = wrd_cell()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { std.sys.Host, WrdAdviser(cell) } {
+        let dir = std.test.TempDir.with_prefix("worker-dispatch-live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrd_seed(path)?
+        wrd_add_second_attempt(path)?
+
+        let first = worker_recovery_tick(path, "") catch { _ => assert false }
+        assert first.action == .Continue
+        assert first.next_cursor == WRD_ATTEMPT2
+        assert wrd_calls(cell) == 1u64
+        assert wrd_notice_state(path, WRD_ATTEMPT1)? == .Some("ready")
+        assert wrd_notice_state(path, WRD_ATTEMPT2)? == .Some("queued")
+        assert wrd_text_cell(
+            path,
+            "SELECT advice_json FROM worker_recovery_notices WHERE attempt_id='${WRD_ATTEMPT1}'",
+        )? == .Some(WRD_ADVICE.clone())
+
+        // The second notice waits for the next cycle, using the returned cursor.
+        let second = worker_recovery_tick(path, first.next_cursor) catch { _ => assert false }
+        assert second.action == .Continue
+        assert second.next_cursor == ""
+        assert wrd_calls(cell) == 2u64
+        assert wrd_notice_state(path, WRD_ATTEMPT2)? == .Some("ready")
+
+        // No rows remain after the page cursor: the dispatcher waits.
+        let third = worker_recovery_tick(path, second.next_cursor) catch { _ => assert false }
+        assert third.action == .Wait
+        assert third.next_cursor == ""
+        assert wrd_calls(cell) == 2u64
+    }
+}
+
+test "worker recovery tick waits with a reset cursor when no notice is eligible" {
+    let cell = wrd_cell()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { std.sys.Host, WrdAdviser(cell) } {
+        let dir = std.test.TempDir.with_prefix("worker-dispatch-idle")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrd_seed(path)?
+        wrd_exec(
+            path,
+            "UPDATE lifecycle_worker_attempts SET state='completed' WHERE attempt_id='${WRD_ATTEMPT1}'",
+        )?
+        let idle = worker_recovery_tick(path, "previous-cursor") catch { _ => assert false }
+        assert idle.action == .Wait
+        assert idle.next_cursor == ""
+        assert wrd_calls(cell) == 0u64
+        assert wrd_i64_cell(path, "SELECT count(*) FROM worker_recovery_notices")? == .Some(0i64)
+    }
+}
+
+test "worker recovery tick stop and cancellation discard advice without replay" {
+    let cell = wrd_cell()
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { std.sys.Host, WrdAdviser(cell) } {
+        let dir = std.test.TempDir.with_prefix("worker-dispatch-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wrd_seed(path)?
+
+        // Cancellation before scanning leaves the cursor and store untouched.
+        wrd_set_stopped(cell, true)
+        let stopped = worker_recovery_tick(path, "seed-cursor") catch { _ => assert false }
+        assert stopped.action == .Stop
+        assert stopped.next_cursor == "seed-cursor"
+        assert wrd_calls(cell) == 0u64
+        assert wrd_i64_cell(path, "SELECT count(*) FROM worker_recovery_notices")? == .Some(0i64)
+
+        // Cancellation during the advisory turn discards the advice and settles unavailable.
+        wrd_set_stopped(cell, false)
+        wrd_set_stop_on_request(cell, true)
+        let cancelled = worker_recovery_tick(path, "") catch { _ => assert false }
+        assert cancelled.action == .Stop
+        assert cancelled.next_cursor == WRD_ATTEMPT1
+        assert wrd_calls(cell) == 1u64
+        assert wrd_notice_state(path, WRD_ATTEMPT1)? == .Some("unavailable")
+        assert wrd_text_cell(
+            path,
+            "SELECT advice_json FROM worker_recovery_notices WHERE attempt_id='${WRD_ATTEMPT1}'",
+        )? == .None
+
+        // A retired claim is never replayed by a later tick.
+        wrd_set_stopped(cell, false)
+        let later = worker_recovery_tick(path, "") catch { _ => assert false }
+        assert later.action == .Wait
+        assert wrd_calls(cell) == 1u64
+        assert wrd_notice_state(path, WRD_ATTEMPT1)? == .Some("unavailable")
+    }
+}

@@ -1,0 +1,646 @@
+namespace host_blood.agents
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Enforcement {
+    Native,
+    HostBridge,
+    NativeWithHostBridge,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Resume {
+    NoPendingAction,
+    RequiresFreshApproval,
+    VerifiedActionOnly,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ModeCapability {
+    pub mode: host_blood.contracts.PermissionMode,
+    pub enforcement: Enforcement,
+    pub restart_on_change: bool,
+    pub pending_action_resume: Resume,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProviderCapability {
+    pub agent_id: str,
+    pub ready: bool,
+    pub modes: Vec<ModeCapability>,
+    pub blocker: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CapabilityCatalog {
+    pub providers: Vec<ProviderCapability>,
+}
+
+@derive(Copy, Eq)
+pub enum CatalogError {
+    PolicyUnsupported,
+    StoreUnavailable,
+}
+
+priv const VIBE: str = "mistral-vibe"
+priv const STORE_UNAVAILABLE: str = "store_unavailable"
+
+priv fn mode_rank(mode: host_blood.contracts.PermissionMode) -> u64 {
+    match mode {
+        .AskForApproval => 0,
+        .AcceptEdits => 1,
+        .FullAccess => 2,
+    }
+}
+
+priv fn capability_text_order(left: str, right: str) -> Ordering {
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    .Equal
+}
+
+priv fn capability_mode_order(left: host_blood.contracts.PermissionMode, right: host_blood.contracts.PermissionMode) -> Ordering {
+    let a = mode_rank(left)
+    let b = mode_rank(right)
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn mode_allowed_for_restricted(agent_id: str) -> bool {
+    agent_id == "pi" || agent_id == "codex" || agent_id == VIBE
+}
+
+/// Match `workers/execution/capabilities.rs::normalize` without copying any
+/// provider-supplied blocker text onto the public wire.
+pub fn normalize_capability(row: ProviderCapability) -> Result<ProviderCapability, CatalogError> {
+    let agent_id = row.agent_id.clone()
+    let ready = row.ready
+    let blocker = row.blocker.clone()
+    let modes = row.modes.clone()
+    if blocker == .Some(STORE_UNAVAILABLE.clone()) {
+        return .Ok(ProviderCapability {
+            agent_id: agent_id,
+            ready: false,
+            modes: modes,
+            blocker: blocker,
+        })
+    }
+    let sorted: Vec<ModeCapability> = modes.clone()
+    sorted.sort_by { a, b => capability_mode_order(a.mode, b.mode) }
+    let duplicate = false
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i - 1].mode == sorted[i].mode {
+            duplicate = true
+        }
+    }
+    let invalid = duplicate
+    for i in 0..sorted.len() {
+        let entry = sorted[i]
+        if !entry.restart_on_change {
+            invalid = true
+        }
+        match entry.mode {
+            .FullAccess => {
+                if (agent_id == "antigravity" && entry.enforcement is .HostBridge)
+                    || !(entry.pending_action_resume is .NoPendingAction)
+                {
+                    invalid = true
+                }
+            },
+            .AskForApproval => {
+                if !mode_allowed_for_restricted(agent_id)
+                    || !(entry.enforcement is .HostBridge)
+                    || !(entry.pending_action_resume is .RequiresFreshApproval)
+                {
+                    invalid = true
+                }
+            },
+            .AcceptEdits => {
+                if !mode_allowed_for_restricted(agent_id)
+                    || !(entry.enforcement is .HostBridge)
+                    || !(entry.pending_action_resume is .RequiresFreshApproval)
+                {
+                    invalid = true
+                }
+            },
+        }
+    }
+    if invalid {
+        return .Err(.PolicyUnsupported)
+    }
+    let projected: Option<str> = if sorted.len() == 0 {
+        .Some("policy_unsupported")
+    } else if !ready {
+        .Some("runtime_unavailable")
+    } else if blocker.is_some() {
+        return .Err(.PolicyUnsupported)
+    } else {
+        .None
+    }
+    .Ok(ProviderCapability {
+        agent_id: agent_id,
+        ready: ready,
+        modes: sorted,
+        blocker: projected,
+    })
+}
+
+priv fn extra_provider(row: ProviderCapability) -> Result<ProviderCapability, CatalogError> {
+    let allowed = row.agent_id == "pi" || row.agent_id == "codex"
+        || row.agent_id == "antigravity" || row.agent_id == VIBE
+    if !allowed || row.modes.len() > 3 {
+        return .Err(.PolicyUnsupported)
+    }
+    if row.agent_id == VIBE {
+        if row.modes.len() != 3 {
+            return .Err(.PolicyUnsupported)
+        }
+        for i in 0..row.modes.len() {
+            if !(row.modes[i].enforcement is .HostBridge) {
+                return .Err(.PolicyUnsupported)
+            }
+        }
+    }
+    normalize_capability(row)
+}
+
+/// Build the sorted Provider capability catalog. Injected providers follow
+/// the reference registration rules; a built-in Vibe row is added when no
+/// injected Vibe row exists.
+pub fn capability_catalog(
+    extra: Vec<ProviderCapability>,
+    built_in: Option<ProviderCapability>,
+) -> Result<CapabilityCatalog, CatalogError> {
+    if extra.len() > 4 {
+        return .Err(.PolicyUnsupported)
+    }
+    let keys: Vec<str> = []
+    let rows: Vec<ProviderCapability> = []
+    for row in extra {
+        for i in 0..keys.len() {
+            if keys[i] == row.agent_id {
+                return .Err(.PolicyUnsupported)
+            }
+        }
+        keys.push(row.agent_id.clone())
+        let normalized = extra_provider(row)?
+        rows.push(normalized)
+    }
+    for i in 0..rows.len() {
+        if rows[i].blocker == .Some(STORE_UNAVAILABLE.clone()) {
+            return .Err(.StoreUnavailable)
+        }
+    }
+    let has_vibe = false
+    for i in 0..rows.len() {
+        if rows[i].agent_id == VIBE {
+            has_vibe = true
+        }
+    }
+    if !has_vibe {
+        match built_in {
+            .Some(vibe) => {
+                if vibe.blocker == .Some(STORE_UNAVAILABLE.clone()) {
+                    return .Err(.StoreUnavailable)
+                }
+                let normalized = normalize_capability(vibe)?
+                rows.push(normalized)
+            },
+            .None => (),
+        }
+    }
+    rows.sort_by { a, b => capability_text_order(a.agent_id, b.agent_id) }
+    .Ok(CapabilityCatalog { providers: rows })
+}
+
+/// The managed Vibe runtime the Blood Host implements directly: Full Access
+/// only, with native enforcement. Restricted Vibe modes need the confined ACP
+/// path and are never inferred from readiness.
+pub fn built_in_vibe(ready: bool) -> ProviderCapability {
+    ProviderCapability {
+        agent_id: VIBE.clone(),
+        ready: ready,
+        modes: [
+            ModeCapability {
+                mode: .FullAccess,
+                enforcement: .Native,
+                restart_on_change: true,
+                pending_action_resume: .NoPendingAction,
+            },
+        ],
+        blocker: .None,
+    }
+}
+
+/// Reuse the agent catalog's executable and working-directory admission rule.
+/// This only observes files; it never starts a provider or installs software.
+pub fn vibe_runtime_ready(program: str, cwd: str) -> bool needs {
+    std.sys.Env, std.sys.Fs,
+} {
+    provide { host_blood.agents.Catalog.ManagedVibe(program, cwd) } {
+        let listed = host_blood.agents.Catalog.list() catch { _ => return false }
+        for agent in listed.agents.view_of() {
+            if agent.agent_id == "vibe" {
+                return agent.availability is .Available
+            }
+        }
+        false
+    }
+}
+
+/// Check the confined ACP preparation seam without launching a provider.
+/// A malformed or unsafe local configuration is simply unavailable.
+pub fn restricted_runtime_ready() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var("SAKTI_BLOOD_RESTRICTED_PROVIDER") ?? return false
+    let provider = std.json.decode<host_blood.permissions.RestrictedProvider>(raw) ?? return false
+    let prepared = try { host_blood.permissions.restricted_launch(provider)? } catch { _ => return false }
+    let _ = prepared
+    let capability = host_blood.permissions.RestrictedCapability {
+        restart_on_change: true,
+        host_bridge: true,
+        requires_fresh_approval: true,
+    }
+    host_blood.permissions.restricted_descriptor_valid(capability)
+}
+
+/// The running Blood Host exposes managed Vibe Full Access natively, and
+/// adds the two restricted HostBridge modes only when the confined ACP
+/// descriptor is valid and its safe launch plan can be prepared.
+pub fn running_vibe_capability(native_ready: bool, restricted_ready: bool) -> ProviderCapability {
+    let modes: Vec<ModeCapability> = [
+        ModeCapability {
+            mode: .FullAccess,
+            enforcement: .Native,
+            restart_on_change: true,
+            pending_action_resume: .NoPendingAction,
+        },
+    ]
+    if restricted_ready {
+        let capability = host_blood.permissions.RestrictedCapability {
+            restart_on_change: true,
+            host_bridge: true,
+            requires_fresh_approval: true,
+        }
+        if host_blood.permissions.restricted_descriptor_valid(capability)
+            && host_blood.permissions.select_worker_dispatch(.AskForApproval, .Some(capability), true) is .RestrictedHostBridge
+        {
+            modes.push(ModeCapability {
+                mode: .AskForApproval,
+                enforcement: .HostBridge,
+                restart_on_change: true,
+                pending_action_resume: .RequiresFreshApproval,
+            })
+        }
+        if host_blood.permissions.restricted_descriptor_valid(capability)
+            && host_blood.permissions.select_worker_dispatch(.AcceptEdits, .Some(capability), true) is .RestrictedHostBridge
+        {
+            modes.push(ModeCapability {
+                mode: .AcceptEdits,
+                enforcement: .HostBridge,
+                restart_on_change: true,
+                pending_action_resume: .RequiresFreshApproval,
+            })
+        }
+    }
+    ProviderCapability {
+        agent_id: VIBE.clone(),
+        ready: native_ready,
+        modes: modes,
+        blocker: .None,
+    }
+}
+
+pub fn production_vibe() -> ProviderCapability needs { std.sys.Env, std.sys.Fs } {
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+    let native = vibe_runtime_ready(program, cwd)
+    let restricted = restricted_runtime_ready()
+    running_vibe_capability(native, restricted)
+}
+
+// --- Configured Pi model inventory -----------------------------------------
+
+priv const PI_LIMIT: u64 = 1024 * 1024
+priv const PI_MODEL_LIMIT: u64 = 256
+priv const PI_MODEL_ID_BYTES: u64 = 256
+priv const PI_NAME_BYTES: u64 = 128
+priv const PI_KEY_BYTES: u64 = 4096
+
+priv fn pi_control_scalar(scalar: u32) -> bool {
+    scalar < 32 || (scalar >= 127 && scalar <= 159)
+}
+
+priv fn pi_has_control(value: str) -> bool {
+    for scalar in value.chars() {
+        if pi_control_scalar(scalar) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pi_source() -> Option<str> needs { std.sys.Env } {
+    let agent = match std.sys.Env.var("PI_CODING_AGENT_DIR") {
+        .Some(dir) => dir,
+        .None => {
+            let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+            std.path.join(home, ".pi/agent")
+        },
+    }
+    if !std.path.is_abs(agent) {
+        return .None
+    }
+    .Some(std.path.join(agent, "models.json"))
+}
+
+// The reader validates an opened descriptor against the caller's effective
+// UID before deriving this policy.
+priv fn pi_source_metadata_allowed(
+    regular: bool,
+    size: u64,
+    mode: u16,
+    uid: u32,
+    owner_uid: u32,
+) -> bool {
+    regular && size <= PI_LIMIT && (mode & 0o022) == 0 && uid == owner_uid
+}
+
+priv fn pi_read_source() -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} {
+    let .Some(path) = pi_source() else { return .None }
+    let .Some(owner_uid) = std.os.current_euid() else { return .None }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let stat = std.os.Fd.fstat(fd) catch {
+        std.os.Errno { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    let metadata = std.sys.stat_meta(stat)
+    if !pi_source_metadata_allowed(
+        metadata.kind == .File,
+        metadata.len,
+        std.sys.stat_mode(stat),
+        std.sys.stat_uid(stat),
+        owner_uid,
+    ) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, PI_LIMIT + 1u64) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > PI_LIMIT {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    .Some(text)
+}
+
+priv fn pi_str(c: std.json.Cursor) -> Option<str> {
+    if host_blood.util.json_kind(c) != .Some(.Str) {
+        return .None
+    }
+    match try c.as_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pi_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(field) = host_blood.util.json_field(c, key) else { return .None }
+    pi_str(field)
+}
+
+priv fn pi_headers_absent(c: std.json.Cursor) -> bool {
+    let .Some(headers) = host_blood.util.json_field(c, "headers") else { return true }
+    if host_blood.util.json_kind(headers) != .Some(.Object) {
+        return false
+    }
+    let it = headers
+    match host_blood.util.json_next_field(mut it) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+priv fn pi_effective_str(
+    provider: std.json.Cursor,
+    model: std.json.Cursor,
+    key: str,
+) -> Option<str> {
+    match host_blood.util.json_field(model, key) {
+        .Some(field) => pi_str(field),
+        .None => pi_str_field(provider, key),
+    }
+}
+
+priv fn pi_valid_part(text: str) -> bool {
+    if text.is_empty() || text.starts_with("-") {
+        return false
+    }
+    for i in 0..text.len() {
+        if !host_blood.util.is_model_component_byte(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pi_model_id_ok(provider: str, id: str) -> bool {
+    let full = "${provider}/${id}"
+    if full.len() > PI_MODEL_ID_BYTES {
+        return false
+    }
+    let slash = match try full.find("/") {
+        .Ok(index) => index,
+        .Err(_) => return false,
+    }
+    slash == provider.len() && pi_valid_part(provider.clone()) && pi_valid_part(id)
+}
+
+priv fn pi_accepted_api(api: str) -> bool {
+    api == "openai-completions"
+        || api == "openai-responses"
+        || api == "anthropic-messages"
+        || api == "google-generative-ai"
+        || api == "mistral-conversations"
+}
+
+priv fn pi_endpoint_ok(value: str) -> bool {
+    let url = match try std.url.parse(value) {
+        .Ok(parsed) => parsed,
+        .Err(_) => return false,
+    }
+    if url.host.is_empty() {
+        return false
+    }
+    let local = url.host == "localhost" || url.host == "127.0.0.1"
+        || url.host == "[::1]" || url.host == "::1"
+    if url.scheme != "https" && !(local && url.scheme == "http") {
+        return false
+    }
+    if !url.userinfo.is_empty() {
+        return false
+    }
+    if url.query is .Some(_) || url.fragment is .Some(_) {
+        return false
+    }
+    true
+}
+
+priv fn pi_credential_ok(value: str) -> bool needs { std.sys.Env } {
+    let trimmed = value.trim()
+    if trimmed.starts_with("!") {
+        return false
+    }
+    let key = if trimmed.starts_with("$") {
+        let rest = trimmed[1..trimmed.len()]
+        let name = if rest.len() >= 2 && rest.starts_with("{") && rest.ends_with("}") {
+            rest[1..rest.len() - 1].clone()
+        } else {
+            rest.clone()
+        }
+        if name.is_empty() {
+            return false
+        }
+        for i in 0..name.len() {
+            let byte = name.byte(i)
+            let digit = byte >= 48 && byte <= 57
+            let upper = byte >= 65 && byte <= 90
+            let lower = byte >= 97 && byte <= 122
+            if !(digit || upper || lower || byte == 95) {
+                return false
+            }
+        }
+        let .Some(resolved) = std.sys.Env.var(name) else { return false }
+        resolved
+    } else {
+        trimmed.clone()
+    }
+    if key.is_empty() || key.len() > PI_KEY_BYTES || pi_has_control(key) {
+        return false
+    }
+    true
+}
+
+priv fn pi_selected_ok(
+    provider: std.json.Cursor,
+    model: std.json.Cursor,
+) -> bool needs { std.sys.Env } {
+    if !pi_headers_absent(provider) || !pi_headers_absent(model) {
+        return false
+    }
+    let .Some(api) = pi_effective_str(provider, model, "api") else { return false }
+    if !pi_accepted_api(api) {
+        return false
+    }
+    let .Some(url) = pi_effective_str(provider, model, "baseUrl") else { return false }
+    if !pi_endpoint_ok(url) {
+        return false
+    }
+    let .Some(key) = pi_effective_str(provider, model, "apiKey") else { return false }
+    pi_credential_ok(key)
+}
+
+/// Project eligible Pi models from the Host user's disposable `models.json`.
+/// Only model metadata (`model_id`, `name`) leaves this function; endpoints,
+/// credentials, environment values, and local paths never enter the result.
+pub fn pi_model_inventory() -> Vec<host_blood.agents.AgentModel> needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} {
+    let out: Vec<host_blood.agents.AgentModel> = []
+    let .Some(text) = pi_read_source() else { return out }
+    let _ = std.json.decode<std.json.Value>(text.clone()) ?? return out
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    if host_blood.util.json_kind(root) != .Some(.Object) {
+        return out
+    }
+    let .Some(providers) = host_blood.util.json_field(root, "providers") else { return out }
+    if host_blood.util.json_kind(providers) != .Some(.Object) {
+        return out
+    }
+    let names: Vec<str> = []
+    let iterate = providers
+    loop {
+        match host_blood.util.json_next_field(mut iterate) {
+            .Some(field) => {
+                let name = match try field.key_str() {
+                    .Ok(value) => value,
+                    .Err(_) => return out,
+                }
+                names.push(name)
+            },
+            .None => break,
+        }
+    }
+    names.sort()
+    for p in 0..names.len() {
+        if out.len() >= PI_MODEL_LIMIT {
+            break
+        }
+        let provider_id = names[p]
+        let .Some(provider) = host_blood.util.json_field(providers, provider_id.clone()) else { continue }
+        let .Some(models_field) = host_blood.util.json_field(provider, "models") else { continue }
+        if host_blood.util.json_kind(models_field) != .Some(.Array) {
+            continue
+        }
+        let counts: Map<str, u64> = Map.new()
+        let first_pass = models_field
+        loop {
+            match host_blood.util.json_next_elem(mut first_pass) {
+                .Some(model) => {
+                    let .Some(id) = pi_str_field(model, "id") else { continue }
+                    let prior = counts.lookup(id.clone()) ?? 0
+                    counts.insert(id, prior + 1)
+                },
+                .None => break,
+            }
+        }
+        let second_pass = models_field
+        loop {
+            if out.len() >= PI_MODEL_LIMIT {
+                break
+            }
+            let .Some(model) = host_blood.util.json_next_elem(mut second_pass) else { break }
+            let .Some(id) = pi_str_field(model, "id") else { continue }
+            if (counts.lookup(id.clone()) ?? 0) != 1 {
+                continue
+            }
+            if !pi_model_id_ok(provider_id, id) {
+                continue
+            }
+            if !pi_selected_ok(provider, model) {
+                continue
+            }
+            let model_id = "${provider_id}/${id}"
+            let name = match pi_str_field(model, "name") {
+                .Some(candidate) => {
+                    if !candidate.trim().is_empty()
+                        && candidate.len() <= PI_NAME_BYTES
+                        && !pi_has_control(candidate)
+                    {
+                        candidate
+                    } else {
+                        model_id.clone()
+                    }
+                },
+                .None => model_id.clone(),
+            }
+            out.push(host_blood.agents.AgentModel { model_id: model_id, name: name })
+        }
+    }
+    out
+}

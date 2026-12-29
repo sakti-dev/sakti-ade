@@ -1,0 +1,685 @@
+namespace host_blood.missions.workers
+
+/// Host-owned configuration for one Worker lane.
+///
+/// `selection` is the provider runtime the Host resolved for this lane. The
+/// claim is the only work input, and every path, base, and attempt below comes
+/// from it: a provider script cannot select another Project, base, path, or
+/// attempt, and this config cannot name one either.
+pub struct RunConfig {
+    pub selection: host_blood.agents.Selection,
+    pub use_claim_base: bool = false,
+    pub restricted: bool = false,
+    pub toolkit_tools: Option<Vec<str>> = .None,
+    pub toolkit_context: str = "",
+    pub context_db: Option<str> = .None,
+    pub graph_chat: bool = false,
+}
+
+/// Rust's Worker RPC refreshes this deadline when it waits for another frame.
+priv const WORKER_IDLE_NS: u64 = 55_000_000_000u64
+priv const WORKER_MAX_FRAMES: u64 = 8192u64
+
+/// One bounded read from the provider stream.
+priv const READ_WAIT_MS: u64 = 100u64
+
+/// The tools a Worker turn may call. They are all workspace-scoped, and the
+/// grant's scope is the claimed attempt, so a script cannot widen its reach.
+pub fn worker_tools() -> Vec<str> {
+    ["workspace.read_text", "workspace.search_text", "workspace.write_text"]
+}
+
+/// A typed reason a Worker turn did not produce a result.
+@derive(Copy, Eq)
+pub enum RunError {
+    StaleAttempt,
+    UnknownProject,
+    ProjectUnavailable,
+    StoreUnavailable,
+    BaseUnavailable,
+    WorktreeUnavailable,
+    HarnessFailed,
+    HarnessTimeout,
+    ReplyTooLarge,
+    Interrupted,
+    Parked,
+    DiffUnavailable,
+}
+
+/// The stable code a caller stores beside a failed outcome.
+pub fn RunError.code(e: RunError) -> str {
+    match e {
+        .StaleAttempt => "stale_attempt",
+        .UnknownProject => "unknown_project",
+        .ProjectUnavailable => "project_unavailable",
+        .StoreUnavailable => "store_unavailable",
+        .BaseUnavailable => "base_unavailable",
+        .WorktreeUnavailable => "worktree_unavailable",
+        .HarnessFailed => "harness_failed",
+        .HarnessTimeout => "harness_timeout",
+        .ReplyTooLarge => "reply_too_large",
+        .Interrupted => "interrupted",
+        .Parked => "parked",
+        .DiffUnavailable => "diff_unavailable",
+    }
+}
+
+/// The Host's [[Worker]] adapter: claim to attempt-owned worktree to one
+/// bounded provider turn to a typed outcome.
+///
+/// The claim is the whole authority. `run` rechecks its own identity, rechecks
+/// the durable attempt row before any workspace I/O, resolves the assigned
+/// Project's registered checkout itself, and only then provisions the attempt
+/// worktree at the frozen base. Provider arguments can never select another
+/// Project, base, path, or attempt.
+///
+/// The worktree outlives every outcome: a failed, timed-out, or interrupted
+/// turn leaves its edits, checkout, and base for inspection. Only a completed
+/// turn captures a bounded relative-path diff, and only scheduling commits it.
+/// The Code Mode workspace and provider stack is wired by the root that owns the
+/// claim, alongside this layer: a `WorkerAccess` bound to the claimed attempt,
+/// `Files.Host` over it, a bounded `ToolDispatcher`, and the runtime/ACP
+/// adapters. The claim itself still decides every path and base.
+pub layer Worker.Host(config: RunConfig): Worker needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.projects.Store,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.Worktree,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    fn run(claim: host_blood.missions.work_slices.Claim) -> host_blood.missions.work_slices.Outcome {
+        match worker_run(config, claim) {
+            .Ok(diff) => .Finished(diff.clone()),
+            .Err(.Interrupted) => .Interrupted,
+            .Err(.Parked) => .Interrupted,
+            .Err(error) => .Failed { code: RunError.code(error) },
+        }
+    }
+}
+
+/// A prepared attempt: the checkout it started from and the worktree it opened.
+priv struct Attempt {
+    pub checkout: host_blood.projects.onboarding.CheckoutIdentity,
+    pub worktree_root: str,
+}
+
+// --- The run -----------------------------------------------------------------
+
+priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Claim) -> Result<host_blood.missions.work_slices.ResultDiff, RunError> needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.projects.Store,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.Worktree,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let attempt = prepare(claim, config.use_claim_base)?
+    run_turn(config, claim)?
+    capture_result(claim, attempt.checkout, attempt.worktree_root)
+}
+
+/// Resolve the claim's own identity, its durable attempt, the registered
+/// Project checkout, and the attempt worktree, in that order.
+///
+/// Nothing here touches the worktree's files: the durable attempt is rechecked
+/// before provisioning, and provisioning itself refuses a checkout that moved
+/// off the frozen base.
+priv fn prepare(claim: host_blood.missions.work_slices.Claim, use_claim_base: bool) -> Result<Attempt, RunError> needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.projects.Store,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.Worktree,
+} {
+    match try worker_scope(claim) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.StaleAttempt),
+    }
+    durable_attempt(claim)?
+    let checkout = resolve_checkout(claim.build.deliverable.project_id)?
+    if use_claim_base { checkout.head_oid = claim.build.base_commit.clone() }
+    let draft = match try provision_worker_worktree(claim, checkout) {
+        .Ok(draft) => draft,
+        .Err(.StaleAttempt) => return .Err(.StaleAttempt),
+        .Err(.BaseUnavailable) => return .Err(.BaseUnavailable),
+    }
+    let root = match try host_blood.projects.onboarding.Worktree.reopen(draft) {
+        .Ok(root) => root,
+        .Err(_) => return .Err(.WorktreeUnavailable),
+    }
+    .Ok(Attempt {
+        checkout,
+        worktree_root: root,
+    })
+}
+
+/// Recheck the durable Slice row: the claimed attempt must still be the one
+/// running. A restart that interrupted the attempt, a rescued claim, or a
+/// different attempt all refuse here before any worktree is opened.
+priv fn durable_attempt(claim: host_blood.missions.work_slices.Claim) -> Result<(), RunError> needs {
+    host_blood.missions.work_slices.Slices
+} {
+    let view = match try host_blood.missions.work_slices.Slices.view(claim.build.build_id, 0u64, 1u64) {
+        .Ok(view) => view,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    let .Some(view) = view else { return .Err(.StaleAttempt) }
+    if view.slice.state != .Running {
+        return .Err(.StaleAttempt)
+    }
+    if view.slice.build_id != claim.build.build_id {
+        return .Err(.StaleAttempt)
+    }
+    match view.slice.attempt_id {
+        .Some(attempt_id) => if attempt_id != claim.attempt_id { return .Err(.StaleAttempt) },
+        .None => return .Err(.StaleAttempt),
+    }
+    .Ok(())
+}
+
+/// The registered checkout of the claim's assigned Project, never a
+/// caller-named one.
+priv fn resolve_checkout(project_id: str) -> Result<host_blood.projects.onboarding.CheckoutIdentity, RunError> needs {
+    host_blood.projects.Store, host_blood.projects.onboarding.Review
+} {
+    let snapshot = match try host_blood.projects.Store.list() {
+        .Ok(snapshot) => snapshot,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    for project in snapshot.projects {
+        if project.project_id == project_id {
+            let preflight = match try host_blood.projects.onboarding.Review.preflight(project.root_path) {
+                .Ok(preflight) => preflight,
+                .Err(_) => return .Err(.ProjectUnavailable),
+            }
+            return .Ok(preflight.checkout)
+        }
+    }
+    .Err(.UnknownProject)
+}
+
+// --- The provider turn -------------------------------------------------------
+
+/// Run one fake or real ACP turn under the claimed attempt's grant.
+priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim) -> Result<(), RunError> needs {
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: claim.build.mission_id.clone(),
+        attempt_id: claim.attempt_id.clone(),
+    }
+    let text = if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments.${config.toolkit_context}" } else { "${worker_prompt(claim)}${config.toolkit_context}" }
+    let request = host_blood.agents.RunRequest {
+        request_id: claim.attempt_id.clone(), effective_selection: config.selection.clone(), text,
+        history: [], tool_binding: .Some(scope.attempt_id.clone()),
+    }
+    if !config.graph_chat {
+        return match worker_exchange(config, claim, request, .None) {
+            .Ok(_) => .Ok(()),
+            .Err(error) => .Err(error),
+        }
+    }
+    let .Some(path) = config.context_db else { return .Err(.StoreUnavailable) }
+    let owner = graph_chat_owner(claim)
+    let .Some(admission) = open_graph_chat(path, owner) ?? return .Err(.StoreUnavailable) else {
+        return .Err(.Interrupted)
+    }
+    match run_graph_exchanges(config, claim, owner, path, request, admission.parked) {
+        .Ok(_) => .Ok(()),
+        .Err(.Parked) => .Err(.Parked),
+        .Err(error) => {
+            retire_graph_chat(path, owner, RunError.code(error)) ?? return .Err(.StoreUnavailable)
+            .Err(error)
+        },
+    }
+}
+
+priv fn run_graph_exchanges(
+    config: RunConfig, claim: host_blood.missions.work_slices.Claim, owner: GraphChatOwner,
+    path: str, initial: host_blood.agents.RunRequest, parked: Option<GraphChatParked>,
+) -> Result<(), RunError> needs {
+    host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+} {
+    let original = host_blood.agents.Exchange { user_text: "", assistant_text: "" }
+    let recent: Vec<host_blood.agents.Exchange> = []
+    match parked {
+        .Some(saved) => {
+            original = host_blood.agents.Exchange {
+                user_text: saved.original.user_text.clone(),
+                assistant_text: saved.original.assistant_text.clone(),
+            }
+            for item in saved.recent.view_of() {
+                recent.push(host_blood.agents.Exchange {
+                    user_text: item.user_text.clone(),
+                    assistant_text: item.assistant_text.clone(),
+                })
+            }
+        },
+        .None => {
+            let initial_reply = match worker_exchange(config, claim, initial.clone(), .None) {
+                .Ok(reply) => reply,
+                .Err(error) => return .Err(error),
+            }
+            original = host_blood.agents.Exchange {
+                user_text: worker_history_text(initial.text), assistant_text: worker_history_text(initial_reply),
+            }
+        },
+    }
+    loop {
+        let prompt = loop {
+            if host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+                mission_id: owner.mission.clone(), attempt_id: owner.attempt.clone(),
+            }) { return .Err(.Interrupted) }
+            let next = take_graph_chat(path, owner) catch {
+                ChatError.Stale => return .Err(.Interrupted),
+                _ => return .Err(.StoreUnavailable),
+            }
+            match next {
+                .Prompt(prompt) => break prompt,
+                .Sealed => return .Ok(()),
+                .Wait => {
+                    // The clean provider boundary is now idle. Park the same
+                    // attempt until a new chat message or Finish wakes it.
+                    let parked_now = park_graph_chat(path, owner, original.clone(), recent.clone()) catch {
+                        ChatError.Stale => return .Err(.Interrupted),
+                        _ => return .Err(.StoreUnavailable),
+                    }
+                    if parked_now { return .Err(.Parked) }
+                },
+            }
+        }
+        let history: Vec<host_blood.agents.Exchange> = [original.clone()]
+        for previous in recent.view_of() { history.push(previous.clone()) }
+        let request = host_blood.agents.RunRequest {
+            request_id: graph_chat_operation(owner.attempt, prompt.sequence), effective_selection: config.selection.clone(),
+            text: prompt.text.clone(), history: history.clone(), tool_binding: initial.tool_binding.clone(),
+        }
+        let reply = match worker_exchange(config, claim, request, .Some(prompt.sequence)) {
+            .Ok(reply) => reply,
+            .Err(error) => return .Err(error),
+        }
+        if !(update_graph_chat(path, owner, prompt.sequence, "", true) ?? return .Err(.StoreUnavailable)) {
+            return .Err(.Interrupted)
+        }
+        recent.push(host_blood.agents.Exchange { user_text: worker_history_text(prompt.text), assistant_text: worker_history_text(reply) })
+        if recent.len() > 3u64 { let _ = recent.remove(0u64) ?? return .Err(.StoreUnavailable) }
+    }
+}
+
+priv fn worker_history_text(text: str) -> str {
+    if text.len() <= 8192u64 { return text.clone() }
+    let boundary = 8192u64
+    while !text.is_char_boundary(boundary) { boundary -= 1u64 }
+    text[0u64..boundary].clone()
+}
+
+/// Raw trace capture, cancellation, partial-text persistence and reply audit
+/// for one Worker turn, preserving the pre-runtime `context_capture.blood`
+/// call sites.
+priv layer WorkerTurnObserver(
+    context_db: Option<str>,
+    tracing: bool,
+    claim: host_blood.missions.work_slices.Claim,
+    scope: host_blood.toolkits.codemode.RunScope,
+    message: Option<u64>,
+    use_claim_base: bool,
+): host_blood.agents.runtime.AgentObserver needs {
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn check_continue(
+        _request_id: str,
+        checkpoint: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_COMPLETED { return .Continue }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { return .StopCancelled }
+        .Continue
+    }
+
+    fn on_text_delta(
+        request_id: str,
+        text: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if text.is_empty() { return .Continue }
+        let .Some(path) = context_db.clone() else { return .Continue }
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), request_id.clone(), "text_delta", "agent_message_chunk",
+                "{\"text\":${std.json.encode(text.clone())}}",
+            )
+        }
+        let now = host_blood.util.now_ms()
+        let appended = if message is .Some(sequence) {
+            update_graph_chat(path.clone(), graph_chat_owner(claim.clone()), sequence, text.clone(), false) catch {
+                _ => return .StopUnavailable,
+            }
+        } else if use_claim_base {
+            host_blood.missions.delivery.append_worker_text(path.clone(), claim.clone(), text.clone(), now) catch {
+                _ => return .StopUnavailable,
+            }
+        } else {
+            host_blood.missions.work_slices.append_worker_text(path.clone(), claim.clone(), text.clone(), now) catch {
+                _ => return .StopUnavailable,
+            }
+        }
+        if !appended { return .StopCancelled }
+        .Continue
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        request_id: str,
+        frame: str,
+        reply_frame: str,
+        _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if !tracing { return .Continue }
+        let .Some(path) = context_db.clone() else { return .Continue }
+        host_blood.conversations.record_raw_update(
+            path.clone(), request_id.clone(), "provider_call", "session/request",
+            "{\"frame\":${std.json.encode(frame.clone())}}",
+        )
+        if !reply_frame.is_empty() {
+            host_blood.conversations.record_raw_reply(
+                path.clone(), request_id, .None, "session/response", reply_frame.clone(),
+            )
+        }
+        .Continue
+    }
+
+    fn on_completed(
+        request_id: str,
+        _final_text: str,
+        _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            let .Some(path) = context_db.clone() else { return .Continue }
+            host_blood.conversations.close_raw_trace(
+                path, request_id, true, "Provider turn completed",
+            )
+        }
+        .Continue
+    }
+}
+
+priv fn worker_exchange(
+    config: RunConfig, claim: host_blood.missions.work_slices.Claim, request: host_blood.agents.RunRequest,
+    message: Option<u64>,
+) -> Result<str, RunError> needs {
+    host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+} {
+    let scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: claim.build.mission_id.clone(), attempt_id: claim.attempt_id.clone(),
+    }
+    let tools = config.toolkit_tools.clone() ?? worker_tools()
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Worker)
+    let grant = host_blood.toolkits.codemode.TurnGrant {
+        scope: scope.clone(),
+        tools,
+        timeout_ms: WORKER_IDLE_NS / 1_000_000u64,
+        shell_allowed: shell_allowed,
+        context_operation_id: .Some(request.request_id.clone()),
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
+    let launched = try host_blood.agents.Adapter.start(request)
+    let run_id = match launched {
+        .Ok(run_id) => run_id,
+        .Err(_) => return .Err(.HarnessFailed),
+    }
+    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let trace: Option<str> = .None
+    if config.context_db is .Some(path) {
+        if host_blood.conversations.open_raw_trace(
+            path, request.request_id, request.effective_selection.configuration.agent_id,
+        ) {
+            trace = .Some(path.clone())
+        }
+    }
+    // A successful turn closes the trace before returning. On every other
+    // exit, record the gap now rather than waiting for Host restart.
+    defer {
+        if trace is .Some(path) {
+            host_blood.conversations.close_raw_trace(
+                path, request.request_id, false, "Provider turn interrupted",
+            )
+        }
+    }
+    if config.context_db is .Some(path) {
+        host_blood.conversations.record_started_acp_input(
+            path, "worker", host_blood.conversations.prepare_acp_input(request),
+        )
+    }
+    if trace is .Some(path) {
+        host_blood.conversations.record_raw_prompt(
+            path, request.request_id,
+            if config.graph_chat { "worker_chat" } else { "session/prompt" },
+            host_blood.agents.prompt_blocks(request),
+        )
+    }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: host_blood.agents.runtime.AgentRole.Worker,
+        request: request.clone(),
+        grant: .Some(grant),
+        binding: scope.attempt_id.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(WORKER_IDLE_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
+            max_frames: .Some(WORKER_MAX_FRAMES),
+            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "harness_failed" },
+            tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
+            poll_wait_ms: READ_WAIT_MS,
+        },
+        existing_run_id: .Some(run_id.clone()),
+        close_on_exit: false,
+        record_trace: false,
+    }
+    let outcome = provide {
+        WorkerTurnObserver(
+            config.context_db.clone(),
+            trace.is_some(),
+            claim.clone(),
+            scope.clone(),
+            message,
+            config.use_claim_base,
+        )
+    } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { text, .. } => .Ok(text),
+        .Cancelled { .. } => .Err(.Interrupted),
+        .Stale { .. } => .Err(.Interrupted),
+        .Unavailable { .. } => .Err(.StoreUnavailable),
+        .TimedOut { .. } => .Err(.HarnessTimeout),
+        .Failed { code, .. } => if code == "reply_too_large" {
+            .Err(.ReplyTooLarge)
+        } else {
+            .Err(.HarnessFailed)
+        },
+    }
+}
+
+/// The only instruction a Worker gets: the approved deliverable and its base.
+priv fn worker_prompt(claim: host_blood.missions.work_slices.Claim) -> str {
+    let task = "Implement the approved deliverable '${claim.build.deliverable.title}' (${claim.build.deliverable.id}) in the assigned worktree."
+    if claim.generation > 0 {
+        return "$task Resume from the retained draft over commit ${claim.build.base_commit}. Inspect the existing edits before continuing."
+    }
+    "$task Start from commit ${claim.build.base_commit}."
+}
+
+// --- The result --------------------------------------------------------------
+
+/// Capture the attempt worktree's bounded relative-path diff against the
+/// frozen base.
+///
+/// [[host_blood.projects.onboarding.Review.capture]] stages a private scratch
+/// index, so it sees untracked and modified files alike without opening the
+/// draft's own index. A pristine worktree is a completed turn with no edits
+/// instead of a refused capture.
+///
+/// Capture validates the draft shape, so it also refuses a Worker that moved
+/// `HEAD`: this wave reads the attempt as uncommitted edits over the frozen
+/// base, and committing stays with scheduling. The review key reuses the
+/// attempt ID as its proposal ID because a Worker attempt has no proposal.
+priv fn capture_result(claim: host_blood.missions.work_slices.Claim, checkout: host_blood.projects.onboarding.CheckoutIdentity, root: str) -> Result<host_blood.missions.work_slices.ResultDiff, RunError> needs {
+    host_blood.projects.onboarding.Review, std.sys.Process
+} {
+    if worktree_pristine(root) {
+        return .Ok(host_blood.missions.work_slices.ResultDiff { paths: [], patch: "" })
+    }
+    let review = match try host_blood.projects.onboarding.Review.capture(host_blood.projects.onboarding.ReviewKey {
+        project_id: claim.build.deliverable.project_id.clone(),
+        mission_id: claim.build.mission_id.clone(),
+        attempt_id: claim.attempt_id.clone(),
+        proposal_id: claim.attempt_id.clone(),
+    }, checkout, root) {
+        .Ok(review) => review,
+        .Err(_) => return .Err(.DiffUnavailable),
+    }
+    .Ok(host_blood.missions.work_slices.ResultDiff {
+        paths: review.changed_paths.clone(),
+        patch: review.diff.clone(),
+    })
+}
+
+/// Whether the attempt worktree differs from its commit at all. A Git failure
+/// answers `false`, so the real capture reports the typed reason instead.
+priv fn worktree_pristine(root: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, root)
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain=v1")
+    std.sys.arg(mut cmd, "--untracked-files=all")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    out.stdout.is_empty()
+}
+
+// --- Bound workspace tools ---------------------------------------------------
+
+@derive(std.Json)
+priv struct FileArgs {
+    pub project: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+priv struct SearchArgs {
+    pub project: str,
+    pub query: str,
+}
+
+@derive(std.Json)
+priv struct WriteArgs {
+    pub project: str,
+    pub path: str,
+    pub previous: Option<str> = .None,
+    pub text: str,
+}
+
+priv fn ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+priv fn refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+}
+
+/// The attempt's writable mount, bound to the current attempt and its
+/// assigned Project.
+///
+/// The mount path comes from the same [[host_blood.projects.onboarding.DraftRoot]]
+/// and attempt ID the Worktree owner provisions under, so the root that wires it
+/// needs only the claim. The durable attempt is rechecked on every `mount`, so a
+/// write that arrives after a restart interrupted this attempt is refused before
+/// it reaches the worktree. Descriptor-relative containment still lives in the
+/// workspace adapter; this layer only proves identity.
+pub layer WorkerAccess(claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.workspace.Access needs {
+    host_blood.missions.work_slices.Slices, host_blood.projects.onboarding.DraftRoot
+} {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if project_id != claim.build.deliverable.project_id { fail .UnknownProject }
+        if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
+            fail .StaleAttempt
+        }
+        let view = host_blood.missions.work_slices.Slices.view(claim.build.build_id, 0u64, 1u64) ?? fail .Unavailable
+        let .Some(view) = view else { fail .StaleAttempt }
+        if view.slice.state != .Running {
+            fail .StaleAttempt
+        }
+        if view.slice.attempt_id != .Some(claim.attempt_id.clone()) {
+            fail .StaleAttempt
+        }
+        let .Some(data_root) = host_blood.projects.onboarding.DraftRoot.root() else { fail .Unavailable }
+        let directory = host_blood.projects.onboarding.DraftRoot.directory_name()
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: std.path.join(std.path.join(data_root, directory), scope.attempt_id),
+            can_write: true,
+        }
+    }
+}
+
+pub layer WorkerTools: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.workspace.Files
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        worker_workspace_tool(scope, call)
+    }
+}
+
+pub fn worker_workspace_tool(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.workspace.Files,
+} {
+    match call.name {
+        "workspace.read_text" => {
+            let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
+            let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
+        },
+        "workspace.search_text" => {
+            let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
+            let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            ok("{\"paths\":${std.json.encode(value)}}")
+        },
+        "workspace.write_text" => {
+            let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
+            host_blood.toolkits.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
+        },
+        _ => refused("unknown_tool"),
+    }
+}

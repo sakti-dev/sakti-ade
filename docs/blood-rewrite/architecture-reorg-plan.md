@@ -1,6 +1,6 @@
 # Blood Host Architecture Reorganization Plan
 
-Status: Approved to execute (starting with Wave 1).
+Status: Completed (Waves 1, 2, 4 executed; Wave 3 `TraceSink` intentionally deferred after auditing caller differences).
 Base revision: `7a14d101` (`blood-rewrite`).
 
 ## Goal
@@ -83,27 +83,23 @@ Break `plan ↔ workers` and unify the 3 identical permission-mode enums.
 
 ---
 
-## Wave 3 — Shared Role Seam (`agents/roles/` + `TraceSink` + `run_traced_agent`)
+## Wave 3 — Shared Role Seam (`agents/runtime/role_registry.blood`) — Deferred
 
-Mirror `ProviderSpec` along the role axis and eliminate the 10 repeated raw-trace + `AgentObserver` shells.
+Audit of all 9 `open_raw_trace(...)` call sites showed genuine variation in `operation_id`, `purpose`, tracing guards, and `raw_completed` ownership; `conversations/context_capture.blood` already acts as the single SQLite raw-trace adapter, so introducing an extra `TraceSink` service layer now was skipped to avoid shallow indirection. `RoleSpec` consolidation over `agents/runtime/presets.blood` remains optional follow-up work.
 
-1. Create `src/agents/roles/role_registry.blood` (NOT `*_spec.blood`!):
-   - `RoleSpec` consolidating `AgentRole` defaults (`LoopPolicy`, `allowed_tools`, `withheld_tools`, `shell_allowed`, timeout, selection slot, wire `ToolkitRole` mapping).
-2. Add a small `TraceSink` service seam in `src/agents/runtime/` + `run_traced_agent(spec, hooks)` helper absorbing:
-   - `Adapter.start` + `defer Adapter.close`
-   - `record_started_acp_input`, `open_raw_trace`, `record_raw_prompt`, text delta updates, completed/interrupted raw trace close
-   - Default no-op observer behavior so roles only override hooks that differ.
-3. Implement SQLite `TraceSink` adapter over `conversations/context_capture.blood` (keep `context_capture.blood` on `util.now_ms()`).
-4. Migrate all 10 role callers (`specify/run`, `verify/{review,multi_verify,initial_run,follow_up_run}`, `workers/run`, `transport/plan/{plan_wire,plan_exploration_runtime}`, `transport/projects/onboarding_wire`, `toolkits/subagents/dispatch`).
+## Wave 4 — Cohesive Domain Moves (Completed)
 
----
+1. Extracted `src/permissions/` from `workers/{permission_*,restricted_*}.blood` (`host_blood.permissions`).
+2. Extracted `src/recovery/` from `workers/{recovery_*,assessment_owner}.blood` (`host_blood.recovery`).
+3. Moved `workers/capabilities.blood` → `src/agents/capabilities.blood` (`host_blood.agents`).
+4. Moved remaining Claim executor (`contract`, `run`, `worktree`, `coordination`, `checkpoint`, `chat`, `graph_chat_store`, `attempt_details/`) → `src/missions/workers/` (`host_blood.missions.workers`), removing `src/workers/`.
+5. Renamed `src/plan/` → `src/captain/` (`host_blood.captain`; SQLite tables & wire routes untouched).
+6. Verified `blood check --all-errors`, `libhost_blood.so` cdylib rebuild, `sakti-iroh-spike`, `bandage` (`0 errors, 821 warnings`, `5.7% duplicated`), and zero stale `host_blood.(plan|workers)` references.
 
-## Wave 4 — Cohesive Domain Moves
+## Execution Log
 
-Once cross-role helpers, contracts, and capabilities are lifted out, zero non-Mission callers remain for `workers/` execution:
-
-1. Extract `src/permissions/` from `workers/{permission_*,restricted_*}.blood` (shared by Leader, Worker, Onboarding, and `toolkits/scripts/runs.blood`).
-2. Extract `src/recovery/` from `workers/{recovery_*,assessment_owner}.blood` (shared Resume All notices, adviser dispatch, assessment owner).
-3. Move remaining Claim executor (`contract`, `run`, `worktree`, `coordination`, `checkpoint`, `chat`, `graph_chat_store`, `attempt_details/`) to `src/missions/workers/`.
-4. Rename `src/plan/` → `src/captain/` (source-only namespace rename; SQLite tables & wire routes stay unchanged).
-5. Rebuild `libhost_blood.so`, run `sakti-iroh-spike`, run full targeted suite + `bandage arch` + update `docs/blood-rewrite/MAP.md` & `PROGRESS.md`.
+- `2d9adda6`: Plan, shared guidance, Wave 1 briefs, and `src/util/git.blood` helpers (`git_guard_{base,offline,probe}`, `sha256_bytes_hex`, `hex_bytes`).
+- `3195dc01`: Wave 1 integrated (81 files, `+181 / -1,005`, net `-824 LOC`; `strip_trailing_newline` and dead `valid_uuid_text` removed; `bandage` warnings `850 → 822`, dupes `6.1% → 5.7%`).
+- `73f72ea2`: Wave 2 (`src/contracts/permission_mode.blood` unified 3 duplicate enums; `plan ↔ workers` coupling dropped to `ZERO`; `permission_mode_tests` `2/2`, `capabilities_tests` `9/9`).
+- `d0570443`: Wave 4A (`src/plan/` → `src/captain/`, 43 files; `ok: check`).
+- Wave 4B: `src/workers/` split into `permissions/`, `recovery/`, `agents/capabilities.blood`, `missions/workers/` (43 moved files; `ok: check`, `libhost_blood.so` + `sakti-iroh-spike` passed, `0` stale refs).

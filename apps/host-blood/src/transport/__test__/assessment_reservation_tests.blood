@@ -175,11 +175,11 @@ INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_ve
 priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<ArpExpected> {
-            let assignment = host_blood.workers.worker_assessment_assignment(
+            let assignment = host_blood.recovery.worker_assessment_assignment(
                 tx, ARP_W_NOTICE.clone(), false,
             ) catch { _ => return .None }
             let .Some(assignment) = assignment else { return .None }
-            let seal = host_blood.workers.worker_assessment_assignment_seal(
+            let seal = host_blood.recovery.worker_assessment_assignment_seal(
                 assignment.clone(), ARP_W_NOTICE.clone(),
             )
             .Some(ArpExpected {

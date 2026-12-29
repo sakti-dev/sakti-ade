@@ -1,0 +1,878 @@
+namespace host_blood.permissions
+
+// The guarded Worker dispatch over fakes at its injectable boundaries:
+// a fake downstream ToolDispatcher that counts effects, a fake PermissionGate
+// that answers durable decisions, and a fake workspace Access that can turn
+// stale between proof and effect. No provider, credential, database, or helper
+// process is involved.
+
+priv struct GateState {
+    pub opened: u64 = 0,
+    pub consumed: u64 = 0,
+    pub fail_open: bool = false,
+    pub fail_consume: bool = false,
+    pub saved: bool = false,
+    pub permission_id: str = "",
+    pub tool: str = "",
+    pub path: str = "",
+    pub args_json: str = "",
+    pub source_line: Option<u32> = .None,
+    pub mission_id: str = "",
+    pub attempt_id: str = "",
+    pub project_id: str = "",
+    pub generation: u64 = 0,
+    pub status: PermissionStatus = .Pending,
+    pub override_status: Option<PermissionStatus> = .None,
+    pub view_generation: Option<u64> = .None,
+    pub view_path: Option<str> = .None,
+}
+
+priv struct SinkState {
+    pub calls: u64 = 0,
+    pub reads: u64 = 0,
+    pub writes: u64 = 0,
+    pub last_args: str = "",
+}
+
+priv struct AccessState {
+    pub checks: u64 = 0,
+    pub stale_after: u64 = 0,
+    pub can_write: bool = true,
+    pub unavailable: bool = false,
+}
+
+priv fn gate_cell() -> std.sync.Shared<std.sync.Mutex<GateState>> {
+    std.sync.Shared.new_mutex(GateState {})
+}
+
+priv fn sink_cell() -> std.sync.Shared<std.sync.Mutex<SinkState>> {
+    std.sync.Shared.new_mutex(SinkState {})
+}
+
+priv fn access_cell() -> std.sync.Shared<std.sync.Mutex<AccessState>> {
+    std.sync.Shared.new_mutex(AccessState {})
+}
+
+priv fn gate_accepts(
+    state: GateState,
+    run: PermissionRun,
+    permission_id: str,
+    action: PermissionAction,
+) -> bool {
+    let saved = state.saved
+    let same_id = state.permission_id == permission_id
+    let same_tool = state.tool == action.tool
+    let same_path = state.path == action.path
+    let same_args = state.args_json == action.args_json
+    let same_scope = state.mission_id == run.mission_id
+        && state.attempt_id == run.attempt_id
+        && state.project_id == run.project_id
+        && state.generation == run.generation
+    saved && same_id && same_tool && same_path && same_args && same_scope
+}
+
+priv layer FakeGate(cell: view std.sync.Shared<std.sync.Mutex<GateState>>): PermissionGate {
+    fn live(_run: PermissionRun) -> bool fails { host_blood.missions.delivery.Error } { true }
+
+    fn open_permission(
+        run: PermissionRun,
+        permission_id: str,
+        action: PermissionAction,
+    ) -> PermissionView fails { host_blood.missions.delivery.Error } {
+        let failed = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.opened += 1u64
+            state.fail_open
+        }
+        if failed {
+            fail .StoreUnavailable
+        }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.saved = true
+            state.permission_id = permission_id.clone()
+            state.tool = action.tool.clone()
+            state.path = action.path.clone()
+            state.args_json = action.args_json.clone()
+            state.source_line = action.source_line
+            state.mission_id = run.mission_id.clone()
+            state.attempt_id = run.attempt_id.clone()
+            state.project_id = run.project_id.clone()
+            state.generation = run.generation
+            state.status = .Pending
+            let generation = match state.view_generation {
+                .Some(value) => value,
+                .None => run.generation,
+            }
+            let path = match state.view_path {
+                .Some(value) => value.clone(),
+                .None => action.path.clone(),
+            }
+            PermissionView {
+                permission_id: permission_id.clone(),
+                attempt_id: run.attempt_id.clone(),
+                generation: generation,
+                project_id: run.project_id.clone(),
+                tool: action.tool.clone(),
+                path: path,
+                status: .Pending,
+            }
+        }
+    }
+
+    fn consume_permission(
+        run: PermissionRun,
+        permission_id: str,
+        action: PermissionAction,
+    ) -> PermissionStatus fails { host_blood.missions.delivery.Error } {
+        let failed = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.consumed += 1u64
+            state.fail_consume
+        }
+        if failed {
+            fail .StoreUnavailable
+        }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            match state.override_status {
+                .Some(status) => status,
+                .None => if gate_accepts(state, run, permission_id, action) {
+                    match state.status {
+                        .Pending => {
+                            state.status = .Consumed
+                            .Allowed
+                        },
+                        .Allowed => {
+                            state.status = .Consumed
+                            .Allowed
+                        },
+                        .Denied => .Denied,
+                        .Consumed => .Consumed,
+                        .Expired => .Expired,
+                    }
+                } else {
+                    .Denied
+                },
+            }
+        }
+    }
+}
+
+priv layer FakeSink(cell: view std.sync.Shared<std.sync.Mutex<SinkState>>): host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls += 1u64
+            if call.name == "workspace.write_text"
+                || call.name == "workspace.edit_text"
+                || call.name == "workspace.apply_patch" {
+                state.writes += 1u64
+            } else {
+                state.reads += 1u64
+            }
+            state.last_args = call.args_json.clone()
+        }
+        host_blood.toolkits.codemode.ToolReply { ok: true, result_json: "{\"ok\":true}" }
+    }
+}
+
+priv layer FakeAccess(cell: view std.sync.Shared<std.sync.Mutex<AccessState>>): host_blood.toolkits.workspace.Access {
+    fn mount(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        let unavailable = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.checks += 1u64
+            state.unavailable
+        }
+        if unavailable {
+            fail .Unavailable
+        }
+        let stale = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.stale_after != 0u64 && state.checks > state.stale_after
+        }
+        if stale {
+            fail .StaleAttempt
+        }
+        if project_id != "project" {
+            fail .UnknownProject
+        }
+        let can_write = std.sync.Shared.with_mutex(cell) { mut state => state.can_write }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: "/fixture",
+            can_write: can_write,
+        }
+    }
+}
+
+priv fn run_with(mode: host_blood.contracts.PermissionMode) -> PermissionRun {
+    PermissionRun {
+        mission_id: "mission-1",
+        build_id: "build-1",
+        slice_id: "slice-1",
+        attempt_id: "attempt-1",
+        generation: 1u64,
+        project_id: "project",
+        mode: mode,
+    }
+}
+
+priv fn scope_for(run: PermissionRun) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: run.mission_id.clone(),
+        attempt_id: run.attempt_id.clone(),
+    }
+}
+
+priv fn write_call(path: str, text: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64,
+        name: "workspace.write_text",
+        args_json: "{\"project\":\"project\",\"path\":${std.json.encode(path)},\"text\":${std.json.encode(text)}}",
+    }
+}
+
+priv fn read_call(path: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 2u64,
+        name: "workspace.read_text",
+        args_json: "{\"project\":\"project\",\"path\":${std.json.encode(path)}}",
+    }
+}
+
+priv fn named_call(name: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 3u64,
+        name: name.clone(),
+        args_json: "{\"project\":\"project\"}",
+    }
+}
+
+priv fn opened(cell: std.sync.Shared<std.sync.Mutex<GateState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.opened }
+}
+
+priv fn consumed(cell: std.sync.Shared<std.sync.Mutex<GateState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.consumed }
+}
+
+priv fn writes(cell: std.sync.Shared<std.sync.Mutex<SinkState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.writes }
+}
+
+priv fn reads(cell: std.sync.Shared<std.sync.Mutex<SinkState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.reads }
+}
+
+priv fn calls(cell: std.sync.Shared<std.sync.Mutex<SinkState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.calls }
+}
+
+priv fn checks(cell: std.sync.Shared<std.sync.Mutex<AccessState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.checks }
+}
+
+test "reads are allowed in every mode and reach the downstream tool" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let reply = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-unused" },
+            scope,
+            read_call("src/readme.md"),
+        )
+        assert reply.ok
+        assert reads(sink) == 1u64
+        assert writes(sink) == 0u64
+        assert opened(gate) == 0u64
+        assert consumed(gate) == 0u64
+        assert checks(access) >= 1u64
+    }
+}
+
+test "unsupported tools never reach the gate or the downstream tool" {
+    let run = run_with(.FullAccess)
+    let scope = scope_for(run)
+    let names = ["workspace.delete", ""]
+    for name in names {
+        let gate = gate_cell()
+        let sink = sink_cell()
+        let access = access_cell()
+        defer std.sync.Shared.release_mutex(move gate)
+        defer std.sync.Shared.release_mutex(move sink)
+        defer std.sync.Shared.release_mutex(move access)
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+            let reply = invoke_guarded(
+                run,
+                HostPermission.New { permission_id: "perm-unused" },
+                scope,
+                named_call(name),
+            )
+            assert !reply.ok
+            assert reply.result_json == "{\"code\":\"policy_unsupported\"}"
+            assert calls(sink) == 0u64
+            assert opened(gate) == 0u64
+            assert consumed(gate) == 0u64
+        }
+    }
+}
+
+test "Restricted Worker script approval binds the exact action and Project" {
+    let run = run_with(.AcceptEdits)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let foreign = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64, name: "script.manage", args_json: r#"{"action":"run","script_id":"other:test"}"#,
+        }
+        let refused = invoke_guarded(run, HostPermission.New { permission_id: "script" }, scope, foreign)
+        assert refused.result_json == r#"{"code":"invalid_request"}"#
+        assert opened(gate) == 0u64 && calls(sink) == 0u64
+        let call = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64, name: "script.manage", args_json: r#"{"action":"run","script_id":"project:test"}"#,
+            source_line: .Some(7u32),
+        }
+        let pending = invoke_guarded(run, HostPermission.New { permission_id: "script" }, scope, call)
+        assert !pending.ok && pending.result_json.contains("approval_required")
+        assert opened(gate) == 1u64 && calls(sink) == 0u64
+        assert std.sync.Shared.with_mutex(gate) { state => state.source_line } == .Some(7u32)
+        let changed = call.clone()
+        changed.args_json = r#"{"action":"restart","script_id":"project:test"}"#
+        assert !invoke_guarded(run, HostPermission.Existing { permission_id: "script" }, scope, changed).ok
+        assert calls(sink) == 0u64
+        let same = call.clone()
+        same.args_json = r#"{"script_id":"project:test","action":"run"}"#
+        assert invoke_guarded(run, HostPermission.Existing { permission_id: "script" }, scope, same).ok
+        assert !invoke_guarded(run, HostPermission.Existing { permission_id: "script" }, scope, call).ok
+        assert calls(sink) == 1u64
+    }
+}
+
+test "canonical patch approval binds both sides of a move" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let valid = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "apply_patch",
+            args_json: "{\"input\":\"*** Begin Patch\\n*** Update File: src/old.txt\\n*** Move to: src/new.txt\\n@@\\n-before\\n+after\\n*** End Patch\"}",
+        }
+        let pending = invoke_guarded(run, .New { permission_id: "perm-patch" }, scope, valid)
+        assert !pending.ok
+        assert pending.result_json == "{\"code\":\"approval_required\",\"permission_id\":\"perm-patch\"}"
+        let approved_paths = std.sync.Shared.with_mutex(gate) { mut state => state.path.clone() }
+        assert approved_paths == "[\"src/old.txt\",\"src/new.txt\"]"
+
+        let outside = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64,
+            name: "apply_patch",
+            args_json: "{\"input\":\"*** Begin Patch\\n*** Update File: src/old.txt\\n*** Move to: ../new.txt\\n@@\\n-before\\n+after\\n*** End Patch\"}",
+        }
+        let rejected = invoke_guarded(run, .New { permission_id: "perm-outside" }, scope, outside)
+        assert rejected.result_json == "{\"code\":\"invalid_request\"}"
+        assert opened(gate) == 1u64
+        assert calls(sink) == 0u64
+    }
+}
+
+test "ask mode write opens a pending action and does not write" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let reply = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert !reply.ok
+        assert reply.result_json == "{\"code\":\"approval_required\",\"permission_id\":\"perm-1\"}"
+        assert writes(sink) == 0u64
+        assert opened(gate) == 1u64
+        assert consumed(gate) == 0u64
+        let saved = std.sync.Shared.with_mutex(gate) { mut state =>
+            "${state.tool}|${state.path}|${state.args_json}"
+        }
+        assert saved == "workspace.write_text|src/one.txt|{\"project\":\"project\",\"path\":\"src/one.txt\",\"previous\":null,\"text\":\"one\"}"
+    }
+}
+
+test "exact retry consumes one Host-selected permission and writes once" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let first = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert !first.ok
+        let retry = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert retry.ok
+        assert writes(sink) == 1u64
+        assert consumed(gate) == 1u64
+        let replay = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert !replay.ok
+        assert replay.result_json == "{\"code\":\"permission_consumed\"}"
+        assert writes(sink) == 1u64
+        assert consumed(gate) == 2u64
+    }
+}
+
+test "mismatched action cannot consume an approved permission" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let first = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert !first.ok
+        let different_text = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "two"),
+        )
+        assert !different_text.ok
+        assert different_text.result_json == "{\"code\":\"permission_denied\"}"
+        let different_path = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/two.txt", "one"),
+        )
+        assert !different_path.ok
+        assert different_path.result_json == "{\"code\":\"permission_denied\"}"
+        assert writes(sink) == 0u64
+    }
+}
+
+test "denied pending expired consumed and unavailable decisions never write" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let first = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert !first.ok
+        std.sync.Shared.with_mutex(gate) { mut state => state.override_status = .Some(.Pending) }
+        let still_pending = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert still_pending.result_json == "{\"code\":\"approval_required\",\"permission_id\":\"perm-1\"}"
+        std.sync.Shared.with_mutex(gate) { mut state => state.override_status = .Some(.Denied) }
+        let denied = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert denied.result_json == "{\"code\":\"permission_denied\"}"
+        std.sync.Shared.with_mutex(gate) { mut state => state.override_status = .Some(.Expired) }
+        let expired = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert expired.result_json == "{\"code\":\"permission_expired\"}"
+        std.sync.Shared.with_mutex(gate) { mut state => state.override_status = .Some(.Consumed) }
+        let gone = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert gone.result_json == "{\"code\":\"permission_consumed\"}"
+        std.sync.Shared.with_mutex(gate) { mut state =>
+            state.override_status = .None
+            state.fail_consume = true
+        }
+        let unavailable = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert unavailable.result_json == "{\"code\":\"permission_unavailable\"}"
+        assert writes(sink) == 0u64
+    }
+}
+
+test "stale generation scope and effect recheck are rejected before Files" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        std.sync.Shared.with_mutex(gate) { mut state => state.view_generation = .Some(2u64) }
+        let stale_open = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-stale" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert stale_open.result_json == "{\"code\":\"stale_generation\"}"
+        assert writes(sink) == 0u64
+        std.sync.Shared.with_mutex(gate) { mut state => state.view_generation = .None }
+        let first = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert !first.ok
+        let wrong_scope = host_blood.toolkits.codemode.RunScope {
+            mission_id: run.mission_id.clone(),
+            attempt_id: "attempt-old",
+        }
+        let stale_scope = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            wrong_scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert stale_scope.result_json == "{\"code\":\"stale_attempt\"}"
+        let current_checks = checks(access)
+        std.sync.Shared.with_mutex(access) { mut state => state.stale_after = current_checks + 1u64 }
+        let stale_effect = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            write_call("src/one.txt", "one"),
+        )
+        assert stale_effect.result_json == "{\"code\":\"stale_attempt\"}"
+        assert writes(sink) == 0u64
+    }
+}
+
+test "provider supplied permission ids and other projects are rejected as arguments" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let injected = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "workspace.write_text",
+            args_json: "{\"project\":\"project\",\"path\":\"a.txt\",\"text\":\"x\",\"permission_id\":\"perm-1\"}",
+        }
+        let forged = invoke_guarded(
+            run,
+            HostPermission.Existing { permission_id: "perm-1" },
+            scope,
+            injected,
+        )
+        assert forged.result_json == "{\"code\":\"invalid_request\"}"
+        let other_project = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "workspace.write_text",
+            args_json: "{\"project\":\"other\",\"path\":\"a.txt\",\"text\":\"x\"}",
+        }
+        let foreign = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            other_project,
+        )
+        assert foreign.result_json == "{\"code\":\"invalid_request\"}"
+        let bad_path = invoke_guarded(
+            run,
+            HostPermission.New { permission_id: "perm-1" },
+            scope,
+            write_call("../outside.txt", "x"),
+        )
+        assert bad_path.result_json == "{\"code\":\"invalid_request\"}"
+        assert writes(sink) == 0u64
+        assert opened(gate) == 0u64
+        assert consumed(gate) == 0u64
+    }
+}
+
+test "accept edits and full access writes skip the approval gate" {
+    let modes = [host_blood.contracts.PermissionMode.AcceptEdits, host_blood.contracts.PermissionMode.FullAccess]
+    for mode in modes {
+        let run = run_with(mode)
+        let scope = scope_for(run)
+        let gate = gate_cell()
+        let sink = sink_cell()
+        let access = access_cell()
+        defer std.sync.Shared.release_mutex(move gate)
+        defer std.sync.Shared.release_mutex(move sink)
+        defer std.sync.Shared.release_mutex(move access)
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+            let reply = invoke_guarded(
+                run,
+                HostPermission.New { permission_id: "perm-unused" },
+                scope,
+                write_call("src/one.txt", "one"),
+            )
+            assert reply.ok
+            assert writes(sink) == 1u64
+            assert opened(gate) == 0u64
+            assert consumed(gate) == 0u64
+        }
+    }
+}
+
+
+test "structured edit and patch require strict canonical actions before consent" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        let injected = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"a.txt\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}],\"permission_id\":\"forged\"}",
+        }
+        assert invoke_guarded(run, .New { permission_id: "p" }, scope, injected).result_json == "{\"code\":\"invalid_request\"}"
+        let traversal = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"../a.txt\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}]}",
+        }
+        assert invoke_guarded(run, .New { permission_id: "p" }, scope, traversal).result_json == "{\"code\":\"invalid_request\"}"
+        let bad_patch = host_blood.toolkits.codemode.ToolCall {
+            call_id: 3u64,
+            name: "workspace.apply_patch",
+            args_json: "{\"project\":\"project\",\"patch\":\"*** Begin Patch\\n*** Delete File: ../x\\n*** End Patch\"}",
+        }
+        assert invoke_guarded(run, .New { permission_id: "p" }, scope, bad_patch).result_json == "{\"code\":\"invalid_request\"}"
+        assert writes(sink) == 0u64
+        assert opened(gate) == 0u64
+
+        let edit = host_blood.toolkits.codemode.ToolCall {
+            call_id: 4u64,
+            name: "workspace.edit_text",
+            args_json: "{\"edits\":[{\"new_text\":\"1\",\"old_text\":\"one\"}],\"path\":\"./src/one.txt\",\"project\":\"project\"}",
+        }
+        let pending = invoke_guarded(run, .New { permission_id: "perm-edit" }, scope, edit.clone())
+        assert !pending.ok
+        assert pending.result_json == "{\"code\":\"invalid_request\"}"
+        assert opened(gate) == 0u64
+        let canonical_edit = host_blood.toolkits.codemode.ToolCall {
+            call_id: 5u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"src/one.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"1\"}]}",
+        }
+        let opened_reply = invoke_guarded(run, .New { permission_id: "perm-edit" }, scope, canonical_edit.clone())
+        assert !opened_reply.ok
+        assert opened_reply.result_json == "{\"code\":\"approval_required\",\"permission_id\":\"perm-edit\"}"
+        assert writes(sink) == 0u64
+        let saved = std.sync.Shared.with_mutex(gate) { mut state =>
+            "${state.tool}|${state.path}|${state.args_json}"
+        }
+        assert saved == "workspace.edit_text|src/one.txt|{\"project\":\"project\",\"path\":\"src/one.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"1\"}]}"
+        let allowed = invoke_guarded(run, .Existing { permission_id: "perm-edit" }, scope, canonical_edit)
+        assert allowed.ok
+        assert writes(sink) == 1u64
+
+        let changed = host_blood.toolkits.codemode.ToolCall {
+            call_id: 6u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"src/one.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"2\"}]}",
+        }
+        let denied = invoke_guarded(run, .Existing { permission_id: "perm-edit" }, scope, changed)
+        assert !denied.ok
+        assert denied.result_json.contains("permission_denied")
+        assert writes(sink) == 1u64
+    }
+}
+
+priv layer GuardScanNames: host_blood.toolkits.workspace.ProjectNames {
+    fn registered_name(project_id: str) -> Option<str> fails { host_blood.toolkits.workspace.Error } {
+        if project_id == "project" { .Some("Registered Project") } else { .None }
+    }
+}
+
+test "scan reads are allowed without consent and malformed or foreign requests stay downstream-free in both restricted modes" {
+    let modes = [host_blood.contracts.PermissionMode.AskForApproval, host_blood.contracts.PermissionMode.AcceptEdits]
+    for mode in modes {
+        let run = run_with(mode)
+        let scope = scope_for(run)
+        let gate = gate_cell()
+        let sink = sink_cell()
+        let access = access_cell()
+        defer std.sync.Shared.release_mutex(move gate)
+        defer std.sync.Shared.release_mutex(move sink)
+        defer std.sync.Shared.release_mutex(move access)
+        provide { FakeGate(gate), FakeSink(sink), FakeAccess(access), GuardScanNames } {
+            let allowed = [
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 10u64, name: "read",
+                    args_json: "{\"project\":\"project\",\"path\":\"src/a.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 11u64, name: "read",
+                    args_json: "{\"project\":\"Registered Project\",\"path\":\"src/a.txt\",\"format\":\"anchored\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 12u64, name: "ls",
+                    args_json: "{\"path\":\".\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 13u64, name: "find",
+                    args_json: "{\"project\":\"project\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 14u64, name: "grep",
+                    args_json: "{\"path\":\".\",\"pattern\":\"needle\",\"glob\":\"*.txt\",\"literal\":false,\"ignore_case\":true,\"context\":2,\"limit\":10}",
+                },
+            ]
+            for call in allowed {
+                let reply = invoke_guarded(run, HostPermission.New { permission_id: "perm-unused" }, scope, call)
+                assert reply.ok
+            }
+            assert reads(sink) == 5u64
+            assert writes(sink) == 0u64
+            assert opened(gate) == 0u64
+            assert consumed(gate) == 0u64
+            assert checks(access) >= 5u64
+
+            let refused = [
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 20u64, name: "read",
+                    args_json: "{\"project\":\"other\",\"path\":\"src/a.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 21u64, name: "ls",
+                    args_json: "{\"project\":\"other\",\"path\":\".\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 22u64, name: "find",
+                    args_json: "{\"project\":\"other\",\"path\":\".\",\"pattern\":\"*.txt\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 23u64, name: "grep",
+                    args_json: "{\"project\":\"other\",\"path\":\".\",\"pattern\":\"needle\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 24u64, name: "ls",
+                    args_json: "{\"path\":\".\",\"limit\":1,\"permission_id\":\"forged\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 25u64, name: "find",
+                    args_json: "{\"path\":\".\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 26u64, name: "grep",
+                    args_json: "{\"path\":\"../a.txt\",\"pattern\":\"needle\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 27u64, name: "ls",
+                    args_json: "{\"path\":\"a/../b\"}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 28u64, name: "read",
+                    args_json: "{\"path\":\"src/a.txt\",\"offset\":0}",
+                },
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 29u64, name: "read",
+                    args_json: "{\"path\":\"src/a.txt\",\"format\":\"html\"}",
+                },
+            ]
+            let before = calls(sink)
+            for call in refused {
+                let code = if call.call_id <= 23u64 { "unknown_project" } else { "invalid_request" }
+                let reply = invoke_guarded(run, HostPermission.New { permission_id: "perm-unused" }, scope, call)
+                assert !reply.ok
+                assert reply.result_json == "{\"code\":\"${code}\"}"
+            }
+            assert calls(sink) == before
+            assert opened(gate) == 0u64
+            assert consumed(gate) == 0u64
+
+            let wrong_scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: run.mission_id.clone(),
+                attempt_id: "attempt-old",
+            }
+            let stale = invoke_guarded(
+                run,
+                HostPermission.New { permission_id: "perm-unused" },
+                wrong_scope,
+                host_blood.toolkits.codemode.ToolCall {
+                    call_id: 30u64, name: "ls",
+                    args_json: "{\"path\":\".\"}",
+                },
+            )
+            assert stale.result_json == "{\"code\":\"stale_attempt\"}"
+            assert calls(sink) == before
+        }
+    }
+}

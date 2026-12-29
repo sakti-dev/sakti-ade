@@ -435,10 +435,10 @@ priv fn mat_approved(mission: str) -> Option<str> needs { std.sys.Fs, sql.Db } f
     out
 }
 
-priv fn mat_worker_approved(mission: str) -> Option<str> needs { std.sys.Fs, sql.Db } fails { host_blood.workers.WorkerAssessmentError } {
+priv fn mat_worker_approved(mission: str) -> Option<str> needs { std.sys.Fs, sql.Db } fails { host_blood.recovery.WorkerAssessmentError } {
     let out = try {
         sql.tx(|mut tx: sql.Tx| -> Option<str> {
-            host_blood.workers.worker_assessment_approved_inputs(tx, mission.clone())?
+            host_blood.recovery.worker_assessment_approved_inputs(tx, mission.clone())?
         })?
     } catch { _ => fail .Unavailable }
     out

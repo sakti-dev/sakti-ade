@@ -483,7 +483,7 @@ pub fn adjust_slices(
                             if control is .Some(control_row) {
                                 let generation = control_row.generation
                                 if generation < 0i64 { fail Error.StoreUnavailable }
-                                let .Some(next_generation) = host_blood.workers.next_persisted_generation(generation.to_u64()) else {
+                                let .Some(next_generation) = host_blood.recovery.next_persisted_generation(generation.to_u64()) else {
                                     fail Error.StaleAttempt
                                 }
                                 let bumped = tx.exec(

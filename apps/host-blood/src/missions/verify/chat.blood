@@ -188,7 +188,7 @@ priv struct RunKindStateRow {
 }
 
 priv fn vc_canonical(value: str) -> bool {
-    host_blood.workers.attempt_details.canonical_uuid(value)
+    host_blood.missions.workers.attempt_details.canonical_uuid(value)
 }
 
 priv fn vc_valid_selection(raw: str) -> bool {
