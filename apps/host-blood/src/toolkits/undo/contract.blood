@@ -1,0 +1,81 @@
+namespace host_blood.toolkits.undo
+
+// Contract and authority types for the LLM-facing `workspace_undo` tool.
+//
+// `UndoAuthorization` is strictly Host-derived (from `worker_scope(claim)`) so
+// an LLM can never pass or guess another Worker's `session_id`.
+
+pub const WORKSPACE_UNDO_TOOL_NAME: str = "workspace_undo"
+pub const DEFAULT_MAX_DIFF_BYTES: u64 = 65_536u64
+
+pub const WORKSPACE_UNDO_TOOL_DESCRIPTION: str = """
+Inspect, diff, undo, or redo filesystem changes captured in this session's isolated `/workspace` (covers every mutating tool including `bash`, `python -c`, `sed -i`, `rm`, package installs, `edit_file`, `write_file`, and `hashline_edit`).
+Actions:
+- `list`: show recent active layers (newest first), logical history across auto-squashes, and redo branches ahead of `[HEAD]`.
+- `diff`: show an incremental, size-bounded diff for `target` (defaults to `[HEAD]`), comparing `parent(target)..target`.
+- `undo`: rewind `/workspace` to right BEFORE `target` (layer id or tool_call_id; defaults to `[HEAD]`). If newer layers sit on top of `target`, `undo` refuses unless `cascade: true` so later work is never silently detached. Detached layers remain saved and redoable.
+- `redo`: step forward to a child layer ahead of `[HEAD]`. Pass `target` when multiple redo branches exist.
+Warnings:
+- Never drop a layer from the middle of history; for a selective revert while keeping newer work, run `diff` on that layer and apply a reverse patch (`git apply -R`) as a new layer.
+- Only `/workspace` filesystem changes are reverted. External side effects (`git push`, HTTP requests, API mutations, or writes outside `/workspace`) are NOT undone.
+- Conversation history is NOT changed after `undo`/`redo`. Always re-read affected files before relying on earlier tool output.
+"""
+
+@derive(Eq, Show)
+pub enum UndoAction {
+    List,
+    Diff,
+    Undo,
+    Redo,
+}
+
+@derive(Eq, Show)
+pub struct UndoRequest {
+    pub action: UndoAction,
+    pub target: Option<str> = .None,
+    pub cascade: bool = false,
+    pub limit: u64 = 10u64,
+    pub max_diff_bytes: u64 = 65_536u64,
+}
+
+@derive(Eq, Show)
+pub enum UndoStatus {
+    Ok,
+    CascadeRequired,
+    NotFound,
+    NothingToUndo,
+    NothingToRedo,
+    AmbiguousRedo,
+    StaleAttempt,
+    Forbidden,
+    Unavailable,
+}
+
+@derive(Eq, Show)
+pub struct UndoAuthorization {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub session_id: str,
+    pub read_only: bool = false,
+    pub max_diff_bytes: u64 = 65_536u64,
+}
+
+@derive(Eq, Show)
+pub struct UndoResponse {
+    pub status: UndoStatus,
+    pub active_head: Option<str>,
+    pub target_layer: Option<str>,
+    pub detached_layers: Vec<str>,
+    pub invalidated_hashline: bool = false,
+    pub message: str,
+    pub body: str,
+}
+
+/// Host durability and cache-invalidation hooks for `workspace_undo`.
+pub service UndoGuard {
+    /// True only when the authorized Mission Slice/Attempt is still `.Running`.
+    fn is_attempt_active(auth: UndoAuthorization) -> bool
+    /// Called immediately after `undo`/`redo` moves `active_head` so callers
+    /// invalidate `HashlineSnapshotStore` and avoid applying stale line tags.
+    fn on_workspace_rewound(auth: UndoAuthorization, new_head: Option<str>) -> ()
+}

@@ -1,0 +1,184 @@
+namespace host_blood.toolkits.undo
+
+priv layer StubOverlay: workspace_layer.OverlayRunner {
+    fn exec_ro(_layers: [str], command: str) -> workspace_layer.RunResult fails { workspace_layer.Error } {
+        workspace_layer.RunResult {
+            stdout: if command.contains("--name-only") { "app.py\u{00}" } else { "+fixed\n" },
+            stderr: "",
+            elapsed_ms: 0u64,
+            upper_pruned: false,
+        }
+    }
+
+    fn exec_rw(
+        _layers: [str],
+        _seq_dir: str,
+        _upper_dir: str,
+        _work_dir: str,
+        _command: str,
+    ) -> workspace_layer.RunResult fails { workspace_layer.Error } {
+        workspace_layer.RunResult { stdout: "", stderr: "", elapsed_ms: 0u64, upper_pruned: false }
+    }
+}
+
+priv layer ActiveGuard: UndoGuard {
+    fn is_attempt_active(_auth: UndoAuthorization) -> bool { true }
+    fn on_workspace_rewound(_auth: UndoAuthorization, _new_head: Option<str>) -> () {}
+}
+
+priv layer StaleGuard: UndoGuard {
+    fn is_attempt_active(_auth: UndoAuthorization) -> bool { false }
+    fn on_workspace_rewound(_auth: UndoAuthorization, _new_head: Option<str>) -> () {}
+}
+
+test "format_layer_receipt emits nothing for pruned calls and clear metadata for kept layers" {
+    assert format_layer_receipt(.None) == ""
+    let receipt = format_layer_receipt(.Some(workspace_layer.Layer {
+        id: "l7",
+        session_id: "s1",
+        parent_id: .Some("l6"),
+        turn_id: "t3",
+        tool_call_id: .Some("c12"),
+        tool_name: "bash",
+        seq: 6i64,
+        upper_path: "/u",
+        file_count: 14i64,
+        bytes_used: 2048i64,
+        created_at: 1i64,
+    }))
+    assert receipt.contains("layer l7")
+    assert receipt.contains("14 files changed")
+    assert receipt.contains("call_id=c12")
+    assert receipt.contains("workspace_undo")
+}
+
+test "workspace_undo enforces stale-attempt, read-only, cascade, isolation, and redo guardrails" {
+    provide { std.sys.Clock.Live, StubOverlay, ActiveGuard } {
+        provide { sql.sqlite.Memory } {
+            workspace_layer.migrate_schema()?
+            workspace_layer.insert_base(workspace_layer.WorkspaceBase {
+                id: "r1-g1",
+                repo_path: "/repo",
+                base_path: "/base",
+                git_commit: "abc",
+                created_at: 1i64,
+            })?
+            let _ = workspace_layer.create_session("s1", "r1-g1", 2i64)?
+            let _ = workspace_layer.create_session("s2", "r1-g1", 2i64)?
+
+            let auth1 = UndoAuthorization { mission_id: "m1", attempt_id: "a1", session_id: "s1" }
+            let ro_auth = UndoAuthorization { mission_id: "m1", attempt_id: "a1", session_id: "s1", read_only: true }
+
+            // Stale attempt is rejected immediately.
+            provide { StaleGuard } {
+                let stale = execute_undo(auth1.clone(), UndoRequest { action: .List })?
+                assert stale.status == .StaleAttempt
+            }
+
+            // Read-only grant rejects mutations.
+            let ro_res = execute_undo(ro_auth, UndoRequest { action: .Undo })?
+            assert ro_res.status == .Forbidden
+
+            workspace_layer.record_layer(workspace_layer.Layer {
+                id: "l1",
+                session_id: "s1",
+                parent_id: .None,
+                turn_id: "t1",
+                tool_call_id: .Some("c1"),
+                tool_name: "bash",
+                seq: 0i64,
+                upper_path: "/u0",
+                file_count: 2i64,
+                bytes_used: 100i64,
+                created_at: 3i64,
+            })?
+            workspace_layer.record_layer(workspace_layer.Layer {
+                id: "l2",
+                session_id: "s1",
+                parent_id: .Some("l1"),
+                turn_id: "t2",
+                tool_call_id: .Some("c2"),
+                tool_name: "bash",
+                seq: 1i64,
+                upper_path: "/u1",
+                file_count: 14i64,
+                bytes_used: 512i64,
+                created_at: 4i64,
+            })?
+            workspace_layer.record_layer(workspace_layer.Layer {
+                id: "other_l1",
+                session_id: "s2",
+                parent_id: .None,
+                turn_id: "t1",
+                tool_call_id: .Some("other_c1"),
+                tool_name: "bash",
+                seq: 0i64,
+                upper_path: "/ou0",
+                file_count: 1i64,
+                bytes_used: 10i64,
+                created_at: 4i64,
+            })?
+
+            // Worker 1 cannot target Worker 2's layer or call_id.
+            let cross = execute_undo(auth1.clone(), UndoRequest { action: .Undo, target: .Some("other_l1") })?
+            assert cross.status == .NotFound
+
+            let listed = execute_undo(auth1.clone(), UndoRequest { action: .List })?
+            assert listed.status == .Ok
+            assert listed.body.contains("[HEAD] l2")
+            assert listed.body.contains("l1")
+
+            let diffed = execute_undo(auth1.clone(), UndoRequest { action: .Diff, target: .Some("c2") })?
+            assert diffed.status == .Ok
+            assert diffed.body.contains("incremental diff")
+
+            // Undoing l1 without cascade refuses cleanly.
+            let refused = execute_undo(auth1.clone(), UndoRequest { action: .Undo, target: .Some("l1") })?
+            assert refused.status == .CascadeRequired
+            assert refused.detached_layers == ["l2"]
+            assert refused.message.contains("cascade=true")
+            assert refused.message.contains("git apply -R")
+            assert workspace_layer.get_session("s1")?.active_head == .Some("l2")
+
+            // Cascade undo unwinds l2 and l1, invalidates hashline, emits clear warnings.
+            let unwound = execute_undo(auth1.clone(), UndoRequest { action: .Undo, target: .Some("c1"), cascade: true })?
+            assert unwound.status == .Ok
+            assert unwound.active_head is .None
+            assert unwound.invalidated_hashline
+            assert unwound.detached_layers == ["l2", "l1"]
+            assert unwound.body.contains("Re-read any affected file")
+            assert unwound.body.contains("NOT undone")
+            assert unwound.body.contains("Hashline snapshots were invalidated")
+
+            // Single-child redo steps forward and invalidates hashline.
+            let redone = execute_undo(auth1.clone(), UndoRequest { action: .Redo })?
+            assert redone.status == .Ok
+            assert redone.active_head == .Some("l1")
+            assert redone.invalidated_hashline
+
+            // Add competing branch off l1 to verify AmbiguousRedo and explicit selection.
+            workspace_layer.record_layer(workspace_layer.Layer {
+                id: "l2_alt",
+                session_id: "s1",
+                parent_id: .Some("l1"),
+                turn_id: "t2b",
+                tool_call_id: .Some("c2b"),
+                tool_name: "edit_file",
+                seq: 2i64,
+                upper_path: "/u2",
+                file_count: 1i64,
+                bytes_used: 32i64,
+                created_at: 5i64,
+            })?
+            workspace_layer.rewind_to("s1", .Some("l1"))?
+            let ambig = execute_undo(auth1.clone(), UndoRequest { action: .Redo })?
+            assert ambig.status == .AmbiguousRedo
+            assert ambig.body.contains("l2")
+            assert ambig.body.contains("l2_alt")
+
+            let pick_alt = execute_undo(auth1, UndoRequest { action: .Redo, target: .Some("c2b") })?
+            assert pick_alt.status == .Ok
+            assert pick_alt.active_head == .Some("l2_alt")
+        }
+    }
+}

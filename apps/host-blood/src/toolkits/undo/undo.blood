@@ -1,0 +1,415 @@
+namespace host_blood.toolkits.undo
+
+// Implementation of the LLM-facing `workspace_undo` tool backed by `workspace_layer`.
+// Enforces Host-bound `UndoAuthorization`, durable `.Running` checks, read-only
+// refusal on mutations, CAS rewinds, incremental bounded diffs, cascade
+// confirmation, Hashline invalidation callbacks, and clear LLM warnings.
+
+@derive(Eq, Show)
+priv struct TargetMatch {
+    pub layer: workspace_layer.Layer,
+    pub detached_newer: Vec<str>,
+}
+
+priv fn call_id_label(call_id: Option<str>) -> str {
+    match call_id {
+        .Some(cid) => cid.clone(),
+        .None => "-",
+    }
+}
+
+priv fn head_label(head: Option<str>) -> str {
+    match head {
+        .Some(id) => id.clone(),
+        .None => "<base>",
+    }
+}
+
+priv fn format_layer_summary(layer: workspace_layer.Layer) -> str {
+    let cid = call_id_label(layer.tool_call_id)
+    "${layer.id} (tool=${layer.tool_name}, call_id=${cid}, files=${layer.file_count}, bytes=${layer.bytes_used})"
+}
+
+priv fn join_ids(ids: [str]) -> str {
+    let out = ""
+    for i in 0..ids.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(ids[i])
+    }
+    out
+}
+
+/// Format a compact receipt appended to mutating tool output (empty for pruned read-only calls).
+pub fn format_layer_receipt(layer: Option<workspace_layer.Layer>) -> str {
+    let .Some(l) = layer else { return "" }
+    let file_word = if l.file_count == 1i64 { "file" } else { "files" }
+    let cid = call_id_label(l.tool_call_id)
+    "[layer ${l.id} | ${l.file_count} ${file_word} changed, ${l.bytes_used} B | tool=${l.tool_name} | call_id=${cid} | undoable via workspace_undo]"
+}
+
+// Prefer exact `layer.id` match first; only fall back to `tool_call_id` when
+// no layer ID matches, preventing silent collisions between ID namespaces.
+priv fn find_in_ancestry(
+    active_head: Option<str>,
+    target: Option<str>,
+) -> Option<TargetMatch> needs { sql.Db } fails { workspace_layer.Error } {
+    let chain: Vec<workspace_layer.Layer> = []
+    let cursor = active_head.clone()
+    loop {
+        match cursor {
+            .None => break,
+            .Some(id) => {
+                let layer = workspace_layer.get_layer(id)?
+                cursor = layer.parent_id.clone()
+                chain.push(layer)
+            },
+        }
+    }
+    if chain.is_empty() {
+        return .None
+    }
+    let .Some(t) = target else {
+        return .Some(TargetMatch {
+            layer: chain[0].clone(),
+            detached_newer: [],
+        })
+    }
+
+    let detached_id: Vec<str> = []
+    for i in 0..chain.len() {
+        if chain[i].id == t {
+            return .Some(TargetMatch {
+                layer: chain[i].clone(),
+                detached_newer: detached_id,
+            })
+        }
+        detached_id.push(chain[i].id.clone())
+    }
+
+    let detached_call: Vec<str> = []
+    for i in 0..chain.len() {
+        match chain[i].tool_call_id.clone() {
+            .Some(cid) if cid == t => {
+                return .Some(TargetMatch {
+                    layer: chain[i].clone(),
+                    detached_newer: detached_call,
+                })
+            },
+            _ => (),
+        }
+        detached_call.push(chain[i].id.clone())
+    }
+    .None
+}
+
+priv fn handle_list(
+    move session: workspace_layer.Session,
+    limit: u64,
+) -> UndoResponse needs { sql.Db } fails { workspace_layer.Error } {
+    let max_items = if limit == 0u64 { 10u64 } else { limit }
+    let body = "Session ${session.id} | active_head=${head_label(session.active_head.clone())}\n"
+    body.push("Active history (newest first):\n")
+
+    let cursor = session.active_head.clone()
+    let shown: u64 = 0u64
+    let is_head = true
+    let saw_squash = false
+    loop {
+        match cursor {
+            .None => break,
+            .Some(id) => {
+                if shown >= max_items {
+                    body.push("  ... (older layers truncated; increase limit to see more)\n")
+                    break
+                }
+                let layer = workspace_layer.get_layer(id)?
+                if layer.squashed_from_head is .Some(_) {
+                    saw_squash = true
+                }
+                let marker = if is_head { "[HEAD] " } else { "       " }
+                body.push("  ${marker}${format_layer_summary(layer.clone())}\n")
+                is_head = false
+                shown += 1u64
+                cursor = layer.parent_id
+            },
+        }
+    }
+    if shown == 0u64 {
+        body.push("  (no active layers; workspace is at frozen base)\n")
+    }
+    if saw_squash {
+        body.push("Note: auto-squash compacted earlier physical layers; logical ancestry remains recorded for inspection.\n")
+    }
+
+    let redo_children = workspace_layer.list_children(session.id, session.active_head.clone())?
+    if !redo_children.is_empty() {
+        body.push("Redo branches directly ahead of [HEAD]:\n")
+        for child in redo_children {
+            body.push("  [REDO] ${format_layer_summary(child.clone())}\n")
+        }
+    }
+    body.push("Note: undo rewinds `/workspace` to right BEFORE the target layer. Pass cascade=true to unwind multiple layers, or use diff + `git apply -R` for selective reverts.")
+
+    UndoResponse {
+        status: .Ok,
+        active_head: session.active_head,
+        target_layer: .None,
+        detached_layers: [],
+        invalidated_hashline: false,
+        message: "Listed ${shown} active layer(s) and ${redo_children.len()} redo branch(es).",
+        body: body,
+    }
+}
+
+priv fn handle_diff(
+    move session: workspace_layer.Session,
+    move target: Option<str>,
+    max_bytes: u64,
+) -> UndoResponse needs { sql.Db, workspace_layer.OverlayRunner } fails { workspace_layer.Error } {
+    let .Some(hit) = find_in_ancestry(session.active_head.clone(), target.clone())? else {
+        let label = target ?? "<head>"
+        return UndoResponse {
+            status: .NotFound,
+            active_head: session.active_head,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Cannot diff: layer or tool_call_id '${label}' was not found in active history. Run workspace_undo(action='list') to inspect valid targets.",
+            body: "",
+        }
+    }
+    let layer_id = hit.layer.id.clone()
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_DIFF_BYTES } else { max_bytes }
+    let inc_diff = workspace_layer.layer_diff(session.id, layer_id.clone(), cap)?
+    let body = "Layer ${format_layer_summary(hit.layer)}\n"
+    body.push("--- incremental diff (parent..target) ---\n")
+    if inc_diff.trim().is_empty() {
+        body.push("(no tracked diff; changes may be ignored artifacts or metadata-only)\n")
+    } else {
+        body.push(inc_diff)
+    }
+    UndoResponse {
+        status: .Ok,
+        active_head: session.active_head,
+        target_layer: .Some(layer_id.clone()),
+        detached_layers: [],
+        invalidated_hashline: false,
+        message: "Loaded bounded incremental diff at layer '${layer_id}'.",
+        body: body,
+    }
+}
+
+priv fn handle_undo(
+    auth: UndoAuthorization,
+    move session: workspace_layer.Session,
+    move target: Option<str>,
+    cascade: bool,
+) -> UndoResponse needs { sql.Db, UndoGuard } fails { workspace_layer.Error } {
+    if auth.read_only {
+        return UndoResponse {
+            status: .Forbidden,
+            active_head: session.active_head,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Cannot undo: this workspace grant is read-only.",
+            body: "",
+        }
+    }
+    if session.active_head is .None {
+        return UndoResponse {
+            status: .NothingToUndo,
+            active_head: .None,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Nothing to undo: `/workspace` is already at the frozen base.",
+            body: "",
+        }
+    }
+    let .Some(hit) = find_in_ancestry(session.active_head.clone(), target.clone())? else {
+        let label = target ?? "<head>"
+        return UndoResponse {
+            status: .NotFound,
+            active_head: session.active_head,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Cannot undo: layer or tool_call_id '${label}' was not found in active history. Run workspace_undo(action='list') to see undoable layers.",
+            body: "",
+        }
+    }
+
+    if !hit.detached_newer.is_empty() && !cascade {
+        let newer_list = join_ids(hit.detached_newer.view_of())
+        let msg = "Refused multi-layer undo: undoing '${hit.layer.id}' would also detach ${hit.detached_newer.len()} newer layer(s): ${newer_list}. Re-call with cascade=true to unwind all of them (they stay saved and redoable), or run diff on '${hit.layer.id}' and apply a reverse patch (`git apply -R`) to revert only that change."
+        return UndoResponse {
+            status: .CascadeRequired,
+            active_head: session.active_head,
+            target_layer: .Some(hit.layer.id),
+            detached_layers: hit.detached_newer,
+            invalidated_hashline: false,
+            message: msg,
+            body: "",
+        }
+    }
+
+    let expected_head = session.active_head.clone()
+    let new_head = hit.layer.parent_id.clone()
+    workspace_layer.rewind_to_if_head(session.id, expected_head, new_head.clone())?
+    UndoGuard.on_workspace_rewound(auth, new_head.clone())
+
+    let all_detached: Vec<str> = []
+    for i in 0..hit.detached_newer.len() {
+        all_detached.push(hit.detached_newer[i].clone())
+    }
+    all_detached.push(hit.layer.id.clone())
+
+    let msg = "Undid ${format_layer_summary(hit.layer)}. `/workspace` is now at ${head_label(new_head.clone())}. Detached layer(s) remain saved for redo: ${join_ids(all_detached.view_of())}."
+    let body = "IMPORTANT:\n- Conversation history was NOT changed. Re-read any affected file before relying on earlier tool output.\n- Only `/workspace` filesystem changes were reverted. External side effects (`git push`, HTTP requests, API calls, or writes outside `/workspace`) are NOT undone.\n- Hashline snapshots were invalidated; re-read files before calling `hashline_edit`.\n- To restore what was undone, call workspace_undo(action='redo')."
+    UndoResponse {
+        status: .Ok,
+        active_head: new_head,
+        target_layer: .Some(hit.layer.id),
+        detached_layers: all_detached,
+        invalidated_hashline: true,
+        message: msg,
+        body: body,
+    }
+}
+
+priv fn handle_redo(
+    auth: UndoAuthorization,
+    move session: workspace_layer.Session,
+    move target: Option<str>,
+) -> UndoResponse needs { sql.Db, UndoGuard } fails { workspace_layer.Error } {
+    if auth.read_only {
+        return UndoResponse {
+            status: .Forbidden,
+            active_head: session.active_head,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Cannot redo: this workspace grant is read-only.",
+            body: "",
+        }
+    }
+    let children = workspace_layer.list_children(session.id.clone(), session.active_head.clone())?
+    if children.is_empty() {
+        return UndoResponse {
+            status: .NothingToRedo,
+            active_head: session.active_head,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Nothing to redo ahead of ${head_label(session.active_head.clone())}.",
+            body: "",
+        }
+    }
+
+    let chosen: Option<workspace_layer.Layer> = match target.clone() {
+        .None => {
+            if children.len() == 1u64 {
+                .Some(children[0].clone())
+            } else {
+                let branch_lines = "Multiple redo branches exist ahead of ${head_label(session.active_head.clone())}:\n"
+                for child in children {
+                    branch_lines.push("  - ${format_layer_summary(child.clone())}\n")
+                }
+                return UndoResponse {
+                    status: .AmbiguousRedo,
+                    active_head: session.active_head,
+                    target_layer: .None,
+                    detached_layers: [],
+                    invalidated_hashline: false,
+                    message: "Cannot redo automatically: multiple redo branches exist. Re-call workspace_undo(action='redo', target='<layer_id>') to choose one.",
+                    body: branch_lines,
+                }
+            }
+        },
+        .Some(t) => {
+            let found: Option<workspace_layer.Layer> = .None
+            for child in children {
+                if child.id == t {
+                    found = .Some(child.clone())
+                    break
+                }
+            }
+            if found is .None {
+                for child in children {
+                    match child.tool_call_id.clone() {
+                        .Some(cid) if cid == t => {
+                            found = .Some(child.clone())
+                            break
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            found
+        },
+    }
+
+    let .Some(next) = chosen else {
+        let label = target ?? "<unspecified>"
+        let avail = "Available redo branches:\n"
+        for child in children {
+            avail.push("  - ${format_layer_summary(child.clone())}\n")
+        }
+        return UndoResponse {
+            status: .NotFound,
+            active_head: session.active_head,
+            target_layer: target,
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Cannot redo: '${label}' is not a direct child of ${head_label(session.active_head.clone())}.",
+            body: avail,
+        }
+    }
+
+    let expected_head = session.active_head.clone()
+    workspace_layer.rewind_to_if_head(session.id, expected_head, .Some(next.id.clone()))?
+    UndoGuard.on_workspace_rewound(auth, .Some(next.id.clone()))
+
+    UndoResponse {
+        status: .Ok,
+        active_head: .Some(next.id.clone()),
+        target_layer: .Some(next.id.clone()),
+        detached_layers: [],
+        invalidated_hashline: true,
+        message: "Redid ${format_layer_summary(next)}. `/workspace` is now at ${next.id}.",
+        body: "IMPORTANT:\n- Conversation history was NOT changed. Re-read any affected file before relying on earlier tool output.\n- Hashline snapshots were invalidated; re-read files before calling `hashline_edit`.",
+    }
+}
+
+/// Execute an LLM-facing `workspace_undo` request bound to `auth.session_id`.
+pub fn execute_undo(
+    auth: UndoAuthorization,
+    req: UndoRequest,
+) -> UndoResponse needs { sql.Db, workspace_layer.OverlayRunner, UndoGuard } fails { workspace_layer.Error } {
+    if !UndoGuard.is_attempt_active(auth.clone()) {
+        return UndoResponse {
+            status: .StaleAttempt,
+            active_head: .None,
+            target_layer: req.target.clone(),
+            detached_layers: [],
+            invalidated_hashline: false,
+            message: "Refused workspace_undo: this Mission attempt is no longer active.",
+            body: "",
+        }
+    }
+    let session = workspace_layer.get_session(auth.session_id.clone())?
+    let cap = if req.max_diff_bytes > 0u64 && req.max_diff_bytes < auth.max_diff_bytes {
+        req.max_diff_bytes
+    } else {
+        auth.max_diff_bytes
+    }
+    match req.action {
+        .List => handle_list(move session, req.limit)?,
+        .Diff => handle_diff(move session, req.target.clone(), cap)?,
+        .Undo => handle_undo(auth, move session, req.target.clone(), req.cascade)?,
+        .Redo => handle_redo(auth, move session, req.target.clone())?,
+    }
+}
