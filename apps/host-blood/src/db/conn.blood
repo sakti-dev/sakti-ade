@@ -1,8 +1,6 @@
 namespace host_blood.db
 
-// Shared SQLite connection options and error helpers for Blood Host's `sql` +
-// `sql.sqlite` migration. Keeps public `path: str` signatures stable while
-// domains move off direct `bsqlite` calls one directory at a time.
+// Shared SQLite connection options and error helpers for Blood Host.
 
 pub const DB_DEFAULT_BUSY_MS: u64 = 5_000u64
 
@@ -39,86 +37,5 @@ pub fn sql_error_label(err: sql.Error) -> str {
         .MigrationMismatch { .. } => "migration_mismatch",
         .Usage => "usage",
         .Internal => "internal",
-    }
-}
-
-/// Helper to bind a nullable `str` as a `sql.Val`.
-pub fn sql_opt_text(value: Option<str>) -> sql.Val {
-    match value {
-        .Some(text) => sql.text(text),
-        .None => sql.Val.Null,
-    }
-}
-
-/// Clone the cell at `(row, column)` from `sql.Rows`, or return `.None` if out of bounds.
-pub fn sql_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
-    let .Some(record) = rows.items.get_view(row) else { return .None }
-    let .Some(val) = record.vals.get_view(column) else { return .None }
-    .Some(val.to_owned())
-}
-
-/// Run a parameterized query in autocommit mode.
-pub fn sql_rows_auto(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-/// Run a parameterized query inside an open transaction scope.
-pub fn sql_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-/// Run a parameterized write statement inside an open transaction scope.
-pub fn sql_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
-/// Extract an optional `i64` cell at `(row, column)` from `sql.Rows`.
-pub fn sql_int_at(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = sql_val_at(rows, row, column) else { return .None }
-    cell.as_i64()
-}
-
-/// Extract an optional text cell at `(row, column)` from `sql.Rows`.
-pub fn sql_opt_text_at(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = sql_val_at(rows, row, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.to_owned())
-}
-
-/// True when table `name` exists in `sqlite_schema` on the ambient connection.
-pub fn sql_table_exists(name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let count = sql.scalar<i64>(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [sql.text(name)],
-    )?
-    count > 0i64
-}
-
-/// True when table `name` exists in `sqlite_schema` inside `tx`.
-pub fn sql_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let count = tx.scalar_opt<i64>(
-        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
-    )?
-    match count {
-        .Some(value) => value > 0i64,
-        .None => false,
-    }
-}
-
-/// Execute semicolon-separated SQL statements inside `tx`.
-pub fn sql_exec_script_tx(tx: sql.Tx, script: str) needs { sql.Db } fails { sql.Error } {
-    for part in script.split(";") {
-        let stmt = part.trim()
-        if stmt.is_empty() { continue }
-        let _ = sql_exec_tx(tx, stmt.clone(), [])?
     }
 }
