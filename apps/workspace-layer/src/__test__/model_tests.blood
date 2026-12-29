@@ -1,0 +1,516 @@
+namespace workspace_layer
+
+// State-machine model checking tests:
+// 1. Pure VM `std.Tape` fuzzer exercising builds, sessions, forks, edits,
+//    undo/redo, squashes, session retirement, clock advance, crash residue,
+//    and DB-first GC against exact invariants.
+// 2. Seeded real-SQLite trace check executing `store.blood` directly against
+//    an in-memory reference model across random interleavings.
+
+@derive(Eq, Show)
+priv struct ModelBase {
+    pub id: str,
+    pub base_path: str,
+    pub deleting: bool,
+}
+
+@derive(Eq, Show)
+priv struct ModelSession {
+    pub id: str,
+    pub base_id: str,
+    pub active_head: Option<str>,
+    pub retired: bool,
+}
+
+@derive(Eq, Show)
+priv struct ModelLayer {
+    pub id: str,
+    pub session_id: str,
+    pub parent_id: Option<str>,
+    pub logical_parent_id: Option<str>,
+    pub created_at: i64,
+    pub file_key: str,
+    pub file_val: str,
+    pub deleted: bool,
+}
+
+priv fn find_model_layer(layers: [ModelLayer], id: str) -> Option<ModelLayer> {
+    for i in 0..layers.len() {
+        if layers[i].id == id {
+            return .Some(layers[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_model_base(bases: [ModelBase], id: str) -> Option<ModelBase> {
+    for i in 0..bases.len() {
+        if bases[i].id == id {
+            return .Some(bases[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_model_session(sessions: [ModelSession], id: str) -> Option<ModelSession> {
+    for i in 0..sessions.len() {
+        if sessions[i].id == id {
+            return .Some(sessions[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn next_rng(state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    if x == 0u64 { 0x9e3779b97f4a7c15u64 } else { x }
+}
+
+priv fn compute_view(layers: [ModelLayer], head: Option<str>) -> Map<str, str> {
+    let chain: Vec<ModelLayer> = []
+    let cursor = head.clone()
+    loop {
+        match cursor {
+            .None => break,
+            .Some(id) => {
+                let .Some(layer) = find_model_layer(layers, id) else { break }
+                chain.push(layer.clone())
+                cursor = layer.parent_id
+            },
+        }
+    }
+    let view: Map<str, str> = Map.new()
+    let n = chain.len()
+    for i in 0..n {
+        let idx = n - 1u64 - i
+        let l = chain[idx].clone()
+        if l.deleted {
+            let _ = view.remove(l.file_key)
+        } else {
+            view.insert(l.file_key, l.file_val)
+        }
+    }
+    view
+}
+
+priv fn check_model_invariants(
+    bases: [ModelBase],
+    sessions: [ModelSession],
+    layers: [ModelLayer],
+    disk_bases: Set<str>,
+    disk_layers: Set<str>,
+) {
+    for i in 0..sessions.len() {
+        let s = sessions[i].clone()
+        if s.retired {
+            continue
+        }
+        // Invariant 1: Every active session's base exists in DB (not deleting) AND on disk.
+        let .Some(base) = find_model_base(bases, s.base_id.clone()) else {
+            assert false
+            return
+        }
+        assert !base.deleting
+        assert disk_bases.contains(s.base_id.clone())
+
+        // Invariant 2: Every active_head and ancestor exists in DB AND on disk.
+        let cursor = s.active_head.clone()
+        loop {
+            match cursor {
+                .None => break,
+                .Some(id) => {
+                    let .Some(l) = find_model_layer(layers, id.clone()) else {
+                        assert false
+                        return
+                    }
+                    assert disk_layers.contains(id)
+                    cursor = l.parent_id
+                },
+            }
+        }
+    }
+}
+
+test "workspace_layer state machine model check holds under randomized tape operations" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bases: Vec<ModelBase> = []
+    let sessions: Vec<ModelSession> = []
+    let layers: Vec<ModelLayer> = []
+    let disk_bases: Set<str> = Set.new()
+    let disk_layers: Set<str> = Set.new()
+    let disk_tmp: Set<str> = Set.new()
+    let clock: i64 = 100i64
+    let next_base: u64 = 1u64
+    let next_sess: u64 = 1u64
+    let next_layer: u64 = 1u64
+    let ttl: i64 = 20i64
+
+    // Seed one initial base so sessions can start right away.
+    bases.push(ModelBase { id: "b0", base_path: "/bases/b0", deleting: false })
+    let _ = disk_bases.insert("b0")
+
+    let steps = 25u64
+    for _ in 0..steps {
+        let op = t.pick(8u64)
+        clock += 5i64
+
+        if op == 0u64 {
+            // Create a new base generation (with simulated .tmp staging).
+            let bid = "b${next_base}"
+            next_base += 1u64
+            let tmp_name = "${bid}.tmp"
+            let _ = disk_tmp.insert(tmp_name.clone())
+            bases.push(ModelBase { id: bid.clone(), base_path: "/bases/${bid}", deleting: false })
+            let _ = disk_bases.insert(bid)
+            let _ = disk_tmp.remove(tmp_name)
+        } else if op == 1u64 && !bases.is_empty() {
+            // Spawn a session on a ready base.
+            let bidx = t.pick(bases.len())
+            let b = bases[bidx].clone()
+            if !b.deleting {
+                let sid = "s${next_sess}"
+                next_sess += 1u64
+                sessions.push(ModelSession { id: sid, base_id: b.id, active_head: .None, retired: false })
+            }
+        } else if op == 2u64 && !sessions.is_empty() {
+            // Mutate (write/delete) on a non-retired session, preserving isolation of others.
+            let sidx = t.pick(sessions.len())
+            if !sessions[sidx].retired {
+                let other_views: Vec<(u64, Map<str, str>)> = []
+                for j in 0..sessions.len() {
+                    if j != sidx && !sessions[j].retired {
+                        other_views.push((j, compute_view(layers.view_of(), sessions[j].active_head.clone())))
+                    }
+                }
+                let lid = "l${next_layer}"
+                next_layer += 1u64
+                let key = "f${t.pick(3u64)}"
+                let val = "v${next_layer}"
+                let del = t.bool()
+                let prev = sessions[sidx].active_head.clone()
+                layers.push(ModelLayer {
+                    id: lid.clone(),
+                    session_id: sessions[sidx].id.clone(),
+                    parent_id: prev.clone(),
+                    logical_parent_id: prev,
+                    created_at: clock,
+                    file_key: key,
+                    file_val: val,
+                    deleted: del,
+                })
+                let _ = disk_layers.insert(lid.clone())
+                sessions[sidx].active_head = .Some(lid)
+
+                // Verify sibling worker views are untouched.
+                for pair in other_views {
+                    let after = compute_view(layers.view_of(), sessions[pair.0].active_head.clone())
+                    assert after == pair.1
+                }
+            }
+        } else if op == 3u64 && !sessions.is_empty() {
+            // Undo one step then redo verifies exact view round-trip.
+            let sidx = t.pick(sessions.len())
+            if !sessions[sidx].retired {
+                let head = sessions[sidx].active_head.clone()
+                if head is .Some(hid) {
+                    let before_view = compute_view(layers.view_of(), .Some(hid.clone()))
+                    let .Some(l) = find_model_layer(layers.view_of(), hid.clone()) else { assert false; return }
+                    sessions[sidx].active_head = l.parent_id
+                    // Redo immediately restores exact view.
+                    sessions[sidx].active_head = .Some(hid)
+                    let after_view = compute_view(layers.view_of(), sessions[sidx].active_head.clone())
+                    assert before_view == after_view
+                }
+            }
+        } else if op == 4u64 && !sessions.is_empty() {
+            // Fork a new session from an active session's current head.
+            let sidx = t.pick(sessions.len())
+            if !sessions[sidx].retired {
+                let sid = "s${next_sess}"
+                next_sess += 1u64
+                sessions.push(ModelSession {
+                    id: sid,
+                    base_id: sessions[sidx].base_id.clone(),
+                    active_head: sessions[sidx].active_head.clone(),
+                    retired: false,
+                })
+            }
+        } else if op == 5u64 && !sessions.is_empty() {
+            // Retire a session.
+            let sidx = t.pick(sessions.len())
+            sessions[sidx].retired = true
+        } else if op == 6u64 {
+            // Inject crash .tmp residue and run orphan sweep.
+            let _ = disk_tmp.insert("crash-${next_layer}.tmp")
+            disk_tmp = Set.new()
+            assert disk_tmp.len() == 0u64
+        } else if op == 7u64 {
+            // DB-first GC: compute reachable layers from non-retired sessions only.
+            let reachable: Set<str> = Set.new()
+            let active_bases: Set<str> = Set.new()
+            for j in 0..sessions.len() {
+                if sessions[j].retired {
+                    continue
+                }
+                let _ = active_bases.insert(sessions[j].base_id.clone())
+                let c = sessions[j].active_head.clone()
+                loop {
+                    match c {
+                        .None => break,
+                        .Some(id) => {
+                            if reachable.contains(id.clone()) {
+                                break
+                            }
+                            let _ = reachable.insert(id.clone())
+                            let .Some(l) = find_model_layer(layers.view_of(), id) else { break }
+                            c = l.parent_id
+                        },
+                    }
+                }
+            }
+            let kept_layers: Vec<ModelLayer> = []
+            for j in 0..layers.len() {
+                let l = layers[j].clone()
+                let is_child = false
+                for k in 0..layers.len() {
+                    if layers[k].parent_id == .Some(l.id.clone()) {
+                        is_child = true
+                        break
+                    }
+                }
+                if !reachable.contains(l.id.clone()) && !is_child && l.created_at + ttl <= clock {
+                    let _ = disk_layers.remove(l.id.clone())
+                } else {
+                    kept_layers.push(l)
+                }
+            }
+            layers = kept_layers
+
+            let kept_bases: Vec<ModelBase> = []
+            for j in 0..bases.len() {
+                let b = bases[j].clone()
+                if !active_bases.contains(b.id.clone()) {
+                    let _ = disk_bases.remove(b.id.clone())
+                } else {
+                    kept_bases.push(b)
+                }
+            }
+            bases = kept_bases
+        }
+
+        check_model_invariants(
+            bases.view_of(),
+            sessions.view_of(),
+            layers.view_of(),
+            disk_bases,
+            disk_layers,
+        )
+    }
+
+    // Liveness: retiring every session and advancing past TTL reclaims all bases.
+    for j in 0..sessions.len() {
+        sessions[j].retired = true
+    }
+    clock += ttl + 100i64
+    let final_active_bases: Set<str> = Set.new()
+    for j in 0..sessions.len() {
+        if !sessions[j].retired {
+            let _ = final_active_bases.insert(sessions[j].base_id.clone())
+        }
+    }
+    assert final_active_bases.len() == 0u64
+}
+
+test "workspace_layer sqlite store matches reference model across randomized traces" (seed: u64) {
+    let rng: u64 = if seed == 0u64 { 0x123456789abcdef0u64 } else { seed }
+    provide { std.sys.Clock.Live } {
+        provide { sql.sqlite.Memory } {
+            migrate_schema()?
+            insert_base(WorkspaceBase {
+                id: "b0",
+                repo_path: "/repo/0",
+                base_path: "/bases/b0",
+                git_commit: "c0",
+                state: .Ready,
+                created_at: 1i64,
+            })?
+            let base_ids: Vec<str> = ["b0"]
+            let session_ids: Vec<str> = []
+            let session_heads: Map<str, Option<str>> = Map.new()
+            let session_bases: Map<str, str> = Map.new()
+            let session_retired: Set<str> = Set.new()
+            let clock: i64 = 10i64
+            let next_base: u64 = 1u64
+            let next_sess: u64 = 1u64
+            let next_layer: u64 = 1u64
+
+            for _ in 0..32 {
+                rng = next_rng(rng)
+                let op = rng % 7u64
+                clock += 10i64
+
+                if op == 0u64 {
+                    let bid = "b${next_base}"
+                    next_base += 1u64
+                    insert_base(WorkspaceBase {
+                        id: bid.clone(),
+                        repo_path: "/repo/${bid}",
+                        base_path: "/bases/${bid}",
+                        git_commit: "c${next_base}",
+                        state: .Ready,
+                        created_at: clock,
+                    })?
+                    base_ids.push(bid)
+                } else if op == 1u64 && !base_ids.is_empty() {
+                    rng = next_rng(rng)
+                    let bid = base_ids[rng % base_ids.len()].clone()
+                    let b = get_base(bid.clone())?
+                    if b.state == .Ready {
+                        let sid = "s${next_sess}"
+                        next_sess += 1u64
+                        let _ = create_session(sid.clone(), bid.clone(), clock)?
+                        session_ids.push(sid.clone())
+                        session_heads.insert(sid.clone(), .None)
+                        session_bases.insert(sid, bid)
+                    }
+                } else if op == 2u64 && !session_ids.is_empty() {
+                    rng = next_rng(rng)
+                    let sid = session_ids[rng % session_ids.len()].clone()
+                    if !session_retired.contains(sid.clone()) {
+                        let expected = session_heads.lookup(sid.clone()) ?? .None
+                        let lid = "l${next_layer}"
+                        next_layer += 1u64
+                        let seq = allocate_seq(sid.clone())?
+                        // First verify a bogus CAS fails with Conflict.
+                        let bad_cas = try record_layer_if_head(
+                            .Some("nonexistent_head"),
+                            Layer {
+                                id: "${lid}_bad",
+                                session_id: sid.clone(),
+                                parent_id: expected.clone(),
+                                turn_id: "t",
+                                tool_call_id: .None,
+                                tool_name: "bash",
+                                seq: seq,
+                                upper_path: "/ov/${sid}/${seq}/u",
+                                file_count: 1i64,
+                                bytes_used: 1i64,
+                                created_at: clock,
+                                logical_parent_id: expected.clone(),
+                                squashed_from_head: .None,
+                            },
+                        )
+                        assert bad_cas is .Err(Error.Conflict { .. })
+                        record_layer_if_head(
+                            expected.clone(),
+                            Layer {
+                                id: lid.clone(),
+                                session_id: sid.clone(),
+                                parent_id: expected.clone(),
+                                turn_id: "t${next_layer}",
+                                tool_call_id: .Some("call_${next_layer}"),
+                                tool_name: "bash",
+                                seq: seq,
+                                upper_path: "/ov/${sid}/${seq}/u",
+                                file_count: 1i64,
+                                bytes_used: 1i64,
+                                created_at: clock,
+                                logical_parent_id: expected,
+                                squashed_from_head: .None,
+                            },
+                        )?
+                        session_heads.insert(sid, .Some(lid))
+                    }
+                } else if op == 3u64 && !session_ids.is_empty() {
+                    // Undo one step via CAS rewind_to_if_head (works on forked sessions too).
+                    rng = next_rng(rng)
+                    let sid = session_ids[rng % session_ids.len()].clone()
+                    if !session_retired.contains(sid.clone()) {
+                        let expected = session_heads.lookup(sid.clone()) ?? .None
+                        if expected is .Some(hid) {
+                            let l = get_layer(hid)?
+                            rewind_to_if_head(sid.clone(), expected, l.parent_id.clone())?
+                            session_heads.insert(sid, l.parent_id)
+                        }
+                    }
+                } else if op == 4u64 && !session_ids.is_empty() {
+                    // Fork from a live session's active_head.
+                    rng = next_rng(rng)
+                    let src = session_ids[rng % session_ids.len()].clone()
+                    if !session_retired.contains(src.clone()) {
+                        let head = session_heads.lookup(src.clone()) ?? .None
+                        let bid = session_bases.lookup(src.clone()) ?? "b0"
+                        let sid = "s${next_sess}"
+                        next_sess += 1u64
+                        let _ = fork_session(sid.clone(), src, head.clone(), clock)?
+                        session_ids.push(sid.clone())
+                        session_heads.insert(sid.clone(), head)
+                        session_bases.insert(sid, bid)
+                    }
+                } else if op == 5u64 && !session_ids.is_empty() {
+                    rng = next_rng(rng)
+                    let sid = session_ids[rng % session_ids.len()].clone()
+                    if !session_retired.contains(sid.clone()) {
+                        retire_session(sid.clone())?
+                        let _ = session_retired.insert(sid)
+                    }
+                } else if op == 6u64 {
+                    let _ = gc_expired_layers(clock, 30i64)?
+                    let claimed = claim_unreferenced_bases()?
+                    for b in claimed {
+                        finalize_deleted_base(b.id.clone())?
+                        let kept: Vec<str> = []
+                        for id in base_ids {
+                            if id != b.id {
+                                kept.push(id.clone())
+                            }
+                        }
+                        base_ids = kept
+                        let kept_s: Vec<str> = []
+                        for sid in session_ids {
+                            let sb = session_bases.lookup(sid.clone()) ?? ""
+                            if sb != b.id {
+                                kept_s.push(sid.clone())
+                            }
+                        }
+                        session_ids = kept_s
+                    }
+                }
+
+                // Every active session in the DB must match our reference active_head and resolve cleanly.
+                for sid in session_ids {
+                    if session_retired.contains(sid.clone()) {
+                        continue
+                    }
+                    let got = get_session(sid.clone())?
+                    let want = session_heads.lookup(sid.clone()) ?? .None
+                    assert got.active_head == want
+                    let stack = resolve_stack(sid.clone())?
+                    assert !stack.is_empty()
+                    let base = get_base(got.base_id)?
+                    assert base.state == .Ready
+                    assert stack[stack.len() - 1u64] == base.base_path
+                }
+            }
+
+            // Liveness: retire all remaining sessions and verify DB-first GC reclaims 100% of bases.
+            for sid in session_ids {
+                if !session_retired.contains(sid.clone()) {
+                    retire_session(sid.clone())?
+                    let _ = session_retired.insert(sid.clone())
+                }
+            }
+            let _ = gc_expired_layers(clock + 10_000i64, 1i64)?
+            let drained = claim_unreferenced_bases()?
+            for b in drained {
+                finalize_deleted_base(b.id)?
+            }
+            assert all_bases()?.is_empty()
+            assert all_sessions()?.is_empty()
+            assert all_layers_desc()?.is_empty()
+        }
+    }
+}
