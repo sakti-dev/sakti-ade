@@ -1,0 +1,168 @@
+namespace workspace_layer
+
+// macOS APFS `clonefile(2)` snapshot backend implementing `OverlayRunner`.
+// Each layer holds a full copy-on-write directory snapshot (0 extra bytes until
+// files are modified), so undo/redo/fork remain sub-millisecond SQLite pointer
+// moves without FUSE, NFS, whiteouts, or `EXDEV` quirks.
+
+extern service ApfsCloneBridge {
+    fn probe() -> i32 = "sk_wl_apfs_probe"
+    fn is_apfs_dir(path: [u8]) -> i32 = "sk_wl_apfs_probe_dir"
+    fn clone(src: [u8], dst: [u8]) -> i32 = "sk_wl_apfs_clone"
+}
+
+/// Directory-tree snapshot cloner (APFS `clonefile(2)` in production on macOS,
+/// or `cp -a` in portable tests).
+pub service TreeCloner {
+    fn clone_tree(src: str, dst: str) fails { Error }
+}
+
+/// True when running on macOS with `clonefile(2)` support.
+pub fn apfs_supported() -> bool needs { ApfsCloneBridge } {
+    ApfsCloneBridge.probe() == 1i32
+}
+
+/// True when `path` resides on an APFS volume.
+pub fn is_apfs_path(path: str) -> bool needs { ApfsCloneBridge } {
+    let raw = std.bytes.of_str(path)
+    ApfsCloneBridge.is_apfs_dir(raw.view_of()) == 1i32
+}
+
+/// Production macOS cloner backed by `clonefile(2)`.
+/// Note: `dst` must not already exist.
+pub layer ApfsCloner: TreeCloner needs { ApfsCloneBridge } {
+    fn clone_tree(src: str, dst: str) fails { Error } {
+        if src.is_empty() || dst.is_empty() {
+            fail .InvalidPath { reason: "clone source and destination must not be empty" }
+        }
+        let src_bytes = std.bytes.of_str(src)
+        let dst_bytes = std.bytes.of_str(dst)
+        let rc = ApfsCloneBridge.clone(src_bytes.view_of(), dst_bytes.view_of())
+        if rc != 0i32 {
+            fail .Io { detail: "apfs clonefile failed with code ${rc}" }
+        }
+    }
+}
+
+/// Portable directory cloner using `cp -a` (for Linux/non-APFS tests of snapshot semantics).
+pub layer CopyCloner: TreeCloner needs { std.sys.Process, std.sys.Clock } {
+    fn clone_tree(src: str, dst: str) fails { Error } {
+        if src.is_empty() || dst.is_empty() {
+            fail .InvalidPath { reason: "clone source and destination must not be empty" }
+        }
+        let cmd = std.sys.command("cp")
+        std.sys.arg(mut cmd, "-a")
+        std.sys.arg(mut cmd, src)
+        std.sys.arg(mut cmd, dst)
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output } => fail .Io { detail: "cp clone failed: ${output.stderr}" },
+            std.sys.IoError { .. } => fail .Io { detail: "cp invocation failed" },
+        }
+    }
+}
+
+priv fn run_in_dir(config: RunnerConfig, cwd: str, command: str) -> RunResult needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command(config.shell_bin.clone())
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, command)
+    cmd.cwd = cwd.clone()
+    if config.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ns)
+    }
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "snapshot shell invocation failed" },
+    }
+    RunResult {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        elapsed_ms: output.elapsed_ms,
+        upper_pruned: false,
+    }
+}
+
+/// Run a read-only command directly inside `snapshot_dir`.
+pub fn snapshot_exec_ro(
+    config: RunnerConfig,
+    snapshot_dir: str,
+    command: str,
+) -> RunResult needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    run_in_dir(config, snapshot_dir, command)?
+}
+
+/// Clone `source_dir` into `snapshot_dir` (removing any pre-existing empty
+/// target so `clonefile(2)` succeeds) and execute `command` inside it.
+pub fn snapshot_exec_rw(
+    config: RunnerConfig,
+    source_dir: str,
+    snapshot_dir: str,
+    command: str,
+) -> RunResult needs { TreeCloner, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    if std.sys.Fs.exists(snapshot_dir.clone()) catch { _ => fail .Io { detail: "exists snapshot_dir failed" } } {
+        std.sys.Fs.remove_tree(snapshot_dir.clone()) catch { _ => fail .Io { detail: "remove stale snapshot_dir failed" } }
+    }
+    let parent = std.path.parent(snapshot_dir.clone()) catch { _ => fail .InvalidPath { reason: "invalid snapshot_dir parent" } }
+    std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io { detail: "make snapshot parent failed" } }
+    TreeCloner.clone_tree(source_dir, snapshot_dir.clone())?
+    run_in_dir(config, snapshot_dir, command)?
+}
+
+/// `OverlayRunner` implementation backed by full COW directory snapshots
+/// (APFS `clonefile(2)` on macOS). Uses `layers[0]` as the active snapshot.
+pub layer SnapshotRunner(config: RunnerConfig): OverlayRunner needs { TreeCloner, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn exec_ro(layers: [str], command: str) -> RunResult fails { Error } {
+        if layers.is_empty() {
+            fail .InvalidPath { reason: "snapshot stack must include at least a base directory" }
+        }
+        snapshot_exec_ro(config, layers[0].clone(), command)?
+    }
+
+    fn exec_rw(layers: [str], _seq_dir: str, upper_dir: str, _work_dir: str, command: str) -> RunResult fails { Error } {
+        if layers.is_empty() {
+            fail .InvalidPath { reason: "snapshot stack must include at least a base directory" }
+        }
+        snapshot_exec_rw(config, layers[0].clone(), upper_dir, command)?
+    }
+}
+
+/// Create a frozen base generation using `TreeCloner` (instant zero-byte COW
+/// snapshot on macOS APFS) and persist its `workspace_bases` row.
+pub fn create_base_cloned(
+    store_root: str,
+    repo_id: str,
+    generation: u64,
+    source_repo_path: str,
+    git_commit: str,
+    created_at: i64,
+) -> WorkspaceBase needs { sql.Db, std.sys.Fs, TreeCloner } fails { Error } {
+    let target = base_dir(store_root, repo_id.clone(), generation)
+    if std.sys.Fs.exists(target.clone()) catch { _ => fail .Io { detail: "exists base_dir failed" } } {
+        fail .InvalidPath { reason: "frozen base generation already exists: ${target}" }
+    }
+    let parent = std.path.parent(target.clone()) catch { _ => fail .InvalidPath { reason: "invalid base_dir parent" } }
+    std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io { detail: "make repo base parent failed" } }
+    TreeCloner.clone_tree(source_repo_path.clone(), target.clone())?
+
+    let base_id = "${repo_id}-g${generation}"
+    let base = WorkspaceBase {
+        id: base_id.clone(),
+        repo_path: source_repo_path.clone(),
+        base_path: target.clone(),
+        git_commit: git_commit.clone(),
+        created_at: created_at,
+    }
+    insert_base(WorkspaceBase {
+        id: base_id,
+        repo_path: source_repo_path.clone(),
+        base_path: target,
+        git_commit: git_commit.clone(),
+        created_at: created_at,
+    })?
+    base
+}

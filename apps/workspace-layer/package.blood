@@ -3,8 +3,8 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     ffi: Ffi {
-        symbols: ["sk_wl_is_opaque_dir", "sk_wl_native_*"],
-        common: Link { c_sources: ["src/xattr.c", "src/overlay_native.c"] },
+        symbols: ["sk_wl_is_opaque_dir", "sk_wl_native_*", "sk_wl_apfs_*"],
+        common: Link { c_sources: ["src/xattr.c", "src/overlay_native.c", "src/apfs_clone.c"] },
     }
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

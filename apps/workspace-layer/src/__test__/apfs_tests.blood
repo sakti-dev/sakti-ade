@@ -1,0 +1,91 @@
+namespace workspace_layer
+
+priv fn run_apfs_sh(script: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "apfs clonefile shim returns unavailable cleanly off macOS" {
+    provide { ApfsCloneBridge } {
+        assert !apfs_supported()
+        assert !is_apfs_path("/tmp")
+        provide { ApfsCloner } {
+            let res = try TreeCloner.clone_tree("/tmp/nonexistent-src", "/tmp/nonexistent-dst")
+            assert res is .Err(Error.Io { .. })
+        }
+    }
+}
+
+test "SnapshotRunner supports cloned base, turns, undo, redo, fork, and export_patch" {
+    provide { std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("ws-layer-snap")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let store = std.path.join(tmp.path(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        run_apfs_sh("cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo base > a.txt && git add . && git commit -qm init")?
+
+        let cfg = RunnerConfig {}
+        provide { sql.sqlite.Memory, CopyCloner, SnapshotRunner(cfg) } {
+            migrate_schema()?
+            let base = create_base_cloned(store.clone(), "r1", 1u64, repo, "HEAD", 1i64)?
+            assert base.id == "r1-g1"
+            let _ = create_session("s1", "r1-g1", 2i64)?
+
+            // Pre-create an empty upper_dir to verify snapshot_exec_rw clears it before cloning.
+            let pre_u = layer_paths(store.clone(), "s1", 0i64).upper_dir
+            std.sys.Fs.make_dir_all(pre_u)?
+
+            let l1 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l1",
+                "t1",
+                .Some("c1"),
+                "bash",
+                "echo v1 > a.txt && echo added > b.txt && mkdir -p target && echo junk > target/junk",
+                3i64,
+            )?
+            assert l1 is .Some(_)
+
+            let l2 = run_tracked_rw(
+                store.clone(),
+                "s1",
+                "l2",
+                "t2",
+                .Some("c2"),
+                "bash",
+                "echo v2 > a.txt && rm b.txt",
+                4i64,
+            )?
+            assert l2 is .Some(_)
+
+            let r2 = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "test ! -e b.txt && cat a.txt")?
+            assert r2.stdout.trim() == "v2"
+
+            // Undo turn t2: a.txt returns to v1 and b.txt reappears.
+            let _ = undo_turn("s1", "t2")?
+            let r1 = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "echo \"a=$(cat a.txt) b=$(cat b.txt)\"")?
+            assert r1.stdout.trim() == "a=v1 b=added"
+
+            // export_patch runs inside active snapshot and ignores target/junk.
+            let patch = export_patch("s1", .None)?
+            assert patch.diff_binary.contains("v1")
+            assert patch.untracked_paths.contains("b.txt")
+            assert !patch.untracked_paths.contains("target/junk")
+
+            // Fork s2 from l1 and edit independently without modifying s1.
+            let _ = fork_session("s2", "s1", .Some("l1"), 5i64)?
+            let _ = run_tracked_rw(store.clone(), "s2", "l2b", "t2b", .None, "bash", "echo fork > a.txt", 6i64)?
+            assert OverlayRunner.exec_ro(resolve_stack("s2")?.view_of(), "cat a.txt")?.stdout.trim() == "fork"
+            assert OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "cat a.txt")?.stdout.trim() == "v1"
+
+            // Redo s1 back to l2.
+            rewind_to("s1", .Some("l2"))?
+            assert OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "cat a.txt")?.stdout.trim() == "v2"
+        }
+    }
+}
