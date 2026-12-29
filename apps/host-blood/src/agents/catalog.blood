@@ -67,11 +67,11 @@ pub fn working_directory_usable(cwd: str) -> bool needs { std.sys.Fs } {
     stat.kind is .Dir
 }
 
-priv fn runtime_available(program: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn catalog_vibe_available(program: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     program_usable(program) && working_directory_usable(cwd)
 }
 
-priv fn unsupported_descriptor(agent_id: str, name: str) -> AgentDescriptor {
+pub fn catalog_unsupported_descriptor(agent_id: str, name: str) -> AgentDescriptor {
     AgentDescriptor {
         agent_id: agent_id.clone(),
         name: name.clone(),
@@ -81,25 +81,43 @@ priv fn unsupported_descriptor(agent_id: str, name: str) -> AgentDescriptor {
     }
 }
 
+pub fn catalog_vibe_descriptor(program: str, cwd: str) -> AgentDescriptor needs { std.sys.Fs, std.sys.Env } {
+    let spec = provider_spec(.Vibe)
+    let availability = if catalog_vibe_available(program, cwd) {
+        Availability.Available
+    } else {
+        Availability.Unavailable
+    }
+    AgentDescriptor {
+        agent_id: spec.agent_id,
+        name: spec.display_name,
+        availability,
+        models: [],
+        options: [],
+    }
+}
+
+pub fn catalog_vibe_readiness(program: str, cwd: str) -> RoleReadiness needs { std.sys.Fs, std.sys.Env } {
+    if catalog_vibe_available(program, cwd) {
+        RoleReadiness.AuthenticationUnverified
+    } else {
+        RoleReadiness.RuntimeUnavailable
+    }
+}
+
 /// Stable catalog order follows the frozen Rust registry baseline, with the
 /// Blood managed Vibe entry in the position of its reference provider.
-priv fn catalog_descriptors(program: str, cwd: str) -> Vec<AgentDescriptor> needs {
+pub fn catalog_descriptors(program: str, cwd: str) -> Vec<AgentDescriptor> needs {
     std.sys.Fs, std.sys.Env
 } {
-    let availability = if runtime_available(program, cwd) { Availability.Available } else { Availability.Unavailable }
-    let agents: Vec<AgentDescriptor> = [
-        unsupported_descriptor("antigravity", "Google Antigravity"),
-        unsupported_descriptor("codex", "Codex"),
-        AgentDescriptor {
-            agent_id: MANAGED_VIBE_ID.clone(),
-            name: "Mistral Vibe".clone(),
-            availability,
-            models: [],
-            options: [],
-        },
-        unsupported_descriptor("pi", "pi ACP"),
+    let codex = provider_spec(.Codex)
+    let pi = provider_spec(.Pi)
+    [
+        catalog_unsupported_descriptor("antigravity", "Google Antigravity"),
+        catalog_unsupported_descriptor(codex.agent_id, codex.display_name),
+        catalog_vibe_descriptor(program, cwd),
+        catalog_unsupported_descriptor(pi.agent_id, pi.display_name),
     ]
-    agents
 }
 
 priv fn descriptor_for(agents: Vec<AgentDescriptor>, agent_id: str) -> Option<AgentDescriptor> {
@@ -118,7 +136,7 @@ priv fn is_custom_model(custom_models: Vec<str>, model: str) -> bool {
     false
 }
 
-priv fn validate_configuration(
+pub fn validate_catalog_configuration(
     configuration: Configuration,
     custom_models: Vec<str>,
     execution: bool,
@@ -181,7 +199,7 @@ priv fn validate_configuration(
         }
     }
 
-    if execution && !runtime_available(program, cwd) { fail .AgentUnavailable }
+    if execution && !catalog_vibe_available(program, cwd) { fail .AgentUnavailable }
 }
 
 /// Credential-free discovery for the configured managed Vibe runtime.
@@ -189,44 +207,41 @@ priv fn validate_configuration(
 /// Known reference providers without a Blood adapter are reported as
 /// unsupported. Availability is decided only from the configured executable and
 /// working directory; authentication is checked when a run starts.
+/// Multi-provider callers should use `host_blood.agents.providers.ManagedCatalog`.
 pub layer Catalog.ManagedVibe(program: str, cwd: str): Catalog needs { std.sys.Fs, std.sys.Env } {
     fn list() -> AgentCatalog fails { ConfigError } {
         AgentCatalog { agents: catalog_descriptors(program, cwd) }
     }
 
     fn capabilities() -> RoleCapabilities fails { ConfigError } {
-        let available = runtime_available(program, cwd)
-        let managed = if available {
-            RoleReadiness.AuthenticationUnverified
-        } else {
-            RoleReadiness.RuntimeUnavailable
+        let managed = catalog_vibe_readiness(program, cwd)
+        RoleCapabilities {
+            agents: [
+                RoleCapability {
+                    agent_id: "antigravity".clone(),
+                    plan: .PolicyUnsupported,
+                    verify: .PolicyUnsupported,
+                },
+                RoleCapability {
+                    agent_id: "codex".clone(),
+                    plan: .PolicyUnsupported,
+                    verify: .PolicyUnsupported,
+                },
+                RoleCapability {
+                    agent_id: MANAGED_VIBE_ID,
+                    plan: managed,
+                    verify: managed,
+                },
+                RoleCapability {
+                    agent_id: "pi".clone(),
+                    plan: .PolicyUnsupported,
+                    verify: .PolicyUnsupported,
+                },
+            ],
         }
-        let capabilities: Vec<RoleCapability> = [
-            RoleCapability {
-                agent_id: "antigravity".clone(),
-                plan: .PolicyUnsupported,
-                verify: .PolicyUnsupported,
-            },
-            RoleCapability {
-                agent_id: "codex".clone(),
-                plan: .PolicyUnsupported,
-                verify: .PolicyUnsupported,
-            },
-            RoleCapability {
-                agent_id: MANAGED_VIBE_ID,
-                plan: managed,
-                verify: managed,
-            },
-            RoleCapability {
-                agent_id: "pi".clone(),
-                plan: .PolicyUnsupported,
-                verify: .PolicyUnsupported,
-            },
-        ]
-        RoleCapabilities { agents: capabilities }
     }
 
     fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
-        validate_configuration(configuration, custom_models, execution, program, cwd)?
+        validate_catalog_configuration(configuration, custom_models, execution, program, cwd)?
     }
 }
