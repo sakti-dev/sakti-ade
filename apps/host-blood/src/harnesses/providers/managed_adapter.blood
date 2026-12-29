@@ -38,11 +38,27 @@ pub layer ManagedProviders(
 
     fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
         if request.effective_selection.configuration.agent_id == "pi" {
+            let has_tools = request.tool_binding is .Some(_)
             let outcome: Result<str, host_blood.agents.AdapterError> = pi_state.with { mut st =>
-                try {
-                    host_blood.harnesses.providers.pi.pi_adapter_start(
-                        mut st, request, .None, pi_root.clone(), pi_cwd.clone(),
-                    )?
+                if has_tools {
+                    let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}"
+                    try {
+                        host_blood.harnesses.providers.pi.pi_adapter_start_codemode(
+                            mut st,
+                            request,
+                            .None,
+                            pi_root.clone(),
+                            pi_cwd.clone(),
+                            "Run bounded JavaScript against this turn's granted tools.",
+                            schema,
+                        )?
+                    }
+                } else {
+                    try {
+                        host_blood.harnesses.providers.pi.pi_adapter_start(
+                            mut st, request, .None, pi_root.clone(), pi_cwd.clone(),
+                        )?
+                    }
                 }
             }
             return match outcome {
@@ -54,15 +70,37 @@ pub layer ManagedProviders(
             let executable = host_blood.harnesses.providers.codex.codex_rpc_program() catch {
                 _ => fail .Unavailable,
             }
+            let has_tools = request.tool_binding is .Some(_)
             let outcome: Result<str, host_blood.agents.AdapterError> = codex_state.with { mut st =>
-                try {
-                    host_blood.harnesses.providers.codex.codex_adapter_start(
-                        mut st,
-                        request,
-                        executable,
-                        host_blood.harnesses.providers.codex.codex_app_server_args(),
-                        pi_cwd.clone(),
-                    )?
+                if has_tools {
+                    let uid = std.Uuid.v4() catch { std.os.Errno { .. } => return .Err(.Unavailable) }
+                    let short_id = std.Uuid.text(uid)[0u64..16u64].clone()
+                    let guard_dir = "/tmp/sakti-cdx-${short_id}"
+                    std.sys.Fs.create_dir_mode(guard_dir.clone(), 0o700u32) catch {
+                        std.sys.IoError { .. } => return .Err(.Unavailable),
+                    }
+                    let catalog_path = mp_prepare_codex_catalog(executable.clone(), guard_dir.clone())
+                    try {
+                        host_blood.harnesses.providers.codex.codex_adapter_start_codemode(
+                            mut st,
+                            request,
+                            executable,
+                            host_blood.harnesses.providers.codex.codex_app_server_args(),
+                            pi_cwd.clone(),
+                            guard_dir,
+                            catalog_path,
+                        )?
+                    }
+                } else {
+                    try {
+                        host_blood.harnesses.providers.codex.codex_adapter_start(
+                            mut st,
+                            request,
+                            executable,
+                            host_blood.harnesses.providers.codex.codex_app_server_args(),
+                            pi_cwd.clone(),
+                        )?
+                    }
                 }
             }
             return match outcome {
@@ -169,6 +207,24 @@ pub layer ManagedProviders(
             host_blood.harnesses.providers.vibe.vibe_adapter_close(mut st, run_id)
         }
     }
+}
+
+priv fn mp_prepare_codex_catalog(
+    executable: str,
+    guard_dir: str,
+) -> str needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command(executable)
+    std.sys.arg(mut cmd, "debug")
+    std.sys.arg(mut cmd, "models")
+    std.sys.arg(mut cmd, "--bundled")
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(output) = out else { return "" }
+    let stripped = host_blood.harnesses.providers.codex.codex_strip_model_catalog(output.stdout) catch {
+        _ => return "",
+    }
+    let catalog_path = std.path.join(guard_dir, "models.json")
+    let wrote = try std.sys.write_text(catalog_path.clone(), stripped)
+    if wrote.is_ok() { catalog_path } else { "" }
 }
 
 priv fn mp_dir_ok(dir: str) -> bool needs { std.sys.Fs } {

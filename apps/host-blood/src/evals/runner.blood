@@ -157,10 +157,89 @@ pub fn expand_matrix(targets: Vec<EvalTarget>, cases: Vec<Case>, trials_k: u64) 
     out
 }
 
-/// Runs a live eval matrix with `std.tasks.for_n_bounded` (pure `Portable`
-/// `Result<TrialOutcome, EvalError>` returned per task; NO `sql.sqlite.Open`,
-/// `EvalStore`, or `Judge` captured inside the parallel closure) and batch-
-/// flushes all rows into the single shared `EvalStore` AFTER completion.
+priv layer NeverCancelled: host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        false
+    }
+}
+
+priv fn load_codemode_helper_bin() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_BIN") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p)
+    }
+    if std.sys.Env.var("SAKTI_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn merge_codemode_events(
+    mut trace: host_blood.agents.runtime.EvalTrace,
+    observed: Vec<host_blood.agents.runtime.TraceEvent>,
+) {
+    let next_seq = trace.events.len()
+    for ev in observed.view_of() {
+        match ev.clone() {
+            .CodeModeSearch { ts_ms, span_id, parent_span_id, role, query, returned_tools, .. } => {
+                trace.events.push(.CodeModeSearch {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    query: query,
+                    returned_tools: returned_tools,
+                })
+                next_seq += 1u64
+            },
+            .ToolCallEvent { ts_ms, span_id, parent_span_id, role, tool_name, call_id, source, args_json, args_hash, status, output_preview, duration_ms, .. } => {
+                trace.events.push(.ToolCallEvent {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    tool_name: tool_name,
+                    call_id: call_id,
+                    source: source,
+                    args_json: args_json,
+                    args_hash: args_hash,
+                    status: status,
+                    output_preview: output_preview,
+                    duration_ms: duration_ms,
+                })
+                trace.total_tool_calls += 1u64
+                next_seq += 1u64
+            },
+            .CodeModeExec { ts_ms, span_id, parent_span_id, role, script, ok, error_kind, error_line, console_preview, duration_ms, .. } => {
+                trace.events.push(.CodeModeExec {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    script: script,
+                    ok: ok,
+                    error_kind: error_kind,
+                    error_line: error_line,
+                    console_preview: console_preview,
+                    duration_ms: duration_ms,
+                })
+                next_seq += 1u64
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Runs a live eval matrix across `targets × cases × trials`.
+/// Blood 0.0.25's `BodyAmbient.Parallel` (`std.tasks.for_n_bounded`) forbids
+/// providing host-capability layers like `ManagedProviders` inside parallel
+/// closures; each trial executes with a fresh isolated `ManagedProviders` and
+/// flushes rows into the shared `EvalStore` afterward.
+/// When a case declares `allowed_tools` and `SAKTI_BLOOD_CODEMODE_BIN` (or
+/// `SAKTI_CODEMODE_HELPER`) is set, trials execute through `run_agent` with
+/// `StaticMockDispatcher` + `ProcessRuntime.Observed` + `TraceCodeModeObserver`.
 pub fn run_live_matrix(
     run_id: str,
     suite: Suite,
@@ -188,23 +267,34 @@ pub fn run_live_matrix(
     }
     let resolved_judge = resolve_judge_builder(judge_builder, opts.clone())
     let no_judge = opts.no_judge
+    let helper_bin = load_codemode_helper_bin()
     let now_base_ms = std.sys.Clock.now() / 1_000_000u64
 
     let results: Vec<Result<TrialOutcome, EvalError>> = []
-    // Blood 0.0.25's `BodyAmbient.Parallel` (`std.tasks.for_n_bounded`) forbids
-    // providing host-capability layers like `ManagedProviders` inside parallel
-    // closures. Run each trial with a fresh isolated `ManagedProviders` and
-    // batch-flush all `TrialOutcome` rows into the shared `EvalStore` afterward.
     for idx in 0u64..tasks.len() {
         let .Some(task) = tasks.get_cloned(idx) else {
             results.push(.Err(.ExecutionFailed { message: "missing planned task" }))
             continue
         }
+        let use_codemode = !task.case_item.allowed_tools.is_empty() && helper_bin is .Some(_)
+        let builder = task.target.builder.clone()
+            .prompt(task.case_item.prompt.clone())
+            .request_id("${run_id}-${idx}")
+        if use_codemode {
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: run_id.clone(),
+                attempt_id: "${run_id}-${idx}",
+            }
+            let grant = host_blood.toolkits.codemode.TurnGrant {
+                scope: scope,
+                tools: task.case_item.allowed_tools.clone(),
+                timeout_ms: suite.default_timeout_ms,
+                shell_allowed: false,
+            }
+            builder = builder.grant(grant).binding("eval-${run_id}-${idx}")
+        }
         let spec_res: Result<host_blood.agents.runtime.AgentSpec, host_blood.agents.runtime.BuildError> = try {
-            task.target.builder.clone()
-                .prompt(task.case_item.prompt.clone())
-                .request_id("${run_id}-${idx}")
-                .build()?
+            builder.build()?
         }
         let spec = match spec_res {
             .Ok(s) => s,
@@ -216,18 +306,44 @@ pub fn run_live_matrix(
         let provider_label = spec.request.effective_selection.configuration.agent_id.clone()
         let model_label = spec.request.effective_selection.configuration.model.clone().unwrap_or("")
         let thinking_label = task.target.builder.thinking.clone()
-        let outcome = provide {
-            host_blood.agents.runtime.NoopAgentObserver,
-            host_blood.harnesses.providers.ManagedProviders(
-                env.vibe_program.clone(),
-                env.vibe_args.clone(),
-                env.vibe_cwd.clone(),
-                env.pi_root.clone(),
-                env.pi_cwd.clone(),
-            ),
-        } {
-            host_blood.agents.runtime.run_agent_tool_free(spec)
+        let cm_sink: std.sync.Shared<std.sync.Mutex<Vec<host_blood.agents.runtime.TraceEvent>>> =
+            std.sync.Shared.new_mutex([])
+        let cm_start_ns = std.sys.Clock.now()
+        let outcome = if use_codemode {
+            let helper = helper_bin.clone().unwrap_or("")
+            provide {
+                host_blood.agents.runtime.NoopAgentObserver,
+                StaticMockDispatcher(task.case_item.mocks.clone()),
+                NeverCancelled,
+                TraceCodeModeObserver(cm_sink, cm_start_ns),
+                host_blood.toolkits.codemode.ProcessRuntime.Observed(helper),
+                host_blood.agents.Granted,
+                host_blood.harnesses.providers.ManagedProviders(
+                    env.vibe_program.clone(),
+                    env.vibe_args.clone(),
+                    env.vibe_cwd.clone(),
+                    env.pi_root.clone(),
+                    env.pi_cwd.clone(),
+                ),
+            } {
+                host_blood.agents.runtime.run_agent(spec)
+            }
+        } else {
+            provide {
+                host_blood.agents.runtime.NoopAgentObserver,
+                host_blood.harnesses.providers.ManagedProviders(
+                    env.vibe_program.clone(),
+                    env.vibe_args.clone(),
+                    env.vibe_cwd.clone(),
+                    env.pi_root.clone(),
+                    env.pi_cwd.clone(),
+                ),
+            } {
+                host_blood.agents.runtime.run_agent_tool_free(spec)
+            }
         }
+        let observed_cm = std.sync.Shared.with_mutex(cm_sink) { mut evs => evs.clone() }
+        std.sync.Shared.release_mutex(move cm_sink)
         let trace = match outcome {
             .Completed { trace: .Some(tr), .. } => tr,
             .Cancelled { trace: .Some(tr), .. } => tr,
@@ -236,6 +352,9 @@ pub fn run_live_matrix(
             .TimedOut { trace: .Some(tr), .. } => tr,
             .Failed { trace: .Some(tr), .. } => tr,
             _ => host_blood.agents.runtime.empty_trace(provider_label.clone(), model_label.clone()),
+        }
+        if !observed_cm.is_empty() {
+            merge_codemode_events(mut trace, observed_cm)
         }
         let ctx = GradeCtx {
             case_id: task.case_item.id.clone(),

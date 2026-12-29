@@ -473,7 +473,6 @@ pub fn pi_adapter_start_codemode(
     tool_schema_json: str,
 ) -> str needs {
     std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
-    PiLifecycleSocket,
 } fails { host_blood.agents.AdapterError } {
     if st.phase is .Active { fail .Failed }
     if request.request_id.is_empty()
@@ -492,7 +491,7 @@ pub fn pi_adapter_start_codemode(
         root, cwd.clone(), resolved.configuration.model.clone(), .NativeRpc, .None, false, .None,
     ) catch { err => fail pa_map_error(ps_map_witness_error(err)) }
     let .Some(guard) = maybe_guard else { fail .Unavailable }
-    let bridge = pi_lifecycle_open(
+    let bridge = pi_lifecycle_open_libc(
         guard.dir.clone(), tool_description, tool_schema_json,
     ) catch {
         err => {

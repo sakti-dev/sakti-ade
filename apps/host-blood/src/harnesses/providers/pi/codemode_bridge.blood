@@ -203,6 +203,50 @@ pub fn pi_lifecycle_open(
     }
 }
 
+/// Pure `std.os.Libc` variant of [[pi_lifecycle_open]] using
+/// `std.os.unix_listen_with_mode` so `ManagedProviders` can launch Pi Code Mode
+/// turns without propagating `extern service PiLifecycleSocket` to callers.
+pub fn pi_lifecycle_open_libc(
+    guard_dir: str,
+    tool_description: str,
+    tool_schema_json: str,
+) -> PiLifecycleBridge needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { PiSessionError } {
+    let extension_path = std.path.join(guard_dir.clone(), "lifecycle.mjs")
+    pm_write_private_file(extension_path.clone(), PI_LIFECYCLE_MJS.clone()) catch {
+        _ => fail .PolicyUnsupported,
+    }
+    let direct_socket = std.path.join(guard_dir, "lifecycle.sock")
+    let (socket_path, socket_dir_owned): (str, Option<str>) = if direct_socket.len() < 72u64 {
+        (direct_socket, .None)
+    } else {
+        let uid = std.Uuid.v4() catch { std.os.Errno { .. } => fail .Unavailable }
+        let short_id = std.Uuid.text(uid)[0u64..16u64].clone()
+        let short_dir = "/tmp/sp-${short_id}"
+        std.sys.Fs.create_dir_mode(short_dir.clone(), 0o700u32) catch {
+            std.sys.IoError { .. } => fail .Unavailable,
+        }
+        (std.path.join(short_dir.clone(), "s.sock"), .Some(short_dir))
+    }
+    let fd = std.os.unix_listen_with_mode(socket_path.clone(), 8i32, 0o600u32) catch {
+        std.os.Errno { .. } => {
+            if socket_dir_owned is .Some(d) {
+                std.sys.Fs.remove_tree(d) catch { std.sys.IoError { .. } => () }
+            }
+            fail .Unavailable
+        },
+    }
+    let listen_fd = std.os.into_raw(move fd)
+    PiLifecycleBridge {
+        listen_fd,
+        socket_path,
+        socket_dir_owned,
+        extension_path,
+        pending: std.bytes.Bytes.new(),
+        tool_description: tool_description.clone(),
+        tool_schema_json: tool_schema_json.clone(),
+    }
+}
+
 /// Inject the private bridge env vars and strict `--no-builtin-tools --extension`
 /// arguments into a prepared `PiSessionGuard`.
 pub fn pi_lifecycle_attach_launch(

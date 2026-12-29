@@ -95,7 +95,7 @@ priv const OBSERVED_PREVIEW_BYTES: u64 = 4096u64
 priv fn cm_preview(text: str) -> str {
     if text.len() <= OBSERVED_PREVIEW_BYTES { return text.clone() }
     let end = text.floor_char_boundary(OBSERVED_PREVIEW_BYTES)
-    text[0u64..end]
+    text[0u64..end].clone()
 }
 
 priv fn cm_error_kind(reply: ToolReply) -> Option<str> {
@@ -159,12 +159,14 @@ priv fn exchange(
                     .Some("runtime_error")
                 }
                 let elapsed_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+                let console_owned = console_output.clone().unwrap_or("")
+                let console_prev = cm_preview(console_owned)
                 host_blood.agents.runtime.CodeModeObserver.on_script_done(
                     script.code.clone(),
                     completed,
                     script_err,
                     error_line.clone(),
-                    cm_preview(console_output.clone().unwrap_or("")),
+                    console_prev,
                     elapsed_ms,
                 )
                 if status is .TimedOut { fail .TimedOut }

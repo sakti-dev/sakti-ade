@@ -1232,7 +1232,6 @@ pub fn codex_adapter_start_codemode(
     catalog_path: str,
 ) -> str needs {
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random,
-    host_blood.harnesses.providers.pi.PiLifecycleSocket,
 } fails { host_blood.agents.AdapterError } {
     if st.phase is .Active { fail .Failed }
     if request.request_id.is_empty()
@@ -1257,7 +1256,7 @@ pub fn codex_adapter_start_codemode(
     let direct_socket = std.path.join(guard_dir, "lifecycle.sock")
     let socket_path = ""
     let socket_dir_owned: Option<str> = .None
-    if direct_socket.len() < 104u64 {
+    if direct_socket.len() < 72u64 {
         socket_path = direct_socket
     } else {
         let uid = std.Uuid.v4() catch { std.os.Errno { .. } => fail .Unavailable }
@@ -1269,15 +1268,15 @@ pub fn codex_adapter_start_codemode(
         socket_path = std.path.join(short_dir.clone(), "s.sock")
         socket_dir_owned = .Some(short_dir)
     }
-    let listen_fd = host_blood.harnesses.providers.pi.PiLifecycleSocket.listen(
-        std.bytes.of_str(socket_path.clone()).view_of(),
-    )
-    if listen_fd < 0 {
-        if socket_dir_owned is .Some(dir) {
-            std.sys.Fs.remove_tree(dir.clone()) catch { std.sys.IoError { .. } => () }
-        }
-        fail .Unavailable
+    let listen_fd_handle = std.os.unix_listen_with_mode(socket_path.clone(), 8i32, 0o600u32) catch {
+        std.os.Errno { .. } => {
+            if socket_dir_owned is .Some(dir) {
+                std.sys.Fs.remove_tree(dir.clone()) catch { std.sys.IoError { .. } => () }
+            }
+            fail .Unavailable
+        },
     }
+    let listen_fd = std.os.into_raw(move listen_fd_handle)
     st.listen_fd = listen_fd
     st.client_fd = -1
     st.guard_dir = guard_dir.clone()

@@ -58,6 +58,90 @@ pub layer StaticMockDispatcher(
     }
 }
 
+/// Captures inner Code Mode `tool_search` (`api()`), `ToolCall`/`ToolReply`,
+/// `console_output`, and `error_line` events into a shared trace buffer.
+pub layer TraceCodeModeObserver(
+    sink: view std.sync.Shared<std.sync.Mutex<Vec<host_blood.agents.runtime.TraceEvent>>>,
+    started_ns: u64,
+): host_blood.agents.runtime.CodeModeObserver needs { std.sys.Clock } {
+    fn on_search(query: str, returned_tools: Vec<str>) {
+        let ts_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        std.sync.Shared.with_mutex(sink) { mut events =>
+            let seq = events.len()
+            events.push(.CodeModeSearch {
+                seq: seq,
+                ts_ms: ts_ms,
+                span_id: "root",
+                parent_span_id: .None,
+                role: .Root,
+                query: query.clone(),
+                returned_tools: returned_tools.clone(),
+            })
+        }
+    }
+
+    fn on_tool_call(
+        tool_name: str,
+        args_json: str,
+        ok: bool,
+        error_kind: Option<str>,
+        result_preview: str,
+        duration_ms: u64,
+    ) {
+        let ts_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        let status: host_blood.agents.runtime.ToolStatus = if ok {
+            .Ok
+        } else {
+            .Error { kind: error_kind.clone().unwrap_or("tool_error") }
+        }
+        std.sync.Shared.with_mutex(sink) { mut events =>
+            let seq = events.len()
+            events.push(.ToolCallEvent {
+                seq: seq,
+                ts_ms: ts_ms,
+                span_id: "root",
+                parent_span_id: .None,
+                role: .Root,
+                tool_name: tool_name.clone(),
+                call_id: "cm-${seq}",
+                source: .Codemode,
+                args_json: args_json.clone(),
+                args_hash: "",
+                status: status,
+                output_preview: result_preview.clone(),
+                duration_ms: duration_ms,
+            })
+        }
+    }
+
+    fn on_script_done(
+        script: str,
+        ok: bool,
+        error_kind: Option<str>,
+        error_line: Option<u64>,
+        console_preview: str,
+        duration_ms: u64,
+    ) {
+        let ts_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        std.sync.Shared.with_mutex(sink) { mut events =>
+            let seq = events.len()
+            events.push(.CodeModeExec {
+                seq: seq,
+                ts_ms: ts_ms,
+                span_id: "root",
+                parent_span_id: .None,
+                role: .Root,
+                script: script.clone(),
+                ok: ok,
+                error_kind: error_kind.clone(),
+                error_line: error_line,
+                console_preview: console_preview.clone(),
+                duration_ms: duration_ms,
+            })
+        }
+    }
+}
+
 /// Extract a single line-anchored ```json ... ``` fenced block.
 /// Tolerates triple backticks appearing inside JSON string values like `"reason"`.
 pub fn extract_single_json_fence(raw: str) -> Option<str> {

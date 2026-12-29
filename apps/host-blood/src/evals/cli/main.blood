@@ -86,6 +86,11 @@ pub fn main() -> u8 {
             return 2u8
         }
         let cmd = args[0u64].clone()
+        let valid_cmd = cmd == "run" || cmd == "replay" || cmd == "diff" || cmd == "inspect"
+        if !valid_cmd {
+            print_usage()
+            return 2u8
+        }
         let db_path = "evals.db"
         let i: u64 = 1u64
         while i < args.len() {
