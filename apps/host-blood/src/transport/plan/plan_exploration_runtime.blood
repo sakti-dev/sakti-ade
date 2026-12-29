@@ -130,7 +130,6 @@ priv struct PlanCancelEnvelope {
 
 priv fn plan_exploration_route_ctx(ctx: RequestCtx) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if ctx.param("exploration_id") is .Some(raw_exploration) {
-        if ctx.raw_method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
         let exploration = host_blood.plan.request_uuid(raw_exploration) ?? return .Some(iroh_error(400, "invalid_request"))
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
         let value = host_blood.plan.read_exploration(path, exploration) ?? return .Some(iroh_error(503, "store_unavailable"))
@@ -138,7 +137,6 @@ priv fn plan_exploration_route_ctx(ctx: RequestCtx) -> Option<str> needs { std.s
         return .Some(iroh_reply(200, saved))
     }
     if ctx.param("turn_id") is .Some(raw_turn) {
-        if ctx.raw_method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
         let turn = host_blood.plan.request_uuid(raw_turn) ?? return .Some(iroh_error(400, "invalid_request"))
         let input = std.json.decode<PlanCancelEnvelope>(ctx.body) ?? return .Some(iroh_error(400, "invalid_request"))
         let id = host_blood.plan.request_uuid(input.body.request_id) ?? return .Some(iroh_error(400, "invalid_request"))

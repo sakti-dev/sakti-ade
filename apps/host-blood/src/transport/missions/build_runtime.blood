@@ -83,7 +83,7 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
 ///
 /// Admission stays on the read/approve seams: an approval is durable before
 /// the reply and never runs a Worker on the request path.
-priv fn build_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn build_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let route = ctx.to_iroh_route()
     let text = ctx.body
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
@@ -97,18 +97,17 @@ priv fn build_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.F
         host_blood.projects.GitCheckoutResolver,
         host_blood.missions.work_slices.Slices.Sqlite(path),
     } {
-        if ctx.path.ends_with("/work-slices") {
+        if action == "work_slices_get" {
             if delivery_enabled() {
                 return delivery_work_slice_request_ctx(path, ctx)
             }
             return work_slice_read_wire(route.method, route.path)
         }
-        if route.path.ends_with("/build/retry") {
-            if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
+        if action == "build_retry_post" {
             let input = std.json.decode<BuildRetryEnvelope>(text) ?? return iroh_error(400, "invalid_request")
             return build_retry_wire(route.method, route.path, std.json.encode(input.body))
         }
-        if route.method != "POST" {
+        if action == "build_get" {
             return build_read_wire(route.method, route.path)
         }
         let input = std.json.decode<BuildApprovalEnvelope>(text) ?? return iroh_error(400, "invalid_request")

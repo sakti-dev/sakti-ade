@@ -38,9 +38,6 @@ pub fn worker_recovery_notice_route_ctx(
     let mission = ctx.param("mission_id") ?? return .None
     let slice_id = ctx.param("slice_id") ?? return .None
     let attempt_id = ctx.param("attempt_id") ?? return .None
-    if ctx.raw_method != "GET" {
-        return .Some(iroh_error(405, "method_not_allowed"))
-    }
     if ctx.query is .Some(_) {
         return .Some(iroh_error(400, "invalid_request"))
     }
@@ -65,14 +62,29 @@ pub fn worker_recovery_notice_route_ctx(
 pub fn worker_recovery_notice_route(
     route: IrohRoute,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_MISSION_ATTEMPT_RECOVERY { return .None }
-            worker_recovery_notice_route_ctx(ctx)
-        },
-        _ => .None,
+    let base = match try route.path.find("?") {
+        .Ok(idx) => route.path[0..idx].clone(),
+        .Err(_) => route.path.clone(),
     }
+    let query: Option<str> = match try route.path.find("?") {
+        .Ok(idx) => .Some(route.path[idx + 1u64..route.path.len()].clone()),
+        .Err(_) => .None,
+    }
+    let parts = base.split("/")
+    if !worker_recovery_notice_route_matches(parts.view_of()) { return .None }
+    if route.method != "GET" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+    worker_recovery_notice_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: base,
+        query,
+        body: "",
+        params: [
+            RouteParam { name: "mission_id", value: parts[3].clone() },
+            RouteParam { name: "slice_id", value: parts[5].clone() },
+            RouteParam { name: "attempt_id", value: parts[7].clone() },
+        ],
+    })
 }
 
 /// Test seam with the route's HTTP method and path.

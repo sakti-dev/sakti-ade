@@ -39,9 +39,6 @@ priv fn integration_retry_route_ctx(ctx: RequestCtx) -> Option<str> needs {
 } {
     let mission = ctx.param("mission_id") ?? return .None
     let attempt = ctx.param("integration_id") ?? return .None
-    if ctx.raw_method != "POST" {
-        return .Some(iroh_error(405, "invalid_request"))
-    }
     let text = ctx.body
     if !host_blood.missions.specify.valid_uuid(mission)
         || !host_blood.missions.specify.valid_uuid(attempt)
@@ -75,12 +72,26 @@ priv fn integration_retry_route_ctx(ctx: RequestCtx) -> Option<str> needs {
 priv fn integration_retry_route(route: IrohRoute, text: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_MISSION_WORKER_INTEGRATION_RETRY { return .None }
-            integration_retry_route_ctx(ctx)
-        },
-        _ => .None,
+    let base = match try route.path.find("?") {
+        .Ok(idx) => route.path[0..idx].clone(),
+        .Err(_) => route.path.clone(),
     }
+    let parts = base.split("/")
+    if parts.len() != 7u64 || parts[1] != "v1" || parts[2] != "missions"
+        || parts[4] != "worker-integrations" || parts[6] != "retry"
+    {
+        return .None
+    }
+    if route.method != "POST" { return .Some(iroh_error(405u16, "invalid_request")) }
+    integration_retry_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: base,
+        query: .None,
+        body: text.clone(),
+        params: [
+            RouteParam { name: "mission_id", value: parts[3].clone() },
+            RouteParam { name: "integration_id", value: parts[5].clone() },
+        ],
+    })
 }

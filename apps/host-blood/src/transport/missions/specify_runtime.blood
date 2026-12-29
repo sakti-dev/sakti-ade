@@ -20,7 +20,6 @@ priv fn specify_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys
     let route = ctx.to_iroh_route()
     let text = ctx.body
     if ctx.path.ends_with("/orchestration/submission") {
-        if ctx.raw_method != "GET" { return iroh_error(405, "method_not_allowed") }
         let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
         if !host_blood.missions.specify.valid_uuid(mission) { return iroh_error(400, "invalid_request") }
         let preview = host_blood.missions.specify.read_orchestration_preview(path, mission) catch {

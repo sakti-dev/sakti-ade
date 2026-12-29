@@ -62,9 +62,6 @@ pub fn leader_retry_route_ctx(
     std.sys.Random,
 } {
     let mission_id = ctx.param("mission_id") ?? return .None
-    if ctx.raw_method != "POST" {
-        return .Some(iroh_error(405, "invalid_request"))
-    }
     let text = ctx.body
     if !leader_retry_canonical_uuid(mission_id) {
         return .Some(iroh_error(400, "invalid_request"))
@@ -102,14 +99,16 @@ pub fn leader_retry_route(
     std.sys.Clock,
     std.sys.Random,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_MISSION_LEADER_RETRIES { return .None }
-            leader_retry_route_ctx(ctx)
-        },
-        _ => .None,
-    }
+    let mission_id = match_mission_segment(route.path, "/leader-retries") ?? return .None
+    if route.method != "POST" { return .Some(iroh_error(405u16, "invalid_request")) }
+    leader_retry_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: text.clone(),
+        params: [RouteParam { name: "mission_id", value: mission_id }],
+    })
 }
 
 /// Test seam with explicit method, path and outer Iroh request text.

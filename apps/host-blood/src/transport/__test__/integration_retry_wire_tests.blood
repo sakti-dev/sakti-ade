@@ -231,7 +231,7 @@ test "integration retry admits one durable request, replays, and refuses stale o
         assert missing_attempt.body.code == "attempt_not_found"
 
         let request = ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}")
-        let fresh = std.json.decode<IR_Reply>(iroh_dispatch(std.bytes.of_str(request)))?
+        let fresh = std.json.decode<IR_Reply>(provide { host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge } { iroh_dispatch(std.bytes.of_str(request)) })?
         assert fresh.status == 202
         assert fresh.body.request_id == IR_REQUEST
         assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1

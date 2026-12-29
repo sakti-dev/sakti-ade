@@ -70,16 +70,27 @@ priv fn project_request(req: IrohRequest) -> str needs { std.sys.Env, std.sys.Fs
     }
 }
 
+extern service RouterQueue {
+    fn call(req: [u8], mut out: [u8]) -> u32 = "sakti_router_queue_call"
+    fn next_len() -> i32 = "sakti_router_queue_next_len"
+    fn copy_req(mut dst: [u8]) -> u32 = "sakti_router_queue_copy_req"
+    fn finish(reply: [u8]) -> () = "sakti_router_queue_finish"
+}
+
 // Each stream carries one request. Zero means no complete response fit the buffer.
+// `health`/`unknown` answer inline; all other requests run on the persistent
+// `sakti_iroh_serve_loop` thread so `HostApi` is compiled only once per process.
 @export("sakti_iroh_request")
 pub fn iroh_request(request: [u8], mut output: [u8]) -> u32 {
-    let response = provide {
-        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess,
-        std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
-    } {
-        iroh_full_dispatch(request)
+    if request == b"health" {
+        return write_response(std.json.encode(Health {}), mut output)
     }
-    write_response(response, mut output)
+    if request == b"unknown" {
+        return write_response("{\"error\":\"unknown_request\"}", mut output)
+    }
+    provide { RouterQueue } {
+        RouterQueue.call(request, mut output)
+    }
 }
 
 priv fn write_response(response: str, mut output: [u8]) -> u32 {

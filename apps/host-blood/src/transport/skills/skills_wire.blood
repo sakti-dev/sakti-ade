@@ -115,38 +115,37 @@ priv fn skill_managed_response(view: host_blood.skills.ManagedSkillView) -> Mana
     }
 }
 
-pub fn skill_registry_wire_ctx(ctx: RequestCtx) -> Option<str> needs { host_blood.skills.Registry } {
+pub fn skill_registry_wire_ctx(action: str, ctx: RequestCtx) -> Option<str> needs { host_blood.skills.Registry } {
     let text = ctx.body
-    if ctx.path == "/v1/skills/managed" {
-        if ctx.raw_method == "GET" {
-            let views = host_blood.skills.Registry.list_managed() catch {
-                error => return .Some(skill_wire_error(error)),
-            }
-            let skills: Vec<ManagedSkillRow> = []
-            for view in views.view_of() {
-                skills.push(ManagedSkillRow {
-                    skill_id: view.item.skill_id.clone(),
-                    revision: view.item.revision,
-                    id: view.item.skill_id.clone(),
-                    source: view.source.clone(),
-                    slug: view.slug.clone(),
-                    name: view.item.name.clone(),
-                    description: view.item.description.clone(),
-                    enabled: view.item.enabled,
-                    roles: view.item.roles.clone(),
-                    project_ids: view.item.project_ids.clone(),
-                })
-            }
-            return .Some(iroh_reply(200, ManagedSkillList { skills }))
+    if action == "managed_list" {
+        let views = host_blood.skills.Registry.list_managed() catch {
+            error => return .Some(skill_wire_error(error)),
         }
-        if ctx.raw_method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let skills: Vec<ManagedSkillRow> = []
+        for view in views.view_of() {
+            skills.push(ManagedSkillRow {
+                skill_id: view.item.skill_id.clone(),
+                revision: view.item.revision,
+                id: view.item.skill_id.clone(),
+                source: view.source.clone(),
+                slug: view.slug.clone(),
+                name: view.item.name.clone(),
+                description: view.item.description.clone(),
+                enabled: view.item.enabled,
+                roles: view.item.roles.clone(),
+                project_ids: view.item.project_ids.clone(),
+            })
+        }
+        return .Some(iroh_reply(200, ManagedSkillList { skills }))
+    }
+    if action == "managed_post" {
         let input = std.json.decode<SkillPublishEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
         let saved = host_blood.skills.Registry.publish(input.body) catch { error => return .Some(skill_wire_error(error)) }
         return .Some(iroh_reply(200, saved))
     }
+    if action != "managed_enable" { return .None }
     let raw_id = ctx.param("rest") ?? return .None
     if raw_id.contains("/") { return .None }
-    if ctx.raw_method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
     let id = host_blood.plan.request_uuid(raw_id) ?? return .Some(iroh_error(400, "invalid_request"))
     if skill_is_canonical_enable(text) {
         let input = std.json.decode<CanonicalEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
@@ -242,21 +241,20 @@ pub fn skill_install_wire(route: IrohRoute, text: str) -> Option<str> needs { ho
 }
 
 /// GET /v1/skills/local and PUT /v1/skills/local/{id}.
-pub fn skill_local_wire_ctx(ctx: RequestCtx) -> Option<str> needs {
+pub fn skill_local_wire_ctx(action: str, ctx: RequestCtx) -> Option<str> needs {
     host_blood.skills.SkillInstall, std.sys.Env,
 } {
     let text = ctx.body
-    if ctx.path == "/v1/skills/local" {
-        if ctx.raw_method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+    if action == "local_list" {
         let roots = host_blood.skills.local_skill_roots()
         let skills = host_blood.skills.SkillInstall.publish_local(roots, "".clone()) catch {
             error => return .Some(install_wire_error(error)),
         }
         return .Some(iroh_reply(200, host_blood.skills.LocalSkillList { skills: skills }))
     }
+    if action != "local_enable" { return .None }
     let id = ctx.param("rest") ?? return .None
     if id.contains("/") { return .None }
-    if ctx.raw_method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
     if id.len() != 64u64 { return .Some(iroh_error(400, "invalid_request")) }
     for index in 0..64u64 {
         let byte = id.byte(index)
@@ -274,30 +272,62 @@ pub fn skill_local_wire_ctx(ctx: RequestCtx) -> Option<str> needs {
 }
 
 pub fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.Registry } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_SKILL_MANAGED_ROOT && id != ROUTE_SKILL_MANAGED_SUB { return .None }
-            skill_registry_wire_ctx(ctx)
-        },
-        _ => .None,
+    if route.path == "/v1/skills/managed" {
+        let action = if route.method == "GET" {
+            "managed_list"
+        } else if route.method == "POST" {
+            "managed_post"
+        } else {
+            return .Some(iroh_error(405u16, "method_not_allowed"))
+        }
+        return skill_registry_wire_ctx(action, RequestCtx {
+            raw_method: route.method.clone(),
+            raw_path: route.path.clone(),
+            path: route.path.clone(),
+            query: .None,
+            body: text.clone(),
+            params: [],
+        })
     }
+    let rest = match_single_param(route.path, "/v1/skills/managed/", "") ?? return .None
+    if route.method != "PUT" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+    skill_registry_wire_ctx("managed_enable", RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: text.clone(),
+        params: [RouteParam { name: "rest", value: rest }],
+    })
 }
 
 pub fn skill_local_wire(route: IrohRoute, text: str) -> Option<str> needs {
     host_blood.skills.SkillInstall, std.sys.Env,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_SKILL_LOCAL { return .None }
-            skill_local_wire_ctx(ctx)
-        },
-        _ => .None,
+    if route.path == "/v1/skills/local" {
+        if route.method != "GET" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+        return skill_local_wire_ctx("local_list", RequestCtx {
+            raw_method: route.method.clone(),
+            raw_path: route.path.clone(),
+            path: route.path.clone(),
+            query: .None,
+            body: text.clone(),
+            params: [],
+        })
     }
+    let rest = match_single_param(route.path, "/v1/skills/local/", "") ?? return .None
+    if route.method != "PUT" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+    skill_local_wire_ctx("local_enable", RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: text.clone(),
+        params: [RouteParam { name: "rest", value: rest }],
+    })
 }
 
-priv fn skill_source_request_ctx(ctx: RequestCtx) -> str needs {
+priv fn skill_source_request_ctx(action: str, ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
@@ -305,27 +335,27 @@ priv fn skill_source_request_ctx(ctx: RequestCtx) -> str needs {
     provide { host_blood.skills.Registry.Sqlite(path), host_blood.skills.SkillFs.Host } {
         if fixture is .Some(root) {
             provide { host_blood.skills.PackageSource.Fixture(root), host_blood.skills.SkillInstall.Sqlite(path) } {
-                return skill_source_wire_ctx(ctx)
+                return skill_source_wire_ctx(action, ctx)
             }
         }
-        if ctx.path != "/v1/skills/managed/install" && ctx.path != "/v1/skills/managed" {
+        if action != "managed_install" && action != "managed_post" {
             provide { host_blood.skills.PackageSource.Fixture(""), host_blood.skills.SkillInstall.Sqlite(path) } {
-                return skill_source_wire_ctx(ctx)
+                return skill_source_wire_ctx(action, ctx)
             }
         }
         let data_dir = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return iroh_error(503, "store_unavailable")
         provide { host_blood.skills.PackageSource.Git(data_dir), host_blood.skills.SkillInstall.Sqlite(path) } {
-            skill_source_wire_ctx(ctx)
+            skill_source_wire_ctx(action, ctx)
         }
     }
 }
 
-priv fn skill_source_wire_ctx(ctx: RequestCtx) -> str needs {
+priv fn skill_source_wire_ctx(action: str, ctx: RequestCtx) -> str needs {
     host_blood.skills.Registry, host_blood.skills.SkillInstall, std.sys.Env,
 } {
     skill_install_wire(ctx.to_iroh_route(), ctx.body)
-        ?? skill_registry_wire_ctx(ctx.clone())
-        ?? skill_local_wire_ctx(ctx)
+        ?? skill_registry_wire_ctx(action, ctx.clone())
+        ?? skill_local_wire_ctx(action, ctx)
         ?? iroh_error(404, "unknown_request")
 }
 

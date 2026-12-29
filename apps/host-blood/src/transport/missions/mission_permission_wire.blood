@@ -56,9 +56,6 @@ priv fn mission_permission_route_ctx(
     std.sys.Clock,
 } {
     let mission_id = ctx.param("mission_id") ?? return .None
-    if ctx.raw_method != "PUT" {
-        return .Some(iroh_error(405, "invalid_request"))
-    }
     let text = ctx.body
     if !mission_permission_valid_id(mission_id) {
         return .Some(iroh_error(400, "invalid_request"))
@@ -86,12 +83,14 @@ priv fn mission_permission_route(
     std.sys.Fs,
     std.sys.Clock,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_MISSION_PERMISSION_MODE { return .None }
-            mission_permission_route_ctx(ctx)
-        },
-        _ => .None,
-    }
+    let mission_id = match_mission_segment(route.path, "/permission-mode") ?? return .None
+    if route.method != "PUT" { return .Some(iroh_error(405u16, "invalid_request")) }
+    mission_permission_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: text.clone(),
+        params: [RouteParam { name: "mission_id", value: mission_id }],
+    })
 }

@@ -3,14 +3,24 @@ namespace host_blood
 priv fn codemode_artifacts_route(route: IrohRoute) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_CODEMODE_ARTIFACT { return .None }
-            codemode_artifacts_route_ctx(ctx)
-        },
-        _ => .None,
+    let artifact_id = match_single_param(route.path, "/v1/codemode/artifacts/", "") ?? return .None
+    if route.method != "GET" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+    let base = match try route.path.find("?") {
+        .Ok(idx) => route.path[0..idx].clone(),
+        .Err(_) => route.path.clone(),
     }
+    let query: Option<str> = match try route.path.find("?") {
+        .Ok(idx) => .Some(route.path[idx + 1u64..route.path.len()].clone()),
+        .Err(_) => .None,
+    }
+    codemode_artifacts_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: base,
+        query,
+        body: "",
+        params: [RouteParam { name: "artifact_id", value: artifact_id }],
+    })
 }
 
 priv fn codemode_artifacts_dispatch(request: [u8]) -> Option<str> needs {
@@ -114,9 +124,6 @@ priv fn codemode_artifacts_route_ctx(ctx: RequestCtx) -> Option<str> needs {
         }
     }
     let raw_artifact_id = ctx.param("artifact_id") ?? return .None
-    if ctx.raw_method != "GET" {
-        return .Some(iroh_error(405, "method_not_allowed"))
-    }
     let artifact_id = codemode_artifacts_decode(raw_artifact_id, false) ?? return .Some(iroh_error(400, "invalid_request"))
     if host_blood.toolkits.codemode.artifact_name(artifact_id.clone()) is .None {
         return .Some(iroh_error(400, "invalid_request"))

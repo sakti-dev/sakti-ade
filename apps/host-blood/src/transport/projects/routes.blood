@@ -1,18 +1,44 @@
 namespace host_blood
 
-priv const ROUTE_PROJECT_LIST_OR_REGISTER: u32 = 1u32
-priv const ROUTE_PROJECT_CLONE: u32 = 2u32
-priv const ROUTE_PROJECT_ONBOARDING: u32 = 3u32
-priv const ROUTE_PROJECT_WORKSPACE: u32 = 4u32
+// Declarative `@derive(http.Api)` routes for `/v1/projects`.
 
-pub fn projects_router() -> Router {
-    Router.new()
-        .any("/", ROUTE_PROJECT_LIST_OR_REGISTER)
-        .any("/clone", ROUTE_PROJECT_CLONE)
-        .any("/{id}/onboarding", ROUTE_PROJECT_ONBOARDING)
-        .any("/{id}/git", ROUTE_PROJECT_WORKSPACE)
-        .any("/{id}/files", ROUTE_PROJECT_WORKSPACE)
-        .any("/{id}/scripts", ROUTE_PROJECT_WORKSPACE)
+@derive(http.Api)
+pub service ProjectsApi {
+    @http.get(path: "/")
+    @http.request(req)
+    fn list(req: http.Request) -> http.Response
+
+    @http.post(path: "/")
+    @http.request(req)
+    fn register(req: http.Request) -> http.Response
+
+    @http.post(path: "/clone")
+    @http.request(req)
+    fn clone_repo(req: http.Request) -> http.Response
+
+    @http.get(path: "/{id}/onboarding")
+    @http.request(req)
+    fn onboarding_get(id: str, req: http.Request) -> http.Response
+
+    @http.post(path: "/{id}/onboarding")
+    @http.request(req)
+    fn onboarding_post(id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/{id}/git")
+    @http.request(req)
+    fn git(id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/{id}/files")
+    @http.request(req)
+    fn files(id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/{id}/scripts")
+    @http.request(req)
+    fn scripts_get(id: str, req: http.Request) -> http.Response
+
+    @http.post(path: "/{id}/scripts")
+    @http.request(req)
+    fn scripts_post(id: str, req: http.Request) -> http.Response
 }
 
 priv fn dispatch_project_request(text: str) -> str needs {
@@ -22,27 +48,49 @@ priv fn dispatch_project_request(text: str) -> str needs {
     project_request(parsed)
 }
 
-priv fn projects_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+pub layer ProjectsApi.Live: ProjectsApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
-} {
-    let route = ctx.to_iroh_route()
-    let text = ctx.body
-    match id {
-        ROUTE_PROJECT_LIST_OR_REGISTER => .Some(dispatch_project_request(text)),
-        ROUTE_PROJECT_CLONE => .Some(project_clone_request(route, text)),
-        ROUTE_PROJECT_ONBOARDING => .Some(onboarding_request_ctx(ctx)),
-        _ => .None,
-    }
-}
-
-priv fn projects_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     host_blood.toolkits.scripts.ScriptBridge,
 } {
-    match id {
-        ROUTE_PROJECT_WORKSPACE => {
-            .Some(workspace_route_ctx(ctx) ?? iroh_error(404, "unknown_request"))
-        },
-        _ => .None,
+    fn list(req: http.Request) -> http.Response {
+        iroh_http_response(dispatch_project_request(iroh_envelope_from_http(req)))
+    }
+
+    fn register(req: http.Request) -> http.Response {
+        iroh_http_response(dispatch_project_request(iroh_envelope_from_http(req)))
+    }
+
+    fn clone_repo(req: http.Request) -> http.Response {
+        iroh_http_response(project_clone_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
+    }
+
+    fn onboarding_get(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(onboarding_request_ctx("project_onboarding_get", ctx))
+    }
+
+    fn onboarding_post(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(onboarding_request_ctx("project_onboarding_post", ctx))
+    }
+
+    fn git(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(workspace_route_for_action("project_git", ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn files(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(workspace_route_for_action("project_files", ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn scripts_get(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(workspace_route_for_action("project_scripts_get", ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn scripts_post(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(workspace_route_for_action("project_scripts_post", ctx) ?? iroh_error(404u16, "unknown_request"))
     }
 }

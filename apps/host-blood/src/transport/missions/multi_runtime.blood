@@ -31,26 +31,19 @@ priv fn multi_enabled() -> bool needs { std.sys.Env } {
     build_db().is_some() && (std.sys.Env.var("SAKTI_BLOOD_MULTI_PROJECT") ?? "") == "1"
 }
 
-priv fn multi_route_ctx(ctx: RequestCtx) -> Option<str> needs {
+priv fn multi_route_for_action(route_action: str, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     if !multi_enabled() { return .None }
     let mission = ctx.param("mission_id") ?? return .None
-    let is_verify_retry = ctx.path.ends_with("/verify/retry")
-    let action = if is_verify_retry {
-        "verify"
-    } else if ctx.path.ends_with("/build") {
-        "build"
-    } else if ctx.path.ends_with("/work-slices") {
-        "work-slices"
-    } else if ctx.path.ends_with("/verify") {
-        "verify"
-    } else if ctx.path.ends_with("/merge") {
-        "merge"
-    } else {
-        return .None
+    let is_verify_retry = route_action == "verify_retry_post"
+    let action = match route_action {
+        "build_get" | "build_post" => "build",
+        "work_slices_get" => "work-slices",
+        "verify_get" | "verify_retry_post" => "verify",
+        "merge_get" | "merge_post" => "merge",
+        _ => return .None,
     }
-    let route = ctx.to_iroh_route()
     let text = ctx.body
     let path = build_db() ?? return .None
     provide {
@@ -59,7 +52,7 @@ priv fn multi_route_ctx(ctx: RequestCtx) -> Option<str> needs {
         host_blood.projects.onboarding.Review.Git,
         host_blood.missions.merge.Git.Host, host_blood.missions.delivery.Merger.Sqlite(path, true),
     } {
-        if action == "build" && route.method == "POST" {
+        if route_action == "build_post" {
             if (try std.json.decode<BuildApprovalEnvelope>(text)).is_ok() { return .None }
             let input = std.json.decode<MultiBuildEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
             let replay = host_blood.missions.delivery.replay_registered(path, mission, input.body) catch {
@@ -95,7 +88,7 @@ priv fn multi_route_ctx(ctx: RequestCtx) -> Option<str> needs {
             error => return .Some(multi_error(error)),
         }
         let .Some(saved) = graph else { return .None }
-        if action == "verify" && is_verify_retry && route.method == "POST" {
+        if is_verify_retry {
             let input = std.json.decode<MultiVerifyRetryEnvelope>(text) ?? {
                 return .Some(iroh_error(400, "invalid_request"))
             }
@@ -131,10 +124,9 @@ priv fn multi_route_ctx(ctx: RequestCtx) -> Option<str> needs {
                 _ => return .Some(iroh_error(400, "invalid_request")),
             }
         }
-        if action == "merge" && route.method == "POST" {
+        if route_action == "merge_post" {
             return .Some(multi_approve_merge(path, saved, text))
         }
-        if route.method != "GET" || is_verify_retry { return .Some(iroh_error(405, "method_not_allowed")) }
         match action {
             "build" => .Some(iroh_reply(200, saved)),
             "work-slices" => {

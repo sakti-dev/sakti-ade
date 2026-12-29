@@ -1020,7 +1020,7 @@ priv fn ctx_worker_operations_page(rows: Vec<CtxWorkerOperationRow>) -> ContextW
 }
 
 priv fn ctx_handle_ctx(
-    route_id: u32,
+    action: str,
     ctx: RequestCtx,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let db_path = ctx_db_path() ?? return .Some(iroh_error(503, "context_unavailable"))
@@ -1030,11 +1030,10 @@ priv fn ctx_handle_ctx(
     let query = ctx.query.clone()
     let handled: Option<Option<str>> = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            let workers = route_id == ROUTE_CONVERSATION_CONTEXT_WORKERS
-            let raw = route_id == ROUTE_CONVERSATION_CONTEXT_RAW
-            let operation = route_id == ROUTE_CONVERSATION_CONTEXT_OP
+            let workers = action == "workers"
+            let raw = action == "raw"
+            let operation = action == "operation"
             if !operation && !raw && !workers { return .None }
-            if ctx.raw_method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
             let raw_id = ctx.param("id") ?? return .None
             if operation || raw {
                 let .Some(id) = ctx_uuid(raw_id) else {
@@ -1081,28 +1080,42 @@ priv fn ctx_handle_ctx(
 /// Route the three read-only conversation context endpoints. Returns `.None`
 /// for unowned paths so the shared dispatcher can continue.
 pub fn conversation_context_route_ctx(
-    id: u32,
+    action: str,
     ctx: RequestCtx,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    ctx_handle_ctx(id, ctx)
+    ctx_handle_ctx(action, ctx)
 }
 
 pub fn conversation_context_route(
     method: str, path: str,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let (matched, ctx) = iroh_host_router().dispatch(method, path, "")
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_CONVERSATION_CONTEXT_WORKERS
-                && id != ROUTE_CONVERSATION_CONTEXT_OP
-                && id != ROUTE_CONVERSATION_CONTEXT_RAW
-            {
-                return .None
-            }
-            conversation_context_route_ctx(id, ctx)
-        },
-        _ => .None,
+    let base = match try path.find("?") {
+        .Ok(idx) => path[0..idx].clone(),
+        .Err(_) => path.clone(),
     }
+    let query: Option<str> = match try path.find("?") {
+        .Ok(idx) => .Some(path[idx + 1u64..path.len()].clone()),
+        .Err(_) => .None,
+    }
+    let parts = base.split("/")
+    let (action, id): (str, str) = if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "conversation-context" && parts[3] == "workers" {
+        ("workers", parts[4].clone())
+    } else if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "conversation-context" && parts[4] == "raw" {
+        ("raw", parts[3].clone())
+    } else if parts.len() == 4u64 && parts[1] == "v1" && parts[2] == "conversation-context" {
+        ("operation", parts[3].clone())
+    } else {
+        return .None
+    }
+    if method != "GET" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+    conversation_context_route_ctx(action, RequestCtx {
+        raw_method: method.clone(),
+        raw_path: path.clone(),
+        path: base,
+        query,
+        body: "",
+        params: [RouteParam { name: "id", value: id }],
+    })
 }
 
 /// Focused route seam taking the raw method and path.

@@ -208,7 +208,6 @@ priv fn mission_inventory_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     let base = ctx.path
     let raw_query = ctx.query.clone() ?? ""
     if base == "/v1/mission-proposals" {
-        if ctx.raw_method != "GET" { return .None }
         let .Some(query) = inv_parse_query(raw_query, true) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
@@ -225,7 +224,6 @@ priv fn mission_inventory_route_ctx(ctx: RequestCtx) -> Option<str> needs {
         return .Some(iroh_reply(200, page))
     }
     if base == "/v1/missions" {
-        if ctx.raw_method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
         let .Some(query) = inv_parse_query(raw_query, false) else {
             return .Some(iroh_error(400, "invalid_request"))
         }
@@ -257,14 +255,27 @@ priv fn mission_inventory_route_ctx(ctx: RequestCtx) -> Option<str> needs {
 priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_PROPOSALS_ROOT && id != ROUTE_MISSIONS_ROOT { return .None }
-            mission_inventory_route_ctx(ctx)
-        },
-        _ => .None,
+    let base = match try route.path.find("?") {
+        .Ok(idx) => route.path[0..idx].clone(),
+        .Err(_) => route.path.clone(),
     }
+    let query: Option<str> = match try route.path.find("?") {
+        .Ok(idx) => .Some(route.path[idx + 1u64..route.path.len()].clone()),
+        .Err(_) => .None,
+    }
+    if base != "/v1/mission-proposals" && base != "/v1/missions" { return .None }
+    if route.method != "GET" {
+        if base == "/v1/mission-proposals" { return .None }
+        return .Some(iroh_error(405u16, "method_not_allowed"))
+    }
+    mission_inventory_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: base,
+        query,
+        body: "",
+        params: [],
+    })
 }
 
 /// Test and dispatch seam for the collection routes.

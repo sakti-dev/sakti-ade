@@ -1,20 +1,98 @@
 namespace host_blood
 
-priv const ROUTE_WORKSPACE_RECOVERY: u32 = 70u32
+// Declarative `@derive(http.Api)` routes for `/v1/workspace`.
+// Zero manual `route_id` constants or `match id` dispatch.
 
-pub fn workspace_recovery_router() -> Router {
-    Router.new()
-        .any("/recovery", ROUTE_WORKSPACE_RECOVERY)
-        .any("/recovery/resume-all", ROUTE_WORKSPACE_RECOVERY)
+@derive(http.Api)
+pub service WorkspaceRecoveryApi {
+    @http.get(path: "/recovery")
+    fn list() -> WorkspaceRecoveryList fails { http.Answered }
+
+    @http.post(path: "/recovery/resume-all")
+    @http.raw_body(raw)
+    fn resume_all(raw: [u8]) -> WorkspaceRecoveryReceipt fails { http.Answered }
 }
 
-priv fn recovery_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+priv fn workspace_recovery_answered_error(error: WorkspaceRecoveryError) -> http.Answered {
+    match error {
+        .Invalid => iroh_answered_json(400u16, WorkspaceRecoveryMessage {
+            message: "Invalid workspace recovery request.".clone(),
+        }),
+        .Conflict => iroh_answered_json(409u16, WorkspaceRecoveryMessage {
+            message: "This request ID belongs to a different set of attempts.".clone(),
+        }),
+        .Store => iroh_answered_json(503u16, WorkspaceRecoveryMessage {
+            message: "Recovery could not be confirmed. Retry the same request.".clone(),
+        }),
+    }
+}
+
+pub layer WorkspaceRecoveryApi.Live: WorkspaceRecoveryApi needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc,
 } {
-    match id {
-        ROUTE_WORKSPACE_RECOVERY => {
-            .Some(live_workspace_recovery_route(ctx.to_iroh_route(), ctx.body) ?? iroh_error(404, "unknown_request"))
-        },
-        _ => .None,
+    fn list() -> WorkspaceRecoveryList fails { http.Answered } {
+        let path = wr_db_path() ?? fail workspace_recovery_answered_error(.Store)
+        let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? fail workspace_recovery_answered_error(.Store)
+        let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+        let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+        try {
+            provide {
+                sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+                host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
+                host_blood.agents.Profiles.Sqlite(path),
+                host_blood.agents.Preferences.Sqlite(path),
+                host_blood.agents.Selections.Live,
+                host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
+                host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
+                OnboardingRecoveryAuthority.Local,
+                CaptainRecoveryAuthority.Local,
+                LeaderRecoveryAuthority.LocalAt(root.clone()),
+                SubagentRecoveryAuthority.Local,
+                AssessmentRecoveryOwner,
+                host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),
+                WorkspaceRecoveryRoles.Sqlite(path),
+            } {
+                list_workspace_recovery()?
+            }
+        } catch {
+            WorkspaceRecoveryError.Invalid => fail workspace_recovery_answered_error(.Invalid),
+            WorkspaceRecoveryError.Conflict => fail workspace_recovery_answered_error(.Conflict),
+            _ => fail workspace_recovery_answered_error(.Store),
+        }
+    }
+
+    fn resume_all(raw: [u8]) -> WorkspaceRecoveryReceipt fails { http.Answered } {
+        let body = std.text.from_utf8_slice(raw) ?? fail workspace_recovery_answered_error(.Invalid)
+        let .Some(submission) = decode_workspace_recovery_submission(body) else {
+            fail workspace_recovery_answered_error(.Invalid)
+        }
+        let path = wr_db_path() ?? fail workspace_recovery_answered_error(.Store)
+        let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? fail workspace_recovery_answered_error(.Store)
+        let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+        let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+        try {
+            provide {
+                sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
+                host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
+                host_blood.agents.Profiles.Sqlite(path),
+                host_blood.agents.Preferences.Sqlite(path),
+                host_blood.agents.Selections.Live,
+                host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
+                host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
+                OnboardingRecoveryAuthority.Local,
+                CaptainRecoveryAuthority.Local,
+                LeaderRecoveryAuthority.LocalAt(root.clone()),
+                SubagentRecoveryAuthority.Local,
+                AssessmentRecoveryOwner,
+                host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),
+                WorkspaceRecoveryRoles.Sqlite(path),
+            } {
+                resume_workspace_recovery(path, submission)?
+            }
+        } catch {
+            WorkspaceRecoveryError.Invalid => fail workspace_recovery_answered_error(.Invalid),
+            WorkspaceRecoveryError.Conflict => fail workspace_recovery_answered_error(.Conflict),
+            _ => fail workspace_recovery_answered_error(.Store),
+        }
     }
 }

@@ -37,7 +37,6 @@ priv fn merge_repair_request_ctx(ctx: RequestCtx) -> str needs {
         return iroh_error(503, "store_unavailable")
     }
     let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
-    if ctx.raw_method != "POST" { return iroh_error(405, "invalid_request") }
     let input = std.json.decode<MergeRepairEnvelope>(ctx.body) ?? return iroh_error(400, "invalid_request")
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
     let ack = MergeAck { request_id: input.body.request_id.clone() }
@@ -52,13 +51,13 @@ priv fn merge_enabled() -> bool needs { std.sys.Env } {
     delivery_enabled() && (std.sys.Env.var("SAKTI_BLOOD_MERGE") ?? "") == "1"
 }
 
-priv fn inherited_merge_route_ctx(ctx: RequestCtx) -> Option<str> needs {
+priv fn inherited_merge_route_ctx(action: str, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
     if !merge_enabled() && !multi_enabled() { return .None }
     let .Some(mission) = ctx.param("mission_id") else { return .None }
     let path = build_db() ?? return .None
-    if ctx.raw_method == "POST" {
+    if action == "merge_post" {
         let input = std.json.decode<MergeEnvelope>(ctx.body) ?? return .None
         let legacy = host_blood.missions.merge.legacy_merge_owns_approval(path, mission, input.body.request_id) catch {
             error => return .Some(merge_repair_error(error)),
@@ -69,7 +68,7 @@ priv fn inherited_merge_route_ctx(ctx: RequestCtx) -> Option<str> needs {
         }
         return .Some(iroh_reply(if fresh { 202 } else { 200 }, MergeAck { request_id: input.body.request_id.clone() }))
     }
-    if ctx.raw_method != "GET" { return .None }
+    if action != "merge_get" { return .None }
     match try host_blood.missions.merge.read_legacy_merge_snapshot(path, mission) {
         .Ok(.Some(value)) => .Some(iroh_reply(200, value)),
         .Ok(.None) => .None,
@@ -77,17 +76,16 @@ priv fn inherited_merge_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     }
 }
 
-priv fn merge_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn merge_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !merge_enabled() { return iroh_error(503, "store_unavailable") }
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
     let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
-    if ctx.raw_method == "GET" {
+    if action == "merge_get" {
         let receipt = host_blood.missions.merge.current(path, mission) catch {
             error => return merge_wire_error(error),
         }
         return iroh_reply(200, receipt)
     }
-    if ctx.raw_method != "POST" { return iroh_error(405, "method_not_allowed") }
     let input = std.json.decode<MergeEnvelope>(ctx.body) ?? return iroh_error(400, "invalid_request")
     let admitted = host_blood.missions.merge.authorize(path, mission, input.body) catch {
         error => return merge_wire_error(error),

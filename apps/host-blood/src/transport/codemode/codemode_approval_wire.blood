@@ -186,9 +186,6 @@ priv fn codemode_approval_route_ctx(
     std.sys.Env, std.sys.Fs, std.sys.Clock,
 } {
     let approval_id = ctx.param("approval_id") ?? return .None
-    if ctx.raw_method != "POST" {
-        return .Some(iroh_error(405, "method_not_allowed"))
-    }
     let text = ctx.body
     let valid_id = match try std.Uuid.parse(approval_id) {
         .Ok(_) => true,
@@ -245,14 +242,16 @@ priv fn codemode_approval_route(
 ) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_CODEMODE_APPROVAL { return .None }
-            codemode_approval_route_ctx(ctx)
-        },
-        _ => .None,
-    }
+    let approval_id = match_single_param(route.path, "/v1/codemode/approvals/", "") ?? return .None
+    if route.method != "POST" { return .Some(iroh_error(405u16, "method_not_allowed")) }
+    codemode_approval_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: text.clone(),
+        params: [RouteParam { name: "approval_id", value: approval_id }],
+    })
 }
 
 priv fn codemode_approval_dispatch(request: [u8]) -> Option<str> needs {

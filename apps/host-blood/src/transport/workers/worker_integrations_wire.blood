@@ -13,9 +13,6 @@ priv fn worker_integrations_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
     let mission = ctx.param("mission_id") ?? return .None
-    if ctx.raw_method != "GET" {
-        return .Some(iroh_error(405, "invalid_request"))
-    }
     if !host_blood.missions.specify.valid_uuid(mission) {
         return .Some(iroh_error(400, "invalid_request"))
     }
@@ -29,12 +26,14 @@ priv fn worker_integrations_route_ctx(ctx: RequestCtx) -> Option<str> needs {
 priv fn worker_integrations_route(route: IrohRoute) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, "")
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_MISSION_WORKER_INTEGRATIONS { return .None }
-            worker_integrations_route_ctx(ctx)
-        },
-        _ => .None,
-    }
+    let mission_id = match_mission_segment(route.path, "/worker-integrations") ?? return .None
+    if route.method != "GET" { return .Some(iroh_error(405u16, "invalid_request")) }
+    worker_integrations_route_ctx(RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: "",
+        params: [RouteParam { name: "mission_id", value: mission_id }],
+    })
 }

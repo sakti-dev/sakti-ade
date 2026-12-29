@@ -1,108 +1,317 @@
 namespace host_blood
 
-// Root router composition — mirrors Axum's `.nest()` / `.merge()` spine.
-// Every domain owns its own `routes.blood` alongside its wire handlers.
+// Root declarative `@derive(http.Api)` composition for the Blood Host over Iroh.
+// Every domain owns its own `routes.blood` service mounted with `@http.mount`.
+// Zero manual `router.blood`, zero `ROUTE_*` constants, zero `match id`.
 
-priv const ROUTE_CHAT_STREAM_ONBOARDING: u32 = 50u32
-priv const ROUTE_CHAT_STREAM_SPECIFY: u32 = 51u32
-priv const ROUTE_CHAT_STREAM_SNAPSHOT: u32 = 52u32
-priv const ROUTE_CONVERSATION_CONTEXT_WORKERS: u32 = 53u32
-priv const ROUTE_CONVERSATION_CONTEXT_OP: u32 = 54u32
-priv const ROUTE_CONVERSATION_CONTEXT_RAW: u32 = 55u32
+@derive(http.Api)
+pub service ChatStreamApi {
+    @http.get(path: "/onboarding/{id}")
+    @http.request(req)
+    fn onboarding(id: str, req: http.Request) -> http.Response
 
-priv fn conversation_context_router() -> Router {
-    Router.new()
-        .any("/workers/{id}", ROUTE_CONVERSATION_CONTEXT_WORKERS)
-        .any("/{id}/raw", ROUTE_CONVERSATION_CONTEXT_RAW)
-        .any("/{id}", ROUTE_CONVERSATION_CONTEXT_OP)
+    @http.get(path: "/specify/{id}")
+    @http.request(req)
+    fn specify(id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/{scope}/{id}")
+    @http.request(req)
+    fn snapshot(scope: str, id: str, req: http.Request) -> http.Response
 }
 
-priv fn chat_stream_router() -> Router {
-    Router.new()
-        .any("/onboarding/{id}", ROUTE_CHAT_STREAM_ONBOARDING)
-        .any("/specify/{id}", ROUTE_CHAT_STREAM_SPECIFY)
-        .any("/{scope}/{id}", ROUTE_CHAT_STREAM_SNAPSHOT)
-}
-
-/// Complete declarative route table for the Blood Host over Iroh.
-pub fn iroh_host_router() -> Router {
-    Router.new()
-        .nest("/v1/projects", projects_router())
-        .nest("/v1/skills", skills_router())
-        .merge(agents_router())
-        .nest("/v1/plan", plan_router())
-        .any("/v1/explorations/{exploration_id}", ROUTE_EXPLORATION)
-        .nest("/v1/mission-proposals", proposals_router())
-        .nest("/v1/chat-stream", chat_stream_router())
-        .nest("/v1/conversation-context", conversation_context_router())
-        .nest("/v1/codemode", codemode_router())
-        .nest("/v1/workspace", workspace_recovery_router())
-        .nest("/v1/missions", missions_router())
-}
-
-priv fn dispatch_core_iroh_id(id: u32, ctx: RequestCtx) -> str needs {
+pub layer ChatStreamApi.Live: ChatStreamApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    match id {
-        ROUTE_CHAT_STREAM_ONBOARDING => return activity_request_ctx(ctx),
-        ROUTE_CHAT_STREAM_SPECIFY => return specify_request_ctx(ctx),
-        ROUTE_CHAT_STREAM_SNAPSHOT => {
-            return chat_stream_snapshot_route(ctx.raw_method, ctx.raw_path) ?? iroh_error(404, "unknown_request")
-        },
-        ROUTE_CONVERSATION_CONTEXT_WORKERS | ROUTE_CONVERSATION_CONTEXT_OP | ROUTE_CONVERSATION_CONTEXT_RAW => {
-            return conversation_context_route_ctx(id, ctx) ?? iroh_error(404, "unknown_request")
-        },
-        _ => (),
+    fn onboarding(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(activity_request_ctx(ctx))
     }
-    projects_dispatch_core_id(id, ctx.clone())
-        ?? skills_dispatch_core_id(id, ctx.clone())
-        ?? agents_dispatch_core_id(id, ctx.clone())
-        ?? plan_dispatch_core_id(id, ctx.clone())
-        ?? recovery_dispatch_core_id(id, ctx.clone())
-        ?? missions_dispatch_core_id(id, ctx)
-        ?? iroh_error(404, "unknown_request")
+
+    fn specify(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(specify_request_ctx(ctx))
+    }
+
+    fn snapshot(_scope: str, _id: str, req: http.Request) -> http.Response {
+        let reply = chat_stream_snapshot_route(http_method_name(req.method()), http_raw_path(req))
+            ?? iroh_error(404u16, "unknown_request")
+        iroh_http_response(reply)
+    }
 }
 
-priv fn dispatch_iroh_id(id: u32, ctx: RequestCtx) -> str needs {
+@derive(http.Api)
+pub service HostApi {
+    @http.mount(path: "/v1/projects")
+    fn projects(mut r: http.At<ProjectsApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/skills")
+    fn skills(mut r: http.At<SkillsApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/agents")
+    fn agents(mut r: http.At<AgentsApi.Http.Routes>) -> http.Response
+
+    @http.get(path: "/v1/agent-role-capabilities")
+    @http.request(req)
+    fn agent_role_capabilities(req: http.Request) -> http.Response
+
+    @http.get(path: "/v1/agent-profiles")
+    @http.request(req)
+    fn agent_profiles_list(req: http.Request) -> http.Response
+
+    @http.post(path: "/v1/agent-profiles")
+    @http.request(req)
+    fn agent_profiles_create(req: http.Request) -> http.Response
+
+    @http.get(path: "/v1/agent-preferences")
+    @http.request(req)
+    fn agent_preferences_get(req: http.Request) -> http.Response
+
+    @http.put(path: "/v1/agent-preferences")
+    @http.request(req)
+    fn agent_preferences_put(req: http.Request) -> http.Response
+
+    @http.post(path: "/v1/agent-preferences/selections")
+    @http.request(req)
+    fn agent_preferences_record(req: http.Request) -> http.Response
+
+    @http.get(path: "/v1/worker-runtime-capabilities")
+    @http.request(req)
+    fn worker_capabilities(req: http.Request) -> http.Response
+
+    @http.get(path: "/v1/worker-runtime-capabilities/pi/models")
+    @http.request(req)
+    fn worker_pi_models(req: http.Request) -> http.Response
+
+    @http.mount(path: "/v1/plan")
+    fn plan(mut r: http.At<PlanApi.Http.Routes>) -> http.Response
+
+    @http.get(path: "/v1/explorations/{exploration_id}")
+    @http.request(req)
+    fn exploration_get(exploration_id: str, req: http.Request) -> http.Response
+
+    @http.mount(path: "/v1/mission-proposals")
+    fn proposals(mut r: http.At<ProposalsApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/chat-stream")
+    fn chat_stream(mut r: http.At<ChatStreamApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/conversation-context")
+    fn conversation_context(mut r: http.At<ConversationContextApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/codemode")
+    fn codemode(mut r: http.At<CodemodeApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/workspace")
+    fn workspace(mut r: http.At<WorkspaceRecoveryApi.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v1/missions")
+    fn missions(mut r: http.At<MissionsApi.Http.Routes>) -> http.Response
+}
+
+priv fn dispatch_agent_config(req: http.Request) -> http.Response needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
-    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
 } {
-    projects_dispatch_id(id, ctx.clone())
-        ?? skills_dispatch_id(id, ctx.clone())
-        ?? codemode_dispatch_id(id, ctx.clone())
-        ?? missions_dispatch_id(id, ctx.clone())
-        ?? dispatch_core_iroh_id(id, ctx)
+    iroh_http_response(agent_config_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
 }
 
-/// Dispatch one raw Iroh request through the full router (used by `sakti_iroh_request`).
+priv fn dispatch_worker_capabilities(req: http.Request) -> http.Response needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    iroh_http_response(worker_capabilities_route(iroh_route_from_http(req)) ?? iroh_error(404u16, "unknown_request"))
+}
+
+pub layer HostApi.Live: HostApi needs {
+    ProjectsApi,
+    SkillsApi,
+    AgentsApi,
+    PlanApi,
+    ProposalsApi,
+    ChatStreamApi,
+    ConversationContextApi,
+    CodemodeApi,
+    WorkspaceRecoveryApi,
+    MissionsApi,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    fn projects(mut r: http.At<ProjectsApi.Http.Routes>) -> http.Response {
+        ProjectsApi.Http.handle(mut r)
+    }
+
+    fn skills(mut r: http.At<SkillsApi.Http.Routes>) -> http.Response {
+        SkillsApi.Http.handle(mut r)
+    }
+
+    fn agents(mut r: http.At<AgentsApi.Http.Routes>) -> http.Response {
+        AgentsApi.Http.handle(mut r)
+    }
+
+    fn agent_role_capabilities(req: http.Request) -> http.Response { dispatch_agent_config(req) }
+    fn agent_profiles_list(req: http.Request) -> http.Response { dispatch_agent_config(req) }
+    fn agent_profiles_create(req: http.Request) -> http.Response { dispatch_agent_config(req) }
+    fn agent_preferences_get(req: http.Request) -> http.Response { dispatch_agent_config(req) }
+    fn agent_preferences_put(req: http.Request) -> http.Response { dispatch_agent_config(req) }
+    fn agent_preferences_record(req: http.Request) -> http.Response { dispatch_agent_config(req) }
+
+    fn worker_capabilities(req: http.Request) -> http.Response { dispatch_worker_capabilities(req) }
+    fn worker_pi_models(req: http.Request) -> http.Response { dispatch_worker_capabilities(req) }
+
+    fn plan(mut r: http.At<PlanApi.Http.Routes>) -> http.Response {
+        PlanApi.Http.handle(mut r)
+    }
+
+    fn exploration_get(exploration_id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "exploration_id", value: exploration_id.clone() }])
+        iroh_http_response(plan_exploration_route_ctx(ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn proposals(mut r: http.At<ProposalsApi.Http.Routes>) -> http.Response {
+        ProposalsApi.Http.handle(mut r)
+    }
+
+    fn chat_stream(mut r: http.At<ChatStreamApi.Http.Routes>) -> http.Response {
+        ChatStreamApi.Http.handle(mut r)
+    }
+
+    fn conversation_context(mut r: http.At<ConversationContextApi.Http.Routes>) -> http.Response {
+        ConversationContextApi.Http.handle(mut r)
+    }
+
+    fn codemode(mut r: http.At<CodemodeApi.Http.Routes>) -> http.Response {
+        CodemodeApi.Http.handle(mut r)
+    }
+
+    fn workspace(mut r: http.At<WorkspaceRecoveryApi.Http.Routes>) -> http.Response {
+        WorkspaceRecoveryApi.Http.handle(mut r)
+    }
+
+    fn missions(mut r: http.At<MissionsApi.Http.Routes>) -> http.Response {
+        MissionsApi.Http.handle(mut r)
+    }
+}
+
+priv fn dispatch_iroh_request_with_router(router: http.Router, request: [u8]) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, http.App,
+} {
+    if request == b"health" { return std.json.encode(Health {}) }
+    if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
+    let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
+    let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
+    let body_json = if route.method == "GET" || route.method == "HEAD" {
+        ""
+    } else {
+        iroh_envelope_raw_body_opt(text)
+    }
+    dispatch_with_router(router, route.method, route.path, body_json, .None)
+}
+
+/// Dispatch one raw Iroh request through `HostApi` (compiles once per call;
+/// used by unit tests and fallback paths).
 priv fn iroh_full_dispatch(request: [u8]) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
 } {
     if request == b"health" { return std.json.encode(Health {}) }
     if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
-    let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
-    let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => dispatch_iroh_id(id, ctx),
-        .MethodNotAllowed { .. } => iroh_error(405, "method_not_allowed"),
-        .NotFound => iroh_error(404, "unknown_request"),
+    provide {
+        ProjectsApi.Live,
+        SkillsApi.Live,
+        AgentsApi.Live,
+        PlanApi.Live,
+        ProposalsApi.Live,
+        ChatStreamApi.Live,
+        ConversationContextApi.Live,
+        CodemodeApi.Live,
+        WorkspaceRecoveryApi.Live,
+        MissionsApi.Live,
+        HostApi.Live,
+        HostApi.Http.App,
+    } {
+        let router = try {
+            http.compile_app()?
+        } catch {
+            err => return iroh_reply(500u16, std.text.show(err)),
+        }
+        dispatch_iroh_request_with_router(router, request)
     }
 }
 
-/// Dispatch core routes without process-global script/catalog bridges (used by unit tests).
+/// Persistent Blood router loop: compiles `HostApi` once (~1.66 ms) and serves
+/// every incoming `sakti_iroh_request` over the cached `http.Router` (~4 µs).
+@export("sakti_iroh_serve_loop")
+pub fn iroh_serve_loop() {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess,
+        std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc,
+        host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, RouterQueue,
+        ProjectsApi.Live,
+        SkillsApi.Live,
+        AgentsApi.Live,
+        PlanApi.Live,
+        ProposalsApi.Live,
+        ChatStreamApi.Live,
+        ConversationContextApi.Live,
+        CodemodeApi.Live,
+        WorkspaceRecoveryApi.Live,
+        MissionsApi.Live,
+        HostApi.Live,
+        HostApi.Http.App,
+    } {
+        let router = try {
+            http.compile_app()?
+        } catch {
+            _ => return,
+        }
+        let req_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+        loop {
+            let needed_raw = RouterQueue.next_len()
+            if needed_raw < 0i32 { break }
+            let needed = needed_raw.to_u64()
+            if needed == 0u64 {
+                RouterQueue.finish(b"")
+                continue
+            }
+            if needed > req_buf.len() {
+                req_buf = Vec.filled(needed, 0u8)
+            }
+            let copied = RouterQueue.copy_req(mut req_buf.items.slice_mut(0u64, needed)).to_u64()
+            if copied != needed {
+                RouterQueue.finish(b"")
+                continue
+            }
+            let reply = dispatch_iroh_request_with_router(router, req_buf.view_of()[0..copied])
+            RouterQueue.finish(std.bytes.of_str(reply))
+        }
+    }
+}
+
+/// Compile `HostApi` routes to verify there are zero conflicts or ambiguities.
+pub fn validate_host_api() -> http.Router needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
+} fails { http.RouteConflict } {
+    provide {
+        ProjectsApi.Live,
+        SkillsApi.Live,
+        AgentsApi.Live,
+        PlanApi.Live,
+        ProposalsApi.Live,
+        ChatStreamApi.Live,
+        ConversationContextApi.Live,
+        CodemodeApi.Live,
+        WorkspaceRecoveryApi.Live,
+        MissionsApi.Live,
+        HostApi.Live,
+        HostApi.Http.App,
+    } {
+        http.compile_app()?
+    }
+}
+
+/// Dispatch one Iroh request through `HostApi` (used by unit tests).
 priv fn iroh_dispatch(request: [u8]) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
 } {
-    if request == b"health" { return std.json.encode(Health {}) }
-    if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
-    let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
-    let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => dispatch_core_iroh_id(id, ctx),
-        .MethodNotAllowed { .. } => iroh_error(405, "method_not_allowed"),
-        .NotFound => iroh_error(404, "unknown_request"),
-    }
+    iroh_full_dispatch(request)
 }

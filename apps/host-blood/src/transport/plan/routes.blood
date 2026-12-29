@@ -1,32 +1,56 @@
 namespace host_blood
 
-priv const ROUTE_PLAN_ROOT: u32 = 30u32
-priv const ROUTE_PLAN_TURNS: u32 = 31u32
-priv const ROUTE_PLAN_TURN_CANCEL: u32 = 32u32
-priv const ROUTE_PLAN_PERMISSION_MODE: u32 = 33u32
-priv const ROUTE_EXPLORATION: u32 = 34u32
+// Declarative `@derive(http.Api)` routes for `/v1/plan` and
+// `/v1/explorations/{exploration_id}`.
 
-pub fn plan_router() -> Router {
-    Router.new()
-        .any("/", ROUTE_PLAN_ROOT)
-        .any("/turns", ROUTE_PLAN_TURNS)
-        .any("/turns/{turn_id}/cancel", ROUTE_PLAN_TURN_CANCEL)
-        .any("/permission-mode", ROUTE_PLAN_PERMISSION_MODE)
+@derive(http.Api)
+pub service PlanApi {
+    @http.get(path: "/")
+    @http.request(req)
+    fn get_plan(req: http.Request) -> http.Response
+
+    @http.post(path: "/turns")
+    @http.request(req)
+    fn create_turn(req: http.Request) -> http.Response
+
+    @http.post(path: "/turns/{turn_id}/cancel")
+    @http.request(req)
+    fn cancel_turn(turn_id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/permission-mode")
+    @http.request(req)
+    fn get_permission_mode(req: http.Request) -> http.Response
+
+    @http.put(path: "/permission-mode")
+    @http.request(req)
+    fn put_permission_mode(req: http.Request) -> http.Response
 }
 
-priv fn plan_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+pub layer PlanApi.Live: PlanApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    let route = ctx.to_iroh_route()
-    let text = ctx.body
-    match id {
-        ROUTE_PLAN_ROOT | ROUTE_PLAN_TURNS => .Some(plan_request(route, text)),
-        ROUTE_PLAN_TURN_CANCEL | ROUTE_EXPLORATION => {
-            .Some(plan_exploration_route_ctx(ctx) ?? iroh_error(404, "unknown_request"))
-        },
-        ROUTE_PLAN_PERMISSION_MODE => {
-            .Some(plan_permission_route(route, text) ?? iroh_error(404, "unknown_request"))
-        },
-        _ => .None,
+    fn get_plan(req: http.Request) -> http.Response {
+        iroh_http_response(plan_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
+    }
+
+    fn create_turn(req: http.Request) -> http.Response {
+        iroh_http_response(plan_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
+    }
+
+    fn cancel_turn(turn_id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "turn_id", value: turn_id.clone() }])
+        iroh_http_response(plan_exploration_route_ctx(ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn get_permission_mode(req: http.Request) -> http.Response {
+        let reply = plan_permission_route(iroh_route_from_http(req), iroh_envelope_from_http(req))
+            ?? iroh_error(404u16, "unknown_request")
+        iroh_http_response(reply)
+    }
+
+    fn put_permission_mode(req: http.Request) -> http.Response {
+        let reply = plan_permission_route(iroh_route_from_http(req), iroh_envelope_from_http(req))
+            ?? iroh_error(404u16, "unknown_request")
+        iroh_http_response(reply)
     }
 }

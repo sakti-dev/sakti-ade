@@ -1,20 +1,63 @@
 namespace host_blood
 
-priv const ROUTE_CODEMODE_APPROVAL: u32 = 60u32
-priv const ROUTE_CODEMODE_ARTIFACT: u32 = 61u32
+// Declarative `@derive(http.Api)` routes for `/v1/codemode` and
+// `/v1/conversation-context`.
 
-pub fn codemode_router() -> Router {
-    Router.new()
-        .any("/approvals/{approval_id}", ROUTE_CODEMODE_APPROVAL)
-        .any("/artifacts/{artifact_id}", ROUTE_CODEMODE_ARTIFACT)
+@derive(http.Api)
+pub service CodemodeApi {
+    @http.post(path: "/approvals/{approval_id}")
+    @http.request(req)
+    fn decide_approval(approval_id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/artifacts/{artifact_id}")
+    @http.request(req)
+    fn read_artifact(artifact_id: str, req: http.Request) -> http.Response
 }
 
-priv fn codemode_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+pub layer CodemodeApi.Live: CodemodeApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
 } {
-    match id {
-        ROUTE_CODEMODE_APPROVAL => .Some(codemode_approval_route_ctx(ctx) ?? iroh_error(404, "unknown_request")),
-        ROUTE_CODEMODE_ARTIFACT => .Some(codemode_artifacts_route_ctx(ctx) ?? iroh_error(404, "unknown_request")),
-        _ => .None,
+    fn decide_approval(approval_id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "approval_id", value: approval_id.clone() }])
+        iroh_http_response(codemode_approval_route_ctx(ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn read_artifact(artifact_id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "artifact_id", value: artifact_id.clone() }])
+        iroh_http_response(codemode_artifacts_route_ctx(ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+}
+
+@derive(http.Api)
+pub service ConversationContextApi {
+    @http.get(path: "/workers/{id}")
+    @http.request(req)
+    fn workers(id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/{id}/raw")
+    @http.request(req)
+    fn raw(id: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/{id}")
+    @http.request(req)
+    fn operation(id: str, req: http.Request) -> http.Response
+}
+
+pub layer ConversationContextApi.Live: ConversationContextApi needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    fn workers(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(ctx_handle_ctx("workers", ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn raw(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(ctx_handle_ctx("raw", ctx) ?? iroh_error(404u16, "unknown_request"))
+    }
+
+    fn operation(id: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])
+        iroh_http_response(ctx_handle_ctx("operation", ctx) ?? iroh_error(404u16, "unknown_request"))
     }
 }

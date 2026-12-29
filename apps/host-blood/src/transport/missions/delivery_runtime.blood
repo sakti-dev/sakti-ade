@@ -41,7 +41,6 @@ priv fn delivery_work_slice_request_ctx(path: str, ctx: RequestCtx) -> str needs
     host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices, std.sys.Fs, std.sys.Clock
 } {
     let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
-    if ctx.raw_method != "GET" { return iroh_error(405, "method_not_allowed") }
     let saved = host_blood.missions.build.Builds.current(mission) catch {
         error => return build_wire_error(error),
     }
@@ -54,13 +53,12 @@ priv fn delivery_work_slice_request_ctx(path: str, ctx: RequestCtx) -> str needs
     work_slice_snapshot_wire(build.build_id, integrated)
 }
 
-priv fn delivery_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn delivery_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
-    if ctx.raw_method != "GET" { return iroh_error(405, "method_not_allowed") }
     let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
-    let is_verify = ctx.path.ends_with("/verify")
-    if !is_verify && !ctx.path.ends_with("/diff") {
+    let is_verify = action == "verify_get"
+    if !is_verify && action != "member_diff" {
         return iroh_error(404, "unknown_request")
     }
     let loaded = host_blood.missions.integration.read_snapshot(path, mission) ?? return iroh_error(503, "store_unavailable")
@@ -91,7 +89,6 @@ priv struct VerifyRetryAck {
 
 priv fn retry_verify_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
-    if ctx.raw_method != "POST" { return iroh_error(405, "method_not_allowed") }
     let mission = ctx.param("mission_id") ?? return iroh_error(400, "invalid_request")
     if !host_blood.missions.specify.valid_uuid(mission) {
         return iroh_error(400, "invalid_request")

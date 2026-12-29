@@ -1,26 +1,36 @@
 namespace host_blood
 
-priv const ROUTE_AGENTS: u32 = 20u32
-priv const ROUTE_WORKER_CAPABILITIES: u32 = 21u32
+// Declarative `@derive(http.Api)` routes for `/v1/agents`.
+// The sibling top-level agent/worker-capability routes (`/v1/agent-*`,
+// `/v1/worker-runtime-capabilities*`) are registered directly on `HostApi`.
 
-pub fn agents_router() -> Router {
-    Router.new()
-        .any("/v1/agents", ROUTE_AGENTS)
-        .any("/v1/agent-role-capabilities", ROUTE_AGENTS)
-        .any("/v1/agent-profiles", ROUTE_AGENTS)
-        .any("/v1/agent-preferences", ROUTE_AGENTS)
-        .any("/v1/agent-preferences/selections", ROUTE_AGENTS)
-        .any("/v1/worker-runtime-capabilities", ROUTE_WORKER_CAPABILITIES)
-        .any("/v1/worker-runtime-capabilities/pi/models", ROUTE_WORKER_CAPABILITIES)
+@derive(http.Api)
+pub service AgentsApi {
+    @http.get(path: "/")
+    @http.request(req)
+    fn list(req: http.Request) -> http.Response
+
+    @http.get(path: "/{agent_id}/model-preferences")
+    @http.request(req)
+    fn model_prefs_get(agent_id: str, req: http.Request) -> http.Response
+
+    @http.put(path: "/{agent_id}/model-preferences")
+    @http.request(req)
+    fn model_prefs_put(agent_id: str, req: http.Request) -> http.Response
 }
 
-priv fn agents_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+pub layer AgentsApi.Live: AgentsApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    let route = ctx.to_iroh_route()
-    match id {
-        ROUTE_AGENTS => .Some(agent_config_request(route, ctx.body)),
-        ROUTE_WORKER_CAPABILITIES => .Some(worker_capabilities_route(route) ?? iroh_error(404, "unknown_request")),
-        _ => .None,
+    fn list(req: http.Request) -> http.Response {
+        iroh_http_response(agent_config_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
+    }
+
+    fn model_prefs_get(_agent_id: str, req: http.Request) -> http.Response {
+        iroh_http_response(agent_config_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
+    }
+
+    fn model_prefs_put(_agent_id: str, req: http.Request) -> http.Response {
+        iroh_http_response(agent_config_request(iroh_route_from_http(req), iroh_envelope_from_http(req)))
     }
 }

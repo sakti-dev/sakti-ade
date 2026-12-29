@@ -411,7 +411,8 @@ priv fn bw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.s
 }
 
 priv fn bw_dispatch(text: str) -> str needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
 } {
     let bytes = std.bytes.of_str(text)
     iroh_dispatch(bytes.view_of())
@@ -436,7 +437,7 @@ priv fn bw_enable(path: str) needs { std.sys.Env.TestControl } {
 }
 
 test "build routes are registered only behind the opt-in gate" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge } {
         let dir = std.test.TempDir.with_prefix("build-wire-gate")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -459,7 +460,7 @@ test "build routes are registered only behind the opt-in gate" {
 }
 
 test "build dispatch serves the authorization, the unscheduled slice, and the approval replay" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge } {
         let dir = std.test.TempDir.with_prefix("build-wire-dispatch")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -608,7 +609,7 @@ test "worker subscription resyncs a future cursor and a gap at the head" {
 }
 
 test "work slice read after the attempt reports the journal head and terminal state" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge } {
         let dir = std.test.TempDir.with_prefix("build-wire-slice-head")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

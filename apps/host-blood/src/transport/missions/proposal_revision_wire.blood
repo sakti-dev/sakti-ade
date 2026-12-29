@@ -95,21 +95,18 @@ priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
     }
 }
 
-priv fn proposal_revision_route_ctx(ctx: RequestCtx) -> Option<str> needs {
+priv fn proposal_revision_route_ctx(action: str, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    if ctx.path == "/v1/mission-proposals" {
-        if ctx.raw_method != "POST" {
-            return .None
-        }
+    if action == "create" {
         let _decoded = std.json.decode<ProposalCreateEnvelope>(ctx.body) ?? return .None
         return .Some(proposal_revision_request_ctx(ctx))
     }
     let proposal_id = ctx.param("proposal_id") ?? return .None
-    if ctx.raw_method == "PUT" {
+    if action == "put" {
         return .Some(proposal_revision_request_ctx(ctx))
     }
-    if ctx.raw_method == "GET" {
+    if action == "get" {
         if !host_blood.missions.specify.valid_uuid(proposal_id.clone()) {
             return .None
         }
@@ -122,12 +119,14 @@ priv fn proposal_revision_route_ctx(ctx: RequestCtx) -> Option<str> needs {
 priv fn proposal_revision_route(route: IrohRoute, text: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    let (matched, ctx) = iroh_host_router().dispatch(route.method, route.path, text)
-    match matched {
-        .Matched { id, .. } => {
-            if id != ROUTE_PROPOSALS_ROOT && id != ROUTE_PROPOSAL_ITEM { return .None }
-            proposal_revision_route_ctx(ctx)
-        },
-        _ => .None,
-    }
+    let .Some((action, params)) = proposal_match_action(route.clone()) else { return .None }
+    if action != "create" && action != "get" && action != "put" { return .None }
+    proposal_revision_route_ctx(action, RequestCtx {
+        raw_method: route.method.clone(),
+        raw_path: route.path.clone(),
+        path: route.path.clone(),
+        query: .None,
+        body: text.clone(),
+        params,
+    })
 }

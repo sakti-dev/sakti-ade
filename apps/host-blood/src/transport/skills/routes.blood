@@ -1,56 +1,108 @@
 namespace host_blood
 
-priv const ROUTE_SKILL_CATALOG: u32 = 10u32
-priv const ROUTE_SKILL_SOURCE_INSTALL: u32 = 11u32
-priv const ROUTE_SKILL_MANAGED_ROOT: u32 = 12u32
-priv const ROUTE_SKILL_MANAGED_SUB: u32 = 13u32
-priv const ROUTE_SKILL_LOCAL: u32 = 14u32
+// Declarative `@derive(http.Api)` routes for `/v1/skills`.
 
-pub fn skills_router() -> Router {
-    Router.new()
-        .any("/catalog", ROUTE_SKILL_CATALOG)
-        .any("/catalog/sources", ROUTE_SKILL_CATALOG)
-        .any("/catalog/sources/{owner}/{repo}", ROUTE_SKILL_CATALOG)
-        .any("/managed/install", ROUTE_SKILL_SOURCE_INSTALL)
-        .any("/managed", ROUTE_SKILL_MANAGED_ROOT)
-        .any("/managed/*rest", ROUTE_SKILL_MANAGED_SUB)
-        .any("/local", ROUTE_SKILL_LOCAL)
-        .any("/local/*rest", ROUTE_SKILL_LOCAL)
+@derive(http.Api)
+pub service SkillsApi {
+    @http.get(path: "/catalog")
+    @http.request(req)
+    fn catalog_list(req: http.Request) -> http.Response
+
+    @http.get(path: "/catalog/sources")
+    @http.request(req)
+    fn catalog_sources(req: http.Request) -> http.Response
+
+    @http.get(path: "/catalog/sources/{owner}/{repo}")
+    @http.request(req)
+    fn catalog_detail(owner: str, repo: str, req: http.Request) -> http.Response
+
+    @http.post(path: "/managed/install")
+    @http.request(req)
+    fn managed_install(req: http.Request) -> http.Response
+
+    @http.get(path: "/managed")
+    @http.request(req)
+    fn managed_list(req: http.Request) -> http.Response
+
+    @http.post(path: "/managed")
+    @http.request(req)
+    fn managed_post(req: http.Request) -> http.Response
+
+    @http.put(path: "/managed/{rest}")
+    @http.request(req)
+    fn managed_enable(rest: str, req: http.Request) -> http.Response
+
+    @http.get(path: "/local")
+    @http.request(req)
+    fn local_list(req: http.Request) -> http.Response
+
+    @http.put(path: "/local/{rest}")
+    @http.request(req)
+    fn local_enable(rest: str, req: http.Request) -> http.Response
 }
 
-priv fn dispatch_skill_registry_ctx(ctx: RequestCtx) -> str needs {
+priv fn dispatch_skill_registry_ctx(action: str, ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.skills.Registry.Sqlite(path) } {
-        skill_registry_wire_ctx(ctx) ?? iroh_error(404, "unknown_request")
+        skill_registry_wire_ctx(action, ctx) ?? iroh_error(404, "unknown_request")
     }
 }
 
-priv fn skills_dispatch_core_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-} {
-    match id {
-        ROUTE_SKILL_SOURCE_INSTALL | ROUTE_SKILL_LOCAL => .Some(skill_source_request_ctx(ctx)),
-        ROUTE_SKILL_MANAGED_ROOT => {
-            if ctx.raw_method == "POST" && skill_collection_install_body(ctx.body) {
-                .Some(skill_source_request_ctx(ctx))
-            } else {
-                .Some(dispatch_skill_registry_ctx(ctx))
-            }
-        },
-        ROUTE_SKILL_MANAGED_SUB => .Some(dispatch_skill_registry_ctx(ctx)),
-        _ => .None,
-    }
-}
-
-priv fn skills_dispatch_id(id: u32, ctx: RequestCtx) -> Option<str> needs {
+priv fn dispatch_skill_catalog(req: http.Request) -> http.Response needs {
     CatalogCacheBridge, std.sys.Process, std.sys.Clock,
 } {
-    match id {
-        ROUTE_SKILL_CATALOG => {
-            .Some(catalog_dispatch(std.bytes.of_str(ctx.body)) ?? iroh_error(404, "unknown_request"))
-        },
-        _ => .None,
+    let text = iroh_envelope_from_http(req)
+    iroh_http_response(catalog_dispatch(std.bytes.of_str(text)) ?? iroh_error(404u16, "unknown_request"))
+}
+
+pub layer SkillsApi.Live: SkillsApi needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    CatalogCacheBridge,
+} {
+    fn catalog_list(req: http.Request) -> http.Response {
+        dispatch_skill_catalog(req)
+    }
+
+    fn catalog_sources(req: http.Request) -> http.Response {
+        dispatch_skill_catalog(req)
+    }
+
+    fn catalog_detail(_owner: str, _repo: str, req: http.Request) -> http.Response {
+        dispatch_skill_catalog(req)
+    }
+
+    fn managed_install(req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [])
+        iroh_http_response(skill_source_request_ctx("managed_install", ctx))
+    }
+
+    fn managed_list(req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [])
+        iroh_http_response(dispatch_skill_registry_ctx("managed_list", ctx))
+    }
+
+    fn managed_post(req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [])
+        if skill_collection_install_body(ctx.body) {
+            return iroh_http_response(skill_source_request_ctx("managed_post", ctx))
+        }
+        iroh_http_response(dispatch_skill_registry_ctx("managed_post", ctx))
+    }
+
+    fn managed_enable(rest: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "rest", value: rest.clone() }])
+        iroh_http_response(dispatch_skill_registry_ctx("managed_enable", ctx))
+    }
+
+    fn local_list(req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [])
+        iroh_http_response(skill_source_request_ctx("local_list", ctx))
+    }
+
+    fn local_enable(rest: str, req: http.Request) -> http.Response {
+        let ctx = iroh_req_ctx(req, [RouteParam { name: "rest", value: rest.clone() }])
+        iroh_http_response(skill_source_request_ctx("local_enable", ctx))
     }
 }

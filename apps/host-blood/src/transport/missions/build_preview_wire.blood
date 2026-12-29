@@ -36,16 +36,12 @@ priv fn build_preview_data_dir(db_path: str) -> str needs { std.sys.Env } {
 /// Unowned paths answer `None` so the integration dispatch keeps its existing
 /// route order. Owned paths are read-only: no Build authorization or Git ref,
 /// index, or working-tree change follows.
-priv fn build_preview_route_ctx(ctx: RequestCtx) -> Option<str> needs {
+priv fn build_preview_route_for_action(action: str, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
     let mission_id = ctx.param("mission_id") ?? return .None
-    let preview = ctx.path.ends_with("/build-preview")
-    let changes = ctx.path.ends_with("/specification/changes")
-    if !preview && !changes { return .None }
-    if ctx.raw_method != "GET" {
-        return .Some(iroh_error(405, "method_not_allowed"))
-    }
+    let preview = action == "build_preview"
+    if !preview && action != "spec_changes" { return .None }
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         return .Some(iroh_error(400, "invalid_request"))
     }

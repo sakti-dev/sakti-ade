@@ -1,0 +1,378 @@
+namespace host_blood
+
+// Bridge between Sakti's Iroh request/reply JSON envelope and Blood's `pkg/http`
+// (`@derive(http.Api)` / `http.App`). Keeps zero sockets in Blood Host: every
+// request runs in-memory through `http.compile_app()` / `http.dispatch()` (or
+// `http.call()` for small single-domain unit tests).
+
+pub struct RouteParam {
+    pub name: str,
+    pub value: str,
+}
+
+/// Extracted request context handed to existing transport handlers.
+/// Populated directly from `http.Request` by `@derive(http.Api)` adapters.
+pub struct RequestCtx {
+    pub raw_method: str,
+    pub raw_path: str,
+    pub path: str,
+    pub query: Option<str>,
+    pub body: str,
+    pub params: Vec<RouteParam>,
+}
+
+pub fn RequestCtx.param(ctx: RequestCtx, name: str) -> Option<str> {
+    for i in 0..ctx.params.len() {
+        let .Some(entry) = ctx.params.get_cloned(i) else { continue }
+        if entry.name == name {
+            return .Some(entry.value)
+        }
+    }
+    .None
+}
+
+pub fn RequestCtx.to_iroh_route(ctx: RequestCtx) -> IrohRoute {
+    IrohRoute {
+        method: ctx.raw_method.clone(),
+        path: ctx.raw_path.clone(),
+    }
+}
+
+priv fn parse_http_method(raw: str) -> Option<http.Method> {
+    match raw {
+        "GET" => .Some(.Get),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch),
+        "DELETE" => .Some(.Delete),
+        "HEAD" => .Some(.Head),
+        "OPTIONS" => .Some(.Options),
+        _ => .None,
+    }
+}
+
+priv fn http_method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn http_path_str(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.path()) ?? ""
+}
+
+priv fn http_query_opt(req: http.Request) -> Option<str> {
+    let q = req.query()
+    if q.is_empty() { return .None }
+    match try std.text.from_utf8_slice(q) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn http_raw_path(req: http.Request) -> str {
+    let path = http_path_str(req)
+    match http_query_opt(req) {
+        .Some(q) => "${path}?${q}",
+        .None => path,
+    }
+}
+
+priv fn http_body_str(req: http.Request) -> str {
+    let b = req.body_bytes()
+    if b.is_empty() { return "" }
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+priv fn iroh_route_from_http(req: http.Request) -> IrohRoute {
+    IrohRoute {
+        method: http_method_name(req.method()),
+        path: http_raw_path(req),
+    }
+}
+
+priv fn iroh_envelope_from_http(req: http.Request) -> str {
+    let method = http_method_name(req.method())
+    let raw_path = http_raw_path(req)
+    let body = http_body_str(req)
+    if body.is_empty() {
+        return "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(raw_path)}}"
+    }
+    "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(raw_path)},\"body\":$body}"
+}
+
+priv fn iroh_req_ctx(req: http.Request, params: Vec<RouteParam>) -> RequestCtx {
+    let owned: Vec<RouteParam> = []
+    for i in 0..params.len() {
+        let .Some(entry) = params.get_view(i) else { continue }
+        owned.push(RouteParam { name: entry.name.clone(), value: entry.value.clone() })
+    }
+    RequestCtx {
+        raw_method: http_method_name(req.method()),
+        raw_path: http_raw_path(req),
+        path: http_path_str(req),
+        query: http_query_opt(req),
+        body: iroh_envelope_from_http(req),
+        params: owned,
+    }
+}
+
+priv fn iroh_answered_json<T: std.Json>(status: u16, body: T) -> http.Answered {
+    http.Answered { answer: http.Response.json(status, body) }
+}
+
+priv fn iroh_answered_error(status: u16, code: str) -> http.Answered {
+    iroh_answered_json(status, IrohError { code: code.clone() })
+}
+
+/// Wrap an already-encoded Iroh wire JSON reply (`{"status":N,"body":...}`) as
+/// an `http.Response` with zero JSON re-parsing.
+priv fn iroh_http_response(wire_json: str) -> http.Response {
+    http.Response {
+        status: 200u16,
+        content_type: "application/x-sakti-iroh",
+        headers: "",
+        body: .Text(wire_json.clone()),
+    }
+}
+
+priv fn iroh_http_error_response(status: u16, code: str) -> http.Response {
+    iroh_http_response(iroh_error(status, code))
+}
+
+/// Extract the raw JSON bytes of the envelope's `"body"` field so `pkg/http`
+/// handlers receive the HTTP payload directly.
+priv fn iroh_envelope_raw_body(text: str, max_bytes: u64) -> Option<str> {
+    let body = try {
+        let _ = std.json.decode<std.json.Value>(text) ?? fail AgentWireDecodeError.Invalid
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        wire_check_object(root, ["method", "path", "body"], ["method", "path", "body"])?
+        let body_cursor = wire_field(root, "body")?
+        let raw = body_cursor.raw() ?? fail AgentWireDecodeError.Invalid
+        if raw.len() > max_bytes { fail AgentWireDecodeError.Invalid }
+        std.text.from_utf8_slice(raw) catch { _ => fail AgentWireDecodeError.Invalid }
+    } catch {
+        _ => return .None,
+    }
+    .Some(body)
+}
+
+/// Lenient body extractor for general Iroh dispatch: returns `""` when `"body"`
+/// is absent (e.g. GET requests), or the raw JSON slice of `"body"`.
+priv fn iroh_envelope_raw_body_opt(text: str) -> str {
+    let body = try {
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let .Some(body_cursor) = wire_get_field(root, "body")? else {
+            return ""
+        }
+        let raw = body_cursor.raw() ?? return ""
+        std.text.from_utf8_slice(raw) catch { _ => return "" }
+    } catch {
+        _ => return "",
+    }
+    body
+}
+
+/// Legacy routes that preserve `405 "invalid_request"` instead of
+/// `"method_not_allowed"`. Only called on `405` responses.
+priv fn iroh_wrong_method_code(raw_path: str) -> str {
+    let base = match try raw_path.find("?") {
+        .Ok(idx) => raw_path[0..idx].clone(),
+        .Err(_) => raw_path.clone(),
+    }
+    if base.starts_with("/v1/projects")
+        || base.starts_with("/v1/skills")
+        || base.starts_with("/v1/codemode")
+        || base.starts_with("/v1/workspace")
+        || base.starts_with("/v1/chat-stream")
+        || base.starts_with("/v1/conversation-context")
+        || base.starts_with("/v1/explorations")
+    {
+        return "method_not_allowed"
+    }
+    if base == "/v1/agents"
+        || base == "/v1/agent-role-capabilities"
+        || base == "/v1/agent-profiles"
+        || base == "/v1/agent-preferences"
+        || base == "/v1/agent-preferences/selections"
+        || base == "/v1/plan/permission-mode"
+    {
+        return "invalid_request"
+    }
+    let parts = base.split("/")
+    if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "agents" && parts[4] == "model-preferences" {
+        return "invalid_request"
+    }
+    if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "mission-proposals" && parts[4] == "approval" {
+        return "invalid_request"
+    }
+    if parts.len() >= 5u64 && parts[1] == "v1" && parts[2] == "missions" {
+        if parts.len() == 5u64 && (
+            parts[4] == "permission-mode"
+            || parts[4] == "explore-reports"
+            || parts[4] == "leader-retries"
+            || parts[4] == "worker-integrations"
+        ) {
+            return "invalid_request"
+        }
+        if parts.len() == 6u64 && parts[4] == "verify" && parts[5] == "rework" {
+            return "invalid_request"
+        }
+        if parts.len() == 6u64 && parts[4] == "merge" && parts[5] == "repair" {
+            return "invalid_request"
+        }
+        if parts.len() == 7u64 && parts[4] == "worker-integrations" && parts[6] == "retry" {
+            return "invalid_request"
+        }
+        if parts.len() == 10u64 && parts[4] == "verify" && parts[5] == "reviews" && parts[7] == "runs" && parts[9] == "chat" {
+            return "invalid_request"
+        }
+        if parts.len() == 11u64 && parts[4] == "verify" && parts[5] == "reviews" && parts[7] == "runs" && parts[9] == "chat" && parts[10] == "messages" {
+            return "invalid_request"
+        }
+    }
+    "method_not_allowed"
+}
+
+/// Convert an `http.Response` back into Sakti's `{"status":N,"body":...}` Iroh
+/// envelope string. Resolves legacy `405 "invalid_request"` codes lazily so
+/// normal `2xx` requests pay zero path-matching overhead.
+priv fn iroh_reply_from_http(resp: http.Response, path: str, wrong_method_override: Option<str>) -> str {
+    if resp.content_type == "application/x-sakti-iroh" {
+        if resp.body is .Text(wire) {
+            return wire.clone()
+        }
+    }
+    if resp.content_type.starts_with("application/json") {
+        if resp.body is .Text(json) {
+            return "{\"status\":${resp.status},\"body\":$json}"
+        }
+    }
+    if resp.status == 405u16 {
+        let code = wrong_method_override ?? iroh_wrong_method_code(path)
+        return iroh_error(405u16, code)
+    }
+    if resp.status == 404u16 {
+        return iroh_error(404u16, "unknown_request")
+    }
+    if resp.body is .Text(text) {
+        return iroh_reply(resp.status, text.clone())
+    }
+    iroh_error(resp.status, "invalid_request")
+}
+
+/// Dispatch directly against a precompiled `http.Router` with zero HTTP/1.1
+/// header formatting or wire re-parsing (`http.Request.from_wire` + `http.dispatch`).
+pub fn dispatch_with_router(
+    router: http.Router,
+    raw_method: str,
+    path: str,
+    body_json: str,
+    wrong_method_override: Option<str> = .None,
+) -> str needs { http.App } {
+    let .Some(method) = parse_http_method(raw_method) else {
+        let code = wrong_method_override ?? iroh_wrong_method_code(path)
+        return iroh_error(405u16, code)
+    }
+    let target_len = path.len()
+    if target_len == 0u64 {
+        return iroh_error(400u16, "invalid_request")
+    }
+    let path_len = target_len
+    let found_q = false
+    for i in 0..target_len {
+        let b = path.byte(i)
+        if b == ' ' || b == '\r' || b == '\n' {
+            return iroh_error(400u16, "invalid_request")
+        }
+        if !found_q && b == '?' {
+            path_len = i
+            found_q = true
+        }
+    }
+    let body_len = body_json.len()
+    let max_span = std.u32.MAX.to_u64()
+    if target_len > max_span || body_len > max_span || target_len + body_len > max_span {
+        return iroh_error(400u16, "invalid_request")
+    }
+    let rx = std.bytes.Bytes.with_capacity(target_len + body_len)
+    rx.push_str(path)
+    if body_len > 0u64 {
+        rx.push_str(body_json)
+    }
+    let head = http.RequestHead {
+        method,
+        target: std.bytes.Span { off: 0u32, len: target_len.to_u32() },
+        path_len: path_len.to_u32(),
+        minor: 1u8,
+        headers: std.bytes.Span { off: 0u32, len: 0u32 },
+        header_count: 0u32,
+        content_length: body_len,
+        chunked: false,
+        keep_alive: false,
+    }
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: target_len.to_u32(), len: body_len.to_u32() },
+    }
+    let req = http.Request.from_wire(wire, move rx)
+    let resp = http.dispatch(router, mut req)
+    iroh_reply_from_http(resp, path, wrong_method_override)
+}
+
+/// Compile and dispatch one Iroh request into a mounted `http.App` layer in
+/// memory (bypasses `http.call`'s HTTP/1.1 framing and re-parsing).
+priv fn dispatch_http_app_iroh(
+    raw_method: str,
+    path: str,
+    body_json: str,
+    wrong_method_code: str,
+) -> str needs { http.App } {
+    let router = try {
+        http.compile_app()?
+    } catch {
+        err => return iroh_reply(500u16, std.text.show(err)),
+    }
+    dispatch_with_router(router, raw_method, path, body_json, .Some(wrong_method_code.clone()))
+}
+
+/// Extract the `{mission_id}` segment for simple single-resource test seams
+/// without spinning up a full router.
+priv fn match_mission_segment(path: str, suffix: str) -> Option<str> {
+    let base = match try path.find("?") {
+        .Ok(idx) => path[0..idx].clone(),
+        .Err(_) => path.clone(),
+    }
+    let prefix = "/v1/missions/"
+    if !base.starts_with(prefix) || !base.ends_with(suffix) {
+        return .None
+    }
+    let end = base.len() - suffix.len()
+    if end <= prefix.len() { return .None }
+    let id = base[prefix.len()..end].clone()
+    if id.is_empty() || id.contains("/") { return .None }
+    .Some(id)
+}
+
+/// Match a single `prefix/{param}{suffix}` path shape (ignoring `?query`).
+priv fn match_single_param(path: str, prefix: str, suffix: str) -> Option<str> {
+    let base = match try path.find("?") {
+        .Ok(idx) => path[0..idx].clone(),
+        .Err(_) => path.clone(),
+    }
+    if !base.starts_with(prefix) || !base.ends_with(suffix) {
+        return .None
+    }
+    let end = base.len() - suffix.len()
+    if end <= prefix.len() { return .None }
+    let value = base[prefix.len()..end].clone()
+    if value.is_empty() || value.contains("/") { return .None }
+    .Some(value)
+}
