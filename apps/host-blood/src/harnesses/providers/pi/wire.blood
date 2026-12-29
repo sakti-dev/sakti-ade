@@ -259,17 +259,11 @@ priv fn pw_retry_count(event_json: str, field: str) -> Option<u32> {
     .Some(value.to_u32())
 }
 
-priv fn pw_retry_u64(event_json: str, field: str) -> Option<u64> {
-    let raw = pi_object_field_raw_last(event_json, field) ?? return .None
-    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
-    parsed
-}
-
 pub fn pi_retry_started(event_json: str) -> PiRetryInfo {
     PiRetryInfo {
         attempt: pw_retry_count(event_json.clone(), "attempt") ?? 1u32,
         limit: pw_retry_count(event_json.clone(), "maxAttempts"),
-        delay_ms: pw_retry_u64(event_json, "delayMs"),
+        delay_ms: ps_u64_field(event_json, "delayMs"),
     }
 }
 

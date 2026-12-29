@@ -271,7 +271,7 @@ pub fn pump_bound(mut run: Run, wait_ms: u64, bound: bool) -> Step needs { Store
     let update = try host_blood.agents.Adapter.next(run.adapter_run_id, wait_ms)
     match update {
         .Ok(update) => apply_update(mut run, update, bound),
-        .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
+        .Err(error) => finish_step(run, .Failed, .Some(host_blood.agents.runtime.adapter_error_code(error))),
     }
 }
 
@@ -538,7 +538,7 @@ pub fn finish_step(run: Run, ending: Ending, error_code: Option<str>) -> Step ne
 
 /// Commit an adapter refusal as the turn's terminal outcome.
 priv fn commit_failure(mission_id: str, attempt: str, error: host_blood.agents.AdapterError) -> Turn needs { Store, std.sys.Clock } fails { Error } {
-    Store.finish(mission_id, attempt, .Failed, .Some(adapter_code(error)), now_ms())?
+    Store.finish(mission_id, attempt, .Failed, .Some(host_blood.agents.runtime.adapter_error_code(error)), now_ms())?
     turn_of(mission_id, attempt)?
 }
 
@@ -581,19 +581,9 @@ priv fn close_run(run: Run) needs { host_blood.agents.Adapter } {
     match closed {
         .Ok(_) => (),
         .Err(error) => {
-            let code = adapter_code(error)
+            let code = host_blood.agents.runtime.adapter_error_code(error)
             let _ = dbg("onboarding_run_close_failed run=${run.adapter_run_id} code=$code")
         },
-    }
-}
-
-/// A stable text code for a typed adapter failure.
-priv fn adapter_code(error: host_blood.agents.AdapterError) -> str {
-    match error {
-        .Unavailable => "harness_unavailable",
-        .AuthRequired => "harness_auth_required",
-        .Failed => "harness_failed",
-        .TimedOut => "harness_timeout",
     }
 }
 

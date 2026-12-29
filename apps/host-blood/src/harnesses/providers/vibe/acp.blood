@@ -810,10 +810,10 @@ priv fn tool_reply_id(request_id: str) -> str {
 /// A JSON-RPC response (no method member, with `result` or `error`).
 priv fn is_response_frame(frame: str) -> bool {
     let cursor = std.json.Cursor.new(std.bytes.of_str(frame))
-    if (peek_str(cursor, "jsonrpc") ?? "") != "2.0" { return false }
-    if (peek_str(cursor, "method") ?? "") != "" { return false }
-    if peek_field(cursor, "result") is .Some(_) { return true }
-    if peek_field(cursor, "error") is .Some(_) { return true }
+    if (host_blood.util.json_opt_str(cursor, "jsonrpc") ?? "") != "2.0" { return false }
+    if (host_blood.util.json_opt_str(cursor, "method") ?? "") != "" { return false }
+    if host_blood.util.json_field(cursor, "result") is .Some(_) { return true }
+    if host_blood.util.json_field(cursor, "error") is .Some(_) { return true }
     false
 }
 
@@ -823,7 +823,7 @@ priv fn is_list_frame(frame: Option<str>) -> bool {
     match frame {
         .Some(text) => {
             let cursor = std.json.Cursor.new(std.bytes.of_str(text))
-            (peek_str(cursor, "method") ?? "") == host_blood.agents.LIST_METHOD
+            (host_blood.util.json_opt_str(cursor, "method") ?? "") == host_blood.agents.LIST_METHOD
         },
         .None => false,
     }
@@ -831,7 +831,7 @@ priv fn is_list_frame(frame: Option<str>) -> bool {
 
 priv fn is_tools_payload(payload: str) -> bool {
     let cursor = std.json.Cursor.new(std.bytes.of_str(payload))
-    match peek_field(cursor, "tools") {
+    match host_blood.util.json_field(cursor, "tools") {
         .Some(_) => true,
         .None => false,
     }
@@ -842,14 +842,14 @@ priv fn is_tools_payload(payload: str) -> bool {
 /// existing `ProviderCall` path handles it unchanged.
 priv fn parse_tool_request(frame: str) -> Option<host_blood.agents.ProviderToolRequest> {
     let cursor = std.json.Cursor.new(std.bytes.of_str(frame))
-    let method = peek_str(cursor, "method") ?? ""
+    let method = host_blood.util.json_opt_str(cursor, "method") ?? ""
     if method != host_blood.agents.LIST_METHOD && method != host_blood.agents.CALL_METHOD {
         return .None
     }
     let request_id = host_blood.agents.frame_call_id(frame.clone()) ?? return .None
-    let .Some(params) = peek_field(cursor, "params") else { return .None }
-    let .Some(session_id) = peek_str(params, "sessionId") else { return .None }
-    let .Some(binding) = peek_str(params, "binding") else { return .None }
+    let .Some(params) = host_blood.util.json_field(cursor, "params") else { return .None }
+    let .Some(session_id) = host_blood.util.json_opt_str(params, "sessionId") else { return .None }
+    let .Some(binding) = host_blood.util.json_opt_str(params, "binding") else { return .None }
     let raw_frame: Option<str> = .Some(frame.clone())
     if method == host_blood.agents.LIST_METHOD {
         return .Some(host_blood.agents.ProviderToolRequest {
@@ -860,11 +860,11 @@ priv fn parse_tool_request(frame: str) -> Option<host_blood.agents.ProviderToolR
             raw_frame: raw_frame,
         })
     }
-    let name = peek_str(params, "name") ?? ""
+    let name = host_blood.util.json_opt_str(params, "name") ?? ""
     if name != host_blood.agents.CODEMODE_NAME { return .None }
-    let .Some(arguments) = peek_field(params, "arguments") else { return .None }
+    let .Some(arguments) = host_blood.util.json_field(params, "arguments") else { return .None }
     let .Some(args_json) = peek_raw(arguments) else { return .None }
-    let call_id = peek_str(cursor, "id") ?? request_id.clone()
+    let call_id = host_blood.util.json_opt_str(cursor, "id") ?? request_id.clone()
     .Some(host_blood.agents.ProviderToolRequest {
         request_id: request_id,
         session_id: .Some(session_id),
@@ -884,77 +884,61 @@ priv fn peek_raw(cursor: std.json.Cursor) -> Option<str> {
 /// Decode one ACP frame. Anything that is not a JSON-RPC 2.0 object is `None`.
 priv fn parse_line(line: str) -> Option<Frame> {
     let cursor = std.json.Cursor.new(std.bytes.of_str(line))
-    let .Some(version) = peek_str(cursor, "jsonrpc") else { return .None }
+    let .Some(version) = host_blood.util.json_opt_str(cursor, "jsonrpc") else { return .None }
     if version != "2.0" { return .None }
-    let method = peek_str(cursor, "method") ?? ""
+    let method = host_blood.util.json_opt_str(cursor, "method") ?? ""
     if method == host_blood.agents.LIST_METHOD || method == host_blood.agents.CALL_METHOD { return .Some(.ToolRequest(line.clone())) }
     if method == "_sakti/codemode" {
-        let params = peek_field(cursor, "params") ?? return .None
-        let session_id = peek_str(params, "sessionId") ?? return .None
-        let code = peek_str(params, "code") ?? return .None
+        let params = host_blood.util.json_field(cursor, "params") ?? return .None
+        let session_id = host_blood.util.json_opt_str(params, "sessionId") ?? return .None
+        let code = host_blood.util.json_opt_str(params, "code") ?? return .None
         return .Some(.CodeMode { session_id, code })
     }
     if method == "session/update" {
-        let .Some(params) = peek_field(cursor, "params") else { return .Some(.Other) }
-        let .Some(update) = peek_field(params, "update") else { return .Some(.Other) }
-        let update_kind = peek_str(update, "sessionUpdate") ?? ""
+        let .Some(params) = host_blood.util.json_field(cursor, "params") else { return .Some(.Other) }
+        let .Some(update) = host_blood.util.json_field(params, "update") else { return .Some(.Other) }
+        let update_kind = host_blood.util.json_opt_str(update, "sessionUpdate") ?? ""
         if update_kind == "usage_update" {
-            let session_id = peek_str(params, "sessionId") ?? ""
-            let .Some(used) = peek_u64(update, "used") else { return .Some(.Other) }
-            let .Some(size) = peek_u64(update, "size") else { return .Some(.Other) }
+            let session_id = host_blood.util.json_opt_str(params, "sessionId") ?? ""
+            let .Some(used) = host_blood.util.json_opt_u64(update, "used") else { return .Some(.Other) }
+            let .Some(size) = host_blood.util.json_opt_u64(update, "size") else { return .Some(.Other) }
             return .Some(.Usage { session_id, used, size })
         }
         if update_kind != "agent_message_chunk" { return .Some(.Other) }
-        let .Some(content) = peek_field(update, "content") else { return .Some(.Other) }
-        if (peek_str(content, "type") ?? "") != "text" { return .Some(.Other) }
-        let .Some(text) = peek_str(content, "text") else { return .None }
-        let session_id = peek_str(params, "sessionId") ?? ""
+        let .Some(content) = host_blood.util.json_field(update, "content") else { return .Some(.Other) }
+        if (host_blood.util.json_opt_str(content, "type") ?? "") != "text" { return .Some(.Other) }
+        let .Some(text) = host_blood.util.json_opt_str(content, "text") else { return .None }
+        let session_id = host_blood.util.json_opt_str(params, "sessionId") ?? ""
         return .Some(.Text { session_id, text })
     }
     if method != "" {
-        let .Some(id) = peek_u64(cursor, "id") else { return .Some(.Other) }
+        let .Some(id) = host_blood.util.json_opt_u64(cursor, "id") else { return .Some(.Other) }
         return .Some(.Request { id, method })
     }
-    let .Some(id) = peek_u64(cursor, "id") else { return .None }
-    if peek_field(cursor, "error") is .Some(error) {
+    let .Some(id) = host_blood.util.json_opt_u64(cursor, "id") else { return .None }
+    if host_blood.util.json_field(cursor, "error") is .Some(error) {
         let code = peek_i64(error, "code") ?? -32603
         return .Some(.Failure { id, code })
     }
-    let .Some(result) = peek_field(cursor, "result") else { return .None }
+    let .Some(result) = host_blood.util.json_field(cursor, "result") else { return .None }
     .Some(.Response(ResponseFrame {
         id,
-        session_id: peek_str(result, "sessionId") ?? "",
-        model_id: peek_str(result, "currentModelId") ?? "",
-        stop_reason: peek_str(result, "stopReason") ?? "",
-        protocol_version: peek_u64(result, "protocolVersion") ?? 0,
-        authenticated: peek_bool(result, "authenticated") ?? false,
+        session_id: host_blood.util.json_opt_str(result, "sessionId") ?? "",
+        model_id: host_blood.util.json_opt_str(result, "currentModelId") ?? "",
+        stop_reason: host_blood.util.json_opt_str(result, "stopReason") ?? "",
+        protocol_version: host_blood.util.json_opt_u64(result, "protocolVersion") ?? 0,
+        authenticated: host_blood.util.json_opt_bool(result, "authenticated") ?? false,
         auth_error: !peek_null(result, "configError"),
     }))
-}
-
-priv fn peek_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    try { cursor.get_field(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn peek_str(cursor: std.json.Cursor, key: str) -> Option<str> {
-    try { cursor.opt_str(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn peek_u64(cursor: std.json.Cursor, key: str) -> Option<u64> {
-    try { cursor.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
 }
 
 priv fn peek_i64(cursor: std.json.Cursor, key: str) -> Option<i64> {
     try { cursor.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn peek_bool(cursor: std.json.Cursor, key: str) -> Option<bool> {
-    try { cursor.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
-}
-
 /// A missing or JSON-null field: both mean the runtime reported no problem.
 priv fn peek_null(cursor: std.json.Cursor, key: str) -> bool {
-    let .Some(field) = peek_field(cursor, key) else { return true }
+    let .Some(field) = host_blood.util.json_field(cursor, key) else { return true }
     let probe = try { field.as_null()? }
     probe.is_ok()
 }

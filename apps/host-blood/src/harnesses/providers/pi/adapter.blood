@@ -648,7 +648,7 @@ priv fn pa_poll_frame(
                 fail err
             },
         }
-        let rem = ps_remaining_ns(deadline)
+        let rem = host_blood.util.remaining_ns(deadline)
         let old_child = move conn.child
         let .Some(child) = move old_child else {
             conn.child = .None

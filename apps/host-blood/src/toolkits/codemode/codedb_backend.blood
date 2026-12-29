@@ -1189,13 +1189,13 @@ priv fn cb_request(
         let c = std.json.Cursor.new(std.bytes.of_str(line.clone()))
         let kind = c.kind() catch { std.json.Bad { .. } => fail .Unavailable }
         if kind != .Object { fail .Unavailable }
-        let jsonrpc = cb_opt_str(c, "jsonrpc") ?? fail .Unavailable
+        let jsonrpc = host_blood.util.json_opt_str(c, "jsonrpc") ?? fail .Unavailable
         if jsonrpc != "2.0" { fail .Unavailable }
-        let reply_id = cb_opt_u64(c, "id") ?? fail .Unavailable
+        let reply_id = host_blood.util.json_opt_u64(c, "id") ?? fail .Unavailable
         if reply_id != id { fail .Unavailable }
         if cb_has_field(c, "error") || cb_has_field(c, "method") { fail .Unavailable }
         if !cb_has_field(c, "result") { fail .Unavailable }
-        let .Some(result) = cb_opt_field(c, "result") else { fail .Unavailable }
+        let .Some(result) = host_blood.util.json_field(c, "result") else { fail .Unavailable }
         let rkind = result.kind() catch { std.json.Bad { .. } => fail .Unavailable }
         if rkind != .Object { fail .Unavailable }
         return line
@@ -1210,14 +1210,14 @@ priv fn cb_initialize(
     let init_params = "{\"protocolVersion\":\"${CODEDB_SCANNER_PROTOCOL}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sakti-worker\",\"version\":\"1\"}}"
     let line = cb_request(mut child, mut wire, "initialize", init_params)?
     let c = std.json.Cursor.new(std.bytes.of_str(line))
-    let .Some(result) = cb_opt_field(c, "result") else { fail .Unavailable }
-    let protocol = cb_opt_str(result, "protocolVersion") ?? fail .Unavailable
+    let .Some(result) = host_blood.util.json_field(c, "result") else { fail .Unavailable }
+    let protocol = host_blood.util.json_opt_str(result, "protocolVersion") ?? fail .Unavailable
     if protocol != CODEDB_SCANNER_PROTOCOL { fail .Unavailable }
-    let .Some(server) = cb_opt_field(result, "serverInfo") else { fail .Unavailable }
-    if (cb_opt_str(server, "name") ?? "") != "codedb" { fail .Unavailable }
-    if (cb_opt_str(server, "version") ?? "") != CODEDB_SCANNER_VERSION { fail .Unavailable }
-    let .Some(caps) = cb_opt_field(result, "capabilities") else { fail .Unavailable }
-    let .Some(tools) = cb_opt_field(caps, "tools") else { fail .Unavailable }
+    let .Some(server) = host_blood.util.json_field(result, "serverInfo") else { fail .Unavailable }
+    if (host_blood.util.json_opt_str(server, "name") ?? "") != "codedb" { fail .Unavailable }
+    if (host_blood.util.json_opt_str(server, "version") ?? "") != CODEDB_SCANNER_VERSION { fail .Unavailable }
+    let .Some(caps) = host_blood.util.json_field(result, "capabilities") else { fail .Unavailable }
+    let .Some(tools) = host_blood.util.json_field(caps, "tools") else { fail .Unavailable }
     let tkind = tools.kind() catch { std.json.Bad { .. } => fail .Unavailable }
     if tkind != .Object { fail .Unavailable }
     let notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
@@ -1275,15 +1275,15 @@ priv fn cb_tool(
     let params = "{\"name\":${std.json.encode(name)},\"arguments\":${args_json}}"
     let line = cb_request(mut child, mut wire, "tools/call", params)?
     let c = std.json.Cursor.new(std.bytes.of_str(line))
-    let .Some(result) = cb_opt_field(c, "result") else { fail .Unavailable }
+    let .Some(result) = host_blood.util.json_field(c, "result") else { fail .Unavailable }
     if cb_has_field(result, "isError") {
-        let failed = match cb_opt_bool(result, "isError") {
+        let failed = match host_blood.util.json_opt_bool(result, "isError") {
             .Some(value) => if value { true } else { false },
             .None => true,
         }
         if failed { fail .Unavailable }
     }
-    let .Some(content) = cb_opt_field(result, "content") else { fail .Unavailable }
+    let .Some(content) = host_blood.util.json_field(result, "content") else { fail .Unavailable }
     let ckind = content.kind() catch { std.json.Bad { .. } => fail .Unavailable }
     if ckind != .Array { fail .Unavailable }
     let it: std.json.Cursor = content
@@ -1291,8 +1291,8 @@ priv fn cb_tool(
     let .Some(block) = first else { fail .Unavailable }
     let bkind = block.kind() catch { std.json.Bad { .. } => fail .Unavailable }
     if bkind != .Object { fail .Unavailable }
-    if (cb_opt_str(block, "type") ?? "") != "text" { fail .Unavailable }
-    let text = cb_opt_str(block, "text") ?? fail .Unavailable
+    if (host_blood.util.json_opt_str(block, "type") ?? "") != "text" { fail .Unavailable }
+    let text = host_blood.util.json_opt_str(block, "text") ?? fail .Unavailable
     if text.len() > CODEDB_SCANNER_TOOL_BYTES { fail .Unavailable }
     let extra = try { it.next_elem()? } catch { std.json.Bad { .. } => fail .Unavailable }
     if extra is .Some(_) { fail .Unavailable }
@@ -1308,25 +1308,9 @@ priv fn cb_call_tool(
     cb_tool(mut child, mut wire, operation, args_json)?
 }
 
-priv fn cb_opt_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    try { cursor.get_field(key)? } catch { std.json.Bad { .. } => .None }
-}
-
 priv fn cb_has_field(cursor: std.json.Cursor, key: str) -> bool {
-    match cb_opt_field(cursor, key) {
+    match host_blood.util.json_field(cursor, key) {
         .Some(_) => true,
         .None => false,
     }
-}
-
-priv fn cb_opt_str(cursor: std.json.Cursor, key: str) -> Option<str> {
-    try { cursor.opt_str(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn cb_opt_u64(cursor: std.json.Cursor, key: str) -> Option<u64> {
-    try { cursor.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn cb_opt_bool(cursor: std.json.Cursor, key: str) -> Option<bool> {
-    try { cursor.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
 }

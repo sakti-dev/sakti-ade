@@ -16,6 +16,21 @@ pub fn json_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     }
 }
 
+/// Read an optional string field by key, returning `.None` on missing or wrong type.
+pub fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Read an optional `u64` field by key, returning `.None` on missing or wrong type.
+pub fn json_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Read an optional `bool` field by key, returning `.None` on missing or wrong type.
+pub fn json_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
 /// Advance an object cursor to its next field, returning `.None` at EOF or error.
 pub fn json_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
     match try c.next_field() {

@@ -39,7 +39,6 @@ pub struct PiCheckpoint {
 pub struct PiSessionGuard {
     pub dir: str,
     pub home_dir: str,
-    pub agent_dir: str,
     pub session_path: str,
     pub runtime: str,
     pub profile: Option<(str, str)> = .None,
@@ -307,7 +306,6 @@ pub fn pi_prepare_private_launch(
     let guard = PiSessionGuard {
         dir: dir.clone(),
         home_dir: home_dir.clone(),
-        agent_dir: agent_dir.clone(),
         session_path: session_path.clone(),
         runtime,
         profile: .None,

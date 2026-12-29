@@ -849,6 +849,5 @@ pub fn pi_run_codemode_session(
         boundary,
         checkpoint: .None,
         observation: PiObservation {},
-        provider_error_detail: .None,
     })
 }

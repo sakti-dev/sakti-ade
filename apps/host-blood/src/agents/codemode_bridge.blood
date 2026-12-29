@@ -197,29 +197,8 @@ pub fn Ledger.close(mut l: Ledger) {
 // JSON walking. `std.json.Cursor` reports `std.json.Bad` for a mistyped or
 // missing member, and every one of those is the same frame fault here.
 
-priv fn kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
-    let kind: std.json.Kind = c.kind() catch { std.json.Bad { .. } => return .None }
-    .Some(kind)
-}
-
-priv fn str_of(c: std.json.Cursor, key: str) -> Option<str> {
-    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn u64_of(c: std.json.Cursor, key: str) -> Option<u64> {
-    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
-}
-
-priv fn next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
-}
-
 priv fn is_object(c: std.json.Cursor) -> bool {
-    match kind_of(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Object) => true,
         _ => false,
     }
@@ -228,11 +207,11 @@ priv fn is_object(c: std.json.Cursor) -> bool {
 /// Echo one JSON-RPC ID token exactly: a number stays a number, a string stays
 /// quoted. The provider, not the Host, chooses the ID space.
 priv fn id_token(c: std.json.Cursor) -> Option<str> {
-    match u64_of(c, "id") {
+    match host_blood.util.json_opt_u64(c, "id") {
         .Some(number) => return .Some("${number}"),
         .None => (),
     }
-    match str_of(c, "id") {
+    match host_blood.util.json_opt_str(c, "id") {
         .Some(text) => {
             if text.len() > MAX_ID_BYTES {
                 return .None
@@ -250,7 +229,7 @@ pub fn frame_call_id(frame: str) -> Option<str> {
         return .None
     }
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
-    match kind_of(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Object) => id_token(c),
         _ => .None,
     }
@@ -264,12 +243,12 @@ pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound 
         fail .TooLarge
     }
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
-    match kind_of(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Object) => (),
         .Some(_) => fail .NotRequest,
         .None => fail .Parse,
     }
-    match str_of(c, "jsonrpc") {
+    match host_blood.util.json_opt_str(c, "jsonrpc") {
         .Some(version) => {
             if version != "2.0" {
                 fail .NotRequest
@@ -277,8 +256,8 @@ pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound 
         }
         .None => fail .NotRequest,
     }
-    let method: str = str_of(c, "method") ?? fail .Malformed
-    let params: std.json.Cursor = field_of(c, "params") ?? fail .Malformed
+    let method: str = host_blood.util.json_opt_str(c, "method") ?? fail .Malformed
+    let params: std.json.Cursor = host_blood.util.json_field(c, "params") ?? fail .Malformed
     if !is_object(params) {
         fail .Malformed
     }
@@ -287,13 +266,13 @@ pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound 
     }
     if method == list_method {
         let call_id: str = id_token(c) ?? fail .Malformed
-        let session_id: str = str_of(params, "sessionId") ?? fail .Malformed
-        let binding: str = str_of(params, "binding") ?? fail .Malformed
+        let session_id: str = host_blood.util.json_opt_str(params, "sessionId") ?? fail .Malformed
+        let binding: str = host_blood.util.json_opt_str(params, "binding") ?? fail .Malformed
         return .Discover { call_id: call_id, session_id: session_id, binding: binding }
     }
     if method == LEGACY_METHOD {
-        let session_id: str = str_of(params, "sessionId") ?? fail .Malformed
-        let code: str = str_of(params, "code") ?? fail .Malformed
+        let session_id: str = host_blood.util.json_opt_str(params, "sessionId") ?? fail .Malformed
+        let code: str = host_blood.util.json_opt_str(params, "code") ?? fail .Malformed
         return .Notify { session_id: session_id, code: code }
     }
     .Ignore
@@ -301,9 +280,9 @@ pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound 
 
 priv fn parse_call(c: std.json.Cursor, params: std.json.Cursor) -> Inbound fails { BridgeError } {
     let call_id: str = id_token(c) ?? fail .Malformed
-    let session_id: str = str_of(params, "sessionId") ?? fail .Malformed
-    let binding: str = str_of(params, "binding") ?? fail .Malformed
-    match str_of(params, "name") {
+    let session_id: str = host_blood.util.json_opt_str(params, "sessionId") ?? fail .Malformed
+    let binding: str = host_blood.util.json_opt_str(params, "binding") ?? fail .Malformed
+    match host_blood.util.json_opt_str(params, "name") {
         .Some(name) => {
             if name != CODEMODE_NAME {
                 fail .UnknownTool
@@ -311,16 +290,16 @@ priv fn parse_call(c: std.json.Cursor, params: std.json.Cursor) -> Inbound fails
         }
         .None => fail .Malformed,
     }
-    let args: std.json.Cursor = field_of(params, "arguments") ?? fail .Malformed
+    let args: std.json.Cursor = host_blood.util.json_field(params, "arguments") ?? fail .Malformed
     if !is_object(args) {
         fail .Malformed
     }
-    let code: str = str_of(args, "code") ?? fail .Malformed
+    let code: str = host_blood.util.json_opt_str(args, "code") ?? fail .Malformed
     let timeout_ms: Option<u64> = .None
     let timeout_seen = false
     let it: std.json.Cursor = args
     loop {
-        match next_field(mut it) {
+        match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 if field.key_eq("code") || field.key_eq("label") {
                     ()
@@ -329,7 +308,7 @@ priv fn parse_call(c: std.json.Cursor, params: std.json.Cursor) -> Inbound fails
                         fail .Malformed
                     }
                     timeout_seen = true
-                    let kind: std.json.Kind = match kind_of(field.value) {
+                    let kind: std.json.Kind = match host_blood.util.json_kind(field.value) {
                         .Some(value) => value,
                         .None => fail .Malformed,
                     }
@@ -372,7 +351,7 @@ pub fn transport_from_meta(session_id: str, meta_json: str) -> Option<TurnTransp
     if !is_object(c) {
         return .None
     }
-    match u64_of(c, "version") {
+    match host_blood.util.json_opt_u64(c, "version") {
         .Some(version) => {
             if version != TRANSPORT_VERSION {
                 return .None
@@ -380,9 +359,9 @@ pub fn transport_from_meta(session_id: str, meta_json: str) -> Option<TurnTransp
         }
         .None => return .None,
     }
-    let list_method: str = str_of(c, "list") ?? LIST_METHOD
-    let call_method: str = str_of(c, "call") ?? CALL_METHOD
-    let binding: str = str_of(c, "binding") ?? return .None
+    let list_method: str = host_blood.util.json_opt_str(c, "list") ?? LIST_METHOD
+    let call_method: str = host_blood.util.json_opt_str(c, "call") ?? CALL_METHOD
+    let binding: str = host_blood.util.json_opt_str(c, "binding") ?? return .None
     if binding.len() > MAX_ID_BYTES || session_id.is_empty() {
         return .None
     }

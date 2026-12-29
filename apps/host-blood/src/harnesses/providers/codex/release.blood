@@ -18,10 +18,7 @@ priv const CODEX_ARCHIVE_MAX_FILE: u64 = 384 * 1024 * 1024
 pub enum CodexReleaseError {
     InvalidManifest,
     ChecksumMismatch,
-    UnsafeArchive,
-    ExtractionFailed,
     StoreUnavailable,
-    PreflightFailed,
 }
 
 @derive(Eq)

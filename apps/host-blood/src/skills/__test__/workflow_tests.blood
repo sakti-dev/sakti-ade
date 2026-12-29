@@ -146,10 +146,12 @@ test "workflow: unapproved or stale revisions fail explicitly" {
         )?
         // Remove the frozen revision behind the approval; reads fail explicitly.
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.exec_script("PRAGMA foreign_keys=OFF;")?
             let _ = sql.exec(
                 "DELETE FROM blood_skill_versions WHERE skill_id=? AND revision=1",
                 [sql.text(WF_SKILL)],
             )?
+            sql.exec_script("PRAGMA foreign_keys=ON;")?
         }
         let missing = try {
             let _ = required_instructions(path, .Worker, [WF_PROJECT_A])?

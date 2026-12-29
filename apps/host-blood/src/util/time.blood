@@ -1,0 +1,7 @@
+namespace host_blood.util
+
+/// Nanoseconds left until `deadline`, clamped to zero once expired.
+pub fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0u64 } else { deadline - now }
+}

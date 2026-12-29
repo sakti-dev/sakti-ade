@@ -278,7 +278,7 @@ priv fn observer_outcome(
     }
 }
 
-priv fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
+pub fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
     match error {
         .Unavailable => "harness_unavailable",
         .AuthRequired => "harness_auth_required",
@@ -467,6 +467,72 @@ priv fn handle_codemode_notice(
     .None
 }
 
+priv enum ToolPrep {
+    Ready {
+        turn_grant: host_blood.toolkits.codemode.TurnGrant,
+        call_started_ns: u64,
+    },
+    Done(AgentOutcome),
+}
+
+priv fn prepare_tool_call(
+    cfg: RunCfg,
+    mut trace: TraceState,
+    run_id: str,
+    reply_acc: ReplyAcc,
+    deadline_ns: u64,
+    grant: Option<host_blood.toolkits.codemode.TurnGrant>,
+    raw_in: str,
+) -> ToolPrep needs { AgentObserver, std.sys.Clock } {
+    let before: ObserverAction = AgentObserver.check_continue(
+        cfg.request_id.clone(), CHECKPOINT_BEFORE_TOOL_CALL,
+    )
+    if !(before is .Continue) {
+        trace.tool_call(raw_in, ToolStatus.Blocked { reason: "observer_stop".clone() }, "", 0u64)
+        return .Done(observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated))
+    }
+    let denied: Option<str> = if cfg.tool_fail_code is .Some(code) {
+        .Some(code.clone())
+    } else if grant is .None {
+        .Some("tool_not_permitted".clone())
+    } else {
+        .None
+    }
+    if denied is .Some(code) {
+        trace.tool_call(raw_in, ToolStatus.Blocked { reason: code.clone() }, "", 0u64)
+        return .Done(failed_outcome(trace, run_id, code, reply_acc.text.clone()))
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns >= deadline_ns {
+        return .Done(timed_out_outcome(trace, run_id, reply_acc.text.clone()))
+    }
+    let .Some(turn_grant) = grant.clone() else {
+        return .Done(failed_outcome(trace, run_id, "tool_not_permitted", reply_acc.text.clone()))
+    }
+    turn_grant.timeout_ms = (deadline_ns - now_ns) / 1_000_000u64
+    .Ready { turn_grant: turn_grant, call_started_ns: std.sys.Clock.now() }
+}
+
+priv fn finish_tool_call(
+    cfg: RunCfg,
+    mut trace: TraceState,
+    run_id: str,
+    reply_acc: ReplyAcc,
+    raw_in: str,
+    status: ToolStatus,
+    raw_out: str,
+    call_ms: u64,
+) -> Option<AgentOutcome> needs { AgentObserver, std.sys.Clock } {
+    trace.tool_call(raw_in.clone(), status, raw_out.clone(), call_ms)
+    let observed: ObserverAction = AgentObserver.on_provider_call(
+        cfg.request_id.clone(), raw_in, raw_out, call_ms,
+    )
+    if !(observed is .Continue) {
+        return .Some(observer_outcome(trace, observed, run_id, reply_acc.text.clone(), reply_acc.truncated))
+    }
+    .None
+}
+
 /// Run one provider turn with the Host tool transport (`ProviderCall` / `ToolRequest`).
 pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
     host_blood.agents.Adapter,
@@ -528,33 +594,12 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                 }
             },
             .ProviderCall { session_id, frame } => {
-                let before: ObserverAction = AgentObserver.check_continue(
-                    cfg.request_id.clone(), CHECKPOINT_BEFORE_TOOL_CALL,
-                )
-                if !(before is .Continue) {
-                    trace.tool_call(frame.clone(), ToolStatus.Blocked { reason: "observer_stop".clone() }, "", 0u64)
-                    return observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                let (turn_grant, call_started_ns) = match prepare_tool_call(
+                    cfg, mut trace, run_id, reply_acc, deadline_ns, grant, frame.clone(),
+                ) {
+                    .Ready { turn_grant, call_started_ns } => (turn_grant, call_started_ns),
+                    .Done(done) => return done,
                 }
-                let denied: Option<str> = if cfg.tool_fail_code is .Some(code) {
-                    .Some(code.clone())
-                } else if grant is .None {
-                    .Some("tool_not_permitted".clone())
-                } else {
-                    .None
-                }
-                if denied is .Some(code) {
-                    trace.tool_call(frame.clone(), ToolStatus.Blocked { reason: code.clone() }, "", 0u64)
-                    return failed_outcome(trace, run_id, code, reply_acc.text.clone())
-                }
-                let now_ns: u64 = std.sys.Clock.now()
-                if now_ns >= deadline_ns {
-                    return timed_out_outcome(trace, run_id, reply_acc.text.clone())
-                }
-                let .Some(turn_grant) = grant.clone() else {
-                    return failed_outcome(trace, run_id, "tool_not_permitted", reply_acc.text.clone())
-                }
-                turn_grant.timeout_ms = (deadline_ns - now_ns) / 1_000_000u64
-                let call_started_ns: u64 = std.sys.Clock.now()
                 if reset_ledger_deadline {
                     ledger.deadline_ms = .None
                 }
@@ -580,12 +625,10 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                     }
                 }
                 let call_ms: u64 = (std.sys.Clock.now() - call_started_ns) / 1_000_000u64
-                trace.tool_call(frame.clone(), ToolStatus.Ok, answered.frame.clone(), call_ms)
-                let observed: ObserverAction = AgentObserver.on_provider_call(
-                    cfg.request_id.clone(), frame.clone(), answered.frame.clone(), call_ms,
-                )
-                if !(observed is .Continue) {
-                    return observer_outcome(trace, observed, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                if finish_tool_call(
+                    cfg, mut trace, run_id, reply_acc, frame.clone(), ToolStatus.Ok, answered.frame.clone(), call_ms,
+                ) is .Some(done) {
+                    return done
                 }
                 if cfg.idle_timeout {
                     deadline_ns = std.sys.Clock.now() + cfg.timeout_ns
@@ -593,33 +636,12 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
             },
             .ToolRequest(req) => {
                 let raw_in = req.raw_frame.clone().unwrap_or("")
-                let before: ObserverAction = AgentObserver.check_continue(
-                    cfg.request_id.clone(), CHECKPOINT_BEFORE_TOOL_CALL,
-                )
-                if !(before is .Continue) {
-                    trace.tool_call(raw_in, ToolStatus.Blocked { reason: "observer_stop".clone() }, "", 0u64)
-                    return observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                let (turn_grant, call_started_ns) = match prepare_tool_call(
+                    cfg, mut trace, run_id, reply_acc, deadline_ns, grant, raw_in.clone(),
+                ) {
+                    .Ready { turn_grant, call_started_ns } => (turn_grant, call_started_ns),
+                    .Done(done) => return done,
                 }
-                let denied: Option<str> = if cfg.tool_fail_code is .Some(code) {
-                    .Some(code.clone())
-                } else if grant is .None {
-                    .Some("tool_not_permitted".clone())
-                } else {
-                    .None
-                }
-                if denied is .Some(code) {
-                    trace.tool_call(raw_in, ToolStatus.Blocked { reason: code.clone() }, "", 0u64)
-                    return failed_outcome(trace, run_id, code, reply_acc.text.clone())
-                }
-                let now_ns: u64 = std.sys.Clock.now()
-                if now_ns >= deadline_ns {
-                    return timed_out_outcome(trace, run_id, reply_acc.text.clone())
-                }
-                let .Some(turn_grant) = grant.clone() else {
-                    return failed_outcome(trace, run_id, "tool_not_permitted", reply_acc.text.clone())
-                }
-                turn_grant.timeout_ms = (deadline_ns - now_ns) / 1_000_000u64
-                let call_started_ns: u64 = std.sys.Clock.now()
                 if reset_ledger_deadline {
                     ledger.deadline_ms = .None
                 }
@@ -651,12 +673,10 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                     .Ok { is_error, .. } => if is_error { ToolStatus.Error { kind: "tool_error" } } else { ToolStatus.Ok },
                     .ProtocolError { .. } => ToolStatus.Error { kind: "protocol_error" },
                 }
-                trace.tool_call(raw_in.clone(), call_status, raw_out.clone(), call_ms)
-                let observed: ObserverAction = AgentObserver.on_provider_call(
-                    cfg.request_id.clone(), raw_in, raw_out, call_ms,
-                )
-                if !(observed is .Continue) {
-                    return observer_outcome(trace, observed, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                if finish_tool_call(
+                    cfg, mut trace, run_id, reply_acc, raw_in, call_status, raw_out, call_ms,
+                ) is .Some(done) {
+                    return done
                 }
                 if cfg.idle_timeout {
                     deadline_ns = std.sys.Clock.now() + cfg.timeout_ns
