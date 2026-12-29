@@ -1,0 +1,152 @@
+namespace host_blood.missions.workers
+
+priv layer AlwaysActiveUndo: host_blood.toolkits.undo.UndoGuard {
+    fn is_attempt_active(_auth: host_blood.toolkits.undo.UndoAuthorization) -> bool { true }
+    fn on_workspace_rewound(_auth: host_blood.toolkits.undo.UndoAuthorization, _new_head: Option<str>) -> () {}
+}
+
+priv fn mw_claim(base_oid: str, attempt_id: str) -> host_blood.missions.work_slices.Claim {
+    let c = claim_at(base_oid, attempt_id.clone())
+    c.slice.attempt_id = .Some(attempt_id.clone())
+    c
+}
+
+test "parallel Workers share one FrozenBase, isolate edits/undo, fork retries, capture ResultDiff, and GC cleanly" {
+    provide { std.sys.Host, workspace_layer.XattrBridge, AlwaysActiveUndo } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-mw-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        let init = std.sys.command("/bin/sh")
+        std.sys.arg(mut init, "-euc")
+        std.sys.arg(mut init, "cd '${repo}' && git init -q && git config user.email t@t && git config user.name t && echo target/ > .gitignore && echo base > app.txt && git add . && git commit -qm init")
+        let _ = std.sys.Process.run(init)?
+
+        let rev_cmd = std.sys.command("git")
+        std.sys.arg(mut rev_cmd, "-C")
+        std.sys.arg(mut rev_cmd, repo.clone())
+        std.sys.arg(mut rev_cmd, "rev-parse")
+        std.sys.arg(mut rev_cmd, "HEAD")
+        let base_oid = std.sys.Process.run(rev_cmd)?.stdout.trim()
+
+        let checkout = host_blood.projects.onboarding.CheckoutIdentity {
+            root_path: repo,
+            common_dir: "",
+            target_ref: "refs/heads/main",
+            head_oid: base_oid.clone(),
+        }
+        let claim1 = mw_claim(base_oid.clone(), "att_1")
+        let claim2 = mw_claim(base_oid.clone(), "att_2")
+        let claim_retry = mw_claim(base_oid.clone(), "att_retry")
+        let claim_verify = mw_claim(base_oid, "att_verify")
+
+        assert worker_layered_tools().contains("workspace.undo")
+
+        provide { sql.sqlite.Memory, workspace_layer.BwrapRunner(workspace_layer.RunnerConfig {}) } {
+            workspace_layer.migrate_schema()?
+            let ws1 = provision_worker_workspace(store.clone(), claim1.clone(), checkout.clone(), 10i64)?
+            let ws2 = provision_worker_workspace(store.clone(), claim2.clone(), checkout, 11i64)?
+            assert ws1.base_id == ws2.base_id
+            assert ws1.session_id != ws2.session_id
+
+            // Worker 1 makes a good edit, then a bad bash replace.
+            let _ = host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: ws1.session_id.clone(),
+                layer_id: "w1_l1",
+                turn_id: "t1",
+                tool_call_id: .Some("c1"),
+                command: "echo w1_good > app.txt && echo one > w1.txt",
+                created_at: 12i64,
+            })?
+            let _ = host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: ws1.session_id.clone(),
+                layer_id: "w1_bad",
+                turn_id: "t2",
+                tool_call_id: .Some("c2_bad"),
+                command: "echo BROKEN > app.txt",
+                created_at: 13i64,
+            })?
+
+            // Worker 2 edits independently and writes an ignored artifact.
+            let _ = host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: ws2.session_id.clone(),
+                layer_id: "w2_l1",
+                turn_id: "t1",
+                tool_call_id: .Some("w2_c1"),
+                command: "echo w2_edit > app.txt && echo two > w2.txt && mkdir -p target && echo obj > target/a.o",
+                created_at: 14i64,
+            })?
+
+            // Parallel isolation: neither worker sees the other's files.
+            let w1_check = host_blood.toolkits.workspace.run_layered_ro_command(ws1.session_id.clone(), "", "test ! -e w2.txt && cat w1.txt", workspace_layer.RunnerConfig {})?
+            assert w1_check.trim() == "one"
+            let w2_check = host_blood.toolkits.workspace.run_layered_ro_command(ws2.session_id.clone(), "", "test ! -e w1.txt && cat w2.txt", workspace_layer.RunnerConfig {})?
+            assert w2_check.trim() == "two"
+
+            // Worker 1 cannot undo Worker 2's layer.
+            let auth1 = worker_undo_authorization(claim1.clone(), false)?
+            let cross = host_blood.toolkits.undo.execute_undo(
+                auth1.clone(),
+                host_blood.toolkits.undo.UndoRequest { action: .Undo, target: .Some("w2_l1") },
+            )?
+            assert cross.status == .NotFound
+
+            // Worker 1 undoes its own bad bash command.
+            let undone = host_blood.toolkits.undo.execute_undo(
+                auth1,
+                host_blood.toolkits.undo.UndoRequest { action: .Undo, target: .Some("c2_bad") },
+            )?
+            assert undone.status == .Ok
+            assert host_blood.toolkits.workspace.run_layered_ro_command(ws1.session_id.clone(), "", "cat app.txt", workspace_layer.RunnerConfig {})?.trim() == "w1_good"
+
+            // Retry fork starts from Worker 1's good layer without modifying Worker 1.
+            let retry_ws = fork_worker_workspace(store.clone(), claim_retry.clone(), ws1.session_id.clone(), .Some("w1_l1"), 15i64)?
+            let _ = host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                store_root: store.clone(),
+                session_id: retry_ws.session_id.clone(),
+                layer_id: "r_l1",
+                turn_id: "rt1",
+                command: "echo retried > app.txt",
+                created_at: 16i64,
+            })?
+            assert host_blood.toolkits.workspace.run_layered_ro_command(ws1.session_id.clone(), "", "cat app.txt", workspace_layer.RunnerConfig {})?.trim() == "w1_good"
+
+            // Verify throwaway fork runs mutating check safely.
+            let verify_ws = fork_worker_workspace(store.clone(), claim_verify, ws2.session_id.clone(), .Some("w2_l1"), 17i64)?
+            let _ = host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                store_root: store,
+                session_id: verify_ws.session_id.clone(),
+                layer_id: "v_l1",
+                turn_id: "vt1",
+                command: "echo scratch_verify > verify.tmp",
+                created_at: 18i64,
+            })?
+            let w2_clean = host_blood.toolkits.workspace.run_layered_ro_command(ws2.session_id.clone(), "", "test ! -e verify.tmp && echo OK", workspace_layer.RunnerConfig {})?
+            assert w2_clean.trim() == "OK"
+
+            // Integration captures unified ResultDiff (tracked + untracked, ignoring target/a.o).
+            let diff2 = capture_worker_result_diff(claim2)?
+            assert diff2.paths.contains("app.txt")
+            assert diff2.paths.contains("w2.txt")
+            assert !diff2.paths.contains("target/a.o")
+            assert diff2.patch.contains("w2_edit")
+
+            // Retire all attempts -> DB-first GC reclaims the shared FrozenBase completely.
+            retire_worker_workspace(ws1.session_id)?
+            retire_worker_workspace(ws2.session_id)?
+            retire_worker_workspace(retry_ws.session_id)?
+            retire_worker_workspace(verify_ws.session_id)?
+            let claimed = workspace_layer.claim_unreferenced_bases()?
+            assert claimed.len() == 1u64
+            assert claimed[0].id == ws1.base_id
+            workspace_layer.finalize_deleted_base(claimed[0].id.clone())?
+            assert workspace_layer.all_bases()?.is_empty()
+        }
+    }
+}

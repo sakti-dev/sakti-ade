@@ -1,0 +1,123 @@
+namespace host_blood.missions.workers
+
+// Feature-flagged layered workspace wiring for Missions and parallel Workers.
+//
+// Maps:
+// - 1 Mission Build (`project_id` + `build_id` at `base_commit`) -> 1 clean `FrozenBase`
+// - 1 Worker Attempt (`claim.attempt_id`) -> 1 isolated `workspace_layer.Session`
+// - Retry / Verify -> `fork_session` in < 1 ms without copying `target/` or `node_modules/`
+// - Integration -> `capture_result_diff` producing unified `ResultDiff { paths, patch }`
+//
+// Coexists with `provision_worker_worktree` in `worktree.blood` until all
+// legacy Worker callers migrate in Slice 7.
+
+@derive(Eq, Show)
+pub struct ProvisionedLayeredWorkspace {
+    pub scope: host_blood.contracts.RunScope,
+    pub base_id: str,
+    pub session_id: str,
+    pub store_root: str,
+}
+
+/// Tool list for layered Workers (adds `workspace.undo` beside core workspace tools).
+pub fn worker_layered_tools() -> Vec<str> {
+    ["workspace.read_text", "workspace.search_text", "workspace.write_text", "workspace.undo"]
+}
+
+/// Derive a clean base key for a Mission Build (safe for overlay paths).
+pub fn build_base_repo_id(project_id: str, build_id: str) -> str {
+    let raw = "${project_id}-${build_id}"
+    raw.replace(":", "_").replace(",", "_").replace("/", "_")
+}
+
+/// Derive a Host-bound `UndoAuthorization` strictly from `worker_scope(claim)`.
+/// Provider scripts can never pick or widen `session_id`.
+pub fn worker_undo_authorization(
+    claim: host_blood.missions.work_slices.Claim,
+    read_only: bool,
+) -> host_blood.toolkits.undo.UndoAuthorization fails { WorktreeError } {
+    let scope = worker_scope(claim)?
+    host_blood.toolkits.undo.UndoAuthorization {
+        mission_id: scope.mission_id,
+        attempt_id: scope.attempt_id.clone(),
+        session_id: scope.attempt_id,
+        read_only: read_only,
+    }
+}
+
+/// Ensure a clean `FrozenBase` exists for `claim.build` at `claim.build.base_commit`
+/// and provision an isolated `workspace_layer.Session` keyed by `claim.attempt_id`.
+pub fn provision_worker_workspace(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+    checkout: host_blood.projects.onboarding.CheckoutIdentity,
+    created_at: i64,
+) -> ProvisionedLayeredWorkspace needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorktreeError, workspace_layer.Error } {
+    let scope = worker_scope(claim.clone())?
+    if checkout.head_oid != claim.build.base_commit {
+        fail .BaseUnavailable
+    }
+    let repo_id = build_base_repo_id(claim.build.deliverable.project_id, claim.build.build_id)
+    let base_id = "${repo_id}-g1"
+    let base = workspace_layer.get_base(base_id.clone()) catch {
+        _ => workspace_layer.create_base(
+            store_root.clone(),
+            repo_id,
+            1u64,
+            checkout.root_path,
+            claim.build.base_commit,
+            created_at,
+        )?,
+    }
+    if base.state != .Ready {
+        fail .BaseUnavailable
+    }
+    let _ = workspace_layer.create_session(scope.attempt_id.clone(), base.id.clone(), created_at)?
+    ProvisionedLayeredWorkspace {
+        scope: scope.clone(),
+        base_id: base.id,
+        session_id: scope.attempt_id,
+        store_root: store_root.clone(),
+    }
+}
+
+/// Fork a retry or Verify `Session` from a prior attempt's checkpoint layer on
+/// the same `FrozenBase` without copying dependencies or build artifacts.
+pub fn fork_worker_workspace(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+    source_session_id: str,
+    from_layer_id: Option<str>,
+    created_at: i64,
+) -> ProvisionedLayeredWorkspace needs { sql.Db } fails { WorktreeError, workspace_layer.Error } {
+    let scope = worker_scope(claim)?
+    let forked = workspace_layer.fork_session(
+        scope.attempt_id.clone(),
+        source_session_id,
+        from_layer_id,
+        created_at,
+    )?
+    ProvisionedLayeredWorkspace {
+        scope: scope.clone(),
+        base_id: forked.base_id,
+        session_id: scope.attempt_id,
+        store_root: store_root.clone(),
+    }
+}
+
+/// Capture a unified `ResultDiff { paths, patch }` (tracked + untracked + deleted)
+/// from inside the Worker's read-only overlay view for `missions/integration/git.blood`.
+pub fn capture_worker_result_diff(
+    claim: host_blood.missions.work_slices.Claim,
+) -> workspace_layer.ResultDiff needs { sql.Db, workspace_layer.OverlayRunner } fails { WorktreeError, workspace_layer.Error } {
+    let scope = worker_scope(claim)?
+    workspace_layer.capture_result_diff(scope.attempt_id, .None)?
+}
+
+/// Mark a terminal Worker attempt's `Session` as retired so idle DB-first GC
+/// can reclaim its layers and (once all attempts retire) the Build's `FrozenBase`.
+pub fn retire_worker_workspace(
+    attempt_id: str,
+) needs { sql.Db } fails { workspace_layer.Error } {
+    workspace_layer.retire_session(attempt_id)?
+}
