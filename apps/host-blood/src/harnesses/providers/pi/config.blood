@@ -75,7 +75,7 @@ pub fn pi_configure_model_dir(
 }
 
 priv fn pi_valid_display_name(name: str) -> bool {
-    !name.trim().is_empty() && name.len() <= PI_DISPLAY_NAME_LIMIT && !pi_profile_has_control(name)
+    !name.trim().is_empty() && name.len() <= PI_DISPLAY_NAME_LIMIT && !host_blood.util.has_control_char(name)
 }
 
 /// Enumerate validated declarative models from a `models.json` document.
@@ -96,7 +96,7 @@ pub fn pi_config_inventory_from_json(
     let pit = providers_cursor
     loop {
         if out.len() >= PI_INVENTORY_LIMIT { break }
-        match pi_cursor_next_field(mut pit) {
+        match host_blood.util.json_next_field(mut pit) {
             .Some(field) => {
                 let provider_name = match try field.key_str() {
                     .Ok(value) => value,
@@ -110,7 +110,7 @@ pub fn pi_config_inventory_from_json(
                 let mit = models_cursor
                 loop {
                     if out.len() >= PI_INVENTORY_LIMIT { break }
-                    match pi_cursor_next_elem(mut mit) {
+                    match host_blood.util.json_next_elem(mut mit) {
                         .Some(elem) => {
                             let .Some(model_raw) = pi_cursor_raw_str(elem) else { continue }
                             let .Some(id_raw) = pi_object_field_raw_last(model_raw.clone(), "id") else { continue }

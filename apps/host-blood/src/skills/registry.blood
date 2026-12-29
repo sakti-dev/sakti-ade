@@ -92,29 +92,15 @@ priv fn registry_uuid(value: str) -> Option<str> {
     .Some(std.Uuid.text(parsed))
 }
 
-/// A Unicode control scalar, matching `char::is_control` (category Cc).
-priv fn registry_is_control(scalar: u32) -> bool {
-    scalar < 32 || (scalar >= 127 && scalar <= 159)
-}
-
-priv fn registry_has_control(value: str) -> bool {
-    for scalar in value.chars() {
-        if registry_is_control(scalar) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn registry_valid_name(name: str) -> bool {
     !name.trim().is_empty()
         && name.len() <= SKILL_NAME_LIMIT
-        && !registry_has_control(name)
+        && !host_blood.util.has_control_char(name)
 }
 
 priv fn registry_valid_description(description: str) -> bool {
     description.len() <= SKILL_DESCRIPTION_LIMIT
-        && !registry_has_control(description)
+        && !host_blood.util.has_control_char(description)
 }
 
 priv fn registry_valid_roles(roles: Vec<host_blood.toolkits.codemode.ToolkitRole>) -> bool {

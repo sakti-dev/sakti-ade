@@ -76,22 +76,8 @@ pub fn filter_core_evidence(
 
 // --- Cursor readers ---------------------------------------------------------
 
-priv fn cef_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
-priv fn cef_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    match try c.get_field(key) {
-        .Ok(found) => found,
-        .Err(_) => .None,
-    }
-}
-
 priv fn cef_str(c: std.json.Cursor) -> Option<str> {
-    if cef_kind(c) != .Some(.Str) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Str) { return .None }
     match try c.as_str() {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
@@ -99,13 +85,13 @@ priv fn cef_str(c: std.json.Cursor) -> Option<str> {
 }
 
 priv fn cef_str_field(c: std.json.Cursor, key: str) -> Option<str> {
-    let .Some(field) = cef_field(c, key) else { return .None }
+    let .Some(field) = host_blood.util.json_field(c, key) else { return .None }
     cef_str(field)
 }
 
 priv fn cef_u64_field(c: std.json.Cursor, key: str) -> Option<u64> {
-    let .Some(field) = cef_field(c, key) else { return .None }
-    if cef_kind(field) != .Some(.Number) { return .None }
+    let .Some(field) = host_blood.util.json_field(c, key) else { return .None }
+    if host_blood.util.json_kind(field) != .Some(.Number) { return .None }
     match try field.as_u64() {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
@@ -224,17 +210,17 @@ priv fn cef_plan(mut value: std.json.Cursor, rel: str) -> CefPlan fails { std.js
         let key = std.text.from_utf8_slice(field.key_raw)?
         let arr = field.value
         if key == "matches" {
-            if cef_kind(arr) == .Some(.Array) {
+            if host_blood.util.json_kind(arr) == .Some(.Array) {
                 plan.has_matches = true
                 plan.rebuild = true
                 plan.matches = cef_kept_matches(mut arr, rel)?
             }
         } else if key == "entries" {
-            if cef_kind(arr) == .Some(.Array) && !cef_rows_kept(mut arr, rel, .Entries)? {
+            if host_blood.util.json_kind(arr) == .Some(.Array) && !cef_rows_kept(mut arr, rel, .Entries)? {
                 plan.rebuild = true
             }
         } else if key == "files" {
-            if cef_kind(arr) == .Some(.Array) && !cef_rows_kept(mut arr, rel, .Files)? {
+            if host_blood.util.json_kind(arr) == .Some(.Array) && !cef_rows_kept(mut arr, rel, .Files)? {
                 plan.rebuild = true
             }
         }
@@ -258,10 +244,10 @@ priv fn cef_emit(mut value: std.json.Cursor, rel: str, plan: CefPlan) -> str fai
         let arr = field.value
         if key == "matches" && plan.has_matches {
             members.push("\"matches\":[${std.text.join(plan.matches, ",")}]")
-        } else if key == "entries" && cef_kind(arr) == .Some(.Array) {
+        } else if key == "entries" && host_blood.util.json_kind(arr) == .Some(.Array) {
             let raws = cef_kept_raws(mut arr, rel, .Entries)?
             members.push("\"entries\":[${std.text.join(raws, ",")}]")
-        } else if key == "files" && cef_kind(arr) == .Some(.Array) {
+        } else if key == "files" && host_blood.util.json_kind(arr) == .Some(.Array) {
             let raws = cef_kept_raws(mut arr, rel, .Files)?
             members.push("\"files\":[${std.text.join(raws, ",")}]")
         } else if key == "total_shown" && plan.has_matches {
@@ -284,7 +270,7 @@ priv fn cef_rewrite(value_json: str, rel: str) -> Option<str> fails {
     std.json.Bad, std.Malformed,
 } {
     let value = std.json.Cursor.new(std.bytes.of_str(value_json))
-    if cef_kind(value) != .Some(.Object) { return .None }
+    if host_blood.util.json_kind(value) != .Some(.Object) { return .None }
     let plan = cef_plan(mut value, rel)?
     if !plan.rebuild { return .None }
     let emit = std.json.Cursor.new(std.bytes.of_str(value_json))

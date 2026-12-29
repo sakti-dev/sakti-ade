@@ -13,17 +13,6 @@ pub struct CodexRollout {
     pub effective_effort: Option<str> = .None,
 }
 
-@derive(Eq)
-pub enum CodexRestore {
-    Fresh,
-    Resumed {
-        session_id: str,
-        latest_completed: Option<str>,
-        effective_effort: Option<str>,
-    },
-    Incompatible(str),
-}
-
 @derive(Copy, Eq)
 pub enum CodexPlanError {
     PolicyUnsupported,
@@ -43,67 +32,6 @@ priv fn cdx_plan_digits(value: str, length: u64) -> bool {
         }
     }
     true
-}
-
-priv fn cdx_plan_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
-priv fn cdx_plan_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
-/// Reject duplicate object keys at every depth, matching the Rust `Unique` reader.
-priv fn cdx_plan_json_unique(c: std.json.Cursor) -> bool {
-    let kind = match try c.kind() {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    match kind {
-        .Object => {
-            let seen: Set<str> = Set.new()
-            let it = c
-            loop {
-                match cdx_plan_next_field(mut it) {
-                    .Some(field) => {
-                        let key = match try field.key_str() {
-                            .Ok(text) => text,
-                            .Err(_) => return false,
-                        }
-                        if !seen.insert(key) {
-                            return false
-                        }
-                        if !cdx_plan_json_unique(field.value) {
-                            return false
-                        }
-                    },
-                    .None => break,
-                }
-            }
-            true
-        },
-        .Array => {
-            let it = c
-            loop {
-                match cdx_plan_next_elem(mut it) {
-                    .Some(elem) => {
-                        if !cdx_plan_json_unique(elem) {
-                            return false
-                        }
-                    },
-                    .None => break,
-                }
-            }
-            true
-        },
-        _ => true,
-    }
 }
 
 /// Validate rollout path shape (`sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`),
@@ -181,7 +109,7 @@ pub fn codex_rollout_continuity_valid(rollout: CodexRollout, cwd: str, id: str) 
     let header_line = lines[0].clone()
     let header = std.json.decode<std.json.Value>(header_line.clone()) ?? return false
     let header_bytes = std.bytes.of_str(header_line)
-    if !cdx_plan_json_unique(std.json.Cursor.new(header_bytes)) {
+    if !host_blood.util.json_unique(std.json.Cursor.new(header_bytes)) {
         return false
     }
     let header_type: Option<str> = match header.get_view("type") {
@@ -222,7 +150,7 @@ pub fn codex_rollout_continuity_valid(rollout: CodexRollout, cwd: str, id: str) 
         let line = lines[i].clone()
         let row = std.json.decode<std.json.Value>(line.clone()) ?? return false
         let line_bytes = std.bytes.of_str(line)
-        if !cdx_plan_json_unique(std.json.Cursor.new(line_bytes)) {
+        if !host_blood.util.json_unique(std.json.Cursor.new(line_bytes)) {
             return false
         }
         let .Some(payload) = row.get_view("payload") else { return false }

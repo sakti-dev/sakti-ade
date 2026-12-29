@@ -1,0 +1,87 @@
+namespace host_blood.util
+
+/// Return the kind of a JSON cursor, or `.None` on decode error.
+pub fn json_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    match try c.kind() {
+        .Ok(kind) => .Some(kind),
+        .Err(_) => .None,
+    }
+}
+
+/// Look up an object field by key, returning `.None` if missing or malformed.
+pub fn json_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.get_field(key) {
+        .Ok(field) => field,
+        .Err(_) => .None,
+    }
+}
+
+/// Advance an object cursor to its next field, returning `.None` at EOF or error.
+pub fn json_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    match try c.next_field() {
+        .Ok(field) => field,
+        .Err(_) => .None,
+    }
+}
+
+/// Advance an array cursor to its next element, returning `.None` at EOF or error.
+pub fn json_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match try c.next_elem() {
+        .Ok(elem) => elem,
+        .Err(_) => .None,
+    }
+}
+
+/// Reject duplicate object keys at every depth, matching the Rust `Unique` reader.
+pub fn json_unique(c: std.json.Cursor) -> bool {
+    let kind = json_kind(c) ?? return false
+    match kind {
+        .Object => {
+            let seen: Set<str> = Set.new()
+            let it = c
+            loop {
+                match json_next_field(mut it) {
+                    .Some(field) => {
+                        let key = match try field.key_str() {
+                            .Ok(text) => text,
+                            .Err(_) => return false,
+                        }
+                        if !seen.insert(key) {
+                            return false
+                        }
+                        if !json_unique(field.value) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        .Array => {
+            let it = c
+            loop {
+                match json_next_elem(mut it) {
+                    .Some(elem) => {
+                        if !json_unique(elem) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// True when `value` contains any C0 (0..31) or C1/DEL (127..159) control scalar.
+pub fn has_control_char(value: str) -> bool {
+    for scalar in value.chars() {
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) {
+            return true
+        }
+    }
+    false
+}

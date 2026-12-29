@@ -26,37 +26,16 @@ priv fn review_verdict_size_allowed(payload: str) -> bool {
 // typed replay equals the decoded value. The Cursor walk below rejects unknown
 // keys, duplicate keys, missing fields, wrong kinds, and trailing documents.
 
-priv fn rv_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
 priv fn rv_str(c: std.json.Cursor) -> Option<str> {
-    if rv_kind(c) != .Some(.Str) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Str) { return .None }
     match try c.as_str() {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
     }
 }
 
-priv fn rv_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
-priv fn rv_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
 priv fn rv_parse_finding(c: std.json.Cursor) -> Option<ReviewFindingReceipt> {
-    if rv_kind(c) != .Some(.Object) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Object) { return .None }
     let project_id = ""
     let project_seen = false
     let summary = ""
@@ -65,7 +44,7 @@ priv fn rv_parse_finding(c: std.json.Cursor) -> Option<ReviewFindingReceipt> {
     let evidence_seen = false
     let it = c
     loop {
-        match rv_next_field(mut it) {
+        match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 if field.key_eq("project_id") {
                     if project_seen { return .None }
@@ -95,11 +74,11 @@ priv fn rv_parse_finding(c: std.json.Cursor) -> Option<ReviewFindingReceipt> {
 }
 
 priv fn rv_parse_findings(c: std.json.Cursor) -> Option<Vec<ReviewFindingReceipt>> {
-    if rv_kind(c) != .Some(.Array) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Array) { return .None }
     let findings: Vec<ReviewFindingReceipt> = []
     let it = c
     loop {
-        match rv_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(elem) => {
                 let maybe = rv_parse_finding(elem)
                 let .Some(finding) = maybe else { return .None }
@@ -115,7 +94,7 @@ priv fn rv_parse_object(raw: str) -> Option<ReviewVerdictReceipt> {
     // Validate the whole document and trailing bytes before field lookups.
     let _ = std.json.decode<std.json.Value>(raw.clone()) ?? return .None
     let root = std.json.Cursor.new(std.bytes.of_str(raw))
-    if rv_kind(root) != .Some(.Object) { return .None }
+    if host_blood.util.json_kind(root) != .Some(.Object) { return .None }
     let verdict = ""
     let verdict_seen = false
     let summary = ""
@@ -124,7 +103,7 @@ priv fn rv_parse_object(raw: str) -> Option<ReviewVerdictReceipt> {
     let findings_seen = false
     let it = root
     loop {
-        match rv_next_field(mut it) {
+        match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 if field.key_eq("verdict") {
                     if verdict_seen { return .None }

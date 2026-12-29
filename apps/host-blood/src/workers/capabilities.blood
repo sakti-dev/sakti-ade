@@ -418,22 +418,8 @@ priv fn pi_read_source() -> Option<str> needs {
     .Some(text)
 }
 
-priv fn pi_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
-priv fn pi_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    match try c.get_field(key) {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
 priv fn pi_str(c: std.json.Cursor) -> Option<str> {
-    if pi_kind(c) != .Some(.Str) {
+    if host_blood.util.json_kind(c) != .Some(.Str) {
         return .None
     }
     match try c.as_str() {
@@ -443,31 +429,17 @@ priv fn pi_str(c: std.json.Cursor) -> Option<str> {
 }
 
 priv fn pi_str_field(c: std.json.Cursor, key: str) -> Option<str> {
-    let .Some(field) = pi_field(c, key) else { return .None }
+    let .Some(field) = host_blood.util.json_field(c, key) else { return .None }
     pi_str(field)
 }
 
-priv fn pi_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
-priv fn pi_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
 priv fn pi_headers_absent(c: std.json.Cursor) -> bool {
-    let .Some(headers) = pi_field(c, "headers") else { return true }
-    if pi_kind(headers) != .Some(.Object) {
+    let .Some(headers) = host_blood.util.json_field(c, "headers") else { return true }
+    if host_blood.util.json_kind(headers) != .Some(.Object) {
         return false
     }
     let it = headers
-    match pi_next_field(mut it) {
+    match host_blood.util.json_next_field(mut it) {
         .Some(_) => false,
         .None => true,
     }
@@ -478,7 +450,7 @@ priv fn pi_effective_str(
     model: std.json.Cursor,
     key: str,
 ) -> Option<str> {
-    match pi_field(model, key) {
+    match host_blood.util.json_field(model, key) {
         .Some(field) => pi_str(field),
         .None => pi_str_field(provider, key),
     }
@@ -613,17 +585,17 @@ pub fn pi_model_inventory() -> Vec<host_blood.agents.AgentModel> needs {
     let .Some(text) = pi_read_source() else { return out }
     let _ = std.json.decode<std.json.Value>(text.clone()) ?? return out
     let root = std.json.Cursor.new(std.bytes.of_str(text))
-    if pi_kind(root) != .Some(.Object) {
+    if host_blood.util.json_kind(root) != .Some(.Object) {
         return out
     }
-    let .Some(providers) = pi_field(root, "providers") else { return out }
-    if pi_kind(providers) != .Some(.Object) {
+    let .Some(providers) = host_blood.util.json_field(root, "providers") else { return out }
+    if host_blood.util.json_kind(providers) != .Some(.Object) {
         return out
     }
     let names: Vec<str> = []
     let iterate = providers
     loop {
-        match pi_next_field(mut iterate) {
+        match host_blood.util.json_next_field(mut iterate) {
             .Some(field) => {
                 let name = match try field.key_str() {
                     .Ok(value) => value,
@@ -640,15 +612,15 @@ pub fn pi_model_inventory() -> Vec<host_blood.agents.AgentModel> needs {
             break
         }
         let provider_id = names[p]
-        let .Some(provider) = pi_field(providers, provider_id.clone()) else { continue }
-        let .Some(models_field) = pi_field(provider, "models") else { continue }
-        if pi_kind(models_field) != .Some(.Array) {
+        let .Some(provider) = host_blood.util.json_field(providers, provider_id.clone()) else { continue }
+        let .Some(models_field) = host_blood.util.json_field(provider, "models") else { continue }
+        if host_blood.util.json_kind(models_field) != .Some(.Array) {
             continue
         }
         let counts: Map<str, u64> = Map.new()
         let first_pass = models_field
         loop {
-            match pi_next_elem(mut first_pass) {
+            match host_blood.util.json_next_elem(mut first_pass) {
                 .Some(model) => {
                     let .Some(id) = pi_str_field(model, "id") else { continue }
                     let prior = counts.lookup(id.clone()) ?? 0
@@ -662,7 +634,7 @@ pub fn pi_model_inventory() -> Vec<host_blood.agents.AgentModel> needs {
             if out.len() >= PI_MODEL_LIMIT {
                 break
             }
-            let .Some(model) = pi_next_elem(mut second_pass) else { break }
+            let .Some(model) = host_blood.util.json_next_elem(mut second_pass) else { break }
             let .Some(id) = pi_str_field(model, "id") else { continue }
             if (counts.lookup(id.clone()) ?? 0) != 1 {
                 continue

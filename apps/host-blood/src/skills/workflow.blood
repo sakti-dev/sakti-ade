@@ -399,31 +399,16 @@ priv fn workflow_items_db(
     pins
 }
 
-priv fn wf_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
-priv fn wf_next_elem(mut it: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try it.next_elem() {
-        .Ok(.Some(elem)) => .Some(elem),
-        .Ok(.None) => .None,
-        .Err(_) => .None,
-    }
-}
-
 priv fn workflow_parse_legacy_refs(c: std.json.Cursor) -> Option<Vec<LegacyRef>> {
-    match wf_kind(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Array) => (),
         _ => return .None,
     }
     let out: Vec<LegacyRef> = []
     let it: std.json.Cursor = c
     loop {
-        let .Some(elem) = wf_next_elem(mut it) else { break }
-        match wf_kind(elem) {
+        let .Some(elem) = host_blood.util.json_next_elem(mut it) else { break }
+        match host_blood.util.json_kind(elem) {
             .Some(.Object) => (),
             _ => return .None,
         }
@@ -442,7 +427,7 @@ priv fn workflow_parse_legacy_refs(c: std.json.Cursor) -> Option<Vec<LegacyRef>>
 
 priv fn workflow_parse_legacy_document(document: str) -> Option<Vec<Vec<LegacyRef>>> {
     let c = std.json.Cursor.new(std.bytes.of_str(document))
-    match wf_kind(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Object) => (),
         _ => return .None,
     }
@@ -450,14 +435,14 @@ priv fn workflow_parse_legacy_document(document: str) -> Option<Vec<Vec<LegacyRe
         .Ok(.Some(value)) => value,
         _ => return .None,
     }
-    match wf_kind(workflow) {
+    match host_blood.util.json_kind(workflow) {
         .Some(.Array) => (),
         _ => return .None,
     }
     let groups: Vec<Vec<LegacyRef>> = []
     let it: std.json.Cursor = workflow
     loop {
-        let .Some(elem) = wf_next_elem(mut it) else { break }
+        let .Some(elem) = host_blood.util.json_next_elem(mut it) else { break }
         let .Some(refs) = workflow_parse_legacy_refs(elem) else { return .None }
         groups.push(refs)
     }

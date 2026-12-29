@@ -4,7 +4,6 @@ namespace host_blood.harnesses.providers.vibe
 // Port of apps/host/src/harnesses/providers/vibe/worker/command.rs and the closed
 // CodeDB request schema in apps/host/src/toolkits/codedb/{terminal,schema,view}.rs.
 
-pub const VIBE_COMMAND_MAX_DESCRIPTOR_ARGS: u64 = 4
 pub const VIBE_COMMAND_MAX_REQUEST_BYTES: u64 = 16 * 1024
 
 /// Validate a Vibe worker command descriptor JSON array (`args.len() == 4` and
@@ -39,15 +38,6 @@ pub fn vibe_command_socket_path_fits(path: str) -> bool {
     !path.is_empty() && path.len() < 108u64 && !path.contains("\0")
 }
 
-priv fn vibe_command_has_control(value: str) -> bool {
-    for scalar in value.chars() {
-        if scalar < 32 || (scalar >= 127 && scalar <= 159) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn vibe_command_char_count(value: str) -> u64 {
     let count: u64 = 0u64
     for _ in value.chars() {
@@ -80,7 +70,7 @@ priv fn vibe_command_path_allowed(path: str, directory: bool) -> bool {
     if path.contains("\\") || path.contains(":") {
         return false
     }
-    if vibe_command_has_control(path.clone()) {
+    if host_blood.util.has_control_char(path.clone()) {
         return false
     }
     let parts = path.split("/")

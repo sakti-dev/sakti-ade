@@ -36,67 +36,6 @@ pub fn codex_valid_token(value: str) -> bool {
     true
 }
 
-priv fn cdx_tr_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
-priv fn cdx_tr_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
-/// Reject duplicate object keys at every depth, matching the Rust `Unique` reader.
-priv fn cdx_tr_json_unique(c: std.json.Cursor) -> bool {
-    let kind = match try c.kind() {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    match kind {
-        .Object => {
-            let seen: Set<str> = Set.new()
-            let it = c
-            loop {
-                match cdx_tr_next_field(mut it) {
-                    .Some(field) => {
-                        let key = match try field.key_str() {
-                            .Ok(text) => text,
-                            .Err(_) => return false,
-                        }
-                        if !seen.insert(key) {
-                            return false
-                        }
-                        if !cdx_tr_json_unique(field.value) {
-                            return false
-                        }
-                    },
-                    .None => break,
-                }
-            }
-            true
-        },
-        .Array => {
-            let it = c
-            loop {
-                match cdx_tr_next_elem(mut it) {
-                    .Some(elem) => {
-                        if !cdx_tr_json_unique(elem) {
-                            return false
-                        }
-                    },
-                    .None => break,
-                }
-            }
-            true
-        },
-        _ => true,
-    }
-}
-
 /// Classify a decoded JSON-RPC frame envelope into Reply, Request, or Notice.
 /// Port from `client/transport.rs:28-49`.
 pub fn codex_classify_frame(frame_json: str) -> CodexFrameKind fails { CodexClientError } {
@@ -105,7 +44,7 @@ pub fn codex_classify_frame(frame_json: str) -> CodexFrameKind fails { CodexClie
     }
     let frame = std.json.decode<std.json.Value>(frame_json.clone()) ?? fail .Protocol
     let frame_bytes = std.bytes.of_str(frame_json)
-    if !cdx_tr_json_unique(std.json.Cursor.new(frame_bytes)) {
+    if !host_blood.util.json_unique(std.json.Cursor.new(frame_bytes)) {
         fail .Protocol
     }
     if frame.kind() != .Object {

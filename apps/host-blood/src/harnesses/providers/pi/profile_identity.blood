@@ -3,15 +3,6 @@ namespace host_blood.harnesses.providers.pi
 priv const PI_PROFILE_LIMIT: u64 = 1024 * 1024
 priv const PI_PROFILE_KEY_LIMIT: u64 = 4096
 
-fn pi_profile_has_control(value: str) -> bool {
-    for scalar in value.chars() {
-        if scalar < 32 || (scalar >= 127 && scalar <= 159) {
-            return true
-        }
-    }
-    false
-}
-
 fn pi_profile_hex_lower(bytes: [u8; 32]) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     for i in 0..32 {
@@ -112,29 +103,8 @@ fn pi_profile_read_path(path: str) -> Option<str> needs {
     .Some(text)
 }
 
-priv fn pi_cursor_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
-fn pi_cursor_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
-fn pi_cursor_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
 priv fn pi_cursor_str(c: std.json.Cursor) -> Option<str> {
-    if pi_cursor_kind(c) != .Some(.Str) {
+    if host_blood.util.json_kind(c) != .Some(.Str) {
         return .None
     }
     match try c.as_str() {
@@ -164,7 +134,7 @@ fn pi_object_field_raw_last(text: str, key: str) -> Option<str> {
     let found: Option<str> = .None
     let it = c
     loop {
-        match pi_cursor_next_field(mut it) {
+        match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 let name = match try field.key_str() {
                     .Ok(value) => value,
@@ -184,7 +154,7 @@ fn pi_object_field_raw_last(text: str, key: str) -> Option<str> {
 fn pi_json_kind(text: str) -> Option<std.json.Kind> {
     let bytes = std.bytes.of_str(text)
     let c = std.json.Cursor.new(bytes)
-    pi_cursor_kind(c)
+    host_blood.util.json_kind(c)
 }
 
 fn pi_json_string(text: str) -> Option<str> {
@@ -197,11 +167,11 @@ priv fn pi_headers_absent(text: str) -> bool {
     let .Some(headers) = pi_object_field_raw_last(text, "headers") else { return true }
     let bytes = std.bytes.of_str(headers)
     let c = std.json.Cursor.new(bytes)
-    if pi_cursor_kind(c) != .Some(.Object) {
+    if host_blood.util.json_kind(c) != .Some(.Object) {
         return false
     }
     let it = c
-    match pi_cursor_next_field(mut it) {
+    match host_blood.util.json_next_field(mut it) {
         .Some(_) => false,
         .None => true,
     }
@@ -278,7 +248,7 @@ priv fn pi_resolve_credential(value: str) -> Option<str> needs { std.sys.Env } {
     } else {
         trimmed.clone()
     }
-    if key.is_empty() || key.len() > PI_PROFILE_KEY_LIMIT || pi_profile_has_control(key.clone()) {
+    if key.is_empty() || key.len() > PI_PROFILE_KEY_LIMIT || host_blood.util.has_control_char(key.clone()) {
         return .None
     }
     .Some(key)
@@ -321,7 +291,7 @@ priv fn pi_canonical_number(raw: str) -> Option<str> {
 /// insertion-order maps: normalized scalars, original member order, and
 /// duplicate keys collapsed to their last value at the first key position.
 priv fn pi_canonical_cursor(c: std.json.Cursor, mut out: std.bytes.Bytes) -> bool {
-    let .Some(kind) = pi_cursor_kind(c) else { return false }
+    let .Some(kind) = host_blood.util.json_kind(c) else { return false }
     match kind {
         .Null => {
             out.push_str("null")
@@ -351,7 +321,7 @@ priv fn pi_canonical_cursor(c: std.json.Cursor, mut out: std.bytes.Bytes) -> boo
             let first = true
             let it = c
             loop {
-                match pi_cursor_next_elem(mut it) {
+                match host_blood.util.json_next_elem(mut it) {
                     .Some(elem) => {
                         if !first {
                             out.push_str(",")
@@ -371,7 +341,7 @@ priv fn pi_canonical_cursor(c: std.json.Cursor, mut out: std.bytes.Bytes) -> boo
             let members: Map<str, str> = Map.new()
             let it = c
             loop {
-                match pi_cursor_next_field(mut it) {
+                match host_blood.util.json_next_field(mut it) {
                     .Some(field) => {
                         let key = match try field.key_str() {
                             .Ok(value) => value,
@@ -539,7 +509,7 @@ fn pi_select_configured_model(
     let count: u64 = 0
     let it = c
     loop {
-        match pi_cursor_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(elem) => {
                 let .Some(model_raw) = pi_cursor_raw_str(elem) else { return .None }
                 if pi_model_id_matches(model_raw, id) {

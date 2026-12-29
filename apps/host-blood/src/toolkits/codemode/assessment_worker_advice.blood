@@ -26,24 +26,10 @@ pub fn worker_assessment_action_allowed(action: str) -> bool {
 // custom `deserialize_with` keeps an Option field mandatory. The action must be
 // a literal string, never an externally tagged object such as {"retry":null}.
 
-priv fn wa_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
 priv fn wa_str(c: std.json.Cursor) -> Option<str> {
-    if wa_kind(c) != .Some(.Str) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Str) { return .None }
     match try c.as_str() {
         .Ok(value) => .Some(value),
-        .Err(_) => .None,
-    }
-}
-
-priv fn wa_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
         .Err(_) => .None,
     }
 }
@@ -187,7 +173,7 @@ priv fn wa_parse_object(raw: str) -> Option<WorkerAssessmentAdvice> {
     let _ = std.json.decode<std.json.Value>(raw.clone()) ?? return .None
     let src: Vec<u8> = std.bytes.of_str(raw)
     let root = std.json.Cursor.new(src)
-    if wa_kind(root) != .Some(.Object) { return .None }
+    if host_blood.util.json_kind(root) != .Some(.Object) { return .None }
     let action = ""
     let action_seen = false
     let reason = ""
@@ -196,7 +182,7 @@ priv fn wa_parse_object(raw: str) -> Option<WorkerAssessmentAdvice> {
     let direction_seen = false
     let it = root
     loop {
-        match wa_next_field(mut it) {
+        match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 if field.key_eq("action") {
                     if action_seen { return .None }
@@ -209,7 +195,7 @@ priv fn wa_parse_object(raw: str) -> Option<WorkerAssessmentAdvice> {
                 } else if field.key_eq("suggested_direction") {
                     if direction_seen { return .None }
                     direction_seen = true
-                    let kind = wa_kind(field.value) ?? return .None
+                    let kind = host_blood.util.json_kind(field.value) ?? return .None
                     if kind == .Null {
                         direction = .None
                     } else if kind == .Str {

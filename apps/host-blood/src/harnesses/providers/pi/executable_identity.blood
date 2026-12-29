@@ -20,22 +20,8 @@ priv struct PiProbeObservation {
     pub availability: host_blood.agents.Availability,
 }
 
-priv fn pe_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
-priv fn pe_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    match try c.get_field(key) {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
 priv fn pe_str(c: std.json.Cursor) -> Option<str> {
-    if pe_kind(c) != .Some(.Str) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Str) { return .None }
     match try c.as_str() {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
@@ -43,12 +29,12 @@ priv fn pe_str(c: std.json.Cursor) -> Option<str> {
 }
 
 priv fn pe_str_field(c: std.json.Cursor, key: str) -> Option<str> {
-    let .Some(field) = pe_field(c, key) else { return .None }
+    let .Some(field) = host_blood.util.json_field(c, key) else { return .None }
     pe_str(field)
 }
 
 priv fn pe_u64(c: std.json.Cursor) -> Option<u64> {
-    if pe_kind(c) != .Some(.Number) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Number) { return .None }
     match try c.as_u64() {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
@@ -56,40 +42,33 @@ priv fn pe_u64(c: std.json.Cursor) -> Option<u64> {
 }
 
 priv fn pe_i64(c: std.json.Cursor) -> Option<i64> {
-    if pe_kind(c) != .Some(.Number) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Number) { return .None }
     match try c.as_i64() {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
     }
 }
 
-priv fn pe_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
 priv fn pe_fingerprint(c: std.json.Cursor) -> Option<(u64, u64, i64, i64)> {
-    if pe_kind(c) != .Some(.Array) { return .None }
+    if host_blood.util.json_kind(c) != .Some(.Array) { return .None }
     let it = c
     let dev = {
-        let .Some(dev_cursor) = pe_next_elem(mut it) else { return .None }
+        let .Some(dev_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
         pe_u64(dev_cursor) ?? return .None
     }
     let ino = {
-        let .Some(ino_cursor) = pe_next_elem(mut it) else { return .None }
+        let .Some(ino_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
         pe_u64(ino_cursor) ?? return .None
     }
     let ctime = {
-        let .Some(ctime_cursor) = pe_next_elem(mut it) else { return .None }
+        let .Some(ctime_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
         pe_i64(ctime_cursor) ?? return .None
     }
     let nsec = {
-        let .Some(nsec_cursor) = pe_next_elem(mut it) else { return .None }
+        let .Some(nsec_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
         pe_i64(nsec_cursor) ?? return .None
     }
-    match pe_next_elem(mut it) {
+    match host_blood.util.json_next_elem(mut it) {
         .Some(_) => return .None,
         .None => (),
     }
@@ -97,13 +76,13 @@ priv fn pe_fingerprint(c: std.json.Cursor) -> Option<(u64, u64, i64, i64)> {
 }
 
 priv fn pe_validate_models(descriptor: std.json.Cursor) -> bool {
-    let .Some(models) = pe_field(descriptor, "models") else { return false }
-    if pe_kind(models) != .Some(.Array) { return false }
+    let .Some(models) = host_blood.util.json_field(descriptor, "models") else { return false }
+    if host_blood.util.json_kind(models) != .Some(.Array) { return false }
     let it = models
     loop {
-        match pe_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(model) => {
-                if pe_kind(model) != .Some(.Object) { return false }
+                if host_blood.util.json_kind(model) != .Some(.Object) { return false }
                 let .Some(_) = pe_str_field(model, "model_id") else { return false }
                 let .Some(_) = pe_str_field(model, "name") else { return false }
             },
@@ -114,11 +93,11 @@ priv fn pe_validate_models(descriptor: std.json.Cursor) -> bool {
 }
 
 priv fn pe_validate_option_values(option: std.json.Cursor) -> bool {
-    let .Some(values) = pe_field(option, "values") else { return false }
-    if pe_kind(values) != .Some(.Array) { return false }
+    let .Some(values) = host_blood.util.json_field(option, "values") else { return false }
+    if host_blood.util.json_kind(values) != .Some(.Array) { return false }
     let it = values
     loop {
-        match pe_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(value) => {
                 let .Some(_) = pe_str(value) else { return false }
             },
@@ -129,13 +108,13 @@ priv fn pe_validate_option_values(option: std.json.Cursor) -> bool {
 }
 
 priv fn pe_validate_options(descriptor: std.json.Cursor) -> bool {
-    let .Some(options) = pe_field(descriptor, "options") else { return false }
-    if pe_kind(options) != .Some(.Array) { return false }
+    let .Some(options) = host_blood.util.json_field(descriptor, "options") else { return false }
+    if host_blood.util.json_kind(options) != .Some(.Array) { return false }
     let it = options
     loop {
-        match pe_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(option) => {
-                if pe_kind(option) != .Some(.Object) { return false }
+                if host_blood.util.json_kind(option) != .Some(.Object) { return false }
                 let .Some(_) = pe_str_field(option, "option_id") else { return false }
                 let .Some(_) = pe_str_field(option, "name") else { return false }
                 if !pe_validate_option_values(option) { return false }
@@ -150,12 +129,12 @@ priv fn pe_parse_observation(text: str) -> Option<PiProbeObservation> {
     // Validate the whole document and trailing bytes before field lookups.
     let _ = std.json.decode<std.json.Value>(text.clone()) ?? return .None
     let root = std.json.Cursor.new(std.bytes.of_str(text))
-    if pe_kind(root) != .Some(.Object) { return .None }
+    if host_blood.util.json_kind(root) != .Some(.Object) { return .None }
     let .Some(executable) = pe_str_field(root, "executable") else { return .None }
-    let .Some(fingerprint_cursor) = pe_field(root, "fingerprint") else { return .None }
+    let .Some(fingerprint_cursor) = host_blood.util.json_field(root, "fingerprint") else { return .None }
     let .Some(fingerprint) = pe_fingerprint(fingerprint_cursor) else { return .None }
-    let .Some(descriptor) = pe_field(root, "descriptor") else { return .None }
-    if pe_kind(descriptor) != .Some(.Object) { return .None }
+    let .Some(descriptor) = host_blood.util.json_field(root, "descriptor") else { return .None }
+    if host_blood.util.json_kind(descriptor) != .Some(.Object) { return .None }
     let .Some(agent_id) = pe_str_field(descriptor, "agent_id") else { return .None }
     let .Some(_) = pe_str_field(descriptor, "name") else { return .None }
     let .Some(availability_text) = pe_str_field(descriptor, "availability") else { return .None }

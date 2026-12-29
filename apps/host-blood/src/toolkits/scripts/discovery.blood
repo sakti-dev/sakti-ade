@@ -62,15 +62,8 @@ priv struct Discovery {
     outcome: LoadOutcome,
 }
 
-priv fn json_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
 priv fn json_str(c: std.json.Cursor) -> Option<str> {
-    match json_kind(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Str) => match try c.as_str() {
             .Ok(text) => .Some(text),
             .Err(_) => .None,
@@ -80,7 +73,7 @@ priv fn json_str(c: std.json.Cursor) -> Option<str> {
 }
 
 priv fn parse_groups(c: std.json.Cursor) -> Option<Map<str, ScriptGroup>> {
-    match json_kind(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Object) => (),
         _ => return .None,
     }
@@ -97,7 +90,7 @@ priv fn parse_groups(c: std.json.Cursor) -> Option<Map<str, ScriptGroup>> {
             .Err(_) => return .None,
         }
         let value = field.value
-        match json_kind(value) {
+        match host_blood.util.json_kind(value) {
             .Some(.Array) => (),
             _ => return .None,
         }
@@ -131,7 +124,7 @@ priv fn parse_manifest(source: str) -> Option<Manifest> {
         return .None
     }
     let c = std.json.Cursor.new(std.bytes.of_str(source))
-    match json_kind(c) {
+    match host_blood.util.json_kind(c) {
         .Some(.Object) => (),
         _ => return .None,
     }
@@ -140,7 +133,7 @@ priv fn parse_manifest(source: str) -> Option<Manifest> {
     let manager: Option<str> = .None
 
     match try c.opt_field("packageManager") {
-        .Ok(.Some(value)) => match json_kind(value) {
+        .Ok(.Some(value)) => match host_blood.util.json_kind(value) {
             .Some(.Null) => (),
             .Some(.Str) => {
                 let .Some(text) = json_str(value) else { return .None }
@@ -154,7 +147,7 @@ priv fn parse_manifest(source: str) -> Option<Manifest> {
 
     match try c.opt_field("scripts") {
         .Ok(.Some(value)) => {
-            match json_kind(value) {
+            match host_blood.util.json_kind(value) {
                 .Some(.Object) => (),
                 _ => return .None,
             }
@@ -179,7 +172,7 @@ priv fn parse_manifest(source: str) -> Option<Manifest> {
 
     match try c.opt_field("sakti") {
         .Ok(.Some(settings)) => {
-            match json_kind(settings) {
+            match host_blood.util.json_kind(settings) {
                 .Some(.Object) => (),
                 _ => return .None,
             }

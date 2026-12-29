@@ -3,8 +3,6 @@ namespace host_blood.harnesses.providers.vibe
 // Native continuation validation helpers for opted-in Vibe Code Mode turns.
 // Port of apps/host/src/harnesses/providers/vibe/continuity.rs.
 
-pub const VIBE_CONTINUITY_MAX_ID_BYTES: u64 = 128
-
 /// Validate a Vibe continuity session identifier: the canonical lowercase
 /// hyphenated UUID form accepted by Rust `Uuid::parse_str` plus `to_string()`
 /// equality in `vibe/continuity.rs:216-218`.

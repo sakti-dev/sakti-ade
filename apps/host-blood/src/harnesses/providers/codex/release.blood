@@ -4,7 +4,6 @@ namespace host_blood.harnesses.providers.codex
 // Mirrors official full CLI package metadata (version 0.176.0).
 
 pub const CODEX_VERSION: str = "0.176.0"
-pub const CODEX_MAX_PACKAGE: u64 = 224 * 1024 * 1024
 pub const CODEX_EXPANDED_LIMIT: u64 = 512 * 1024 * 1024
 pub const CODEX_ENTRY: str = "runtime/bin/codex"
 pub const CODEX_BINARIES: [str; 3] = [
@@ -29,13 +28,6 @@ pub enum CodexReleaseError {
 pub struct CodexAsset {
     pub target: str,
     pub sha256: str,
-}
-
-@derive(std.Json, Eq)
-pub struct CodexActiveReceipt {
-    pub integrity: str,
-    pub sha256: str,
-    pub npm_tree: Option<str> = .None,
 }
 
 /// Match `release::asset()` for Linux targets.

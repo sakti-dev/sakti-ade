@@ -474,7 +474,7 @@ priv fn vr_scan_local(roots: Vec<str>) -> Option<Vec<VrLocalSkill>> needs { Skil
         }
         if names.len() > VR_DIRECTORY_ENTRIES { return .None }
         for name in names.view_of() {
-            if name.starts_with(".") || name.len() > 255 || vr_has_control(name.clone()) { continue }
+            if name.starts_with(".") || name.len() > 255 || host_blood.util.has_control_char(name.clone()) { continue }
             let directory = std.path.resolve(std.path.join(skills_dir.clone(), name.clone())) catch {
                 _ => continue,
             }
@@ -544,13 +544,6 @@ priv fn vr_local_order(left: VrLocalSkill, right: VrLocalSkill) -> Ordering {
     if left.id < right.id { return .Less }
     if left.id > right.id { return .Greater }
     .Equal
-}
-
-priv fn vr_has_control(value: str) -> bool {
-    for scalar in value.chars() {
-        if scalar < 32 || (scalar >= 127 && scalar <= 159) { return true }
-    }
-    false
 }
 
 /// Rust `read_lock`: the `.skill-lock.json` of one root.

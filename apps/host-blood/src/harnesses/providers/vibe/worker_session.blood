@@ -4,79 +4,12 @@ namespace host_blood.harnesses.providers.vibe
 // and continuity helpers mirroring `apps/host/src/harnesses/providers/vibe/worker_session.rs`.
 // Preserves Rust's empty `CONFORMANT_PINS = &[]` safety boundary.
 
-pub const VIBE_WORKER_ADAPTER: str = "mistral-vibe"
-pub const VIBE_WORKER_OPTION: str = "thinking"
-pub const VIBE_WORKER_SNAPSHOT_FILE: str = "vibe-checkpoint.json"
-pub const VIBE_WORKER_SERIALIZED_LIMIT: u64 = 16 * 1024 * 1024
 pub const VIBE_WORKER_CONFORMANT_PINS: [str; 0] = []
-
-// --- JSON duplicate-key rejection (mirrors codex transport's Cursor helper) --
-
-priv fn vw_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
-priv fn vw_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
-    match try c.next_elem() {
-        .Ok(elem) => elem,
-        .Err(_) => .None,
-    }
-}
-
-/// Reject duplicate object keys at every depth, matching the Rust `Unique` reader.
-priv fn vw_json_unique(c: std.json.Cursor) -> bool {
-    let kind = match try c.kind() {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    match kind {
-        .Object => {
-            let seen: Set<str> = Set.new()
-            let it = c
-            loop {
-                match vw_next_field(mut it) {
-                    .Some(field) => {
-                        let key = match try field.key_str() {
-                            .Ok(text) => text,
-                            .Err(_) => return false,
-                        }
-                        if !seen.insert(key) {
-                            return false
-                        }
-                        if !vw_json_unique(field.value) {
-                            return false
-                        }
-                    },
-                    .None => break,
-                }
-            }
-            true
-        },
-        .Array => {
-            let it = c
-            loop {
-                match vw_next_elem(mut it) {
-                    .Some(elem) => {
-                        if !vw_json_unique(elem) {
-                            return false
-                        }
-                    },
-                    .None => break,
-                }
-            }
-            true
-        },
-        _ => true,
-    }
-}
 
 priv fn vibe_worker_decode_unique(raw: str) -> Option<std.json.Value> {
     let decoded = std.json.decode<std.json.Value>(raw.clone()) ?? return .None
     let bytes = std.bytes.of_str(raw.clone())
-    if !vw_json_unique(std.json.Cursor.new(bytes)) {
+    if !host_blood.util.json_unique(std.json.Cursor.new(bytes)) {
         return .None
     }
     .Some(decoded)
@@ -92,25 +25,6 @@ priv fn vibe_worker_file(files: [(str, str)], path: str) -> Option<str> {
     .None
 }
 
-priv fn vibe_worker_files_from_value(value: std.json.Value) -> Option<Vec<(str, str)>> {
-    let owned = value.clone()
-    match owned {
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            let ks: [str] = keys.slice(0, n)
-            let vs: [std.json.Value] = values.slice(0, n)
-            let files: Vec<(str, str)> = []
-            for index in 0..n {
-                let item = vs[index].clone()
-                let .Some(body) = item.as_str() else { return .None }
-                files.push((ks[index].clone(), body))
-            }
-            .Some(files)
-        },
-        _ => .None,
-    }
-}
-
 priv fn vibe_worker_token(id: str) -> bool {
     if id.is_empty() || id.len() > 256u64 || id == "." || id == ".." {
         return false
@@ -121,22 +35,6 @@ priv fn vibe_worker_token(id: str) -> bool {
             || (byte >= 65u8 && byte <= 90u8)
             || (byte >= 97u8 && byte <= 122u8)
         if !alnum && byte != 95u8 && byte != 45u8 && byte != 46u8 && byte != 58u8 {
-            return false
-        }
-    }
-    true
-}
-
-priv fn vibe_worker_profile_ok(profile: str) -> bool {
-    if profile.len() != 64u64 {
-        return false
-    }
-    let bytes: [u8] = profile
-    for byte in bytes {
-        let hex = (byte >= 48u8 && byte <= 57u8)
-            || (byte >= 97u8 && byte <= 102u8)
-            || (byte >= 65u8 && byte <= 70u8)
-        if !hex {
             return false
         }
     }
@@ -178,45 +76,6 @@ pub fn vibe_worker_snapshot_path_set_valid(files: Vec<(str, str)>) -> bool {
     true
 }
 
-/// Validate `CURRENT` and `generations/<gen>/runtime-state.json` configuration
-/// with duplicate-key rejection.
-pub fn vibe_worker_snapshot_configuration_ok(
-    files: Vec<(str, str)>,
-    model: str,
-    thinking: str,
-) -> bool {
-    let .Some(current_raw) = vibe_worker_file(files.view_of(), "CURRENT".clone()) else {
-        return false
-    }
-    let .Some(current) = vibe_worker_decode_unique(current_raw) else { return false }
-    let .Some(generation_value) = current.get_view("generation") else { return false }
-    let .Some(generation) = generation_value.as_str() else { return false }
-    let runtime_path = "generations/${generation}/runtime-state.json"
-    let .Some(runtime_raw) = vibe_worker_file(files.view_of(), runtime_path.clone()) else {
-        return false
-    }
-    let .Some(runtime) = vibe_worker_decode_unique(runtime_raw) else { return false }
-    let lifetime: Option<str> = match runtime.get_view("storage_lifetime") {
-        .Some(value) => value.as_str(),
-        .None => .None,
-    }
-    if lifetime != .Some("persistent".clone()) {
-        return false
-    }
-    let .Some(metadata) = runtime.get_view("session_metadata") else { return false }
-    let active_model: Option<str> = match metadata.get_view("active_model") {
-        .Some(value) => value.as_str(),
-        .None => .None,
-    }
-    if active_model != .Some(model.clone()) {
-        return false
-    }
-    let reasoning_effort: Option<str> = match metadata.get_view("reasoning_effort") {
-        .Some(value) => value.as_str(),
-        .None => .None,
-    }
-    reasoning_effort == .Some(thinking.clone())
-}
 
 /// Verify completed single-turn `sakti_codemode` tool-call/result pairs and
 /// return the sorted/unique completed `script_id` list.
@@ -454,68 +313,6 @@ pub fn vibe_worker_settled_results(
     }
     scripts.sort()
     .Some(scripts)
-}
-
-/// Validate a serialized Vibe Worker checkpoint JSON string against expected
-/// session ID, model, thinking option, and selection JSON.
-pub fn vibe_worker_checkpoint_valid(
-    raw_json: str,
-    session_id: str,
-    expected_model: str,
-    expected_thinking: str,
-    expected_selection_json: str,
-) -> bool {
-    if raw_json.len() > VIBE_WORKER_SERIALIZED_LIMIT {
-        return false
-    }
-    if !vibe_worker_valid_id(session_id.clone()) {
-        return false
-    }
-    let .Some(saved) = vibe_worker_decode_unique(raw_json) else { return false }
-    let saved_session: Option<str> = match saved.get_view("session_id") {
-        .Some(value) => value.as_str(),
-        .None => .None,
-    }
-    if saved_session != .Some(session_id.clone()) {
-        return false
-    }
-    let effective_model: Option<str> = match saved.get_view("effective_model") {
-        .Some(value) => value.as_str(),
-        .None => .None,
-    }
-    if effective_model != .Some(expected_model.clone()) {
-        return false
-    }
-    let .Some(profile_value) = saved.get_view("profile") else { return false }
-    let .Some(profile) = profile_value.as_str() else { return false }
-    if !vibe_worker_profile_ok(profile) {
-        return false
-    }
-    let selection_value = match try saved.get("selection") {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    let selection_json = std.json.encode(selection_value)
-    let saved_selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? {
-        return false
-    }
-    let expected_selection = std.json.decode<host_blood.agents.Selection>(expected_selection_json.clone()) ?? return false
-    if saved_selection != expected_selection {
-        return false
-    }
-    let vibe_session = match try saved.get("vibe_session") {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    let files_value = match try vibe_session.get("files") {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    let .Some(files) = vibe_worker_files_from_value(files_value) else { return false }
-    if !vibe_worker_snapshot_path_set_valid(files.clone()) {
-        return false
-    }
-    vibe_worker_snapshot_configuration_ok(files, expected_model, expected_thinking)
 }
 
 /// Build the Vibe Worker account identity domain JSON array.

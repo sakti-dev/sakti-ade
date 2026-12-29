@@ -5,7 +5,6 @@ namespace host_blood.harnesses.providers.vibe
 
 pub const VIBE_PLAN_SNAPSHOT_LIMIT: u64 = 8 * 1024 * 1024
 pub const VIBE_PLAN_MAX_FILES: u64 = 256
-pub const VIBE_PLAN_CONFIG_LIMIT: u64 = 1024 * 1024
 
 @derive(Copy, Eq)
 pub enum VibePlanError {

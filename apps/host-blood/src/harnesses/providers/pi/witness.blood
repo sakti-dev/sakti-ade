@@ -44,18 +44,6 @@ pub fn pi_witness_runtime(role: str, stamp: str) -> str {
     scoped
 }
 
-/// Revalidation compares against current identity resolved inside the Host.
-/// A saved witness cannot provide either of these current values.
-pub fn matches_pi_witness(
-    saved: PiPreOfferWitness, role: str, current_runtime: str, current_profile: str,
-) -> bool {
-    if current_runtime.is_empty() || current_profile.is_empty() || saved.salt.is_empty() {
-        return false
-    }
-    saved.runtime == pi_witness_runtime(role, current_runtime)
-        && saved.profile == current_profile
-}
-
 /// The native Pi pre-offer roles accepted by the reference Host's
 /// `PiPreOffer::validate_role`.
 pub fn pi_witness_role_supported(role: str) -> bool {

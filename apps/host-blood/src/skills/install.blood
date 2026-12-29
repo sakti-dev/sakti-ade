@@ -856,13 +856,6 @@ pub fn read_pinned_revision(
 
 // --- Local inventory and publication -----------------------------------------
 
-priv fn local_has_control(value: str) -> bool {
-    for scalar in value.chars() {
-        if scalar < 32 || (scalar >= 127 && scalar <= 159) { return true }
-    }
-    false
-}
-
 priv fn local_enabled(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let present = try {
@@ -904,7 +897,7 @@ priv fn scan_local(path: str, roots: Vec<str>) -> Vec<LocalEntry> needs {
         let skills_dir = std.path.join(root.clone(), "skills")
         let names = SkillFs.names(skills_dir.clone()) catch { _ => continue }
         for name in names.view_of() {
-            if name.starts_with(".") || name.len() > 255 || local_has_control(name.clone()) { continue }
+            if name.starts_with(".") || name.len() > 255 || host_blood.util.has_control_char(name.clone()) { continue }
             let child = std.path.join(skills_dir.clone(), name.clone())
             let resolved = std.path.resolve(child) ?? continue
             if seen.contains(resolved.clone()) { continue }

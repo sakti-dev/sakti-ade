@@ -93,22 +93,8 @@ pub fn codex_adapter_release(move state: std.sync.Mutex<CodexAdapterState>) -> (
 
 // --- Local JSON and process helpers ----------------------------------------
 
-priv fn cdx_sess_cursor_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
-    match try c.kind() {
-        .Ok(kind) => .Some(kind),
-        .Err(_) => .None,
-    }
-}
-
-priv fn cdx_sess_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
-    match try c.next_field() {
-        .Ok(field) => field,
-        .Err(_) => .None,
-    }
-}
-
 priv fn cdx_sess_cursor_str(c: std.json.Cursor) -> Option<str> {
-    if cdx_sess_cursor_kind(c) != .Some(.Str) {
+    if host_blood.util.json_kind(c) != .Some(.Str) {
         return .None
     }
     match try c.as_str() {
@@ -134,7 +120,7 @@ priv fn cdx_sess_field_raw(text: str, key: str) -> Option<str> {
     let found: Option<str> = .None
     let it = c
     loop {
-        match cdx_sess_next_field(mut it) {
+        match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 let name = match try field.key_str() {
                     .Ok(value) => value,
@@ -165,13 +151,13 @@ priv fn cdx_sess_str_field(text: str, key: str) -> Option<str> {
 priv fn cdx_sess_json_is_null(text: str) -> bool {
     let bytes = std.bytes.of_str(text)
     let c = std.json.Cursor.new(bytes)
-    cdx_sess_cursor_kind(c) == .Some(.Null)
+    host_blood.util.json_kind(c) == .Some(.Null)
 }
 
 priv fn cdx_sess_json_is_object(text: str) -> bool {
     let bytes = std.bytes.of_str(text)
     let c = std.json.Cursor.new(bytes)
-    cdx_sess_cursor_kind(c) == .Some(.Object)
+    host_blood.util.json_kind(c) == .Some(.Object)
 }
 
 priv fn cdx_sess_map_error(err: CodexClientError) -> host_blood.agents.AdapterError {
@@ -867,15 +853,6 @@ priv fn cdx_sess_forbidden_item_prefix(method: str, policy: CodexPolicy) -> bool
         },
     }
 }
-
-pub const CODEX_APP_SERVER_ARGS: [str; 6] = [
-    "app-server",
-    "--strict-config",
-    "--listen",
-    "stdio://",
-    "-c",
-    "cli_auth_credentials_store=\"file\"",
-]
 
 /// Resolve the Codex app-server executable (`SAKTI_CODEX_BIN` overrides
 /// `PATH`; an invalid override does not fall back).

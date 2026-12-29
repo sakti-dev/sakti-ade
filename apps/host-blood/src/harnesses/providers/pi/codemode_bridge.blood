@@ -326,8 +326,8 @@ priv fn pl_ready_names_valid(params_raw: str) -> bool {
     let bytes = std.bytes.of_str(names_raw)
     let cursor = std.json.Cursor.new(bytes)
     let it = cursor
-    let .Some(first) = pi_cursor_next_elem(mut it) else { return false }
-    if pi_cursor_next_elem(mut it) is .Some(_) { return false }
+    let .Some(first) = host_blood.util.json_next_elem(mut it) else { return false }
+    if host_blood.util.json_next_elem(mut it) is .Some(_) { return false }
     let .Some(raw) = pi_cursor_raw_str(first) else { return false }
     pi_json_string(raw) == .Some("sakti_codemode")
 }

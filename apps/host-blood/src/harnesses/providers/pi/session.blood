@@ -3,9 +3,6 @@ namespace host_blood.harnesses.providers.pi
 // Native Pi RPC session runner: discovery, fresh sessions, pinned local
 // continuation, and observed pre-offer boundary witnesses.
 
-pub const PI_THINKING_LEVELS: [str; 7] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max",
-]
 pub const PI_MAX_OUTPUT_BYTES: u64 = 32768
 pub const PI_MAX_CONTEXT_BYTES: u64 = 131072
 pub const PI_MAX_PROMPT_BYTES: u64 = 262144
@@ -13,7 +10,6 @@ priv const PI_DEFAULT_SETUP_TIMEOUT_MS: u64 = 15000
 priv const PI_DEFAULT_TURN_TIMEOUT_MS: u64 = 180000
 priv const PI_RETRY_SETTLE_PROBE_MS: u64 = 2000
 priv const PI_CLOSE_WAIT_NS: u64 = 1000000000
-priv const PI_ABORT_WRITE_WAIT_MS: u64 = 200
 priv const PI_NEWLINE: u8 = 0x0a
 
 @derive(Copy, Eq)
@@ -88,7 +84,7 @@ pub struct PiSessionResult {
 // --- Pure session helpers (mirroring Rust `pi/session.rs`) -----------------
 
 pub fn pi_required_string(value: str) -> Option<str> {
-    if value.is_empty() || value.len() > 256u64 || pi_profile_has_control(value.clone()) {
+    if value.is_empty() || value.len() > 256u64 || host_blood.util.has_control_char(value.clone()) {
         return .None
     }
     .Some(value.clone())
@@ -294,8 +290,8 @@ priv fn ps_user_content_matches(message_raw: str, prompt: str) -> bool {
     let bytes = std.bytes.of_str(content_raw)
     let cursor = std.json.Cursor.new(bytes)
     let it = cursor
-    let .Some(first) = pi_cursor_next_elem(mut it) else { return false }
-    if pi_cursor_next_elem(mut it) is .Some(_) { return false }
+    let .Some(first) = host_blood.util.json_next_elem(mut it) else { return false }
+    if host_blood.util.json_next_elem(mut it) is .Some(_) { return false }
     let .Some(block_raw) = pi_cursor_raw_str(first) else { return false }
     ps_str_field(block_raw.clone(), "type") == .Some("text")
         && ps_str_field(block_raw, "text") == .Some(prompt.clone())
@@ -363,7 +359,7 @@ pub fn pi_parse_descriptor(data_json: str) -> host_blood.agents.AgentDescriptor 
     let it = cursor
     loop {
         if models.len() >= 128u64 { break }
-        match pi_cursor_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(elem) => {
                 let .Some(item_raw) = pi_cursor_raw_str(elem) else { fail .Protocol }
                 let provider = ps_str_field(item_raw.clone(), "provider") ?? fail .Protocol
@@ -659,7 +655,7 @@ priv fn ps_extract_text_content(message_raw: str) -> str fails { PiSessionError 
     let cursor = std.json.Cursor.new(bytes)
     let it = cursor
     loop {
-        match pi_cursor_next_elem(mut it) {
+        match host_blood.util.json_next_elem(mut it) {
             .Some(elem) => {
                 let .Some(chunk_raw) = pi_cursor_raw_str(elem) else { fail .Protocol }
                 if ps_str_field(chunk_raw.clone(), "type") == .Some("text") {
