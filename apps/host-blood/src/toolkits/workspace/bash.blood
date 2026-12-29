@@ -718,20 +718,6 @@ priv fn lab_same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
         && std.sys.stat_ino(a) == std.sys.stat_ino(b)
 }
 
-priv fn lab_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 priv fn lab_opened_dir_matches(dir: std.os.DirFd, cstat: std.sys.CStat, root_mnt: u64) -> bool needs { std.os.Libc } {
     let inner = std.os.DirFd.fstatat(dir, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
         std.os.Errno { .. } => return false
@@ -1300,7 +1286,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
         .Some(value) => value,
         .None => fail .Unavailable,
     }
-    if !lab_bytes_eq(root_identity.view_of(), authorization.root_identity.view_of()) {
+    if !host_blood.util.bytes_eq(root_identity.view_of(), authorization.root_identity.view_of()) {
         fail .StaleAttempt
     }
     let root_mnt = match lab_dir_mnt_id(root_dir) {
@@ -1325,7 +1311,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
     let cwd_dev = std.sys.stat_dev(cwd_stat)
     let cwd_ino = std.sys.stat_ino(cwd_stat)
     std.os.DirFd.close_quiet(move cwd_dir)
-    if !lab_bytes_eq(cwd_identity.view_of(), authorization.cwd_identity.view_of()) {
+    if !host_blood.util.bytes_eq(cwd_identity.view_of(), authorization.cwd_identity.view_of()) {
         fail .StaleAttempt
     }
     match cwd_mnt {
@@ -1351,7 +1337,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
         },
     }
     std.os.DirFd.close_quiet(move verified)
-    if !lab_bytes_eq(verified_identity.view_of(), root_identity.view_of()) {
+    if !host_blood.util.bytes_eq(verified_identity.view_of(), root_identity.view_of()) {
         fail .StaleAttempt
     }
 
@@ -1449,7 +1435,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
         },
     }
     std.os.DirFd.close_quiet(move after_stage)
-    if !lab_bytes_eq(after_identity.view_of(), root_identity.view_of()) {
+    if !host_blood.util.bytes_eq(after_identity.view_of(), root_identity.view_of()) {
         fail .StaleAttempt
     }
 

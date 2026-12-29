@@ -404,10 +404,6 @@ priv fn coord_checks_passed(required: Vec<str>, results: Vec<CheckResult>) -> bo
     missing.is_empty()
 }
 
-priv fn coord_field_valid(value: str, max: u64) -> bool {
-    !value.trim().is_empty() && value.len() <= max && !value.contains("\0")
-}
-
 /// Replace the current attempt's checklist. Required items cannot be removed;
 /// a skip needs a reason. Without a launch handoff only the historic boolean
 /// checklist shape is accepted.
@@ -436,7 +432,7 @@ pub fn worker_update_todos(
                 let legacy = std.json.decode<LegacyTodoUpdateArgs>(args_json.clone()) ?? fail .InvalidRequest
                 if legacy.todos.len() > 32u64 { fail .InvalidRequest }
                 for item in legacy.todos.view_of() {
-                    if !coord_field_valid(item.text, 256u64) { fail .InvalidRequest }
+                    if !host_blood.util.non_empty_field(item.text, 256u64) { fail .InvalidRequest }
                 }
                 coord_save_todos(tx, run.clone(), [], ts_ms)?
                 "{\"updated\":true}"
@@ -463,7 +459,7 @@ pub fn worker_message_leader(
     if args_json.len() > 8192u64 { fail .InvalidRequest }
     let args = std.json.decode<MessageLeaderArgs>(args_json) ?? fail .InvalidRequest
     if !(args.kind == "progress" || args.kind == "question" || args.kind == "blocker")
-        || !coord_field_valid(args.text.clone(), 4096u64)
+        || !host_blood.util.non_empty_field(args.text.clone(), 4096u64)
     {
         fail .InvalidRequest
     }
@@ -539,7 +535,7 @@ pub fn worker_complete(
                     fail CoordinationError.Conflict
                 }
                 if !coord_live_worker(tx, run.clone())? { fail CoordinationError.StaleAttempt }
-                if !coord_field_valid(args.report.clone(), 32768u64) {
+                if !host_blood.util.non_empty_field(args.report.clone(), 32768u64) {
                     return CheckOutcome {
                         replay: .None,
                         blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"A nonempty report of at most 32 KiB is required\"}"),

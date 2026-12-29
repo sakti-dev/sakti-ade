@@ -51,13 +51,7 @@ pub fn relative_path(raw: str) -> Option<str> {
 
 /// Whether canonical `path` names an entry strictly under canonical `root`.
 pub fn under(root: str, path: str) -> bool {
-    if path.len() <= root.len() || !path.starts_with(root) {
-        return false
-    }
-    if root.ends_with("/") {
-        return true
-    }
-    path.byte(root.len()) == '/'
+    host_blood.util.path_under(root, path)
 }
 
 /// The canonical root of one grant, checked to be a directory.

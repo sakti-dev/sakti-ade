@@ -358,14 +358,14 @@ pub fn adjust_slices(
                 if retired_all.contains(row.id.clone()) {
                     continue
                 }
-                if !adjust_contains(projects, row.project_id) {
+                if !host_blood.util.contains_str(projects, row.project_id) {
                     fail Error.InvalidRequest
                 }
                 let _ = effective_ids.insert(row.id.clone())
                 effective.push(adjust_deliverable(row))
             }
             for slice in request.add.view_of() {
-                if !adjust_contains(projects, slice.project_id) {
+                if !host_blood.util.contains_str(projects, slice.project_id) {
                     fail Error.InvalidRequest
                 }
                 let _ = effective_ids.insert(slice.id.clone())
@@ -621,15 +621,6 @@ priv fn adjust_find_slice(existing: Vec<AdjustSlice>, id: str) -> Option<AdjustS
         }
     }
     .None
-}
-
-priv fn adjust_contains(values: Vec<str>, value: str) -> bool {
-    for item in values.view_of() {
-        if item.clone() == value {
-            return true
-        }
-    }
-    false
 }
 
 priv fn adjust_ancestors(starts: Vec<str>, decls: Vec<host_blood.missions.specify.Deliverable>) -> Set<str> {

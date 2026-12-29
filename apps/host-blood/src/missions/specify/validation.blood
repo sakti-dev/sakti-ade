@@ -146,7 +146,7 @@ priv fn validate_inner(
         fail .InvalidRequest
     }
     for id in unique.view_of() {
-        if !contains(member_ids, id) {
+        if !host_blood.util.contains_str(member_ids, id) {
             fail .InvalidRequest
         }
     }
@@ -229,8 +229,8 @@ priv fn validate_deliverables_inner(
             fail .DeliverableInvalidTitle
         }
         if !valid_uuid(deliverable.project_id)
-            || !contains(member_ids, deliverable.project_id)
-            || !contains(project_ids, deliverable.project_id)
+            || !host_blood.util.contains_str(member_ids, deliverable.project_id)
+            || !host_blood.util.contains_str(project_ids, deliverable.project_id)
         {
             fail .DeliverableWrongProject
         }
@@ -331,16 +331,6 @@ priv fn has_cycle(deliverables: Vec<Deliverable>) -> bool {
         }
     }
     visited != deliverables.len()
-}
-
-/// Whether a list contains one exact value.
-pub fn contains(values: Vec<str>, value: str) -> bool {
-    for candidate in values.view_of() {
-        if candidate.clone() == value {
-            return true
-        }
-    }
-    false
 }
 
 /// A verification check must name a literal, portable relative script path

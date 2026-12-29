@@ -321,13 +321,8 @@ priv fn approval_uuid(value: str) -> bool {
     }
 }
 
-priv fn approval_val_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<sql.Val> {
-    let .Some(row) = rows.items.get_cloned(ordinal) else { return .None }
-    row.vals.get_cloned(column)
-}
-
 priv fn approval_opt_cell_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(value) = approval_val_at(rows, row, column) else { return .None }
+    let .Some(value) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
     let .Some(text) = value.as_str() else { return .None }
     .Some(text.to_owned())
 }
@@ -337,7 +332,7 @@ priv fn approval_cell_text(rows: sql.Rows, row: u64, column: u64) -> str {
 }
 
 priv fn approval_cell_u64(rows: sql.Rows, row: u64, column: u64) -> u64 {
-    let .Some(value) = approval_val_at(rows, row, column) else { return 0u64 }
+    let .Some(value) = host_blood.db.sql_val_at(rows, row, column) else { return 0u64 }
     let .Some(number) = value.as_i64() else { return 0u64 }
     if number < 0i64 { return 0u64 }
     number.to_u64()

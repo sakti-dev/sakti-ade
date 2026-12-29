@@ -133,17 +133,6 @@ priv fn profiles_valid_id_list(list: Vec<str>) -> bool {
 /// The Rust `pi` custom model grammar: `provider/model`, both parts within the
 /// allowed token bytes and neither starting with `-`; the model part may hold
 /// further slashes.
-priv fn profiles_pi_byte(byte: u8) -> bool {
-    (byte >= 48 && byte <= 57)
-        || (byte >= 65 && byte <= 90)
-        || (byte >= 97 && byte <= 122)
-        || byte == 45
-        || byte == 95
-        || byte == 46
-        || byte == 47
-        || byte == 58
-}
-
 priv fn profiles_pi_custom_valid(id: str) -> bool {
     let slash = try { id.find("/")? } catch { _ => return false }
     if slash == 0 || slash + 1 >= id.len() {
@@ -157,7 +146,7 @@ priv fn profiles_pi_custom_valid(id: str) -> bool {
         if (ordinal == 0 || ordinal == slash + 1) && byte == 45 {
             return false
         }
-        if !profiles_pi_byte(byte) {
+        if !host_blood.util.is_model_component_byte(byte) {
             return false
         }
     }

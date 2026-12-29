@@ -527,15 +527,9 @@ priv fn cd_basename(path: str) -> str {
     parts[parts.len() - 1u64].clone()
 }
 
-priv fn cd_under(root: str, path: str) -> bool {
-    if path.len() <= root.len() || !path.starts_with(root) { return false }
-    if root.ends_with("/") { return true }
-    path.byte(root.len()) == '/'
-}
-
 priv fn cd_starts(path: str, base: str) -> bool {
     if path == base { return true }
-    cd_under(base, path)
+    host_blood.util.path_under(base, path)
 }
 
 priv fn cd_safe_directory(path: str) -> bool needs { std.sys.Fs } {

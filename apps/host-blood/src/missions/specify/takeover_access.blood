@@ -115,7 +115,7 @@ pub fn effective_takeover_permission_mode(
                     }
                     if !rows.is_empty() {
                         let .Some(label) = ta_text(rows, 0, 0) else { return .Err(.Unavailable) }
-                        return .Ok(ta_parse_mode(label) ?? .AskForApproval)
+                        return .Ok(host_blood.toolkits.codemode.parse_approval_mode(label) ?? .AskForApproval)
                     }
                 }
                 let canonical = ta_effective_mode_tx(tx, mission_id.clone()) catch {
@@ -429,15 +429,6 @@ priv fn ta_optional_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<st
 
 priv fn ta_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
     sql_u64_cell(rows, ordinal, column)
-}
-
-priv fn ta_parse_mode(label: str) -> Option<host_blood.missions.delivery.PermissionMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
 }
 
 priv fn ta_mode_from_capability(

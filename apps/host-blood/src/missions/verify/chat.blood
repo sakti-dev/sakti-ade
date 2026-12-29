@@ -188,22 +188,11 @@ priv struct RunKindStateRow {
 }
 
 priv fn vc_table_exists(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } {
-    let found = tx.scalar_opt<i64>(
-        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
-    ) catch { _ => return false }
-    found is .Some(_)
+    try { host_blood.db.sql_table_exists_tx(tx, name)? } catch { _ => false }
 }
 
 priv fn vc_canonical(value: str) -> bool {
     host_blood.workers.attempt_details.canonical_uuid(value)
-}
-
-priv fn vc_valid_field(value: str, limit: u64) -> bool {
-    if value.trim().is_empty() || value.len() > limit { return false }
-    for scalar in value.chars() {
-        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) { return false }
-    }
-    true
 }
 
 priv fn vc_valid_selection(raw: str) -> bool {
@@ -212,7 +201,7 @@ priv fn vc_valid_selection(raw: str) -> bool {
         .Err(_) => return false,
     }
     let c = selection.configuration
-    if !vc_valid_field(c.agent_id.clone(), 64u64) { return false }
+    if !host_blood.util.is_clean_label(c.agent_id.clone(), 64u64) { return false }
     let first = c.agent_id.byte(0u64)
     if first < 97u8 || first > 122u8 { return false }
     for index in 0..c.agent_id.len() {
@@ -222,16 +211,16 @@ priv fn vc_valid_selection(raw: str) -> bool {
         if !ok { return false }
     }
     if c.model is .Some(model) {
-        if !vc_valid_field(model, 256u64) { return false }
+        if !host_blood.util.is_clean_label(model, 256u64) { return false }
     }
     if selection.profile_id is .Some(profile) {
         if !vc_canonical(profile) { return false }
     }
     if c.options.len() > 32u64 { return false }
     for key in c.options.keys_view() {
-        if !vc_valid_field(key, 64u64) { return false }
+        if !host_blood.util.is_clean_label(key, 64u64) { return false }
         let .Some(value) = c.options.get_view(key) else { return false }
-        if !vc_valid_field(value, 256u64) { return false }
+        if !host_blood.util.is_clean_label(value, 256u64) { return false }
     }
     true
 }

@@ -227,18 +227,11 @@ priv fn lc_valid_worker(config: host_blood.agents.Configuration) -> bool {
     }
     if config.options.len() > 32u64 { return false }
     for key in config.options.keys_view() {
-        if !lc_option_key(key.clone()) { return false }
+        if !host_blood.agents.provider_option_key_valid(host_blood.agents.provider_spec(.Vibe), key.clone()) { return false }
         let .Some(value) = config.options.get_view(key) else { return false }
         if !lc_selection_value(value) { return false }
     }
     true
-}
-
-priv fn lc_option_key(key: str) -> bool {
-    key == "thinking" || key == "reasoning" || key == "reasoning_effort"
-        || key == "reasoning-effort" || key == "thought_level"
-        || key == "thought-level" || key == "thinking_level"
-        || key == "thinkingLevel"
 }
 
 priv fn lc_selection_value(value: str) -> bool {

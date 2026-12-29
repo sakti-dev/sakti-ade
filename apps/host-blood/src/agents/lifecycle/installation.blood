@@ -226,13 +226,6 @@ impl std.Json for InstallLedger {
     }
 }
 
-priv fn install_path_within(root: str, path: str) -> bool {
-    if path == root { return true }
-    if !path.starts_with(root.clone()) { return false }
-    if root.ends_with("/") { return true }
-    path.len() > root.len() && path.byte(root.len()) == '/'
-}
-
 priv fn install_read_optional_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } fails { HarnessError } {
     let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow) catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None,
@@ -333,7 +326,7 @@ priv fn install_validate_active_fs(
     let path = std.path.join(dir.clone(), active.relative.clone())
     let real = std.path.resolve(path.clone()) catch { _ => return .None }
     let dir_real = std.path.resolve(dir.clone()) catch { _ => return .None }
-    if !install_path_within(dir_real, real.clone()) {
+    if !host_blood.util.path_within(dir_real, real.clone()) {
         return .None
     }
     let stat = std.sys.Fs.lstat(real.clone()) catch { _ => return .None }

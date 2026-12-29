@@ -472,12 +472,6 @@ priv fn ps_git_text(
     }
 }
 
-priv fn ps_without_newline(text: str) -> Option<str> {
-    if !text.ends_with("\n") { return .None }
-    let end = text.len() - 1u64
-    .Some(text[0..end].clone())
-}
-
 priv fn ps_object_is_commit(git: PsGit, where: str, oid: str) -> bool needs {
     std.sys.Process, std.sys.Clock,
 } {
@@ -494,7 +488,7 @@ priv fn ps_object_is_commit(git: PsGit, where: str, oid: str) -> bool needs {
     ) else {
         return false
     }
-    let .Some(line) = ps_without_newline(resolved) else { return false }
+    let .Some(line) = host_blood.util.strip_trailing_newline(resolved) else { return false }
     std.text.ascii_lower_str(line) == oid
 }
 
@@ -524,7 +518,7 @@ priv fn ps_verify_checkout(tree: ViewRoot, git: PsGit) -> Option<PsStamp> needs 
         ["rev-parse", "--path-format=absolute", "--show-toplevel"],
         PS_PATH_LIMIT,
     ) else { return .None }
-    let .Some(top_line) = ps_without_newline(top_text) else { return .None }
+    let .Some(top_line) = host_blood.util.strip_trailing_newline(top_text) else { return .None }
     let top = std.path.resolve(top_line) ?? return .None
     if top != root { return .None }
     let .Some(common_text) = ps_git_text(
@@ -533,7 +527,7 @@ priv fn ps_verify_checkout(tree: ViewRoot, git: PsGit) -> Option<PsStamp> needs 
         ["rev-parse", "--path-format=absolute", "--git-common-dir"],
         PS_PATH_LIMIT,
     ) else { return .None }
-    let .Some(common_line) = ps_without_newline(common_text) else { return .None }
+    let .Some(common_line) = host_blood.util.strip_trailing_newline(common_text) else { return .None }
     let current_common = std.path.resolve(common_line) ?? return .None
     if current_common != common { return .None }
     .Some(PsStamp {

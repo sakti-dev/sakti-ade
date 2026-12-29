@@ -15,10 +15,7 @@ priv const REPLY_LIMIT: u64 = 32768
 // `sql.Db` provided by `sql.sqlite.Open`.
 
 priv fn sql_rows_auto(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
+    host_blood.db.sql_rows_auto(s, params)?
 }
 
 priv fn sql_exec_script_tx(tx: sql.Tx, script: str) -> () needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -29,19 +26,14 @@ priv fn sql_exec_script_tx(tx: sql.Tx, script: str) -> () needs { sql.Db, std.sy
     }
 }
 
-priv fn sql_val_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<sql.Val> {
-    let .Some(row) = rows.items.get_cloned(ordinal) else { return .None }
-    row.vals.get_cloned(column)
-}
-
 priv fn sql_text_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(val) = sql_val_at(rows, ordinal, column) else { return .None }
+    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
     let .Some(text) = val.as_str() else { return .None }
     .Some(text.to_owned())
 }
 
 priv fn sql_i64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(val) = sql_val_at(rows, ordinal, column) else { return .None }
+    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
     val.as_i64()
 }
 
@@ -52,7 +44,7 @@ priv fn sql_u64_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
 }
 
 priv fn sql_blob_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Option<Vec<u8>> {
-    let .Some(val) = sql_val_at(rows, ordinal, column) else { return .None }
+    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
     let .Some(bytes) = val.as_bytes() else { return .None }
     let out: Vec<u8> = []
     for byte in bytes { out.push(byte) }

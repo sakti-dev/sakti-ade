@@ -238,12 +238,6 @@ priv fn ck_git_text(git: ck_GitTool, where: str, args: [str], index: Option<str>
     }
 }
 
-priv fn ck_trim_line(text: str) -> Option<str> {
-    if !text.ends_with("\n") { return .None }
-    let end = text.len() - 1u64
-    .Some(text[0..end].clone())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Durable authority and checked-out identity
 // ---------------------------------------------------------------------------------------------
@@ -589,7 +583,7 @@ priv fn ck_validate_worktree(
     let .Some(admin_text) = ck_git_text(git, path.clone(), ["rev-parse", "--path-format=absolute", "--git-dir"], .None) else {
         return .Err(.Failed)
     }
-    let .Some(admin_line) = ck_trim_line(admin_text) else { return .Err(.Failed) }
+    let .Some(admin_line) = host_blood.util.strip_trailing_newline(admin_text) else { return .Err(.Failed) }
     if !std.path.is_abs(admin_line) { return .Err(.Failed) }
     let .Some(admin) = ck_resolved_or_none(admin_line) else { return .Err(.Failed) }
     let .Some(admin_info) = ck_lstat_id(admin.clone()) else { return .Err(.Failed) }
@@ -625,7 +619,7 @@ priv fn ck_validate_worktree(
     let .Some(detached_text) = ck_git_text(git, path.clone(), ["rev-parse", "--abbrev-ref", "HEAD"], .None) else {
         return .Err(.Failed)
     }
-    let .Some(detached) = ck_trim_line(detached_text) else { return .Err(.Failed) }
+    let .Some(detached) = host_blood.util.strip_trailing_newline(detached_text) else { return .Err(.Failed) }
     if detached != "HEAD" { return .Err(.Failed) }
     if !ck_commit_base(git, path.clone(), base.clone()) { return .Err(.Failed) }
     if !ck_filters_clear(git, path.clone()) { return .Err(.Failed) }
@@ -713,7 +707,7 @@ priv fn ck_commit_base(git: ck_GitTool, where: str, base: str) -> bool needs {
     ) else {
         return false
     }
-    let .Some(oid) = ck_trim_line(text) else { return false }
+    let .Some(oid) = host_blood.util.strip_trailing_newline(text) else { return false }
     oid == base
 }
 
@@ -771,7 +765,7 @@ priv fn ck_snapshot_tree(git: ck_GitTool, worktree: str, base: str) -> Result<st
     let .Some(written) = ck_git_text(git, worktree.clone(), ["write-tree"], .Some(index)) else {
         return .Err(.Failed)
     }
-    let .Some(tree) = ck_trim_line(written) else { return .Err(.Failed) }
+    let .Some(tree) = host_blood.util.strip_trailing_newline(written) else { return .Err(.Failed) }
     if !host_blood.util.is_full_oid(tree.clone()) { return .Err(.Failed) }
     .Ok(tree)
 }
@@ -787,7 +781,7 @@ priv fn ck_tree_of_commit(git: ck_GitTool, where: str, commit: str) -> Option<st
     ) else {
         return .None
     }
-    let .Some(oid) = ck_trim_line(text) else { return .None }
+    let .Some(oid) = host_blood.util.strip_trailing_newline(text) else { return .None }
     if !host_blood.util.is_full_oid(oid.clone()) { return .None }
     .Some(oid)
 }
@@ -815,7 +809,7 @@ priv fn ck_ref_tip(git: ck_GitTool, where: str, reference: str) -> Option<Option
     }) else {
         return .None
     }
-    let .Some(oid) = ck_trim_line(text) else { return .None }
+    let .Some(oid) = host_blood.util.strip_trailing_newline(text) else { return .None }
     if !host_blood.util.is_full_oid(oid.clone()) { return .None }
     .Some(.Some(oid))
 }
@@ -839,7 +833,7 @@ priv fn ck_commit_matches(git: ck_GitTool, where: str, commit: str, base: str, t
     ) else {
         return false
     }
-    let .Some(line) = ck_trim_line(parents) else { return false }
+    let .Some(line) = host_blood.util.strip_trailing_newline(parents) else { return false }
     let fields = line.split(" ")
     if fields.len() != 2u64 { return false }
     fields[0] == commit && fields[1] == base
@@ -862,7 +856,7 @@ priv fn ck_make_commit(git: ck_GitTool, where: str, tree: str, base: str) -> Res
         .Ok(text) => text,
         .Err(_) => return .Err(.Failed),
     }
-    let .Some(oid) = ck_trim_line(text) else { return .Err(.Failed) }
+    let .Some(oid) = host_blood.util.strip_trailing_newline(text) else { return .Err(.Failed) }
     if !host_blood.util.is_full_oid(oid.clone()) { return .Err(.Failed) }
     .Ok(oid)
 }

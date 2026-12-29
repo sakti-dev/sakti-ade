@@ -676,16 +676,6 @@ priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Whether a list already contains `value`.
-priv fn contains_mount(values: Vec<str>, value: str) -> bool {
-    for candidate in values.view_of() {
-        if candidate.clone() == value {
-            return true
-        }
-    }
-    false
-}
-
 /// The registered root path of one saved member, or nothing when the registry no longer has it.
 priv fn project_root(projects: host_blood.projects.Snapshot, project_id: str) -> Option<str> {
     for project in projects.projects.view_of() {
@@ -762,7 +752,7 @@ priv fn prepare_mount(db: str, data_dir: str, mission_id: str) -> MountConfig ne
         }
         let preflight = host_blood.projects.onboarding.Review.preflight(root_path) ?? fail StoreError.Unavailable
         let checkout = preflight.checkout
-        if contains_mount(seen_common, checkout.common_dir) || contains_mount(seen_roots, checkout.root_path) {
+        if host_blood.util.contains_str(seen_common, checkout.common_dir) || host_blood.util.contains_str(seen_roots, checkout.root_path) {
             fail .InvalidRequest
         }
         seen_common.push(checkout.common_dir.clone())
@@ -1202,8 +1192,7 @@ priv fn run_completed_leader_job(
 }
 
 priv fn leader_code_db_available() -> bool needs { std.sys.Env } {
-    let .Some(scanner) = host_blood.toolkits.codemode.scanner_from_env() else { return false }
-    !scanner.is_empty()
+    host_blood.missions.verify.verify_code_db_available()
 }
 
 priv fn completed_leader_runtime_tools() -> Vec<str> needs { std.sys.Env } {

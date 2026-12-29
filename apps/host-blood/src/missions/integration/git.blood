@@ -202,21 +202,11 @@ priv fn same_paths(actual: Vec<str>, expected: Vec<str>) -> bool {
         return false
     }
     for i in 0..actual.len() {
-        if !listed(expected, actual[i].clone()) {
+        if !host_blood.util.contains_str(expected, actual[i].clone()) {
             return false
         }
     }
     true
-}
-
-/// Whether `paths` contains `wanted`.
-priv fn listed(paths: Vec<str>, wanted: str) -> bool {
-    for i in 0..paths.len() {
-        if paths[i] == wanted {
-            return true
-        }
-    }
-    false
 }
 
 /// The commit object that records `tree` on top of `parent`, with a fixed identity and time.

@@ -194,13 +194,6 @@ priv struct LadjExistingRow {
     pub published_round: Option<i64>,
 }
 
-priv fn ladj_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } {
-    let found = tx.scalar_opt<i64>(
-        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
-    ) catch { _ => return false }
-    found is .Some(_)
-}
-
 priv fn ladj_gate(tx: sql.Tx, turn_id: str) -> Option<LadjGate> needs { std.sys.Fs, sql.Db } fails { sql.Error } {
     let row = tx.query_opt<LadjGateRow>(
         sql"SELECT h.build_id AS build_id,h.revision AS revision,h.phase AS phase,h.round AS round,
@@ -296,7 +289,7 @@ priv fn ladj_observe(tx: sql.Tx, build_id: str, slice: LadjGraphSlice) -> LadjOb
     }
     let version: Option<u64> = .None
     let intent: Option<str> = .None
-    if ladj_table_exists_tx(tx, "blood_multi_worker_control") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "blood_multi_worker_control")? } catch { _ => false }) {
         let attempt_bind = host_blood.db.sql_opt_text(attempt.clone())
         let controls = tx.query_opt<LadjControlRow>(
             sql"SELECT generation AS generation,intent AS intent FROM blood_multi_worker_control
@@ -311,7 +304,7 @@ priv fn ladj_observe(tx: sql.Tx, build_id: str, slice: LadjGraphSlice) -> LadjOb
             intent = value.intent
         }
     }
-    let integrated = if ladj_table_exists_tx(tx, "blood_multi_integrations") {
+    let integrated = if (try { host_blood.db.sql_table_exists_tx(tx, "blood_multi_integrations")? } catch { _ => false }) {
         let found = tx.scalar_opt<i64>(
             sql"SELECT 1 FROM blood_multi_integrations WHERE build_id=${build_id.clone()} AND slice_id=${slice.id.clone()} LIMIT 1",
         )?
@@ -403,18 +396,11 @@ priv fn ladj_valid_worker(config: host_blood.agents.Configuration) -> bool {
     }
     if config.options.len() > 32u64 { return false }
     for key in config.options.keys_view() {
-        if !ladj_option_key(key.clone()) { return false }
+        if !host_blood.agents.provider_option_key_valid(host_blood.agents.provider_spec(.Vibe), key.clone()) { return false }
         let .Some(value) = config.options.get_view(key.clone()) else { return false }
         if !ladj_selection_value(value) { return false }
     }
     true
-}
-
-priv fn ladj_option_key(key: str) -> bool {
-    key == "thinking" || key == "reasoning" || key == "reasoning_effort"
-        || key == "reasoning-effort" || key == "thought_level"
-        || key == "thought-level" || key == "thinking_level"
-        || key == "thinkingLevel"
 }
 
 priv fn ladj_selection_value(value: str) -> bool {
@@ -437,19 +423,19 @@ priv fn ladj_proposal_ids_valid(proposal: LeaderAdjustmentProposal) -> bool {
 }
 
 priv fn ladj_project_valid(tx: sql.Tx, build_id: str, project_id: str) -> bool needs { std.sys.Fs, sql.Db } fails { sql.Error } {
-    if ladj_table_exists_tx(tx, "lifecycle_merged_projects") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "lifecycle_merged_projects")? } catch { _ => false }) {
         let merged = tx.scalar_opt<i64>(
             sql"SELECT 1 FROM lifecycle_merged_projects WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()} LIMIT 1",
         )?
         if merged is .Some(_) { return false }
     }
-    if ladj_table_exists_tx(tx, "build_members") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "build_members")? } catch { _ => false }) {
         let rows = tx.scalar_opt<i64>(
             sql"SELECT 1 FROM build_members WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()} AND state='ready' LIMIT 1",
         )?
         if rows is .Some(_) { return true }
     }
-    if ladj_table_exists_tx(tx, "blood_multi_pins") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "blood_multi_pins")? } catch { _ => false }) {
         let rows = tx.scalar_opt<i64>(
             sql"SELECT 1 FROM blood_multi_pins WHERE build_id=${build_id.clone()} AND project_id=${project_id.clone()} LIMIT 1",
         )?
@@ -627,7 +613,7 @@ priv fn ladj_budget_ok(tx: sql.Tx, g: LadjGate) -> bool needs { std.sys.Fs, sql.
     if g.phase == "in_review" { return true }
     let start = 1u64
     let allowance = 3u64
-    if ladj_table_exists_tx(tx, "verify_windows") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "verify_windows")? } catch { _ => false }) {
         let row = tx.query_opt<LadjWindowRow>(
             sql"SELECT start_round AS start_round,allowance AS allowance FROM verify_windows WHERE build_id=${g.build.clone()}",
         )?
@@ -649,7 +635,7 @@ priv fn ladj_receipt(turn_id: str, state: str, published_round: Option<u64>) -> 
 }
 
 priv fn ladj_request_stop(tx: sql.Tx, attempt_id: str, ts_ms: u64) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error } {
-    if !ladj_table_exists_tx(tx, "blood_multi_worker_control") { return () }
+    if !(try { host_blood.db.sql_table_exists_tx(tx, "blood_multi_worker_control")? } catch { _ => false }) { return () }
     let _ = tx.exec(
         sql"UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=${ts_ms.to_i64()}
          WHERE attempt_id=${attempt_id.clone()} AND intent IS NULL
@@ -685,7 +671,7 @@ priv fn ladj_unsettled_leases(tx: sql.Tx, build_id: str) -> bool needs { std.sys
         sql"SELECT 1 FROM blood_multi_attempts WHERE build_id=${build_id.clone()} AND state='active' LIMIT 1",
     )?
     if attempts is .Some(_) { return true }
-    if ladj_table_exists_tx(tx, "blood_multi_worker_control") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "blood_multi_worker_control")? } catch { _ => false }) {
         let intents = tx.scalar_opt<i64>(
             sql"SELECT 1 FROM blood_multi_worker_control WHERE mission_id IN
                (SELECT mission_id FROM blood_multi_builds WHERE build_id=${build_id.clone()})
@@ -758,7 +744,7 @@ priv fn ladj_publish(
     if unsettled { return .Draining }
     let next = g.round.checked_add(1u64) ?? return .Stale
     if g.phase != "build" {
-        if ladj_table_exists_tx(tx, "verify_runs") {
+        if (try { host_blood.db.sql_table_exists_tx(tx, "verify_runs")? } catch { _ => false }) {
             if g.review.clone() is .Some(review) {
                 let _ = tx.exec(
                     sql"UPDATE verify_runs SET state='interrupted',error_code='stale_state',
@@ -775,7 +761,7 @@ priv fn ladj_publish(
         if turn_row is .Some(value) {
             let request_id = value.request_id ?? "".clone()
             let direction = value.prompt ?? "".clone()
-            if ladj_table_exists_tx(tx, "verify_windows") {
+            if (try { host_blood.db.sql_table_exists_tx(tx, "verify_windows")? } catch { _ => false }) {
                 let _ = tx.exec(
                     sql"INSERT INTO verify_windows(build_id,start_round,allowance,direction,request_id)
                      VALUES(${g.build.clone()},${next.to_i64()},3,${direction.clone()},${request_id.clone()}) ON CONFLICT(build_id) DO UPDATE SET
@@ -784,7 +770,7 @@ priv fn ladj_publish(
             }
         }
     }
-    if ladj_table_exists_tx(tx, "toolkit_slice_changes") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "toolkit_slice_changes")? } catch { _ => false }) {
         for bound in selected.view_of() {
             if bound.integrated { continue }
             let _ = tx.exec(
@@ -793,7 +779,7 @@ priv fn ladj_publish(
             ) catch { _ => fail .StoreUnavailable }
         }
     }
-    if ladj_table_exists_tx(tx, "lifecycle_rework") {
+    if (try { host_blood.db.sql_table_exists_tx(tx, "lifecycle_rework")? } catch { _ => false }) {
         let _ = tx.exec(
             sql"INSERT INTO lifecycle_rework(build_id,round,graph_json) VALUES(${g.build.clone()},${next.to_i64()},${std.json.encode(extra.clone())})",
         ) catch { _ => fail .StoreUnavailable }
@@ -852,7 +838,7 @@ priv fn ladj_publish(
         } else {
             "queued".clone()
         }
-        if ladj_table_exists_tx(tx, "blood_multi_slice_retirements") {
+        if (try { host_blood.db.sql_table_exists_tx(tx, "blood_multi_slice_retirements")? } catch { _ => false }) {
             let _ = tx.exec(
                 sql"INSERT OR REPLACE INTO blood_multi_slice_retirements(
                     build_id,slice_id,request_id,project_id,previous_state,attempt_id,
@@ -926,7 +912,7 @@ pub fn advance_leader_adjustments(path: str, ts_ms: u64) -> u64 needs {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(LEADER_ADJUSTMENT_SCHEMA)?
             sql.tx_write(|mut tx: sql.Tx| -> u64 {
-            if !ladj_table_exists_tx(tx, "leader_adjustments") { return 0u64 }
+            if !(try { host_blood.db.sql_table_exists_tx(tx, "leader_adjustments")? } catch { _ => false }) { return 0u64 }
             let rows = tx.query_as<LadjAdvanceRow>(
                 sql"SELECT j.turn_id AS turn_id,h.mission_id AS mission_id,j.expected_version AS expected_version,
                         j.arguments AS arguments,j.bindings AS bindings
@@ -1041,7 +1027,7 @@ pub fn leader_adjustment_submit(
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(LEADER_ADJUSTMENT_SCHEMA)?
             sql.tx_write(|mut tx: sql.Tx| -> Result<str, LeaderAdjustmentError> {
-            let has_message = ladj_table_exists_tx(tx, "leader_adjustment_messages")
+            let has_message = (try { host_blood.db.sql_table_exists_tx(tx, "leader_adjustment_messages")? } catch { _ => false })
             if !has_message { return .Err(.NotAuthorized) }
             let gate = ladj_gate(tx, turn_id.clone()) catch { _ => return .Err(.StoreUnavailable) }
             let .Some(g) = gate else { return .Err(.NotAuthorized) }
@@ -1101,7 +1087,7 @@ pub fn leader_adjustment_submit(
                     ) catch { _ => return .Err(.StoreUnavailable) }
                     if g.phase == "verify" {
                         if g.review.clone() is .Some(review) {
-                            if ladj_table_exists_tx(tx, "verify_runs") {
+                            if (try { host_blood.db.sql_table_exists_tx(tx, "verify_runs")? } catch { _ => false }) {
                                 let _ = tx.exec(
                                     sql"UPDATE verify_runs SET state='interrupted',error_code='stale_state',
                                             dispatch=CASE state WHEN 'running' THEN 'dispatched' ELSE 'not_dispatched' END

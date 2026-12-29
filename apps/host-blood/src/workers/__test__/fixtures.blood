@@ -120,10 +120,5 @@ pub fn wk_checkout(repo: str) -> Result<host_blood.projects.onboarding.CheckoutI
 
 /// Whether a path list contains `path`.
 pub fn wk_has(paths: Vec<str>, path: str) -> bool {
-    for i in 0..paths.len() {
-        if paths[i] == path {
-            return true
-        }
-    }
-    false
+    host_blood.util.contains_str(paths, path)
 }

@@ -157,7 +157,7 @@ priv struct ArReceiptRow {
 priv fn ar_load_candidate_tx(
     tx: sql.Tx, session_id: str,
 ) -> Option<AssessmentRecoveryCandidate> needs { sql.Db } fails { AssessmentRecoveryError } {
-    if !ar_uuid(session_id.clone()) { return .None }
+    if !host_blood.util.valid_uuid_v4_exact(session_id.clone()) { return .None }
     let row = tx.query_opt<AssessmentRecoveryCandidate>(
         sql"SELECT s.id AS session_id,s.parent AS parent_id,s.mission AS mission_id,
                    s.kind AS kind,s.seal AS seal,s.selection AS selection_json,
@@ -186,18 +186,13 @@ priv fn ar_visible_ids(
     ids
 }
 
-priv fn ar_uuid(value: str) -> bool {
-    let parsed = std.Uuid.parse(value) ?? return false
-    std.Uuid.version(parsed) == 4u8 && std.Uuid.text(parsed) == value
-}
-
 /// Production witness check: require the exact saved Pi pre-offer witness,
 /// pinned assessment selection/model, and the owner-private empty directory.
 /// It never starts a provider; current local identity is resolved separately.
 priv fn ar_candidate_cwd_ok(
     root: str, candidate: AssessmentRecoveryCandidate,
 ) -> bool needs { std.sys.Fs, std.os.Libc } {
-    if !ar_uuid(candidate.session_id.clone()) { return false }
+    if !host_blood.util.valid_uuid_v4_exact(candidate.session_id.clone()) { return false }
     let base_name = match candidate.kind {
         "worker" => "leader-cwd",
         "merge" => "proposal-cwd",
@@ -389,7 +384,7 @@ priv fn ar_proof(
 priv fn ar_member(
     raw: str, request_id: str, mission_id: str, attempt_id: str,
 ) -> bool {
-    if !ar_uuid(request_id) || !ar_uuid(mission_id.clone()) || !ar_uuid(attempt_id.clone()) {
+    if !host_blood.util.valid_uuid_v4_exact(request_id) || !host_blood.util.valid_uuid_v4_exact(mission_id.clone()) || !host_blood.util.valid_uuid_v4_exact(attempt_id.clone()) {
         return false
     }
     let targets = match try std.json.decode<Vec<AssessmentRecoveryTarget>>(raw) {
@@ -486,7 +481,7 @@ pub fn observe_assessment_recovery_candidate(
 ) -> Option<AssessmentRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
 } fails { AssessmentRecoveryError } {
-    if !ar_uuid(session_id.clone()) { return .None }
+    if !host_blood.util.valid_uuid_v4_exact(session_id.clone()) { return .None }
     ar_load_candidate_sql(path, session_id)?
 }
 
@@ -647,9 +642,9 @@ pub fn resume_assessment_recovery(
     AssessmentRecoveryVerifier,
 } fails { AssessmentRecoveryError } {
     let _ = path
-    if !ar_uuid(request.request_id.clone())
-        || !ar_uuid(request.mission_id.clone())
-        || !ar_uuid(request.attempt_id.clone())
+    if !host_blood.util.valid_uuid_v4_exact(request.request_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request.mission_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request.attempt_id.clone())
     {
         fail .InvalidRequest
     }

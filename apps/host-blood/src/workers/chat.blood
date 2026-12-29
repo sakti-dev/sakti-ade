@@ -416,18 +416,11 @@ priv fn wc_valid_worker(config: host_blood.agents.Configuration) -> bool {
     if config.options.len() > 32u64 { return false }
     for key in config.options.keys_view() {
         if config.options.get_view(key.clone()) is .None { return false }
-        if !wc_option_key(key) { return false }
+        if !host_blood.agents.provider_option_key_valid(host_blood.agents.provider_spec(.Vibe), key) { return false }
         let .Some(value) = config.options.get_view(key) else { return false }
         if !wc_selection_value(value) { return false }
     }
     true
-}
-
-priv fn wc_option_key(key: str) -> bool {
-    key == "thinking" || key == "reasoning" || key == "reasoning_effort"
-        || key == "reasoning-effort" || key == "thought_level"
-        || key == "thought-level" || key == "thinking_level"
-        || key == "thinkingLevel"
 }
 
 priv fn wc_selection_value(value: str) -> bool {

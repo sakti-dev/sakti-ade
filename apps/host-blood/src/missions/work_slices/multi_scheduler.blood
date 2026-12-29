@@ -683,7 +683,7 @@ pub fn validate_graph(content: host_blood.missions.specify.RevisionContent, proj
         if deliverable.title.trim().is_empty() {
             fail Error.InvalidRequest
         }
-        if !member_contains(member_ids, deliverable.project_id) {
+        if !host_blood.util.contains_str(member_ids, deliverable.project_id) {
             fail Error.InvalidRequest
         }
         if deliverable.r#requires.len() > 32 {
@@ -758,15 +758,6 @@ priv fn graph_has_cycle(deliverables: Vec<host_blood.missions.specify.Deliverabl
         }
     }
     visited != deliverables.len()
-}
-
-priv fn member_contains(values: Vec<str>, value: str) -> bool {
-    for candidate in values.view_of() {
-        if candidate.clone() == value {
-            return true
-        }
-    }
-    false
 }
 
 // --- Reads ------------------------------------------------------------------

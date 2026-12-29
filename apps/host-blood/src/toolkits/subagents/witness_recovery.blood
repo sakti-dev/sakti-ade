@@ -259,14 +259,9 @@ priv fn wr_no_effects_flag(tx: sql.Tx, attempt_id: str) -> bool needs {
     flag != 0i64
 }
 
-priv fn wr_uuid(value: str) -> bool {
-    let parsed = std.Uuid.parse(value) ?? return false
-    std.Uuid.version(parsed) == 4u8 && std.Uuid.text(parsed) == value
-}
-
 priv fn wr_current(candidate: WitnessCandidate) -> bool {
-    wr_uuid(candidate.child_id)
-        && wr_uuid(candidate.attempt_id)
+    host_blood.util.valid_uuid_v4_exact(candidate.child_id)
+        && host_blood.util.valid_uuid_v4_exact(candidate.attempt_id)
         && !candidate.parent_stamp.is_empty()
         && !candidate.assignment_stamp.is_empty()
         && !candidate.policy_stamp.is_empty()
@@ -378,7 +373,7 @@ pub fn replace_witness_attempt(
 ) -> WitnessReplacement needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, WitnessProvider,
 } fails { WitnessRecoveryError } {
-    if !wr_uuid(child_id) || !wr_uuid(attempt_id) {
+    if !host_blood.util.valid_uuid_v4_exact(child_id) || !host_blood.util.valid_uuid_v4_exact(attempt_id) {
         fail .InvalidRequest
     }
     let candidate = observe_witness_candidate(path.clone(), child_id.clone())? ?? return .Stale
@@ -466,9 +461,9 @@ pub fn resume_witness_recovery(
 ) -> WitnessRecoveryResult needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, WitnessProvider,
 } fails { WitnessRecoveryError } {
-    if !wr_uuid(request.request_id.clone())
-        || !wr_uuid(request.child_id.clone())
-        || !wr_uuid(request.attempt_id.clone())
+    if !host_blood.util.valid_uuid_v4_exact(request.request_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request.child_id.clone())
+        || !host_blood.util.valid_uuid_v4_exact(request.attempt_id.clone())
     {
         fail .InvalidRequest
     }

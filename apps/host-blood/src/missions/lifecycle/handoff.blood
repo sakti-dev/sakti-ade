@@ -100,9 +100,9 @@ priv fn hh_launch_verify(
     )?
     if rows.is_empty() { return .None }
     if hh_i64(rows, 0u64, 0u64) != .Some(revision.to_i64()) { fail sql.Error.Usage }
-    let raw = hh_text(rows, 0u64, 2u64) ?? fail sql.Error.Usage
+    let raw = host_blood.db.sql_opt_text_at(rows, 0u64, 2u64) ?? fail sql.Error.Usage
     let saved = std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(raw) ?? fail sql.Error.Usage
-    let steps = match hh_text(rows, 0u64, 1u64).unwrap_or("") {
+    let steps = match host_blood.db.sql_opt_text_at(rows, 0u64, 1u64).unwrap_or("") {
         "seq" => saved.modes.seq.steps.clone(),
         "dag" => saved.modes.dag.steps.clone(),
         "max" => saved.modes.max.steps.clone(),
@@ -132,12 +132,6 @@ priv struct HhTip {
 }
 
 const HH_GIT_TIMEOUT_NS: u64 = 10000000000
-
-priv fn hh_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
-    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    let .Some(value) = val.as_str() else { return .None }
-    .Some(value.to_owned())
-}
 
 priv fn hh_i64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
     let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
@@ -245,11 +239,11 @@ priv fn hh_bound_tx(
     if revision <= 0 {
         return .None
     }
-    if hh_text(build_rows, 0, 2) != .Some("ready") || hh_text(build_rows, 0, 3) is .Some(_) {
+    if host_blood.db.sql_opt_text_at(build_rows, 0, 2) != .Some("ready") || host_blood.db.sql_opt_text_at(build_rows, 0, 3) is .Some(_) {
         return .None
     }
     let build_revision = revision.to_u64()
-    let .Some(build_specification) = hh_text(build_rows, 0, 1) else { return .None }
+    let .Some(build_specification) = host_blood.db.sql_opt_text_at(build_rows, 0, 1) else { return .None }
 
     let gate_rows = host_blood.db.sql_rows_tx(tx, 
         "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
@@ -260,7 +254,7 @@ priv fn hh_bound_tx(
     }
     if hh_i64(gate_rows, 0, 0) != .Some(revision)
         || hh_i64(gate_rows, 0, 1) != .Some(revision)
-        || hh_text(gate_rows, 0, 2) != .Some(build_id.clone()) {
+        || host_blood.db.sql_opt_text_at(gate_rows, 0, 2) != .Some(build_id.clone()) {
         return .None
     }
     if !host_blood.db.sql_table_exists_tx(tx, "specify_approvals")? {
@@ -286,13 +280,13 @@ priv fn hh_bound_tx(
     if generation_rows.is_empty() {
         return .None
     }
-    let .Some(operation_id) = hh_text(generation_rows, 0, 0) else { return .None }
+    let .Some(operation_id) = host_blood.db.sql_opt_text_at(generation_rows, 0, 0) else { return .None }
     if operation_id.is_empty() {
         return .None
     }
-    let generation_state = hh_text(generation_rows, 0, 1) ?? ""
-    let generation_error = hh_text(generation_rows, 0, 2) ?? ""
-    let graph_payload = hh_text(generation_rows, 0, 3)
+    let generation_state = host_blood.db.sql_opt_text_at(generation_rows, 0, 1) ?? ""
+    let generation_error = host_blood.db.sql_opt_text_at(generation_rows, 0, 2) ?? ""
+    let graph_payload = host_blood.db.sql_opt_text_at(generation_rows, 0, 3)
     let graph_saved = graph_payload.is_some()
     let pre_worker = inherited_interrupted_generation(generation_state, generation_error, graph_saved)
     let has_worker_table = host_blood.db.sql_table_exists_tx(tx, "lifecycle_worker_attempts")?
@@ -320,13 +314,13 @@ priv fn hh_bound_tx(
         if turn_rows.is_empty() {
             return .None
         }
-        if hh_text(turn_rows, 0, 0) != .Some(mission_id.clone())
-            || hh_text(turn_rows, 0, 1) != .Some("interrupted")
-            || hh_text(turn_rows, 0, 2) != .Some("host_interrupted")
+        if host_blood.db.sql_opt_text_at(turn_rows, 0, 0) != .Some(mission_id.clone())
+            || host_blood.db.sql_opt_text_at(turn_rows, 0, 1) != .Some("interrupted")
+            || host_blood.db.sql_opt_text_at(turn_rows, 0, 2) != .Some("host_interrupted")
             || hh_i64(turn_rows, 0, 4) != .Some(revision) {
             return .None
         }
-        let .Some(dispatch) = hh_text(turn_rows, 0, 3) else { return .None }
+        let .Some(dispatch) = host_blood.db.sql_opt_text_at(turn_rows, 0, 3) else { return .None }
         if dispatch != "dispatched" && dispatch != "not_dispatched" {
             return .None
         }
@@ -379,7 +373,7 @@ priv fn hh_bound_tx(
     if original_rows.is_empty() {
         return .None
     }
-    let .Some(original_request_id) = hh_text(original_rows, 0, 0) else { return .None }
+    let .Some(original_request_id) = host_blood.db.sql_opt_text_at(original_rows, 0, 0) else { return .None }
     if original_request_id.is_empty()
         || host_blood.db.sql_table_exists_tx(tx, "blood_multi_builds")?
             && hh_count(tx, "SELECT count(*) FROM blood_multi_builds WHERE request_id=?", [sql.text(original_request_id.clone())])? {
@@ -396,7 +390,7 @@ priv fn hh_bound_tx(
     if revision_rows.is_empty() {
         return .None
     }
-    let .Some(content_text) = hh_text(revision_rows, 0, 0) else { return .None }
+    let .Some(content_text) = host_blood.db.sql_opt_text_at(revision_rows, 0, 0) else { return .None }
     let content = match try std.json.decode<HhRevisionContent>(content_text.clone()) {
         .Ok(value) => value,
         .Err(_) => return .None,
@@ -433,8 +427,8 @@ priv fn hh_bound_tx(
     }
     let members: Vec<HhMember> = []
     for index in 0..mission_rows.len() {
-        let .Some(project_id) = hh_text(mission_rows, index, 0) else { return .None }
-        let .Some(project_json) = hh_text(mission_rows, index, 1) else { return .None }
+        let .Some(project_id) = host_blood.db.sql_opt_text_at(mission_rows, index, 0) else { return .None }
+        let .Some(project_json) = host_blood.db.sql_opt_text_at(mission_rows, index, 1) else { return .None }
         let saved_project = match try std.json.decode<HhMissionProject>(project_json) {
             .Ok(value) => value,
             .Err(_) => return .None,
@@ -453,13 +447,13 @@ priv fn hh_bound_tx(
         if member_rows.is_empty() {
             return .None
         }
-        let .Some(base_branch) = hh_text(member_rows, 0, 0) else { return .None }
-        let .Some(base_commit) = hh_text(member_rows, 0, 1) else { return .None }
-        let .Some(branch) = hh_text(member_rows, 0, 2) else { return .None }
-        let .Some(location_text) = hh_text(member_rows, 0, 3) else { return .None }
-        let .Some(directory_id) = hh_text(member_rows, 0, 4) else { return .None }
-        let .Some(path) = hh_text(member_rows, 0, 5) else { return .None }
-        if hh_text(member_rows, 0, 6) != .Some("ready") || hh_text(member_rows, 0, 7) is .Some(_) {
+        let .Some(base_branch) = host_blood.db.sql_opt_text_at(member_rows, 0, 0) else { return .None }
+        let .Some(base_commit) = host_blood.db.sql_opt_text_at(member_rows, 0, 1) else { return .None }
+        let .Some(branch) = host_blood.db.sql_opt_text_at(member_rows, 0, 2) else { return .None }
+        let .Some(location_text) = host_blood.db.sql_opt_text_at(member_rows, 0, 3) else { return .None }
+        let .Some(directory_id) = host_blood.db.sql_opt_text_at(member_rows, 0, 4) else { return .None }
+        let .Some(path) = host_blood.db.sql_opt_text_at(member_rows, 0, 5) else { return .None }
+        if host_blood.db.sql_opt_text_at(member_rows, 0, 6) != .Some("ready") || host_blood.db.sql_opt_text_at(member_rows, 0, 7) is .Some(_) {
             return .None
         }
         if !hh_full_oid(base_commit.clone())
@@ -481,8 +475,8 @@ priv fn hh_bound_tx(
         if project_rows.is_empty() {
             return .None
         }
-        let .Some(root_path) = hh_text(project_rows, 0, 0) else { return .None }
-        let .Some(common_dir) = hh_text(project_rows, 0, 1) else { return .None }
+        let .Some(root_path) = host_blood.db.sql_opt_text_at(project_rows, 0, 0) else { return .None }
+        let .Some(common_dir) = host_blood.db.sql_opt_text_at(project_rows, 0, 1) else { return .None }
         if root_path.is_empty() || common_dir.is_empty()
             || location.root != root_path || location.common != common_dir {
             return .None
@@ -526,7 +520,7 @@ priv fn hh_bound_tx(
                     [sql.text(build_id), sql.text(slice.id)],
                 )?
                 if !rows.is_empty() {
-                    let payload = hh_text(rows, 0u64, 0u64) ?? return .None
+                    let payload = host_blood.db.sql_opt_text_at(rows, 0u64, 0u64) ?? return .None
                     let handoff = std.json.decode<host_blood.missions.specify.LeaderControlHandoff>(payload) ?? return .None
                     if handoff.step_id != slice.id || handoff.objective != slice.objective { return .None }
                     references = handoff.reference_ids.clone()
@@ -622,13 +616,13 @@ priv fn hh_bound_tx(
         }
         let seen: Set<str> = Set.new()
         for index in 0..worker_rows.len() {
-            let attempt_id = hh_text(worker_rows, index, 0) ?? return .None
-            let slice_id = hh_text(worker_rows, index, 1) ?? return .None
-            let project_id = hh_text(worker_rows, index, 2) ?? return .None
-            let base_commit = hh_text(worker_rows, index, 3) ?? return .None
-            let branch = hh_text(worker_rows, index, 4) ?? return .None
-            let path = hh_text(worker_rows, index, 5) ?? return .None
-            let state = hh_text(worker_rows, index, 6) ?? return .None
+            let attempt_id = host_blood.db.sql_opt_text_at(worker_rows, index, 0) ?? return .None
+            let slice_id = host_blood.db.sql_opt_text_at(worker_rows, index, 1) ?? return .None
+            let project_id = host_blood.db.sql_opt_text_at(worker_rows, index, 2) ?? return .None
+            let base_commit = host_blood.db.sql_opt_text_at(worker_rows, index, 3) ?? return .None
+            let branch = host_blood.db.sql_opt_text_at(worker_rows, index, 4) ?? return .None
+            let path = host_blood.db.sql_opt_text_at(worker_rows, index, 5) ?? return .None
+            let state = host_blood.db.sql_opt_text_at(worker_rows, index, 6) ?? return .None
             if attempt_id.is_empty() || !hh_full_oid(base_commit.clone())
                 || branch.is_empty() || path.is_empty() || !std.path.is_abs(path.clone())
             {
@@ -644,14 +638,14 @@ priv fn hh_bound_tx(
                 }
             }
             if !known { return .None }
-            let result_commit = hh_text(worker_rows, index, 8)
-            let integration_attempt = hh_text(worker_rows, index, 9)
-            let integration_previous = hh_text(worker_rows, index, 10)
-            let integration_commit = hh_text(worker_rows, index, 11)
+            let result_commit = host_blood.db.sql_opt_text_at(worker_rows, index, 8)
+            let integration_attempt = host_blood.db.sql_opt_text_at(worker_rows, index, 9)
+            let integration_previous = host_blood.db.sql_opt_text_at(worker_rows, index, 10)
+            let integration_commit = host_blood.db.sql_opt_text_at(worker_rows, index, 11)
             if integration_attempt is .Some(_) {
                 let .Some(attempt) = integration_attempt.clone() else { return .None }
                 if attempt != attempt_id
-                    || hh_text(worker_rows, index, 2) != .Some(project_id.clone())
+                    || host_blood.db.sql_opt_text_at(worker_rows, index, 2) != .Some(project_id.clone())
                     || integration_previous is .None || integration_commit is .None
                     || state != "completed" || result_commit is .None
                 {
@@ -669,7 +663,7 @@ priv fn hh_bound_tx(
                 branch: branch,
                 path: path,
                 state: state,
-                error_code: hh_text(worker_rows, index, 7),
+                error_code: host_blood.db.sql_opt_text_at(worker_rows, index, 7),
                 result_commit: result_commit,
                 integration_attempt: integration_attempt,
                 integration_previous: integration_previous,
@@ -955,8 +949,8 @@ priv fn hh_existing_handoff(
     if rows.is_empty() {
         return .None
     }
-    let .Some(build) = hh_text(rows, 0, 0) else { return .None }
-    let .Some(operation) = hh_text(rows, 0, 1) else { return .None }
+    let .Some(build) = host_blood.db.sql_opt_text_at(rows, 0, 0) else { return .None }
+    let .Some(operation) = host_blood.db.sql_opt_text_at(rows, 0, 1) else { return .None }
     .Some((build, operation))
 }
 
@@ -990,7 +984,7 @@ priv fn handoff_admit(
                         "SELECT operation_id FROM slice_generations WHERE build_id=?",
                         [sql.text(build_id.clone())],
                     )?
-                    if operation_rows.is_empty() || hh_text(operation_rows, 0, 0) != .Some(saved.1) {
+                    if operation_rows.is_empty() || host_blood.db.sql_opt_text_at(operation_rows, 0, 0) != .Some(saved.1) {
                         fail host_blood.missions.delivery.Error.RequestIdConflict
                     }
                     return false

@@ -111,7 +111,7 @@ pub fn OverflowArtifact.discard(move artifact: OverflowArtifact) needs {
     defer std.os.DirFd.close_quiet(move root)
     let directory = open_artifact_dir(root, false) catch { _ => return }
     defer std.os.DirFd.close_quiet(move directory)
-    unlink_quiet(directory, artifact.relative_path.clone())
+    host_blood.util.unlink_quiet(directory, artifact.relative_path.clone())
 }
 
 priv fn publish_file(
@@ -136,7 +136,7 @@ priv fn publish_file(
     }
     std.sys.Fs.close_quiet(move fd)
     if !filled {
-        unlink_quiet(directory, temp_name.clone())
+        host_blood.util.unlink_quiet(directory, temp_name.clone())
         fail .Unavailable
     }
     let old_name = std.path.OsPath.from_str(temp_name.clone())
@@ -149,7 +149,7 @@ priv fn publish_file(
         _ => false,
     }
     if !linked {
-        unlink_quiet(directory, temp_name.clone())
+        host_blood.util.unlink_quiet(directory, temp_name.clone())
         let exists = try {
             let _ = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW)?
             true
@@ -159,7 +159,7 @@ priv fn publish_file(
         if exists { fail .Conflict }
         fail .Unavailable
     }
-    unlink_quiet(directory, temp_name.clone())
+    host_blood.util.unlink_quiet(directory, temp_name.clone())
     let synced = try {
         std.os.DirFd.sync(directory)?
         true
@@ -169,7 +169,7 @@ priv fn publish_file(
     if !synced {
         // The directory flush failed after publication; never leave a file
         // whose receipt publication reports as failed.
-        unlink_quiet(directory, name.clone())
+        host_blood.util.unlink_quiet(directory, name.clone())
         fail .Unavailable
     }
 }
@@ -238,6 +238,7 @@ priv fn write_all(
     std.os.sync(fd) catch { _ => fail .Unavailable }
 }
 
+/// Delegates to the shared helper; kept for sibling `bash_output.blood` callers.
 priv fn unlink_quiet(directory: std.os.DirFd, name: str) needs { std.os.Libc } {
-    std.os.DirFd.unlink_at(directory, name.clone(), 0) catch { _ => () }
+    host_blood.util.unlink_quiet(directory, name)
 }

@@ -466,23 +466,12 @@ priv fn pi_effective_str(
     }
 }
 
-priv fn pi_valid_byte(byte: u8) -> bool {
-    (byte >= 48 && byte <= 57)
-        || (byte >= 65 && byte <= 90)
-        || (byte >= 97 && byte <= 122)
-        || byte == 45
-        || byte == 95
-        || byte == 46
-        || byte == 47
-        || byte == 58
-}
-
 priv fn pi_valid_part(text: str) -> bool {
     if text.is_empty() || text.starts_with("-") {
         return false
     }
     for i in 0..text.len() {
-        if !pi_valid_byte(text.byte(i)) {
+        if !host_blood.util.is_model_component_byte(text.byte(i)) {
             return false
         }
     }

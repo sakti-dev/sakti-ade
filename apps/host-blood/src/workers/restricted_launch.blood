@@ -161,7 +161,7 @@ priv fn canonical_runtime_roots(raw_roots: Vec<str>) -> Vec<str> needs { std.sys
         if stat.kind != .Dir || broad_host_path(resolved) {
             fail .InvalidRequest
         }
-        if !contains_str(roots, resolved) {
+        if !host_blood.util.contains_str(roots, resolved) {
             roots.push(resolved.clone())
         }
     }
@@ -248,17 +248,8 @@ priv fn runtime_path(roots: Vec<str>, executable: str) -> str needs { std.sys.Fs
 
 priv fn add_existing_dir(mut dirs: Vec<str>, path: str) needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(path) ?? return
-    if stat.kind != .Dir || contains_str(dirs, path) {
+    if stat.kind != .Dir || host_blood.util.contains_str(dirs, path) {
         return
     }
     dirs.push(path.clone())
-}
-
-priv fn contains_str(values: Vec<str>, needle: str) -> bool {
-    for i in 0..values.len() {
-        if values[i] == needle {
-            return true
-        }
-    }
-    false
 }

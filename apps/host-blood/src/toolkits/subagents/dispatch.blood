@@ -24,18 +24,14 @@ pub fn preset_role_key(preset: Preset) -> str {
     }
 }
 
-priv fn child_text_valid(value: str, limit: u64) -> bool {
-    !value.trim().is_empty() && value.len() <= limit && !value.contains("\0")
-}
-
 /// Parse the production `subagent.run` arguments. Unknown members are refused
 /// by the struct's JSON derive, and the structural bounds mirror
 /// `apps/host/src/toolkits/subagents.rs` `child_policy`.
 pub fn parse_child_spec(args_json: str) -> Option<ChildSpec> {
     let spec = std.json.decode<ChildSpec>(args_json) ?? return .None
-    if !child_text_valid(spec.task, 2048) { return .None }
-    if spec.title is .Some(title) && !child_text_valid(title, 128) { return .None }
-    if spec.handoff is .Some(handoff) && !child_text_valid(handoff, 4096) { return .None }
+    if !host_blood.util.non_empty_field(spec.task, 2048) { return .None }
+    if spec.title is .Some(title) && !host_blood.util.non_empty_field(title, 128) { return .None }
+    if spec.handoff is .Some(handoff) && !host_blood.util.non_empty_field(handoff, 4096) { return .None }
     let preset = parse_preset(spec.preset) ?? return .None
     let projects = spec.projects ?? []
     let paths = spec.paths ?? []
@@ -310,19 +306,12 @@ priv fn digest_text(material: str) -> str {
     hex_lower(std.hash.blake3(std.bytes.of_str(material)))
 }
 
-priv fn path_within(root: str, path: str) -> bool {
-    if path == root { return true }
-    if !path.starts_with(root.clone()) { return false }
-    if root.ends_with("/") { return true }
-    path.len() > root.len() && path.byte(root.len()) == '/'
-}
-
 priv fn paths_overlap(a: str, b: str) -> bool {
-    path_within(a.clone(), b.clone()) || path_within(b, a)
+    host_blood.util.path_within(a.clone(), b.clone()) || host_blood.util.path_within(b, a)
 }
 
 priv fn denied_prefix(path: str, prefix: str) -> bool {
-    path == prefix || path_within(prefix, path)
+    path == prefix || host_blood.util.path_within(prefix, path)
 }
 
 priv fn overlaps_external_protection(path: str, protected: str) -> bool needs { std.sys.Fs } {
@@ -388,7 +377,7 @@ priv fn parent_may_read_external(parent: ParentGrant, raw: str) -> bool needs { 
         .Some(roots) => {
             for root in roots.view_of() {
                 let resolved = std.path.resolve(root.clone()) catch { _ => continue }
-                if path_within(resolved.clone(), raw.clone()) { return true }
+                if host_blood.util.path_within(resolved.clone(), raw.clone()) { return true }
             }
             false
         },
@@ -591,7 +580,7 @@ priv fn preset_grant(
                 .Some(paths) => {
                     if paths.len() > 16u64 { fail .InvalidExternalScope }
                     for raw in paths.view_of() {
-                        if !child_text_valid(raw.clone(), 4096u64) { fail .InvalidExternalScope }
+                        if !host_blood.util.non_empty_field(raw.clone(), 4096u64) { fail .InvalidExternalScope }
                         if !parent_may_read_external(parent, raw.clone()) { fail .ExternalPathDenied }
                         let root = std.path.resolve(raw.clone()) catch { _ => fail .ExternalPathUnavailable }
                         let stat = std.sys.Fs.lstat(root) catch { _ => fail .ExternalPathUnavailable }
@@ -659,13 +648,13 @@ pub fn prepare_child(
         fail .BackgroundExternalPathNotAllowed
     }
     if !parent_allows_subagents(parent_grant.role) { fail .NestedSubagent }
-    if !child_text_valid(spec.task.clone(), 2048u64) { fail .InvalidChildTask }
+    if !host_blood.util.non_empty_field(spec.task.clone(), 2048u64) { fail .InvalidChildTask }
     match spec.title.clone() {
-        .Some(title) => if !child_text_valid(title, 128u64) { fail .InvalidChildTask },
+        .Some(title) => if !host_blood.util.non_empty_field(title, 128u64) { fail .InvalidChildTask },
         .None => (),
     }
     match spec.handoff.clone() {
-        .Some(handoff) => if !child_text_valid(handoff, 4096u64) { fail .InvalidChildTask },
+        .Some(handoff) => if !host_blood.util.non_empty_field(handoff, 4096u64) { fail .InvalidChildTask },
         .None => (),
     }
     if !parent_scope_role_valid(parent_grant) { fail .ParentScopeMismatch }

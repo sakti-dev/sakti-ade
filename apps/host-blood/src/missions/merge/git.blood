@@ -357,7 +357,7 @@ pub fn observe_legacy_merge(fence: LegacyGitFence) -> Option<LegacyMergeObservat
     if (placement is .Here) != fence.effect.checked_out || !mg_ordinary(git, root) { return .None }
     if listed.exit_code == .Some(2i64) {
         for name in [marker.clone(), target.clone()] {
-            let lock = mg_present(std.path.join(common, "$name.lock")) ?? return .None
+            let lock = host_blood.util.fs_present(std.path.join(common, "$name.lock")) ?? return .None
             if lock { return .None }
         }
         if !host_blood.missions.MergeAssessmentEvidence.inspect(fence.member, fence.project, .None) { return .None }
@@ -509,7 +509,7 @@ priv fn mg_clean(git: MgGit, root: str, expected: str) -> bool needs { std.sys.P
 priv fn mg_ordinary(git: MgGit, root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let .Some(admin_text) = mg_text(git, root, ["rev-parse", "--absolute-git-dir"]) else { return false }
     let .Some(admin) = host_blood.util.without_final_newline(admin_text) else { return false }
-    let .Some(index) = mg_present(std.path.join(admin, "index")) else { return false }
+    let .Some(index) = host_blood.util.fs_present(std.path.join(admin, "index")) else { return false }
     if !index {
         return false
     }
@@ -525,20 +525,12 @@ priv fn mg_ordinary(git: MgGit, root: str) -> bool needs { std.sys.Process, std.
             return false
         }
         let .Some(path) = host_blood.util.without_final_newline(text) else { return false }
-        let .Some(present) = mg_present(path) else { return false }
+        let .Some(present) = host_blood.util.fs_present(path) else { return false }
         if present {
             return false
         }
     }
     true
-}
-
-/// Whether `path` exists, or nothing when the filesystem cannot answer.
-priv fn mg_present(path: str) -> Option<bool> needs { std.sys.Fs } {
-    match try std.sys.Fs.exists(path) {
-        .Ok(present) => .Some(present),
-        .Err(_) => .None,
-    }
 }
 
 /// The tip `reference` names, or nothing when the ref is absent, or nothing at all when Git
