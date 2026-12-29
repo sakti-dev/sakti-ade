@@ -4,7 +4,7 @@ priv struct VerifyInitialRun {
     pub run: str,
     pub mission: str,
     pub review: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub selection_json: str,
     pub pins: VerifyChatPins,
 }
@@ -48,11 +48,11 @@ priv struct InitialSpecRow {
     pub specification: str,
 }
 
-priv fn vi_normalize_selection(raw: str) -> Option<(host_blood.agents.Selection, str)> {
-    let selection = std.json.decode<host_blood.agents.Selection>(raw) ?? return .None
+priv fn vi_normalize_selection(raw: str) -> Option<(host_blood.contracts.Selection, str)> {
+    let selection = std.json.decode<host_blood.contracts.Selection>(raw) ?? return .None
     let config = selection.configuration.clone()
     if config.agent_id == "mistral-vibe" { config.agent_id = "vibe" }
-    let normalized = host_blood.agents.Selection {
+    let normalized = host_blood.contracts.Selection {
         configuration: config,
         profile_id: selection.profile_id.clone(),
     }
@@ -297,7 +297,7 @@ priv fn vi_finish_initial(
 }
 
 priv fn vi_initial_stopped(run: VerifyInitialRun) -> bool needs { host_blood.toolkits.codemode.Cancellation } {
-    host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
         mission_id: run.mission.clone(),
         attempt_id: run.run.clone(),
     })

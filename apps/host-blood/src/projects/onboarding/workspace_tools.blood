@@ -28,7 +28,7 @@ pub layer OnboardingWorkspaceAccess: host_blood.toolkits.workspace.Access needs 
     Store, MissionStore, Worktree,
 } {
     fn mount(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         let session = onboarding_active_session(scope.clone())?
@@ -50,7 +50,7 @@ pub layer OnboardingWorkspaceAccess: host_blood.toolkits.workspace.Access needs 
 
 /// The live setup attempt this read scope must belong to.
 priv fn onboarding_active_session(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> Session needs { Store } fails { host_blood.toolkits.workspace.Error } {
     let session = load(scope.mission_id.clone()) catch {
         Error.StoreUnavailable => fail .Unavailable,
@@ -66,7 +66,7 @@ priv fn onboarding_active_session(
 
 /// The exact active Onboarding session for approval and domain dispatch.
 pub fn onboarding_live_session(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> Session needs { Store } fails { Error } {
     let session = load(scope.mission_id.clone())?
     if session.turns.is_empty() { fail .StaleAttempt }
@@ -109,7 +109,7 @@ pub layer OnboardingApprovalAuthority: host_blood.toolkits.codemode.ApprovalAuth
     Store,
 } {
     fn generation(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
     ) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
         let session = match try onboarding_live_session(scope) {
             .Ok(value) => value,
@@ -146,7 +146,7 @@ pub layer OnboardingGitAccess: host_blood.toolkits.workspace.GitAccess needs {
     host_blood.toolkits.workspace.Access,
 } {
     fn grant(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.EvidenceGrant fails {
         host_blood.toolkits.workspace.Error,
@@ -161,7 +161,7 @@ pub layer OnboardingCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess need
     host_blood.toolkits.workspace.Access,
 } {
     fn grant(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.codemode.CodeDbGrant fails {
         host_blood.toolkits.codemode.CodeDbError,
@@ -187,7 +187,7 @@ priv struct OnboardingMainStatusOutput {
 
 /// Read the registered main checkout status for the active Onboarding turn.
 pub fn onboarding_main_status(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> str needs {
     Store, MissionStore, Worktree, Review, host_blood.projects.Store,
 } fails { Error } {
@@ -238,7 +238,7 @@ pub fn onboarding_main_status(
 
 /// Execute one canonical Onboarding workspace mutation against the active draft.
 pub fn onboarding_workspace_mutation_tool(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
@@ -288,7 +288,7 @@ priv fn onboarding_scan_project(
 /// read implementations. The Project and draft come only from Host state; the
 /// request can narrow a selector but never choose another Project or attempt.
 pub fn onboarding_workspace_tool(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
@@ -311,7 +311,7 @@ pub fn onboarding_workspace_tool(
 }
 
 priv fn onboarding_workspace_call(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> str needs {

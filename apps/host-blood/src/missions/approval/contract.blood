@@ -86,7 +86,7 @@ pub struct ProposalProjectInput {
 pub struct ProposalInput {
     pub brief: ProposalBriefInput,
     pub projects: Vec<ProposalProjectInput>,
-    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub leader_selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(std.Json)

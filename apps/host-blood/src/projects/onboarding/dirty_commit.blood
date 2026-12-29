@@ -261,7 +261,7 @@ priv struct DirtyCommitOffer {
 
 /// The ACP tool records a proposal for the active turn. It creates no Git
 /// object and can never authorize the operation it proposes.
-priv fn dirty_commit_tool(path: str, scope: host_blood.toolkits.codemode.RunScope, args: str) -> str needs {
+priv fn dirty_commit_tool(path: str, scope: host_blood.contracts.RunScope, args: str) -> str needs {
     Store, MissionStore, Worktree, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
 } fails { Error } {
     let parsed = std.json.decode<DirtyCommitArgs>(args) ?? fail .InvalidRequest
@@ -292,7 +292,7 @@ priv fn dirty_draft_pristine(git: GitTool, root: str) -> bool needs { std.sys.Pr
 }
 
 priv fn save_dirty_proposal(
-    path: str, scope: host_blood.toolkits.codemode.RunScope, witnessed: ManagedDraft, proposal: DirtyCommitProposal,
+    path: str, scope: host_blood.contracts.RunScope, witnessed: ManagedDraft, proposal: DirtyCommitProposal,
 ) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {

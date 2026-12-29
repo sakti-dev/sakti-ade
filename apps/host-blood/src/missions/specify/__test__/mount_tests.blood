@@ -185,8 +185,8 @@ priv fn mm_finish_turn(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sq
     }
 }
 
-priv fn mm_scope(attempt_id: str) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope { mission_id: MM_MISSION, attempt_id: attempt_id.clone() }
+priv fn mm_scope(attempt_id: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: MM_MISSION, attempt_id: attempt_id.clone() }
 }
 
 test "one Specify turn reads both mounted Projects, refuses a third, and saves one proposal" {

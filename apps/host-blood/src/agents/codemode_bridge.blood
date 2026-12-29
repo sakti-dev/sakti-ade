@@ -225,7 +225,7 @@ priv fn id_token(c: std.json.Cursor) -> Option<str> {
 /// Recover the call ID from a frame this bridge otherwise refuses, so even a
 /// forged call is answered under the provider's own ID.
 pub fn frame_call_id(frame: str) -> Option<str> {
-    if frame.len() > host_blood.toolkits.codemode.MAX_FRAME_BYTES {
+    if frame.len() > host_blood.contracts.MAX_FRAME_BYTES {
         return .None
     }
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
@@ -239,7 +239,7 @@ pub fn frame_call_id(frame: str) -> Option<str> {
 /// can handle it, but a malformed object is a refusal: this bridge cannot tell
 /// which request it was and will not guess.
 pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound fails { BridgeError } {
-    if frame.len() > host_blood.toolkits.codemode.MAX_FRAME_BYTES {
+    if frame.len() > host_blood.contracts.MAX_FRAME_BYTES {
         fail .TooLarge
     }
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
@@ -439,7 +439,7 @@ priv fn fence(t: TurnTransport, session_id: str, binding: str) -> () fails { Bri
     }
 }
 
-priv fn scoped_grant(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, remaining_ms: u64) -> host_blood.toolkits.codemode.TurnGrant {
+priv fn scoped_grant(t: TurnTransport, grant: host_blood.contracts.TurnGrant, remaining_ms: u64) -> host_blood.contracts.TurnGrant {
     let session: Option<str> = if t.binding.is_empty() || t.binding.len() > MAX_ID_BYTES {
         .None
     } else if authenticated_session_id(t.session_id.clone()) is .Some(id) {
@@ -448,7 +448,7 @@ priv fn scoped_grant(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnG
     } else {
         .None
     }
-    host_blood.toolkits.codemode.TurnGrant {
+    host_blood.contracts.TurnGrant {
         scope: grant.scope.clone(),
         tools: grant.tools.clone(),
         timeout_ms: remaining_ms,
@@ -463,7 +463,7 @@ priv fn scoped_grant(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnG
 /// `now_ms` is supplied by the caller so a test can drive lease expiry without
 /// sleeping. A refusal is always a JSON-RPC error under the same ID, so the
 /// provider turn keeps going and the script never runs.
-pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.toolkits.codemode.ProviderCodeMode } {
+pub fn answer(t: TurnTransport, grant: host_blood.contracts.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.toolkits.codemode.ProviderCodeMode } {
     ledger.expire(now_ms)
     let remaining_ms: u64 = ledger.remaining_ms(grant.timeout_ms, now_ms)
     // The current ACP runners start fresh sessions and issue a new binding.
@@ -546,7 +546,7 @@ priv fn tool_protocol_error(request_id: str, error: BridgeError, move raw_frame:
     }
 }
 
-priv fn list_tools_reply(request_id: str, granted: host_blood.toolkits.codemode.TurnGrant) -> ProviderToolReply needs { host_blood.toolkits.codemode.ProviderCodeMode } {
+priv fn list_tools_reply(request_id: str, granted: host_blood.contracts.TurnGrant) -> ProviderToolReply needs { host_blood.toolkits.codemode.ProviderCodeMode } {
     let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
     let description: str = "Run bounded JavaScript against the tools granted for this turn."
     if !catalog.tools.is_empty() {
@@ -636,7 +636,7 @@ priv fn tool_reply_from_frame(request_id: str, frame: str) -> ProviderToolReply 
 /// [[answer]] across Vibe (ACP), Pi (Unix socket), and Codex (MCP relay).
 pub fn answer_tool_request(
     t: TurnTransport,
-    grant: host_blood.toolkits.codemode.TurnGrant,
+    grant: host_blood.contracts.TurnGrant,
     move ledger: Ledger,
     req: ProviderToolRequest,
     now_ms: u64,
@@ -674,14 +674,14 @@ pub fn answer_tool_request(
 pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
     host_blood.toolkits.codemode.Runtime, host_blood.toolkits.codemode.Cancellation, std.sys.Clock
 } {
-    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+    fn catalog(grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         match try host_blood.toolkits.codemode.catalog_of(grant.tools) {
             .Ok(catalog) => catalog,
             .Err(_) => host_blood.toolkits.codemode.Catalog.empty(),
         }
     }
 
-    fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn run(grant: host_blood.contracts.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
         let catalog: host_blood.toolkits.codemode.Catalog = match try host_blood.toolkits.codemode.catalog_of(grant.tools) {
             .Ok(value) => value,
             .Err(_) => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" },

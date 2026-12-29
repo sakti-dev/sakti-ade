@@ -17,8 +17,8 @@ test "Merge repair evidence correlation uses Rust field order and sorted agent o
         },
         project_id: "project",
         evidence: MergeConflict { conflict_tree: "tree", paths: ["state.json"] },
-        leader: host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration { agent_id: "vibe", options },
+        leader: host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration { agent_id: "vibe", options },
         },
     }
     assert merge_repair_evidence_id(request, "candidate") ==
@@ -144,9 +144,9 @@ priv fn mat_fixture_seed(data: str) -> MatSeed {
     }
 }
 
-priv fn mat_leader() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn mat_leader() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: "pi",
             model: .Some("fixture/a"),
         },

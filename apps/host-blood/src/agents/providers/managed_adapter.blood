@@ -26,7 +26,7 @@ pub layer ManagedProviders(
         std.sync.Mutex.new(host_blood.agents.providers.codex.codex_adapter_new())
     defer host_blood.agents.providers.codex.codex_adapter_release(move codex_state)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         if selection.configuration.agent_id == "pi" {
             return host_blood.agents.providers.pi.pi_adapter_resolve(selection)?
         }
@@ -209,7 +209,7 @@ pub layer ManagedProviders(
     }
 }
 
-priv fn mp_is_run_of(run_id: str, kind: host_blood.agents.ProviderKind) -> bool {
+priv fn mp_is_run_of(run_id: str, kind: host_blood.contracts.ProviderKind) -> bool {
     run_id.starts_with(host_blood.agents.provider_spec(kind).run_id_prefix)
 }
 
@@ -280,7 +280,7 @@ priv fn mp_readiness(available: bool) -> host_blood.agents.RoleReadiness {
 
 priv fn mp_validate_provider_spec(
     spec: host_blood.agents.ProviderSpec,
-    configuration: host_blood.agents.Configuration,
+    configuration: host_blood.contracts.Configuration,
     custom_models: Vec<str>,
     strict_values: bool,
     execution: bool,
@@ -364,7 +364,7 @@ pub layer ManagedCatalog(
     }
 
     fn validate(
-        configuration: host_blood.agents.Configuration,
+        configuration: host_blood.contracts.Configuration,
         custom_models: Vec<str>,
         execution: bool,
     ) -> () fails { host_blood.agents.ConfigError } {

@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS blood_project_workflow_items (
 @derive(std.Json)
 pub struct ProjectSkillPin {
     pub project_id: str,
-    pub role: host_blood.toolkits.codemode.ToolkitRole,
+    pub role: host_blood.contracts.ToolkitRole,
     pub position: u64,
     pub skill_id: str,
     pub revision: u64,
@@ -41,7 +41,7 @@ pub struct ProjectSkillPin {
 @derive(std.Json)
 pub struct RequiredSkillInstruction {
     pub project_id: str,
-    pub role: host_blood.toolkits.codemode.ToolkitRole,
+    pub role: host_blood.contracts.ToolkitRole,
     pub skill_id: str,
     pub revision: u64,
     pub name: str,
@@ -122,17 +122,17 @@ priv fn workflow_role_key(index: u64) -> Option<str> {
     }
 }
 
-priv fn workflow_role_for_index(index: u64) -> Option<host_blood.toolkits.codemode.ToolkitRole> {
+priv fn workflow_role_for_index(index: u64) -> Option<host_blood.contracts.ToolkitRole> {
     match index {
-        0u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Plan),
-        1u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Specify),
-        2u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Worker),
-        3u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Verify),
+        0u64 => .Some(host_blood.contracts.ToolkitRole.Plan),
+        1u64 => .Some(host_blood.contracts.ToolkitRole.Specify),
+        2u64 => .Some(host_blood.contracts.ToolkitRole.Worker),
+        3u64 => .Some(host_blood.contracts.ToolkitRole.Verify),
         _ => .None,
     }
 }
 
-priv fn workflow_role_index(role: host_blood.toolkits.codemode.ToolkitRole) -> u64 {
+priv fn workflow_role_index(role: host_blood.contracts.ToolkitRole) -> u64 {
     match role {
         .Plan => 0u64,
         .Specify => 1u64,
@@ -554,7 +554,7 @@ priv fn workflow_materialize_legacy(path: str, project: str) -> bool needs { std
 pub fn approved_pins(
     path: str,
     project_id: str,
-    role: host_blood.toolkits.codemode.ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
 ) -> Vec<ProjectSkillPin> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
         let .Some(project) = workflow_uuid(project_id) else { fail .InvalidRequest }
         let role_index = workflow_role_index(role)
@@ -599,7 +599,7 @@ pub fn approved_pins(
 /// revision that no longer exists is an explicit `StaleRevision` failure.
 pub fn required_instructions(
     path: str,
-    role: host_blood.toolkits.codemode.ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
     projects: Vec<str>,
 ) -> Vec<RequiredSkillInstruction> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
         let records: Vec<RequiredSkillInstruction> = []
@@ -644,7 +644,7 @@ pub fn required_instructions(
 
 /// Add approved instructions without truncating a required document.
 pub fn required_prompt(
-    path: str, role: host_blood.toolkits.codemode.ToolkitRole, projects: Vec<str>,
+    path: str, role: host_blood.contracts.ToolkitRole, projects: Vec<str>,
 ) -> str needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
     let records = required_instructions(path, role, projects)?
     if records.is_empty() { return "" }
@@ -740,7 +740,7 @@ priv fn workflow_row_matches(
 pub fn read_workflow_skill_file(
     path: str,
     projects: Vec<str>,
-    role: host_blood.toolkits.codemode.ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
     identity: SkillIdentity,
     project_selector: Option<str>,
     relative_path: Option<str>,

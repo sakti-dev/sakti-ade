@@ -139,8 +139,8 @@ test "pi codemode lifecycle bridge runs singleton tool over private unix socket 
                 cwd: cwd.clone(),
                 executable: peer.clone(),
                 role: "onboarding",
-                selection: host_blood.agents.Selection {
-                    configuration: host_blood.agents.Configuration {
+                selection: host_blood.contracts.Selection {
+                    configuration: host_blood.contracts.Configuration {
                         agent_id: "pi",
                         model: .Some("kei/glm-5.3-flash"),
                     },

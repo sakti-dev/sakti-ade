@@ -20,7 +20,7 @@ priv layer SmRegistry: host_blood.skills.Registry {
                 name: "Demo".clone(),
                 description: "Fixture".clone(),
                 enabled: false,
-                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                roles: [host_blood.contracts.ToolkitRole.Worker],
                 project_ids: [],
             },
             source: "owner/repo".clone(),
@@ -47,7 +47,7 @@ priv layer SmRegistry: host_blood.skills.Registry {
             name: "Demo".clone(),
             description: "Fixture".clone(),
             enabled: request.enabled,
-            roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+            roles: [host_blood.contracts.ToolkitRole.Worker],
             project_ids: [],
         }
     }
@@ -61,7 +61,7 @@ priv layer SmRegistry: host_blood.skills.Registry {
                 name: "Demo".clone(),
                 description: "Fixture".clone(),
                 enabled: enabled,
-                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                roles: [host_blood.contracts.ToolkitRole.Worker],
                 project_ids: [],
             },
             source: "owner/repo".clone(),
@@ -91,7 +91,7 @@ priv layer SmInstall: host_blood.skills.SkillInstall {
                 name: "Demo".clone(),
                 description: "Fixture".clone(),
                 enabled: false,
-                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                roles: [host_blood.contracts.ToolkitRole.Worker],
                 project_ids: [],
             },
             created: true,
@@ -107,7 +107,7 @@ priv layer SmInstall: host_blood.skills.SkillInstall {
                 name: "Demo".clone(),
                 description: "Fixture".clone(),
                 enabled: false,
-                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                roles: [host_blood.contracts.ToolkitRole.Worker],
                 project_ids: [],
             },
             created: true,
@@ -120,7 +120,7 @@ priv layer SmInstall: host_blood.skills.SkillInstall {
 
     fn read_workflow(
         _projects: Vec<str>,
-        _role: host_blood.toolkits.codemode.ToolkitRole,
+        _role: host_blood.contracts.ToolkitRole,
         _identity: host_blood.skills.SkillIdentity,
         _project_selector: Option<str>,
         _relative_path: Option<str>,

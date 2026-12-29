@@ -45,7 +45,7 @@ pub enum SubmitError {
 ///
 /// `Acceptance.Created` is the accepted running turn and `Acceptance.Existing` is a replay
 /// of an already committed one. Only `Created` may launch an agent.
-pub fn submit(configured: Option<host_blood.agents.Selection>, input: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
+pub fn submit(configured: Option<host_blood.contracts.Selection>, input: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
     let canonical = normalize(input)?
     let saved = replay(canonical)?
     let .Some(existing) = saved else {
@@ -54,7 +54,7 @@ pub fn submit(configured: Option<host_blood.agents.Selection>, input: Submission
     existing
 }
 
-pub fn submit_configured(fallback: Option<host_blood.agents.Selection>, input: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Selections, std.sys.Clock } fails { SubmitError } {
+pub fn submit_configured(fallback: Option<host_blood.contracts.Selection>, input: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Selections, std.sys.Clock } fails { SubmitError } {
     let canonical = normalize(input)?
     if replay(canonical)? is .Some(existing) { return existing }
     let scope = resolve_scope(canonical.project_ids)?
@@ -74,13 +74,13 @@ pub fn submit_configured(fallback: Option<host_blood.agents.Selection>, input: S
 /// configuration with the turn. When a turn is already running *and* the selection is
 /// unavailable, this layer answers `agent_selection_unavailable`, where the Rust Host answers
 /// `turn_in_progress`. Every other ordering matches the Rust route.
-priv fn accept_new(configured: Option<host_blood.agents.Selection>, canonical: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
+priv fn accept_new(configured: Option<host_blood.contracts.Selection>, canonical: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
     let scope = resolve_scope(canonical.project_ids)?
     let effective = resolve_selection(configured, canonical.agent_selection)?
     accept_effective(canonical, scope, effective)?
 }
 
-priv fn accept_effective(canonical: Submission, scope: Vec<ProjectScope>, effective: host_blood.agents.Selection) -> Acceptance needs { Store, std.sys.Clock } fails { SubmitError } {
+priv fn accept_effective(canonical: Submission, scope: Vec<ProjectScope>, effective: host_blood.contracts.Selection) -> Acceptance needs { Store, std.sys.Clock } fails { SubmitError } {
     Store.accept(canonical, scope, effective, now_ms()) catch {
         StoreError.RequestIdConflict => fail .RequestIdConflict,
         StoreError.TurnInProgress => fail .TurnInProgress,
@@ -148,7 +148,7 @@ priv fn canonical_project_ids(ids: Vec<str>) -> Vec<str> fails { SubmitError } {
 ///
 /// The configuration is passed through untouched: `Adapter.resolve` is the only place that
 /// decides whether the runtime, model, and options can serve Plan.
-priv fn canonical_selection(selection: Option<host_blood.agents.Selection>) -> Option<host_blood.agents.Selection> fails { SubmitError } {
+priv fn canonical_selection(selection: Option<host_blood.contracts.Selection>) -> Option<host_blood.contracts.Selection> fails { SubmitError } {
     let .Some(given) = selection else { return .None }
     let profile: Option<str> = match given.profile_id.clone() {
         .None => .None,
@@ -159,7 +159,7 @@ priv fn canonical_selection(selection: Option<host_blood.agents.Selection>) -> O
             .Some(canonical)
         },
     }
-    .Some(host_blood.agents.Selection {
+    .Some(host_blood.contracts.Selection {
         configuration: given.configuration.clone(),
         profile_id: profile,
     })
@@ -169,7 +169,7 @@ priv fn canonical_selection(selection: Option<host_blood.agents.Selection>) -> O
 ///
 /// Every run starts from an effective configuration the adapter accepted, so a turn is never
 /// committed against a selection that cannot execute it.
-priv fn resolve_selection(configured: Option<host_blood.agents.Selection>, requested: Option<host_blood.agents.Selection>) -> host_blood.agents.Selection needs { host_blood.agents.Adapter } fails { SubmitError } {
+priv fn resolve_selection(configured: Option<host_blood.contracts.Selection>, requested: Option<host_blood.contracts.Selection>) -> host_blood.contracts.Selection needs { host_blood.agents.Adapter } fails { SubmitError } {
     let selection = match requested {
         .Some(selection) => selection,
         .None => match configured {
@@ -509,8 +509,8 @@ priv fn turn_by_id(turns: Vec<Turn>, request_id: str) -> Option<Turn> {
 ///
 /// `turns` is in durable submission order. The budget is spent newest first, as the Rust Host
 /// does, and the survivors are returned in chronological order.
-priv fn eligible_history(turns: Vec<Turn>, current: Turn) -> Vec<host_blood.agents.Exchange> {
-    let newest_first: Vec<host_blood.agents.Exchange> = []
+priv fn eligible_history(turns: Vec<Turn>, current: Turn) -> Vec<host_blood.contracts.Exchange> {
+    let newest_first: Vec<host_blood.contracts.Exchange> = []
     let budget = PLAN_CONTEXT_LIMIT
     let index = turns.len()
     while index > 0 {
@@ -525,13 +525,13 @@ priv fn eligible_history(turns: Vec<Turn>, current: Turn) -> Vec<host_blood.agen
                 break
             }
             budget -= bytes
-            newest_first.push(host_blood.agents.Exchange {
+            newest_first.push(host_blood.contracts.Exchange {
                 user_text: turn.submission.text.clone(),
                 assistant_text: turn.assistant_text.clone(),
             })
         }
     }
-    let history: Vec<host_blood.agents.Exchange> = []
+    let history: Vec<host_blood.contracts.Exchange> = []
     while !newest_first.is_empty() {
         let previous = newest_first.pop() ?? break
         history.push(previous)

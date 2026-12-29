@@ -39,14 +39,14 @@ priv fn role_scope_allows(allowed: Vec<str>, bound: Vec<str>) -> bool {
     true
 }
 
-priv fn role_item_eligible(item: SkillItem, role: host_blood.toolkits.codemode.ToolkitRole, projects: Vec<str>) -> bool {
+priv fn role_item_eligible(item: SkillItem, role: host_blood.contracts.ToolkitRole, projects: Vec<str>) -> bool {
     if !item.enabled || item.revision == 0u64 { return false }
     if !item.roles.contains(role) { return false }
     role_scope_allows(item.project_ids, projects)
 }
 
 priv fn role_enabled_items(
-    role: host_blood.toolkits.codemode.ToolkitRole, projects: Vec<str>,
+    role: host_blood.contracts.ToolkitRole, projects: Vec<str>,
 ) -> Vec<SkillItem> needs { Registry } fails { SkillError } {
     let listed = Registry.list()?
     let eligible: Vec<SkillItem> = []
@@ -120,7 +120,7 @@ priv fn role_document(
 /// unrelated names keep optional enabled-skill discovery.
 pub fn role_skill_tool(
     args_json: str,
-    role: host_blood.toolkits.codemode.ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
     projects: Vec<str>,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Registry, SkillInstall } {
     let input = std.json.decode<RoleSkillArgs>(args_json) ?? return role_refused("invalid_request")

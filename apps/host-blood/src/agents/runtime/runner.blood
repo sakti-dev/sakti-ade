@@ -456,7 +456,7 @@ priv fn handle_codemode_notice(
 
 priv enum ToolPrep {
     Ready {
-        turn_grant: host_blood.toolkits.codemode.TurnGrant,
+        turn_grant: host_blood.contracts.TurnGrant,
         call_started_ns: u64,
     },
     Done(AgentOutcome),
@@ -468,7 +468,7 @@ priv fn prepare_tool_call(
     run_id: str,
     reply_acc: ReplyAcc,
     deadline_ns: u64,
-    grant: Option<host_blood.toolkits.codemode.TurnGrant>,
+    grant: Option<host_blood.contracts.TurnGrant>,
     raw_in: str,
 ) -> ToolPrep needs { AgentObserver, std.sys.Clock } {
     let before: ObserverAction = AgentObserver.check_continue(
@@ -547,7 +547,7 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
         }
     }
 
-    let grant: Option<host_blood.toolkits.codemode.TurnGrant> = spec.grant.clone()
+    let grant: Option<host_blood.contracts.TurnGrant> = spec.grant.clone()
     let ledger = host_blood.agents.empty_ledger()
     let reply_acc: ReplyAcc = ReplyAcc { text: "", scalars: 0u64, truncated: false }
     let frames = 0u64

@@ -175,8 +175,8 @@ pub fn pi_adapter_release(move state: std.sync.Mutex<PiAdapterState>) -> () need
 }
 
 pub fn pi_adapter_resolve(
-    selection: host_blood.agents.Selection,
-) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    selection: host_blood.contracts.Selection,
+) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
     host_blood.agents.validate_provider_selection(
         host_blood.agents.provider_spec(.Pi),
         selection,
@@ -184,7 +184,7 @@ pub fn pi_adapter_resolve(
     )?
 }
 
-priv fn pa_history_json(history: Vec<host_blood.agents.Exchange>) -> str {
+priv fn pa_history_json(history: Vec<host_blood.contracts.Exchange>) -> str {
     if history.is_empty() { return "[]" }
     let out = "["
     for i in 0..history.len() {
@@ -399,7 +399,7 @@ priv fn pa_configure_sliced(
     mut conn: PiRpcConn,
     mut bridge: PiLifecycleBridge,
     mut staged: Option<PiLifecycleRequest>,
-    selection: host_blood.agents.Selection,
+    selection: host_blood.contracts.Selection,
     deadline: u64,
 ) -> (str, str, str, str) needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { PiSessionError } {
     conn.retry = pa_flag_sliced(
@@ -1167,7 +1167,7 @@ pub layer Pi(root: str, cwd: str): host_blood.agents.Adapter, host_blood.agents.
     let state: std.sync.Mutex<PiAdapterState> = std.sync.Mutex.new(pi_adapter_new())
     defer pi_adapter_release(move state)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         pi_adapter_resolve(selection)?
     }
 
@@ -1220,7 +1220,7 @@ pub layer Pi.WithProgram(executable: str, root: str, cwd: str): host_blood.agent
     let state: std.sync.Mutex<PiAdapterState> = std.sync.Mutex.new(pi_adapter_new())
     defer pi_adapter_release(move state)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         pi_adapter_resolve(selection)?
     }
 

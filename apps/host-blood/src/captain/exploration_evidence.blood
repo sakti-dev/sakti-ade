@@ -181,7 +181,7 @@ pub layer ExplorationEvidence.Git(pins: Vec<EvidencePin>): ExplorationEvidence n
 /// Read-only workspace evidence tools. The private pin list and the parent's run grant are the
 /// whole scope; there is no write capability and no transport state here.
 pub layer ExplorationTools: host_blood.toolkits.codemode.ToolDispatcher needs { ExplorationEvidence } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
             "workspace.read_text" => {
                 let input = std.json.decode<EvidenceFileArgs>(call.args_json) ?? return ev_refused("invalid_request")
@@ -206,7 +206,7 @@ pub layer ExplorationTools: host_blood.toolkits.codemode.ToolDispatcher needs { 
 pub layer ExplorationTools.WithSkills(project_ids: Vec<str>): host_blood.toolkits.codemode.ToolDispatcher needs {
     ExplorationEvidence, host_blood.skills.Registry, host_blood.skills.SkillInstall,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
             "workspace.read_text" => {
                 let input = std.json.decode<EvidenceFileArgs>(call.args_json) ?? return ev_refused("invalid_request")
@@ -223,7 +223,7 @@ pub layer ExplorationTools.WithSkills(project_ids: Vec<str>): host_blood.toolkit
                 ev_ok("{\"paths\":${std.json.encode(paths)}}")
             },
             "read_skill" => host_blood.skills.role_skill_tool(
-                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan, project_ids.clone(),
+                call.args_json, host_blood.contracts.ToolkitRole.Plan, project_ids.clone(),
             ),
             _ => ev_refused("unknown_tool"),
         }

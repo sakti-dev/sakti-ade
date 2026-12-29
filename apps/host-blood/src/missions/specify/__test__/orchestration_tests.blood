@@ -58,13 +58,13 @@ test "orchestration preview rejects unknown projects and missing coverage" {
 test "orchestration preview rejects a parallel cycle and a worker bypassing freeze" {
     let cyclic = sample_modes("p", "pi")?
     cyclic.dag.steps[2u64] = .WorkSlice {
-        id: "work1", title: "Work 1", project_id: "p", depends_on: ["work2"], agent: host_blood.agents.Configuration { agent_id: "pi" },
+        id: "work1", title: "Work 1", project_id: "p", depends_on: ["work2"], agent: host_blood.contracts.Configuration { agent_id: "pi" },
     }
     let .Some(cycle) = validate_orchestration_preview(cyclic, ["p"], preview_deliverables()) else { assert false; return }
     assert cycle.error == "cycle_or_unknown_dependency"
 
     let unfrozen = sample_modes("p", "pi")?
-    let agent = host_blood.agents.Configuration { agent_id: "pi" }
+    let agent = host_blood.contracts.Configuration { agent_id: "pi" }
     unfrozen.max.steps[1u64] = .WorkSlice {
         id: "work", title: "Work", project_id: "p", depends_on: [], agent: agent.clone(),
     }

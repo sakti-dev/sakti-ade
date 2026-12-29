@@ -44,7 +44,7 @@ pub struct EvidenceGrant {
 /// Resolve the active turn's grant for one Project. The Host checks attempt,
 /// Project membership, and role pinning before returning anything.
 pub service GitAccess {
-    fn grant(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> EvidenceGrant fails { Error }
+    fn grant(scope: host_blood.contracts.RunScope, project_id: str) -> EvidenceGrant fails { Error }
 }
 
 @derive(std.Json)
@@ -128,11 +128,11 @@ pub struct GitShowRequest {
 
 /// The read-only Git evidence service bound to the Host's granted mount.
 pub service GitEvidence {
-    fn status(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitStatus fails { Error }
-    fn diff(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitDiffRequest) -> GitDiffResult fails { Error }
-    fn log(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitLogRequest) -> GitLogResult fails { Error }
-    fn show(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitShowRequest) -> GitShowResult fails { Error }
-    fn branches(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitBranchesResult fails { Error }
+    fn status(scope: host_blood.contracts.RunScope, project_id: str) -> GitStatus fails { Error }
+    fn diff(scope: host_blood.contracts.RunScope, project_id: str, request: GitDiffRequest) -> GitDiffResult fails { Error }
+    fn log(scope: host_blood.contracts.RunScope, project_id: str, request: GitLogRequest) -> GitLogResult fails { Error }
+    fn show(scope: host_blood.contracts.RunScope, project_id: str, request: GitShowRequest) -> GitShowResult fails { Error }
+    fn branches(scope: host_blood.contracts.RunScope, project_id: str) -> GitBranchesResult fails { Error }
 }
 
 /// Canonical name and accepted alias for each read-only Git tool. Discovery
@@ -194,7 +194,7 @@ priv struct GeShowArgs {
 /// the turn's granted catalog before a call reaches here.
 pub layer GitEvidenceTools: host_blood.toolkits.codemode.ToolDispatcher needs { GitEvidence } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let canonical: str = match canonical_git_tool(call.name) {
@@ -263,7 +263,7 @@ priv fn ge_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
 pub layer GitEvidence.Host: GitEvidence needs {
     GitAccess, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
-    fn status(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitStatus fails { Error } {
+    fn status(scope: host_blood.contracts.RunScope, project_id: str) -> GitStatus fails { Error } {
         let grant = GitAccess.grant(scope, project_id)?
         let .Some(pin) = grant.pinned_commit else {
             return ge_live_status(grant)?
@@ -275,7 +275,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         }
     }
 
-    fn diff(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitDiffRequest) -> GitDiffResult fails { Error } {
+    fn diff(scope: host_blood.contracts.RunScope, project_id: str, request: GitDiffRequest) -> GitDiffResult fails { Error } {
         let grant = GitAccess.grant(scope, project_id)?
         let .Some(program) = ge_git_program() else { fail .Unavailable }
         let root = ge_mount_root(grant.mount.clone())?
@@ -297,7 +297,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         }
     }
 
-    fn log(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitLogRequest) -> GitLogResult fails { Error } {
+    fn log(scope: host_blood.contracts.RunScope, project_id: str, request: GitLogRequest) -> GitLogResult fails { Error } {
         let grant = GitAccess.grant(scope, project_id)?
         let .Some(program) = ge_git_program() else { fail .Unavailable }
         let root = ge_mount_root(grant.mount.clone())?
@@ -335,7 +335,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         ge_parse_log(raw, pin)?
     }
 
-    fn show(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitShowRequest) -> GitShowResult fails { Error } {
+    fn show(scope: host_blood.contracts.RunScope, project_id: str, request: GitShowRequest) -> GitShowResult fails { Error } {
         let grant = GitAccess.grant(scope, project_id)?
         let .Some(program) = ge_git_program() else { fail .Unavailable }
         let root = ge_mount_root(grant.mount.clone())?
@@ -400,7 +400,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         }
     }
 
-    fn branches(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitBranchesResult fails { Error } {
+    fn branches(scope: host_blood.contracts.RunScope, project_id: str) -> GitBranchesResult fails { Error } {
         let grant = GitAccess.grant(scope, project_id)?
         let .Some(program) = ge_git_program() else { fail .Unavailable }
         let root = ge_mount_root(grant.mount.clone())?

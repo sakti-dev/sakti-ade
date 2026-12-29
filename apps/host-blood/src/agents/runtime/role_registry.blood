@@ -286,10 +286,10 @@ pub fn role_spec_by_label(label: str) -> Option<RoleSpec> {
 /// allowed list while preserving order and skipping duplicates.
 pub fn build_role_grant(
     spec: RoleSpec,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     session_id: Option<str>,
     context_operation_id: Option<str>,
-) -> host_blood.toolkits.codemode.TurnGrant {
+) -> host_blood.contracts.TurnGrant {
     let tools: Vec<str> = []
     for candidate in spec.allowed_tools.view_of() {
         if spec.withheld_tools.contains(candidate.clone()) {
@@ -300,7 +300,7 @@ pub fn build_role_grant(
         }
         tools.push(candidate.clone())
     }
-    host_blood.toolkits.codemode.TurnGrant {
+    host_blood.contracts.TurnGrant {
         scope: scope.clone(),
         tools: tools,
         timeout_ms: spec.default_timeout_ms,

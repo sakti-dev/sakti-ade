@@ -9,15 +9,15 @@ priv const RS_OTHER: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const RS_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const RS_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 
-priv fn rs_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn rs_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: RS_MISSION,
         attempt_id: RS_ATTEMPT,
     }
 }
 
-priv fn rs_run() -> host_blood.permissions.PermissionRun {
-    host_blood.permissions.PermissionRun {
+priv fn rs_run() -> host_blood.contracts.PermissionRun {
+    host_blood.contracts.PermissionRun {
         mission_id: RS_MISSION,
         build_id: "build-scan",
         slice_id: "slice-scan",
@@ -29,12 +29,12 @@ priv fn rs_run() -> host_blood.permissions.PermissionRun {
 }
 
 priv layer RsGate: host_blood.permissions.PermissionGate {
-    fn live(_run: host_blood.permissions.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
+    fn live(_run: host_blood.contracts.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
         true
     }
 
     fn open_permission(
-        _run: host_blood.permissions.PermissionRun,
+        _run: host_blood.contracts.PermissionRun,
         permission_id: str,
         _action: host_blood.permissions.PermissionAction,
     ) -> host_blood.permissions.PermissionView fails { host_blood.missions.delivery.Error } {
@@ -50,7 +50,7 @@ priv layer RsGate: host_blood.permissions.PermissionGate {
     }
 
     fn consume_permission(
-        _run: host_blood.permissions.PermissionRun,
+        _run: host_blood.contracts.PermissionRun,
         _permission_id: str,
         _action: host_blood.permissions.PermissionAction,
     ) -> host_blood.permissions.PermissionStatus fails { host_blood.missions.delivery.Error } {
@@ -60,7 +60,7 @@ priv layer RsGate: host_blood.permissions.PermissionGate {
 
 priv layer RsAccess(root: str): host_blood.toolkits.workspace.Access {
     fn mount(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if scope.mission_id != RS_MISSION || scope.attempt_id != RS_ATTEMPT {
@@ -94,7 +94,7 @@ test "Restricted Worker evidence grants keep the Project read-only and reject fo
         assert code.mount.worktree_root == "/fixture"
         assert (try host_blood.toolkits.workspace.GitAccess.grant(rs_scope(), RS_OTHER))
             is .Err(host_blood.toolkits.workspace.Error.UnknownProject)
-        let stale = host_blood.toolkits.codemode.RunScope { mission_id: RS_MISSION, attempt_id: RS_OTHER }
+        let stale = host_blood.contracts.RunScope { mission_id: RS_MISSION, attempt_id: RS_OTHER }
         assert (try host_blood.toolkits.codemode.CodeDbAccess.grant(stale, RS_PROJECT))
             is .Err(host_blood.toolkits.codemode.CodeDbError.StaleAttempt)
     }
@@ -114,9 +114,9 @@ priv fn rs_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { st
 }
 
 priv fn rs_invoke(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     root: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
     provide {

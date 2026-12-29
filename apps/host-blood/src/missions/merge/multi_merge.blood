@@ -675,7 +675,7 @@ priv fn mm_project_root(project_id: str) -> Option<str> needs {
     .None
 }
 
-priv fn mm_leader(path: str, mission_id: str) -> Option<host_blood.agents.Selection> needs {
+priv fn mm_leader(path: str, mission_id: str) -> Option<host_blood.contracts.Selection> needs {
     std.sys.Fs, std.sys.Clock,
 } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
@@ -688,7 +688,7 @@ priv fn mm_leader(path: str, mission_id: str) -> Option<host_blood.agents.Select
         }
     } catch { _ => return .None }
     let .Some(row) = row else { return .None }
-    match try std.json.decode<host_blood.agents.Selection>(row.selection_json) {
+    match try std.json.decode<host_blood.contracts.Selection>(row.selection_json) {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
     }

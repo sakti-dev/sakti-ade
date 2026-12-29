@@ -99,7 +99,7 @@ pub fn settle_assessment_attempt(
     sql.Db, Cancellation, AssessmentSubmissionOwner, AssessmentOwnerPublisher,
 } fails { AssessmentSettlementError } {
     let _ = path
-    let scope = RunScope {
+    let scope = host_blood.contracts.RunScope {
         mission_id: binding.session_id.clone(),
         attempt_id: binding.attempt_id.clone(),
     }

@@ -80,9 +80,9 @@ priv fn dt_cell(mode: str) -> std.sync.Shared<std.sync.Mutex<DtCell>> {
     })
 }
 
-priv fn dt_selection(agent: str, model: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn dt_selection(agent: str, model: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent.clone(),
             model: .Some(model.clone()),
             options: Map.new(),
@@ -203,13 +203,13 @@ priv fn dt_host_background(mut state: DtCell) -> bool {
     state.background_stopped
 }
 
-priv fn dt_host_explicit(mut state: DtCell, provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError } {
+priv fn dt_host_explicit(mut state: DtCell, provider: str, model: str) -> host_blood.contracts.Selection fails { DispatchError } {
     state.explicit_calls += 1u64
     if provider != "vibe" || model == "invalid" {
         fail .ProviderCatalogUnavailable
     }
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: provider.clone(),
             model: .Some(model.clone()),
             options: Map.new(),
@@ -240,11 +240,11 @@ priv layer DtHost(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): SubagentH
         std.sync.Shared.with_mutex(cell) { mut state => dt_host_background(mut state) }
     }
 
-    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError } {
+    fn explicit_selection(provider: str, model: str) -> host_blood.contracts.Selection fails { DispatchError } {
         std.sync.Shared.with_mutex(cell) { mut state => dt_host_explicit(mut state, provider, model)? }
     }
 
-    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+    fn runtime_enabled(selection: host_blood.contracts.Selection) -> bool {
         let _ = selection
         std.sync.Shared.with_mutex(cell) { mut state => dt_host_enabled(mut state) }
     }
@@ -305,7 +305,7 @@ priv fn dt_adapter_close(mut state: DtCell, run_id: str) {
     state.closed.push(run_id.clone())
 }
 
-priv fn dt_provider_record(mut state: DtCell, grant: host_blood.toolkits.codemode.TurnGrant) {
+priv fn dt_provider_record(mut state: DtCell, grant: host_blood.contracts.TurnGrant) {
     state.grants.push(DtGrant {
         mission_id: grant.scope.mission_id.clone(),
         attempt_id: grant.scope.attempt_id.clone(),
@@ -316,7 +316,7 @@ priv fn dt_provider_record(mut state: DtCell, grant: host_blood.toolkits.codemod
 }
 
 priv layer DtAdapter(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -346,11 +346,11 @@ priv layer DtAcp(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood
 }
 
 priv layer DtProvider(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood.toolkits.codemode.ProviderCodeMode {
-    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+    fn catalog(grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         host_blood.toolkits.codemode.Catalog { tools: grant.tools.clone() }
     }
 
-    fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn run(grant: host_blood.contracts.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
         let _ = call
         std.sync.Shared.with_mutex(cell) { mut state => dt_provider_record(mut state, grant) }
         host_blood.toolkits.codemode.ToolReply {

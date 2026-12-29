@@ -4,8 +4,8 @@ namespace host_blood.toolkits.codemode
 // The fake runtimes here stand in for the embedded VM so the lifecycle is checked without
 // depending on its own timeouts.
 
-priv fn helper_scope() -> RunScope {
-    RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+priv fn helper_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
 }
 
 priv fn helper_script(code: str, timeout_ms: u64) -> Script {

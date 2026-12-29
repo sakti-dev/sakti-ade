@@ -13,12 +13,12 @@ test "Leader context captures ACP prompt blocks and excludes the tool binding" {
                 selection TEXT CHECK(json_valid(selection)), input TEXT CHECK(json_valid(input))
             )")?
         }
-        let selection = host_blood.agents.Configuration { agent_id: "vibe" }
+        let selection = host_blood.contracts.Configuration { agent_id: "vibe" }
         let request = host_blood.agents.RunRequest {
             request_id: "leader-turn",
-            effective_selection: host_blood.agents.Selection { configuration: selection.clone() },
+            effective_selection: host_blood.contracts.Selection { configuration: selection.clone() },
             text: "latest prompt",
-            history: [host_blood.agents.Exchange { user_text: "prior user", assistant_text: "prior reply" }],
+            history: [host_blood.contracts.Exchange { user_text: "prior user", assistant_text: "prior reply" }],
             tool_binding: .Some("private-binding"),
         }
         let input = host_blood.agents.prompt_blocks(request)

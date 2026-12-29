@@ -149,7 +149,7 @@ pub fn takeover_mode_can_write(mode: host_blood.contracts.PermissionMode) -> boo
 /// through the checkpoint checks and pinned directory identities.
 pub fn resolve_takeover_mount(
     db_path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
 ) -> Result<TakeoverMount, TakeoverAccessError> needs {
     host_blood.projects.Store,
@@ -254,7 +254,7 @@ pub fn resolve_takeover_mount(
 /// identity or gate no longer validates is omitted; a stale turn fails.
 pub fn active_takeover_mounts(
     db_path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> Result<Vec<TakeoverMount>, TakeoverAccessError> needs {
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
@@ -337,7 +337,7 @@ pub layer TakeoverAccess(db_path: str): host_blood.toolkits.workspace.Access nee
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     fn mount(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         let mount = resolve_takeover_mount(db_path.clone(), scope, project_id) catch {

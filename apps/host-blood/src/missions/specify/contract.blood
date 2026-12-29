@@ -30,7 +30,7 @@ pub enum TurnStatus {
 pub struct TurnRequest {
     pub request_id: str,
     pub text: str,
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(Copy, Eq, std.Json)
@@ -161,7 +161,7 @@ pub service Specify {
     fn conversation(mission_id: str) -> Conversation fails { Error }
     fn accept(mission_id: str, request: TurnRequest) -> AcceptedTurn fails { Error }
     fn review(mission_id: str) -> Option<Review> fails { Error }
-    fn propose(scope: host_blood.toolkits.codemode.RunScope, proposal: Proposal) -> Review fails { Error }
+    fn propose(scope: host_blood.contracts.RunScope, proposal: Proposal) -> Review fails { Error }
     fn confirm(mission_id: str, revision: u64) -> Review fails { Error }
     fn activity(mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage fails { Error }
 }

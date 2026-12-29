@@ -11,7 +11,7 @@ pub fn stop_worker_recovery() needs { WorkerRecoveryStop } {
 }
 
 priv layer WorkerRecoveryCancellation: host_blood.toolkits.codemode.Cancellation needs { WorkerRecoveryStop } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         WorkerRecoveryStop.requested() != 0u8
     }
 }

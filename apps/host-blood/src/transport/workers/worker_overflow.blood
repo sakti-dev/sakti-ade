@@ -31,7 +31,7 @@ priv layer WorkerOverflowRuntime(
 priv fn publish_worker_overflow(
     path: str,
     root: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     script_id: Option<str>,
     content: [u8],
 ) -> str needs {

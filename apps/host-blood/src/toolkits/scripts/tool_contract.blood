@@ -10,7 +10,7 @@ pub struct ManageScriptArgs {
 
 /// The integration owner binds this to the active attempt workspace.
 pub service ScriptWorkspace {
-    fn member(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { ScriptError }
+    fn member(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { ScriptError }
 }
 
 @derive(std.Json)

@@ -49,7 +49,7 @@ priv struct WrcSliceDecl {
     pub title: str,
     pub objective: str,
     pub depends_on: Vec<str>,
-    @std.Json(omit_empty) pub worker: Option<host_blood.agents.Configuration> = .None,
+    @std.Json(omit_empty) pub worker: Option<host_blood.contracts.Configuration> = .None,
 }
 
 @derive(std.Json)
@@ -112,7 +112,7 @@ priv struct WrcLedger {
 
 priv struct WrcCurrent {
     pub declaration: WrcSliceDecl,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
 priv struct WrcJob {
@@ -521,7 +521,7 @@ priv fn wrc_mode(tx: sql.Tx, build: str) -> str needs {
 
 priv fn wrc_effective_selection(
     tx: sql.Tx, attempt: str,
-) -> host_blood.agents.Selection needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
+) -> host_blood.contracts.Selection needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
     let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT coalesce((SELECT m.selection FROM worker_runs r
           LEFT JOIN worker_operation_models m USING(operation_id)
@@ -532,7 +532,7 @@ priv fn wrc_effective_selection(
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { fail .Store }
     let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
-    std.json.decode<host_blood.agents.Selection>(raw) ?? fail .Store
+    std.json.decode<host_blood.contracts.Selection>(raw) ?? fail .Store
 }
 
 priv fn wrc_plan_runtime_enabled(
@@ -550,7 +550,7 @@ priv fn wrc_plan_runtime_enabled(
 }
 
 priv fn wrc_profile_matches(
-    tx: sql.Tx, selection: host_blood.agents.Selection,
+    tx: sql.Tx, selection: host_blood.contracts.Selection,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
     let .Some(profile_id) = selection.profile_id else { return true }
     if !wrc_table_exists(tx, "agents_profiles")? { return false }
@@ -560,17 +560,17 @@ priv fn wrc_profile_matches(
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { return false }
     let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
-    let stored = std.json.decode<host_blood.agents.Configuration>(raw) ?? fail .Store
+    let stored = std.json.decode<host_blood.contracts.Configuration>(raw) ?? fail .Store
     stored == selection.configuration
 }
 
 priv fn wrc_resolve_worker(
-    declared: Option<host_blood.agents.Configuration>,
-    approved: host_blood.agents.Selection,
-) -> host_blood.agents.Selection {
+    declared: Option<host_blood.contracts.Configuration>,
+    approved: host_blood.contracts.Selection,
+) -> host_blood.contracts.Selection {
     match declared {
         .None => approved.clone(),
-        .Some(configuration) => host_blood.agents.Selection {
+        .Some(configuration) => host_blood.contracts.Selection {
             configuration: configuration.clone(),
             profile_id: .None,
         },
@@ -667,14 +667,14 @@ priv fn wrc_current_selection(
     ) catch { error => fail wrc_db_error(error) }
     if frozen_rows.is_empty() { return .None }
     let frozen_raw = wr_sql_text_cell(frozen_rows, 0u64, 0u64)?
-    let frozen = std.json.decode<host_blood.agents.Selection>(frozen_raw) ?? fail .Store
+    let frozen = std.json.decode<host_blood.contracts.Selection>(frozen_raw) ?? fail .Store
     let approved_rows = host_blood.db.sql_rows_tx(tx,
         "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
         [sql.text(mid)],
     ) catch { error => fail wrc_db_error(error) }
     if approved_rows.is_empty() { fail .Store }
     let approved_raw = wr_sql_text_cell(approved_rows, 0u64, 0u64)?
-    let approved = std.json.decode<host_blood.agents.Selection>(approved_raw) ?? fail .Store
+    let approved = std.json.decode<host_blood.contracts.Selection>(approved_raw) ?? fail .Store
     let expected = wrc_resolve_worker(declaration.worker.clone(), approved)
     if frozen != expected || !wrc_profile_matches(tx, expected.clone())? {
         return .None
@@ -689,7 +689,7 @@ priv fn wrc_json_opt(value: Option<str>) -> str {
     }
 }
 
-priv fn wrc_config_json(configuration: host_blood.agents.Configuration) -> str {
+priv fn wrc_config_json(configuration: host_blood.contracts.Configuration) -> str {
     let keys: Vec<str> = []
     for key in configuration.options.keys_view() { keys.push(key.clone()) }
     keys.sort()
@@ -708,7 +708,7 @@ priv fn wrc_config_json(configuration: host_blood.agents.Configuration) -> str {
     "{\"agent_id\":${std.json.encode(configuration.agent_id)},\"model\":${model},\"options\":${options}}"
 }
 
-priv fn wrc_selection_json(selection: host_blood.agents.Selection) -> str {
+priv fn wrc_selection_json(selection: host_blood.contracts.Selection) -> str {
     "{\"configuration\":${wrc_config_json(selection.configuration)},\"profile_id\":${wrc_json_opt(selection.profile_id)}}"
 }
 
@@ -1062,7 +1062,7 @@ priv fn wrc_check(
         return .Blocked { reason: WRC_AUTH.clone() }
     }
     let source_raw = wr_sql_text_cell(source_rows, 0u64, 0u64)?
-    let source = std.json.decode<host_blood.agents.Selection>(source_raw) ?? fail .Store
+    let source = std.json.decode<host_blood.contracts.Selection>(source_raw) ?? fail .Store
     if source != current.selection {
         return .Blocked { reason: WRC_AUTH.clone() }
     }

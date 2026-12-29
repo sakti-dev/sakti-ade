@@ -46,7 +46,7 @@ pub fn script_error_code(error: ScriptError) -> str {
 
 /// Load the Host-owned binding and require an active Worker script grant.
 priv fn live_binding(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> Result<host_blood.toolkits.codemode.ToolkitBinding, str> needs {
     host_blood.toolkits.codemode.ToolkitAuthority,
 } {
@@ -142,7 +142,7 @@ priv fn status_reply(
 }
 
 pub fn manage_script(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     args_json: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.ToolkitAuthority,
@@ -360,7 +360,7 @@ pub fn canonical_apply(
 /// Canonical Code Mode adapter. The Project comes from the single live grant
 /// mount, and the request carries only action and optional script ID.
 pub fn manage_script_canonical(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     args_json: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.ToolkitAuthority,

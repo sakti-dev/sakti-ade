@@ -258,8 +258,8 @@ priv fn lat_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.C
     }
 }
 
-priv fn lat_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn lat_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: LAT_MISSION,
         attempt_id: LAT_TURN,
     }

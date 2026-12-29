@@ -60,7 +60,7 @@ pub struct MessageRequest {
     pub text: str,
     /// An optional switch of runtime, model, profile, or options for the *next* run. It never
     /// changes the Mission, the saved permission mode, a pending review, or an earlier turn.
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 /// One accepted, still running setup turn, as the transport's run thread holds it.
@@ -125,7 +125,7 @@ pub struct ReviewCandidate {
 /// proposal survive even when the registry or the provider catalog has since degraded. Only a
 /// Project without a Mission needs a resolvable Project and a usable default agent, and both are
 /// checked before the Mission exists so a failure leaves no half-open conversation behind.
-pub fn prepare(configured: Option<host_blood.agents.Selection>, request: PrepareRequest) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
+pub fn prepare(configured: Option<host_blood.contracts.Selection>, request: PrepareRequest) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
     let project_id = project_uuid(request.project_id)?
     let saved = Store.for_project(project_id) catch { _ => fail .StoreUnavailable }
     let .Some(session) = saved else {
@@ -159,7 +159,7 @@ pub fn load(mission_id: str) -> Session needs { Store } fails { Error } {
 /// request commits nothing. `Store.accept` then commits the running turn with its start event and
 /// decides whether a turn may start at all, and only after that does the caller drive the run:
 /// nothing is ever executed before it is durable.
-pub fn start(configured: Option<host_blood.agents.Selection>, request: StartRequest) -> Turn needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random, std.sys.Clock } fails { Error } {
+pub fn start(configured: Option<host_blood.contracts.Selection>, request: StartRequest) -> Turn needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random, std.sys.Clock } fails { Error } {
     let attempt = attempt_uuid(request.attempt_id)?
     if request.commit_existing {
         fail .InvalidRequest
@@ -186,7 +186,7 @@ pub fn start(configured: Option<host_blood.agents.Selection>, request: StartRequ
 /// Mission that never started is refused: `Store.accept` owns all three rules. A `selection`
 /// changes only the frozen configuration of this new turn; it cannot clear a pending review,
 /// grant permission, or alter a current attempt.
-pub fn message(configured: Option<host_blood.agents.Selection>, request: MessageRequest) -> Turn needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
+pub fn message(configured: Option<host_blood.contracts.Selection>, request: MessageRequest) -> Turn needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
     let attempt = attempt_uuid(request.attempt_id)?
     let mission_id = mission_uuid(request.mission_id)?
     let saved = Store.for_mission(mission_id) catch { _ => fail .StoreUnavailable }
@@ -295,7 +295,7 @@ pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate, bound: bo
     }
 }
 
-pub fn turn_is_active(scope: host_blood.toolkits.codemode.RunScope) -> bool needs { Store } {
+pub fn turn_is_active(scope: host_blood.contracts.RunScope) -> bool needs { Store } {
     let session = load(scope.mission_id) catch { _ => return false }
     if session.turns.is_empty() { return false }
     let last = session.turns[session.turns.len() - 1u64]
@@ -303,7 +303,7 @@ pub fn turn_is_active(scope: host_blood.toolkits.codemode.RunScope) -> bool need
 }
 
 pub layer ActiveTurn: host_blood.toolkits.codemode.Cancellation needs { Store } {
-    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool { !turn_is_active(scope) }
+    fn requested(scope: host_blood.contracts.RunScope) -> bool { !turn_is_active(scope) }
 }
 
 /// Stop an active run and commit its turn as interrupted.
@@ -374,7 +374,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
 // ---------------------------------------------------------------------------------------------
 
 /// Mint the Project's Mission after the Project and default agent are known to be usable.
-priv fn create_mission(configured: Option<host_blood.agents.Selection>, project_id: str, mode: Option<host_blood.contracts.PermissionMode>) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
+priv fn create_mission(configured: Option<host_blood.contracts.Selection>, project_id: str, mode: Option<host_blood.contracts.PermissionMode>) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
     let _ = resolve_project(project_id)?
     ensure_agent(configured)?
     let mission_id = candidate_mission_id()?
@@ -399,7 +399,7 @@ priv fn resolve_project(project_id: str) -> host_blood.projects.ScopeProject nee
 ///
 /// Setup needs the same availability rule as Plan: the Host's configured default selection must
 /// resolve. A missing default and an unusable one are the same answer to the card.
-priv fn ensure_agent(configured: Option<host_blood.agents.Selection>) needs { host_blood.agents.Adapter } fails { Error } {
+priv fn ensure_agent(configured: Option<host_blood.contracts.Selection>) needs { host_blood.agents.Adapter } fails { Error } {
     let .Some(selection) = configured else {
         fail .AgentUnavailable
     }
@@ -410,7 +410,7 @@ priv fn ensure_agent(configured: Option<host_blood.agents.Selection>) needs { ho
 ///
 /// Every turn starts from an effective configuration the adapter accepted, so a turn is never
 /// committed against a selection that cannot execute it.
-priv fn resolve_selection(configured: Option<host_blood.agents.Selection>, requested: Option<host_blood.agents.Selection>) -> host_blood.agents.Selection needs { host_blood.agents.Adapter } fails { Error } {
+priv fn resolve_selection(configured: Option<host_blood.contracts.Selection>, requested: Option<host_blood.contracts.Selection>) -> host_blood.contracts.Selection needs { host_blood.agents.Adapter } fails { Error } {
     let selection = match requested {
         .Some(selection) => selection,
         .None => match configured {
@@ -435,7 +435,7 @@ priv fn mission_for_project(spelled: str, project_id: str) -> str needs { Store 
 }
 
 /// Commit one running turn with its start event.
-priv fn accept_turn(mission_id: str, attempt: str, kind: TurnKind, text: str, selection: host_blood.agents.Selection) -> Turn needs { Store, std.sys.Clock } fails { Error } {
+priv fn accept_turn(mission_id: str, attempt: str, kind: TurnKind, text: str, selection: host_blood.contracts.Selection) -> Turn needs { Store, std.sys.Clock } fails { Error } {
     let input = TurnInput {
         attempt_id: attempt.clone(),
         kind: kind,
@@ -669,8 +669,8 @@ priv fn uuid4(text: str) -> Option<str> {
 /// `turns` is in durable order. Only completed turns of this Mission qualify: a partial or failed
 /// reply stays visible but is never replayed as a model answer. The byte budget is spent newest
 /// first, and the survivors are returned in chronological order.
-priv fn eligible_history(turns: Vec<Turn>, current: str) -> Vec<host_blood.agents.Exchange> {
-    let newest_first: Vec<host_blood.agents.Exchange> = []
+priv fn eligible_history(turns: Vec<Turn>, current: str) -> Vec<host_blood.contracts.Exchange> {
+    let newest_first: Vec<host_blood.contracts.Exchange> = []
     let budget = SETUP_CONTEXT_LIMIT
     let index = turns.len()
     while index > 0 {
@@ -685,13 +685,13 @@ priv fn eligible_history(turns: Vec<Turn>, current: str) -> Vec<host_blood.agent
                 break
             }
             budget -= bytes
-            newest_first.push(host_blood.agents.Exchange {
+            newest_first.push(host_blood.contracts.Exchange {
                 user_text: turn.user_text.clone(),
                 assistant_text: turn.assistant_text.clone(),
             })
         }
     }
-    let history: Vec<host_blood.agents.Exchange> = []
+    let history: Vec<host_blood.contracts.Exchange> = []
     while !newest_first.is_empty() {
         let previous = newest_first.pop() ?? break
         history.push(previous)

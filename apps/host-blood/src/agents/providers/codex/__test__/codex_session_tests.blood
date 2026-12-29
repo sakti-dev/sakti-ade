@@ -63,8 +63,8 @@ priv fn cs_test_write_exec(path: str, content: str) -> () needs { std.sys.Fs, st
 test "codex adapter resolve validates reasoning options and idle notices enforce policy" {
     let options: Map<str, str> = Map.new()
     options.insert("reasoning_effort", "high")
-    let ok = codex_adapter_resolve(host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+    let ok = codex_adapter_resolve(host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: "codex",
             model: .Some("gpt-5"),
             options,
@@ -75,19 +75,19 @@ test "codex adapter resolve validates reasoning options and idle notices enforce
 
     let bad_opt: Map<str, str> = Map.new()
     bad_opt.insert("unknown_key", "high")
-    assert (try codex_adapter_resolve(host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "codex", options: bad_opt },
+    assert (try codex_adapter_resolve(host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "codex", options: bad_opt },
     })) is .Err(.Unavailable)
 
     let two_opts: Map<str, str> = Map.new()
     two_opts.insert("reasoning_effort", "high")
     two_opts.insert("effort", "low")
-    assert (try codex_adapter_resolve(host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "codex", options: two_opts },
+    assert (try codex_adapter_resolve(host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "codex", options: two_opts },
     })) is .Err(.Unavailable)
 
-    assert (try codex_adapter_resolve(host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "pi" },
+    assert (try codex_adapter_resolve(host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "pi" },
     })) is .Err(.Unavailable)
 
     // Idle notice policy enforcement.
@@ -135,8 +135,8 @@ test "codex fake peer streams deltas, enforces item policy, maps auth errors and
         std.sys.Fs.make_dir_all(cwd.clone())?
         cs_test_write_exec(peer.clone(), cs_test_peer_script())?
 
-        let sel = host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        let sel = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: "codex",
                 model: .Some("gpt-5"),
             },

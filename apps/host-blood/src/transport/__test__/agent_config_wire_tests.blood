@@ -36,8 +36,8 @@ priv struct AgentWireModelPreferencesReply {
     pub body: host_blood.agents.ModelPreferences,
 }
 
-priv fn agent_wire_configuration(agent_id: str, model: str) -> host_blood.agents.Configuration {
-    host_blood.agents.Configuration {
+priv fn agent_wire_configuration(agent_id: str, model: str) -> host_blood.contracts.Configuration {
+    host_blood.contracts.Configuration {
         agent_id: agent_id.clone(),
         model: .Some(model.clone()),
         options: Map.new(),
@@ -88,7 +88,7 @@ priv layer AgentConfigFakeCatalog: host_blood.agents.Catalog {
     }
 
     fn validate(
-        configuration: host_blood.agents.Configuration,
+        configuration: host_blood.contracts.Configuration,
         custom_models: Vec<str>,
         execution: bool,
     ) -> () fails { host_blood.agents.ConfigError } {

@@ -116,9 +116,9 @@ priv fn storage_completion(path: str) -> str needs { std.sys.Fs, std.sys.Clock }
     storage_query_text(path, "SELECT coalesce(completion_json, '') FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
 }
 
-priv fn storage_selection() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "vibe", model: .None },
+priv fn storage_selection() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "vibe", model: .None },
     }
 }
 

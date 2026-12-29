@@ -1,0 +1,33 @@
+namespace host_blood.contracts
+
+/// Maximum framed Code Mode JSON message size (8 MiB).
+pub const MAX_FRAME_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Scope is supplied by the Host for each run, independently of script arguments.
+@derive(std.Json)
+pub struct RunScope {
+    pub mission_id: str,
+    pub attempt_id: str,
+}
+
+/// Wire-bound Host roles exposed through Code Mode tool grants.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ToolkitRole {
+    Plan,
+    Specify,
+    Worker,
+    Verify,
+}
+
+/// Issued by the Host for the one active provider turn. `session_id` is the
+/// provider-authenticated ACP session that owns this turn, when the adapter
+/// exposed one; provider arguments can never supply or change it.
+pub struct TurnGrant {
+    pub scope: RunScope,
+    pub tools: Vec<str>,
+    pub timeout_ms: u64,
+    pub shell_allowed: bool = false,
+    pub session_id: Option<str> = .None,
+    pub context_operation_id: Option<str> = .None,
+}

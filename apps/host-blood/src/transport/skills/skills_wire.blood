@@ -19,7 +19,7 @@ priv struct ManagedSkillRow {
     pub name: str,
     pub description: str,
     pub enabled: bool,
-    pub roles: Vec<host_blood.toolkits.codemode.ToolkitRole>,
+    pub roles: Vec<host_blood.contracts.ToolkitRole>,
     pub project_ids: Vec<str>,
 }
 

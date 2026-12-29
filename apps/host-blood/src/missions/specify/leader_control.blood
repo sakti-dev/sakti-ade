@@ -37,7 +37,7 @@ pub struct LeaderControlSlice {
     pub title: str,
     pub objective: str,
     pub depends_on: Vec<str>,
-    pub worker: Option<host_blood.agents.Configuration> = .None,
+    pub worker: Option<host_blood.contracts.Configuration> = .None,
 }
 
 @derive(std.Json)
@@ -218,7 +218,7 @@ priv fn lc_valid_slice_id(id: str) -> bool {
     true
 }
 
-priv fn lc_valid_worker(config: host_blood.agents.Configuration) -> bool {
+priv fn lc_valid_worker(config: host_blood.contracts.Configuration) -> bool {
     let agent = config.agent_id == "mistral-vibe" || config.agent_id == "pi"
         || config.agent_id == "codex" || config.agent_id == "antigravity"
     if !agent { return false }
@@ -270,7 +270,7 @@ priv fn lc_step_deps(step: host_blood.missions.specify.OrchestrationStep) -> Vec
     }
 }
 
-priv fn lc_step_agent(step: host_blood.missions.specify.OrchestrationStep) -> Option<host_blood.agents.Configuration> {
+priv fn lc_step_agent(step: host_blood.missions.specify.OrchestrationStep) -> Option<host_blood.contracts.Configuration> {
     match step {
         .Todo { .. } => .None,
         .WorkSlice { agent, .. } | .ContractFreeze { agent, .. } | .Verify { agent, .. } => .Some(agent.clone()),

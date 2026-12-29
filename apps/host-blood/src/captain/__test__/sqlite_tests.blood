@@ -96,13 +96,13 @@ priv fn plan_seed_project(path: str, project_id: str, name: str) needs { std.sys
     }
 }
 
-priv fn plan_selection(agent_id: str, model: Option<str>) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: agent_id.clone(), model: model.clone() },
+priv fn plan_selection(agent_id: str, model: Option<str>) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: agent_id.clone(), model: model.clone() },
     }
 }
 
-priv fn plan_submission(request_id: str, text: str, project_ids: Vec<str>, selected: Option<host_blood.agents.Selection>) -> Submission {
+priv fn plan_submission(request_id: str, text: str, project_ids: Vec<str>, selected: Option<host_blood.contracts.Selection>) -> Submission {
     Submission { request_id: request_id.clone(), text: text.clone(), project_ids: project_ids.clone(), agent_selection: selected.clone() }
 }
 

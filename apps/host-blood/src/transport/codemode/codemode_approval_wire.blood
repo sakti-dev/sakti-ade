@@ -145,7 +145,7 @@ priv layer CodemodeLeaderReceiptAuthority: host_blood.toolkits.codemode.Approval
     std.sys.Fs, sql.Db,
 } {
     fn generation(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
     ) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
         .None
     }

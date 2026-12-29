@@ -5,7 +5,7 @@ namespace host_blood.missions.approval
 @std.Json(deny_unknown_fields)
 pub struct CanonicalApprovalRequest {
     pub revision: u64,
-    pub leader_selection: host_blood.agents.Selection,
+    pub leader_selection: host_blood.contracts.Selection,
     pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
 }
 

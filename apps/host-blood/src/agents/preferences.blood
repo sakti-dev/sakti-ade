@@ -83,11 +83,11 @@ pub layer Selections.Live: Selections needs {
     Profiles,
     Preferences,
 } {
-    fn resolve(role: AgentRole, requested: Option<Selection>, fallback: Option<Selection>) -> Selection fails { ConfigError } {
+    fn resolve(role: host_blood.contracts.AgentRole, requested: Option<host_blood.contracts.Selection>, fallback: Option<host_blood.contracts.Selection>) -> host_blood.contracts.Selection fails { ConfigError } {
         let saved = Preferences.read()?
-        let role_override: Option<Selection> = match role {
-            AgentRole.Plan => saved.plan_selection.clone(),
-            AgentRole.Verify => saved.verify_selection.clone(),
+        let role_override: Option<host_blood.contracts.Selection> = match role {
+            host_blood.contracts.AgentRole.Plan => saved.plan_selection.clone(),
+            host_blood.contracts.AgentRole.Verify => saved.verify_selection.clone(),
             _ => Option.None,
         }
         let source = selection_source(
@@ -197,17 +197,17 @@ priv fn preferences_table_exists_sql(name: str) -> bool needs { sql.Db } fails {
     found is .Some(_)
 }
 
-priv fn preferences_decode_selection(raw: str) -> Selection fails { ConfigError } {
-    std.json.decode<Selection>(raw) ?? fail .StoreUnavailable
+priv fn preferences_decode_selection(raw: str) -> host_blood.contracts.Selection fails { ConfigError } {
+    std.json.decode<host_blood.contracts.Selection>(raw) ?? fail .StoreUnavailable
 }
 
-priv fn preferences_decode_configuration(raw: str) -> Configuration fails { ConfigError } {
-    std.json.decode<Configuration>(raw) ?? fail .StoreUnavailable
+priv fn preferences_decode_configuration(raw: str) -> host_blood.contracts.Configuration fails { ConfigError } {
+    std.json.decode<host_blood.contracts.Configuration>(raw) ?? fail .StoreUnavailable
 }
 
 /// Rust rows serialize optional fields explicitly. Blood's decoder accepts both
 /// those fields and the compact spellings produced by newer writes.
-priv fn preferences_canonical_selection(selection: Selection) -> Selection fails { ConfigError } {
+priv fn preferences_canonical_selection(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { ConfigError } {
     let profile_id: Option<str> = match selection.profile_id {
         Option.None => Option.None,
         Option.Some(id) => {
@@ -215,7 +215,7 @@ priv fn preferences_canonical_selection(selection: Selection) -> Selection fails
             Option.Some(canonical)
         },
     }
-    Selection {
+    host_blood.contracts.Selection {
         configuration: selection.configuration.clone(),
         profile_id: profile_id,
     }
@@ -231,7 +231,7 @@ priv fn preferences_canonical_role(update: RoleSelectionUpdate) -> RoleSelection
 
 priv fn preferences_canonical_update(input: PreferenceUpdate) -> PreferenceUpdate fails { ConfigError } {
     let .Some(request_id) = preferences_uuid(input.request_id.clone()) else { fail .InvalidRequest }
-    let default_selection: Option<Selection> = match input.default_selection {
+    let default_selection: Option<host_blood.contracts.Selection> = match input.default_selection {
         Option.None => Option.None,
         Option.Some(selection) => Option.Some(preferences_canonical_selection(selection)?),
     }
@@ -314,7 +314,7 @@ priv fn preferences_bump_tx(tx: sql.Tx) -> () needs { sql.Db } fails { sql.Error
     fail .RevisionExhausted
 }
 
-priv fn preferences_role_tx(tx: sql.Tx, role: str) -> Option<Selection> needs { sql.Db } fails { sql.Error, ConfigError } {
+priv fn preferences_role_tx(tx: sql.Tx, role: str) -> Option<host_blood.contracts.Selection> needs { sql.Db } fails { sql.Error, ConfigError } {
     if !preferences_table_exists(tx, "agent_role_preferences")? {
         return .None
     }
@@ -329,7 +329,7 @@ priv fn preferences_read_tx(tx: sql.Tx) -> AgentPreferences needs { sql.Db } fai
         sql"SELECT default_selection FROM agents_preferences WHERE singleton = 1",
     )?
     let revision = preferences_revision_tx(tx)?
-    let default_selection: Option<Selection> = match default_row {
+    let default_selection: Option<host_blood.contracts.Selection> = match default_row {
         .Some(row) => match row.default_selection.clone() {
             .Some(text) => .Some(preferences_decode_selection(text)?),
             .None => .None,
@@ -389,7 +389,7 @@ priv fn preferences_custom_models_tx(tx: sql.Tx, agent_id: str) -> Vec<str> need
     saved.custom
 }
 
-priv fn preferences_profile_matches_tx(tx: sql.Tx, profile_id: str, configuration: Configuration) -> () needs { sql.Db } fails { sql.Error, ConfigError } {
+priv fn preferences_profile_matches_tx(tx: sql.Tx, profile_id: str, configuration: host_blood.contracts.Configuration) -> () needs { sql.Db } fails { sql.Error, ConfigError } {
     let .Some(row) = tx.query_opt<PreferencesConfigurationRow>(
         sql"SELECT configuration FROM agents_profiles WHERE profile_id = ${profile_id.clone()}",
     )? else { fail .ProfileMismatch }
@@ -399,7 +399,7 @@ priv fn preferences_profile_matches_tx(tx: sql.Tx, profile_id: str, configuratio
     }
 }
 
-priv fn preferences_validate_selection_tx(tx: sql.Tx, selection: Selection) -> () needs { Catalog, sql.Db } fails { sql.Error, ConfigError } {
+priv fn preferences_validate_selection_tx(tx: sql.Tx, selection: host_blood.contracts.Selection) -> () needs { Catalog, sql.Db } fails { sql.Error, ConfigError } {
     let custom = preferences_custom_models_tx(tx, selection.configuration.agent_id.clone())?
     Catalog.validate(selection.configuration.clone(), custom, false)?
     if selection.profile_id is .Some(profile_id) {
@@ -489,7 +489,7 @@ priv fn preferences_validate_pins_tx(tx: sql.Tx, catalog: AgentCatalog, pinned_a
     }
 }
 
-priv fn preferences_write_default_tx(tx: sql.Tx, selection: Option<Selection>) -> () needs { sql.Db } fails { sql.Error } {
+priv fn preferences_write_default_tx(tx: sql.Tx, selection: Option<host_blood.contracts.Selection>) -> () needs { sql.Db } fails { sql.Error } {
     let default_selection_json: Option<str> = match selection {
         .Some(chosen) => .Some(std.json.encode(chosen)),
         .None => .None,
@@ -650,7 +650,7 @@ priv fn selections_custom_models(agent_id: str) -> Vec<str> needs { Profiles } f
     saved.custom
 }
 
-priv fn selections_validate(saved: AgentPreferences, chosen: Selection) -> Selection needs { Catalog, Profiles } fails { ConfigError } {
+priv fn selections_validate(saved: AgentPreferences, chosen: host_blood.contracts.Selection) -> host_blood.contracts.Selection needs { Catalog, Profiles } fails { ConfigError } {
     if saved.disabled_agent_ids.contains(chosen.configuration.agent_id.clone()) {
         fail .AgentUnavailable
     }

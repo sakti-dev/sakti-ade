@@ -1,13 +1,5 @@
 namespace host_blood.agents
 
-/// Canonical provider identifiers for the managed runtimes supported by the Host.
-@derive(std.Json, Copy, Eq)
-pub enum ProviderKind {
-    Vibe,
-    Pi,
-    Codex,
-}
-
 /// Wire-level model identifier syntax enforced for a provider.
 @derive(Copy, Eq)
 pub enum ModelSyntax {
@@ -22,7 +14,7 @@ pub enum ModelSyntax {
 /// Single source of truth describing a managed provider's IDs, limits,
 /// capability flags, and reasoning/thinking option contract.
 pub struct ProviderSpec {
-    pub kind: ProviderKind,
+    pub kind: host_blood.contracts.ProviderKind,
     pub agent_id: str,
     pub display_name: str,
     pub run_id_prefix: str,
@@ -47,7 +39,7 @@ pub struct ProviderSpec {
 }
 
 /// Return the canonical `ProviderSpec` for `kind`.
-pub fn provider_spec(kind: ProviderKind) -> ProviderSpec {
+pub fn provider_spec(kind: host_blood.contracts.ProviderKind) -> ProviderSpec {
     match kind {
         .Vibe => ProviderSpec {
             kind: .Vibe,
@@ -245,9 +237,9 @@ pub fn provider_thinking_value_valid(spec: ProviderSpec, value: str) -> bool {
 /// otherwise they must be valid bounded tokens matching `spec.model_syntax`.
 pub fn validate_provider_selection(
     spec: ProviderSpec,
-    selection: Selection,
+    selection: host_blood.contracts.Selection,
     strict_values: bool,
-) -> Selection fails { AdapterError } {
+) -> host_blood.contracts.Selection fails { AdapterError } {
     if selection.configuration.agent_id != spec.agent_id {
         fail .Unavailable
     }
@@ -284,8 +276,8 @@ pub fn validate_provider_selection(
             fail .Unavailable
         }
     }
-    Selection {
-        configuration: Configuration {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: spec.agent_id.clone(),
             model: selection.configuration.model.clone(),
             options: selection.configuration.options.clone(),

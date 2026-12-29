@@ -3,7 +3,7 @@ namespace host_blood
 /// The Host-owned identity of one Onboarding draft session. It scopes exact
 /// action grants to this Mission attempt and the active draft.
 priv fn onboarding_approval_target(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> str {
     "${scope.mission_id}:${scope.attempt_id}"
 }
@@ -16,7 +16,7 @@ priv fn onboarding_tool_refused(code: str) -> host_blood.toolkits.codemode.ToolR
 }
 
 priv fn onboarding_admit_action(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     tool: str,
     normalized_json: str,
     action_path: Option<str>,
@@ -128,7 +128,7 @@ priv layer OnboardingApprovalTools(
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if external_workspace_operand(call) {
@@ -169,7 +169,7 @@ priv layer OnboardingApprovalTools(
 }
 
 priv fn onboarding_bash_tool(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     script_id: str,
     conversation_id: str,

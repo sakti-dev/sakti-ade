@@ -1,14 +1,7 @@
 namespace host_blood.toolkits.codemode
 
-/// Scope is supplied by the Host for each run, independently of script arguments.
-@derive(std.Json)
-pub struct RunScope {
-    pub mission_id: str,
-    pub attempt_id: str,
-}
-
 pub struct Script {
-    pub scope: RunScope,
+    pub scope: host_blood.contracts.RunScope,
     pub code: str,
     pub tools: Vec<str>,
     pub timeout_ms: u64,
@@ -99,11 +92,11 @@ pub fn limits_default() -> RuntimeLimits {
 }
 
 pub service ToolDispatcher {
-    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply
+    fn invoke(scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply
 }
 
 pub service Cancellation {
-    fn requested(scope: RunScope) -> bool
+    fn requested(scope: host_blood.contracts.RunScope) -> bool
 }
 
 pub service Runtime {

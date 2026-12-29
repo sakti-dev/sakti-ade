@@ -5,7 +5,7 @@ struct VerifyFollowUpRun {
     pub root_run: str,
     pub mission: str,
     pub review: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub selection_json: str,
     pub question: str,
     pub prior: str,
@@ -155,7 +155,7 @@ pub fn drive_verify_follow_up(path: str) -> i32 needs {
 }
 
 priv fn vc_follow_up_stopped(run: VerifyFollowUpRun) -> bool needs { host_blood.toolkits.codemode.Cancellation } {
-    host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
         mission_id: run.mission.clone(), attempt_id: run.run.clone(),
     })
 }

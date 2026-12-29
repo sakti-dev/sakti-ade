@@ -132,7 +132,7 @@ pub service SkillInstall {
     fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError }
     fn read_workflow(
         projects: Vec<str>,
-        role: host_blood.toolkits.codemode.ToolkitRole,
+        role: host_blood.contracts.ToolkitRole,
         identity: SkillIdentity,
         project_selector: Option<str>,
         relative_path: Option<str>,

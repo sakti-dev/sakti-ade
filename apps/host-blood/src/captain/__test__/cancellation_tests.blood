@@ -98,9 +98,9 @@ priv fn cancel_query_text(path: str, statement: str) -> Option<str> needs { std.
     }
 }
 
-priv fn cancel_selection() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "pi", model: .None },
+priv fn cancel_selection() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "pi", model: .None },
     }
 }
 

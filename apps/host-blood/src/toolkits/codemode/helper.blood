@@ -58,14 +58,14 @@ pub struct CallTrace {
 
 /// The Host side of one tool call: send it, then read until the reply bearing the same id.
 /// A mismatched id, a truncated pipe or a non-result frame is a protocol fault, never a guess.
-pub fn serve_call(mut calls: Calls, scope: RunScope, name: str, args_json: str) -> ToolReply needs { Transport, Cancellation } fails { RuntimeError } {
+pub fn serve_call(mut calls: Calls, scope: host_blood.contracts.RunScope, name: str, args_json: str) -> ToolReply needs { Transport, Cancellation } fails { RuntimeError } {
     let (trace, reply) = serve_call_traced(mut calls, scope, name, args_json)?
     let _ = trace
     reply
 }
 
 /// The same call, keeping the frame it wrote so a test can assert the wire shape.
-pub fn serve_call_traced(mut calls: Calls, scope: RunScope, name: str, args_json: str) -> (CallTrace, ToolReply) needs { Transport, Cancellation } fails { RuntimeError } {
+pub fn serve_call_traced(mut calls: Calls, scope: host_blood.contracts.RunScope, name: str, args_json: str) -> (CallTrace, ToolReply) needs { Transport, Cancellation } fails { RuntimeError } {
     if Cancellation.requested(scope) {
         fail .Cancelled
     }
@@ -123,7 +123,7 @@ pub fn RuntimeError.status(e: RuntimeError) -> FinishStatus {
 /// it, because the VM's own timeout is only the second line of defence.
 pub fn run_one(script: Script) -> RunReport needs { Runtime, Cancellation, std.sys.Clock } {
     let deadline: Deadline = deadline_in(script.timeout_ms)
-    let scope: RunScope = script.scope.clone()
+    let scope: host_blood.contracts.RunScope = script.scope.clone()
     if Cancellation.requested(scope) {
         return RunReport { status: .Cancelled, result_json: "" }
     }
@@ -151,5 +151,5 @@ pub fn run_one(script: Script) -> RunReport needs { Runtime, Cancellation, std.s
 /// The default for a run nobody can cancel yet. The coordinator provides its own layer once
 /// cancellation is a durable Host signal.
 pub layer NoCancellation: Cancellation {
-    fn requested(_scope: RunScope) -> bool { false }
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool { false }
 }

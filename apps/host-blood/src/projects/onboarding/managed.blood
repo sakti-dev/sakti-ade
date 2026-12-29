@@ -38,7 +38,7 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
     let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
         std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
 
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if onboarding_workspace_read_tools().contains(call.name.clone()) {
             return snapshots.with { mut store =>
                 onboarding_workspace_tool(scope, call, mut store)
@@ -65,7 +65,7 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
                 return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"skill_unavailable\"}" }
             }
             return host_blood.skills.role_skill_tool(
-                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan,
+                call.args_json, host_blood.contracts.ToolkitRole.Plan,
                 [session.project_id.clone()],
             )
         }
@@ -119,7 +119,7 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
     }
 }
 
-priv fn ready_from_draft(path: str, scope: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> str needs {
+priv fn ready_from_draft(path: str, scope: host_blood.contracts.RunScope, intent: ReadyIntent) -> str needs {
     Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Clock, std.sys.Random
 } fails { Error } {
     let session = load(scope.mission_id)?

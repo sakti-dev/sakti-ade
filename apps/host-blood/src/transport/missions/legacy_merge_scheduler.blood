@@ -153,7 +153,7 @@ priv fn quarantine_legacy_publication(path: str, job: host_blood.missions.merge.
 }
 
 priv fn legacy_merge_stopped(job: host_blood.missions.merge.MergeAssessmentJob) -> bool needs { host_blood.toolkits.codemode.Cancellation } {
-    host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
         mission_id: job.authority.input.build.mission_id.clone(), attempt_id: job.operation_id.clone(),
     })
 }

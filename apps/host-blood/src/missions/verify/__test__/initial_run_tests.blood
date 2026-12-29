@@ -1,14 +1,14 @@
 namespace host_blood.missions.verify
 
 priv layer IrNoCancel: host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool { false }
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool { false }
 }
 
 priv layer IrFakeAdapter(reply: str): host_blood.agents.Adapter {
     let sent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     let started: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
     fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {

@@ -69,7 +69,7 @@ priv fn multi_route_for_action(route_action: str, ctx: RequestCtx) -> Option<str
                     host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
                     host_blood.agents.Selections.Live,
                 } {
-                    let fallback: Option<host_blood.agents.Selection> = .Some(host_blood.agents.managed_default())
+                    let fallback: Option<host_blood.contracts.Selection> = .Some(host_blood.agents.managed_default())
                     let worker = host_blood.agents.Selections.resolve(.Worker, .None, fallback) catch {
                         error => return .Some(agent_admission_error(error)),
                     }

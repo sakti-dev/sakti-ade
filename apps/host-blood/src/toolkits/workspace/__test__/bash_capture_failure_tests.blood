@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS codemode_bash_output (
 """
 
 priv layer BcfAccess(root: str): Access {
-    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+    fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> Mount fails { Error } {
         if scope.mission_id != "mission" || scope.attempt_id != "attempt" { fail .StaleAttempt }
         if project_id != "project" { fail .UnknownProject }
         Mount { project_id: project_id.clone(), worktree_root: root.clone(), can_write: true }
@@ -43,7 +43,7 @@ priv layer BcfCancelAfter(
     cell: view std.sync.Shared<std.sync.Mutex<u64>>,
     after: u64,
 ): host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sync.Shared.with_mutex(cell) { mut n =>
             n = n + 1u64
             n >= after
@@ -80,7 +80,7 @@ priv fn bcf_run(
 } fails { BashError } {
     let cell = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move cell)
-    let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+    let scope = host_blood.contracts.RunScope { mission_id: "mission", attempt_id: "attempt" }
     provide {
         host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, state.clone()),
         BcfAccess(root.clone()),
@@ -113,7 +113,7 @@ priv fn bcf_run_read_fault(
 } fails { BashError } {
     let cell = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move cell)
-    let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+    let scope = host_blood.contracts.RunScope { mission_id: "mission", attempt_id: "attempt" }
     provide {
         host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, state.clone()),
         BcfAccess(root.clone()),
@@ -287,7 +287,7 @@ test "saved Bash stdout read failure interrupts the filter and marks the reply t
 
         let cell = std.sync.Shared.new_mutex(0u64)
         defer std.sync.Shared.release_mutex(move cell)
-        let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+        let scope = host_blood.contracts.RunScope { mission_id: "mission", attempt_id: "attempt" }
         provide {
             host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()),
             BcfAccess(root.clone()),

@@ -290,7 +290,7 @@ priv layer host_blood.projects.onboarding.Review.OwFake(cell: view std.sync.Shar
 }
 
 priv layer host_blood.agents.Adapter.OwUnavailable: host_blood.agents.Adapter {
-    fn resolve(_selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(_selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         fail .Unavailable
     }
 
@@ -321,9 +321,9 @@ priv fn ow_snapshot(name: str) -> host_blood.projects.Snapshot {
     host_blood.projects.Snapshot { projects: projects }
 }
 
-priv fn ow_selection() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "vibe" },
+priv fn ow_selection() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "vibe" },
     }
 }
 
@@ -433,7 +433,7 @@ priv layer OwChildDraft(root: str): host_blood.projects.onboarding.Worktree {
 }
 
 priv layer OwChildFallback: host_blood.toolkits.codemode.ToolDispatcher {
-    fn invoke(_scope: host_blood.toolkits.codemode.RunScope, _call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(_scope: host_blood.contracts.RunScope, _call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         onboarding_tool_refused("fixture_fallback")
     }
@@ -478,7 +478,7 @@ test "Onboarding Bash approval displays the exact command and pins its working d
             let _ = host_blood.projects.onboarding.Store.accept(OW_MISSION, host_blood.projects.onboarding.TurnInput {
                 attempt_id: OW_ATTEMPT_1, kind: .Start, text: "Inspect notes", selection: ow_selection(), ts_ms: 1u64,
             })?
-            let scope = host_blood.toolkits.codemode.RunScope { mission_id: OW_MISSION, attempt_id: OW_ATTEMPT_1 }
+            let scope = host_blood.contracts.RunScope { mission_id: OW_MISSION, attempt_id: OW_ATTEMPT_1 }
             let reply = onboarding_bash_tool(scope, host_blood.toolkits.codemode.ToolCall {
                 name: "bash", call_id: 1u64,
                 args_json: r#"{"command":"printf note","pipe":"wc -c","cwd":"notes"}"#,
@@ -540,7 +540,7 @@ test "Onboarding foreground Explore is scoped to the active draft and replays it
             let _ = host_blood.projects.onboarding.Store.accept(OW_MISSION, host_blood.projects.onboarding.TurnInput {
                 attempt_id: OW_ATTEMPT_1, kind: .Start, text: "Explore", selection: ow_selection(), ts_ms: 1u64,
             })?
-            let scope = host_blood.toolkits.codemode.RunScope { mission_id: OW_MISSION, attempt_id: OW_ATTEMPT_1 }
+            let scope = host_blood.contracts.RunScope { mission_id: OW_MISSION, attempt_id: OW_ATTEMPT_1 }
             let grant = onboarding_child_grant(path, root, scope)?
             assert grant.projects.len() == 1u64 && grant.projects[0].project_id == OW_PROJECT
             let doc = host_blood.toolkits.codemode.subagent_document(.Onboarding)

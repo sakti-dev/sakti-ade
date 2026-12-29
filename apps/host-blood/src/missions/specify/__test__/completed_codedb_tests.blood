@@ -243,7 +243,7 @@ test "completed Leader CodeDB dispatches the saved Project snapshot and refuses 
         assert live_head != saved_tip
         let root = std.path.resolve(repo.clone()) ?? repo.clone()
         let common = std.path.resolve(std.path.join(repo.clone(), ".git")) ?? repo.clone()
-        let scope = host_blood.toolkits.codemode.RunScope {
+        let scope = host_blood.contracts.RunScope {
             mission_id: CLC_MISSION,
             attempt_id: CLC_TURN,
         }
@@ -274,7 +274,7 @@ test "completed Leader CodeDB dispatches the saved Project snapshot and refuses 
             assert grant.mount.worktree_root == root
             assert grant.pinned_commit == .Some(saved_tip.clone())
             let stale = try host_blood.toolkits.codemode.CodeDbAccess.grant(
-                host_blood.toolkits.codemode.RunScope {
+                host_blood.contracts.RunScope {
                     mission_id: CLC_MISSION,
                     attempt_id: CLC_STALE,
                 },

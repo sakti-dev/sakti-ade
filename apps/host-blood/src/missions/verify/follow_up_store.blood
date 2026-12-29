@@ -72,7 +72,7 @@ priv fn vc_next_follow_up(path: str) -> Option<VerifyFollowUpRun> needs {
                  ORDER BY r.seq",
             ) catch { _ => fail .Store }
             for row in rows.view_of() {
-                let selection = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) catch { _ => continue }
+                let selection = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone()) catch { _ => continue }
                 if selection.configuration.agent_id != "vibe" { continue }
                 let run = row.run_id.clone()
                 let mission = row.mission_id.clone()
@@ -281,7 +281,7 @@ pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Cl
                     WHERE r.state IN ('queued','running') AND n.run_id IS NULL",
             )?
             for row in rows.view_of() {
-                let selection = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) catch { _ => continue }
+                let selection = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone()) catch { _ => continue }
                 if selection.configuration.agent_id != "vibe" { continue }
                 let run = row.run_id.clone()
                 let previous = row.state.clone()
@@ -315,7 +315,7 @@ pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Cl
                         raw_selection = value.selection_json
                     }
                 }
-                let selection = std.json.decode<host_blood.agents.Selection>(raw_selection) catch { _ => continue }
+                let selection = std.json.decode<host_blood.contracts.Selection>(raw_selection) catch { _ => continue }
                 if selection.configuration.agent_id != "vibe" && selection.configuration.agent_id != "mistral-vibe" { continue }
                 let dispatch = if previous == "queued" { "not_dispatched" } else { "dispatched" }
                 let _ = tx.exec(

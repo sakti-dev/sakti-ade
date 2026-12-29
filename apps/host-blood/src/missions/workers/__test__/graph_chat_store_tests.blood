@@ -24,7 +24,7 @@ priv layer GraphChatFakeAcp(path: str, owner: GraphChatOwner, next_id: str): hos
 } {
     let sent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
     fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
@@ -86,7 +86,7 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
         let .Some(first) = send_graph_chat(path, mission, "slice", attempt, first_id, "First", .None)? else { assert false; return }
         let .Some(second) = send_graph_chat(path, mission, "slice", attempt, second_id, "Second", .None)? else { assert false; return }
         assert first.created && second.created && first.message.sequence < second.message.sequence
-        let original = host_blood.agents.Exchange { user_text: "Draft", assistant_text: "Ready" }
+        let original = host_blood.contracts.Exchange { user_text: "Draft", assistant_text: "Ready" }
         assert !park_graph_chat(path, owner, original, [])?
         let finishing = CoordinationRun {
             mission_id: mission.clone(), build_id: "build", slice_id: "slice", project_id: "project",

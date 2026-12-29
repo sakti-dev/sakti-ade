@@ -440,7 +440,7 @@ priv fn sgr_validate_proof(
 ) -> bool needs { std.sys.Fs, SubagentRecoveryAuthority } {
     let .Some(token) = live else { return false }
     let .Some(raw_witness) = witness else { return false }
-    let selection = std.json.decode<host_blood.agents.Selection>(selection_json.clone())
+    let selection = std.json.decode<host_blood.contracts.Selection>(selection_json.clone())
         ?? return false
     if selection.configuration.agent_id != "pi"
         || selection.configuration.model.is_none()
@@ -480,7 +480,7 @@ priv fn sgr_blocker(
     ) {
         return .Some(SGR_CHANGED_REASON.clone())
     }
-    let selection = std.json.decode<host_blood.agents.Selection>(row.selection.clone()) catch {
+    let selection = std.json.decode<host_blood.contracts.Selection>(row.selection.clone()) catch {
         _ => return .Some(SGR_PROOF_REASON.clone()),
     }
     let agent = selection.configuration.agent_id

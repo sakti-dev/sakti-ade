@@ -20,30 +20,30 @@ priv layer PlanSubagentAuthority(request_id: str, stamp: str, background_db: Opt
         !captain_background_live(path, parent, child_id, attempt_id)
     }
 
-    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails {
+    fn explicit_selection(provider: str, model: str) -> host_blood.contracts.Selection fails {
         host_blood.toolkits.subagents.DispatchError,
     } {
-        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        host_blood.agents.Adapter.resolve(host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: provider.clone(), model: .Some(model.clone()), options: Map.new(),
             },
             profile_id: .None,
         }) ?? fail .ProviderCatalogUnavailable
     }
 
-    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+    fn runtime_enabled(selection: host_blood.contracts.Selection) -> bool {
         (try host_blood.agents.Adapter.resolve(selection)).is_ok()
     }
 }
 
 priv layer PlanChildCancellation(request_id: str): host_blood.toolkits.codemode.Cancellation needs { host_blood.captain.Store } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         !(host_blood.captain.run_is_active(request_id) ?? false)
     }
 }
 
 priv layer PlanCaptainTools(
-    path: str, request_id: str, helper: str, selection: host_blood.agents.Selection,
+    path: str, request_id: str, helper: str, selection: host_blood.contracts.Selection,
     pins: Vec<host_blood.captain.EvidencePin>, program: str, cwd: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.captain.Store,
@@ -51,7 +51,7 @@ priv layer PlanCaptainTools(
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+        scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let observation = host_blood.toolkits.worker_observation.parse_operation(call.name).is_some()
         if !observation && call.name != "subagent.run" {

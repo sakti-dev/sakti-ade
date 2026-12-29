@@ -1,28 +1,10 @@
 namespace host_blood.agents
 
-@derive(std.Json, Eq)
-pub struct Configuration {
-    pub agent_id: str,
-    pub model: Option<str> = .None,
-    pub options: Map<str, str> = Map.new(),
-}
-
-@derive(std.Json, Eq)
-pub struct Selection {
-    pub configuration: Configuration,
-    pub profile_id: Option<str> = .None,
-}
-
-pub struct Exchange {
-    pub user_text: str,
-    pub assistant_text: str,
-}
-
 pub struct RunRequest {
     pub request_id: str,
-    pub effective_selection: Selection,
+    pub effective_selection: host_blood.contracts.Selection,
     pub text: str,
-    pub history: Vec<Exchange>,
+    pub history: Vec<host_blood.contracts.Exchange>,
     pub tool_binding: Option<str> = .None,
 }
 
@@ -98,7 +80,7 @@ pub enum RunUpdate {
 pub service Adapter {
     /// Validate the selected runtime, model, profile, and options without launching a run.
     /// Return the effective configuration with defaults resolved.
-    fn resolve(selection: Selection) -> Selection fails { AdapterError }
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { AdapterError }
 
     /// Start one run and return a process-local handle owned by this layer.
     fn start(request: RunRequest) -> str fails { AdapterError }
@@ -116,8 +98,8 @@ pub service AcpReply {
 }
 
 /// Default managed provider selection used when no explicit override is recorded.
-pub fn managed_default() -> Selection {
-    Selection { configuration: Configuration { agent_id: "vibe" } }
+pub fn managed_default() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection { configuration: host_blood.contracts.Configuration { agent_id: "vibe" } }
 }
 
 /// Build ACP-style prompt blocks: completed history first, then the new text.

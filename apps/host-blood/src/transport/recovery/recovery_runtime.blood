@@ -81,7 +81,7 @@ priv fn recovery_route_for_action(action: str, ctx: RequestCtx) -> Option<str> n
 }
 
 priv layer MultiWorkerCancellation(path: str, claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs, std.sys.Clock } {
-    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(scope: host_blood.contracts.RunScope) -> bool {
         if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id { return true }
         host_blood.missions.delivery.worker_stop_requested(path, claim) ?? true
     }

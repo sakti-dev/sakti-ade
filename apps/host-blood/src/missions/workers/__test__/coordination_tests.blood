@@ -309,7 +309,7 @@ test "worker dispatcher rejects foreign scope and stale generation" {
         let path = dir.join("host.sqlite3")?
         cc_seed(path)?
         let run = cc_run(0u64)
-        let wrong_scope = host_blood.toolkits.codemode.RunScope {
+        let wrong_scope = host_blood.contracts.RunScope {
             mission_id: CC_MISSION_B,
             attempt_id: CC_ATTEMPT,
         }
@@ -329,7 +329,7 @@ test "worker dispatcher rejects foreign scope and stale generation" {
         assert !reply.ok
         assert reply.result_json.contains("stale_attempt")
 
-        let scope = host_blood.toolkits.codemode.RunScope {
+        let scope = host_blood.contracts.RunScope {
             mission_id: CC_MISSION,
             attempt_id: CC_ATTEMPT,
         }

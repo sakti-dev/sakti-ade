@@ -28,7 +28,7 @@ pub struct OrchestrationCoverage {
 @derive(std.Json, Eq)
 @std.Json(deny_unknown_fields)
 pub struct SequentialPlan {
-    pub builder: host_blood.agents.Configuration,
+    pub builder: host_blood.contracts.Configuration,
     pub steps: Vec<OrchestrationStep>,
 }
 
@@ -44,15 +44,15 @@ pub enum OrchestrationStep {
     Todo { id: str, title: str },
     WorkSlice {
         id: str, title: str, project_id: str, depends_on: Vec<str>,
-        agent: host_blood.agents.Configuration,
+        agent: host_blood.contracts.Configuration,
     },
     ContractFreeze {
         id: str, title: str, project_id: str, depends_on: Vec<str>,
-        agent: host_blood.agents.Configuration, summary: str,
+        agent: host_blood.contracts.Configuration, summary: str,
     },
     Verify {
         id: str, title: str, depends_on: Vec<str>,
-        agent: host_blood.agents.Configuration,
+        agent: host_blood.contracts.Configuration,
     },
 }
 
@@ -384,8 +384,8 @@ pub fn validate_mode_coverage(
     )
 }
 
-pub fn preview_agents(modes: OrchestrationModes) -> Vec<host_blood.agents.Configuration> {
-    let agents: Vec<host_blood.agents.Configuration> = [modes.seq.builder.clone()]
+pub fn preview_agents(modes: OrchestrationModes) -> Vec<host_blood.contracts.Configuration> {
+    let agents: Vec<host_blood.contracts.Configuration> = [modes.seq.builder.clone()]
     let plans: Vec<Vec<OrchestrationStep>> = [modes.seq.steps.clone(), modes.dag.steps.clone(), modes.max.steps.clone()]
     for steps in plans.view_of() {
         for step in steps.view_of() {

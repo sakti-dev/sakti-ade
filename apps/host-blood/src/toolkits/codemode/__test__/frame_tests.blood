@@ -5,8 +5,8 @@ namespace host_blood.toolkits.codemode
 // bound a run. A scripted transport stands in for a real pipe, so a malformed or truncated
 // reply is exercised exactly as the Host would see it.
 
-priv fn frame_scope() -> RunScope {
-    RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+priv fn frame_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
 }
 
 /// A pipe holding exactly the frames a test scripts, in order.
@@ -21,7 +21,7 @@ layer Scripted(lines: Vec<str>): Transport {
 }
 
 layer AlwaysCancelled: Cancellation {
-    fn requested(_scope: RunScope) -> bool { true }
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool { true }
 }
 
 priv fn scripted(lines: [str]) -> Vec<str> {
@@ -151,7 +151,7 @@ test "frame: helper diagnostics preserve console text and the source line" {
 test "frame: the frame cap is the one the QuickJS helper enforced" {
     // A frame longer than the cap cannot be built cheaply here without a large buffer, so the
     // cap itself is asserted and a small frame still parses.
-    assert MAX_FRAME_BYTES == 8u64 * 1024u64 * 1024u64
+    assert host_blood.contracts.MAX_FRAME_BYTES == 8u64 * 1024u64 * 1024u64
     assert try { parse_host_frame("{\"type\":\"abort\",\"reason\":\"stop\"}")? } is .Ok
 }
 

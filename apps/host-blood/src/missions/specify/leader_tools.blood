@@ -1897,7 +1897,7 @@ pub layer LeaderCoordinationTools(
     std.sys.Process, std.sys.Env,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if scope.mission_id != mission_id { return lt_refused("stale_leader_turn") }

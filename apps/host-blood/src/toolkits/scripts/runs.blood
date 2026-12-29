@@ -558,7 +558,7 @@ pub fn close_attempt_scripts(path: str, binding: host_blood.toolkits.codemode.To
 }
 
 pub fn close_worker_scripts(
-    path: str, run: host_blood.permissions.PermissionRun,
+    path: str, run: host_blood.contracts.PermissionRun,
 ) needs { ScriptProcess, std.sys.Fs, std.sys.Clock } fails { ScriptError } {
     close_script_scope(path, attempt_scope_key(run.mission_id, run.attempt_id, run.generation, run.project_id))?
 }

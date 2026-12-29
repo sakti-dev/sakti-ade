@@ -45,7 +45,7 @@ priv fn mt_starts(cell: std.sync.Shared<std.sync.Mutex<MtCalls>>) -> Vec<str> {
 priv struct AuthConfig {
     pub mission_id: str,
     pub attempt_id: str,
-    pub role: host_blood.toolkits.codemode.ToolkitRole,
+    pub role: host_blood.contracts.ToolkitRole,
     pub project_ids: Vec<str>,
     pub generation: Option<u64>,
     pub allow_script_control: bool,
@@ -90,7 +90,7 @@ priv fn mt_binding(
         .None => .None,
     }
     .Ok(host_blood.toolkits.codemode.ToolkitBinding {
-        scope: host_blood.toolkits.codemode.RunScope {
+        scope: host_blood.contracts.RunScope {
             mission_id: cfg.mission_id.clone(),
             attempt_id: cfg.attempt_id.clone(),
         },
@@ -107,7 +107,7 @@ priv layer MtAuthority(
     cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,
 ): host_blood.toolkits.codemode.ToolkitAuthority {
     fn binding(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
     ) -> host_blood.toolkits.codemode.ToolkitBinding fails {
         host_blood.toolkits.codemode.ToolkitError,
     } {
@@ -154,7 +154,7 @@ priv layer MtWorkspace(
     cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,
 ): ScriptWorkspace {
     fn member(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.WorkspaceMember fails { ScriptError } {
         let _ = scope.mission_id
@@ -313,8 +313,8 @@ priv fn mt_tree() -> host_blood.toolkits.workspace.ViewRoot {
     }
 }
 
-priv fn mt_scope(mission_id: str, attempt_id: str) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn mt_scope(mission_id: str, attempt_id: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: mission_id.clone(),
         attempt_id: attempt_id.clone(),
     }
@@ -327,7 +327,7 @@ priv fn mt_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Err
 }
 
 priv fn mt_invoke(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     auth: AuthConfig,
     workspace: WorkspaceConfig,
     manifest: Option<str>,
@@ -350,7 +350,7 @@ priv fn mt_invoke(
 }
 
 priv fn mt_invoke_discovery(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     auth: AuthConfig,
     workspace: WorkspaceConfig,
     discovery: DiscoveryConfig,
@@ -700,7 +700,7 @@ test "manage_script status filters scripts and isolates Mission, attempt and gen
 }
 
 priv fn mt_invoke_canonical(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     auth: AuthConfig,
     workspace: WorkspaceConfig,
     manifest: Option<str>,
@@ -925,7 +925,7 @@ test "script.manage canonical requires one Worker mount and scopes script IDs" {
 
         let role_cell = mt_calls()
         defer std.sync.Shared.release_mutex(move role_cell)
-        let roles: Vec<host_blood.toolkits.codemode.ToolkitRole> = [.Plan, .Specify, .Verify]
+        let roles: Vec<host_blood.contracts.ToolkitRole> = [.Plan, .Specify, .Verify]
         for role in roles.view_of() {
             let auth = mt_auth(MT_PROJECT_A, 3u64)
             auth.role = role

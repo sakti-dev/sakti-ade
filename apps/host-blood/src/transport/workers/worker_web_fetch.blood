@@ -14,7 +14,7 @@ priv layer WorkerWebFetchDispatcher(
     std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "web_fetch" {

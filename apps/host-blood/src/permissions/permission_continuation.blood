@@ -33,7 +33,7 @@ priv fn continuation_mode_label(mode: host_blood.contracts.PermissionMode) -> st
 /// The provider never supplies this ID. The same exact action in the same run
 /// derives the same ID so a later helper call can claim its decision; changed
 /// arguments, another attempt, or a new generation derive a different one.
-pub fn host_permission_id(run: PermissionRun, action: PermissionAction) -> str {
+pub fn host_permission_id(run: host_blood.contracts.PermissionRun, action: PermissionAction) -> str {
     let key = HostPermissionKey {
         domain: "sakti.host_permission.v1",
         mission_id: run.mission_id.clone(),
@@ -67,7 +67,7 @@ priv fn continuation_pending(permission_id: str) -> host_blood.toolkits.codemode
 }
 
 priv fn view_matches(
-    run: PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
     view: PermissionView,
@@ -93,8 +93,8 @@ priv fn view_matches(
 /// Callers bind their own proven Authorization to the action and execute it
 /// only after this seam returns `None`.
 pub fn admit_validated(
-    run: PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     action: PermissionAction,
     policy: WorkerToolPolicy,
     write: bool,
@@ -165,8 +165,8 @@ pub fn admit_validated(
 /// successful call has one downstream effect. Deny stays observable and never
 /// applies the action; changed arguments and old generations cannot reuse it.
 priv fn invoke_continued(
-    run: PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.ToolDispatcher,
@@ -193,7 +193,7 @@ priv fn invoke_continued(
 /// It wraps the raw Worker tools as its downstream `ToolDispatcher` and inserts
 /// exact permission continuation before any effect. The permission ID is
 /// derived from the run and validated action, never read from script arguments.
-pub layer RestrictedWorkerTools(db_path: str, run: PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
+pub layer RestrictedWorkerTools(db_path: str, run: host_blood.contracts.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Access,
     host_blood.toolkits.workspace.ProjectNames,
     host_blood.toolkits.codemode.ToolDispatcher,
@@ -201,7 +201,7 @@ pub layer RestrictedWorkerTools(db_path: str, run: PermissionRun): host_blood.to
     std.sys.Clock,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         provide { host_blood.permissions.PermissionGate.Sqlite(db_path.clone()) } {

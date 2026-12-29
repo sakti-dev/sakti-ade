@@ -336,10 +336,10 @@ priv struct LaunchedSpecifyOperation {
 
 @derive(std.Json)
 priv struct RequestedSpecifySelection {
-    pub selection: Option<host_blood.agents.Selection>,
+    pub selection: Option<host_blood.contracts.Selection>,
 }
 
-pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallback: Option<host_blood.agents.Selection>) -> AcceptOutcome needs {Store, host_blood.agents.Selections, std.sys.Fs, std.sys.Clock, std.sys.Random,
+pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallback: Option<host_blood.contracts.Selection>) -> AcceptOutcome needs {Store, host_blood.agents.Selections, std.sys.Fs, std.sys.Clock, std.sys.Random,
 } fails { sql.Error, StoreError, host_blood.agents.ConfigError } {
     if !valid_uuid(mission_id) || !valid_uuid(request.request_id) || request.text.trim().is_empty()
         || request.text.len() > TEXT_LIMIT {
@@ -1290,7 +1290,7 @@ priv fn optional_param(value: Option<str>) -> sql.Val {
 pub struct QueuedJob {
     pub mission_id: str,
     pub turn_id: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
 pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -1301,7 +1301,7 @@ pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Cloc
         }
     } catch { _ => fail StoreError.Unavailable }
     if rows.is_empty() { return .None }
-    let selection = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 2)?) ?? fail StoreError.Unavailable
+    let selection = std.json.decode<host_blood.contracts.Selection>(text_cell(rows, 0, 2)?) ?? fail StoreError.Unavailable
     .Some(QueuedJob { mission_id: text_cell(rows, 0, 0)?, turn_id: text_cell(rows, 0, 1)?, selection })
 }
 

@@ -22,7 +22,7 @@ priv fn cp_effects() -> std.sync.Shared<std.sync.Mutex<CpEffects>> {
 
 priv layer CpCountingTools(cell: view std.sync.Shared<std.sync.Mutex<CpEffects>>): host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         std.sync.Shared.with_mutex(cell) { mut state =>
@@ -38,7 +38,7 @@ priv layer CpCountingTools(cell: view std.sync.Shared<std.sync.Mutex<CpEffects>>
 
 priv layer CpRootAccess(root: str): host_blood.toolkits.workspace.Access {
     fn mount(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if project_id != CP_PROJECT { fail .UnknownProject }
@@ -52,7 +52,7 @@ priv layer CpStructuredTools: host_blood.toolkits.codemode.ToolDispatcher needs 
     host_blood.toolkits.workspace.Files,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
@@ -66,7 +66,7 @@ priv layer CpStructuredTools: host_blood.toolkits.codemode.ToolDispatcher needs 
 
 priv layer CpAccess(): host_blood.toolkits.workspace.Access {
     fn mount(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if project_id != CP_PROJECT { fail .UnknownProject }
@@ -161,8 +161,8 @@ priv fn cp_set_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fa
     }
 }
 
-priv fn cp_run(generation: u64) -> PermissionRun {
-    PermissionRun {
+priv fn cp_run(generation: u64) -> host_blood.contracts.PermissionRun {
+    host_blood.contracts.PermissionRun {
         mission_id: CP_MISSION,
         build_id: CP_BUILD,
         slice_id: CP_SLICE,
@@ -173,8 +173,8 @@ priv fn cp_run(generation: u64) -> PermissionRun {
     }
 }
 
-priv fn cp_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn cp_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: CP_MISSION,
         attempt_id: CP_ATTEMPT,
     }
@@ -512,7 +512,7 @@ test "continuation: scan reads need no permission row in both restricted modes" 
             let db_path = std.path.join(tmp.path(), "host-${i}.sqlite3")
             cp_seed(db_path.clone())?
             cp_set_mode(db_path.clone(), labels[i])?
-            let run = host_blood.permissions.PermissionRun {
+            let run = host_blood.contracts.PermissionRun {
                 mission_id: CP_MISSION,
                 build_id: CP_BUILD,
                 slice_id: CP_SLICE,

@@ -16,12 +16,12 @@ pub enum AgentRole {
 @derive(std.Json, Eq)
 pub enum BuildError {
     MissingProvider,
-    InvalidModel { provider: host_blood.agents.ProviderKind, model: str, reason: str },
-    UnsupportedThinking { provider: host_blood.agents.ProviderKind, level: str },
-    UnsupportedSamplingParams { provider: host_blood.agents.ProviderKind },
-    CodeModeUnsupported { provider: host_blood.agents.ProviderKind },
-    TooManyOptions { provider: host_blood.agents.ProviderKind, count: u64, max: u64 },
-    PromptTooLarge { provider: host_blood.agents.ProviderKind, bytes: u64, max_bytes: u64 },
+    InvalidModel { provider: host_blood.contracts.ProviderKind, model: str, reason: str },
+    UnsupportedThinking { provider: host_blood.contracts.ProviderKind, level: str },
+    UnsupportedSamplingParams { provider: host_blood.contracts.ProviderKind },
+    CodeModeUnsupported { provider: host_blood.contracts.ProviderKind },
+    TooManyOptions { provider: host_blood.contracts.ProviderKind, count: u64, max: u64 },
+    PromptTooLarge { provider: host_blood.contracts.ProviderKind, bytes: u64, max_bytes: u64 },
 }
 
 @derive(Copy, Eq)
@@ -69,8 +69,8 @@ pub struct LoopPolicy {
 pub struct RoleSpec {
     pub role: AgentRole,
     pub label: str,
-    pub config_role: Option<host_blood.agents.AgentRole> = .None,
-    pub toolkit_role: Option<host_blood.toolkits.codemode.ToolkitRole> = .None,
+    pub config_role: Option<host_blood.contracts.AgentRole> = .None,
+    pub toolkit_role: Option<host_blood.contracts.ToolkitRole> = .None,
     pub default_policy: LoopPolicy,
     pub allowed_tools: Vec<str> = [],
     pub withheld_tools: Vec<str> = [],
@@ -81,7 +81,7 @@ pub struct RoleSpec {
 pub struct AgentSpec {
     pub role: AgentRole,
     pub request: host_blood.agents.RunRequest,
-    pub grant: Option<host_blood.toolkits.codemode.TurnGrant> = .None,
+    pub grant: Option<host_blood.contracts.TurnGrant> = .None,
     pub binding: str = "",
     pub policy: LoopPolicy,
     pub existing_run_id: Option<str> = .None,

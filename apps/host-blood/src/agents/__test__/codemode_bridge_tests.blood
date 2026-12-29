@@ -5,12 +5,12 @@ namespace host_blood.agents
 // and the derived `_sakti/codemode` notification the Onboarding slice already
 // sends. No provider process, credential or real runtime is involved.
 
-priv fn bridge_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+priv fn bridge_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
 }
 
-priv fn bridge_grant() -> host_blood.toolkits.codemode.TurnGrant {
-    host_blood.toolkits.codemode.TurnGrant {
+priv fn bridge_grant() -> host_blood.contracts.TurnGrant {
+    host_blood.contracts.TurnGrant {
         scope: bridge_scope(),
         tools: ["workspace.read_text", "workspace.search_text", "workspace.write_text"],
         timeout_ms: 2000u64,
@@ -37,11 +37,11 @@ priv fn bridge_session_json(session: Option<str>) -> str {
 /// Echoes the grant and the correlated call it was given, so a test can prove
 /// exactly what crossed the contract without a mutable recorder.
 pub layer EchoGrant(ok: bool, marker: str): host_blood.toolkits.codemode.ProviderCodeMode {
-    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+    fn catalog(grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         host_blood.toolkits.codemode.catalog_of(grant.tools) ?? host_blood.toolkits.codemode.Catalog.empty()
     }
 
-    fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn run(grant: host_blood.contracts.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
         let session = bridge_session_json(grant.session_id.clone())
         let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"call_id\":${std.json.encode(call.call_id.clone())},\"mission_id\":${std.json.encode(grant.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(grant.scope.attempt_id.clone())},\"session_id\":${session},\"code\":${std.json.encode(call.code.clone())},\"tools\":${std.json.encode(grant.tools.clone())}}"
         host_blood.toolkits.codemode.ToolReply { ok: ok, result_json: seen }
@@ -58,7 +58,7 @@ pub layer EchoRuntime(marker: str): host_blood.toolkits.codemode.Runtime {
 }
 
 pub layer BridgeCancelled: host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool { true }
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool { true }
 }
 
 
@@ -133,7 +133,7 @@ priv fn call_frame(call_id: str, session_id: str, binding: str, arguments: str) 
 priv fn oversized_frame() -> str {
     let huge: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"_sakti/tools/call\",\"params\":"
     let i: u64 = 0u64
-    while i < host_blood.toolkits.codemode.MAX_FRAME_BYTES {
+    while i < host_blood.contracts.MAX_FRAME_BYTES {
         huge.push(" ")
         i += 1u64
     }
@@ -354,8 +354,8 @@ test "bridge: another session's script call never reaches the runtime" {
     }
 }
 
-priv fn bridge_grant_with_timeout(tools: Vec<str>, timeout_ms: u64, shell_allowed: bool) -> host_blood.toolkits.codemode.TurnGrant {
-    host_blood.toolkits.codemode.TurnGrant {
+priv fn bridge_grant_with_timeout(tools: Vec<str>, timeout_ms: u64, shell_allowed: bool) -> host_blood.contracts.TurnGrant {
+    host_blood.contracts.TurnGrant {
         scope: bridge_scope(),
         tools: tools.clone(),
         timeout_ms: timeout_ms,
@@ -363,7 +363,7 @@ priv fn bridge_grant_with_timeout(tools: Vec<str>, timeout_ms: u64, shell_allowe
     }
 }
 
-priv fn bridge_answer_timeout(grant: host_blood.toolkits.codemode.TurnGrant, frame: str) -> str needs {
+priv fn bridge_answer_timeout(grant: host_blood.contracts.TurnGrant, frame: str) -> str needs {
     host_blood.toolkits.codemode.ProviderCodeMode,
 } {
     let answered: Answered = answer(bridge_transport(), grant, empty_ledger(), frame, 1_000u64)

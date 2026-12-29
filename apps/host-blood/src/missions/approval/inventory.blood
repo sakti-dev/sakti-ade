@@ -42,7 +42,7 @@ pub struct MissionProposal {
     pub status: str,
     pub brief: MissionBrief,
     pub projects: Vec<ProposalProject>,
-    pub leader_selection: Option<host_blood.agents.Selection>,
+    pub leader_selection: Option<host_blood.contracts.Selection>,
     pub mission_id: Option<str>,
 }
 
@@ -92,7 +92,7 @@ pub struct DeliveryMission {
     pub phase: str,
     pub brief: MissionBrief,
     pub projects: Vec<ProposalProject>,
-    pub leader_selection: host_blood.agents.Selection,
+    pub leader_selection: host_blood.contracts.Selection,
     pub leader_attempt: LeaderAttempt,
     @std.Json(omit_empty)
     pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
@@ -125,7 +125,7 @@ priv struct RustProposalDraft {
     pub status: str,
     pub brief: MissionBrief,
     pub projects: Vec<ProposalProject>,
-    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub leader_selection: Option<host_blood.contracts.Selection> = .None,
     pub mission_id: Option<str> = .None,
 }
 
@@ -655,7 +655,7 @@ priv fn inv_mission_tx(
             .Err(_) => fail InventoryError.StoreUnavailable,
         },
     }
-    let leader_selection = match try std.json.decode<host_blood.agents.Selection>(selection_text) {
+    let leader_selection = match try std.json.decode<host_blood.contracts.Selection>(selection_text) {
         .Ok(value) => value,
         .Err(_) => fail InventoryError.StoreUnavailable,
     }

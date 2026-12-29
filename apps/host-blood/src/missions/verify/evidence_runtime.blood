@@ -39,7 +39,7 @@ priv service VerifyEvidenceFence {
 }
 
 priv layer MultiVerifyEvidenceFence(
-    expected: host_blood.toolkits.codemode.RunScope,
+    expected: host_blood.contracts.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
 ): VerifyEvidenceFence needs {
@@ -63,7 +63,7 @@ priv layer MultiVerifyEvidenceFence(
 }
 
 priv layer VerifyReviewEvidenceTools(
-    expected: host_blood.toolkits.codemode.RunScope,
+    expected: host_blood.contracts.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
     state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
@@ -72,7 +72,7 @@ priv layer VerifyReviewEvidenceTools(
     VerifyEvidenceFence, host_blood.projects.Store, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+        scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let core = verify_core_evidence_tool(call.name.clone())
         let skill = call.name == "skill.read" || call.name == "skill.list"
@@ -174,7 +174,7 @@ priv layer VerifyReviewEvidenceTools(
 priv layer VerifyLiveEvidenceRuntime(
     helper: str,
     review_id: Option<str>,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
     state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
@@ -239,7 +239,7 @@ priv layer SingleVerifyEvidenceRuntime(
     helper: str,
     path: str,
     input: Input,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     pin: host_blood.missions.delivery.ProjectPin,
     state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ): host_blood.toolkits.codemode.Runtime needs {

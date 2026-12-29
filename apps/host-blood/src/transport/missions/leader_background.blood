@@ -48,7 +48,7 @@ pub layer LeaderSubagentTools(
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "subagent.run" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
@@ -112,7 +112,7 @@ priv layer LeaderChildCancellation(
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         !leader_parent_matches(path.clone(), parent.turn_id.clone(), parent.clone(), stamp.clone(), false)
     }
 }
@@ -566,7 +566,7 @@ priv fn leader_grant_from_row(
     let .Some(role) = leader_role(row.build_id.clone(), row.phase.clone()) else {
         fail .ParentScopeMismatch
     }
-    let selection = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone())
+    let selection = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone())
         ?? fail .ParentRevalidationFailed
     let resolved = match role {
         .LeaderBuild => leader_projects_build(path.clone(), row.mission_id.clone(), row.build_id.clone())?,
@@ -691,11 +691,11 @@ pub layer LeaderParentAuthority(
 
     fn explicit_selection(
         provider: str, model: str,
-    ) -> host_blood.agents.Selection fails {
+    ) -> host_blood.contracts.Selection fails {
         host_blood.toolkits.subagents.DispatchError,
     } {
-        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        host_blood.agents.Adapter.resolve(host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: provider.clone(),
                 model: .Some(model.clone()),
                 options: Map.new(),
@@ -704,7 +704,7 @@ pub layer LeaderParentAuthority(
         }) ?? fail .ProviderCatalogUnavailable
     }
 
-    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+    fn runtime_enabled(selection: host_blood.contracts.Selection) -> bool {
         (try host_blood.agents.Adapter.resolve(selection)).is_ok()
     }
 }
@@ -724,7 +724,7 @@ pub layer LeaderBackgroundCancellation(
     std.sys.Env,
     std.sys.Clock,
 } {
-    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(scope: host_blood.contracts.RunScope) -> bool {
         scope.mission_id != child || scope.attempt_id != attempt
             || !leader_background_live(path.clone(), parent, parent_stamp.clone(), child.clone(), attempt.clone())
     }
@@ -751,11 +751,11 @@ priv layer LeaderRestoreHost: host_blood.toolkits.subagents.SubagentHost needs {
 
     fn explicit_selection(
         provider: str, model: str,
-    ) -> host_blood.agents.Selection fails {
+    ) -> host_blood.contracts.Selection fails {
         host_blood.toolkits.subagents.DispatchError,
     } {
-        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        host_blood.agents.Adapter.resolve(host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: provider.clone(),
                 model: .Some(model.clone()),
                 options: Map.new(),
@@ -764,7 +764,7 @@ priv layer LeaderRestoreHost: host_blood.toolkits.subagents.SubagentHost needs {
         }) ?? fail .ProviderCatalogUnavailable
     }
 
-    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+    fn runtime_enabled(selection: host_blood.contracts.Selection) -> bool {
         (try host_blood.agents.Adapter.resolve(selection)).is_ok()
     }
 }

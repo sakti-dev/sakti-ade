@@ -68,7 +68,7 @@ pub layer LeaderBashTools(
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
         if host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("interrupted") }
@@ -153,7 +153,7 @@ pub layer SpecifyDraftBashTools(
     host_blood.toolkits.codemode.Cancellation, host_blood.toolkits.codemode.BashOutputStore,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
         if !host_blood.missions.specify.draft_is_current(db, scope)

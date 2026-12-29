@@ -20,7 +20,7 @@ pub fn worker_coordination_tool_names() -> Vec<str> {
 
 pub fn worker_coordination_scope_matches(
     run: host_blood.missions.workers.CoordinationRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> bool {
     scope.mission_id == run.mission_id && scope.attempt_id == run.attempt_id
 }
@@ -213,7 +213,7 @@ pub layer WorkerCoordinationDispatcher(
     std.sys.Clock, std.sys.Fs,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         // Ordinary tools already passed the outer call fence. Coordination
@@ -247,7 +247,7 @@ pub layer WorkerCoordinationCallFence(
     let completion: std.sync.Mutex<Option<bool>> = std.sync.Mutex.new(.None)
 
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if !worker_coordination_scope_matches(run.clone(), scope.clone()) {

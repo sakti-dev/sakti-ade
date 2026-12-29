@@ -160,7 +160,7 @@ priv fn ad_wait_ids(cell: std.sync.Shared<std.sync.Mutex<AdState>>) -> Vec<str> 
 }
 
 priv layer FakeAuthority(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): ApprovalAuthority needs { std.sys.Fs, std.sys.Clock, sql.Db } {
-    fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } {
+    fn generation(_scope: host_blood.contracts.RunScope) -> Option<u64> fails { ApprovalError } {
         std.sync.Shared.with_mutex(cell) { state =>
             if state.generation_live { Option.Some(state.generation) } else { Option.None }
         }
@@ -180,7 +180,7 @@ priv layer FakeAuthority(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): A
 }
 
 priv layer FakeCancellation(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): Cancellation {
-    fn requested(_scope: RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sync.Shared.with_mutex(cell) { state => state.cancelled }
     }
 }
@@ -189,7 +189,7 @@ priv layer FakeWait(
     cell: view std.sync.Shared<std.sync.Mutex<AdState>>,
     path: str,
 ): ApprovalDecisionWait needs { Approvals, std.sys.Fs, std.sys.Clock, sql.Db } {
-    fn await_decision(approval_id: str, _scope: RunScope, _generation: u64, _timeout_ms: u64) -> bool fails { ApprovalError } {
+    fn await_decision(approval_id: str, _scope: host_blood.contracts.RunScope, _generation: u64, _timeout_ms: u64) -> bool fails { ApprovalError } {
         let plan = std.sync.Shared.with_mutex(cell) { mut state =>
             state.wait_calls += 1u64
             state.wait_ids.push(approval_id.clone())
@@ -346,7 +346,7 @@ priv fn ad_request(
     timeout_ms: u64,
 ) -> ApprovalWait {
     ApprovalWait {
-        scope: RunScope {
+        scope: host_blood.contracts.RunScope {
             mission_id: AD_MISSION.clone(),
             attempt_id: AD_ATTEMPT.clone(),
         },
@@ -776,7 +776,7 @@ test "admission reports a switched mode only after Host authority persisted it" 
 }
 
 priv layer CancelDuringSqlitePoll(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): Cancellation {
-    fn requested(_scope: RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sync.Shared.with_mutex(cell) { mut state =>
             state.wait_calls += 1u64
             state.wait_calls >= 4u64

@@ -150,7 +150,7 @@ pub fn web_fetch_helper_from_env() -> Option<str> needs { std.sys.Env } {
 }
 
 /// Production binding over the Host-configured helper executable.
-pub layer WebReader.Configured(scope: host_blood.toolkits.codemode.RunScope): WebReader needs {
+pub layer WebReader.Configured(scope: host_blood.contracts.RunScope): WebReader needs {
     host_blood.toolkits.codemode.Cancellation, std.sys.Env, std.sys.Process, std.sys.Clock,
 } {
     fn fetch(request: WebReaderRequest) -> WebReaderPage fails { WebFetchError } {
@@ -162,7 +162,7 @@ pub layer WebReader.Configured(scope: host_blood.toolkits.codemode.RunScope): We
 /// Controlled binding for a fake or packaged helper executable.
 pub layer WebReader.Helper(
     program: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ): WebReader needs {
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Clock,
 } {
@@ -214,7 +214,7 @@ pub fn normalize_web_fetch(args_json: str) -> NormalizedWebFetch fails { WebFetc
 /// clamped user timeout and the Host-issued remaining time, including values below the
 /// user-visible minimum. Overflow content is returned separately from the clipped result.
 pub fn fetch_web(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     args_json: str,
     remaining_ms: u64,
 ) -> WebFetchResult needs {
@@ -272,7 +272,7 @@ pub fn fetch_web(
 
 /// Tool adapter returning the clipped wire reply and, on overflow, the full content separately.
 pub fn web_fetch(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     args_json: str,
     remaining_ms: u64,
 ) -> WebFetchOutcome needs {
@@ -333,7 +333,7 @@ priv fn helper_exit_error(exit: std.sys.Exit) -> WebFetchError {
 priv fn helper_fetch(
     program: str,
     request: WebReaderRequest,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> WebReaderPage needs {
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Clock,
 } fails { WebFetchError } {

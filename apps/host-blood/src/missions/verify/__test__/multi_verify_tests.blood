@@ -84,7 +84,7 @@ priv fn mv_pull(mut state: MvScript) -> MvPull {
 }
 
 priv layer host_blood.agents.Adapter.MvScripted(cell: view std.sync.Shared<std.sync.Mutex<MvScript>>): host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 

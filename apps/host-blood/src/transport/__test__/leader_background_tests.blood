@@ -113,7 +113,7 @@ priv struct LbMember {
 }
 
 priv layer LbAdapter: host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -202,9 +202,9 @@ priv fn lb_int(path: str, statement: str, params: [sql.Val]) -> i64 needs { std.
     value ?? -1i64
 }
 
-priv fn lb_selection() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn lb_selection() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: "pi".clone(),
             model: .Some("fixture-model".clone()),
             options: Map.new(),
@@ -213,9 +213,9 @@ priv fn lb_selection() -> host_blood.agents.Selection {
     }
 }
 
-priv fn lb_other_selection() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn lb_other_selection() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: "codex".clone(),
             model: .Some("other-model".clone()),
             options: Map.new(),

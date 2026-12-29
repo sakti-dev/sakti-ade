@@ -78,20 +78,20 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
         delivery_prepare(path, binding)?
     }
 
-    fn list(scope: host_blood.toolkits.codemode.RunScope) -> Vec<SkillItem> fails { SkillError } {
+    fn list(scope: host_blood.contracts.RunScope) -> Vec<SkillItem> fails { SkillError } {
         delivery_list(path, scope)?
     }
 
-    fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError } {
+    fn read(scope: host_blood.contracts.RunScope, skill_id: str) -> SkillVersion fails { SkillError } {
         delivery_read(path, scope, skill_id)?
     }
 
-    fn read_file(scope: host_blood.toolkits.codemode.RunScope, skill_id: str, file_path: str) -> PinnedSkillDocument fails { SkillError } {
+    fn read_file(scope: host_blood.contracts.RunScope, skill_id: str, file_path: str) -> PinnedSkillDocument fails { SkillError } {
         delivery_read_file(path, scope, skill_id, file_path)?
     }
 
     fn read_workflow(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         identity: SkillIdentity,
         project_selector: Option<str>,
         relative_path: Option<str>,
@@ -114,7 +114,7 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
     }
 }
 
-pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: str) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
+pub fn read_skill_tool(scope: host_blood.contracts.RunScope, args_json: str) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
     match read_skill_request(args_json.clone()) {
         .Some(request) => return delivery_canonical_tool(scope, request),
         .None => (),
@@ -240,7 +240,7 @@ priv fn delivery_canonical_document(
 }
 
 priv fn delivery_canonical_tool(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     request: ReadSkillRequest,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
     match request {
@@ -303,7 +303,7 @@ priv fn delivery_canonical_tool(
     }
 }
 
-priv fn delivery_role_label(role: host_blood.toolkits.codemode.ToolkitRole) -> str {
+priv fn delivery_role_label(role: host_blood.contracts.ToolkitRole) -> str {
     match role {
         .Plan => "plan",
         .Specify => "specify",
@@ -373,7 +373,7 @@ priv fn delivery_toolkit_error(error: host_blood.toolkits.codemode.ToolkitError)
     }
 }
 
-priv fn delivery_live_binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding needs {
+priv fn delivery_live_binding(scope: host_blood.contracts.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding needs {
     host_blood.toolkits.codemode.ToolkitAuthority,
 } fails { SkillError } {
     let live = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
@@ -412,7 +412,7 @@ priv fn delivery_text_order(left: str, right: str) -> Ordering {
 
 priv fn delivery_list(
     path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> Vec<SkillItem> needs {
     Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs, std.sys.Clock,
 } fails { SkillError } {
@@ -626,7 +626,7 @@ priv fn delivery_prepare(path: str, binding: host_blood.toolkits.codemode.Toolki
     pinned
 }
 
-priv fn delivery_read(path: str, scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion needs {
+priv fn delivery_read(path: str, scope: host_blood.contracts.RunScope, skill_id: str) -> SkillVersion needs {
     Registry,
     host_blood.toolkits.codemode.ToolkitAuthority,
     std.sys.Fs,
@@ -692,7 +692,7 @@ priv fn delivery_read(path: str, scope: host_blood.toolkits.codemode.RunScope, s
 
 priv fn delivery_read_file(
     path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     skill_id: str,
     file_path: str,
 ) -> PinnedSkillDocument needs { Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs, std.sys.Clock } fails { SkillError } {
@@ -789,7 +789,7 @@ priv fn delivery_read_file(
 
 priv fn delivery_record_receipt(
     path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     live: host_blood.toolkits.codemode.ToolkitBinding,
     skill_id: str,
     revision: u64,

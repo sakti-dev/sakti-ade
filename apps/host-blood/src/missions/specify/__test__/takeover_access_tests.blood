@@ -239,8 +239,8 @@ priv fn ta_count(path: str, statement: str) -> u64 needs { std.sys.Fs, std.sys.C
     }
 }
 
-priv fn ta_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn ta_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: TA_MISSION,
         attempt_id: TA_TURN,
     }
@@ -248,7 +248,7 @@ priv fn ta_scope() -> host_blood.toolkits.codemode.RunScope {
 
 priv fn ta_resolve(
     db: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
 ) -> Result<TakeoverMount, TakeoverAccessError> needs {
     host_blood.projects.Store,
@@ -391,7 +391,7 @@ test "takeover mount refuses stale turn, inactive takeover, old generation and f
             ta_exec(db.clone(), "UPDATE specify_turns SET state='running',cancel_requested=1 WHERE turn_id='${TA_TURN}'")?
             assert ta_resolve(db.clone(), ta_scope(), "slice:a".clone()) is .Err(.StaleTurn)
             ta_exec(db.clone(), "UPDATE specify_turns SET cancel_requested=0 WHERE turn_id='${TA_TURN}'")?
-            let wrong_turn = host_blood.toolkits.codemode.RunScope {
+            let wrong_turn = host_blood.contracts.RunScope {
                 mission_id: TA_MISSION,
                 attempt_id: "55555555-5555-4555-8555-555555555555",
             }

@@ -7,7 +7,7 @@ namespace host_blood.conversations
 
 pub struct PreparedAcpInput {
     pub operation: str,
-    pub selection: host_blood.agents.Configuration,
+    pub selection: host_blood.contracts.Configuration,
     pub blocks: str,
 }
 
@@ -75,7 +75,7 @@ priv fn prepared_payload(input: str) -> sql.Val {
 /// Save the user-channel input for an operation without storing ACP framing,
 /// session identifiers, or freshly issued tool bindings.
 pub fn record_prepared_input(
-    path: str, operation: str, purpose: str, selection: host_blood.agents.Configuration,
+    path: str, operation: str, purpose: str, selection: host_blood.contracts.Configuration,
     input: str, captured_ms: u64,
 ) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

@@ -104,9 +104,9 @@ priv fn exp_seed_project(path: str, project_id: str, name: str) needs { std.sys.
     }
 }
 
-priv fn exp_selection() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration { agent_id: "pi".clone(), model: .Some("test-model".clone()) },
+priv fn exp_selection() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: "pi".clone(), model: .Some("test-model".clone()) },
     }
 }
 

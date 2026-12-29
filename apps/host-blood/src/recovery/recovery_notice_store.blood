@@ -46,7 +46,7 @@ pub struct WorkerRecoveryClaim {
     pub mode: str,
     pub round: u32,
     pub output_digest: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub evidence: WorkerRecoveryEvidence,
 }
 
@@ -455,12 +455,12 @@ priv fn rn_current(
 priv fn rn_selection(
     tx: sql.Tx,
     mission: str,
-) -> Option<host_blood.agents.Selection> needs { sql.Db } fails { sql.Error } {
+) -> Option<host_blood.contracts.Selection> needs { sql.Db } fails { sql.Error } {
     let raw = tx.scalar_opt<str>(
         sql"SELECT selection_json FROM mission_approvals WHERE mission_id=${mission.clone()}",
     )?
     let .Some(raw) = raw else { return .None }
-    let selection = std.json.decode<host_blood.agents.Selection>(raw) ?? return .None
+    let selection = std.json.decode<host_blood.contracts.Selection>(raw) ?? return .None
     .Some(selection)
 }
 
@@ -474,7 +474,7 @@ priv struct RnGraphSlice {
     pub title: str,
     pub objective: str,
     pub depends_on: Vec<str>,
-    pub worker: Option<host_blood.agents.Configuration> = .None,
+    pub worker: Option<host_blood.contracts.Configuration> = .None,
 }
 
 @derive(std.Json)
@@ -643,13 +643,13 @@ priv fn rn_evidence(
         sql"SELECT selection_json FROM mission_approvals WHERE mission_id=${mission.clone()}",
     )?
     let .Some(approved_raw) = approved_raw else { return .None }
-    let leader = std.json.decode<host_blood.agents.Selection>(approved_raw.clone()) ?? return .None
+    let leader = std.json.decode<host_blood.contracts.Selection>(approved_raw.clone()) ?? return .None
     if declaration.worker.is_none() && frozen != approved_raw {
         return .None
     }
-    let frozen_selection = std.json.decode<host_blood.agents.Selection>(frozen.clone()) ?? return .None
+    let frozen_selection = std.json.decode<host_blood.contracts.Selection>(frozen.clone()) ?? return .None
     let resolved = match declaration.worker.clone() {
-        .Some(configuration) => host_blood.agents.Selection {
+        .Some(configuration) => host_blood.contracts.Selection {
             configuration: configuration,
             profile_id: .None,
         },
@@ -873,7 +873,7 @@ priv fn rn_vec_contains(items: Vec<str>, value: str) -> bool {
     false
 }
 
-priv fn rn_valid_worker(config: host_blood.agents.Configuration) -> bool {
+priv fn rn_valid_worker(config: host_blood.contracts.Configuration) -> bool {
     let agent = config.agent_id == "mistral-vibe"
         || config.agent_id == "pi"
         || config.agent_id == "codex"

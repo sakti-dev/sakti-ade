@@ -63,7 +63,7 @@ priv layer FakeRegistry(items: Vec<SkillItem>, versions: Vec<SkillVersion>): Reg
 }
 
 priv layer FakeAuthority(binding: host_blood.toolkits.codemode.ToolkitBinding): host_blood.toolkits.codemode.ToolkitAuthority {
-    fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+    fn binding(scope: host_blood.contracts.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
         host_blood.toolkits.codemode.ToolkitError,
     } {
         if scope.mission_id != binding.scope.mission_id || scope.attempt_id != binding.scope.attempt_id {
@@ -74,15 +74,15 @@ priv layer FakeAuthority(binding: host_blood.toolkits.codemode.ToolkitBinding): 
 }
 
 priv layer BrokenAuthority: host_blood.toolkits.codemode.ToolkitAuthority {
-    fn binding(_scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+    fn binding(_scope: host_blood.contracts.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
         host_blood.toolkits.codemode.ToolkitError,
     } {
         fail .Unavailable
     }
 }
 
-priv fn d_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn d_scope(attempt: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: D_MISSION,
         attempt_id: attempt.clone(),
     }
@@ -107,7 +107,7 @@ priv fn d_item(
     id: str,
     revision: u64,
     enabled: bool,
-    role: host_blood.toolkits.codemode.ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
     name: str,
     description: str,
     projects: Vec<str>,

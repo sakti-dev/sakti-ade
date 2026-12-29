@@ -1,7 +1,7 @@
 namespace host_blood
 
 priv layer PlanToolCancellation: host_blood.toolkits.codemode.Cancellation needs { host_blood.captain.Store } {
-    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(scope: host_blood.contracts.RunScope) -> bool {
         !(host_blood.captain.run_is_active(scope.attempt_id) ?? false)
     }
 }
@@ -92,16 +92,16 @@ priv fn drive_exploration(
         _ => return -1,
     }
     let .Running(run) = started else { return 1 }
-    let prepared_selection: Option<host_blood.agents.Configuration> = match run.prepared_input.clone() {
+    let prepared_selection: Option<host_blood.contracts.Configuration> = match run.prepared_input.clone() {
         .Some(input) => .Some(input.selection.clone()),
         .None => .None,
     }
     if run.prepared_input is .Some(input) {
         host_blood.conversations.record_started_acp_input(path, "captain", input)
     }
-    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Plan)
-    let grant = host_blood.toolkits.codemode.TurnGrant {
-        scope: host_blood.toolkits.codemode.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.contracts.ToolkitRole.Plan)
+    let grant = host_blood.contracts.TurnGrant {
+        scope: host_blood.contracts.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
         tools: [
             "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
             "read", "ls", "find", "grep", "subagent.run", "provider.list", "project.list", "project.open",
@@ -121,8 +121,8 @@ priv fn drive_exploration(
     if unscoped {
         for name in captain_project_mutations() { grant.tools.push(name.clone()) }
     }
-    let selection = host_blood.agents.Selection {
-        configuration: prepared_selection ?? host_blood.agents.Configuration { agent_id: "vibe" },
+    let selection = host_blood.contracts.Selection {
+        configuration: prepared_selection ?? host_blood.contracts.Configuration { agent_id: "vibe" },
     }
     let adapter_run_id = run.adapter_run_id.clone()
     let spec = host_blood.agents.runtime.AgentSpec {

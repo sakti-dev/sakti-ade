@@ -4,15 +4,15 @@ priv const CE_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const CE_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const CE_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 
-priv fn ce_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn ce_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: CE_MISSION,
         attempt_id: CE_ATTEMPT,
     }
 }
 
 priv layer Access.CeFixed(root: str, can_write: bool): Access {
-    fn mount(_scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+    fn mount(_scope: host_blood.contracts.RunScope, project_id: str) -> Mount fails { Error } {
         if project_id != CE_PROJECT {
             fail .UnknownProject
         }

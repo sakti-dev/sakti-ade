@@ -424,8 +424,8 @@ test "assessment production verifier checks the Pi witness and private directory
         std.sys.Fs.create_dir_mode(cwd.clone(), 0o700u32)?
         let stat = std.sys.Fs.lstat(cwd.clone())?
         let cwd_identity = "${stat.dev}:${stat.inode}"
-        let selection = std.json.encode(host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        let selection = std.json.encode(host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: "pi".clone(),
                 model: .Some("fixture-model".clone()),
                 options: Map.new(),
@@ -478,8 +478,8 @@ test "assessment production verifier checks the Pi witness and private directory
                 bad_cwd,
             ) is .None
 
-            let no_model = std.json.encode(host_blood.agents.Selection {
-                configuration: host_blood.agents.Configuration {
+            let no_model = std.json.encode(host_blood.contracts.Selection {
+                configuration: host_blood.contracts.Configuration {
                     agent_id: "pi".clone(),
                     model: .None,
                     options: Map.new(),

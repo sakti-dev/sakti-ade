@@ -5,7 +5,7 @@ pub struct Submission {
     pub request_id: str,
     pub text: str,
     pub project_ids: Vec<str> = [],
-    pub agent_selection: Option<host_blood.agents.Selection> = .None,
+    pub agent_selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(std.Json)
@@ -36,7 +36,7 @@ pub struct Turn {
     pub submission: Submission,
     pub assistant_text: str,
     pub project_scope: Vec<ProjectScope>,
-    pub effective_selection: host_blood.agents.Selection,
+    pub effective_selection: host_blood.contracts.Selection,
     pub exploration_id: Option<str> = .None,
     /// None while running. A terminal outcome is immutable.
     pub terminal: Option<Terminal>,
@@ -66,7 +66,7 @@ pub service Store {
     fn find(request_id: str) -> Option<Turn> fails { StoreError }
 
     /// Resolve duplicate IDs before the active-turn check and commit the start event with the turn.
-    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, ts_ms: u64) -> Acceptance fails { StoreError }
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, ts_ms: u64) -> Acceptance fails { StoreError }
 
     /// Append to the transcript and commit the corresponding journal entry atomically.
     fn append_text(request_id: str, delta: str, ts_ms: u64) fails { StoreError }

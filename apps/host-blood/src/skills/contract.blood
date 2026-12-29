@@ -33,7 +33,7 @@ pub struct SkillItem {
     pub name: str,
     pub description: str,
     pub enabled: bool,
-    pub roles: Vec<host_blood.toolkits.codemode.ToolkitRole>,
+    pub roles: Vec<host_blood.contracts.ToolkitRole>,
     pub project_ids: Vec<str>,
 }
 
@@ -46,7 +46,7 @@ pub struct PublishSkill {
     pub name: str,
     pub description: str,
     pub markdown: str,
-    pub roles: Vec<host_blood.toolkits.codemode.ToolkitRole>,
+    pub roles: Vec<host_blood.contracts.ToolkitRole>,
     pub project_ids: Vec<str>,
 }
 
@@ -85,11 +85,11 @@ pub struct SkillReceipt {
 
 pub service Delivery {
     fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError }
-    fn list(scope: host_blood.toolkits.codemode.RunScope) -> Vec<SkillItem> fails { SkillError }
-    fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError }
-    fn read_file(scope: host_blood.toolkits.codemode.RunScope, skill_id: str, path: str) -> PinnedSkillDocument fails { SkillError }
+    fn list(scope: host_blood.contracts.RunScope) -> Vec<SkillItem> fails { SkillError }
+    fn read(scope: host_blood.contracts.RunScope, skill_id: str) -> SkillVersion fails { SkillError }
+    fn read_file(scope: host_blood.contracts.RunScope, skill_id: str, path: str) -> PinnedSkillDocument fails { SkillError }
     fn read_workflow(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         identity: SkillIdentity,
         project_selector: Option<str>,
         relative_path: Option<str>,

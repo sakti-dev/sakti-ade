@@ -11,8 +11,8 @@ priv const CD_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const CD_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const CD_PROJECT_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
-priv fn cd_scope(attempt: str) -> RunScope {
-    RunScope {
+priv fn cd_scope(attempt: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: CD_MISSION.clone(),
         attempt_id: attempt.clone(),
     }
@@ -25,8 +25,8 @@ priv struct CdGrantRow {
     pub pin: Option<str>,
 }
 
-priv layer CdAccess.Grants(active: RunScope, rows: Vec<CdGrantRow>): CodeDbAccess {
-    fn grant(scope: RunScope, project_id: str) -> CodeDbGrant fails { CodeDbError } {
+priv layer CdAccess.Grants(active: host_blood.contracts.RunScope, rows: Vec<CdGrantRow>): CodeDbAccess {
+    fn grant(scope: host_blood.contracts.RunScope, project_id: str) -> CodeDbGrant fails { CodeDbError } {
         if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
             fail .StaleAttempt
         }

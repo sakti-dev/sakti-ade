@@ -25,7 +25,7 @@ pub struct AssessmentRunRequest {
     pub cwd: str,
     pub text: str,
     pub binding_token: str,
-    pub history: Vec<host_blood.agents.Exchange> = [],
+    pub history: Vec<host_blood.contracts.Exchange> = [],
     pub timeout_ms: u64 = 30_000u64,
 }
 
@@ -116,7 +116,7 @@ priv fn assessment_stored_submission(
 priv layer AssessmentAcpObserver(
     path: str,
     binding: AssessmentBinding,
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     raw_completed: view std.sync.Shared<std.sync.Mutex<bool>>,
 ): host_blood.agents.runtime.AgentObserver needs {
     sql.Db,
@@ -202,8 +202,8 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
     if !assessment_binding_valid(binding.clone()) { return .NotStarted }
     if request.binding_token.is_empty() || request.text.trim().is_empty() { return .NotStarted }
     if request.timeout_ms == 0u64 { return .NotStarted }
-    let selection = std.json.decode<host_blood.agents.Selection>(binding.selection_json.clone()) ?? return .NotStarted
-    let scope = RunScope {
+    let selection = std.json.decode<host_blood.contracts.Selection>(binding.selection_json.clone()) ?? return .NotStarted
+    let scope = host_blood.contracts.RunScope {
         mission_id: binding.session_id.clone(),
         attempt_id: binding.attempt_id.clone(),
     }

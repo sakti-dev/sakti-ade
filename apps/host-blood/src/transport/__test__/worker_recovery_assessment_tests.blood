@@ -127,7 +127,7 @@ priv struct WraFixture {
 }
 
 priv layer WraFileCancellation(marker: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         match try std.sys.Fs.exists(marker.clone()) {
             .Ok(value) => value,
             .Err(_) => true,

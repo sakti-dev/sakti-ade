@@ -64,7 +64,7 @@ priv struct SpecifyWireTurnRequest {
     pub request_id: str,
     pub text: str,
     @std.Json(omit_empty)
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
     @std.Json(omit_empty)
     pub recovery_build_id: Option<str> = .None,
 }

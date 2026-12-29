@@ -15,7 +15,7 @@ pub enum WorkerAssessmentError {
 /// The sealed owner assignment offered to one Worker recovery assessment turn.
 pub struct WorkerAssessmentAssignment {
     pub mission: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub selection_json: str,
     pub authority: str,
     pub inputs: str,
@@ -30,7 +30,7 @@ priv struct WoaGraphSlice {
     pub title: str,
     pub objective: str,
     pub depends_on: Vec<str> = [],
-    pub worker: Option<host_blood.agents.Configuration> = .None,
+    pub worker: Option<host_blood.contracts.Configuration> = .None,
 }
 
 @derive(std.Json)
@@ -425,7 +425,7 @@ pub fn worker_assessment_current(
     ) catch { _ => fail .Unavailable }
     let .Some(assignment) = assignment else { return false }
     if assignment.mission != binding.mission_id { return false }
-    let selection = match try std.json.decode<host_blood.agents.Selection>(binding.selection_json.clone()) {
+    let selection = match try std.json.decode<host_blood.contracts.Selection>(binding.selection_json.clone()) {
         .Ok(value) => value,
         .Err(_) => return false,
     }
@@ -517,13 +517,13 @@ priv fn woa_runtime_enabled(
 priv fn woa_approved_selection(
     tx: sql.Tx,
     mission: str,
-) -> Option<host_blood.agents.Selection> needs { std.sys.Fs, sql.Db } fails { WorkerAssessmentError } {
+) -> Option<host_blood.contracts.Selection> needs { std.sys.Fs, sql.Db } fails { WorkerAssessmentError } {
     let row = tx.query_opt<WoaSelectionRow>(
         sql"SELECT selection_json AS selection_json FROM mission_approvals
             WHERE mission_id=${mission.clone()}",
     ) catch { _ => fail .Unavailable }
     let .Some(row) = row else { return .None }
-    let selection = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) ?? return .None
+    let selection = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone()) ?? return .None
     .Some(selection)
 }
 
@@ -657,14 +657,14 @@ priv fn woa_evidence(
     let .Some(approved) = woa_approved_selection(tx, mission.clone())? else { return .None }
     let .Some(approved_raw) = woa_approved_selection_raw(tx, mission.clone())? else { return .None }
     let resolved = match declaration.worker.clone() {
-        .Some(configuration) => host_blood.agents.Selection {
+        .Some(configuration) => host_blood.contracts.Selection {
             configuration: configuration,
             profile_id: .None,
         },
         .None => approved.clone(),
     }
     if declaration.worker.is_none() && frozen_raw != approved_raw { return .None }
-    let frozen = std.json.decode<host_blood.agents.Selection>(frozen_raw.clone()) ?? return .None
+    let frozen = std.json.decode<host_blood.contracts.Selection>(frozen_raw.clone()) ?? return .None
     if frozen != resolved { return .None }
     .Some(WoaEvidence {
         error_code: error_code,
@@ -829,7 +829,7 @@ priv fn woa_tail(output: str) -> Option<str> {
     .Some(output[first..output.len()].clone())
 }
 
-priv fn woa_selection_json(selection: host_blood.agents.Selection) -> str {
+priv fn woa_selection_json(selection: host_blood.contracts.Selection) -> str {
     let keys: Vec<str> = []
     for key in selection.configuration.options.keys_view() { keys.push(key.clone()) }
     keys.sort()

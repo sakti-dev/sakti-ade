@@ -27,7 +27,7 @@ pub struct Turn {
     pub attempt_id: str,
     pub user_text: str,
     pub assistant_text: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub status: TurnStatus,
     pub error_code: Option<str> = .None,
 }
@@ -52,7 +52,7 @@ pub struct TurnInput {
     pub attempt_id: str,
     pub kind: TurnKind,
     pub text: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub ts_ms: u64,
 }
 

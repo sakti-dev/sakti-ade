@@ -4,17 +4,17 @@ namespace host_blood.agents.runtime
 /// be cloned, patched, and rebuilt for eval target overrides.
 pub struct AgentBuilder {
     pub role: AgentRole,
-    pub provider: Option<host_blood.agents.ProviderKind> = .None,
+    pub provider: Option<host_blood.contracts.ProviderKind> = .None,
     pub model: Option<str> = .None,
     pub thinking: Option<str> = .None,
     pub temperature: Option<f64> = .None,
     pub seed: Option<u64> = .None,
     pub policy: LoopPolicy,
-    pub grant: Option<host_blood.toolkits.codemode.TurnGrant> = .None,
+    pub grant: Option<host_blood.contracts.TurnGrant> = .None,
     pub binding: str = "",
     pub request_id: str = "",
     pub prompt: str = "",
-    pub history: Vec<host_blood.agents.Exchange> = [],
+    pub history: Vec<host_blood.contracts.Exchange> = [],
     pub existing_run_id: Option<str> = .None,
     pub close_on_exit: bool = true,
     pub span_id: str = "root",
@@ -45,7 +45,7 @@ pub fn AgentBuilder.new(role: AgentRole) -> AgentBuilder {
     }
 }
 
-pub fn AgentBuilder.provider(move b: AgentBuilder, provider: host_blood.agents.ProviderKind) -> AgentBuilder {
+pub fn AgentBuilder.provider(move b: AgentBuilder, provider: host_blood.contracts.ProviderKind) -> AgentBuilder {
     b.provider = .Some(provider)
     b
 }
@@ -100,7 +100,7 @@ pub fn AgentBuilder.reset_ledger_deadline_per_call(move b: AgentBuilder, enabled
     b
 }
 
-pub fn AgentBuilder.grant(move b: AgentBuilder, grant: host_blood.toolkits.codemode.TurnGrant) -> AgentBuilder {
+pub fn AgentBuilder.grant(move b: AgentBuilder, grant: host_blood.contracts.TurnGrant) -> AgentBuilder {
     b.grant = .Some(grant.clone())
     b
 }
@@ -120,7 +120,7 @@ pub fn AgentBuilder.prompt(move b: AgentBuilder, prompt: str) -> AgentBuilder {
     b
 }
 
-pub fn AgentBuilder.history(move b: AgentBuilder, history: Vec<host_blood.agents.Exchange>) -> AgentBuilder {
+pub fn AgentBuilder.history(move b: AgentBuilder, history: Vec<host_blood.contracts.Exchange>) -> AgentBuilder {
     b.history = history.clone()
     b
 }
@@ -207,8 +207,8 @@ pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError 
         role: b.role,
         request: host_blood.agents.RunRequest {
             request_id: b.request_id,
-            effective_selection: host_blood.agents.Selection {
-                configuration: host_blood.agents.Configuration {
+            effective_selection: host_blood.contracts.Selection {
+                configuration: host_blood.contracts.Configuration {
                     agent_id: spec.agent_id,
                     model: b.model,
                     options: options,

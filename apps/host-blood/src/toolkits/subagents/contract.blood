@@ -25,7 +25,7 @@ pub struct Parent {
 pub struct Assignment {
     pub parent: Parent,
     pub spec: ChildSpec,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub parent_stamp: str,
     pub policy_stamp: str,
     pub assignment_stamp: str,

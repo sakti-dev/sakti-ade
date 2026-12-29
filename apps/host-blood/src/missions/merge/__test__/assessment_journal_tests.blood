@@ -84,9 +84,9 @@ CREATE TABLE mission_merge_steps (
 );
 """
 
-priv fn maj_leader() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn maj_leader() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: "pi",
             model: .Some("fixture/a"),
         },

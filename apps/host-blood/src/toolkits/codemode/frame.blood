@@ -1,9 +1,8 @@
 namespace host_blood.toolkits.codemode
 
-/// One frame per line on a disposable helper's pipe, matching the framing rules of
-/// `crates/codemode-helper/src/ipc.rs`: UTF-8 JSON, LF separated, a bounded size, and a
-/// clean EOF that is distinct from a truncated or malformed frame.
-pub const MAX_FRAME_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+// One frame per line on a disposable helper's pipe, matching the framing rules of
+// `crates/codemode-helper/src/ipc.rs`: UTF-8 JSON, LF separated, a bounded size, and a
+// clean EOF that is distinct from a truncated or malformed frame.
 
 /// The first frame carries only the Host-issued conversation snapshot.
 pub fn eval_frame_with_store(

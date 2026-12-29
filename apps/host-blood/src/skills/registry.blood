@@ -96,11 +96,11 @@ priv fn registry_valid_description(description: str) -> bool {
         && !host_blood.util.has_control_char(description)
 }
 
-priv fn registry_valid_roles(roles: Vec<host_blood.toolkits.codemode.ToolkitRole>) -> bool {
+priv fn registry_valid_roles(roles: Vec<host_blood.contracts.ToolkitRole>) -> bool {
     if roles.is_empty() {
         return false
     }
-    let seen: Vec<host_blood.toolkits.codemode.ToolkitRole> = []
+    let seen: Vec<host_blood.contracts.ToolkitRole> = []
     for role in roles.view_of() {
         if seen.contains(role) {
             return false
@@ -190,8 +190,8 @@ priv fn registry_enabled_payload(request: SetSkillEnabled) -> str {
 
 // --- SQLite plumbing ---------------------------------------------------------
 
-priv fn registry_decode_roles(raw: str) -> Vec<host_blood.toolkits.codemode.ToolkitRole> fails { SkillError } {
-    std.json.decode<Vec<host_blood.toolkits.codemode.ToolkitRole>>(raw) ?? fail .Unavailable
+priv fn registry_decode_roles(raw: str) -> Vec<host_blood.contracts.ToolkitRole> fails { SkillError } {
+    std.json.decode<Vec<host_blood.contracts.ToolkitRole>>(raw) ?? fail .Unavailable
 }
 
 priv fn registry_decode_projects(raw: str) -> Vec<str> fails { SkillError } {

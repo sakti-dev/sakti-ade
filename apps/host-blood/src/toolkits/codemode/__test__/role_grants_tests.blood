@@ -1,11 +1,11 @@
 namespace host_blood.toolkits.codemode
 
-priv fn rg_scope() -> RunScope {
-    RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+priv fn rg_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
 }
 
 priv fn rg_binding(
-    role: ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
     project_ids: Vec<str>,
     generation: Option<u64>,
     allow_script_control: bool,
@@ -119,7 +119,7 @@ test "grants: Verify keeps the candidate scan when CodeDB is absent" {
 }
 
 test "grants: optional skills and script control follow flags and role eligibility" {
-    for role in [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker] {
+    for role in [host_blood.contracts.ToolkitRole.Plan, host_blood.contracts.ToolkitRole.Specify, host_blood.contracts.ToolkitRole.Worker] {
         let generation: Option<u64> = if role == .Worker { .Some(0u64) } else { .None }
         let without = role_grant(rg_binding(role, ["project-a"], generation, false, false), 1u64)
         assert !without.tools.contains("read_skill")
@@ -152,7 +152,7 @@ test "grants: optional skills and script control follow flags and role eligibili
 test "grants: malformed bindings yield an empty grant" {
     let empty_mission = role_grant(
         ToolkitBinding {
-            scope: RunScope { mission_id: "", attempt_id: "attempt-a" },
+            scope: host_blood.contracts.RunScope { mission_id: "", attempt_id: "attempt-a" },
             role: .Plan,
             project_ids: ["project-a"],
             generation: .None,
@@ -164,7 +164,7 @@ test "grants: malformed bindings yield an empty grant" {
     assert empty_mission.tools.is_empty()
     let empty_attempt = role_grant(
         ToolkitBinding {
-            scope: RunScope { mission_id: "mission-a", attempt_id: "" },
+            scope: host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "" },
             role: .Specify,
             project_ids: ["project-a"],
             generation: .None,

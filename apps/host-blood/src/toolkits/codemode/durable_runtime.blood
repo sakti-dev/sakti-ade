@@ -20,7 +20,7 @@ pub layer DurableRuntime(program: str, path: str, kind: OverflowScope): Runtime 
 pub layer ContextToolDispatcher(path: str, operation: str): ToolDispatcher needs {
     ToolDispatcher, std.sys.Fs, std.sys.Clock,
 } {
-    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         let entry = host_blood.conversations.start_context_tool(
             path, operation, call.name, call.args_json,
         )
@@ -102,7 +102,7 @@ priv fn finish_durable_error(
 }
 
 priv fn publish_durable_outcome(
-    path: str, root: Option<str>, scope: RunScope, owner: DurableRunOwner,
+    path: str, root: Option<str>, scope: host_blood.contracts.RunScope, owner: DurableRunOwner,
     move state: StatefulOutcome, started_ms: u64,
 ) -> Outcome needs { Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { RuntimeError } {
     let slot: std.sync.Mutex<Option<OverflowArtifact>> = std.sync.Mutex.new(.None)

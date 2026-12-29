@@ -8,13 +8,13 @@ priv fn restricted_provider_config() -> Option<host_blood.permissions.Restricted
 }
 
 priv layer RestrictedHashlineAdmission(
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     action: host_blood.permissions.PermissionAction,
 ): host_blood.toolkits.workspace.HashlineWriteAdmission needs {
     host_blood.permissions.PermissionGate,
     host_blood.toolkits.workspace.Access,
 } {
-    fn refuse(scope: host_blood.toolkits.codemode.RunScope, path: str)
+    fn refuse(scope: host_blood.contracts.RunScope, path: str)
         -> Option<host_blood.toolkits.codemode.ToolReply> {
         if path != action.path { return .Some(worker_scan_error("mismatched_action")) }
         let policy = host_blood.permissions.worker_tool_policy(run.mode, "hashline_edit")
@@ -22,7 +22,7 @@ priv layer RestrictedHashlineAdmission(
     }
 }
 
-priv layer RestrictedWorkspaceTools(run: host_blood.permissions.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
+priv layer RestrictedWorkspaceTools(run: host_blood.contracts.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files,
     host_blood.toolkits.workspace.Scan,
     host_blood.toolkits.workspace.Access,
@@ -34,7 +34,7 @@ priv layer RestrictedWorkspaceTools(run: host_blood.permissions.PermissionRun): 
         std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
 
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let project_id = run.project_id.clone()
@@ -81,19 +81,19 @@ priv layer RestrictedWorkspaceTools(run: host_blood.permissions.PermissionRun): 
 }
 
 priv layer RestrictedSkillTools(
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.skills.Registry,
     host_blood.skills.SkillInstall,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
             "skill.read" | "skill.list" | "read_skill" => host_blood.skills.role_skill_tool(
-                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Worker,
+                call.args_json, host_blood.contracts.ToolkitRole.Worker,
                 [run.project_id.clone()],
             ),
             _ => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call),
@@ -102,12 +102,12 @@ priv layer RestrictedSkillTools(
 }
 
 priv layer RestrictedGitAccess(
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
 ): host_blood.toolkits.workspace.GitAccess needs {
     host_blood.toolkits.workspace.Access, host_blood.permissions.PermissionGate,
 } {
     fn grant(
-        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+        scope: host_blood.contracts.RunScope, project_id: str,
     ) -> host_blood.toolkits.workspace.EvidenceGrant fails { host_blood.toolkits.workspace.Error } {
         let mount = restricted_evidence_mount(run, scope, project_id)?
         host_blood.toolkits.workspace.EvidenceGrant { mount }
@@ -115,12 +115,12 @@ priv layer RestrictedGitAccess(
 }
 
 priv layer RestrictedCodeDbAccess(
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
 ): host_blood.toolkits.codemode.CodeDbAccess needs {
     host_blood.toolkits.workspace.Access, host_blood.permissions.PermissionGate,
 } {
     fn grant(
-        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+        scope: host_blood.contracts.RunScope, project_id: str,
     ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
         let mount = restricted_evidence_mount(run, scope, project_id) catch {
             host_blood.toolkits.workspace.Error.StaleAttempt => fail .StaleAttempt,
@@ -133,7 +133,7 @@ priv layer RestrictedCodeDbAccess(
 }
 
 priv fn restricted_evidence_mount(
-    run: host_blood.permissions.PermissionRun, scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+    run: host_blood.contracts.PermissionRun, scope: host_blood.contracts.RunScope, project_id: str,
 ) -> host_blood.toolkits.workspace.Mount needs {
     host_blood.toolkits.workspace.Access, host_blood.permissions.PermissionGate,
 } fails { host_blood.toolkits.workspace.Error } {
@@ -156,7 +156,7 @@ priv layer RestrictedEvidenceTools: host_blood.toolkits.codemode.ToolDispatcher 
     std.sys.Fs,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+        scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
             return host_blood.toolkits.codemode.tool(scope, call)
@@ -170,13 +170,13 @@ priv layer RestrictedEvidenceTools: host_blood.toolkits.codemode.ToolDispatcher 
     }
 }
 
-priv layer RestrictedPermissionTools(db_path: str, run: host_blood.permissions.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
+priv layer RestrictedPermissionTools(db_path: str, run: host_blood.contracts.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.workspace.Access,
     host_blood.toolkits.workspace.ProjectNames,
     std.sys.Fs, std.sys.Clock,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if worker_mutation_project_error(run, scope, call) is .Some(code) {
             return worker_scan_error(code)
@@ -191,7 +191,7 @@ priv layer RestrictedPermissionTools(db_path: str, run: host_blood.permissions.P
     }
 }
 
-priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.contracts.PermissionMode, selection: host_blood.agents.Selection, required: str) -> host_blood.missions.work_slices.Outcome needs {
+priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.contracts.PermissionMode, selection: host_blood.contracts.Selection, required: str) -> host_blood.missions.work_slices.Outcome needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge,
     host_blood.missions.delivery.Scheduler,
@@ -204,7 +204,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     if !(host_blood.permissions.select_worker_dispatch(mode, .Some(capability), true) is .RestrictedHostBridge) {
         return .Failed { code: "unsupported_permission_mode" }
     }
-    let run = host_blood.permissions.PermissionRun {
+    let run = host_blood.contracts.PermissionRun {
         mission_id: claim.build.mission_id.clone(), build_id: claim.build.build_id.clone(),
         slice_id: claim.slice.slice_id.clone(), attempt_id: claim.attempt_id.clone(),
         generation: claim.generation, project_id: claim.slice.project_id.clone(), mode,

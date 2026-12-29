@@ -17,8 +17,8 @@ priv struct WfWire {
     pub overflow_id: Option<str> = .None,
 }
 
-priv fn wf_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn wf_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         attempt_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     }
@@ -61,7 +61,7 @@ priv layer Wf.CancelAfter(
     cell: view std.sync.Shared<std.sync.Mutex<u64>>,
     after: u64,
 ): host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sync.Shared.with_mutex(cell) { mut n =>
             n = n + 1u64
             n >= after

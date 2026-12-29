@@ -48,8 +48,8 @@ priv fn restricted_bash_refused(code: str) -> host_blood.toolkits.codemode.ToolR
 /// Validate the exact Bash call against the current Worker run and pin its
 /// target Authorization before any permission decision or effect.
 priv fn restricted_bash_prepare(
-    run: host_blood.permissions.PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     script_id: str,
 ) -> Result<PreparedWorkerBash, str> needs {
@@ -80,8 +80,8 @@ priv fn restricted_bash_prepare(
 /// with no launch; changed target identity, arguments, cwd, or generation
 /// derives a different permission ID and requires new consent.
 pub fn restricted_bash_tool(
-    run: host_blood.permissions.PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     script_id: str,
     deadline: host_blood.toolkits.codemode.Deadline,
@@ -118,7 +118,7 @@ pub fn restricted_bash_tool(
 /// Non-Bash calls pass through untouched.
 pub layer RestrictedBashTools(
     db_path: str,
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     script_id: str,
     deadline: host_blood.toolkits.codemode.Deadline,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
@@ -129,7 +129,7 @@ pub layer RestrictedBashTools(
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "bash" {
@@ -148,7 +148,7 @@ pub layer RestrictedCodeModeRuntime(
     program: str,
     db_path: str,
     root: str,
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     coordination: host_blood.missions.workers.CoordinationRun,
 ): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.ToolDispatcher,

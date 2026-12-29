@@ -20,7 +20,7 @@ priv layer WorkerExternalReads(path: str, data_root: str): host_blood.toolkits.c
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if !external_workspace_operand(call) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
@@ -76,7 +76,7 @@ priv fn registered_external_roots(path: str) -> Vec<str> needs { std.sys.Fs, std
 }
 
 priv fn worker_scan_call(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> str needs {
@@ -103,7 +103,7 @@ priv fn worker_scan_project(
 }
 
 pub fn worker_bound_scan(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project: str,
     call: host_blood.toolkits.codemode.ToolCall,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
@@ -138,7 +138,7 @@ pub fn worker_bound_scan(
 }
 
 priv fn worker_read(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
@@ -161,7 +161,7 @@ priv fn worker_read(
 }
 
 priv fn worker_scan_tool(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs {

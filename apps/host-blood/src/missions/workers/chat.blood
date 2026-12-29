@@ -63,13 +63,13 @@ pub struct ChatMessage {
     pub status: str,
     pub reply_generation: Option<u64>,
     @std.Json(omit_empty)
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(std.Json)
 pub struct ModelChange {
-    pub from: host_blood.agents.Selection,
-    pub to: host_blood.agents.Selection,
+    pub from: host_blood.contracts.Selection,
+    pub to: host_blood.contracts.Selection,
 }
 
 @derive(std.Json)
@@ -108,7 +108,7 @@ pub struct WorkerChat {
     @std.Json(omit_empty)
     pub user_control: Option<UserControl> = .None,
     @std.Json(omit_empty)
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
     pub messages: Vec<ChatMessage>,
     pub replies: Vec<WorkerReply>,
     pub next_message_cursor: Option<u64>,
@@ -167,7 +167,7 @@ priv struct WcSliceDecl {
     pub title: str,
     pub objective: str,
     pub depends_on: Vec<str> = [],
-    pub worker: Option<host_blood.agents.Configuration> = .None,
+    pub worker: Option<host_blood.contracts.Configuration> = .None,
 }
 
 @derive(std.Json)
@@ -406,7 +406,7 @@ priv fn wc_valid_text(text: str) -> bool {
         && !text.contains("\0")
 }
 
-priv fn wc_valid_worker(config: host_blood.agents.Configuration) -> bool {
+priv fn wc_valid_worker(config: host_blood.contracts.Configuration) -> bool {
     let agent = config.agent_id == "mistral-vibe" || config.agent_id == "pi"
         || config.agent_id == "codex" || config.agent_id == "antigravity"
     if !agent { return false }
@@ -431,7 +431,7 @@ priv fn wc_selection_value(value: str) -> bool {
     true
 }
 
-priv fn wc_switch_supported(to: host_blood.agents.Selection) -> bool {
+priv fn wc_switch_supported(to: host_blood.contracts.Selection) -> bool {
     let target = to.configuration
     if to.profile_id is .Some(_) { return false }
     if !wc_valid_worker(target.clone()) { return false }
@@ -446,12 +446,12 @@ priv fn wc_switch_supported(to: host_blood.agents.Selection) -> bool {
 }
 
 priv fn wc_resolve_worker(
-    declared: Option<host_blood.agents.Configuration>,
-    approved: host_blood.agents.Selection,
-) -> host_blood.agents.Selection {
+    declared: Option<host_blood.contracts.Configuration>,
+    approved: host_blood.contracts.Selection,
+) -> host_blood.contracts.Selection {
     match declared.clone() {
         .None => approved.clone(),
-        .Some(configuration) => host_blood.agents.Selection {
+        .Some(configuration) => host_blood.contracts.Selection {
             configuration: configuration.clone(),
             profile_id: .None,
         },
@@ -570,13 +570,13 @@ priv fn wc_lookup_scope(
 
 priv fn wc_approved_selection(
     tx: sql.Tx, mission: str,
-) -> Option<host_blood.agents.Selection> needs { sql.Db } fails { sql.Error, ChatError } {
+) -> Option<host_blood.contracts.Selection> needs { sql.Db } fails { sql.Error, ChatError } {
     let rows = tx.query_opt<WcSelectionJsonRow>(
         sql"SELECT selection_json AS selection_json FROM mission_approvals
             WHERE mission_id=${mission.clone()}",
     )?
     let .Some(row) = rows else { return .None }
-    let decoded = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) ?? fail ChatError.Store
+    let decoded = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone()) ?? fail ChatError.Store
     .Some(decoded)
 }
 
@@ -609,7 +609,7 @@ priv fn wc_approved(
     let approved_opt = wc_approved_selection(tx, scope.mission.clone())?
     let .Some(approved) = approved_opt else { return false }
     let expected = wc_resolve_worker(scope.slice.worker.clone(), approved)
-    let parsed = match try std.json.decode<host_blood.agents.Selection>(selection.clone()) {
+    let parsed = match try std.json.decode<host_blood.contracts.Selection>(selection.clone()) {
         .Ok(value) => value,
         .Err(_) => return false,
     }
@@ -840,8 +840,8 @@ priv fn wc_message_row(row: WcMessageRow) -> ChatMessage fails { ChatError } {
         .Some(number) => .Some(wc_counter(number)?),
         .None => .None,
     }
-    let selection: Option<host_blood.agents.Selection> = match row.selection.clone() {
-        .Some(text) => .Some(std.json.decode<host_blood.agents.Selection>(text) ?? fail ChatError.Store),
+    let selection: Option<host_blood.contracts.Selection> = match row.selection.clone() {
+        .Some(text) => .Some(std.json.decode<host_blood.contracts.Selection>(text) ?? fail ChatError.Store),
         .None => .None,
     }
     let value = ChatMessage {
@@ -1011,7 +1011,7 @@ priv fn wc_transcript(
         if wc_native_models(tx, aid.clone())? {
             let effective_raw = wc_effective_selection(tx, aid.clone())?
             if effective_raw is .Some(raw) {
-                chat.selection = .Some(std.json.decode<host_blood.agents.Selection>(raw) ?? fail ChatError.Store)
+                chat.selection = .Some(std.json.decode<host_blood.contracts.Selection>(raw) ?? fail ChatError.Store)
             }
         }
         let control = tx.query_opt<WcControlRow>(
@@ -1140,12 +1140,12 @@ priv fn wc_transcript(
                 else { .None },
             .None => .None,
         }
-        let from_selection: Option<host_blood.agents.Selection> = match row.model_previous.clone() {
-            .Some(text) => .Some(std.json.decode<host_blood.agents.Selection>(text) ?? fail ChatError.Store),
+        let from_selection: Option<host_blood.contracts.Selection> = match row.model_previous.clone() {
+            .Some(text) => .Some(std.json.decode<host_blood.contracts.Selection>(text) ?? fail ChatError.Store),
             .None => .None,
         }
-        let to_selection: Option<host_blood.agents.Selection> = match row.model_selection.clone() {
-            .Some(text) => .Some(std.json.decode<host_blood.agents.Selection>(text) ?? fail ChatError.Store),
+        let to_selection: Option<host_blood.contracts.Selection> = match row.model_selection.clone() {
+            .Some(text) => .Some(std.json.decode<host_blood.contracts.Selection>(text) ?? fail ChatError.Store),
             .None => .None,
         }
         let model_change: Option<ModelChange> = match (from_selection, to_selection) {
@@ -1345,7 +1345,7 @@ priv fn wc_graph_chat(
 // Enqueue one message for the attempt, replaying an exact request id.
 pub fn send_chat(
     path: str, mission: str, slice: str, attempt: str, request_id: str, text: str,
-    selection: Option<host_blood.agents.Selection>,
+    selection: Option<host_blood.contracts.Selection>,
 ) -> ChatSendResult needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
     if send_graph_chat(path, mission, slice, attempt, request_id, text, selection)? is .Some(result) {
         return result
@@ -1393,7 +1393,7 @@ pub fn send_chat(
                 }
                 match selection.clone() {
                     .Some(target) => {
-                        let from = match try std.json.decode<host_blood.agents.Selection>(effective.clone()) {
+                        let from = match try std.json.decode<host_blood.contracts.Selection>(effective.clone()) {
                             .Ok(value) => value,
                             .Err(_) => fail ChatError.Store,
                         }

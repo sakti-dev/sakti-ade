@@ -132,7 +132,7 @@ priv fn is_custom_model(custom_models: Vec<str>, model: str) -> bool {
     false
 }
 
-priv fn catalog_validate_lengths(configuration: Configuration, spec: ProviderSpec) -> () fails { ConfigError } {
+priv fn catalog_validate_lengths(configuration: host_blood.contracts.Configuration, spec: ProviderSpec) -> () fails { ConfigError } {
     if configuration.model is .Some(model) {
         if model.len() > spec.max_model_bytes { fail .RequestTooLarge }
     }
@@ -143,7 +143,7 @@ priv fn catalog_validate_lengths(configuration: Configuration, spec: ProviderSpe
     }
 }
 
-priv fn catalog_validate_tokens(configuration: Configuration, spec: ProviderSpec) -> () fails { ConfigError } {
+priv fn catalog_validate_tokens(configuration: host_blood.contracts.Configuration, spec: ProviderSpec) -> () fails { ConfigError } {
     if configuration.model is .Some(model) {
         if !catalog_valid_token(model, spec.max_model_bytes) { fail .InvalidRequest }
     }
@@ -168,7 +168,7 @@ priv fn catalog_option_listed(agent: AgentDescriptor, key: str) -> bool {
     false
 }
 
-priv fn catalog_validate_options(configuration: Configuration, agent: AgentDescriptor) -> () fails { ConfigError } {
+priv fn catalog_validate_options(configuration: host_blood.contracts.Configuration, agent: AgentDescriptor) -> () fails { ConfigError } {
     for key in configuration.options.keys_view() {
         if agent.agent_id == MANAGED_VIBE_ID {
             if !catalog_allowed_option_key(key) { fail .UnsupportedConfiguration }
@@ -179,7 +179,7 @@ priv fn catalog_validate_options(configuration: Configuration, agent: AgentDescr
 }
 
 pub fn validate_catalog_configuration(
-    configuration: Configuration,
+    configuration: host_blood.contracts.Configuration,
     custom_models: Vec<str>,
     execution: bool,
     program: str,
@@ -255,7 +255,7 @@ pub layer Catalog.ManagedVibe(program: str, cwd: str): Catalog needs { std.sys.F
         }
     }
 
-    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
+    fn validate(configuration: host_blood.contracts.Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
         validate_catalog_configuration(configuration, custom_models, execution, program, cwd)?
     }
 }

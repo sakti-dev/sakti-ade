@@ -26,7 +26,7 @@ pub fn canonical_write_args(input: str) -> Option<CanonicalWriteArgs> {
 /// record the normalized written text as the session's current hashline
 /// snapshot. The reply keeps the Rust wire fields.
 pub fn canonical_write(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args: CanonicalWriteArgs,
     mut snapshots: HashlineSnapshotStore,
@@ -49,7 +49,7 @@ pub fn canonical_write(
 /// Legacy callers get [[ProjectNames.Omitted]]; Host dispatch that admits
 /// named Project selectors calls [[workspace_canonical_write_with_project_names]].
 pub fn workspace_canonical_write(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
@@ -61,7 +61,7 @@ pub fn workspace_canonical_write(
 
 /// Canonical `write` adapter with Host Project registration wired for selectors.
 pub fn workspace_canonical_write_with_project_names(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,

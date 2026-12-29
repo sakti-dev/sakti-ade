@@ -86,7 +86,7 @@ priv layer AacpFileOwner(marker: str): AssessmentSubmissionOwner needs { std.sys
 }
 
 priv layer AacpFileCancellation(marker: str): Cancellation needs { std.sys.Fs } {
-    fn requested(_scope: RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         match try std.sys.Fs.exists(marker.clone()) {
             .Ok(true) => true,
             _ => false,

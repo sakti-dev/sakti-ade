@@ -437,10 +437,10 @@ test "captain resume handles stale targets, races and live boundary" {
 
 priv layer CptSelections: host_blood.agents.Selections {
     fn resolve(
-        _role: host_blood.agents.AgentRole,
-        requested: Option<host_blood.agents.Selection>,
-        _fallback: Option<host_blood.agents.Selection>,
-    ) -> host_blood.agents.Selection fails { host_blood.agents.ConfigError } {
+        _role: host_blood.contracts.AgentRole,
+        requested: Option<host_blood.contracts.Selection>,
+        _fallback: Option<host_blood.contracts.Selection>,
+    ) -> host_blood.contracts.Selection fails { host_blood.agents.ConfigError } {
         match requested {
             .Some(selection) => selection.clone(),
             .None => fail .AgentUnavailable,

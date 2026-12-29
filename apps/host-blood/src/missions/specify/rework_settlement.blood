@@ -10,7 +10,7 @@ priv struct ReworkKickoffOperation {
     pub round: u64,
     pub direction: Option<str> = .None,
     pub prompt: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
 @derive(std.Json)
@@ -39,11 +39,11 @@ priv const REWORK_KICKOFF_CANDIDATES: str = "
       AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.mission_id=b.mission_id AND t.state IN ('queued','running'))
       AND NOT EXISTS(SELECT 1 FROM specify_turns t WHERE t.turn_id=r.run_id)"
 
-priv fn rw_normalize_selection(raw: str) -> Option<host_blood.agents.Selection> {
-    let selection = std.json.decode<host_blood.agents.Selection>(raw) ?? return .None
+priv fn rw_normalize_selection(raw: str) -> Option<host_blood.contracts.Selection> {
+    let selection = std.json.decode<host_blood.contracts.Selection>(raw) ?? return .None
     let config = selection.configuration.clone()
     if config.agent_id == "mistral-vibe" { config.agent_id = "vibe" }
-    .Some(host_blood.agents.Selection {
+    .Some(host_blood.contracts.Selection {
         configuration: config,
         profile_id: selection.profile_id.clone(),
     })

@@ -20,7 +20,7 @@ test "Graph Worker context uses the offered operation for transcript and tool re
             INSERT INTO blood_graph_chat_messages VALUES(9,'attempt','Follow up','Done','replied',NULL,2);
             INSERT INTO blood_graph_chat_operations VALUES('operation',9);
             """)?
-        let selection = host_blood.agents.Configuration { agent_id: "vibe", model: .Some("confirmed-model") }
+        let selection = host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("confirmed-model") }
         host_blood.conversations.record_started_acp_input(path, "worker", host_blood.conversations.PreparedAcpInput {
             operation: "operation", selection, blocks: r#"[{"type":"text","text":"Follow up"}]"#,
         })

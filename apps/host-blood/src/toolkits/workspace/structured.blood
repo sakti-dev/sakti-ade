@@ -109,7 +109,7 @@ pub fn apply_text_edits(original: str, edits: Vec<TextEdit>) -> str fails { Erro
 /// write boundary. Any missing, duplicate or overlapping `old_text` leaves the
 /// file untouched.
 pub fn edit_text(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     path: str,
     edits: Vec<TextEdit>,
@@ -318,7 +318,7 @@ pub fn validate_patch(patch: str) -> Vec<str> fails { Error } {
 
 priv fn patch_state(
     mut states: Vec<PatchState>,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     path: str,
 ) -> u64 needs { Files } fails { Error } {
@@ -353,7 +353,7 @@ priv fn patch_state(
 /// already-partial patch refuses at preflight instead of repeating or
 /// overwriting unrelated content.
 pub fn apply_patch(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     patch: str,
 ) -> PatchOutcome needs { Files } fails { Error } {
@@ -461,7 +461,7 @@ priv struct StructuredPatchArgs {
 
 /// Dispatch tools for roles with a writable workspace grant.
 pub fn structured_tool(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Files } {
     let result = match call.name {

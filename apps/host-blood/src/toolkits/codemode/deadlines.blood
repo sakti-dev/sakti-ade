@@ -1,7 +1,7 @@
 namespace host_blood.toolkits.codemode
 
 /// Whether the Host role exposes shell tools, matching the Rust role matrix.
-pub fn role_shell_allowed(role: ToolkitRole) -> bool {
+pub fn role_shell_allowed(role: host_blood.contracts.ToolkitRole) -> bool {
     match role {
         .Plan => false,
         .Specify => true,
@@ -24,6 +24,6 @@ pub fn script_timeout_ms(shell_allowed: bool, requested: Option<u64>, remaining_
 /// Resolve a provider request against the grant's actual role capability and
 /// the enclosing turn's remaining budget. The grant's `timeout_ms` is the
 /// remainder at admission, never a fresh per-script budget.
-pub fn grant_script_timeout_ms(grant: TurnGrant, requested: Option<u64>) -> u64 {
+pub fn grant_script_timeout_ms(grant: host_blood.contracts.TurnGrant, requested: Option<u64>) -> u64 {
     script_timeout_ms(grant.shell_allowed, requested, grant.timeout_ms)
 }

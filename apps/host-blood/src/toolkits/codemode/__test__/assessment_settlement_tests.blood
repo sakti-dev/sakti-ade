@@ -62,7 +62,7 @@ priv layer SettlementRefusingPublisher: AssessmentOwnerPublisher needs { std.sys
 }
 
 priv layer SettlementCancelFor(attempt_id: str): Cancellation {
-    fn requested(scope: RunScope) -> bool {
+    fn requested(scope: host_blood.contracts.RunScope) -> bool {
         scope.attempt_id == attempt_id.clone()
     }
 }

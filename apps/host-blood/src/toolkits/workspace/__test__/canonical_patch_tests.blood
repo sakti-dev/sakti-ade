@@ -4,15 +4,15 @@ priv const CP_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const CP_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const CP_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 
-priv fn cp_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn cp_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: CP_MISSION,
         attempt_id: CP_ATTEMPT,
     }
 }
 
 priv layer Access.CpFixed(root: str, can_write: bool): Access {
-    fn mount(_scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+    fn mount(_scope: host_blood.contracts.RunScope, project_id: str) -> Mount fails { Error } {
         if project_id != CP_PROJECT {
             fail .UnknownProject
         }

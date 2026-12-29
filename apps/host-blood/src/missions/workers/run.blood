@@ -7,7 +7,7 @@ namespace host_blood.missions.workers
 /// from it: a provider script cannot select another Project, base, path, or
 /// attempt, and this config cannot name one either.
 pub struct RunConfig {
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub use_claim_base: bool = false,
     pub restricted: bool = false,
     pub toolkit_tools: Option<Vec<str>> = .None,
@@ -220,7 +220,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     std.sys.Fs,
     std.sys.Clock,
 } {
-    let scope = host_blood.toolkits.codemode.RunScope {
+    let scope = host_blood.contracts.RunScope {
         mission_id: claim.build.mission_id.clone(),
         attempt_id: claim.attempt_id.clone(),
     }
@@ -257,16 +257,16 @@ priv fn run_graph_exchanges(
     host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
 } {
-    let original = host_blood.agents.Exchange { user_text: "", assistant_text: "" }
-    let recent: Vec<host_blood.agents.Exchange> = []
+    let original = host_blood.contracts.Exchange { user_text: "", assistant_text: "" }
+    let recent: Vec<host_blood.contracts.Exchange> = []
     match parked {
         .Some(saved) => {
-            original = host_blood.agents.Exchange {
+            original = host_blood.contracts.Exchange {
                 user_text: saved.original.user_text.clone(),
                 assistant_text: saved.original.assistant_text.clone(),
             }
             for item in saved.recent.view_of() {
-                recent.push(host_blood.agents.Exchange {
+                recent.push(host_blood.contracts.Exchange {
                     user_text: item.user_text.clone(),
                     assistant_text: item.assistant_text.clone(),
                 })
@@ -277,14 +277,14 @@ priv fn run_graph_exchanges(
                 .Ok(reply) => reply,
                 .Err(error) => return .Err(error),
             }
-            original = host_blood.agents.Exchange {
+            original = host_blood.contracts.Exchange {
                 user_text: worker_history_text(initial.text), assistant_text: worker_history_text(initial_reply),
             }
         },
     }
     loop {
         let prompt = loop {
-            if host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+            if host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
                 mission_id: owner.mission.clone(), attempt_id: owner.attempt.clone(),
             }) { return .Err(.Interrupted) }
             let next = take_graph_chat(path, owner) catch {
@@ -305,7 +305,7 @@ priv fn run_graph_exchanges(
                 },
             }
         }
-        let history: Vec<host_blood.agents.Exchange> = [original.clone()]
+        let history: Vec<host_blood.contracts.Exchange> = [original.clone()]
         for previous in recent.view_of() { history.push(previous.clone()) }
         let request = host_blood.agents.RunRequest {
             request_id: graph_chat_operation(owner.attempt, prompt.sequence), effective_selection: config.selection.clone(),
@@ -318,7 +318,7 @@ priv fn run_graph_exchanges(
         if !(update_graph_chat(path, owner, prompt.sequence, "", true) ?? return .Err(.StoreUnavailable)) {
             return .Err(.Interrupted)
         }
-        recent.push(host_blood.agents.Exchange { user_text: worker_history_text(prompt.text), assistant_text: worker_history_text(reply) })
+        recent.push(host_blood.contracts.Exchange { user_text: worker_history_text(prompt.text), assistant_text: worker_history_text(reply) })
         if recent.len() > 3u64 { let _ = recent.remove(0u64) ?? return .Err(.StoreUnavailable) }
     }
 }
@@ -337,7 +337,7 @@ priv layer WorkerTurnObserver(
     context_db: Option<str>,
     tracing: bool,
     claim: host_blood.missions.work_slices.Claim,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     message: Option<u64>,
     use_claim_base: bool,
 ): host_blood.agents.runtime.AgentObserver needs {
@@ -430,12 +430,12 @@ priv fn worker_exchange(
     host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
 } {
-    let scope = host_blood.toolkits.codemode.RunScope {
+    let scope = host_blood.contracts.RunScope {
         mission_id: claim.build.mission_id.clone(), attempt_id: claim.attempt_id.clone(),
     }
     let tools = config.toolkit_tools.clone() ?? worker_tools()
-    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Worker)
-    let grant = host_blood.toolkits.codemode.TurnGrant {
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.contracts.ToolkitRole.Worker)
+    let grant = host_blood.contracts.TurnGrant {
         scope: scope.clone(),
         tools,
         timeout_ms: WORKER_IDLE_NS / 1_000_000u64,
@@ -624,7 +624,7 @@ priv fn refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
 pub layer WorkerAccess(claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.workspace.Access needs {
     host_blood.missions.work_slices.Slices, host_blood.projects.onboarding.DraftRoot
 } {
-    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+    fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if project_id != claim.build.deliverable.project_id { fail .UnknownProject }
         if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
             fail .StaleAttempt
@@ -650,12 +650,12 @@ pub layer WorkerAccess(claim: host_blood.missions.work_slices.Claim): host_blood
 pub layer WorkerTools: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         worker_workspace_tool(scope, call)
     }
 }
 
-pub fn worker_workspace_tool(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply needs {
+pub fn worker_workspace_tool(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.workspace.Files,
 } {
     match call.name {

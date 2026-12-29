@@ -4,9 +4,9 @@ namespace host_blood.toolkits.subagents
 // candidate child/attempt identity, and refuse changed grants or stale data
 // before any scheduler claim.
 
-priv fn br_selection(agent: str, model: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn br_selection(agent: str, model: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent.clone(),
             model: .Some(model.clone()),
             options: Map.new(),
@@ -58,13 +58,13 @@ priv layer BrHost(): SubagentHost {
         false
     }
 
-    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails {
+    fn explicit_selection(provider: str, model: str) -> host_blood.contracts.Selection fails {
         DispatchError,
     } {
         br_selection(provider, model)
     }
 
-    fn runtime_enabled(_selection: host_blood.agents.Selection) -> bool {
+    fn runtime_enabled(_selection: host_blood.contracts.Selection) -> bool {
         true
     }
 }

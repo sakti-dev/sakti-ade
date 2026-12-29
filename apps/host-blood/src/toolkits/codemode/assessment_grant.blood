@@ -17,15 +17,15 @@ pub fn assessment_binding_valid(binding: AssessmentBinding) -> bool {
 }
 
 /// Assessment turns receive only the submission tool for the owning workflow.
-pub fn assessment_turn_grant(binding: AssessmentBinding, timeout_ms: u64) -> TurnGrant {
-    let scope = RunScope {
+pub fn assessment_turn_grant(binding: AssessmentBinding, timeout_ms: u64) -> host_blood.contracts.TurnGrant {
+    let scope = host_blood.contracts.RunScope {
         mission_id: binding.session_id.clone(),
         attempt_id: binding.attempt_id.clone(),
     }
     if !assessment_binding_valid(binding.clone()) {
-        return TurnGrant { scope: scope, tools: [], timeout_ms: timeout_ms, shell_allowed: false }
+        return host_blood.contracts.TurnGrant { scope: scope, tools: [], timeout_ms: timeout_ms, shell_allowed: false }
     }
-    TurnGrant {
+    host_blood.contracts.TurnGrant {
         scope: scope,
         tools: [binding.kind.tool_name()],
         timeout_ms: timeout_ms,

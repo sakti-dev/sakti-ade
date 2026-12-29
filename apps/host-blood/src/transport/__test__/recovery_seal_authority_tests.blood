@@ -105,8 +105,8 @@ test "leader local seal authority verifies clean mounts and current authority an
             return
         }
         let workflow = host_blood.util.sha256_hex("")
-        let selection = host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        let selection = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: "pi", model: .Some("fixture/model"), options: [],
             },
             profile_id: .None,

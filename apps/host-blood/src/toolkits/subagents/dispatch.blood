@@ -95,7 +95,7 @@ pub struct ParentProject {
 pub struct ParentGrant {
     pub parent: Parent,
     pub role: ParentRole,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub projects: Vec<ParentProject>,
     pub other_registered_roots: Vec<str>,
     pub allowed_external_roots: Option<Vec<str>>,
@@ -114,7 +114,7 @@ pub struct ChildGrant {
     pub shell_allowed: bool,
     pub mounts: Vec<ParentProject>,
     pub allowed_external_roots: Vec<str>,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
 /// The validated child request before admission. `assignment` is the exact
@@ -214,8 +214,8 @@ pub service SubagentHost {
     fn parent_current(parent: Parent, parent_stamp: str) -> bool
     fn parent_stopped(parent: Parent) -> bool
     fn background_stopped(parent: Parent, child_id: str, attempt_id: str) -> bool
-    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError }
-    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool
+    fn explicit_selection(provider: str, model: str) -> host_blood.contracts.Selection fails { DispatchError }
+    fn runtime_enabled(selection: host_blood.contracts.Selection) -> bool
 }
 
 /// Explicit provider/model resolution through the Blood Agent Adapter. The
@@ -235,10 +235,10 @@ pub layer SubagentHost.Local: SubagentHost needs { host_blood.agents.Adapter } {
         false
     }
 
-    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError } {
+    fn explicit_selection(provider: str, model: str) -> host_blood.contracts.Selection fails { DispatchError } {
         let options: Map<str, str> = Map.new()
-        let selection = host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration {
+        let selection = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
                 agent_id: provider.clone(),
                 model: .Some(model.clone()),
                 options: options,
@@ -250,7 +250,7 @@ pub layer SubagentHost.Local: SubagentHost needs { host_blood.agents.Adapter } {
         }
     }
 
-    fn runtime_enabled(_selection: host_blood.agents.Selection) -> bool {
+    fn runtime_enabled(_selection: host_blood.contracts.Selection) -> bool {
         true
     }
 }
@@ -418,7 +418,7 @@ priv struct StoredArguments {
     @std.Json(omit_empty) pub provider: Option<str> = .None,
     @std.Json(omit_empty) pub model: Option<str> = .None,
     pub background: bool,
-    @std.Json(omit_empty) pub parent_selection_snapshot: Option<host_blood.agents.Selection> = .None,
+    @std.Json(omit_empty) pub parent_selection_snapshot: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(std.Json)
@@ -451,10 +451,10 @@ priv struct AssignmentFingerprint {
     pub ordinal: Option<u64>,
     pub arguments_json: str,
     pub mounts_json: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
-priv fn assignment_stamp(parent: Parent, selection: host_blood.agents.Selection, arguments_json: str, mounts_json: str) -> str {
+priv fn assignment_stamp(parent: Parent, selection: host_blood.contracts.Selection, arguments_json: str, mounts_json: str) -> str {
     let material = AssignmentFingerprint {
         parent_scope: host_blood.toolkits.codemode.scope_key(parent.scope),
         parent_id: parent.turn_id.clone(),
@@ -500,8 +500,8 @@ priv fn child_prompt(spec: ChildSpec) -> str {
     }
 }
 
-priv fn stored_arguments(spec: ChildSpec, parent_selection: host_blood.agents.Selection, selection: host_blood.agents.Selection) -> str {
-    let snapshot: Option<host_blood.agents.Selection> = if std.json.encode(parent_selection) != std.json.encode(selection) {
+priv fn stored_arguments(spec: ChildSpec, parent_selection: host_blood.contracts.Selection, selection: host_blood.contracts.Selection) -> str {
+    let snapshot: Option<host_blood.contracts.Selection> = if std.json.encode(parent_selection) != std.json.encode(selection) {
         .Some(parent_selection.clone())
     } else {
         .None
@@ -524,7 +524,7 @@ priv fn preset_grant(
     parent: ParentGrant,
     spec: ChildSpec,
     preset: Preset,
-    selection: host_blood.agents.Selection,
+    selection: host_blood.contracts.Selection,
 ) -> ChildGrant needs { std.sys.Fs } fails { DispatchError } {
     match preset {
         .General => {
@@ -649,7 +649,7 @@ pub fn prepare_child(
     }
     if !parent_scope_role_valid(parent_grant) { fail .ParentScopeMismatch }
 
-    let selection: host_blood.agents.Selection = match (spec.provider.clone(), spec.model.clone()) {
+    let selection: host_blood.contracts.Selection = match (spec.provider.clone(), spec.model.clone()) {
         (.None, .None) => parent_grant.selection.clone(),
         (.Some(provider), .Some(model)) => {
             if provider.trim().is_empty() || model.trim().is_empty() { fail .InvalidProviderOrModel }
@@ -724,7 +724,7 @@ priv struct Receipt {
 priv fn receipt_json(
     child_id: str,
     attempt_id: str,
-    selection: host_blood.agents.Selection,
+    selection: host_blood.contracts.Selection,
     reply: str,
     truncated: bool,
     parent_scope: host_blood.toolkits.codemode.OverflowScope,
@@ -822,9 +822,9 @@ pub fn turn_grant(
     child_id: str,
     attempt_id: str,
     timeout_ms: u64,
-) -> host_blood.toolkits.codemode.TurnGrant {
-    host_blood.toolkits.codemode.TurnGrant {
-        scope: host_blood.toolkits.codemode.RunScope {
+) -> host_blood.contracts.TurnGrant {
+    host_blood.contracts.TurnGrant {
+        scope: host_blood.contracts.RunScope {
             mission_id: child_id.clone(),
             attempt_id: attempt_id.clone(),
         },

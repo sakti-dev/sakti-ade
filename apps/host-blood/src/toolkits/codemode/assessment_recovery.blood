@@ -229,7 +229,7 @@ pub layer AssessmentRecoveryVerifier.Local(
         if candidate.state != "interrupted" { return .None }
         let .Some(witness) = candidate.witness_json.clone() else { return .None }
         if witness.is_empty() { return .None }
-        let selection = match try std.json.decode<host_blood.agents.Selection>(
+        let selection = match try std.json.decode<host_blood.contracts.Selection>(
             candidate.selection_json.clone(),
         ) {
             .Ok(value) => value,

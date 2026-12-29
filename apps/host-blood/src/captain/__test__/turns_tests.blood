@@ -90,7 +90,7 @@ priv fn turns_first_terminal(store: std.sync.Shared<std.sync.Mutex<TurnsMemorySt
 }
 
 /// The effective selection of the first committed turn.
-priv fn turns_first_selection(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> Option<host_blood.agents.Selection> {
+priv fn turns_first_selection(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> Option<host_blood.contracts.Selection> {
     for turn in turns_state(store).turns {
         return .Some(turn.effective_selection.clone())
     }
@@ -128,7 +128,7 @@ priv fn turns_snapshot(state: TurnsMemoryState) -> Snapshot {
     }
 }
 
-priv fn turns_accept(mut state: TurnsMemoryState, submission: Submission, scope: Vec<ProjectScope>, effective: host_blood.agents.Selection) -> Acceptance fails { StoreError } {
+priv fn turns_accept(mut state: TurnsMemoryState, submission: Submission, scope: Vec<ProjectScope>, effective: host_blood.contracts.Selection) -> Acceptance fails { StoreError } {
     let saved = turns_find(state, submission.request_id)
     let .Some(existing) = saved else {
         return turns_accept_new(mut state, submission, scope, effective)?
@@ -139,7 +139,7 @@ priv fn turns_accept(mut state: TurnsMemoryState, submission: Submission, scope:
     .Existing(existing)
 }
 
-priv fn turns_accept_new(mut state: TurnsMemoryState, submission: Submission, scope: Vec<ProjectScope>, effective: host_blood.agents.Selection) -> Acceptance fails { StoreError } {
+priv fn turns_accept_new(mut state: TurnsMemoryState, submission: Submission, scope: Vec<ProjectScope>, effective: host_blood.contracts.Selection) -> Acceptance fails { StoreError } {
     if turns_running(state) {
         fail .TurnInProgress
     }
@@ -260,7 +260,7 @@ priv layer Store.TurnsMemory(cell: view std.sync.Shared<std.sync.Mutex<TurnsMemo
         std.sync.Shared.with_mutex(cell) { state => turns_find(state, request_id) }
     }
 
-    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, _ts_ms: u64) -> Acceptance fails { StoreError } {
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, _ts_ms: u64) -> Acceptance fails { StoreError } {
         std.sync.Shared.with_mutex(cell) { mut state =>
             turns_accept(mut state, submission, scope, effective_selection)?
         }
@@ -303,7 +303,7 @@ priv struct TurnsScript {
     pub resolve_fails: bool,
     pub start_fails: bool,
     /// What `resolve` answers. `.None` echoes the requested selection unchanged.
-    pub effective: Option<host_blood.agents.Selection>,
+    pub effective: Option<host_blood.contracts.Selection>,
     pub requests: Vec<host_blood.agents.RunRequest>,
     pub waits: Vec<u64>,
     pub closed: Vec<str>,
@@ -323,7 +323,7 @@ priv fn turns_adapter_new(actions: Vec<TurnsAction>) -> std.sync.Shared<std.sync
 }
 
 /// An adapter that resolves to a configuration the request did not name.
-priv fn turns_adapter_effective(effective: host_blood.agents.Selection) -> std.sync.Shared<std.sync.Mutex<TurnsScript>> {
+priv fn turns_adapter_effective(effective: host_blood.contracts.Selection) -> std.sync.Shared<std.sync.Mutex<TurnsScript>> {
     let cell = turns_adapter_new([])
     std.sync.Shared.with_mutex(cell) { mut state =>
         state.effective = .Some(effective.clone())
@@ -379,7 +379,7 @@ priv enum TurnsPull {
     Action(TurnsAction),
 }
 
-priv fn turns_script_resolve(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+priv fn turns_script_resolve(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
     let (rejects, effective) = std.sync.Shared.with_mutex(cell) { mut state =>
         (state.resolve_fails, state.effective.clone())
     }
@@ -441,7 +441,7 @@ priv fn turns_script_close(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, r
 }
 
 priv layer host_blood.agents.Adapter.TurnsScripted(cell: view std.sync.Shared<std.sync.Mutex<TurnsScript>>): host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         turns_script_resolve(cell, selection)?
     }
 
@@ -460,7 +460,7 @@ priv layer host_blood.agents.Adapter.TurnsScripted(cell: view std.sync.Shared<st
 
 /// An adapter that refuses every operation, to prove a path never asks for availability.
 priv layer host_blood.agents.Adapter.TurnsUnused: host_blood.agents.Adapter {
-    fn resolve(_selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(_selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         fail .Unavailable
     }
 
@@ -540,9 +540,9 @@ priv fn turns_submission(request_id: str, text: str, project_ids: Vec<str>) -> S
     }
 }
 
-priv fn turns_selection(agent_id: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn turns_selection(agent_id: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent_id.clone(),
             model: .None,
         },
@@ -551,9 +551,9 @@ priv fn turns_selection(agent_id: str) -> host_blood.agents.Selection {
 }
 
 /// The effective configuration the scripted adapter answers with.
-priv fn turns_effective() -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn turns_effective() -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: TURNS_AGENT.clone(),
             model: .Some("resolved-model"),
         },
@@ -587,7 +587,7 @@ priv fn turns_begin_error(outcome: Result<Started, RunError>, expected: RunError
     }
 }
 
-priv fn turns_submit(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, registry: std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>>, configured: Option<host_blood.agents.Selection>, input: Submission) -> Result<Acceptance, SubmitError> {
+priv fn turns_submit(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, registry: std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>>, configured: Option<host_blood.contracts.Selection>, input: Submission) -> Result<Acceptance, SubmitError> {
     provide {
         Store.TurnsMemory(store),
         host_blood.projects.Store.TurnsRegistry(registry),
@@ -831,8 +831,8 @@ test "submit rejects malformed requests before any availability lookup" {
         request_id: TURNS_REQ_1.clone(),
         text: "text",
         project_ids: [],
-        agent_selection: .Some(host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration { agent_id: TURNS_AGENT.clone(), model: .None },
+        agent_selection: .Some(host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration { agent_id: TURNS_AGENT.clone(), model: .None },
             profile_id: .Some("not-a-profile"),
         }),
     }
@@ -922,7 +922,7 @@ priv layer Store.TurnsReplayRace: Store {
         .None
     }
 
-    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, _ts_ms: u64) -> Acceptance fails { StoreError } {
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, _ts_ms: u64) -> Acceptance fails { StoreError } {
         .Existing(Turn {
             submission: submission.clone(),
             assistant_text: "",

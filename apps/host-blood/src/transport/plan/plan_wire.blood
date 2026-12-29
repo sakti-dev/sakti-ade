@@ -19,7 +19,7 @@ priv struct PlanWireTurn {
     @std.Json(omit_empty)
     pub error_project_id: Option<str> = .None,
     @std.Json(omit_empty)
-    pub agent_selection: Option<host_blood.agents.Selection> = .None,
+    pub agent_selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(std.Json)
@@ -112,7 +112,7 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
     let input = std.json.decode<PlanSubmissionRequest>(text) ?? return iroh_error(400, "invalid_request")
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-    let default: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
+    let default: Option<host_blood.contracts.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
         host_blood.captain.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
         host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
@@ -217,7 +217,7 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
     provide { host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd) } {
         let started = host_blood.captain.begin_with_context(request_id, context.clone(), .None) ?? return -1
         let .Running(run) = started else { return 1 }
-        let prepared_selection: Option<host_blood.agents.Configuration> = match run.prepared_input.clone() {
+        let prepared_selection: Option<host_blood.contracts.Configuration> = match run.prepared_input.clone() {
             .Some(input) => .Some(input.selection.clone()),
             .None => .None,
         }
@@ -242,8 +242,8 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
         if tracing {
             host_blood.conversations.record_raw_prompt(path, request_id.clone(), "captain_plan", "{\"text\":${std.json.encode(context.clone())}}")
         }
-        let selection = host_blood.agents.Selection {
-            configuration: prepared_selection ?? host_blood.agents.Configuration { agent_id: "vibe" },
+        let selection = host_blood.contracts.Selection {
+            configuration: prepared_selection ?? host_blood.contracts.Configuration { agent_id: "vibe" },
         }
         let adapter_run_id = run.adapter_run_id.clone()
         let spec = host_blood.agents.runtime.AgentSpec {

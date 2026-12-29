@@ -9,7 +9,7 @@ pub enum WorktreeError {
 /// Check the claim's own identity before deriving a Code Mode grant. This is
 /// the fast claim-consistency check; [[WorkerAccess]] additionally rechecks the
 /// durable Slice row on every mount, before any workspace I/O.
-pub fn worker_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.toolkits.codemode.RunScope fails { WorktreeError } {
+pub fn worker_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.contracts.RunScope fails { WorktreeError } {
     if claim.attempt_id.is_empty()
         || claim.slice.state != .Running
         || claim.slice.attempt_id != .Some(claim.attempt_id.clone())
@@ -17,7 +17,7 @@ pub fn worker_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.
         || claim.slice.project_id != claim.build.deliverable.project_id {
         fail .StaleAttempt
     }
-    host_blood.toolkits.codemode.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: claim.build.mission_id.clone(),
         attempt_id: claim.attempt_id.clone(),
     }

@@ -432,7 +432,7 @@ priv fn cdx_sess_await_reply(
     }
 }
 
-priv fn cdx_sess_option_level(selection: host_blood.agents.Selection) -> Option<str> {
+priv fn cdx_sess_option_level(selection: host_blood.contracts.Selection) -> Option<str> {
     for key in selection.configuration.options.keys_view() {
         if codex_option_key_valid(key.clone()) {
             let .Some(value) = selection.configuration.options.get_view(key) else { return .None }
@@ -458,7 +458,7 @@ priv fn cdx_sess_thread_start_frame(
 
 priv fn cdx_sess_turn_start_frame(
     thread_id: str,
-    history: Vec<host_blood.agents.Exchange>,
+    history: Vec<host_blood.contracts.Exchange>,
     text: str,
 ) -> str {
     let items = "["
@@ -877,8 +877,8 @@ pub fn codex_option_key_valid(key: str) -> bool {
 
 /// Validate a Codex agent selection without launching a subprocess.
 pub fn codex_adapter_resolve(
-    selection: host_blood.agents.Selection,
-) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    selection: host_blood.contracts.Selection,
+) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
     host_blood.agents.validate_provider_selection(
         host_blood.agents.provider_spec(.Codex),
         selection,
@@ -1835,7 +1835,7 @@ pub layer Codex(
     let state: std.sync.Mutex<CodexAdapterState> = std.sync.Mutex.new(codex_adapter_new())
     defer codex_adapter_release(move state)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         codex_adapter_resolve(selection)?
     }
 
@@ -1891,7 +1891,7 @@ pub layer Codex.WithProgram(
     let state: std.sync.Mutex<CodexAdapterState> = std.sync.Mutex.new(codex_adapter_new())
     defer codex_adapter_release(move state)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         codex_adapter_resolve(selection)?
     }
 

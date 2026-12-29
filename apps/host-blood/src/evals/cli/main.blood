@@ -1,6 +1,6 @@
 namespace host_blood.evals.cli
 
-priv fn parse_provider(raw: str) -> Option<host_blood.agents.ProviderKind> {
+priv fn parse_provider(raw: str) -> Option<host_blood.contracts.ProviderKind> {
     host_blood.agents.provider_spec_by_id(raw).map { move s => s.kind }
 }
 

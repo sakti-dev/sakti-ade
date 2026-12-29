@@ -343,7 +343,7 @@ priv fn wc_graph_reply_message(tx: sql.Tx, attempt: str, generation: u64) -> Opt
 /// replay after settlement and are still scoped to their original attempt.
 pub fn send_graph_chat(
     path: str, mission: str, slice: str, attempt: str, request_id: str, text: str,
-    selection: Option<host_blood.agents.Selection>,
+    selection: Option<host_blood.contracts.Selection>,
 ) -> Option<ChatSendResult> needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
     if !wc_canonical(mission) || !host_blood.missions.workers.attempt_details.valid_slice_id(slice)
         || !wc_canonical(attempt) || !wc_canonical(request_id) || !wc_valid_text(text) { fail .Invalid }
@@ -671,7 +671,7 @@ pub fn retire_graph_chat(path: str, owner: GraphChatOwner, code: str) -> () need
 /// the provider until a new chat message or Finish wakes the same attempt.
 pub fn park_graph_chat(
     path: str, owner: GraphChatOwner,
-    original: host_blood.agents.Exchange, recent: Vec<host_blood.agents.Exchange>,
+    original: host_blood.contracts.Exchange, recent: Vec<host_blood.contracts.Exchange>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
     let saved_recent: Vec<GraphChatExchange> = []
     for item in recent.view_of() {

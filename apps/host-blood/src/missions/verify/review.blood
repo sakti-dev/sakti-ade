@@ -132,7 +132,7 @@ pub layer Reviewer.Tools(data_root: str, helper: str, db_path: str): Reviewer ne
         let .Some(pin) = single_review_pin(input, target_branch) else {
             return ReviewOutcome { verdict: .Blocked { code: "candidate_unavailable" } }
         }
-        let scope = host_blood.toolkits.codemode.RunScope {
+        let scope = host_blood.contracts.RunScope {
             mission_id: input.build.mission_id.clone(),
             attempt_id: input.build.build_id.clone(),
         }
@@ -333,7 +333,7 @@ priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, 
 /// terminal path match the tool-free turn.
 priv fn review_turn_tools(
     input: Input,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     code_db_available: bool,
     state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ) -> Verdict needs {
@@ -345,7 +345,7 @@ priv fn review_turn_tools(
     let project_ids: Vec<str> = [input.build.deliverable.project_id.clone()]
     let binding = host_blood.toolkits.codemode.ToolkitBinding {
         scope: scope.clone(),
-        role: host_blood.toolkits.codemode.ToolkitRole.Verify,
+        role: host_blood.contracts.ToolkitRole.Verify,
         project_ids: project_ids,
         generation: .None,
         allow_script_control: false,

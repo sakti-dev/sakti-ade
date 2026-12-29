@@ -44,7 +44,7 @@ priv fn captain_background_live(
 priv layer CaptainBackgroundCancellation(
     path: str, parent: host_blood.toolkits.subagents.Parent, child: str, attempt: str,
 ): host_blood.toolkits.codemode.Cancellation needs { host_blood.captain.Store, std.sys.Fs, std.sys.Clock } {
-    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(scope: host_blood.contracts.RunScope) -> bool {
         scope.mission_id != child || scope.attempt_id != attempt
             || !captain_background_live(path, parent, child, attempt)
     }

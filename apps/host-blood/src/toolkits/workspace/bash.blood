@@ -127,7 +127,7 @@ pub struct Request {
 /// (`dev` little-endian u64, `ino` little-endian u64, then birth seconds u64 and nanoseconds u32
 /// when the filesystem reports a birth time). They can be passed directly to `BashOutputOwner`.
 pub struct Authorization {
-    pub scope: host_blood.toolkits.codemode.RunScope,
+    pub scope: host_blood.contracts.RunScope,
     pub project_id: str,
     pub worktree_root: str,
     pub command: str,
@@ -176,7 +176,7 @@ pub service Bash {
 /// The Host calls this before its permission decision and passes the returned `Authorization` to
 /// [[Bash.launch]] only after the action is admitted. Both directory identities and the root/cwd
 /// pin are established here so a later path swap fails closed at launch.
-pub fn authorize(scope: host_blood.toolkits.codemode.RunScope, project_id: str, mount: Mount, request: Request, read_only: bool) -> Authorization needs { std.sys.Fs, std.os.Libc } fails { BashError } {
+pub fn authorize(scope: host_blood.contracts.RunScope, project_id: str, mount: Mount, request: Request, read_only: bool) -> Authorization needs { std.sys.Fs, std.os.Libc } fails { BashError } {
     let timeout_ms = lab_validate_command(request.command, request.timeout_ms)?
     let root = mount_root(mount) catch { error => fail lab_error(error) }
     if !read_only && !mount.can_write {

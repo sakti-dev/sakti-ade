@@ -55,7 +55,7 @@ pub struct PiSessionRequest {
     pub cwd: str,
     pub executable: str,
     pub role: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub instructions: str,
     pub completed_history_json: str = "[]",
     pub turn_context: Option<str> = .None,
@@ -394,7 +394,7 @@ priv fn ps_map_wire_error(code: PiRpcErrorCode) -> PiSessionError {
     }
 }
 
-priv fn ps_extract_option_level(selection: host_blood.agents.Selection) -> Option<str> fails { PiSessionError } {
+priv fn ps_extract_option_level(selection: host_blood.contracts.Selection) -> Option<str> fails { PiSessionError } {
     let spec = host_blood.agents.provider_spec(.Pi)
     let level: Option<str> = .None
     for key in selection.configuration.options.keys_view() {
@@ -677,7 +677,7 @@ priv fn ps_spawn_pi(
 
 priv fn ps_configure(
     mut conn: PiRpcConn,
-    selection: host_blood.agents.Selection,
+    selection: host_blood.contracts.Selection,
     deadline: u64,
 ) -> (str, str, str, str) needs { std.sys.Process, std.sys.Clock } fails { PiSessionError } {
     conn.retry = ps_flag(mut conn, "set_auto_retry", [("enabled", "true")], deadline)?

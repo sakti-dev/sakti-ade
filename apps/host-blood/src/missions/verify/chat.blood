@@ -192,7 +192,7 @@ priv fn vc_canonical(value: str) -> bool {
 }
 
 priv fn vc_valid_selection(raw: str) -> bool {
-    let selection = match try std.json.decode<host_blood.agents.Selection>(raw) {
+    let selection = match try std.json.decode<host_blood.contracts.Selection>(raw) {
         .Ok(value) => value,
         .Err(_) => return false,
     }
@@ -400,8 +400,8 @@ priv fn vc_follow_up_authorized(
     {
         return false
     }
-    let current = std.json.decode<host_blood.agents.Selection>(selection) ?? return false
-    let frozen = std.json.decode<host_blood.agents.Selection>(row.selection_json ?? return false) ?? return false
+    let current = std.json.decode<host_blood.contracts.Selection>(selection) ?? return false
+    let frozen = std.json.decode<host_blood.contracts.Selection>(row.selection_json ?? return false) ?? return false
     if current != frozen { return false }
     let .Some(prior) = parse_review_verdict_receipt(row.prior_json.clone()) else { return false }
     let members = tx.query_as<ProjectIdRow>(

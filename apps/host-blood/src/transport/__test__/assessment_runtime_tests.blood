@@ -147,11 +147,11 @@ done
 "#
 
 priv layer ArtNeverCancel: host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool { false }
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool { false }
 }
 
 priv layer ArtFileCancel(marker: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         match try std.sys.Fs.exists(marker.clone()) {
             .Ok(value) => value,
             .Err(_) => true,
@@ -738,7 +738,7 @@ priv fn art_repair_git(
 priv layer ArtVerifyAdapter(result: str): host_blood.agents.Adapter {
     let sent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
     fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {

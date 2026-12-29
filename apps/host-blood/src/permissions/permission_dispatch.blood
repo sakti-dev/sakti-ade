@@ -18,16 +18,16 @@ pub enum HostPermission {
 /// path. Tests provide a fake gate that records and answers decisions without
 /// touching a real database or provider.
 pub service PermissionGate {
-    fn live(run: PermissionRun) -> bool fails { host_blood.missions.delivery.Error }
+    fn live(run: host_blood.contracts.PermissionRun) -> bool fails { host_blood.missions.delivery.Error }
 
     fn open_permission(
-        run: PermissionRun,
+        run: host_blood.contracts.PermissionRun,
         permission_id: str,
         action: PermissionAction,
     ) -> PermissionView fails { host_blood.missions.delivery.Error }
 
     fn consume_permission(
-        run: PermissionRun,
+        run: host_blood.contracts.PermissionRun,
         permission_id: str,
         action: PermissionAction,
     ) -> PermissionStatus fails { host_blood.missions.delivery.Error }
@@ -95,9 +95,9 @@ priv fn scan_request_valid(
 /// proceeds only when the ledger grants it. The Psychoscript helper is never
 /// held open waiting for a human decision.
 pub fn invoke_guarded(
-    run: PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     permission: HostPermission,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.ToolDispatcher,
@@ -161,7 +161,7 @@ pub fn invoke_guarded(
 }
 
 priv fn open_pending(
-    run: PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
 ) -> host_blood.toolkits.codemode.ToolReply needs { PermissionGate } {
@@ -198,8 +198,8 @@ priv fn open_pending(
 /// Exposed so the continuation dispatcher derives its Host-selected permission
 /// ID from the same canonical action without accepting one from the script.
 pub fn validate_guarded_call(
-    run: PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> Result<ValidatedCall, str> needs { host_blood.toolkits.workspace.ProjectNames } {
     if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {
@@ -536,8 +536,8 @@ priv fn validated_workspace_call(
 
 /// Recheck the existing Worker workspace scope before a decision or effect.
 pub fn check_guarded_scope(
-    run: PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     write: bool,
 ) -> Result<(), str> needs { host_blood.toolkits.workspace.Access } {
     let mount = host_blood.toolkits.workspace.Access.mount(scope, run.project_id.clone()) catch {

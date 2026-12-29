@@ -17,7 +17,7 @@ priv struct WorkerChatMessageBody {
     pub attempt_id: str,
     pub request_id: str,
     pub text: str,
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
 }
 
 @derive(std.Json)

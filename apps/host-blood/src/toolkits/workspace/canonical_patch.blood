@@ -1850,7 +1850,7 @@ priv fn cp_read_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn cp_read_target(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     raw: str,
 ) -> str needs { Access, std.sys.Fs } fails { Error } {
@@ -1860,7 +1860,7 @@ priv fn cp_read_target(
 }
 
 priv fn cp_read_entry(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     raw: str,
 ) -> str needs { Access, std.sys.Fs } fails { Error } {
@@ -1870,7 +1870,7 @@ priv fn cp_read_entry(
 }
 
 priv fn cp_read_entry_optional(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     raw: str,
 ) -> Option<str> needs { Access, std.sys.Fs } {
@@ -1881,7 +1881,7 @@ priv fn cp_read_entry_optional(
 }
 
 priv fn cp_delete_entry(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     raw: str,
 ) -> () needs { Access, std.sys.Fs } fails { Error } {
@@ -1918,7 +1918,7 @@ priv fn cp_delete_entry(
 /// sources resolve as directory entries, and a later bad path refuses the
 /// whole request before an earlier hunk can mutate anything.
 priv fn cp_preflight(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     hunks: Vec<CpHunk>,
 ) -> Vec<str> needs { Access, std.sys.Fs } fails { Error } {
@@ -1962,7 +1962,7 @@ priv fn cp_tool_error(code: str, message: str) -> host_blood.toolkits.codemode.T
 }
 
 priv fn cp_apply_patch(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     patch: str,
     mut snapshots: HashlineSnapshotStore,
@@ -2063,7 +2063,7 @@ priv fn cp_apply_patch(
 /// Legacy callers get [[ProjectNames.Omitted]]; Host dispatch that admits
 /// named selectors calls [[workspace_canonical_patch_with_project_names]].
 pub fn workspace_canonical_patch(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
@@ -2075,7 +2075,7 @@ pub fn workspace_canonical_patch(
 
 /// Canonical `apply_patch` adapter with Host Project registration wired for selectors.
 pub fn workspace_canonical_patch_with_project_names(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,

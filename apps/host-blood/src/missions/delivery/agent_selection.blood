@@ -1,8 +1,8 @@
 namespace host_blood.missions.delivery
 
 pub struct BuildSelections {
-    pub worker: host_blood.agents.Selection,
-    pub verify: host_blood.agents.Selection,
+    pub worker: host_blood.contracts.Selection,
+    pub verify: host_blood.contracts.Selection,
 }
 
 pub struct InheritedWorkerPlan {
@@ -26,10 +26,10 @@ priv struct AgentBuildSelectionRow {
     pub verify_selection: str,
 }
 
-pub fn inherited_selection(config: host_blood.agents.Configuration) -> host_blood.agents.Selection {
+pub fn inherited_selection(config: host_blood.contracts.Configuration) -> host_blood.contracts.Selection {
     let configuration = config.clone()
     if configuration.agent_id == "mistral-vibe" { configuration.agent_id = "vibe" }
-    host_blood.agents.Selection { configuration }
+    host_blood.contracts.Selection { configuration }
 }
 
 /// The scheduler stores its dependency projection separately from the
@@ -111,8 +111,8 @@ pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std
                 }
             }
             let row = rows[0].clone()
-            let worker = std.json.decode<host_blood.agents.Selection>(row.worker_selection.clone()) ?? fail Error.StoreUnavailable
-            let verify = std.json.decode<host_blood.agents.Selection>(row.verify_selection.clone()) ?? fail Error.StoreUnavailable
+            let worker = std.json.decode<host_blood.contracts.Selection>(row.worker_selection.clone()) ?? fail Error.StoreUnavailable
+            let verify = std.json.decode<host_blood.contracts.Selection>(row.verify_selection.clone()) ?? fail Error.StoreUnavailable
             BuildSelections { worker, verify }
         }
     } catch {

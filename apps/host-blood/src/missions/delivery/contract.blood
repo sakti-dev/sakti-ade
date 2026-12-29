@@ -109,7 +109,7 @@ pub struct VerifyInput {
     pub graph: Graph,
     pub specification: str,
     pub projects: Vec<ProjectPin>,
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
     pub workflow_context: str = "",
     pub db_path: Option<str> = .None,
     pub review_id: Option<str> = .None,

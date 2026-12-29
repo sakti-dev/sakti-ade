@@ -177,7 +177,7 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
         if before is .Err(code) { return mv_blocked(code) }
         if helper.is_empty() { return mv_blocked("verification_unavailable") }
         let outcome = {
-            let scope = host_blood.toolkits.codemode.RunScope {
+            let scope = host_blood.contracts.RunScope {
                 mission_id: input.graph.mission_id.clone(),
                 attempt_id: input.graph.build_id.clone(),
             }
@@ -667,7 +667,7 @@ priv fn mv_review_tools_note(code_db_available: bool) -> str {
 priv fn mv_review_turn_tools(
     input: host_blood.missions.delivery.VerifyInput,
     diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     code_db_available: bool,
 ) -> Option<str> needs {
     host_blood.agents.Adapter,
@@ -681,7 +681,7 @@ priv fn mv_review_turn_tools(
     }
     let binding = host_blood.toolkits.codemode.ToolkitBinding {
         scope: scope.clone(),
-        role: host_blood.toolkits.codemode.ToolkitRole.Verify,
+        role: host_blood.contracts.ToolkitRole.Verify,
         project_ids: project_ids,
         generation: .None,
         allow_script_control: false,

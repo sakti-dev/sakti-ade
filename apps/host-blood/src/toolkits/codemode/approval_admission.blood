@@ -14,7 +14,7 @@ namespace host_blood.toolkits.codemode
 pub service ApprovalAuthority {
     /// Current Host generation for the scope, or `.None` when it is no longer
     /// live. A retired or unknown scope must never admit an action.
-    fn generation(scope: RunScope) -> Option<u64> fails { ApprovalError }
+    fn generation(scope: host_blood.contracts.RunScope) -> Option<u64> fails { ApprovalError }
 
     /// The permission mode currently persisted by the existing Host authority
     /// for this lease's Mission and scope. `.None` means no mode was persisted
@@ -27,7 +27,7 @@ pub service ApprovalAuthority {
 }
 
 priv layer ReceiptOnlyApprovalAuthority: ApprovalAuthority {
-    fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } { .None }
+    fn generation(_scope: host_blood.contracts.RunScope) -> Option<u64> fails { ApprovalError } { .None }
     fn persisted_mode(_lease: ApprovalLease) -> Option<str> fails { ApprovalError } { .None }
     fn persist_mode(_tx: sql.Tx, _lease: ApprovalLease, _mode: str) -> bool fails { ApprovalError } { false }
 }
@@ -40,7 +40,7 @@ priv layer ReceiptOnlyApprovalAuthority: ApprovalAuthority {
 pub service ApprovalDecisionWait {
     /// Returns true when a decision is visible. Timeout, cancellation and
     /// a stale generation end the wait without granting admission.
-    fn await_decision(approval_id: str, scope: RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError }
+    fn await_decision(approval_id: str, scope: host_blood.contracts.RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError }
 }
 
 /// Default polling wait over the shared durable receipt. The parent may use
@@ -48,7 +48,7 @@ pub service ApprovalDecisionWait {
 pub layer ApprovalDecisionWait.Sqlite(path: str, poll_ms: u64): ApprovalDecisionWait needs {
     std.sys.Fs, std.sys.Clock, Cancellation, ApprovalAuthority,
 } {
-    fn await_decision(approval_id: str, scope: RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError } {
+    fn await_decision(approval_id: str, scope: host_blood.contracts.RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError } {
         let start = std.sys.Clock.now()
         let step = if poll_ms == 0u64 { 10u64 } else { std.num.min(poll_ms, 100u64) }
         loop {
@@ -68,7 +68,7 @@ pub layer ApprovalDecisionWait.Sqlite(path: str, poll_ms: u64): ApprovalDecision
 }
 
 priv fn admission_interrupted(
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     generation: u64,
 ) -> bool needs { Cancellation, ApprovalAuthority } fails { ApprovalError } {
     if Cancellation.requested(scope.clone()) {

@@ -56,7 +56,7 @@ pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
     fn selection_available(
         _path: str, selection_json: str,
     ) -> bool fails { WorkspaceRecoveryError } {
-        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let selection = std.json.decode<host_blood.contracts.Selection>(selection_json) ?? fail .Store
         let resolved = try {
             host_blood.agents.Selections.resolve(.Specify, .Some(selection.clone()), .None)?
         } catch {
@@ -101,7 +101,7 @@ pub layer LeaderRecoveryAuthority.LocalAt(root: str): LeaderRecoveryAuthority ne
     fn selection_available(
         _path: str, selection_json: str,
     ) -> bool fails { WorkspaceRecoveryError } {
-        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let selection = std.json.decode<host_blood.contracts.Selection>(selection_json) ?? fail .Store
         let resolved = try {
             host_blood.agents.Selections.resolve(.Specify, .Some(selection.clone()), .None)?
         } catch {
@@ -199,7 +199,7 @@ priv struct LeaderPosition {
 @derive(std.Json, Eq)
 priv struct LeaderSeal {
     pub mission: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub stamp: LeaderStamp,
     pub source: str,
     pub mounts: Vec<LeaderMount>,
@@ -466,7 +466,7 @@ priv fn leader_evidence(
     let seal_json = wr_sql_text_cell(rows, 0u64, 0u64)?
     let seal = std.json.decode<LeaderSeal>(seal_json.clone()) ?? fail .Store
     let selection_json = wr_sql_text_cell(rows, 0u64, 1u64)?
-    let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+    let selection = std.json.decode<host_blood.contracts.Selection>(selection_json) ?? fail .Store
     let witness_json = wr_sql_optional_text_cell(rows, 0u64, 2u64)?
     let witness: Option<LeaderPiWitness> = match witness_json.clone() {
         .Some(raw) => .Some(std.json.decode<LeaderPiWitness>(raw) ?? fail .Store),
@@ -518,7 +518,7 @@ priv fn leader_candidate(
     if last != id || cancel_value != 0i64 || (state != "interrupted" && state != "failed") {
         return .Stale
     }
-    let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+    let selection = std.json.decode<host_blood.contracts.Selection>(selection_json) ?? fail .Store
     let agent = selection.configuration.agent_id
     if agent != "pi" && agent != "codex" {
         return .Blocked(LEADER_RUNTIME.clone())

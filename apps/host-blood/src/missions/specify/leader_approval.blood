@@ -518,7 +518,7 @@ priv fn la_slice_target_project(
 /// staging, approving, switching mode or executing a Build Leader write.
 pub fn leader_approval_grant(
     db_path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
 ) -> Result<LeaderApprovalBinding, LeaderApprovalError> needs {
     host_blood.projects.Store,
@@ -760,7 +760,7 @@ pub fn leader_approval_tool_needs_approval(
 /// pin, Verify/Merge fence, completed Mission or changed mode is refused.
 pub fn leader_approval_verify_grant(
     db_path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     granted: LeaderApprovalBinding,
 ) -> Result<LeaderApprovalBinding, LeaderApprovalError> needs {
@@ -812,7 +812,7 @@ priv fn la_hash_u64(material: str) -> u64 {
 /// pin replacement, Verify/Merge fence or completion changes or removes it.
 pub fn leader_approval_generation(
     db_path: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
 ) -> Result<Option<u64>, LeaderApprovalError> needs {
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
@@ -894,7 +894,7 @@ pub fn leader_approval_persisted_mode(
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     let .Some(bound) = la_lease_binding(lease) else { return .Ok(.None) }
-    let scope = host_blood.toolkits.codemode.RunScope {
+    let scope = host_blood.contracts.RunScope {
         mission_id: bound.mission_id.clone(),
         attempt_id: bound.turn_id.clone(),
     }
@@ -998,7 +998,7 @@ pub layer LeaderApprovalAuthority(
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, sql.Db,
 } {
     fn generation(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
     ) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
         match leader_approval_generation(path.clone(), scope) {
             .Ok(value) => value,

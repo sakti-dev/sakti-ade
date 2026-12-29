@@ -86,7 +86,7 @@ pub struct MergeAuthority {
     pub input: MergeReviewInput,
     pub verdict: MergeReviewVerdict,
     pub members: Vec<MergeMember>,
-    pub leader: host_blood.agents.Selection,
+    pub leader: host_blood.contracts.Selection,
 }
 
 @derive(std.Json, Eq)
@@ -101,7 +101,7 @@ pub struct MergeRepairRequest {
     pub input: MergeReviewInput,
     pub project_id: str,
     pub evidence: MergeConflict,
-    pub leader: host_blood.agents.Selection,
+    pub leader: host_blood.contracts.Selection,
 }
 
 @derive(std.Json)
@@ -150,7 +150,7 @@ pub struct MergeAssessmentInput {
 @derive(Eq)
 pub struct MergeAssessmentAssignment {
     pub mission: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub selection_json: str,
     pub authority: str,
     pub approved_inputs: str,
@@ -423,7 +423,7 @@ pub layer MergeAssessmentSubmissionOwner: host_blood.toolkits.codemode.Assessmen
         }
         let .Some(assignment) = assignment else { return false }
         if assignment.mission != binding.mission_id { return false }
-        let selection = match try std.json.decode<host_blood.agents.Selection>(binding.selection_json.clone()) {
+        let selection = match try std.json.decode<host_blood.contracts.Selection>(binding.selection_json.clone()) {
             .Ok(value) => value,
             .Err(_) => return false,
         }
@@ -811,7 +811,7 @@ pub fn ma_graph_merge_authority(
             directory: "",
         })
     }
-    let leader = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) ?? fail .Unavailable
+    let leader = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone()) ?? fail .Unavailable
     let input = MergeReviewInput {
         build: MergeAssessmentBuildKey {
             mission_id: mission.clone(),
@@ -915,7 +915,7 @@ pub fn merge_assessment_authority(
         seen_common.push(member.location.common.clone())
         members.push(member)
     }
-    let leader = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone()) ?? fail .Unavailable
+    let leader = std.json.decode<host_blood.contracts.Selection>(row.selection_json.clone()) ?? fail .Unavailable
     .Some(MergeAuthorityCurrent {
         authority: MergeAuthority { input: input, verdict: .Passed { summary: summary }, members: members, leader: leader },
         version: version,

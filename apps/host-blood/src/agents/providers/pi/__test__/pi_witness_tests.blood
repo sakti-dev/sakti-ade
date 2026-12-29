@@ -51,8 +51,8 @@ priv fn pw_witness(
 }
 
 priv fn pw_selection(agent_id: str, model: Option<str>) -> str {
-    std.json.encode(host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+    std.json.encode(host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent_id.clone(),
             model: model.clone(),
             options: Map.new(),

@@ -471,7 +471,7 @@ priv enum SetupPull {
 priv struct SetupScript {
     pub actions: Vec<SetupAction>,
     pub at: u64,
-    pub effective: Option<host_blood.agents.Selection>,
+    pub effective: Option<host_blood.contracts.Selection>,
     pub resolve_fails: bool,
     pub start_fails: bool,
     pub resolve_calls: u64,
@@ -480,7 +480,7 @@ priv struct SetupScript {
     pub closed: Vec<str>,
 }
 
-priv fn setup_script(actions: Vec<SetupAction>, effective: Option<host_blood.agents.Selection>) -> SetupScript {
+priv fn setup_script(actions: Vec<SetupAction>, effective: Option<host_blood.contracts.Selection>) -> SetupScript {
     SetupScript {
         actions: actions.clone(),
         at: 0,
@@ -505,7 +505,7 @@ priv fn setup_adapter_scripted(actions: Vec<SetupAction>) -> std.sync.Shared<std
 }
 
 /// An adapter whose `resolve` answers a pinned effective configuration.
-priv fn setup_adapter_effective(effective: host_blood.agents.Selection) -> std.sync.Shared<std.sync.Mutex<SetupScript>> {
+priv fn setup_adapter_effective(effective: host_blood.contracts.Selection) -> std.sync.Shared<std.sync.Mutex<SetupScript>> {
     std.sync.Shared.new_mutex(setup_script([], .Some(effective.clone())))
 }
 
@@ -554,7 +554,7 @@ priv fn setup_script_start_fails(cell: std.sync.Shared<std.sync.Mutex<SetupScrip
     std.sync.Shared.with_mutex(cell) { mut state => state.start_fails = fails }
 }
 
-priv fn setup_resolve(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+priv fn setup_resolve(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
     let (fails, effective) = std.sync.Shared.with_mutex(cell) { mut state =>
         state.resolve_calls += 1
         (state.resolve_fails, state.effective.clone())
@@ -611,7 +611,7 @@ priv fn setup_next(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, run_id: s
 }
 
 priv layer host_blood.agents.Adapter.SetupScripted(cell: view std.sync.Shared<std.sync.Mutex<SetupScript>>): host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         setup_resolve(cell, selection)?
     }
 
@@ -673,9 +673,9 @@ priv layer Review.SetupFake(cell: view std.sync.Shared<std.sync.Mutex<SetupRevie
 // Fixtures
 // ---------------------------------------------------------------------------------------------
 
-priv fn setup_selection(agent_id: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn setup_selection(agent_id: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent_id.clone(),
             model: .None,
         },
@@ -684,9 +684,9 @@ priv fn setup_selection(agent_id: str) -> host_blood.agents.Selection {
 }
 
 /// The effective configuration a pinned adapter answers with.
-priv fn setup_effective(agent_id: str, model: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn setup_effective(agent_id: str, model: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent_id.clone(),
             model: .Some(model.clone()),
         },
@@ -823,7 +823,7 @@ priv fn setup_prepare_in(
     state: std.sync.Shared<std.sync.Mutex<SetupState>>,
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
     registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
-    configured: Option<host_blood.agents.Selection>,
+    configured: Option<host_blood.contracts.Selection>,
     mode: Option<host_blood.contracts.PermissionMode>,
 ) -> Result<Session, Error> {
     provide {
@@ -844,7 +844,7 @@ priv fn setup_prepare_other_in(
     state: std.sync.Shared<std.sync.Mutex<SetupState>>,
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
     registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
-    configured: Option<host_blood.agents.Selection>,
+    configured: Option<host_blood.contracts.Selection>,
 ) -> Result<Session, Error> {
     provide {
         Store.SetupMemory(state),
@@ -863,7 +863,7 @@ priv fn setup_start_in(
     state: std.sync.Shared<std.sync.Mutex<SetupState>>,
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
     registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
-    configured: Option<host_blood.agents.Selection>,
+    configured: Option<host_blood.contracts.Selection>,
     request: StartRequest,
 ) -> Result<Turn, Error> {
     provide {
@@ -882,7 +882,7 @@ priv fn setup_start(
     state: std.sync.Shared<std.sync.Mutex<SetupState>>,
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
     registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
-    configured: Option<host_blood.agents.Selection>,
+    configured: Option<host_blood.contracts.Selection>,
     attempt_id: str,
 ) -> Result<Turn, Error> {
     let saved = setup_find_project(setup_data(state), SETUP_PROJECT.clone())
@@ -905,7 +905,7 @@ priv fn setup_start_raw(
     state: std.sync.Shared<std.sync.Mutex<SetupState>>,
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
     registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
-    configured: Option<host_blood.agents.Selection>,
+    configured: Option<host_blood.contracts.Selection>,
     mission_id: Option<str>,
     attempt_id: str,
     token: Option<str>,
@@ -924,7 +924,7 @@ priv fn setup_start_raw(
 priv fn setup_message_in(
     state: std.sync.Shared<std.sync.Mutex<SetupState>>,
     adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
-    selection: Option<host_blood.agents.Selection>,
+    selection: Option<host_blood.contracts.Selection>,
     text: str,
     attempt_id: str,
 ) -> Result<Turn, Error> {

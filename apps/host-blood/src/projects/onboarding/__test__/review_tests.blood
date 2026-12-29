@@ -293,7 +293,7 @@ test "Onboarding requires a completed turn and explicit confirmation for a dirty
             let worktree = Worktree.provision(STORAGE_MISSION, checkout)?
             let _ = MissionStore.attach_draft(worktree)?
             let _ = Store.accept(STORAGE_MISSION, storage_turn(STORAGE_ATTEMPT_1, .Start))?
-            let scope = host_blood.toolkits.codemode.RunScope {
+            let scope = host_blood.contracts.RunScope {
                 mission_id: STORAGE_MISSION, attempt_id: STORAGE_ATTEMPT_1,
             }
             review_write(repo, "README.md", "existing changes\n")?

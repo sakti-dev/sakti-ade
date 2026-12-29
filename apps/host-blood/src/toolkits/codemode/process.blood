@@ -85,7 +85,7 @@ priv fn execute_inner(
 }
 
 priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError } {
-    if frame.len() + 1u64 > MAX_FRAME_BYTES { fail .InvalidFrame }
+    if frame.len() + 1u64 > host_blood.contracts.MAX_FRAME_BYTES { fail .InvalidFrame }
     let line = "$frame\n"
     std.sys.IoChild.write_all(mut child, std.bytes.of_str(line)) ?? fail RuntimeError.Unavailable
 }
@@ -144,7 +144,7 @@ priv fn exchange(
             _ => fail RuntimeError.Unavailable,
         }
         if read == 0 { fail .Unavailable }
-        if pending.len() > MAX_FRAME_BYTES { fail .InvalidFrame }
+        if pending.len() > host_blood.contracts.MAX_FRAME_BYTES { fail .InvalidFrame }
         let bytes = pending.view_of()
         if bytes[bytes.len() - 1] != 10u8 { continue }
         let text = std.text.from_utf8_slice(bytes) ?? fail RuntimeError.InvalidFrame
@@ -195,7 +195,7 @@ priv fn exchange(
     }
 }
 
-priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocumentRole, call: ToolCall) -> ToolReply needs {
+priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, role: SubagentDocumentRole, call: ToolCall) -> ToolReply needs {
     ToolDispatcher, std.sys.Clock, host_blood.agents.runtime.CodeModeObserver,
 } {
     let invalid = ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }

@@ -152,7 +152,7 @@ test "saved Bash output survives reopening and refuses a different Worktree iden
 }
 
 priv layer SavedBashFixture(root: str): host_blood.toolkits.workspace.Access {
-    fn mount(scope: RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+    fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if scope.mission_id != "mission" || scope.attempt_id != "attempt" { fail .StaleAttempt }
         if project_id != "project" { fail .UnknownProject }
         host_blood.toolkits.workspace.Mount { project_id: project_id.clone(), worktree_root: root.clone(), can_write: true }
@@ -173,7 +173,7 @@ test "saved Bash capture keeps the full stream beyond the preview" {
             sql.exec_script(BO_TEST_SCHEMA)?
         }
         provide { BashOutputStore.Sqlite(path, state), SavedBashFixture(root.clone()), NoCancellation } {
-            let scope = RunScope { mission_id: "mission", attempt_id: "attempt" }
+            let scope = host_blood.contracts.RunScope { mission_id: "mission", attempt_id: "attempt" }
             let mount = host_blood.toolkits.workspace.Access.mount(scope, "project")?
             let auth = host_blood.toolkits.workspace.authorize(
                 scope, "project", mount,

@@ -6,7 +6,7 @@ priv layer ScriptedAdapter(
     let index: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let starts: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -41,7 +41,7 @@ priv layer TrackingAdapter(
 ): host_blood.agents.Adapter {
     let idx: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -107,8 +107,8 @@ priv fn must_build(move b: host_blood.agents.runtime.AgentBuilder) -> host_blood
                 role: .Verify,
                 request: host_blood.agents.RunRequest {
                     request_id: "",
-                    effective_selection: host_blood.agents.Selection {
-                        configuration: host_blood.agents.Configuration { agent_id: "vibe" },
+                    effective_selection: host_blood.contracts.Selection {
+                        configuration: host_blood.contracts.Configuration { agent_id: "vibe" },
                     },
                     text: "",
                     history: [],
@@ -204,7 +204,7 @@ test "role_registry matches toolkit shell rules and build_role_grant filters wit
     }
     assert host_blood.agents.runtime.role_spec_by_label("missing") is .None
 
-    let scope = host_blood.toolkits.codemode.RunScope {
+    let scope = host_blood.contracts.RunScope {
         mission_id: "m1",
         attempt_id: "a1",
     }

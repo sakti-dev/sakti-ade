@@ -8,8 +8,8 @@ priv struct WorkerMutationProject {
 /// Resolve canonical mutation selectors before Restricted Worker approval
 /// admission. The downstream tool still decodes the complete strict request.
 priv fn worker_mutation_project_error(
-    run: host_blood.permissions.PermissionRun,
-    scope: host_blood.toolkits.codemode.RunScope,
+    run: host_blood.contracts.PermissionRun,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> Option<str> needs { host_blood.toolkits.workspace.ProjectNames } {
     match call.name {
@@ -24,8 +24,8 @@ priv fn worker_mutation_project_error(
     .None
 }
 
-priv fn worker_toolkit_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn worker_toolkit_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: claim.build.mission_id.clone(),
         attempt_id: claim.attempt_id.clone(),
     }
@@ -59,7 +59,7 @@ priv layer WorkerToolkitAuthority(
 ): host_blood.toolkits.codemode.ToolkitAuthority needs {
     std.sys.Fs, std.sys.Clock,
 } {
-    fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+    fn binding(scope: host_blood.contracts.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
         host_blood.toolkits.codemode.ToolkitError,
     } {
         if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
@@ -110,7 +110,7 @@ priv layer WorkerScriptTools: host_blood.toolkits.codemode.ToolDispatcher needs 
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.scripts.ScriptWorkspace, host_blood.toolkits.scripts.ScriptDiscovery, host_blood.toolkits.scripts.ScriptRuns,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if call.name == "script.manage" {
             return host_blood.toolkits.scripts.manage_script_canonical(scope, call.args_json)
@@ -124,7 +124,7 @@ priv layer WorkerScriptWorkspace: host_blood.toolkits.scripts.ScriptWorkspace ne
     host_blood.toolkits.workspace.RegisteredWorkspace,
     host_blood.projects.CheckoutResolver,
 } {
-    fn member(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails {
+    fn member(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails {
         host_blood.toolkits.scripts.ScriptError,
     } {
         let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id) ?? fail host_blood.toolkits.scripts.ScriptError.WorktreeNotReady
@@ -150,7 +150,7 @@ priv layer WorkerGitAccess: host_blood.toolkits.workspace.GitAccess needs {
     host_blood.toolkits.workspace.Access,
     host_blood.toolkits.codemode.ToolkitAuthority,
 } {
-    fn grant(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.EvidenceGrant fails {
+    fn grant(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.EvidenceGrant fails {
         host_blood.toolkits.workspace.Error,
     } {
         let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) ?? fail .Forbidden
@@ -165,7 +165,7 @@ priv layer WorkerCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess needs {
     host_blood.toolkits.codemode.ToolkitAuthority,
 } {
     fn grant(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
         let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
@@ -206,7 +206,7 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
     let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
         std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
 
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
             return host_blood.toolkits.codemode.tool(scope, call)
         }

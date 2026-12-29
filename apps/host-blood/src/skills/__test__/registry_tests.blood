@@ -58,18 +58,18 @@ priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn r_roles_plan_worker() -> Vec<host_blood.toolkits.codemode.ToolkitRole> {
+priv fn r_roles_plan_worker() -> Vec<host_blood.contracts.ToolkitRole> {
     [
-        host_blood.toolkits.codemode.ToolkitRole.Plan,
-        host_blood.toolkits.codemode.ToolkitRole.Worker,
+        host_blood.contracts.ToolkitRole.Plan,
+        host_blood.contracts.ToolkitRole.Worker,
     ]
 }
 
-priv fn r_roles_verify() -> Vec<host_blood.toolkits.codemode.ToolkitRole> {
-    [host_blood.toolkits.codemode.ToolkitRole.Verify]
+priv fn r_roles_verify() -> Vec<host_blood.contracts.ToolkitRole> {
+    [host_blood.contracts.ToolkitRole.Verify]
 }
 
-priv fn r_publish(request_id: str, skill_id: str, expected_revision: u64, name: str, description: str, markdown: str, roles: Vec<host_blood.toolkits.codemode.ToolkitRole>, project_ids: Vec<str>) -> PublishSkill {
+priv fn r_publish(request_id: str, skill_id: str, expected_revision: u64, name: str, description: str, markdown: str, roles: Vec<host_blood.contracts.ToolkitRole>, project_ids: Vec<str>) -> PublishSkill {
     PublishSkill {
         request_id: request_id.clone(),
         skill_id: skill_id.clone(),
@@ -466,8 +466,8 @@ test "registry validates bounds, UUIDs, roles and scope shape" {
                     "",
                     "body",
                     [
-                        host_blood.toolkits.codemode.ToolkitRole.Plan,
-                        host_blood.toolkits.codemode.ToolkitRole.Plan,
+                        host_blood.contracts.ToolkitRole.Plan,
+                        host_blood.contracts.ToolkitRole.Plan,
                     ],
                     [],
                 ))?

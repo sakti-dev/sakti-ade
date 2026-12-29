@@ -112,7 +112,7 @@ priv fn wire_str_list(c: std.json.Cursor) -> Vec<str> fails { AgentWireDecodeErr
     out
 }
 
-priv fn wire_configuration(c: std.json.Cursor) -> host_blood.agents.Configuration fails { AgentWireDecodeError } {
+priv fn wire_configuration(c: std.json.Cursor) -> host_blood.contracts.Configuration fails { AgentWireDecodeError } {
     wire_check_object(c, ["agent_id", "model", "options"], ["agent_id", "model", "options"])?
     let agent_id = wire_str(wire_field(c, "agent_id")?)?
     let model_c = wire_field(c, "model")?
@@ -122,14 +122,14 @@ priv fn wire_configuration(c: std.json.Cursor) -> host_blood.agents.Configuratio
         .Some(wire_str(model_c)?)
     }
     let options = wire_string_map(wire_field(c, "options")?)?
-    host_blood.agents.Configuration {
+    host_blood.contracts.Configuration {
         agent_id: agent_id,
         model: model,
         options: options,
     }
 }
 
-priv fn wire_selection(c: std.json.Cursor) -> host_blood.agents.Selection fails { AgentWireDecodeError } {
+priv fn wire_selection(c: std.json.Cursor) -> host_blood.contracts.Selection fails { AgentWireDecodeError } {
     wire_check_object(c, ["configuration", "profile_id"], ["configuration", "profile_id"])?
     let configuration = wire_configuration(wire_field(c, "configuration")?)?
     let profile_c = wire_field(c, "profile_id")?
@@ -138,7 +138,7 @@ priv fn wire_selection(c: std.json.Cursor) -> host_blood.agents.Selection fails 
     } else {
         .Some(wire_str(profile_c)?)
     }
-    host_blood.agents.Selection {
+    host_blood.contracts.Selection {
         configuration: configuration,
         profile_id: profile_id,
     }
@@ -190,7 +190,7 @@ priv fn wire_preference_update_inner(text: str) -> host_blood.agents.PreferenceU
         ["request_id", "expected_revision", "default_selection", "pinned_agent_ids"],
     )?
     let default_c = wire_field(c, "default_selection")?
-    let default_selection: Option<host_blood.agents.Selection> = if wire_kind(default_c)? == .Null {
+    let default_selection: Option<host_blood.contracts.Selection> = if wire_kind(default_c)? == .Null {
         .None
     } else {
         .Some(wire_selection(default_c)?)

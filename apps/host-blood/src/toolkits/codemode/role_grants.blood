@@ -10,7 +10,7 @@ priv fn same_worker_project(granted: str, requested: str) -> bool {
 priv fn binding_shape_valid(
     mission_id: str,
     attempt_id: str,
-    role: ToolkitRole,
+    role: host_blood.contracts.ToolkitRole,
     project_ids: [str],
 ) -> bool {
     if mission_id.is_empty() || attempt_id.is_empty() {
@@ -41,7 +41,7 @@ priv fn binding_shape_valid(
     true
 }
 
-priv fn role_has_skills(role: ToolkitRole) -> bool {
+priv fn role_has_skills(role: host_blood.contracts.ToolkitRole) -> bool {
     match role {
         .Verify => false,
         _ => true,
@@ -70,7 +70,7 @@ pub fn verify_tool_names(code_db_available: bool) -> Vec<str> {
 
 /// The ordinary tools a role may reach from the shared matrix. Optional
 /// capabilities such as skills and script control are added by [[role_grant]].
-pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
+pub fn role_tool_names(role: host_blood.contracts.ToolkitRole) -> Vec<str> {
     let tools: Vec<str> = []
     match role {
         .Plan => {
@@ -100,7 +100,7 @@ pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
 /// The tools this active turn may reach. Scope and role come only from the
 /// Host-constructed binding; the role matrix and optional capabilities decide
 /// the catalog, and a malformed binding produces no tools at all.
-pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
+pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> host_blood.contracts.TurnGrant {
     role_grant_with_code_db(binding, timeout_ms, true)
 }
 
@@ -111,8 +111,8 @@ pub fn role_grant_with_code_db(
     binding: ToolkitBinding,
     timeout_ms: u64,
     code_db_available: bool,
-) -> TurnGrant {
-    let scope = RunScope {
+) -> host_blood.contracts.TurnGrant {
+    let scope = host_blood.contracts.RunScope {
         mission_id: binding.scope.mission_id.clone(),
         attempt_id: binding.scope.attempt_id.clone(),
     }
@@ -128,10 +128,10 @@ pub fn role_grant_with_code_db(
         role,
         project_ids.view_of(),
     ) {
-        return TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
+        return host_blood.contracts.TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
     }
     if role == .Worker && generation is .None {
-        return TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
+        return host_blood.contracts.TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
     }
     let tools: Vec<str> = if role == .Verify {
         verify_tool_names(code_db_available)
@@ -144,7 +144,7 @@ pub fn role_grant_with_code_db(
     if allow_script_control && role == .Worker {
         tools.push("manage_script")
     }
-    TurnGrant { scope, tools, timeout_ms, shell_allowed }
+    host_blood.contracts.TurnGrant { scope, tools, timeout_ms, shell_allowed }
 }
 
 /// Refuse a Project the binding does not include and any script control that

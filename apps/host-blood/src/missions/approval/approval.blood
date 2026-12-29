@@ -601,7 +601,7 @@ priv struct PfFullDraft {
     pub status: str,
     pub brief: MissionBrief,
     pub projects: Vec<ProposalProject>,
-    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub leader_selection: Option<host_blood.contracts.Selection> = .None,
     pub mission_id: Option<str> = .None,
 }
 
@@ -1021,7 +1021,7 @@ priv fn pf_text(value: str, limit: u64, single_line: bool) fails { ProposalWrite
     }
 }
 
-priv fn pf_selection_shape(selection: host_blood.agents.Selection) fails { ProposalWriteError } {
+priv fn pf_selection_shape(selection: host_blood.contracts.Selection) fails { ProposalWriteError } {
     let configuration = selection.configuration.clone()
     if configuration.options.len() > 32 {
         fail ProposalWriteError.InvalidRequest
@@ -1178,7 +1178,7 @@ priv fn pf_config_error(error: host_blood.agents.ConfigError) -> ProposalWriteEr
     }
 }
 
-priv fn pf_validate_selection(selection: host_blood.agents.Selection) needs {
+priv fn pf_validate_selection(selection: host_blood.contracts.Selection) needs {
     host_blood.agents.Catalog,
     host_blood.agents.Profiles,
 } fails { ProposalWriteError } {

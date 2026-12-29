@@ -32,12 +32,12 @@ pub layer CaptainRoleTools(
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if call.name == "skill.read" || call.name == "skill.list" || call.name == "read_skill" {
             return host_blood.skills.role_skill_tool(
-                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan, project_ids.clone(),
+                call.args_json, host_blood.contracts.ToolkitRole.Plan, project_ids.clone(),
             )
         }
         if call.name == "provider.list" {
@@ -166,7 +166,7 @@ pub layer CaptainCodeDbAccess(
     request_id: str, pins: Vec<host_blood.captain.EvidencePin>,
 ): host_blood.toolkits.codemode.CodeDbAccess needs { host_blood.captain.Store } {
     fn grant(
-        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+        scope: host_blood.contracts.RunScope, project_id: str,
     ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
         if scope.mission_id != request_id || scope.attempt_id != request_id
             || !(host_blood.captain.run_is_active(request_id) ?? false) {
@@ -190,7 +190,7 @@ priv layer PlanChildTools(pins: Vec<host_blood.captain.EvidencePin>): host_blood
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+        _scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let result = child_scan(pins.view_of(), call) catch {
             error => return host_blood.toolkits.codemode.ToolReply {
@@ -226,7 +226,7 @@ priv layer ForegroundChildExternalReads(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.os.Libc,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if !external_workspace_operand(call) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)

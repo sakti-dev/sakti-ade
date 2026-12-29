@@ -20,19 +20,19 @@ priv struct HashlineToolResult {
 }
 
 pub service HashlineWriteAdmission {
-    fn refuse(scope: host_blood.toolkits.codemode.RunScope, path: str)
+    fn refuse(scope: host_blood.contracts.RunScope, path: str)
         -> Option<host_blood.toolkits.codemode.ToolReply>
 }
 
 priv layer HashlineWriteAdmission.Immediate: HashlineWriteAdmission {
-    fn refuse(scope: host_blood.toolkits.codemode.RunScope, path: str)
+    fn refuse(scope: host_blood.contracts.RunScope, path: str)
         -> Option<host_blood.toolkits.codemode.ToolReply> {
         .None
     }
 }
 
 pub fn workspace_hashline_edit(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
@@ -44,7 +44,7 @@ pub fn workspace_hashline_edit(
 
 /// Full-access hashline edit with Host Project registration wired for selectors.
 pub fn workspace_hashline_edit_with_project_names(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
@@ -56,7 +56,7 @@ pub fn workspace_hashline_edit_with_project_names(
 
 /// Restricted admission seam with Host Project registration wired for selectors.
 pub fn workspace_hashline_edit_with_admission_and_project_names(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
@@ -76,7 +76,7 @@ pub fn workspace_hashline_edit_with_admission_and_project_names(
 }
 
 priv fn apply_workspace_hashline(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     input: str,
     mut snapshots: HashlineSnapshotStore,

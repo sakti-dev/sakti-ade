@@ -47,7 +47,7 @@ pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
     fn selection_available(
         _path: str, selection_json: str,
     ) -> bool fails { WorkspaceRecoveryError } {
-        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let selection = std.json.decode<host_blood.contracts.Selection>(selection_json) ?? fail .Store
         let resolved = try {
             host_blood.agents.Selections.resolve(.Plan, .Some(selection.clone()), .None)?
         } catch {
@@ -181,7 +181,7 @@ priv fn cp_blocker(
     let .Some(selection_json) = selection_json else {
         return .Some(CAPTAIN_NO_SELECTION.clone())
     }
-    let selection = std.json.decode<host_blood.agents.Selection>(selection_json.clone()) ?? fail .Store
+    let selection = std.json.decode<host_blood.contracts.Selection>(selection_json.clone()) ?? fail .Store
     if selection.configuration.agent_id != "pi" {
         return .Some(CAPTAIN_RUNTIME.clone())
     }

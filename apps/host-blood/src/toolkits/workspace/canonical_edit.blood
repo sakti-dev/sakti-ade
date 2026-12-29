@@ -494,7 +494,7 @@ priv fn ce_unified_diff(before: str, after: str) -> str {
 /// Apply one strict canonical edit request through [[Files]] and update the
 /// session snapshot store with the LF-normalized result.
 pub fn apply_canonical_edit(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     request: CanonicalEditArgs,
     mut snapshots: HashlineSnapshotStore,
@@ -588,7 +588,7 @@ priv fn ce_tool_error(code: str, message: str) -> host_blood.toolkits.codemode.T
 /// Apply one canonical edit through the Host-bound Project, preserving the
 /// `canonical_write` adapter shape.
 pub fn canonical_edit(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     request: CanonicalEditArgs,
     mut snapshots: HashlineSnapshotStore,
@@ -601,7 +601,7 @@ pub fn canonical_edit(
 /// [[ProjectNames.Omitted]]; Host dispatch that admits named selectors calls
 /// [[workspace_canonical_edit_with_project_names]].
 pub fn workspace_canonical_edit(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,
@@ -613,7 +613,7 @@ pub fn workspace_canonical_edit(
 
 /// Canonical `edit` adapter with Host Project registration wired for selectors.
 pub fn workspace_canonical_edit_with_project_names(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
     mut snapshots: HashlineSnapshotStore,

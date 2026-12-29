@@ -1,10 +1,10 @@
 namespace host_blood.toolkits.codemode
 
-priv fn dt_scope() -> RunScope {
-    RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+priv fn dt_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
 }
 
-priv fn dt_binding(role: ToolkitRole) -> ToolkitBinding {
+priv fn dt_binding(role: host_blood.contracts.ToolkitRole) -> ToolkitBinding {
     ToolkitBinding {
         scope: dt_scope(),
         role: role,

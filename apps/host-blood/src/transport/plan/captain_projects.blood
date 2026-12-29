@@ -25,7 +25,7 @@ priv layer CaptainProjectChanges(path: str, owner: str, unscoped: bool): host_bl
     host_blood.projects.CheckoutResolver, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+        scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if !captain_project_mutations().contains(call.name) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)

@@ -95,15 +95,15 @@ priv fn vc_pin(
     }
 }
 
-priv fn vc_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn vc_scope(attempt: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: VC_MISSION.clone(),
         attempt_id: attempt.clone(),
     }
 }
 
 priv layer VcAdapter(cell: view std.sync.Shared<std.sync.Mutex<VcTurn>>): host_blood.agents.Adapter, host_blood.agents.AcpReply {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 

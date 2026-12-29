@@ -31,7 +31,7 @@ pub layer LeaderScriptTools(
     host_blood.toolkits.scripts.ScriptDiscovery, host_blood.toolkits.scripts.ScriptRuns,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "script.manage" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
         let .Some(request) = host_blood.toolkits.scripts.parse_canonical_script_args(call.args_json) else {

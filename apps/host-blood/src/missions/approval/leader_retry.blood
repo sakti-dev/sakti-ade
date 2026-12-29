@@ -142,7 +142,7 @@ priv fn queue_leader_kickoff_in_db(
     // new attempt id, matching Rust's Leader first-turn dispatch.
     if lr_table_exists(tx, "specify_turns")? {
         let prompt = lr_kickoff_prompt(brief_json)?
-        let selection = match try std.json.decode<host_blood.agents.Selection>(selection_json.clone()) {
+        let selection = match try std.json.decode<host_blood.contracts.Selection>(selection_json.clone()) {
             .Ok(value) => std.json.encode(value),
             .Err(_) => std.json.encode(host_blood.agents.managed_default()),
         }

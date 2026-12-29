@@ -76,7 +76,7 @@ pub fn submit_assessment_result(
     if call.name != binding.kind.tool_name() {
         fail .Invalid
     }
-    let scope = RunScope {
+    let scope = host_blood.contracts.RunScope {
         mission_id: binding.session_id.clone(),
         attempt_id: binding.attempt_id.clone(),
     }
@@ -121,7 +121,7 @@ pub layer AssessmentResultDispatcher(
 ): ToolDispatcher needs {
     std.sys.Fs, std.sys.Clock, sql.Db, Cancellation, AssessmentSubmissionOwner,
 } {
-    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         if scope.mission_id != binding.session_id || scope.attempt_id != binding.attempt_id {
             return ToolReply { ok: false, result_json: "{\"code\":\"assessment_submission_rejected\"}" }
         }

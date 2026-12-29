@@ -80,12 +80,12 @@ pub fn Error.message(e: Error) -> str {
 /// refuses [`Files.write_text`] before it looks at the path.
 pub layer Files.Host: Files needs { Access, std.sys.Fs } {
 
-    fn read_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str) -> str fails { Error } {
+    fn read_text(scope: host_blood.contracts.RunScope, project_id: str, path: str) -> str fails { Error } {
         let target: Target = resolve_target(Access.mount(scope, project_id)?, path)?
         read_file(target.path)?
     }
 
-    fn search_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { Error } {
+    fn search_text(scope: host_blood.contracts.RunScope, project_id: str, query: str) -> Vec<str> fails { Error } {
         if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.contains("\0") {
             fail .Forbidden
         }
@@ -109,7 +109,7 @@ pub layer Files.Host: Files needs { Access, std.sys.Fs } {
         paths
     }
 
-    fn write_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: Option<str>, text: str) -> () fails { Error } {
+    fn write_text(scope: host_blood.contracts.RunScope, project_id: str, path: str, previous: Option<str>, text: str) -> () fails { Error } {
         let mount: Mount = Access.mount(scope, project_id)?
         if !mount.can_write {
             fail .Forbidden
@@ -144,7 +144,7 @@ pub layer Files.Host: Files needs { Access, std.sys.Fs } {
         let _ = publish_text(target.path, text)?
     }
 
-    fn delete_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: str) -> () fails { Error } {
+    fn delete_text(scope: host_blood.contracts.RunScope, project_id: str, path: str, previous: str) -> () fails { Error } {
         let mount: Mount = Access.mount(scope, project_id)?
         if !mount.can_write {
             fail .Forbidden
@@ -284,7 +284,7 @@ pub struct CanonicalWriteOutcome {
 /// attempt and containment are checked again before creating parents and
 /// immediately before the effect.
 pub fn write_canonical(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     path: str,
     text: str,

@@ -224,7 +224,7 @@ priv fn ca_create(path: str, input: ProposalInput) -> MissionProposal needs {
     accepted.proposal
 }
 
-priv fn ca_selection() -> host_blood.agents.Selection {
+priv fn ca_selection() -> host_blood.contracts.Selection {
     host_blood.agents.managed_default()
 }
 

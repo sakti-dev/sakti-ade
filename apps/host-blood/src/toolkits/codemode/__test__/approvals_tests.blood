@@ -1,7 +1,7 @@
 namespace host_blood.toolkits.codemode
 
 priv layer ApprovalModeTestWriter: ApprovalAuthority needs { std.sys.Fs, std.sys.Clock, sql.Db } {
-    fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } { .None }
+    fn generation(_scope: host_blood.contracts.RunScope) -> Option<u64> fails { ApprovalError } { .None }
     fn persisted_mode(_lease: ApprovalLease) -> Option<str> fails { ApprovalError } { .None }
     fn persist_mode(tx: sql.Tx, _lease: ApprovalLease, mode: str) -> bool fails { ApprovalError } {
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS test_permission_modes(mode TEXT NOT NULL)") catch { _ => fail .StoreUnavailable }

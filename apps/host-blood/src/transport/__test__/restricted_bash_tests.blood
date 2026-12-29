@@ -51,7 +51,7 @@ priv struct RbResult {
 
 priv layer RbAccess(root: str): host_blood.toolkits.workspace.Access {
     fn mount(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if scope.mission_id != RB_MISSION || scope.attempt_id != RB_ATTEMPT { fail .StaleAttempt }
@@ -64,7 +64,7 @@ priv layer RbAccess(root: str): host_blood.toolkits.workspace.Access {
 
 priv layer RbNoTools: host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         _call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
@@ -147,16 +147,16 @@ priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn rb_run(generation: u64) -> host_blood.permissions.PermissionRun {
-    host_blood.permissions.PermissionRun {
+priv fn rb_run(generation: u64) -> host_blood.contracts.PermissionRun {
+    host_blood.contracts.PermissionRun {
         mission_id: RB_MISSION, build_id: RB_BUILD, slice_id: RB_SLICE,
         attempt_id: RB_ATTEMPT, generation: generation, project_id: RB_PROJECT,
         mode: .AskForApproval,
     }
 }
 
-priv fn rb_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope { mission_id: RB_MISSION, attempt_id: RB_ATTEMPT }
+priv fn rb_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: RB_MISSION, attempt_id: RB_ATTEMPT }
 }
 
 priv fn rb_command(command: str) -> host_blood.toolkits.codemode.ToolCall {
@@ -182,9 +182,9 @@ priv fn rb_replay(id: str, pipe: Option<str>) -> host_blood.toolkits.codemode.To
 }
 
 priv fn rb_invoke(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-    run: host_blood.permissions.PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     db_path: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.ToolDispatcher,
@@ -463,8 +463,8 @@ priv struct RbFilterResult {
     pub pipe_exit_code: Option<i64>,
 }
 
-priv fn rb_full_run() -> host_blood.permissions.PermissionRun {
-    host_blood.permissions.PermissionRun {
+priv fn rb_full_run() -> host_blood.contracts.PermissionRun {
+    host_blood.contracts.PermissionRun {
         mission_id: RB_MISSION, build_id: RB_BUILD, slice_id: RB_SLICE,
         attempt_id: RB_ATTEMPT, generation: 0u64, project_id: RB_PROJECT,
         mode: .FullAccess,
@@ -490,7 +490,7 @@ priv fn rb_filter_result(reply: host_blood.toolkits.codemode.ToolReply) -> RbFil
 }
 
 priv layer RbCancelAfter(start_ns: u64, delay_ns: u64): host_blood.toolkits.codemode.Cancellation needs { std.sys.Clock } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sys.Clock.now() - start_ns >= delay_ns
     }
 }

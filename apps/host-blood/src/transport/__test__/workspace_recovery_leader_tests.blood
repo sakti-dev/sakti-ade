@@ -153,10 +153,10 @@ priv fn ldr_stamp() -> str {
     "{\"phase\":\"specify\",\"revision\":0,\"build\":null,\"version\":0,\"review\":null,\"active\":true,\"merge_fenced\":false,\"preparation\":\"\",\"delivery_phase\":\"specify\"}"
 }
 
-priv fn ldr_selection(agent: str) -> host_blood.agents.Selection {
+priv fn ldr_selection(agent: str) -> host_blood.contracts.Selection {
     let model: Option<str> = if agent == "pi" { .Some("fixture/a".clone()) } else { .None }
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent.clone(),
             model: model,
             options: Map.new(),

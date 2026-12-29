@@ -72,7 +72,7 @@ test "Captain preparation publishes only committed decisions and reconciles an e
 
 priv layer CaptainNoTools: host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope, _call: host_blood.toolkits.codemode.ToolCall,
+        _scope: host_blood.contracts.RunScope, _call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         worker_scan_error("unknown_tool")
     }
@@ -126,7 +126,7 @@ test "Captain stages one scoped decision and the real writer publishes its froze
         let empty: Option<host_blood.missions.approval.ProposalInput> = .None
         let staged = std.sync.Shared.new_mutex(empty)
         defer std.sync.Shared.release_mutex(move staged)
-        let scope = host_blood.toolkits.codemode.RunScope { mission_id: CAPTAIN_DRAFT_TURN, attempt_id: CAPTAIN_DRAFT_TURN }
+        let scope = host_blood.contracts.RunScope { mission_id: CAPTAIN_DRAFT_TURN, attempt_id: CAPTAIN_DRAFT_TURN }
         provide {
             host_blood.captain.Store.Sqlite(path.clone()), host_blood.projects.GitCheckoutResolver,
             CaptainNoTools, CaptainProposalTools(path.clone(), CAPTAIN_DRAFT_TURN, staged),

@@ -4,18 +4,18 @@ priv const HD_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const HD_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const HD_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 
-priv fn hd_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn hd_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: HD_MISSION,
         attempt_id: HD_ATTEMPT,
     }
 }
 
 priv layer Access.HdFixed(
-    active: host_blood.toolkits.codemode.RunScope,
+    active: host_blood.contracts.RunScope,
     root: str,
 ): Access {
-    fn mount(scope: host_blood.toolkits.codemode.RunScope, project: str) -> Mount fails { Error } {
+    fn mount(scope: host_blood.contracts.RunScope, project: str) -> Mount fails { Error } {
         if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
             fail .StaleAttempt
         }
@@ -31,7 +31,7 @@ priv layer Access.HdFixed(
 }
 
 priv fn hd_edit(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     input: str,
     mut store: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs {

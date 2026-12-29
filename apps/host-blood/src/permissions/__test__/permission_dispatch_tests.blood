@@ -55,7 +55,7 @@ priv fn access_cell() -> std.sync.Shared<std.sync.Mutex<AccessState>> {
 
 priv fn gate_accepts(
     state: GateState,
-    run: PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
 ) -> bool {
@@ -72,10 +72,10 @@ priv fn gate_accepts(
 }
 
 priv layer FakeGate(cell: view std.sync.Shared<std.sync.Mutex<GateState>>): PermissionGate {
-    fn live(_run: PermissionRun) -> bool fails { host_blood.missions.delivery.Error } { true }
+    fn live(_run: host_blood.contracts.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } { true }
 
     fn open_permission(
-        run: PermissionRun,
+        run: host_blood.contracts.PermissionRun,
         permission_id: str,
         action: PermissionAction,
     ) -> PermissionView fails { host_blood.missions.delivery.Error } {
@@ -119,7 +119,7 @@ priv layer FakeGate(cell: view std.sync.Shared<std.sync.Mutex<GateState>>): Perm
     }
 
     fn consume_permission(
-        run: PermissionRun,
+        run: host_blood.contracts.PermissionRun,
         permission_id: str,
         action: PermissionAction,
     ) -> PermissionStatus fails { host_blood.missions.delivery.Error } {
@@ -157,7 +157,7 @@ priv layer FakeGate(cell: view std.sync.Shared<std.sync.Mutex<GateState>>): Perm
 
 priv layer FakeSink(cell: view std.sync.Shared<std.sync.Mutex<SinkState>>): host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         std.sync.Shared.with_mutex(cell) { mut state =>
@@ -177,7 +177,7 @@ priv layer FakeSink(cell: view std.sync.Shared<std.sync.Mutex<SinkState>>): host
 
 priv layer FakeAccess(cell: view std.sync.Shared<std.sync.Mutex<AccessState>>): host_blood.toolkits.workspace.Access {
     fn mount(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         let unavailable = std.sync.Shared.with_mutex(cell) { mut state =>
@@ -205,8 +205,8 @@ priv layer FakeAccess(cell: view std.sync.Shared<std.sync.Mutex<AccessState>>): 
     }
 }
 
-priv fn run_with(mode: host_blood.contracts.PermissionMode) -> PermissionRun {
-    PermissionRun {
+priv fn run_with(mode: host_blood.contracts.PermissionMode) -> host_blood.contracts.PermissionRun {
+    host_blood.contracts.PermissionRun {
         mission_id: "mission-1",
         build_id: "build-1",
         slice_id: "slice-1",
@@ -217,8 +217,8 @@ priv fn run_with(mode: host_blood.contracts.PermissionMode) -> PermissionRun {
     }
 }
 
-priv fn scope_for(run: PermissionRun) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn scope_for(run: host_blood.contracts.PermissionRun) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: run.mission_id.clone(),
         attempt_id: run.attempt_id.clone(),
     }
@@ -588,7 +588,7 @@ test "stale generation scope and effect recheck are rejected before Files" {
             write_call("src/one.txt", "one"),
         )
         assert !first.ok
-        let wrong_scope = host_blood.toolkits.codemode.RunScope {
+        let wrong_scope = host_blood.contracts.RunScope {
             mission_id: run.mission_id.clone(),
             attempt_id: "attempt-old",
         }
@@ -858,7 +858,7 @@ test "scan reads are allowed without consent and malformed or foreign requests s
             assert opened(gate) == 0u64
             assert consumed(gate) == 0u64
 
-            let wrong_scope = host_blood.toolkits.codemode.RunScope {
+            let wrong_scope = host_blood.contracts.RunScope {
                 mission_id: run.mission_id.clone(),
                 attempt_id: "attempt-old",
             }

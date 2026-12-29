@@ -40,7 +40,7 @@ priv fn drive_merge_repair(
     let member = job.authority.members[project_index]
     let pin = job.authority.input.projects[project_index]
     let operation = job.operation_id.clone()
-    let stop_scope = host_blood.toolkits.codemode.RunScope {
+    let stop_scope = host_blood.contracts.RunScope {
         mission_id: active.repair.input.build.mission_id.clone(), attempt_id: operation.clone(),
     }
     let outcome = if !host_blood.missions.merge_assessment_pins(runner.path, runner.root, operation, false)

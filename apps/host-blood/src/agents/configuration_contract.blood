@@ -15,14 +15,6 @@ pub enum ConfigError {
     StoreUnavailable,
 }
 
-@derive(Copy, Eq)
-pub enum AgentRole {
-    Plan,
-    Specify,
-    Worker,
-    Verify,
-}
-
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum Availability {
@@ -85,7 +77,7 @@ pub struct RoleCapabilities {
 pub struct AgentProfile {
     pub profile_id: str,
     pub name: str,
-    pub selection: Configuration,
+    pub selection: host_blood.contracts.Configuration,
 }
 
 @derive(std.Json)
@@ -98,7 +90,7 @@ pub struct AgentProfiles {
 pub struct CreateAgentProfile {
     pub request_id: str,
     pub name: str,
-    pub selection: Configuration,
+    pub selection: host_blood.contracts.Configuration,
 }
 
 pub struct ProfileAccepted {
@@ -126,9 +118,9 @@ pub struct AgentPreference {
 @derive(std.Json)
 pub struct AgentPreferences {
     pub revision: u64,
-    pub default_selection: Option<Selection> = .None,
-    pub plan_selection: Option<Selection> = .None,
-    pub verify_selection: Option<Selection> = .None,
+    pub default_selection: Option<host_blood.contracts.Selection> = .None,
+    pub plan_selection: Option<host_blood.contracts.Selection> = .None,
+    pub verify_selection: Option<host_blood.contracts.Selection> = .None,
     pub agents: Vec<AgentPreference> = [],
     @std.Json(omit_empty)
     pub disabled_agent_ids: Vec<str> = [],
@@ -146,14 +138,14 @@ pub struct RuntimeEnablement {
 pub enum RoleSelectionUpdate {
     Preserve,
     Clear,
-    Set(Selection),
+    Set(host_blood.contracts.Selection),
 }
 
 @derive(std.Json)
 pub struct PreferenceUpdate {
     pub request_id: str,
     pub expected_revision: u64,
-    pub default_selection: Option<Selection>,
+    pub default_selection: Option<host_blood.contracts.Selection>,
     pub pinned_agent_ids: Vec<str>,
     pub runtime_enablement: Option<RuntimeEnablement> = .None,
     pub plan_selection: RoleSelectionUpdate = .Preserve,
@@ -164,13 +156,13 @@ pub struct PreferenceUpdate {
 @std.Json(deny_unknown_fields)
 pub struct RecordAgentSelection {
     pub request_id: str,
-    pub selection: Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
 pub service Catalog {
     fn list() -> AgentCatalog fails { ConfigError }
     fn capabilities() -> RoleCapabilities fails { ConfigError }
-    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError }
+    fn validate(configuration: host_blood.contracts.Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError }
 }
 
 pub service Profiles {
@@ -188,5 +180,5 @@ pub service Preferences {
 }
 
 pub service Selections {
-    fn resolve(role: AgentRole, requested: Option<Selection>, fallback: Option<Selection>) -> Selection fails { ConfigError }
+    fn resolve(role: host_blood.contracts.AgentRole, requested: Option<host_blood.contracts.Selection>, fallback: Option<host_blood.contracts.Selection>) -> host_blood.contracts.Selection fails { ConfigError }
 }

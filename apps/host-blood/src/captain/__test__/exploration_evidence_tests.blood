@@ -124,7 +124,7 @@ test "evidence reads the old pin after HEAD advances and refuses unknown project
             assert ev_test_search_code(EV_TEST_PROJECT_B, "README") == "unknown_project"
             assert ev_test_search_code(EV_TEST_PROJECT_A, "link") == "ok"
 
-            let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+            let scope = host_blood.contracts.RunScope { mission_id: "mission", attempt_id: "attempt" }
             let read_call = host_blood.toolkits.codemode.ToolCall {
                 call_id: 1u64,
                 name: "workspace.read_text",

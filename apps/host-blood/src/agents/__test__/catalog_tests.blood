@@ -11,10 +11,10 @@ priv fn validate_error(result: Result<(), ConfigError>, expected: ConfigError) -
     }
 }
 
-priv fn option_configuration(key: str, value: str) -> Configuration {
+priv fn option_configuration(key: str, value: str) -> host_blood.contracts.Configuration {
     let options = Map.new()
     options.insert(key.clone(), value.clone())
-    Configuration { agent_id: "vibe", options: options }
+    host_blood.contracts.Configuration { agent_id: "vibe", options: options }
 }
 
 test "catalog reports managed vibe as available with stable reference order" {
@@ -54,9 +54,9 @@ test "catalog reports managed vibe as available with stable reference order" {
         assert capabilities.agents[0].plan is .PolicyUnsupported
 
         provide { Catalog.ManagedVibe(program.clone(), cwd.clone()) } {
-            Catalog.validate(Configuration { agent_id: "vibe" }, [], true)?
+            Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe" }, [], true)?
             Catalog.validate(
-                Configuration { agent_id: "vibe", model: .Some("custom-model") },
+                host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("custom-model") },
                 ["custom-model"],
                 true,
             )?
@@ -88,9 +88,9 @@ test "missing executable or working directory makes the runtime unavailable" {
 
         // Discovery-time validation ignores availability; execution refuses it.
         provide { Catalog.ManagedVibe(missing.clone(), ".".clone()) } {
-            Catalog.validate(Configuration { agent_id: "vibe" }, [], false)?
+            Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe" }, [], false)?
             assert validate_error(
-                try { Catalog.validate(Configuration { agent_id: "vibe" }, [], true)? },
+                try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe" }, [], true)? },
                 ConfigError.AgentUnavailable,
             )
         }
@@ -99,7 +99,7 @@ test "missing executable or working directory makes the runtime unavailable" {
             let unavailable = Catalog.list()?
             assert unavailable.agents[2].availability is .Unavailable
             assert validate_error(
-                try { Catalog.validate(Configuration { agent_id: "vibe" }, [], true)? },
+                try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe" }, [], true)? },
                 ConfigError.AgentUnavailable,
             )
         }
@@ -148,19 +148,19 @@ test "agent ID grammar and unknown or unsupported runtimes" {
     provide { std.sys.Host } {
         provide { Catalog.ManagedVibe("/bin/sh", ".") } {
             assert validate_error(
-                try { Catalog.validate(Configuration { agent_id: "Vibe" }, [], false)? },
+                try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "Vibe" }, [], false)? },
                 ConfigError.InvalidRequest,
             )
             assert validate_error(
-                try { Catalog.validate(Configuration { agent_id: "unknown-agent" }, [], false)? },
+                try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "unknown-agent" }, [], false)? },
                 ConfigError.UnknownAgent,
             )
             assert validate_error(
-                try { Catalog.validate(Configuration { agent_id: "codex" }, [], false)? },
+                try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "codex" }, [], false)? },
                 ConfigError.UnsupportedConfiguration,
             )
             assert validate_error(
-                try { Catalog.validate(Configuration { agent_id: "codex" }, [], true)? },
+                try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "codex" }, [], true)? },
                 ConfigError.UnsupportedConfiguration,
             )
         }
@@ -171,7 +171,7 @@ test "configuration validation checks lengths, tokens, known options and custom 
     provide { std.sys.Host, Catalog.ManagedVibe("/bin/sh", ".") } {
         let long_model = "m".repeat(257)
         assert validate_error(
-            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some(long_model) }, [], false)? },
+            try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe", model: .Some(long_model) }, [], false)? },
             ConfigError.RequestTooLarge,
         )
         let long_value = "v".repeat(257)
@@ -186,7 +186,7 @@ test "configuration validation checks lengths, tokens, known options and custom 
         )
 
         assert validate_error(
-            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some("   ") }, [], false)? },
+            try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("   ") }, [], false)? },
             ConfigError.InvalidRequest,
         )
         assert validate_error(
@@ -194,7 +194,7 @@ test "configuration validation checks lengths, tokens, known options and custom 
             ConfigError.InvalidRequest,
         )
         assert validate_error(
-            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some("bad\nmodel") }, [], false)? },
+            try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("bad\nmodel") }, [], false)? },
             ConfigError.InvalidRequest,
         )
 
@@ -204,12 +204,12 @@ test "configuration validation checks lengths, tokens, known options and custom 
             ConfigError.UnsupportedConfiguration,
         )
         assert validate_error(
-            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some("unknown-model") }, [], false)? },
+            try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("unknown-model") }, [], false)? },
             ConfigError.UnsupportedConfiguration,
         )
         // A custom model id from storage is accepted even with the empty static model list.
         Catalog.validate(
-            Configuration { agent_id: "vibe", model: .Some("saved-custom") },
+            host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("saved-custom") },
             ["saved-custom"],
             false,
         )?
@@ -238,7 +238,7 @@ test "configuration validation checks lengths, tokens, known options and custom 
         nine.insert("thinkingLevel", "high")
         nine.insert("thinking2", "high")
         assert validate_error(
-            try { Catalog.validate(Configuration { agent_id: "vibe", options: nine }, [], false)? },
+            try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe", options: nine }, [], false)? },
             ConfigError.UnsupportedConfiguration,
         )
 
@@ -249,7 +249,7 @@ test "configuration validation checks lengths, tokens, known options and custom 
             huge.insert(key, "value")
         }
         assert validate_error(
-            try { Catalog.validate(Configuration { agent_id: "vibe", options: huge }, [], false)? },
+            try { Catalog.validate(host_blood.contracts.Configuration { agent_id: "vibe", options: huge }, [], false)? },
             ConfigError.InvalidRequest,
         )
     }

@@ -669,7 +669,7 @@ pub layer WorkerCoordinationTools(db_path: str, run: CoordinationRun): host_bloo
     Checkpoint, std.sys.Clock, std.sys.Fs,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {

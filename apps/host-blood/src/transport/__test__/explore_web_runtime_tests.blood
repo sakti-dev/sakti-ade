@@ -39,8 +39,8 @@ priv struct EwWire {
     pub overflow_id: Option<str> = .None,
 }
 
-priv fn ew_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn ew_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         attempt_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     }
@@ -48,7 +48,7 @@ priv fn ew_scope() -> host_blood.toolkits.codemode.RunScope {
 
 priv layer EwInner: host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if call.name == "read" {
@@ -61,7 +61,7 @@ priv layer EwInner: host_blood.toolkits.codemode.ToolDispatcher {
 }
 
 priv layer EwCancelled: host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         true
     }
 }
@@ -110,7 +110,7 @@ priv fn ew_read_call() -> host_blood.toolkits.codemode.ToolCall {
 }
 
 priv fn ew_call(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     path: str,
     root: str,

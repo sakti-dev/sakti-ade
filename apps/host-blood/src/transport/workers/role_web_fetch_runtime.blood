@@ -1,7 +1,7 @@
 namespace host_blood
 
 /// Keep web overflow under the same conversation, turn, and script as the durable run.
-priv fn role_web_owner(kind: host_blood.toolkits.codemode.OverflowScope, scope: host_blood.toolkits.codemode.RunScope, script_id: str)
+priv fn role_web_owner(kind: host_blood.toolkits.codemode.OverflowScope, scope: host_blood.contracts.RunScope, script_id: str)
     -> host_blood.toolkits.codemode.OverflowOwner {
     host_blood.toolkits.codemode.OverflowOwner {
         scope: kind,
@@ -19,7 +19,7 @@ priv fn publish_role_web_overflow(
     kind: host_blood.toolkits.codemode.OverflowScope,
     path: str,
     root: str,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     script_id: str,
     content: [u8],
 ) -> str needs {
@@ -81,7 +81,7 @@ pub layer RoleWebFetchDispatcher(
     std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if kind is .Specify && external_workspace_operand(call) {

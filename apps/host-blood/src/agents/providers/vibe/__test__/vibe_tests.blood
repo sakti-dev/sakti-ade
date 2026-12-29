@@ -121,7 +121,7 @@ priv fn failed(outcome: std.Result<host_blood.agents.RunUpdate, host_blood.agent
     }
 }
 
-priv fn selection_unavailable(outcome: std.Result<host_blood.agents.Selection, host_blood.agents.AdapterError>) -> bool {
+priv fn selection_unavailable(outcome: std.Result<host_blood.contracts.Selection, host_blood.agents.AdapterError>) -> bool {
     match outcome {
         .Err(error) => error == host_blood.agents.AdapterError.Unavailable,
         .Ok(_) => false,
@@ -162,16 +162,16 @@ test "resolve accepts the managed default without spawning" {
 
 test "resolve accepts an explicit model and reasoning option" {
     provide { std.sys.SystemProcess, Vibe("/nonexistent/vibe-bin", [], ".") } {
-        let model_selection = host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration { agent_id: "vibe", model: .Some("fake-model") },
+        let model_selection = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("fake-model") },
         }
         let model_resolved = host_blood.agents.Adapter.resolve(model_selection)?
         assert model_resolved.configuration.model.is_some()
 
         let options = Map.new()
         options.insert("thinking", "high")
-        let option_selection = host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration { agent_id: "vibe", options: options },
+        let option_selection = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration { agent_id: "vibe", options: options },
         }
         let accepted = host_blood.agents.Adapter.resolve(option_selection)?
         assert accepted.configuration.options.len() == 1
@@ -180,18 +180,18 @@ test "resolve accepts an explicit model and reasoning option" {
 
 test "resolve rejects unsupported runtime, profile, model and options" {
     provide { std.sys.SystemProcess, Vibe("/nonexistent/vibe-bin", [], ".") } {
-        let other_runtime = host_blood.agents.Selection { configuration: host_blood.agents.Configuration { agent_id: "codex" } }
+        let other_runtime = host_blood.contracts.Selection { configuration: host_blood.contracts.Configuration { agent_id: "codex" } }
         assert selection_unavailable(try { host_blood.agents.Adapter.resolve(other_runtime)? })
 
-        let profile = host_blood.agents.Selection { configuration: host_blood.agents.Configuration { agent_id: "vibe" }, profile_id: .Some("work") }
+        let profile = host_blood.contracts.Selection { configuration: host_blood.contracts.Configuration { agent_id: "vibe" }, profile_id: .Some("work") }
         assert selection_unavailable(try { host_blood.agents.Adapter.resolve(profile)? })
 
-        let blank_model = host_blood.agents.Selection { configuration: host_blood.agents.Configuration { agent_id: "vibe", model: .Some("  ") } }
+        let blank_model = host_blood.contracts.Selection { configuration: host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("  ") } }
         assert selection_unavailable(try { host_blood.agents.Adapter.resolve(blank_model)? })
 
         let option = Map.new()
         option.insert("temperature", "1")
-        let unknown_option = host_blood.agents.Selection { configuration: host_blood.agents.Configuration { agent_id: "vibe", options: option } }
+        let unknown_option = host_blood.contracts.Selection { configuration: host_blood.contracts.Configuration { agent_id: "vibe", options: option } }
         assert selection_unavailable(try { host_blood.agents.Adapter.resolve(unknown_option)? })
     }
 }
@@ -313,8 +313,8 @@ test "a missing runtime is unavailable" {
 
 test "an unaccepted model is unavailable" {
     provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
-        let selection = host_blood.agents.Selection {
-            configuration: host_blood.agents.Configuration { agent_id: "vibe", model: .Some("other-model") },
+        let selection = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("other-model") },
         }
         let request = host_blood.agents.RunRequest {
             request_id: "22222222-2222-4222-8222-222222222222",
@@ -351,7 +351,7 @@ test "history precedes the new prompt text" {
             request_id: "33333333-3333-4333-8333-333333333333",
             effective_selection: host_blood.agents.managed_default(),
             text: "second",
-            history: [host_blood.agents.Exchange { user_text: "first question", assistant_text: "first answer" }],
+            history: [host_blood.contracts.Exchange { user_text: "first question", assistant_text: "first answer" }],
         }
         let run_id = host_blood.agents.Adapter.start(request)?
         let delta = host_blood.agents.Adapter.next(run_id, 5000)?

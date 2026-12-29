@@ -264,8 +264,8 @@ priv fn lwa_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.C
     }
 }
 
-priv fn lwa_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn lwa_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: LWA_MISSION,
         attempt_id: LWA_TURN,
     }
@@ -342,7 +342,7 @@ priv layer LwaFakeWait(
 } {
     fn await_decision(
         approval_id: str,
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         _generation: u64,
         _timeout_ms: u64,
     ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } {
@@ -389,7 +389,7 @@ priv layer LwaFakeWait(
 priv layer LwaFakeCancellation(
     cell: view std.sync.Shared<std.sync.Mutex<LwaState>>,
 ): host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sync.Shared.with_mutex(cell) { state => state.cancelled }
     }
 }
@@ -988,7 +988,7 @@ priv layer LwsDeniedAdmission(
 
 priv layer LwsAccess: host_blood.toolkits.workspace.Access {
     fn mount(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         _project_id: str,
     ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         fail .Forbidden
@@ -1000,7 +1000,7 @@ priv layer LwsSpecify: Specify {
     fn accept(_mission_id: str, _request: TurnRequest) -> AcceptedTurn fails { Error } { fail .InvalidRequest }
     fn review(_mission_id: str) -> Option<Review> fails { Error } { fail .InvalidRequest }
     fn propose(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         _proposal: Proposal,
     ) -> Review fails { Error } { fail .InvalidRequest }
     fn confirm(_mission_id: str, _revision: u64) -> Review fails { Error } { fail .InvalidRequest }
@@ -1009,7 +1009,7 @@ priv layer LwsSpecify: Specify {
 
 priv layer LwsInner: host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         _call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"inner\"}".clone() }

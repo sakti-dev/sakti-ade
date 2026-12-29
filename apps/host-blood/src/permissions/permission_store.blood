@@ -320,7 +320,7 @@ priv fn permission_view(
 /// current projected view; any identity or action change conflicts.
 pub fn open_permission(
     db_path: str,
-    run: PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
 ) -> PermissionView needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
@@ -599,7 +599,7 @@ pub fn answer_permission(
 /// caller that atomically moves `allowed` to `consumed` observes `Allowed`.
 pub fn consume_permission(
     db_path: str,
-    run: PermissionRun,
+    run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
 ) -> PermissionStatus needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
@@ -678,7 +678,7 @@ pub fn consume_permission(
 
 /// The production store functions exposed through the injectable gate.
 pub layer PermissionGate.Sqlite(db_path: str): PermissionGate needs { std.sys.Fs, std.sys.Clock } {
-    fn live(run: PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
+    fn live(run: host_blood.contracts.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
         if !(std.sys.Fs.exists(db_path) ?? false) {
             fail host_blood.missions.delivery.Error.StoreUnavailable
         }
@@ -698,7 +698,7 @@ pub layer PermissionGate.Sqlite(db_path: str): PermissionGate needs { std.sys.Fs
     }
 
     fn open_permission(
-        run: host_blood.permissions.PermissionRun,
+        run: host_blood.contracts.PermissionRun,
         permission_id: str,
         action: host_blood.permissions.PermissionAction,
     ) -> host_blood.permissions.PermissionView fails { host_blood.missions.delivery.Error } {
@@ -706,7 +706,7 @@ pub layer PermissionGate.Sqlite(db_path: str): PermissionGate needs { std.sys.Fs
     }
 
     fn consume_permission(
-        run: host_blood.permissions.PermissionRun,
+        run: host_blood.contracts.PermissionRun,
         permission_id: str,
         action: host_blood.permissions.PermissionAction,
     ) -> host_blood.permissions.PermissionStatus fails { host_blood.missions.delivery.Error } {

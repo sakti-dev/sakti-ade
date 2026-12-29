@@ -46,7 +46,7 @@ priv layer WorkerBashDispatcher(script_id: str, deadline: host_blood.toolkits.co
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
-    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
         match try worker_bash(scope, call, script_id, deadline) {
             .Ok(result) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: worker_bash_reply_json(result) },
@@ -178,7 +178,7 @@ priv fn worker_bash_fail_filter(
 }
 
 priv fn worker_bash_pipe_failure_status(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     deadline: host_blood.toolkits.codemode.Deadline,
     command_deadline: host_blood.toolkits.codemode.Deadline,
     error: host_blood.toolkits.workspace.BashError,
@@ -212,7 +212,7 @@ priv fn worker_bash_same_target(
 }
 
 priv fn worker_bash_recheck(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     prepared: PreparedWorkerBash,
     run: host_blood.toolkits.workspace.SavedBashCall,
 ) -> () needs {
@@ -241,7 +241,7 @@ priv fn worker_bash_recheck(
 }
 
 priv fn worker_bash_saved_call(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     script_id: str,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.workspace.SavedBashCall {
@@ -255,7 +255,7 @@ priv fn worker_bash_saved_call(
 /// launching anything. Permission decisions bind the resulting Authorization
 /// so execution uses the same directory identities.
 priv fn worker_bash_prepare(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     mount: host_blood.toolkits.workspace.Mount,
     run: host_blood.toolkits.workspace.SavedBashCall,
     input: WorkerBashInput,
@@ -329,7 +329,7 @@ priv fn worker_bash_execute(
 }
 
 priv fn worker_bash(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
     script_id: str,
     deadline: host_blood.toolkits.codemode.Deadline,
@@ -352,7 +352,7 @@ priv fn worker_bash(
 }
 
 priv fn worker_bash_command(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     authorization: host_blood.toolkits.workspace.Authorization,
     filter: Option<host_blood.toolkits.workspace.Authorization>,
     run: host_blood.toolkits.workspace.SavedBashCall,
@@ -398,7 +398,7 @@ priv fn worker_bash_command(
 }
 
 priv fn worker_bash_replay(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     authorization: host_blood.toolkits.workspace.Authorization,
     saved: host_blood.toolkits.codemode.SavedBashOutput,
     run: host_blood.toolkits.workspace.SavedBashCall,

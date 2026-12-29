@@ -249,7 +249,7 @@ test "Verify catalog includes enabled Registry skills with pinned supporting fil
             let _ = Registry.publish(PublishSkill {
                 request_id: request_id.clone(), skill_id: skill_id.clone(), expected_revision: 0u64,
                 name: "Registry Skill", description: "Published skill.",
-                markdown: "Registry body", roles: [host_blood.toolkits.codemode.ToolkitRole.Verify], project_ids: [],
+                markdown: "Registry body", roles: [host_blood.contracts.ToolkitRole.Verify], project_ids: [],
             })?
             let _ = Registry.set_enabled(SetSkillEnabled {
                 request_id: "77777777-7777-4777-8777-777777777777".clone(),

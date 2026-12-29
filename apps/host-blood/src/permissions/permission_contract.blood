@@ -45,17 +45,6 @@ pub struct PermissionView {
     pub paused_line: Option<u32> = .None,
 }
 
-/// Host-owned identity for a single run. Never decode this from a tool request.
-pub struct PermissionRun {
-    pub mission_id: str,
-    pub build_id: str,
-    pub slice_id: str,
-    pub attempt_id: str,
-    pub generation: u64,
-    pub project_id: str,
-    pub mode: host_blood.contracts.PermissionMode,
-}
-
 /// Bind the decision to the exact validated arguments as well as its safe display fields.
 pub struct PermissionAction {
     pub tool: str,

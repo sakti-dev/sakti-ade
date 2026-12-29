@@ -1,8 +1,8 @@
 namespace host_blood.agents.providers.pi
 
-priv fn ps_test_selection(model: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn ps_test_selection(model: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: "pi",
             model: .Some(model.clone()),
             options: Map.new(),

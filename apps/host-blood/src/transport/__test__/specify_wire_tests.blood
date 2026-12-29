@@ -191,7 +191,7 @@ priv layer host_blood.missions.specify.Specify.SwFake(cell: view std.sync.Shared
         std.sync.Shared.with_mutex(cell) { mut state => state.review.clone() }
     }
 
-    fn propose(_scope: host_blood.toolkits.codemode.RunScope, _proposal: host_blood.missions.specify.Proposal) -> host_blood.missions.specify.Review fails { host_blood.missions.specify.Error } {
+    fn propose(_scope: host_blood.contracts.RunScope, _proposal: host_blood.missions.specify.Proposal) -> host_blood.missions.specify.Review fails { host_blood.missions.specify.Error } {
         fail .InvalidRequest
     }
 

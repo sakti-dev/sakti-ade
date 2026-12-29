@@ -97,7 +97,7 @@ pub layer OnboardingRecoveryAuthority.Local: OnboardingRecoveryAuthority needs {
     fn selection_available(
         _path: str, selection_json: str,
     ) -> bool fails { WorkspaceRecoveryError } {
-        let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
+        let selection = std.json.decode<host_blood.contracts.Selection>(selection_json) ?? fail .Store
         let resolved = match try host_blood.agents.Adapter.resolve(selection.clone()) {
             .Ok(value) => value,
             .Err(_) => return false,
@@ -167,7 +167,7 @@ priv struct ObSeal {
     pub staged: str
     pub dirty: str
     pub mode: host_blood.contracts.PermissionMode
-    pub selection: host_blood.agents.Selection
+    pub selection: host_blood.contracts.Selection
     pub checkpoint: Option<str> = .None
 }
 
@@ -181,7 +181,7 @@ priv struct ObEvidence {
 @derive(std.Json)
 priv struct ObExchange {
     pub turn_id: Option<str> = .None
-    pub selection: Option<host_blood.agents.Selection> = .None
+    pub selection: Option<host_blood.contracts.Selection> = .None
     pub completed: Option<bool> = .None
     pub continuation_ids: Vec<str> = []
     pub user: str

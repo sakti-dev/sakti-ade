@@ -178,7 +178,7 @@ priv struct MiProposalDraft {
     pub status: str,
     pub brief: MiBrief,
     pub projects: Vec<MiProject>,
-    pub leader_selection: Option<host_blood.agents.Selection>,
+    pub leader_selection: Option<host_blood.contracts.Selection>,
     pub mission_id: Option<str>,
 }
 
@@ -230,7 +230,7 @@ priv struct MiMission {
     pub proposal_revision: Option<u64> = .None,
     pub brief: Option<host_blood.missions.approval.MissionBrief> = .None,
     pub projects: Option<Vec<host_blood.missions.approval.ProposalProject>> = .None,
-    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub leader_selection: Option<host_blood.contracts.Selection> = .None,
     pub leader_attempt: Option<MiAttempt> = .None,
 }
 

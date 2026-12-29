@@ -14,7 +14,7 @@ priv layer WcrDownstream(
     cell: std.sync.Shared<std.sync.Mutex<WcrDownstreamState>>,
 ): host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         std.sync.Shared.with_mutex(cell) { mut state => state.calls += 1u64 }
@@ -148,8 +148,8 @@ priv fn wcr_claim(base: str) -> host_blood.missions.work_slices.Claim {
     }
 }
 
-priv fn wcr_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn wcr_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: WCR_MISSION,
         attempt_id: WCR_ATTEMPT,
     }
@@ -380,7 +380,7 @@ test "live Worker runtime scope fence rejects foreign scope and stale generation
                 assert wcr_inner_calls(state) == 1u64
 
                 let wrong = host_blood.toolkits.codemode.Script {
-                    scope: host_blood.toolkits.codemode.RunScope {
+                    scope: host_blood.contracts.RunScope {
                         mission_id: WCR_MISSION,
                         attempt_id: "foreign-attempt",
                     },

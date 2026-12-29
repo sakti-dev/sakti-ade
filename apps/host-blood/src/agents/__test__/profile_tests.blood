@@ -69,7 +69,7 @@ priv layer FakeCatalog: Catalog {
         RoleCapabilities { agents: [] }
     }
 
-    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
+    fn validate(configuration: host_blood.contracts.Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
         if !valid_agent_id(configuration.agent_id.clone()) {
             fail .InvalidRequest
         }
@@ -131,8 +131,8 @@ priv fn p_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock 
     }
 }
 
-priv fn p_selection(agent_id: str, model: Option<str>) -> Configuration {
-    Configuration { agent_id: agent_id.clone(), model: model.clone(), options: Map.new() }
+priv fn p_selection(agent_id: str, model: Option<str>) -> host_blood.contracts.Configuration {
+    host_blood.contracts.Configuration { agent_id: agent_id.clone(), model: model.clone(), options: Map.new() }
 }
 
 priv fn p_request(request_id: str, name: str, agent_id: str, model: Option<str>) -> CreateAgentProfile {
@@ -391,7 +391,7 @@ test "profile limit and custom-model support" {
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
             for index in 1..128 {
                 let id = "cccccccc-cccc-4ccc-8ccc-${index}"
-                let raw = std.json.encode(Configuration { agent_id: "vibe" })
+                let raw = std.json.encode(host_blood.contracts.Configuration { agent_id: "vibe" })
                 let _ = sql.exec(
                     "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, ?, ?)",
                     [

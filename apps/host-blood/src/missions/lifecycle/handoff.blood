@@ -84,12 +84,12 @@ priv struct HhBound {
     pub workers: Vec<HhWorker>,
     pub accepted_graph: Option<str>,
     pub handoff_payloads: Vec<str>,
-    pub verify_selection: Option<host_blood.agents.Selection>,
+    pub verify_selection: Option<host_blood.contracts.Selection>,
 }
 
 priv fn hh_launch_verify(
     tx: sql.Tx, mission: str, revision: u64,
-) -> Option<host_blood.agents.Selection> needs { sql.Db } fails { sql.Error } {
+) -> Option<host_blood.contracts.Selection> needs { sql.Db } fails { sql.Error } {
     if !host_blood.db.sql_table_exists_tx(tx, "orchestration_approvals")? { return .None }
     let rows = host_blood.db.sql_rows_tx(
         tx,
@@ -108,7 +108,7 @@ priv fn hh_launch_verify(
         "max" => saved.modes.max.steps.clone(),
         _ => fail sql.Error.Usage,
     }
-    let verify: Option<host_blood.agents.Selection> = .None
+    let verify: Option<host_blood.contracts.Selection> = .None
     for step in steps.view_of() {
         match step {
             .Verify { agent, .. } => {

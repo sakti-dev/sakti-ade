@@ -150,8 +150,8 @@ priv layer ObrAuthority(
 
 priv layer ObrAdapter: host_blood.agents.Adapter {
     fn resolve(
-        selection: host_blood.agents.Selection,
-    ) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection: host_blood.contracts.Selection,
+    ) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 

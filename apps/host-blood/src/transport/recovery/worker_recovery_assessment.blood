@@ -40,7 +40,7 @@ priv fn reserve_worker_recovery(
 priv fn worker_recovery_host_stopped() -> bool needs {
     host_blood.toolkits.codemode.Cancellation,
 } {
-    host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
         mission_id: "", attempt_id: "",
     })
 }

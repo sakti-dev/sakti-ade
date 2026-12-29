@@ -609,7 +609,7 @@ priv fn install_skill_outcome(path: str, request: InstallSkillSource) -> Install
         name: collected.name.clone(),
         description: collected.description.clone(),
         markdown: collected.markdown.clone(),
-        roles: [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker],
+        roles: [host_blood.contracts.ToolkitRole.Plan, host_blood.contracts.ToolkitRole.Specify, host_blood.contracts.ToolkitRole.Worker],
         project_ids: [],
     }) catch { error => fail registry_error(error) }
     insert_files(path, skill_id.clone(), published.revision, collected.files.clone())?
@@ -749,7 +749,7 @@ priv fn adopt_one(path: str, data_dir: str, legacy: LegacyManaged) needs {
         name: chosen,
         description: description,
         markdown: markdown,
-        roles: [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker],
+        roles: [host_blood.contracts.ToolkitRole.Plan, host_blood.contracts.ToolkitRole.Specify, host_blood.contracts.ToolkitRole.Worker],
         project_ids: [],
     }) catch {
         SkillError.StaleRevision => return (),
@@ -959,11 +959,11 @@ priv fn publish_local_entry(path: str, entry: LocalEntry) needs {
     ()
 }
 
-priv fn local_roles() -> Vec<host_blood.toolkits.codemode.ToolkitRole> {
+priv fn local_roles() -> Vec<host_blood.contracts.ToolkitRole> {
     [
-        host_blood.toolkits.codemode.ToolkitRole.Plan,
-        host_blood.toolkits.codemode.ToolkitRole.Specify,
-        host_blood.toolkits.codemode.ToolkitRole.Worker,
+        host_blood.contracts.ToolkitRole.Plan,
+        host_blood.contracts.ToolkitRole.Specify,
+        host_blood.contracts.ToolkitRole.Worker,
     ]
 }
 
@@ -1070,7 +1070,7 @@ pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
 
     fn read_workflow(
         projects: Vec<str>,
-        role: host_blood.toolkits.codemode.ToolkitRole,
+        role: host_blood.contracts.ToolkitRole,
         identity: SkillIdentity,
         project_selector: Option<str>,
         relative_path: Option<str>,

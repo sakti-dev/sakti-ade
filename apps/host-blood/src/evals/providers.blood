@@ -45,7 +45,7 @@ pub layer StaticMockDispatcher(
     mocks: Vec<ToolMock>,
 ): host_blood.toolkits.codemode.ToolDispatcher {
     fn invoke(
-        _scope: host_blood.toolkits.codemode.RunScope,
+        _scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         resolve_tool_mock(mocks.clone(), call.name, call.args_json)

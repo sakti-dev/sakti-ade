@@ -6,7 +6,7 @@ priv const GRAPH_KICKOFF_PROMPT: str = "Plan this authorized Build. Call orchest
 priv struct GraphKickoffOperation {
     pub source: str = "graph",
     pub prompt: str,
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
 }
 
 priv const GRAPH_KICKOFF_CANDIDATES: str = "
@@ -58,10 +58,10 @@ pub fn queue_graph_kickoff(path: str, ts_ms: u64) -> bool needs {
         let build = lc_text(rows, index, 1u64) ?? continue
         let revision = lc_u64(rows, index, 2u64) ?? continue
         let raw_selection = lc_text(rows, index, 3u64) ?? continue
-        let selection = std.json.decode<host_blood.agents.Selection>(raw_selection) ?? continue
+        let selection = std.json.decode<host_blood.contracts.Selection>(raw_selection) ?? continue
         let config = selection.configuration.clone()
         if config.agent_id == "mistral-vibe" { config.agent_id = "vibe" }
-        let effective = host_blood.agents.Selection { configuration: config, profile_id: selection.profile_id.clone() }
+        let effective = host_blood.contracts.Selection { configuration: config, profile_id: selection.profile_id.clone() }
         let turn = match lc_text(rows, index, 4u64) {
             .Some(reserved) => reserved.clone(),
             .None => std.Uuid.text(std.Uuid.v4() ?? return false),

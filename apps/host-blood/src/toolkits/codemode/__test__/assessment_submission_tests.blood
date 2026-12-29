@@ -45,7 +45,7 @@ INSERT INTO assessment_attempts VALUES ('attempt','session','running',NULL);
                 parent_id: "parent".clone(), mission_id: "mission".clone(),
                 seal: "seal".clone(), selection_json: "{}".clone(),
             }
-            let scope = RunScope { mission_id: "session".clone(), attempt_id: "attempt".clone() }
+            let scope = host_blood.contracts.RunScope { mission_id: "session".clone(), attempt_id: "attempt".clone() }
             let valid = ToolCall {
                 call_id: 1u64, name: binding.kind.tool_name(),
                 args_json: "{\"action\":\"ask_user\",\"reason\":\"Review test results\",\"suggested_direction\":null}".clone(),
@@ -54,7 +54,7 @@ INSERT INTO assessment_attempts VALUES ('attempt','session','running',NULL);
                 assert !ToolDispatcher.invoke(scope, valid).ok
                 assert assessment_fixture_result(path.clone())?.is_none()
                 assessment_fixture_sql(path.clone(), "INSERT INTO valid_assessment_parents VALUES ('parent')")?
-                let wrong_scope = RunScope { mission_id: "session".clone(), attempt_id: "retired".clone() }
+                let wrong_scope = host_blood.contracts.RunScope { mission_id: "session".clone(), attempt_id: "retired".clone() }
                 assert !ToolDispatcher.invoke(wrong_scope, valid).ok
                 let wrong_tool = ToolCall { call_id: 2u64, name: "assessment.submit_merge_candidate".clone(), args_json: valid.args_json.clone() }
                 assert !ToolDispatcher.invoke(scope, wrong_tool).ok

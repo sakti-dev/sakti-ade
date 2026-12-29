@@ -1,0 +1,12 @@
+namespace host_blood.contracts
+
+/// Host-owned identity for a single run. Never decode this from a tool request.
+pub struct PermissionRun {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+    pub project_id: str,
+    pub mode: PermissionMode,
+}

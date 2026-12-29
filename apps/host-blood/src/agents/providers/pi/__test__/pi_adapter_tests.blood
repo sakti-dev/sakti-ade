@@ -79,8 +79,8 @@ test "pi adapter streams deltas, enforces single run, maps auth errors and close
             std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir)
             defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
 
-            let sel = host_blood.agents.Selection {
-                configuration: host_blood.agents.Configuration {
+            let sel = host_blood.contracts.Selection {
+                configuration: host_blood.contracts.Configuration {
                     agent_id: "pi",
                     model: .Some("kei/glm-5.3-flash"),
                     options: Map.new(),
@@ -93,8 +93,8 @@ test "pi adapter streams deltas, enforces single run, maps auth errors and close
                 assert resolved.configuration.model == .Some("kei/glm-5.3-flash")
 
                 let bad_agent = try {
-                    host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
-                        configuration: host_blood.agents.Configuration { agent_id: "vibe" },
+                    host_blood.agents.Adapter.resolve(host_blood.contracts.Selection {
+                        configuration: host_blood.contracts.Configuration { agent_id: "vibe" },
                     })?
                 }
                 assert bad_agent is .Err(.Unavailable)
@@ -218,11 +218,11 @@ for line in sys.stdin:
                 assert caps.agents[3].plan is .AuthenticationUnverified
                 assert caps.agents[3].verify is .AuthenticationUnverified
 
-                host_blood.agents.Catalog.validate(host_blood.agents.Configuration {
+                host_blood.agents.Catalog.validate(host_blood.contracts.Configuration {
                     agent_id: "codex",
                     model: .Some("gpt-5"),
                 }, [], true)?
-                host_blood.agents.Catalog.validate(host_blood.agents.Configuration {
+                host_blood.agents.Catalog.validate(host_blood.contracts.Configuration {
                     agent_id: "pi",
                     model: .Some("kei/glm-5.3-flash"),
                 }, [], true)?
@@ -230,8 +230,8 @@ for line in sys.stdin:
                 // Route a Codex turn through ManagedProviders.
                 let cx_run = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
                     request_id: "req-codex-routed",
-                    effective_selection: host_blood.agents.Selection {
-                        configuration: host_blood.agents.Configuration {
+                    effective_selection: host_blood.contracts.Selection {
+                        configuration: host_blood.contracts.Configuration {
                             agent_id: "codex",
                             model: .Some("gpt-5"),
                         },
@@ -253,8 +253,8 @@ for line in sys.stdin:
                 assert cx_text == "cx:ping"
                 host_blood.agents.Adapter.close(cx_run)?
 
-                let sel = host_blood.agents.Selection {
-                    configuration: host_blood.agents.Configuration {
+                let sel = host_blood.contracts.Selection {
+                    configuration: host_blood.contracts.Configuration {
                         agent_id: "pi",
                         model: .Some("kei/glm-5.3-flash"),
                     },

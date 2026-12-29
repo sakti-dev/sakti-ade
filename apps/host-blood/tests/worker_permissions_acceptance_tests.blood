@@ -163,8 +163,8 @@ priv fn acc_retry(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Err
     }
 }
 
-priv fn acc_run(attempt: str, generation: u64) -> PermissionRun {
-    PermissionRun {
+priv fn acc_run(attempt: str, generation: u64) -> host_blood.contracts.PermissionRun {
+    host_blood.contracts.PermissionRun {
         mission_id: MISSION,
         build_id: BUILD,
         slice_id: SLICE,
@@ -202,8 +202,8 @@ priv fn acc_claim(attempt: str) -> host_blood.missions.work_slices.Claim {
     }
 }
 
-priv fn acc_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn acc_scope(attempt: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: MISSION,
         attempt_id: attempt.clone(),
     }
@@ -406,7 +406,7 @@ test "controlled Worker adapter proves exact approved effects and denies everyth
             assert !std.sys.Fs.exists(std.path.join(worktree, "MISMATCH.md"))?
 
             // Unsupported tools stay closed even in an otherwise permissive run.
-            let full = host_blood.permissions.PermissionRun {
+            let full = host_blood.contracts.PermissionRun {
                 mission_id: MISSION,
                 build_id: BUILD,
                 slice_id: SLICE,

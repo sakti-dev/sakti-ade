@@ -87,7 +87,7 @@ priv layer SelCatalog: Catalog {
         RoleCapabilities { agents: [] }
     }
 
-    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
+    fn validate(configuration: host_blood.contracts.Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
         if !valid_agent_id(configuration.agent_id.clone()) {
             fail .InvalidRequest
         }
@@ -129,17 +129,17 @@ priv layer SelCatalog: Catalog {
     }
 }
 
-priv fn pf_selection(agent_id: str, model: Option<str>, profile_id: Option<str>) -> Selection {
-    Selection {
-        configuration: Configuration { agent_id: agent_id.clone(), model: model.clone() },
+priv fn pf_selection(agent_id: str, model: Option<str>, profile_id: Option<str>) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration { agent_id: agent_id.clone(), model: model.clone() },
         profile_id: profile_id.clone(),
     }
 }
 
 priv fn pf_preferences(
-    default_selection: Option<Selection>,
-    plan_selection: Option<Selection>,
-    verify_selection: Option<Selection>,
+    default_selection: Option<host_blood.contracts.Selection>,
+    plan_selection: Option<host_blood.contracts.Selection>,
+    verify_selection: Option<host_blood.contracts.Selection>,
     disabled_agent_ids: Vec<str>,
 ) -> AgentPreferences {
     AgentPreferences {
@@ -220,30 +220,30 @@ test "selection precedence and policy validation with fakes" {
         [],
     )
     provide { SelCatalog, Selections.Live, FixedPreferences(prefs), FixedProfiles([], []) } {
-        let explicit_plan = Selections.resolve(AgentRole.Plan, .Some(explicit.clone()), .Some(fallback.clone()))?
+        let explicit_plan = Selections.resolve(host_blood.contracts.AgentRole.Plan, .Some(explicit.clone()), .Some(fallback.clone()))?
         assert explicit_plan == explicit
 
-        let plan = Selections.resolve(AgentRole.Plan, .None, .Some(fallback.clone()))?
+        let plan = Selections.resolve(host_blood.contracts.AgentRole.Plan, .None, .Some(fallback.clone()))?
         assert plan == plan_selection
 
-        let verify = Selections.resolve(AgentRole.Verify, .None, .Some(fallback.clone()))?
+        let verify = Selections.resolve(host_blood.contracts.AgentRole.Verify, .None, .Some(fallback.clone()))?
         assert verify == verify_selection
 
         // Specify and Worker share the global default, ignoring Plan/Verify overrides.
-        let specify = Selections.resolve(AgentRole.Specify, .None, .Some(fallback.clone()))?
+        let specify = Selections.resolve(host_blood.contracts.AgentRole.Specify, .None, .Some(fallback.clone()))?
         assert specify == default_selection
-        let worker = Selections.resolve(AgentRole.Worker, .None, .Some(fallback.clone()))?
+        let worker = Selections.resolve(host_blood.contracts.AgentRole.Worker, .None, .Some(fallback.clone()))?
         assert worker == default_selection
     }
 
     // No saved candidate falls through to the supplied managed fallback.
     let empty = pf_preferences(.None, .None, .None, [])
     provide { SelCatalog, Selections.Live, FixedPreferences(empty), FixedProfiles([], []) } {
-        let chosen = Selections.resolve(AgentRole.Plan, .None, .Some(fallback.clone()))?
+        let chosen = Selections.resolve(host_blood.contracts.AgentRole.Plan, .None, .Some(fallback.clone()))?
         assert chosen == fallback
         let missing = false
         try {
-            let _ = Selections.resolve(AgentRole.Plan, .None, .None)?
+            let _ = Selections.resolve(host_blood.contracts.AgentRole.Plan, .None, .None)?
         } catch {
             ConfigError.AgentUnavailable => missing = true,
             _ => (),
@@ -256,7 +256,7 @@ test "selection precedence and policy validation with fakes" {
     provide { SelCatalog, Selections.Live, FixedPreferences(disabled), FixedProfiles([], []) } {
         let unavailable = false
         try {
-            let _ = Selections.resolve(AgentRole.Specify, .None, .Some(fallback.clone()))?
+            let _ = Selections.resolve(host_blood.contracts.AgentRole.Specify, .None, .Some(fallback.clone()))?
         } catch {
             ConfigError.AgentUnavailable => unavailable = true,
             _ => (),
@@ -269,24 +269,24 @@ test "selection precedence and policy validation with fakes" {
     let stored_profile = AgentProfile {
         profile_id: PF_PROFILE_A.clone(),
         name: "Matching".clone(),
-        selection: Configuration { agent_id: "vibe", model: .Some("vibe-default") },
+        selection: host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("vibe-default") },
     }
     let matching = pf_selection("vibe", .Some("vibe-default"), .Some(PF_PROFILE_A))
     provide { SelCatalog, Selections.Live, FixedPreferences(pf_preferences(.None, .None, .None, [])), FixedProfiles([stored_profile.clone()], []) } {
-        let resolved = Selections.resolve(AgentRole.Plan, .Some(matching.clone()), .None)?
+        let resolved = Selections.resolve(host_blood.contracts.AgentRole.Plan, .Some(matching.clone()), .None)?
         assert resolved == matching
     }
 
     let changed_profile = AgentProfile {
         profile_id: PF_PROFILE_A.clone(),
         name: "Changed".clone(),
-        selection: Configuration { agent_id: "vibe", model: .Some("vibe-pro") },
+        selection: host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("vibe-pro") },
     }
     let mismatched = pf_selection("vibe", .Some("vibe-default"), .Some(PF_PROFILE_A))
     provide { SelCatalog, Selections.Live, FixedPreferences(pf_preferences(.Some(mismatched.clone()), .None, .None, [])), FixedProfiles([changed_profile], []) } {
         let mismatch = false
         try {
-            let _ = Selections.resolve(AgentRole.Verify, .None, .None)?
+            let _ = Selections.resolve(host_blood.contracts.AgentRole.Verify, .None, .None)?
         } catch {
             ConfigError.ProfileMismatch => mismatch = true,
             _ => (),
@@ -299,7 +299,7 @@ test "selection precedence and policy validation with fakes" {
     provide { SelCatalog, Selections.Live, FixedPreferences(pf_preferences(.None, .None, .None, [])), FixedProfiles([], []) } {
         let mismatch = false
         try {
-            let _ = Selections.resolve(AgentRole.Worker, .Some(dangling.clone()), .None)?
+            let _ = Selections.resolve(host_blood.contracts.AgentRole.Worker, .Some(dangling.clone()), .None)?
         } catch {
             ConfigError.ProfileMismatch => mismatch = true,
             _ => (),
@@ -330,7 +330,7 @@ test "preferences update replay role preserve clear set and enablement" {
             Profiles.create(CreateAgentProfile {
                 request_id: PF_REQ_SEVEN,
                 name: "Saved".clone(),
-                selection: Configuration { agent_id: "vibe", model: .Some("vibe-default") },
+                selection: host_blood.contracts.Configuration { agent_id: "vibe", model: .Some("vibe-default") },
             })?
         }
         let profile_id = created.profile.profile_id.clone()

@@ -168,8 +168,8 @@ pub enum StageError {
 /// is the only way a stale turn can be refused. `inspect` freezes the draft's changed files
 /// without recording anything, so `validate_only` can report them and leave the review alone.
 pub service ReviewGate {
-    fn inspect(scope: host_blood.toolkits.codemode.RunScope) -> Vec<str> fails { StageError }
-    fn stage(scope: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError }
+    fn inspect(scope: host_blood.contracts.RunScope) -> Vec<str> fails { StageError }
+    fn stage(scope: host_blood.contracts.RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError }
 }
 
 /// A turn records at most one decision; a second `onboarding.ready` cannot replace it.
@@ -199,13 +199,13 @@ pub fn staged(changed_files: Vec<str>) -> str {
 }
 
 /// What a scope mismatch means: the intent belongs to a turn the coordinator is not running.
-pub fn stale(scope: host_blood.toolkits.codemode.RunScope, active: host_blood.toolkits.codemode.RunScope) -> bool {
+pub fn stale(scope: host_blood.contracts.RunScope, active: host_blood.contracts.RunScope) -> bool {
     scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id
 }
 
 /// The only route from a validated intent to a staged review. `validate_only` inspects and
 /// returns without touching the review, so a validated call can never change what is staged.
-pub fn decide(decided: TurnDecision, scope: host_blood.toolkits.codemode.RunScope, active: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> str needs { ReviewGate } fails { StageError } {
+pub fn decide(decided: TurnDecision, scope: host_blood.contracts.RunScope, active: host_blood.contracts.RunScope, intent: ReadyIntent) -> str needs { ReviewGate } fails { StageError } {
     if decided.decided {
         return already_staged("A review was already staged this turn. This call did not replace it. To revise it, wait for the next user message.")
     }

@@ -147,7 +147,7 @@ pub struct ScanRead {
 }
 
 pub fn anchored_workspace_read(
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     path: str,
     offset: Option<u64>,
@@ -184,27 +184,27 @@ pub fn anchored_workspace_read(
 /// granted worktree.
 pub service Scan {
     fn read(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         offset: Option<u64>,
         limit: Option<u64>,
     ) -> ScanRead fails { Error }
     fn ls(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         limit: Option<u64>,
     ) -> ScanLs fails { Error }
     fn find(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         pattern: str,
         limit: Option<u64>,
     ) -> ScanFind fails { Error }
     fn grep(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         pattern: str,
@@ -219,7 +219,7 @@ pub service Scan {
 pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
 
     fn read(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         offset: Option<u64>,
@@ -230,7 +230,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
     }
 
     fn ls(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         limit: Option<u64>,
@@ -240,7 +240,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
     }
 
     fn find(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         pattern: str,
@@ -251,7 +251,7 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
     }
 
     fn grep(
-        scope: host_blood.toolkits.codemode.RunScope,
+        scope: host_blood.contracts.RunScope,
         project_id: str,
         path: str,
         pattern: str,

@@ -82,7 +82,7 @@ pub struct CodeDbGrant {
 /// Resolve the active turn's CodeDB grant for one Project. The Host checks attempt identity,
 /// Project membership and role pinning before returning anything.
 pub service CodeDbAccess {
-    fn grant(scope: RunScope, project_id: str) -> CodeDbGrant fails { CodeDbError }
+    fn grant(scope: host_blood.contracts.RunScope, project_id: str) -> CodeDbGrant fails { CodeDbError }
 }
 
 /// The verified identity of one Project mount. The backend may only read this exact binding.
@@ -753,7 +753,7 @@ priv fn cd_current_binding(
 
 /// Verify the Host-issued grant and derive the exact worktree/pin binding the backend may use.
 pub fn prove(
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     grant: CodeDbGrant,
 ) -> CodeDbProof needs { std.sys.Fs } fails { CodeDbError } {
@@ -838,7 +838,7 @@ priv fn cd_check_path(root: str, raw: str, directory: bool) -> () needs { std.sy
 }
 
 priv fn cd_invoke(
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     parsed: CdParsed,
 ) -> str needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } fails { CodeDbError } {
@@ -866,7 +866,7 @@ priv fn cd_invoke(
 /// Execute one validated CodeDB request for an explicit granted Project. `args_json` contains
 /// only operation arguments; a `project` member is refused here and accepted only by [[tool]].
 pub fn execute(
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     project_id: str,
     name: str,
     args_json: str,
@@ -876,7 +876,7 @@ pub fn execute(
 }
 
 priv fn cd_tool_result(
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     call: ToolCall,
 ) -> str needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } fails { CodeDbError } {
     let parsed = cd_parse(call.name.clone(), call.args_json.clone(), true, true)?
@@ -890,7 +890,7 @@ priv fn cd_tool_result(
 /// Dispatch one Code Mode `codedb.*` tool call. The Project selector is read from the call
 /// arguments and removed before the backend sees the request.
 pub fn tool(
-    scope: RunScope,
+    scope: host_blood.contracts.RunScope,
     call: ToolCall,
 ) -> ToolReply needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } {
     match try cd_tool_result(scope, call) {

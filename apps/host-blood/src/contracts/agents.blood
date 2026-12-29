@@ -1,0 +1,36 @@
+namespace host_blood.contracts
+
+/// Canonical provider identifiers for the managed runtimes supported by the Host.
+@derive(std.Json, Copy, Eq)
+pub enum ProviderKind {
+    Vibe,
+    Pi,
+    Codex,
+}
+
+/// Wire-bound roles supported by agent selection preferences.
+@derive(Copy, Eq)
+pub enum AgentRole {
+    Plan,
+    Specify,
+    Worker,
+    Verify,
+}
+
+@derive(std.Json, Eq)
+pub struct Configuration {
+    pub agent_id: str,
+    pub model: Option<str> = .None,
+    pub options: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json, Eq)
+pub struct Selection {
+    pub configuration: Configuration,
+    pub profile_id: Option<str> = .None,
+}
+
+pub struct Exchange {
+    pub user_text: str,
+    pub assistant_text: str,
+}

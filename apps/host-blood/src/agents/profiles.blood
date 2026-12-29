@@ -171,8 +171,8 @@ priv struct ProfilesDocumentRow {
     pub document: str,
 }
 
-priv fn profiles_decode_configuration(raw: str) -> Configuration fails { ConfigError } {
-    std.json.decode<Configuration>(raw) ?? fail .StoreUnavailable
+priv fn profiles_decode_configuration(raw: str) -> host_blood.contracts.Configuration fails { ConfigError } {
+    std.json.decode<host_blood.contracts.Configuration>(raw) ?? fail .StoreUnavailable
 }
 
 priv fn profiles_decode_preferences(document: str) -> ModelPreferences fails { ConfigError } {

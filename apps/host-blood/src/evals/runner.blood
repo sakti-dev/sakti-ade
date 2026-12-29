@@ -4,7 +4,7 @@ namespace host_blood.evals
 /// target builder. Switching provider without `--model` clears the previous model.
 pub fn apply_target_overrides(
     base: EvalTarget,
-    provider_opt: Option<host_blood.agents.ProviderKind>,
+    provider_opt: Option<host_blood.contracts.ProviderKind>,
     model_opt: Option<str>,
     thinking_opt: Option<str>,
 ) -> EvalTarget {
@@ -158,7 +158,7 @@ pub fn expand_matrix(targets: Vec<EvalTarget>, cases: Vec<Case>, trials_k: u64) 
 }
 
 priv layer NeverCancelled: host_blood.toolkits.codemode.Cancellation {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         false
     }
 }
@@ -278,11 +278,11 @@ pub fn run_live_matrix(
             .prompt(task.case_item.prompt.clone())
             .request_id("${run_id}-${idx}")
         if use_codemode {
-            let scope = host_blood.toolkits.codemode.RunScope {
+            let scope = host_blood.contracts.RunScope {
                 mission_id: run_id.clone(),
                 attempt_id: "${run_id}-${idx}",
             }
-            let grant = host_blood.toolkits.codemode.TurnGrant {
+            let grant = host_blood.contracts.TurnGrant {
                 scope: scope,
                 tools: task.case_item.allowed_tools.clone(),
                 timeout_ms: suite.default_timeout_ms,

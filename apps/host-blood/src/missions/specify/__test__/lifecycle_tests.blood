@@ -640,7 +640,7 @@ test "orchestration preflight is revision-bound and publishes only completed tur
             host_blood.agents.Catalog.ManagedVibe("sh", dir.path()),
             host_blood.toolkits.codemode.NoCancellation,
         } {
-            let scope = host_blood.toolkits.codemode.RunScope { mission_id: SP_MISSION, attempt_id: SP_TURN_3 }
+            let scope = host_blood.contracts.RunScope { mission_id: SP_MISSION, attempt_id: SP_TURN_3 }
             let missing = draft_submit_orchestration(path, scope, std.json.encode(SubmitOrchestration {
                 revision: 1,
                 modes: OrchestrationModes { seq: modes.seq.clone(), dag: modes.dag.clone(), max: modes.max.clone() },

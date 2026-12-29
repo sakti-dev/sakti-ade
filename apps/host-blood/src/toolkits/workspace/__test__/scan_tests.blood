@@ -57,19 +57,19 @@ priv const SC_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const SC_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 priv const SC_STALE: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
-priv fn sc_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn sc_scope(attempt: str) -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: SC_MISSION,
         attempt_id: attempt.clone(),
     }
 }
 
 priv layer Access.Two(
-    active: host_blood.toolkits.codemode.RunScope,
+    active: host_blood.contracts.RunScope,
     root_a: str,
     root_b: str,
 ): Access {
-    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+    fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> Mount fails { Error } {
         if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
             fail .StaleAttempt
         }

@@ -73,7 +73,7 @@ pub fn vibe_adapter_release(move state: std.sync.Mutex<VibeState>) -> () needs {
     release_state(move state)
 }
 
-pub fn vibe_adapter_resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+pub fn vibe_adapter_resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
     resolve_selection(selection)?
 }
 
@@ -197,7 +197,7 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): host_blood.agents.Ad
     let state: std.sync.Mutex<VibeState> = std.sync.Mutex.new(VibeState { run: empty_meta() })
     defer release_state(move state)
 
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         resolve_selection(selection)?
     }
 
@@ -255,7 +255,7 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): host_blood.agents.Ad
 /// provider settles them at `session/set_model`), and only the reasoning option
 /// names the managed runtime exposes are forwarded. Everything else is
 /// unavailable rather than silently ignored.
-priv fn resolve_selection(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+priv fn resolve_selection(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
     host_blood.agents.validate_provider_selection(
         host_blood.agents.provider_spec(.Vibe),
         selection,

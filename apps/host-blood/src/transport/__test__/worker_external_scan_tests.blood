@@ -1,7 +1,7 @@
 namespace host_blood
 
 priv layer ExternalWorkerFixture: host_blood.toolkits.codemode.ToolkitAuthority {
-    fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+    fn binding(scope: host_blood.contracts.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
         host_blood.toolkits.codemode.ToolkitError,
     } {
         if scope.mission_id != "mission-a" || scope.attempt_id != "attempt-a" { fail .StaleAttempt }
@@ -10,7 +10,7 @@ priv layer ExternalWorkerFixture: host_blood.toolkits.codemode.ToolkitAuthority 
 }
 
 priv layer ExternalWorkerFallback: host_blood.toolkits.codemode.ToolDispatcher {
-    fn invoke(_scope: host_blood.toolkits.codemode.RunScope, _call: host_blood.toolkits.codemode.ToolCall)
+    fn invoke(_scope: host_blood.contracts.RunScope, _call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         host_blood.toolkits.codemode.ToolReply { ok: true, result_json: r#"{"dispatch":"worktree"}"# }
     }
@@ -56,7 +56,7 @@ test "Build Worker absolute reads require the live grant and exclude Host data, 
             std.sys.Env.Test.set("HOME", home.clone())
             defer std.sys.Env.Test.unset("HOME")
             provide { ExternalWorkerFixture, ExternalWorkerFallback, WorkerExternalReads(path, data) } {
-                let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+                let scope = host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
                 let result = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(note))
                 assert result.ok && result.result_json.contains("external fixture")
                 assert host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(public_alias)).ok
@@ -109,7 +109,7 @@ test "Leader external reads follow Specify Build and completed turn authority" {
                 ExternalWorkerFallback,
                 RoleWebFetchDispatcher(.Specify, path, data, "leader-script", host_blood.toolkits.codemode.deadline_in(5000u64)),
             } {
-                let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission-a", attempt_id: "turn-a" }
+                let scope = host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "turn-a" }
                 let call = external_worker_read(file)
                 let specify = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
                 assert specify.ok && specify.result_json.contains("external Leader evidence")
@@ -135,10 +135,10 @@ priv layer ForegroundExternalFixture: host_blood.toolkits.subagents.SubagentHost
     fn parent_current(_parent: host_blood.toolkits.subagents.Parent, _stamp: str) -> bool { true }
     fn parent_stopped(_parent: host_blood.toolkits.subagents.Parent) -> bool { false }
     fn background_stopped(_parent: host_blood.toolkits.subagents.Parent, _child: str, _attempt: str) -> bool { false }
-    fn explicit_selection(_provider: str, _model: str) -> host_blood.agents.Selection fails {
+    fn explicit_selection(_provider: str, _model: str) -> host_blood.contracts.Selection fails {
         host_blood.toolkits.subagents.DispatchError,
     } { fail .ProviderCatalogUnavailable }
-    fn runtime_enabled(_selection: host_blood.agents.Selection) -> bool { true }
+    fn runtime_enabled(_selection: host_blood.contracts.Selection) -> bool { true }
 }
 
 test "Captain and Leader foreground Explore read only their declared external files" {
@@ -177,7 +177,7 @@ test "Captain and Leader foreground Explore read only their declared external fi
                 let permitted = foreground_external_parent(path, parent, spec)?
                 let child = host_blood.toolkits.subagents.prepare_child(permitted, args, 1u64)?
                 let external = host_blood.toolkits.subagents.external_scan_scope(permitted, child.grant)
-                let scope = host_blood.toolkits.codemode.RunScope { mission_id: "child", attempt_id: "attempt" }
+                let scope = host_blood.contracts.RunScope { mission_id: "child", attempt_id: "attempt" }
                 provide { ExternalWorkerFallback, ForegroundChildExternalReads(external) } {
                     let response = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(granted))
                     assert response.ok && response.result_json.contains("declared evidence")

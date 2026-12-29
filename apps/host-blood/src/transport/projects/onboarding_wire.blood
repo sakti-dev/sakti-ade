@@ -9,7 +9,7 @@ priv struct OnboardingAction {
     pub permission_mode: Option<host_blood.contracts.PermissionMode> = .None,
     pub token: Option<str> = .None,
     pub text: Option<str> = .None,
-    pub selection: Option<host_blood.agents.Selection> = .None,
+    pub selection: Option<host_blood.contracts.Selection> = .None,
     pub commit_existing: bool = false,
 }
 
@@ -496,7 +496,7 @@ priv fn onboarding_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
-    let configured: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
+    let configured: Option<host_blood.contracts.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
         host_blood.projects.onboarding.Store.Sqlite(path), host_blood.projects.onboarding.MissionStore.Sqlite(path),
         host_blood.projects.SqliteStore(path),
@@ -558,7 +558,7 @@ priv fn onboarding_dirty_action(path: str, mission: str, input: OnboardingAction
     .Some(iroh_reply(200, DirtyCommitReply { mission_id: mission.clone(), status: "confirmed" }))
 }
 
-priv fn onboarding_action(path: str, id: str, project_route: bool, configured: Option<host_blood.agents.Selection>, input: OnboardingAction) -> str needs {
+priv fn onboarding_action(path: str, id: str, project_route: bool, configured: Option<host_blood.contracts.Selection>, input: OnboardingAction) -> str needs {
     host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
     host_blood.projects.Store,
     host_blood.agents.Adapter, host_blood.projects.onboarding.Review,
@@ -726,7 +726,7 @@ pub fn onboarding_session_read(mission_id: str) -> str needs { host_blood.projec
 ///
 /// The integration owner's dispatch supplies the services; a refusal is always a wire error
 /// object, never an unhandled failure.
-pub fn onboarding_action_wire(path: str, mission_id: str, project_route: bool, configured: Option<host_blood.agents.Selection>, body: str) -> str needs {
+pub fn onboarding_action_wire(path: str, mission_id: str, project_route: bool, configured: Option<host_blood.contracts.Selection>, body: str) -> str needs {
     host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
     host_blood.projects.Store, host_blood.agents.Adapter, host_blood.projects.onboarding.Review,
     std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs
@@ -737,7 +737,7 @@ pub fn onboarding_action_wire(path: str, mission_id: str, project_route: bool, c
     }
 }
 
-priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>, mode: Option<host_blood.contracts.PermissionMode>) -> str needs {
+priv fn managed_prepare(id: str, configured: Option<host_blood.contracts.Selection>, mode: Option<host_blood.contracts.PermissionMode>) -> str needs {
     host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
     host_blood.projects.Store, host_blood.projects.onboarding.Review, host_blood.agents.Adapter,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, host_blood.projects.CheckoutResolver
@@ -773,7 +773,7 @@ priv fn onboarding_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     tools
 }
 
-priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode.RunScope, code: str) -> bool needs {
+priv fn execute_onboarding_script(path: str, scope: host_blood.contracts.RunScope, code: str) -> bool needs {
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
 } {
@@ -816,7 +816,7 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
 
 priv fn onboarding_code_mode_catalog(
     path: str, root: str, helper: str, program: str, cwd: str,
-    grant: host_blood.toolkits.codemode.TurnGrant,
+    grant: host_blood.contracts.TurnGrant,
 ) -> host_blood.toolkits.codemode.Catalog needs {
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.os.Libc,
@@ -855,7 +855,7 @@ priv fn onboarding_code_mode_catalog(
 
 priv fn onboarding_code_mode_run(
     path: str, root: str, helper: str, program: str, cwd: str,
-    grant: host_blood.toolkits.codemode.TurnGrant,
+    grant: host_blood.contracts.TurnGrant,
     call: host_blood.toolkits.codemode.ProviderScriptCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
@@ -902,14 +902,14 @@ priv layer OnboardingProviderCodeMode(
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
-    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+    fn catalog(grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         onboarding_code_mode_catalog(
             path.clone(), root.clone(), helper.clone(), program.clone(), cwd.clone(), grant,
         )
     }
 
     fn run(
-        grant: host_blood.toolkits.codemode.TurnGrant,
+        grant: host_blood.contracts.TurnGrant,
         call: host_blood.toolkits.codemode.ProviderScriptCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         onboarding_code_mode_run(
@@ -931,7 +931,7 @@ priv layer OnboardingObserver(
     path: str,
     attempt: str,
     tracing: bool,
-    scope: host_blood.toolkits.codemode.RunScope,
+    scope: host_blood.contracts.RunScope,
     bound: bool,
     run_cell: view std.sync.Shared<std.sync.Mutex<OnboardingDrive>>,
 ): host_blood.agents.runtime.AgentObserver needs {
@@ -1035,14 +1035,14 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
             if tracing {
                 host_blood.conversations.record_raw_prompt(path, attempt.clone(), "onboarding", "{\"mission\":${std.json.encode(mission.clone())}}")
             }
-            let scope = host_blood.toolkits.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
+            let scope = host_blood.contracts.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
             let has_binding = binding.is_some()
-            let selection = host_blood.agents.Selection {
+            let selection = host_blood.contracts.Selection {
                 configuration: run.prepared_input.selection.clone(),
             }
             let adapter_run_id = run.adapter_run_id.clone()
-            let grant: Option<host_blood.toolkits.codemode.TurnGrant> = if has_binding {
-                .Some(host_blood.toolkits.codemode.TurnGrant {
+            let grant: Option<host_blood.contracts.TurnGrant> = if has_binding {
+                .Some(host_blood.contracts.TurnGrant {
                     scope: scope.clone(), tools: onboarding_tools(),
                     timeout_ms: 30_000u64, shell_allowed: true,
                 })

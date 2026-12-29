@@ -96,7 +96,7 @@ priv layer SliceFixture(cell: view std.sync.Shared<std.sync.Mutex<SliceState>>):
 
 /// Writes one file into the attempt worktree, then completes.
 priv layer EditingAdapter(notes: str): host_blood.agents.Adapter needs { std.sys.Fs } {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -114,7 +114,7 @@ priv layer EditingAdapter(notes: str): host_blood.agents.Adapter needs { std.sys
 
 /// Writes one file into the attempt worktree, then fails the turn.
 priv layer FailingAdapter(notes: str): host_blood.agents.Adapter needs { std.sys.Fs } {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -132,7 +132,7 @@ priv layer FailingAdapter(notes: str): host_blood.agents.Adapter needs { std.sys
 
 /// A provider turn that writes nothing and completes.
 priv layer IdleAdapter: host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -155,7 +155,7 @@ priv struct AdapterLog {
 
 /// Refuses the turn at launch, so a test can prove the harness failure path.
 priv layer RefusingAdapter(cell: view std.sync.Shared<std.sync.Mutex<AdapterLog>>): host_blood.agents.Adapter {
-    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()
     }
 
@@ -196,11 +196,11 @@ priv layer IgnoredReply: host_blood.agents.AcpReply {
 
 /// The Worker turn never runs a Code Mode script in these fakes.
 priv layer IdleCodeMode: host_blood.toolkits.codemode.ProviderCodeMode {
-    fn catalog(_grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+    fn catalog(_grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         host_blood.toolkits.codemode.Catalog.empty()
     }
 
-    fn run(_grant: host_blood.toolkits.codemode.TurnGrant, _call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+    fn run(_grant: host_blood.contracts.TurnGrant, _call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
         host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unavailable\"}" }
     }
 }
@@ -435,7 +435,7 @@ test "the attempt mount binds writes to the durable attempt and Project" {
             WorkerAccess(claim),
             host_blood.toolkits.workspace.Files.Host,
         } {
-            let scope = host_blood.toolkits.codemode.RunScope {
+            let scope = host_blood.contracts.RunScope {
                 mission_id: claim.build.mission_id.clone(),
                 attempt_id: claim.attempt_id.clone(),
             }
@@ -456,7 +456,7 @@ test "the attempt mount binds writes to the durable attempt and Project" {
 }
 
 priv layer StopAfterEdit(notes: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
-    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         std.sys.Fs.exists(notes) ?? true
     }
 }

@@ -306,17 +306,17 @@ test "role glue: Plan and Specify list and read enabled skills by name" {
         } {
             let listed = SkillInstall.publish_local([root.clone()], "".clone())?
             let _ = SkillInstall.set_local_enabled(listed[0].id.clone(), true, [root.clone()])?
-            let plan_list = role_skill_tool("{}", host_blood.toolkits.codemode.ToolkitRole.Plan, [])
-            let specify_list = role_skill_tool("{\"offset\":0}", host_blood.toolkits.codemode.ToolkitRole.Specify, [])
+            let plan_list = role_skill_tool("{}", host_blood.contracts.ToolkitRole.Plan, [])
+            let specify_list = role_skill_tool("{\"offset\":0}", host_blood.contracts.ToolkitRole.Specify, [])
             let plan_read = role_skill_tool(
-                "{\"name\":\"role-skill\"}", host_blood.toolkits.codemode.ToolkitRole.Plan, [],
+                "{\"name\":\"role-skill\"}", host_blood.contracts.ToolkitRole.Plan, [],
             )
             let support = role_skill_tool(
                 "{\"name\":\"role-skill\",\"path\":\"references/notes.md\"}",
-                host_blood.toolkits.codemode.ToolkitRole.Specify, [],
+                host_blood.contracts.ToolkitRole.Specify, [],
             )
             let verify = role_skill_tool(
-                "{\"name\":\"role-skill\"}", host_blood.toolkits.codemode.ToolkitRole.Verify, [],
+                "{\"name\":\"role-skill\"}", host_blood.contracts.ToolkitRole.Verify, [],
             )
             (plan_list, specify_list, plan_read, support, verify)
         }

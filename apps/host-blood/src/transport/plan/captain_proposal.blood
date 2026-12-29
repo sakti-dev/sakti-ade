@@ -17,7 +17,7 @@ priv layer CaptainProposalTools(
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
 } {
     fn invoke(
-        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+        scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "mission.propose" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
         if scope.mission_id != request || scope.attempt_id != request {

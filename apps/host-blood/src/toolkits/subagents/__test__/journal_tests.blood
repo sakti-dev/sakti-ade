@@ -119,9 +119,9 @@ priv fn jt_parent(scope: host_blood.toolkits.codemode.OverflowScope, conv: str, 
     }
 }
 
-priv fn jt_selection(agent: str) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
+priv fn jt_selection(agent: str) -> host_blood.contracts.Selection {
+    host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
             agent_id: agent.clone(),
             model: .Some("fixture-model"),
             options: Map.new(),
@@ -135,7 +135,7 @@ priv fn jt_assignment_full(
     preset: str,
     task: str,
     background: bool,
-    selection: host_blood.agents.Selection,
+    selection: host_blood.contracts.Selection,
     parent_stamp: str,
     policy_stamp: str,
     assignment_stamp: str,

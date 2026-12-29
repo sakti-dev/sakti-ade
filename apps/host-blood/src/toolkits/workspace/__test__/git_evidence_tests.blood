@@ -9,20 +9,20 @@ priv const GE_TEST_PROJECT_B: str = "77777777-7777-4777-8777-777777777777"
 priv const GE_TEST_MISSION: str = "88888888-8888-4888-8888-888888888888"
 priv const GE_TEST_ATTEMPT: str = "99999999-9999-4999-8999-999999999999"
 
-priv fn ge_test_scope() -> host_blood.toolkits.codemode.RunScope {
-    host_blood.toolkits.codemode.RunScope {
+priv fn ge_test_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope {
         mission_id: GE_TEST_MISSION,
         attempt_id: GE_TEST_ATTEMPT,
     }
 }
 
 priv layer GitAccess.GeFixed(
-    active: host_blood.toolkits.codemode.RunScope,
+    active: host_blood.contracts.RunScope,
     project_id: str,
     root: str,
     pin: Option<str>,
 ): GitAccess {
-    fn grant(scope: host_blood.toolkits.codemode.RunScope, project: str) -> EvidenceGrant fails { Error } {
+    fn grant(scope: host_blood.contracts.RunScope, project: str) -> EvidenceGrant fails { Error } {
         if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
             fail .StaleAttempt
         }

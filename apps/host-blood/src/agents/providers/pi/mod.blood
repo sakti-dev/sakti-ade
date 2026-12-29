@@ -25,7 +25,7 @@ pub enum PiLaunchMode {
 /// session file whose header must match `session_id` and `cwd`.
 @derive(Eq)
 pub struct PiCheckpoint {
-    pub selection: host_blood.agents.Selection,
+    pub selection: host_blood.contracts.Selection,
     pub session_id: str,
     pub profile: str,
     pub binding_salt: str,
@@ -406,7 +406,7 @@ pub fn pi_read_checkpoint(
     guard: PiSessionGuard,
     cwd: str,
     session_id: str,
-    selection: host_blood.agents.Selection,
+    selection: host_blood.contracts.Selection,
 ) -> Option<PiCheckpoint> needs { std.sys.Fs } fails { PiWitnessError } {
     let .Some((profile, salt)) = guard.profile else {
         return .None

@@ -136,7 +136,7 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } 
         try { store_find(db_path, request_id)? } catch { _ => fail .Unavailable }
     }
 
-    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, ts_ms: u64) -> Acceptance fails { StoreError } {
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, ts_ms: u64) -> Acceptance fails { StoreError } {
         try {
             store_accept(db_path, submission, scope, effective_selection, ts_ms)?
         } catch {
@@ -225,7 +225,7 @@ priv fn store_find(path: str, request_id: str) -> Option<Turn> needs { std.sys.F
 
 /// Resolve a repeated request before the running-turn check, then commit the
 /// turn, its scope, its selections, and the `turn_started` event together.
-priv fn store_accept(path: str, submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, ts_ms: u64) -> Acceptance needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_accept(path: str, submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, ts_ms: u64) -> Acceptance needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> Acceptance {
@@ -637,12 +637,12 @@ priv fn plan_scope_rows(rows: Vec<PlanScopeRow>) -> Vec<ProjectScope> {
 /// Host's frozen answer for a turn written before it existed. The legacy row
 /// keeps only the effective configuration, so its requested selection is
 /// unknown and a replay of an explicit selection reports a conflict.
-priv fn plan_read_selection(tx: sql.Tx, request_id: str) -> (Option<host_blood.agents.Selection>, host_blood.agents.Selection) needs { sql.Db } fails { sql.Error, StoreError } {
+priv fn plan_read_selection(tx: sql.Tx, request_id: str) -> (Option<host_blood.contracts.Selection>, host_blood.contracts.Selection) needs { sql.Db } fails { sql.Error, StoreError } {
     let saved = tx.query_opt<PlanSelectionRow>(
         sql"SELECT requested_selection_json, effective_selection_json FROM plan_turn_selections WHERE request_id = ${request_id.clone()}",
     )?
     if saved is .Some(row) {
-        let requested: Option<host_blood.agents.Selection> = match row.requested_selection_json.clone() {
+        let requested: Option<host_blood.contracts.Selection> = match row.requested_selection_json.clone() {
             .Some(json) => .Some(plan_decode_selection(json)?),
             .None => .None,
         }
@@ -652,7 +652,7 @@ priv fn plan_read_selection(tx: sql.Tx, request_id: str) -> (Option<host_blood.a
         sql"SELECT selection_json FROM plan_answer_selections WHERE request_id = ${request_id.clone()}",
     )?
     let .Some(legacy_row) = legacy else { fail StoreError.Unavailable }
-    let requested: Option<host_blood.agents.Selection> = .None
+    let requested: Option<host_blood.contracts.Selection> = .None
     (requested, plan_decode_selection(legacy_row.selection_json.clone())?)
 }
 
@@ -663,8 +663,8 @@ priv fn plan_index_failed(tx: sql.Tx, request_id: str) -> bool needs { sql.Db } 
     failed is .Some(_)
 }
 
-priv fn plan_decode_selection(json: str) -> host_blood.agents.Selection fails { StoreError } {
-    match (try std.json.decode<host_blood.agents.Selection>(json)) {
+priv fn plan_decode_selection(json: str) -> host_blood.contracts.Selection fails { StoreError } {
+    match (try std.json.decode<host_blood.contracts.Selection>(json)) {
         .Ok(selection) => selection,
         .Err(_) => fail .Unavailable,
     }
@@ -788,7 +788,7 @@ priv fn plan_canonical_ids(ids: Vec<str>) -> Vec<str> {
 
 // --- Columns ----------------------------------------------------------------
 
-priv fn plan_selection_param(selection: Option<host_blood.agents.Selection>) -> sql.Val {
+priv fn plan_selection_param(selection: Option<host_blood.contracts.Selection>) -> sql.Val {
     match selection {
         .Some(selected) => sql.text(std.json.encode(selected)),
         .None => sql.Val.Null,
