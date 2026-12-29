@@ -194,44 +194,11 @@ priv struct LadjExistingRow {
     pub published_round: Option<i64>,
 }
 
-@derive(sql.Row)
-priv struct LadjHeldRow {
-    pub slice_id: str,
-}
-
 priv fn ladj_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { std.sys.Fs, sql.Db } {
     let found = tx.scalar_opt<i64>(
         sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
     ) catch { _ => return false }
     found is .Some(_)
-}
-
-pub fn leader_adjustment_pending(tx: sql.Tx, build_id: str) -> bool needs { std.sys.Fs, sql.Db } {
-    if !(ladj_table_exists_tx(tx, "leader_adjustments")) { return false }
-    let found = match try tx.scalar_opt<i64>(
-        sql"SELECT 1 FROM leader_adjustments WHERE build_id=${build_id.clone()} AND state!='applied' LIMIT 1",
-    ) {
-        .Ok(value) => value,
-        .Err(_) => return false,
-    }
-    found is .Some(_)
-}
-
-pub fn leader_adjustment_held(tx: sql.Tx, build_id: str) -> Vec<str> needs { std.sys.Fs, sql.Db } {
-    let held: Vec<str> = []
-    if !(ladj_table_exists_tx(tx, "leader_adjustment_fences")) { return held }
-    let rows = match try tx.query_as<LadjHeldRow>(
-        sql"SELECT f.slice_id AS slice_id FROM leader_adjustment_fences f
-         JOIN leader_adjustments j USING(turn_id)
-         WHERE j.build_id=${build_id.clone()} AND j.state IN ('holding','stale')",
-    ) {
-        .Ok(rows) => rows,
-        .Err(_) => return held,
-    }
-    for row in rows.view_of() {
-        held.push(row.slice_id.clone())
-    }
-    held
 }
 
 priv fn ladj_gate(tx: sql.Tx, turn_id: str) -> Option<LadjGate> needs { std.sys.Fs, sql.Db } fails { sql.Error } {
@@ -285,13 +252,6 @@ priv fn ladj_current(tx: sql.Tx, mission_id: str, turn_id: str) -> bool needs { 
            AND t.state='running' AND t.cancel_requested=0)",
     )?
     found != 0i64
-}
-
-priv fn ladj_decode_requires(text: str) -> Vec<str> {
-    match try std.json.decode<Vec<str>>(text) {
-        .Ok(value) => value,
-        .Err(_) => [],
-    }
 }
 
 priv fn ladj_load_graph(tx: sql.Tx, mission_id: str, build_id: str) -> Option<Graph> needs { std.sys.Fs, sql.Db } fails { sql.Error } {

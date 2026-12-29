@@ -112,11 +112,6 @@ priv const CAPACITY: u64 = 2
 priv const OID_SHA1: u64 = 40
 priv const OID_SHA256: u64 = 64
 
-priv const SLICE_SELECT: str =
-    "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-            state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-     FROM blood_multi_slices"
-
 /// One stored Worker activity envelope, matching the Host journal shape.
 @derive(std.Json)
 priv struct MultiEnvelope {
@@ -2029,10 +2024,6 @@ pub fn append_worker_text(
     }
 }
 
-pub fn append_activity(tx: sql.Tx, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
-    append_activity_tx(tx, build_id, attempt_id, ts_ms, event)?
-}
-
 priv fn append_activity_tx(tx: sql.Tx, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs, sql.Db } fails { sql.Error, Error } {
     let seq = journal_head_tx(tx, build_id.clone())? + 1u64
     let envelope = MultiEnvelope {
@@ -2105,13 +2096,6 @@ pub fn replay_registered(path: str, mission_id: str, request: BuildRequest) -> O
         _ => fail .StoreUnavailable,
     }
     .Some(accepted)
-}
-
-pub fn approve_registered(path: str, mission_id: str, request: BuildRequest) -> Accepted needs {
-    host_blood.projects.Store, host_blood.projects.onboarding.Review,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random,
-} fails { Error } {
-    approve_registered_with_selections(path, mission_id, request, .None)?
 }
 
 pub fn approve_registered_with_selections(path: str, mission_id: str, request: BuildRequest, selections: Option<BuildSelections>) -> Accepted needs {

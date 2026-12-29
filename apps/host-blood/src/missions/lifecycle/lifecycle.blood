@@ -39,7 +39,6 @@ priv struct LcBuild {
 }
 
 priv struct LcMission {
-    pub mission_revision: u64,
     pub gate_revision: u64,
     pub build: Option<LcBuild>,
 }
@@ -720,7 +719,6 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
         )?
         if !rows.is_empty() {
             return LcMission {
-                mission_revision: mission_revision,
                 gate_revision: gate_revision,
                 build: .Some(LcBuild {
                     build_id: lc_text(rows, 0, 0)?,
@@ -762,7 +760,6 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
     }
 
     LcMission {
-        mission_revision: mission_revision,
         gate_revision: gate_revision,
         build: match build_id {
             .Some(id) => .Some(LcBuild { build_id: id, revision: revision, multi: false }),

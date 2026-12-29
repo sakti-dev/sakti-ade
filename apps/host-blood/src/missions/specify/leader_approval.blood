@@ -797,16 +797,6 @@ pub fn leader_approval_verify_grant(
     .Ok(current)
 }
 
-/// Check the current Build Leader authority without resolving a Project.
-pub fn leader_approval_authority_current(
-    db_path: str,
-    mission_id: str,
-    turn_id: str,
-) -> Result<(), LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
-    let _ = la_authority_path(db_path, mission_id, turn_id)?
-    .Ok(())
-}
-
 priv fn la_hash_u64(material: str) -> u64 {
     let bytes = std.hash.blake3(std.bytes.of_str(material))
     let value = 0u64
@@ -989,41 +979,6 @@ pub fn leader_approval_persist_mode_tx(
         .Ok(value) => value,
         .Err(_) => .Err(.StoreUnavailable),
     }
-}
-
-/// Apply one Build Leader approval mode change in its own transaction,
-/// retiring earlier session grants for the Mission exactly as the composer
-/// mode setter does.
-pub fn leader_approval_switch_mode(
-    db_path: str,
-    lease: host_blood.toolkits.codemode.ApprovalLease,
-    mode: str,
-) -> Result<bool, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
-    if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
-        return .Err(.StoreUnavailable)
-    }
-    let changed = try {
-        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            sql.tx_write(|mut tx: sql.Tx| -> bool {
-                let allowed = match try la_persist_mode_sql_tx(tx, lease.clone(), mode.clone()) {
-                    .Ok(value) => match value {
-                        .Ok(ok) => ok,
-                        .Err(_) => return false,
-                    },
-                    .Err(_) => return false,
-                }
-                if !allowed { return false }
-                if lc_table_exists(tx, "blood_codemode_approval_session_grants") {
-                    let _ = sql_exec_tx(tx,
-                        "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
-                        [sql.text(lease.mission_id.clone())],
-                    )?
-                }
-                true
-            })?
-        }
-    } catch { _ => return .Err(.StoreUnavailable) }
-    .Ok(changed)
 }
 
 /// Live `ApprovalAuthority` layer for the existing approval admission seam.

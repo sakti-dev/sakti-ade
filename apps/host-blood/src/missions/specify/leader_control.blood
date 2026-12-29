@@ -1344,31 +1344,6 @@ pub fn verify_request_evidence(
     .Ok("{\"status\":\"staged\"}".clone())
 }
 
-/// Read one staged rework outcome for the Verify settlement owner.
-pub fn leader_rework_outcome(
-    path: str, turn_id: str,
-) -> Option<(str, Option<str>, str, str)> needs { std.sys.Fs, std.sys.Clock } {
-    if !(std.sys.Fs.exists(path) ?? false) { return .None }
-    let found = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Option<(str, Option<str>, str, str)> {
-                if !lc_table_exists(tx, "blood_leader_rework_outcomes") { return .None }
-                let rows = sql_rows_tx(tx,
-                    "SELECT outcome,payload_json,mission_id,build_id FROM blood_leader_rework_outcomes WHERE turn_id=?",
-                    [sql.text(turn_id)],
-                ) catch { _ => return .None }
-                if rows.is_empty() { return .None }
-                let outcome = lc_text(rows, 0, 0) ?? return .None
-                let payload = lc_text(rows, 0, 1)
-                let mission_id = lc_text(rows, 0, 2) ?? return .None
-                let build_id = lc_text(rows, 0, 3) ?? return .None
-                .Some((outcome, payload, mission_id, build_id))
-            })?
-        }
-    } catch { _ => return .None }
-    found
-}
-
 priv fn lc_normalize_owned_path(path: str) -> str {
     let trimmed = path.trim()
     let start: u64 = 0u64

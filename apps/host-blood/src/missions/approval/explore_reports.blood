@@ -9,9 +9,6 @@ pub struct ExploreReportAttachment {
 
 pub const MISSION_EXPLORE_REPORT_LIMIT: u64 = 8u64
 
-pub const PINNED_EXPLORE_REPORT_SQL: str =
-    "SELECT attempt_id FROM mission_explore_reports WHERE mission_id=? AND worker_id=?"
-
 @derive(Copy)
 pub enum ExploreReportError {
     InvalidRequest,
@@ -44,17 +41,6 @@ priv fn er_canonical_uuid(value: str) -> bool {
         return false
     }
     std.Uuid.text(parsed) == value
-}
-
-/// Resolve the completed Captain Explore attempt for one worker inside the
-/// caller's transaction. The evidence must be completed, readable, mounted
-/// only inside the Mission's Projects, and have no explicit path restriction.
-pub fn completed_attempt_in_db(
-    tx: sql.Tx,
-    worker_id: str,
-    project_ids: Vec<str>,
-) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    er_completed_attempt_tx(tx, worker_id, project_ids)?
 }
 
 @derive(sql.Row)

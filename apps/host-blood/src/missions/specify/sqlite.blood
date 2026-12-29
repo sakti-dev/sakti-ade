@@ -28,13 +28,6 @@ priv fn sql_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { s
     }
 }
 
-priv fn sql_exec_auto(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
 priv fn sql_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
     match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
         sql.BatchOut.Exec { changes } => changes,
@@ -1347,19 +1340,6 @@ pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Cloc
     if rows.is_empty() { return .None }
     let selection = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 2)?) ?? fail StoreError.Unavailable
     .Some(QueuedJob { mission_id: text_cell(rows, 0, 0)?, turn_id: text_cell(rows, 0, 1)?, selection })
-}
-
-pub fn single_project(path: str, mission_id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
-    let members = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Vec<str> {
-                mission_members(tx, mission_id)?
-            })?
-        }
-    } catch { _ => fail StoreError.Unavailable }
-    if members.len() != 1 { fail .WrongPhase }
-    members[0].clone()
 }
 
 pub fn poll_activity(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {

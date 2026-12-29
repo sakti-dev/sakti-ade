@@ -178,12 +178,6 @@ priv fn validate_inner(
     content
 }
 
-/// Validate the structured result list exactly as `validate_deliverables` does.
-pub fn validate_deliverables(deliverables: Vec<Deliverable>, project_ids: Vec<str>, member_ids: Vec<str>) fails { ProposalError } {
-    let empty = Set.new<str>()
-    validate_deliverables_inner(deliverables, project_ids, member_ids, empty, false)?
-}
-
 /// Validate the result list against the exact saved reviewable document ids.
 pub fn validate_deliverables_with_references(
     deliverables: Vec<Deliverable>,

@@ -19,7 +19,6 @@ priv const MS_BASE_B: str = "2222222222222222222222222222222222222222"
 priv const MS_BASE_C: str = "3333333333333333333333333333333333333333"
 priv const MS_COMMIT_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 priv const MS_COMMIT_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-priv const MS_COMMIT_C: str = "cccccccccccccccccccccccccccccccccccccccc"
 
 priv const MS_BASE_SCHEMA: str = """
 CREATE TABLE mission_proposals (

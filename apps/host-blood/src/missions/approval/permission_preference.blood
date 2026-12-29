@@ -6,12 +6,6 @@ pub struct MissionPermissionPick {
     pub permission_mode: host_blood.workers.CapabilityMode,
 }
 
-/// Write the canonical composer preference within the caller's transaction.
-pub const MISSION_PERMISSION_OVERRIDE_SQL: str = """
-INSERT INTO mission_permission_overrides(mission_id,mode) VALUES (?,?)
-ON CONFLICT(mission_id) DO UPDATE SET mode=excluded.mode
-"""
-
 /// The canonical Host permission spellings shared with Rust.
 pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
     match mode {

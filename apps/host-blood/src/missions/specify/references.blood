@@ -552,10 +552,6 @@ priv fn ref_optional_blob_cell(rows: sql.Rows, ordinal: u64, column: u64) -> Opt
     sql_blob_cell(rows, ordinal, column)
 }
 
-priv fn ref_optional_param(value: Option<str>) -> sql.Val {
-    host_blood.db.sql_opt_text(value)
-}
-
 priv fn ref_query(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db, std.sys.Fs } fails { ReferenceError } {
     sql_rows_tx(tx, s, params) catch {
         _ => fail ReferenceError.Database,
@@ -1243,7 +1239,6 @@ priv fn ref_worktree_text(root: str, path: str) -> str needs { std.sys.Fs } fail
 }
 
 priv struct RefCaptured {
-    pub expected: u64,
     pub content: ReferenceContent,
     pub references: Option<Vec<ResolvedReference>>,
     pub check_snapshot: Option<VerificationCheckSnapshot>,
@@ -1464,7 +1459,6 @@ priv fn ref_preflight(
 }
 
 priv fn ref_capture(
-    expected: u64,
     content: ReferenceContent,
     references: Option<Vec<ReferenceSelection>>,
     locations: Map<str, RefRegistration>,
@@ -1541,7 +1535,6 @@ priv fn ref_capture(
         }
     }
     RefCaptured {
-        expected: expected,
         content: content.clone(),
         references: resolved,
         check_snapshot: .None,
@@ -1783,7 +1776,6 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
         return ReferenceSaveOutcome { saved: saved, replayed: true }
     }
     let captured = ref_capture(
-        expected,
         preflight.content.clone(),
         .Some(draft.references.clone()),
         preflight.locations.clone(),

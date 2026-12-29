@@ -187,11 +187,6 @@ priv struct PreviewCheckSnapshotRow {
 }
 
 @derive(sql.Row)
-priv struct PreviewDigestRow {
-    pub verification_check_sha256: Option<str>,
-}
-
-@derive(sql.Row)
 priv struct PreviewApprovedRevisionRow {
     pub approved_revision: Option<i64>,
 }
@@ -204,11 +199,6 @@ priv struct PreviewReferenceRow {
     pub content: str,
 }
 
-@derive(sql.Row)
-priv struct PreviewContentRow {
-    pub content: str,
-}
-
 priv struct GitAnswer {
     pub code: i64,
     pub out: Vec<u8>,
@@ -218,7 +208,6 @@ const BRANCH_PREFIX: str = "refs/heads/"
 const GIT_TIMEOUT_NS: u64 = 25000000000u64
 const GIT_OUTPUT_LIMIT: u64 = 1048576u64
 const DOCUMENT_LIMIT: u64 = 64 * 1024
-const CHECK_LIMIT: u64 = 16 * 1024
 
 pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
@@ -924,17 +913,6 @@ pub fn check_snapshot_digest_in_tx(
     let actual = sha256_of_text(text.clone()) ?? fail PreviewError.CheckUnavailable
     if actual != sha { fail PreviewError.CheckUnavailable }
     sha
-}
-
-/// Re-read the frozen snapshot digest inside the approval write transaction.
-pub fn check_snapshot_digest_in_db(
-    tx: sql.Tx,
-    mission_id: str,
-    revision: u64,
-    project_id: str,
-    check: host_blood.missions.specify.VerificationCheck,
-) -> str needs { sql.Db } fails { sql.Error, PreviewError } {
-    check_snapshot_digest_in_tx(tx, mission_id, revision, project_id, check)?
 }
 
 @derive(std.Json)

@@ -6,16 +6,6 @@ priv const LEADER_TURN_BUILD_SCHEMA: str =
         build_id TEXT NOT NULL REFERENCES build_authorizations(build_id)
     ) STRICT;"
 
-/// Coordination is offered only after the Host resolves an active Build
-/// for the same Mission and a Leader turn with live Build authority.
-pub fn live_leader_tool_names() -> Vec<str> {
-    ["orchestration.status", "worker.message", "work_slice.manage",
-     "orchestration.launch", "orchestration.freeze", "build.retry_preparation",
-     "work_slice.propose_adjustment", "work_slice.propose_rework",
-     "work_slice.report_scope_hold", "verify.request_evidence",
-     "worker.list", "worker.status", "worker.read"]
-}
-
 /// Read-only tools for a Leader turn on a completed Mission. The same
 /// callable read and observation surfaces stay available, without any
 /// Build mutation or takeover authority.
@@ -312,7 +302,6 @@ pub struct LeaderTurnCapabilities {
     pub preparation: str,
     pub delivery_phase: str,
     pub active: bool,
-    pub merge_fenced: bool,
     pub rework: bool,
     pub freeze_step_ids: Vec<str>,
     pub tools: Vec<str>,
@@ -456,7 +445,7 @@ priv fn leader_turn_capabilities_tx(
             return .Ok(LeaderTurnCapabilities {
                 mission_id: mission_id.clone(), build_id: "", turn_id: turn_id.clone(), source: source,
                 phase: "inactive".clone(), preparation: "".clone(), delivery_phase: "".clone(),
-                active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+                active: false, rework: false, freeze_step_ids: [], tools: tools,
             })
         }
         let revision = ll_u64(turn_rows, 0, 4) ?? 0u64
@@ -470,14 +459,14 @@ priv fn leader_turn_capabilities_tx(
         return .Ok(LeaderTurnCapabilities {
             mission_id: mission_id.clone(), build_id: "", turn_id: turn_id.clone(), source: source,
             phase: "specify".clone(), preparation: "".clone(), delivery_phase: "specify".clone(),
-            active: true, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+            active: true, rework: false, freeze_step_ids: [], tools: tools,
         })
     }
     if admitted_build != .Some(build_id.clone()) {
         return .Ok(LeaderTurnCapabilities {
             mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
             phase: "inactive".clone(), preparation: "".clone(), delivery_phase: "".clone(),
-            active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+            active: false, rework: false, freeze_step_ids: [], tools: tools,
         })
     }
     let stamp = if ll_table_exists(tx, "specify_approvals") {
@@ -520,7 +509,7 @@ priv fn leader_turn_capabilities_tx(
         return .Ok(LeaderTurnCapabilities {
             mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
             phase: "inactive".clone(), preparation: "".clone(), delivery_phase: "".clone(),
-            active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+            active: false, rework: false, freeze_step_ids: [], tools: tools,
         })
     }
     let .Some(raw_phase) = ll_text(stamp, 0, 0) else { return .Err(.StoreUnavailable) }
@@ -551,7 +540,7 @@ priv fn leader_turn_capabilities_tx(
             mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
             phase: if completed { "done".clone() } else { "build".clone() },
             preparation: preparation, delivery_phase: raw_phase, active: false,
-            merge_fenced: true, rework: false, freeze_step_ids: [], tools: tools,
+            rework: false, freeze_step_ids: [], tools: tools,
         })
     }
     tools.push("worker.list")
@@ -566,7 +555,7 @@ priv fn leader_turn_capabilities_tx(
         return .Ok(LeaderTurnCapabilities {
             mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
             phase: "build".clone(), preparation: preparation, delivery_phase: raw_phase,
-            active: false, merge_fenced: false, rework: true, freeze_step_ids: [], tools: tools,
+            active: false, rework: true, freeze_step_ids: [], tools: tools,
         })
     }
     if (raw_phase == "verify" || raw_phase == "in_review") && source == "human" {
@@ -574,7 +563,7 @@ priv fn leader_turn_capabilities_tx(
         return .Ok(LeaderTurnCapabilities {
             mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
             phase: "done".clone(), preparation: preparation, delivery_phase: raw_phase,
-            active: false, merge_fenced: false, rework: false, freeze_step_ids: [], tools: tools,
+            active: false, rework: false, freeze_step_ids: [], tools: tools,
         })
     }
     let active = raw_phase == "build"
@@ -620,16 +609,6 @@ priv fn leader_turn_capabilities_tx(
     .Ok(LeaderTurnCapabilities {
         mission_id: mission_id.clone(), build_id: build_id, turn_id: turn_id.clone(), source: source,
         phase: phase, preparation: preparation, delivery_phase: raw_phase, active: active,
-        merge_fenced: false, rework: false, freeze_step_ids: freeze_step_ids, tools: tools,
+        rework: false, freeze_step_ids: freeze_step_ids, tools: tools,
     })
-}
-
-/// Convenience wrapper for the run loop: exact tools or none on refusal.
-pub fn live_leader_tool_names_for(
-    db_path: str, mission_id: str, turn_id: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
-    match leader_turn_capabilities(db_path, mission_id, turn_id) {
-        .Ok(capabilities) => capabilities.tools,
-        .Err(_) => [],
-    }
 }

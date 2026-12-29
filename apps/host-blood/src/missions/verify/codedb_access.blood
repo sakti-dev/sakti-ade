@@ -162,33 +162,6 @@ priv fn verify_scan_view(
     }
 }
 
-/// Bind Code Mode execution for one Verify reviewer turn to its Host-issued
-/// scope and delivery pins, including the pinned candidate scan when CodeDB is
-/// absent. Every script gets a fresh dispatcher over the same pinned candidate;
-/// the provider cannot widen either the scope or Project set.
-pub layer VerifyCodeModeRuntime(
-    helper: str,
-    scope: host_blood.toolkits.codemode.RunScope,
-    pins: Vec<host_blood.missions.delivery.ProjectPin>,
-): host_blood.toolkits.codemode.Runtime needs {
-    host_blood.toolkits.codemode.CodeDbBackend,
-    host_blood.projects.Store,
-    host_blood.projects.CheckoutResolver,
-    host_blood.toolkits.codemode.Cancellation,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
-} {
-    fn execute(
-        script: host_blood.toolkits.codemode.Script,
-    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
-        provide {
-            VerifyCodeDbAccess(scope.clone(), pins.clone()),
-            VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
-        } {
-            run_verify_script(helper.clone(), script)?
-        }
-    }
-}
-
 priv fn run_verify_script(
     helper: str,
     script: host_blood.toolkits.codemode.Script,
