@@ -22,7 +22,7 @@ priv fn delivery_tick(path: str, recover: bool) -> i32 needs {
         host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git,
         host_blood.missions.integration.Git.Host,
-        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
+        host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
     } {
         let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR")
         let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER")

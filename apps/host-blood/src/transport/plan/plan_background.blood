@@ -121,7 +121,7 @@ priv fn captain_background_tick(path: str) -> i32 needs {
     provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
+        host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
         PlanSubagentAuthority(candidate.parent.turn_id, candidate.parent_stamp, .Some(path.clone())),
     } {
         let resolved = captain_background_grant(path, candidate) catch {

@@ -1,0 +1,234 @@
+namespace host_blood.agents.providers.codex
+
+// Starter draft for apps/host/src/harnesses/providers/codex/plan.rs
+// Codex rollout checkpoint validation and continuity binding.
+
+pub const CODEX_ROLLOUT_LIMIT: u64 = 8 * 1024 * 1024
+
+@derive(std.Json, Eq)
+pub struct CodexRollout {
+    pub path: str,
+    pub text: str,
+    pub latest_completed: Option<str> = .None,
+    pub effective_effort: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum CodexPlanError {
+    PolicyUnsupported,
+    ReplyTooLarge,
+    Unavailable,
+    Protocol,
+}
+
+priv fn cdx_plan_digits(value: str, length: u64) -> bool {
+    if value.len() != length {
+        return false
+    }
+    let bytes: [u8] = value
+    for byte in bytes {
+        if byte < 48u8 || byte > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate rollout path shape (`sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`),
+/// UUID id, size <= 8 MiB, trailing newline, and `session_meta` header line.
+/// Port from `apps/host/src/harnesses/providers/codex/plan.rs:47-89`.
+pub fn codex_rollout_valid(rollout: CodexRollout, cwd: str, id: str) -> bool {
+    let components = rollout.path.split("/")
+    if components.len() != 5u64 {
+        return false
+    }
+    if components[0] != "sessions"
+        || !cdx_plan_digits(components[1], 4u64)
+        || !cdx_plan_digits(components[2], 2u64)
+        || !cdx_plan_digits(components[3], 2u64)
+    {
+        return false
+    }
+    if !components[4].starts_with("rollout-")
+        || !components[4].ends_with("-${id}.jsonl")
+    {
+        return false
+    }
+    let parsed = std.Uuid.parse(id) ?? return false
+    if std.Uuid.text(parsed) != id {
+        return false
+    }
+    if rollout.text.len() > CODEX_ROLLOUT_LIMIT || !rollout.text.ends_with("\n") {
+        return false
+    }
+    let newline = rollout.text.find("\n") ?? return false
+    let raw_line = rollout.text[0u64..newline]
+    let first_line = if raw_line.len() > 0u64 && raw_line.byte(raw_line.len() - 1u64) == 13u8 {
+        raw_line[0u64..raw_line.len() - 1u64].clone()
+    } else {
+        raw_line.clone()
+    }
+    let header = std.json.decode<std.json.Value>(first_line.clone()) ?? return false
+    let header_type: Option<str> = match header.get_view("type") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if header_type != .Some("session_meta") {
+        return false
+    }
+    let .Some(payload) = header.get_view("payload") else { return false }
+    let payload_id: Option<str> = match payload.get_view("id") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if payload_id != .Some(id.clone()) {
+        return false
+    }
+    let payload_cwd: Option<str> = match payload.get_view("cwd") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if payload_cwd != .Some(cwd.clone()) {
+        return false
+    }
+    match payload.get_view("forked_from_id") {
+        .Some(value) => if !value.is_null() { return false },
+        .None => (),
+    }
+    true
+}
+
+/// Validate every line of a continuity rollout record (no duplicate session_meta,
+/// openai provider, matching cwd/session_id/thread_id, no forked_from_id).
+/// Port from `apps/host/src/harnesses/providers/codex/plan.rs:90-128`.
+pub fn codex_rollout_continuity_valid(rollout: CodexRollout, cwd: str, id: str) -> bool {
+    let lines = rollout.text.lines()
+    if lines.is_empty() {
+        return false
+    }
+    let header_line = lines[0].clone()
+    let header = std.json.decode<std.json.Value>(header_line.clone()) ?? return false
+    let header_bytes = std.bytes.of_str(header_line)
+    if !host_blood.util.json_unique(std.json.Cursor.new(header_bytes)) {
+        return false
+    }
+    let header_type: Option<str> = match header.get_view("type") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if header_type != .Some("session_meta") {
+        return false
+    }
+    let .Some(meta_payload) = header.get_view("payload") else { return false }
+    let meta_id: Option<str> = match meta_payload.get_view("id") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if meta_id != .Some(id.clone()) {
+        return false
+    }
+    let meta_provider: Option<str> = match meta_payload.get_view("model_provider") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if meta_provider != .Some("openai") {
+        return false
+    }
+    match meta_payload.get_view("forked_from_id") {
+        .Some(value) => if !value.is_null() { return false },
+        .None => (),
+    }
+    let meta_cwd: Option<str> = match meta_payload.get_view("cwd") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if meta_cwd != .Some(cwd.clone()) {
+        return false
+    }
+    let count: u64 = 0u64
+    for i in 1u64..lines.len() {
+        let line = lines[i].clone()
+        let row = std.json.decode<std.json.Value>(line.clone()) ?? return false
+        let line_bytes = std.bytes.of_str(line)
+        if !host_blood.util.json_unique(std.json.Cursor.new(line_bytes)) {
+            return false
+        }
+        let .Some(payload) = row.get_view("payload") else { return false }
+        if payload.kind() != .Object {
+            return false
+        }
+        let row_type: Option<str> = match row.get_view("type") {
+            .Some(value) => value.as_str(),
+            .None => .None,
+        }
+        let .Some(type_text) = row_type else { return false }
+        if type_text.is_empty() || type_text.len() > 256u64 || type_text == "session_meta" {
+            return false
+        }
+        match payload.get_view("forked_from_id") {
+            .Some(value) => if !value.is_null() { return false },
+            .None => (),
+        }
+        match payload.get_view("session_id") {
+            .Some(value) => {
+                let session_id: Option<str> = value.as_str()
+                if session_id != .Some(id.clone()) {
+                    return false
+                }
+            },
+            .None => (),
+        }
+        match payload.get_view("thread_id") {
+            .Some(value) => {
+                let thread_id: Option<str> = value.as_str()
+                if thread_id != .Some(id.clone()) {
+                    return false
+                }
+            },
+            .None => (),
+        }
+        match payload.get_view("model_provider") {
+            .Some(value) => {
+                let provider: Option<str> = value.as_str()
+                if provider != .Some("openai") {
+                    return false
+                }
+            },
+            .None => (),
+        }
+        let has_cwd = payload.get_view("cwd") is .Some(_)
+        if type_text == "turn_context" || has_cwd {
+            let row_cwd: Option<str> = match payload.get_view("cwd") {
+                .Some(value) => value.as_str(),
+                .None => .None,
+            }
+            if row_cwd != .Some(cwd.clone()) {
+                return false
+            }
+        }
+        count += 1u64
+    }
+    count != 0u64
+}
+
+/// Compute the role domain string per `Binding::new` (plan.rs:146-152).
+pub fn codex_binding_domain(role: Option<str>, native_delivery: bool) -> str fails { CodexPlanError } {
+    match role {
+        .Some(r) => {
+            if !native_delivery { fail .PolicyUnsupported }
+            "codex-codemode-${r}-v2"
+        },
+        .None => {
+            if native_delivery { fail .PolicyUnsupported }
+            "codex-plan-v1"
+        },
+    }
+}
+
+/// Whether a role allows replacing an incompatible saved checkpoint with a fresh session.
+pub fn codex_role_allows_replacement(role: Option<str>) -> bool {
+    match role {
+        .Some("leader") | .Some("onboarding") => true,
+        _ => false,
+    }
+}

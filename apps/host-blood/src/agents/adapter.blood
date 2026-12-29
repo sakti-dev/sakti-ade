@@ -114,3 +114,19 @@ pub service AcpReply {
     fn reply(run_id: str, frame: str) fails { AdapterError }
     fn reply_tool(run_id: str, reply: ProviderToolReply) fails { AdapterError }
 }
+
+/// Default managed provider selection used when no explicit override is recorded.
+pub fn managed_default() -> Selection {
+    Selection { configuration: Configuration { agent_id: "vibe" } }
+}
+
+/// Build ACP-style prompt blocks: completed history first, then the new text.
+pub fn prompt_blocks(request: RunRequest) -> str {
+    let out = "["
+    for exchange in request.history {
+        out.push("{\"type\":\"text\",\"text\":${std.json.encode(exchange.user_text)}},")
+        out.push("{\"type\":\"text\",\"text\":${std.json.encode(exchange.assistant_text)}},")
+    }
+    out.push("{\"type\":\"text\",\"text\":${std.json.encode(request.text)}}]")
+    out
+}

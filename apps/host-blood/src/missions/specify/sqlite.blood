@@ -369,7 +369,7 @@ pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallb
         fail StoreError.InvalidRequest
     }
     let raw = std.json.encode(RequestedSpecifySelection { selection: request.selection.clone() })
-    let legacy = std.json.encode(request.selection ?? host_blood.harnesses.providers.vibe.managed_default())
+    let legacy = std.json.encode(request.selection ?? host_blood.agents.managed_default())
     if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
     let previous = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<TurnRecord> {

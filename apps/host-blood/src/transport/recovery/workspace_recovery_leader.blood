@@ -50,7 +50,7 @@ pub service LeaderRecoveryAuthority {
 /// Uses `SAKTI_BLOOD_DATA_DIR` for mount-root verification; fails closed when
 /// unset or when any evidence is missing or altered.
 pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
-    host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    host_blood.agents.Selections, host_blood.agents.providers.pi.PiIdentityResolver,
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn selection_available(
@@ -81,7 +81,7 @@ pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
         match try {
-            host_blood.harnesses.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "leader")?
+            host_blood.agents.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "leader")?
         } {
             .Ok(_) => true,
             .Err(_) => false,
@@ -89,13 +89,13 @@ pub layer LeaderRecoveryAuthority.Local: LeaderRecoveryAuthority needs {
     }
 
     fn continuation_available() -> bool {
-        host_blood.harnesses.providers.pi.pi_native_launcher_available()
+        host_blood.agents.providers.pi.pi_native_launcher_available()
     }
 }
 
 /// Explicit-root variant of [[LeaderRecoveryAuthority.Local]].
 pub layer LeaderRecoveryAuthority.LocalAt(root: str): LeaderRecoveryAuthority needs {
-    host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    host_blood.agents.Selections, host_blood.agents.providers.pi.PiIdentityResolver,
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn selection_available(
@@ -125,7 +125,7 @@ pub layer LeaderRecoveryAuthority.LocalAt(root: str): LeaderRecoveryAuthority ne
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
         match try {
-            host_blood.harnesses.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "leader")?
+            host_blood.agents.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "leader")?
         } {
             .Ok(_) => true,
             .Err(_) => false,
@@ -133,7 +133,7 @@ pub layer LeaderRecoveryAuthority.LocalAt(root: str): LeaderRecoveryAuthority ne
     }
 
     fn continuation_available() -> bool {
-        host_blood.harnesses.providers.pi.pi_native_launcher_available()
+        host_blood.agents.providers.pi.pi_native_launcher_available()
     }
 }
 

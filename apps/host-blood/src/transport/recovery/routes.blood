@@ -38,12 +38,12 @@ pub layer WorkspaceRecoveryApi.Live: WorkspaceRecoveryApi needs {
         try {
             provide {
                 sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
-                host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
+                host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
                 host_blood.agents.Profiles.Sqlite(path),
                 host_blood.agents.Preferences.Sqlite(path),
                 host_blood.agents.Selections.Live,
-                host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
-                host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
+                host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
+                host_blood.agents.providers.pi.PiIdentity.Local(root.clone()),
                 OnboardingRecoveryAuthority.Local,
                 CaptainRecoveryAuthority.Local,
                 LeaderRecoveryAuthority.LocalAt(root.clone()),
@@ -73,12 +73,12 @@ pub layer WorkspaceRecoveryApi.Live: WorkspaceRecoveryApi needs {
         try {
             provide {
                 sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
-                host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
+                host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
                 host_blood.agents.Profiles.Sqlite(path),
                 host_blood.agents.Preferences.Sqlite(path),
                 host_blood.agents.Selections.Live,
-                host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
-                host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
+                host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
+                host_blood.agents.providers.pi.PiIdentity.Local(root.clone()),
                 OnboardingRecoveryAuthority.Local,
                 CaptainRecoveryAuthority.Local,
                 LeaderRecoveryAuthority.LocalAt(root.clone()),

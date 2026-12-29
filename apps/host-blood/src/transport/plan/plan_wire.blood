@@ -112,10 +112,10 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
     let input = std.json.decode<PlanSubmissionRequest>(text) ?? return iroh_error(400, "invalid_request")
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-    let default: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.harnesses.providers.vibe.managed_default()) }
+    let default: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
         host_blood.plan.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
+        host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
         host_blood.agents.Selections.Live,
     } {
@@ -214,7 +214,7 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
-    provide { host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd) } {
+    provide { host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd) } {
         let started = host_blood.plan.begin_with_context(request_id, context.clone(), .None) ?? return -1
         let .Running(run) = started else { return 1 }
         let prepared_selection: Option<host_blood.agents.Configuration> = match run.prepared_input.clone() {

@@ -64,7 +64,7 @@ priv fn proposal_revision_request_ctx(ctx: RequestCtx) -> str needs {
     provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
+        host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path),
     } {
@@ -81,7 +81,7 @@ priv fn proposal_revision_get(proposal_id: str) -> Option<str> needs {
     provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
+        host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path),
     } {

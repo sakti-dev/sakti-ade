@@ -629,7 +629,7 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
             let wrong = host_blood.toolkits.codemode.AssessmentBinding {
                 kind: .Merge, session_id: "session-1", attempt_id: "attempt-1",
                 parent_id: MA_OP.clone(), mission_id: MA_MISSION.clone(), seal: "seal",
-                selection_json: std.json.encode(host_blood.harnesses.providers.vibe.managed_default()),
+                selection_json: std.json.encode(host_blood.agents.managed_default()),
             }
             assert !mat_owner_current(path.clone(), wrong)
             let worker = host_blood.toolkits.codemode.AssessmentBinding {

@@ -17,3 +17,29 @@ pub fn hex_nibble(byte: u8) -> Option<u8> {
     if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
     .None
 }
+
+/// Canonical RFC 4122 version-4 UUID check, matching `context::uuid`.
+pub fn valid_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    for ordinal in 0..36 {
+        let byte = value.byte(ordinal)
+        if ordinal == 8 || ordinal == 13 || ordinal == 18 || ordinal == 23 {
+            if byte != 45 {
+                return false
+            }
+        } else if ordinal == 14 {
+            if byte != 52 {
+                return false
+            }
+        } else if ordinal == 19 {
+            if byte != 56 && byte != 57 && byte != 97 && byte != 98 && byte != 65 && byte != 66 {
+                return false
+            }
+        } else if hex_nibble(byte) is .None {
+            return false
+        }
+    }
+    true
+}

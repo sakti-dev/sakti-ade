@@ -21,7 +21,7 @@ pub fn prepare_acp_input(request: host_blood.agents.RunRequest) -> PreparedAcpIn
     PreparedAcpInput {
         operation: request.request_id.clone(),
         selection: request.effective_selection.configuration.clone(),
-        blocks: host_blood.harnesses.providers.vibe.prompt_blocks(request),
+        blocks: host_blood.agents.prompt_blocks(request),
     }
 }
 
@@ -32,7 +32,7 @@ pub fn record_started_acp_input(
 ) -> () needs { std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(path) ?? false) { return }
     let captured_ms = host_blood.projects.onboarding.now_ms()
-    if input.selection.agent_id == host_blood.harnesses.providers.vibe.VIBE_AGENT_ID {
+    if input.selection.agent_id == host_blood.agents.providers.vibe.VIBE_AGENT_ID {
         let saved = try record_fresh_vibe_input(path, purpose, input, captured_ms)
         if saved is .Ok(true) { return }
     }

@@ -1,0 +1,319 @@
+namespace host_blood.agents.providers.pi
+
+/// Same bound as the Rust Host's `disk::read` probe read.
+priv const PE_PROBE_LIMIT: u64 = 128 * 1024
+
+/// Build the exact `roles::runtime` hash input for the fixed Pi record:
+/// domain, key and version bytes, then serde_json's tuple encoding of the
+/// canonical path and `Observation::fingerprint` tuple.
+pub fn pi_runtime_stamp_material(canonical_path: str, fingerprint: (u64, u64, i64, i64)) -> str {
+    let path_json = std.json.encode(canonical_path)
+    "sakti.plan.runtime.v1pi0.0.36[${path_json},[${fingerprint.0},${fingerprint.1},${fingerprint.2},${fingerprint.3}]]"
+}
+
+// --- Manual observation JSON boundary --------------------------------------
+
+priv struct PiProbeObservation {
+    pub executable: str,
+    pub fingerprint: (u64, u64, i64, i64),
+    pub agent_id: str,
+    pub availability: host_blood.agents.Availability,
+}
+
+priv fn pe_str(c: std.json.Cursor) -> Option<str> {
+    if host_blood.util.json_kind(c) != .Some(.Str) { return .None }
+    match try c.as_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pe_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(field) = host_blood.util.json_field(c, key) else { return .None }
+    pe_str(field)
+}
+
+priv fn pe_u64(c: std.json.Cursor) -> Option<u64> {
+    if host_blood.util.json_kind(c) != .Some(.Number) { return .None }
+    match try c.as_u64() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pe_i64(c: std.json.Cursor) -> Option<i64> {
+    if host_blood.util.json_kind(c) != .Some(.Number) { return .None }
+    match try c.as_i64() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pe_fingerprint(c: std.json.Cursor) -> Option<(u64, u64, i64, i64)> {
+    if host_blood.util.json_kind(c) != .Some(.Array) { return .None }
+    let it = c
+    let dev = {
+        let .Some(dev_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
+        pe_u64(dev_cursor) ?? return .None
+    }
+    let ino = {
+        let .Some(ino_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
+        pe_u64(ino_cursor) ?? return .None
+    }
+    let ctime = {
+        let .Some(ctime_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
+        pe_i64(ctime_cursor) ?? return .None
+    }
+    let nsec = {
+        let .Some(nsec_cursor) = host_blood.util.json_next_elem(mut it) else { return .None }
+        pe_i64(nsec_cursor) ?? return .None
+    }
+    match host_blood.util.json_next_elem(mut it) {
+        .Some(_) => return .None,
+        .None => (),
+    }
+    .Some((dev, ino, ctime, nsec))
+}
+
+priv fn pe_validate_models(descriptor: std.json.Cursor) -> bool {
+    let .Some(models) = host_blood.util.json_field(descriptor, "models") else { return false }
+    if host_blood.util.json_kind(models) != .Some(.Array) { return false }
+    let it = models
+    loop {
+        match host_blood.util.json_next_elem(mut it) {
+            .Some(model) => {
+                if host_blood.util.json_kind(model) != .Some(.Object) { return false }
+                let .Some(_) = pe_str_field(model, "model_id") else { return false }
+                let .Some(_) = pe_str_field(model, "name") else { return false }
+            },
+            .None => break,
+        }
+    }
+    true
+}
+
+priv fn pe_validate_option_values(option: std.json.Cursor) -> bool {
+    let .Some(values) = host_blood.util.json_field(option, "values") else { return false }
+    if host_blood.util.json_kind(values) != .Some(.Array) { return false }
+    let it = values
+    loop {
+        match host_blood.util.json_next_elem(mut it) {
+            .Some(value) => {
+                let .Some(_) = pe_str(value) else { return false }
+            },
+            .None => break,
+        }
+    }
+    true
+}
+
+priv fn pe_validate_options(descriptor: std.json.Cursor) -> bool {
+    let .Some(options) = host_blood.util.json_field(descriptor, "options") else { return false }
+    if host_blood.util.json_kind(options) != .Some(.Array) { return false }
+    let it = options
+    loop {
+        match host_blood.util.json_next_elem(mut it) {
+            .Some(option) => {
+                if host_blood.util.json_kind(option) != .Some(.Object) { return false }
+                let .Some(_) = pe_str_field(option, "option_id") else { return false }
+                let .Some(_) = pe_str_field(option, "name") else { return false }
+                if !pe_validate_option_values(option) { return false }
+            },
+            .None => break,
+        }
+    }
+    true
+}
+
+priv fn pe_parse_observation(text: str) -> Option<PiProbeObservation> {
+    // Validate the whole document and trailing bytes before field lookups.
+    let _ = std.json.decode<std.json.Value>(text.clone()) ?? return .None
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    if host_blood.util.json_kind(root) != .Some(.Object) { return .None }
+    let .Some(executable) = pe_str_field(root, "executable") else { return .None }
+    let .Some(fingerprint_cursor) = host_blood.util.json_field(root, "fingerprint") else { return .None }
+    let .Some(fingerprint) = pe_fingerprint(fingerprint_cursor) else { return .None }
+    let .Some(descriptor) = host_blood.util.json_field(root, "descriptor") else { return .None }
+    if host_blood.util.json_kind(descriptor) != .Some(.Object) { return .None }
+    let .Some(agent_id) = pe_str_field(descriptor, "agent_id") else { return .None }
+    let .Some(_) = pe_str_field(descriptor, "name") else { return .None }
+    let .Some(availability_text) = pe_str_field(descriptor, "availability") else { return .None }
+    let availability = match availability_text {
+        "available" => host_blood.agents.Availability.Available,
+        "unavailable" => host_blood.agents.Availability.Unavailable,
+        "unsupported" => host_blood.agents.Availability.Unsupported,
+        _ => return .None,
+    }
+    if !pe_validate_models(descriptor) || !pe_validate_options(descriptor) {
+        return .None
+    }
+    .Some(PiProbeObservation {
+        executable: executable,
+        fingerprint: fingerprint,
+        agent_id: agent_id,
+        availability: availability,
+    })
+}
+
+// --- Manual filesystem boundary --------------------------------------------
+
+priv fn pe_stat_follow(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    let bytes = std.bytes.of_str(path)
+    let stat = std.os.stat_bytes(bytes.view_of()) catch {
+        std.os.Errno { .. } => return .None,
+    }
+    .Some(stat)
+}
+
+/// Match `launch::executable`: an absolute path whose followed metadata is a
+/// regular executable file.
+priv fn pe_executable(path: str) -> bool needs { std.os.Libc } {
+    if !std.path.is_abs(path) { return false }
+    let .Some(stat) = pe_stat_follow(path) else { return false }
+    std.sys.stat_meta(stat).kind is .File
+        && (std.sys.stat_mode(stat) & 0o111u16) != 0u16
+}
+
+/// Match `launch::trusted`'s directory rule: absolute, a directory after
+/// following links, and not group- or world-writable.
+priv fn pe_trusted_directory(dir: str) -> bool needs { std.os.Libc } {
+    if !std.path.is_abs(dir) { return false }
+    let .Some(stat) = pe_stat_follow(dir) else { return false }
+    std.sys.stat_meta(stat).kind is .Dir
+        && (std.sys.stat_mode(stat) & 0o022u16) == 0u16
+}
+
+/// `Observation::fingerprint` tuple with exact ctime seconds and nanoseconds.
+priv fn pe_observation_fingerprint(path: str) -> Option<(u64, u64, i64, i64)> needs {
+    std.os.Libc,
+} {
+    let .Some(stat) = pe_stat_follow(path) else { return .None }
+    if std.sys.stat_meta(stat).kind != .File
+        || (std.sys.stat_mode(stat) & 0o111u16) == 0u16
+    {
+        return .None
+    }
+    let ctime = std.sys.stat_ctime(stat)
+    .Some((
+        std.sys.stat_dev(stat),
+        std.sys.stat_ino(stat),
+        ctime.sec,
+        ctime.nsec,
+    ))
+}
+
+priv fn pe_trusted_pi() -> Option<str> needs { std.sys.Env, std.os.Libc } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    for dir in dirs {
+        if !pe_trusted_directory(dir) { continue }
+        let candidate = std.path.join(dir, "pi")
+        if pe_executable(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Match `rpc_program`: `SAKTI_PI_BIN` overrides trusted PATH completely and
+/// an invalid override does not fall back.
+priv fn pe_rpc_program() -> Result<str, PiWitnessError> needs {
+    std.sys.Env, std.os.Libc,
+} {
+    let override = std.os.env_bytes("SAKTI_PI_BIN")
+    if override is .Some(raw) {
+        let configured = std.text.from_utf8_slice(raw.view_of()) ?? {
+            return .Err(.Unavailable)
+        }
+        if pe_executable(configured) {
+            return .Ok(configured)
+        }
+        return .Err(.Unavailable)
+    }
+    let .Some(found) = pe_trusted_pi() else { return .Err(.Unavailable) }
+    .Ok(found)
+}
+
+priv fn pe_read_probe(root: str) -> Result<Option<PiProbeObservation>, PiWitnessError> needs {
+    std.sys.Fs,
+} {
+    let harnesses = std.path.join(root, "harnesses")
+    let pi = std.path.join(harnesses, "pi")
+    let path = std.path.join(pi, "native-probe.json")
+    let fd = std.sys.Fs.open_os(
+        std.path.OsPath.from_str(path),
+        .ReadNonBlockNoFollow,
+    ) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(.None),
+        std.sys.IoError { .. } => return .Err(.Unavailable),
+    }
+    let stat = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.Unavailable)
+        },
+    }
+    if stat.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.Unavailable)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, PE_PROBE_LIMIT + 1) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.Unavailable)
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > PE_PROBE_LIMIT {
+        return .Err(.Unavailable)
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .Err(.Unavailable)
+    let .Some(probe) = pe_parse_observation(text) else { return .Err(.Unavailable) }
+    .Ok(.Some(probe))
+}
+
+/// Match `roles::candidates` for the Pi record, including stale observations
+/// for a replaced configured executable and the availability error mapping.
+priv fn pe_candidate(root: str) -> Result<str, PiWitnessError> needs {
+    std.sys.Fs, std.sys.Env, std.os.Libc,
+} {
+    let program = pe_rpc_program()?
+    match pe_read_probe(root)? {
+        .None => .Ok(program),
+        .Some(probe) => {
+            if probe.executable != program {
+                // Replacing a configured Pi path invalidates the old observation.
+                return .Ok(program)
+            }
+            if probe.agent_id != "pi" {
+                return .Err(.Unavailable)
+            }
+            let .Some(actual) = pe_observation_fingerprint(probe.executable) else {
+                return .Err(.Unavailable)
+            }
+            if actual != probe.fingerprint {
+                return .Err(.Unavailable)
+            }
+            match probe.availability {
+                .Unsupported => return .Err(.PolicyUnsupported),
+                .Unavailable => return .Err(.AuthRequired),
+                .Available => (),
+            }
+            .Ok(probe.executable)
+        },
+    }
+}
+
+/// Resolve the role-selected Pi executable runtime stamp without launching it.
+pub fn pi_resolve_executable_stamp(root: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.os.Libc,
+} fails { PiWitnessError } {
+    let executable = pe_candidate(root)?
+    let canonical = std.path.resolve(executable) catch { _ => fail .Unavailable }
+    let .Some(fingerprint) = pe_observation_fingerprint(canonical) else {
+        fail .Unavailable
+    }
+    let material = pi_runtime_stamp_material(canonical, fingerprint)
+    let bytes = std.bytes.of_str(material)
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}

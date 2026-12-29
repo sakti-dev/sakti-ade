@@ -1005,7 +1005,7 @@ priv fn run_turn(
     }
     if tracing {
         host_blood.conversations.record_raw_prompt(
-            path.clone(), attempt_id.clone(), "subagent", host_blood.harnesses.providers.vibe.prompt_blocks(request.clone()),
+            path.clone(), attempt_id.clone(), "subagent", host_blood.agents.prompt_blocks(request.clone()),
         )
     }
     let spec = host_blood.agents.runtime.AgentSpec {

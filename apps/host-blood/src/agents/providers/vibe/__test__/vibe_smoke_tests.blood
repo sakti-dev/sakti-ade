@@ -1,0 +1,78 @@
+namespace host_blood.agents.providers.vibe
+
+// Opt-in Vibe readiness smoke check.
+//
+// This file is inert unless `SAKTI_VIBE_SMOKE=1` is set. It exists so an
+// authorized operator can confirm that an installed managed runtime still
+// answers ACP, opens a fresh session, streams text, and completes, without
+// putting a credentialed call in the default suite. It never prints, stores,
+// or asserts on account identifiers, provider stdout, or profile files.
+//
+// Preconditions: an approved Vibe account, an installed managed runtime, a
+// private `VIBE_HOME` outside any Project worktree, and a private empty cwd.
+// Set:
+//   SAKTI_VIBE_SMOKE=1
+//   SAKTI_VIBE_SMOKE_CWD=/absolute/private/empty/dir
+//   SAKTI_VIBE_SMOKE_PROGRAM=...   (optional; default `vibe-acp`)
+//   SAKTI_VIBE_SMOKE_PROMPT=...    (optional inert prompt override)
+//
+// Run from `apps/host-blood`:
+//   nix develop -c blood test src/harnesses/providers/vibe/__test__/vibe_smoke_tests.blood
+//
+// The prompt is inert: it asks for one word and forbids tool use, so no
+// repository, network, or file evidence enters the transcript.
+
+/// The single-word prompt the check sends unless the operator overrides it.
+priv fn smoke_prompt() -> str {
+    "Reply with the single word ready. Do not read files or run tools."
+}
+
+test "vibe smoke (opt-in): fresh session streams text and completes" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let enabled = std.sys.Env.var("SAKTI_VIBE_SMOKE") ?? ""
+        if enabled != "1" {
+            // Not authorized: leave the suite green and call nothing.
+            return
+        }
+        let program = std.sys.Env.var("SAKTI_VIBE_SMOKE_PROGRAM") ?? "vibe-acp"
+        let cwd = std.sys.Env.var("SAKTI_VIBE_SMOKE_CWD") ?? ""
+        // A live check needs the private provider cwd; never fall back to ".".
+        assert !cwd.is_empty()
+        let prompt = std.sys.Env.var("SAKTI_VIBE_SMOKE_PROMPT") ?? smoke_prompt()
+
+        provide { Vibe(program, ["acp"], cwd) } {
+            let request = host_blood.agents.RunRequest {
+                request_id: "99999999-9999-4999-8999-999999999999",
+                effective_selection: host_blood.agents.managed_default(),
+                text: prompt,
+                history: [],
+            }
+            let run_id = host_blood.agents.Adapter.start(request)?
+
+            let received = ""
+            let finished = false
+            let reads = 0u64
+            while !finished && reads < 120 {
+                let update = host_blood.agents.Adapter.next(run_id, 1000)?
+                match update {
+                    .TextDelta(delta) => received.push(delta),
+                    .Completed => finished = true,
+                    .Pending => (),
+                    .CodeMode(_) => (),
+                    .ProviderCall { .. } => (),
+                    .ToolRequest(_) => (),
+                    .Usage(_) => (),
+                }
+                reads += 1
+            }
+            host_blood.agents.Adapter.close(run_id)?
+
+            // Completed with some assistant text, and no provider frame text
+            // leaked into the reply: the adapter decoded the stream.
+            assert finished
+            assert !received.trim().is_empty()
+            assert !received.contains("jsonrpc")
+            assert !received.contains("sessionUpdate")
+        }
+    }
+}

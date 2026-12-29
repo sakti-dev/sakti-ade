@@ -200,7 +200,7 @@ priv fn arp_merge_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Lib
     let base = std.path.join(root.clone(), "proposal-cwd")
     std.sys.Fs.create_dir_mode(base, 0o700)?
     let path = std.path.join(root.clone(), "host.sqlite3")
-    let leader = host_blood.harnesses.providers.vibe.managed_default()
+    let leader = host_blood.agents.managed_default()
     let selection_json = std.json.encode(leader.clone())
     let location = host_blood.missions.MergeLocation {
         root: "/fixture/arp-root".clone(),

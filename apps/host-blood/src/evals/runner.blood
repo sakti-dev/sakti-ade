@@ -315,7 +315,7 @@ pub fn run_live_matrix(
                 TraceCodeModeObserver(cm_sink, cm_start_ns),
                 host_blood.toolkits.codemode.ProcessRuntime.Observed(helper),
                 host_blood.agents.Granted,
-                host_blood.harnesses.providers.ManagedProviders(
+                host_blood.agents.providers.ManagedProviders(
                     env.vibe_program.clone(),
                     env.vibe_args.clone(),
                     env.vibe_cwd.clone(),
@@ -328,7 +328,7 @@ pub fn run_live_matrix(
         } else {
             provide {
                 host_blood.agents.runtime.NoopAgentObserver,
-                host_blood.harnesses.providers.ManagedProviders(
+                host_blood.agents.providers.ManagedProviders(
                     env.vibe_program.clone(),
                     env.vibe_args.clone(),
                     env.vibe_cwd.clone(),

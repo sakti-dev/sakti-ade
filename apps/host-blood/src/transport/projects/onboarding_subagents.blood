@@ -127,7 +127,7 @@ priv layer OnboardingSubagentTools(
         }
         let stamp = grant.parent_stamp.clone()
         let reply = provide {
-            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
+            host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
             OnboardingChildAuthority(path, root, scope, stamp, deadline),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
         } {

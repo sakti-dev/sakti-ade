@@ -331,7 +331,7 @@ priv fn approval_approve(path: str, proposal_id: str, request: ApproveRequest) -
     }
 
     let brief_json = std.json.encode(proposal.draft.clone())
-    let selection_json = std.json.encode(host_blood.harnesses.providers.vibe.managed_default())
+    let selection_json = std.json.encode(host_blood.agents.managed_default())
     let request_id = request.request_id.clone()
     let revision = request.revision
     let mission_uuid = std.Uuid.v4() ?? fail Error.StoreUnavailable

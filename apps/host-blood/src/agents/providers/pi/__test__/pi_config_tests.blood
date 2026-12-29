@@ -1,0 +1,54 @@
+namespace host_blood.agents.providers.pi
+
+priv const PC_CONFIG: str = r#"{"providers":{"kei":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"secret_key_val","compat":{"supportsStore":false},"models":[{"id":"glm-5.3-flash","name":"GLM Flash","maxTokens":2048},{"id":"other"}]}}}"#
+
+test "pi config model selection keeps key out of definition and configures private 0600 file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let model_opt = pi_configured_model_from_json(PC_CONFIG.clone(), "kei", "glm-5.3-flash")?
+        let .Some(model) = model_opt else { assert false }
+        assert model.key == "secret_key_val"
+        assert !model.definition.contains("secret_key_val")
+        assert model.definition.contains("$$SAKTI_PI_CONFIGURED_API_KEY")
+
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-config")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let pair = pi_configure_model_dir(model, tmp.path())?
+        assert pair.0 == PI_CONFIGURED_KEY_ENV
+        assert pair.1 == "secret_key_val"
+
+        let dest = std.path.join(tmp.path(), "models.json")
+        let stat = std.os.lstat_bytes(std.bytes.of_str(dest.clone()).view_of()) catch { _ => assert false }
+        assert (std.sys.stat_mode(stat) & 0o777u16) == 0o600u16
+        let saved = std.sys.Fs.read_text(dest.clone())?
+        assert !saved.contains("secret_key_val")
+        assert saved.contains("$$SAKTI_PI_CONFIGURED_API_KEY")
+
+        // Second exclusive write to the same path must fail.
+        let again = try { pi_configure_model_dir(PiConfiguredModel { definition: saved, key: "k" }, tmp.path())? }
+        assert again is .Err(.Unavailable)
+    }
+}
+
+test "pi config inventory enumerates only valid models and sanitizes display names" {
+    provide { std.sys.Env.Test } {
+        let mixed = r#"{"providers":{
+            "kei":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"k","models":[
+                {"id":"good-1","name":"Good One"},
+                {"id":"good-2","name":"bad\ncontrol"},
+                {"id":"-invalid"}
+            ]},
+            "bad":{"api":"custom","baseUrl":"https://example.test/v1","apiKey":"k","models":[
+                {"id":"skip-me"}
+            ]},
+            "dup":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"k","models":[
+                {"id":"same"},{"id":"same"}
+            ]}
+        }}"#
+        let models = pi_config_inventory_from_json(mixed)
+        assert models.len() == 2u64
+        assert models[0].model_id == "kei/good-1"
+        assert models[0].name == "Good One"
+        assert models[1].model_id == "kei/good-2"
+        assert models[1].name == "kei/good-2"
+    }
+}

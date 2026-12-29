@@ -1,0 +1,265 @@
+namespace host_blood.agents.providers.codex
+
+// Starter draft for apps/host/src/harnesses/providers/codex/client/mod.rs
+// Code Mode inventory verification, item admission, policy, and owner binding.
+
+@derive(Copy, Eq)
+pub enum CodexPolicy {
+    Unrestricted,
+    Restricted,
+    Codemode { allow_web_search: bool },
+}
+
+pub fn codex_policy_is_strict(policy: CodexPolicy) -> bool {
+    match policy {
+        .Unrestricted => false,
+        _ => true,
+    }
+}
+
+pub fn codex_policy_is_codemode(policy: CodexPolicy) -> bool {
+    match policy {
+        .Codemode { .. } => true,
+        _ => false,
+    }
+}
+
+@derive(Eq)
+pub struct CodexOwner {
+    pub user: str,
+    pub workspace: str,
+}
+
+/// Verify that `account/read` matches the pinned ChatGPT login owner.
+/// Port from `client/mod.rs:51-65`.
+pub fn codex_owner_matches(owner: CodexOwner, reply_json: str) -> bool {
+    let reply = std.json.decode<std.json.Value>(reply_json.clone()) ?? return false
+    if reply.kind() != .Object {
+        return false
+    }
+    match reply.get_view("requiresOpenaiAuth") {
+        .Some(value) => if value.as_bool() != .Some(true) { return false },
+        .None => return false,
+    }
+    let .Some(account) = reply.get_view("account") else { return false }
+    let account_type: Option<str> = match account.get_view("type") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if account_type != .Some("chatgpt") {
+        return false
+    }
+    let user = owner.user.clone()
+    let user_id: Option<str> = match reply.get_view("userId") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if user_id != .Some(user) {
+        return false
+    }
+    let workspace = owner.workspace.clone()
+    match reply.get_view("workspaceRouting") {
+        .Some(routing) => {
+            if !routing.is_null() {
+                let account_id: Option<str> = match routing.get_view("chatgptAccountId") {
+                    .Some(value) => value.as_str(),
+                    .None => .None,
+                }
+                if account_id != .Some(workspace) {
+                    return false
+                }
+            }
+        },
+        .None => (),
+    }
+    true
+}
+
+/// Verify `account/updated` does not switch principal or workspace.
+/// Port from `client/mod.rs:67-82`.
+pub fn codex_owner_update_ok(owner: CodexOwner, params_json: str, verified: bool) -> bool {
+    let params = std.json.decode<std.json.Value>(params_json.clone()) ?? return false
+    let user = owner.user.clone()
+    let workspace = owner.workspace.clone()
+    match params.get_view("userId") {
+        .Some(value) => {
+            let actual: Option<str> = value.as_str()
+            if actual != .Some(user) {
+                return false
+            }
+        },
+        .None => (),
+    }
+    match params.get_view("workspaceRouting") {
+        .Some(routing) => {
+            if !routing.is_null() {
+                let account_id: Option<str> = match routing.get_view("chatgptAccountId") {
+                    .Some(value) => value.as_str(),
+                    .None => .None,
+                }
+                if account_id != .Some(workspace.clone()) {
+                    return false
+                }
+            }
+        },
+        .None => (),
+    }
+    match params.get_view("chatgptAccountId") {
+        .Some(value) => {
+            let actual: Option<str> = value.as_str()
+            if actual != .Some(workspace) {
+                return false
+            }
+        },
+        .None => (),
+    }
+    let auth_mode: Option<str> = match params.get_view("authMode") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if auth_mode != .Some("chatgpt") {
+        return false
+    }
+    if verified {
+        let reason: Option<str> = match params.get_view("reason") {
+            .Some(value) => value.as_str(),
+            .None => .None,
+        }
+        if reason != .Some("workspaceRoutingReady") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cdx_cli_inventory_valid(response: std.json.Value) -> bool {
+    if response.kind() != .Object {
+        return false
+    }
+    match response.get_view("nextCursor") {
+        .Some(value) => if !value.is_null() { return false },
+        .None => (),
+    }
+    let .Some(data) = response.get_view("data") else { return false }
+    if data.kind() != .Array || data.len() != 1u64 {
+        return false
+    }
+    let .Some(row) = data.at_view(0) else { return false }
+    if row.kind() != .Object {
+        return false
+    }
+    let row_name: Option<str> = match row.get_view("name") {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+    if row_name != .Some("sakti") {
+        return false
+    }
+    match row.get_view("toolsError") {
+        .Some(value) => if !value.is_null() { return false },
+        .None => (),
+    }
+    let .Some(tools) = row.get_view("tools") else { return false }
+    if tools.kind() != .Object || tools.len() != 1u64 {
+        return false
+    }
+    let .Some(tool) = tools.get_view("sakti_codemode") else { return false }
+    if tool.kind() != .Object {
+        return false
+    }
+    match tool.get_view("name") {
+        .Some(value) => {
+            let tool_name: Option<str> = value.as_str()
+            if tool_name != .Some("sakti_codemode") {
+                return false
+            }
+        },
+        .None => (),
+    }
+    true
+}
+
+/// Verify the MCP inventory response exposes strictly `sakti.sakti_codemode`.
+/// Port from `client/mod.rs:15-21`.
+pub fn codex_verify_sakti_codemode_inventory(response_json: str) -> () fails { CodexClientError } {
+    let response = std.json.decode<std.json.Value>(response_json.clone()) ?? fail .PolicyUnsupported
+    if !cdx_cli_inventory_valid(response) {
+        fail .PolicyUnsupported
+    }
+}
+
+/// Admit only `sakti.sakti_codemode`, optional `webSearch`, and allowed text/reasoning items.
+/// Port from `client/mod.rs:23-29`.
+pub fn codex_admit_codemode_item(item_type: str, server: str, tool: str, allow_web_search: bool) -> bool {
+    match item_type {
+        "mcpToolCall" => server == "sakti" && tool == "sakti_codemode",
+        "webSearch" => allow_web_search,
+        _ => codex_allowed_item_type(item_type),
+    }
+}
+
+/// Build the strict Code Mode `thread/start` config that disables every native Codex tool.
+/// Port from `apps/host/src/harnesses/providers/codex/mod.rs:344-359`.
+pub fn codex_codemode_config(catalog_path: str, servers_json: str) -> str {
+    let catalog = std.json.encode(catalog_path)
+    let trimmed = servers_json.trim()
+    let servers = if trimmed.is_empty() { "{}" } else { trimmed }
+    "{\"model_catalog_json\":${catalog},\"approval_policy\":\"never\",\"sandbox_mode\":\"read-only\",\"web_search\":\"disabled\",\"mcp_servers\":${servers},\"agents\":{\"enabled\":false},\"features\":{\"shell_tool\":false,\"view_image\":false,\"multi_agent\":false,\"multi_agent_v2\":false,\"hooks\":false,\"plugins\":false,\"apps\":false,\"goals\":false,\"code_mode\":false},\"tools\":{\"update_plan\":{\"enabled\":false},\"experimental_request_user_input\":{\"enabled\":false}}}"
+}
+
+/// Strip every model's executable/search/tool capabilities from a catalog JSON document.
+/// Port from `apps/host/src/harnesses/providers/codex/mod.rs:360-375`.
+pub fn codex_strip_model_catalog(raw_json: str) -> str fails { CodexClientError } {
+    let parsed: std.json.Value = match try std.json.decode<std.json.Value>(raw_json.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail .PolicyUnsupported,
+    }
+    let owned = parsed.clone()
+    let .Object { keys, values } = owned else { fail .PolicyUnsupported }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let out = std.json.object()
+    let found_models = false
+    for i in 0..count {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if key != "models" {
+            out.push(key.clone(), value)
+            continue
+        }
+        let .List { items } = value else { fail .PolicyUnsupported }
+        let model_count = items.len()
+        if model_count == 0u64 { fail .PolicyUnsupported }
+        let stripped: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for j in 0..model_count {
+            let item = items.get(j).clone()
+            let .Object { keys: mkeys, values: mvalues } = item else { fail .PolicyUnsupported }
+            let model_out = std.json.object()
+            let fields = std.num.min<u64>(mkeys.len(), mvalues.len())
+            for k in 0..fields {
+                let field = mkeys[k].clone()
+                if field == "shell_type"
+                    || field == "tool_mode"
+                    || field == "apply_patch_tool_type"
+                    || field == "experimental_supported_tools"
+                    || field == "supports_search_tool"
+                    || field == "multi_agent_version"
+                {
+                    continue
+                }
+                model_out.push(field, mvalues[k].clone())
+            }
+            model_out.push("shell_type", .Str { value: "disabled" })
+            model_out.push("tool_mode", .Str { value: "direct" })
+            model_out.push("apply_patch_tool_type", .Null)
+            let no_tools: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            model_out.push("experimental_supported_tools", .List { items: no_tools })
+            model_out.push("supports_search_tool", .Bool { value: false })
+            model_out.push("multi_agent_version", .Str { value: "disabled" })
+            std.buf.push(mut stripped, model_out.finish())
+        }
+        out.push(key.clone(), .List { items: stripped })
+        found_models = true
+    }
+    if !found_models { fail .PolicyUnsupported }
+    std.json.encode(out.finish())
+}

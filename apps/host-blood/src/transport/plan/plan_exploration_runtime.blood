@@ -284,8 +284,8 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         defer std.sync.Shared.release_mutex(move staged)
         let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         provide {
-            host_blood.harnesses.providers.ManagedProviders(program.clone(), ["acp"], cwd.clone(), pi_root, cwd.clone()),
-            host_blood.harnesses.providers.ManagedCatalog(program.clone(), cwd.clone(), cwd.clone()),
+            host_blood.agents.providers.ManagedProviders(program.clone(), ["acp"], cwd.clone(), pi_root, cwd.clone()),
+            host_blood.agents.providers.ManagedCatalog(program.clone(), cwd.clone(), cwd.clone()),
             host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()),
             CaptainRoleTools(path.clone(), pins.clone(), project_ids.clone()),
             CaptainCodeDbAccess(request.clone(), pins.clone()),

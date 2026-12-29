@@ -99,7 +99,7 @@ priv layer PlanCaptainTools(
         }
         let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         let reply = provide {
-            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
+            host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
             PlanSubagentAuthority(request_id, request_id, .None),
             PlanChildCancellation(request_id),
             PlanChildTools(selected),

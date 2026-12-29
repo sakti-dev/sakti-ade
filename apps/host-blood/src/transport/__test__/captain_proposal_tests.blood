@@ -134,7 +134,7 @@ test "Captain stages one scoped decision and the real writer publishes its froze
             let _ = host_blood.plan.Store.accept(
                 host_blood.plan.Submission { request_id: CAPTAIN_DRAFT_TURN, text: "Propose", project_ids: [CAPTAIN_DRAFT_PROJECT] },
                 [host_blood.plan.ProjectScope { project_id: CAPTAIN_DRAFT_PROJECT, name: "Project" }],
-                host_blood.harnesses.providers.vibe.managed_default(), 10u64,
+                host_blood.agents.managed_default(), 10u64,
             )?
             let call = host_blood.toolkits.codemode.ToolCall {
                 call_id: 1u64, name: "mission.propose", args_json: std.json.encode(input),

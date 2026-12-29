@@ -1,0 +1,304 @@
+namespace host_blood.agents.providers.pi
+
+// Focused Pi executable identity checks. Fixtures are disposable synthetic
+// executables and probe JSON; no provider process or real configuration is used.
+
+priv fn pe_test_make_executable(path: str) needs {
+    std.sys.Fs, std.os.Libc,
+} fails { std.sys.IoError, std.os.Errno } {
+    std.sys.write_text(path, "#!/bin/sh\nexit 0\n")?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755u32)?
+}
+
+priv fn pe_test_chmod_dir(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let dfd = std.os.DirFd.open_dir(path)?
+    defer std.os.DirFd.close_quiet(move dfd)
+    std.os.fchmod(std.os.DirFd.borrow(dfd).raw_fd(), mode)?
+}
+
+priv fn pe_test_write_probe(root: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let harnesses = std.path.join(root, "harnesses")
+    let pi = std.path.join(harnesses, "pi")
+    std.sys.Fs.make_dir_all(pi)?
+    std.sys.write_text(std.path.join(pi, "native-probe.json"), content)?
+}
+
+priv fn pe_test_observation(
+    executable: str,
+    dev: u64,
+    inode: u64,
+    ctime: i64,
+    nsec: i64,
+    agent_id: str,
+    availability: str,
+) -> str {
+    let path_json = std.json.encode(executable)
+    let agent_json = std.json.encode(agent_id)
+    let availability_json = std.json.encode(availability)
+    "{\"executable\":${path_json},\"fingerprint\":[${dev},${inode},${ctime},${nsec}],\"descriptor\":{\"agent_id\":${agent_json},\"name\":\"Pi\",\"availability\":${availability_json},\"models\":[],\"options\":[]}}"
+}
+
+priv fn pe_test_fingerprint(path: str) -> Option<(u64, u64, i64, i64)> needs { std.os.Libc } {
+    let bytes = std.bytes.of_str(path)
+    let stat = std.os.stat_bytes(bytes.view_of()) catch {
+        std.os.Errno { .. } => return .None,
+    }
+    let ctime = std.sys.stat_ctime(stat)
+    .Some((
+        std.sys.stat_dev(stat),
+        std.sys.stat_ino(stat),
+        ctime.sec,
+        ctime.nsec,
+    ))
+}
+
+priv fn pe_test_rejected(result: Result<str, PiWitnessError>, expected: PiWitnessError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+test "pi runtime stamp material matches Rust serde_json tuple layout" {
+    let material = pi_runtime_stamp_material("/tmp/a\"b\\c", (1, 2, -3, 4))
+    assert material == "sakti.plan.runtime.v1pi0.0.36[\"/tmp/a\\\"b\\\\c\",[1,2,-3,4]]"
+    let other = pi_runtime_stamp_material("/bin/pi", (0, 0, 0, 0))
+    assert other == "sakti.plan.runtime.v1pi0.0.36[\"/bin/pi\",[0,0,0,0]]"
+}
+
+test "pi local witness resolver binds a synthetic executable and profile" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-local-witness")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let executable = std.path.join(tmp.path(), "pi")
+        pe_test_make_executable(executable)?
+        std.sys.Env.Test.set("SAKTI_PI_BIN", executable)
+        defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "synthetic-one")
+        defer std.sys.Env.Test.unset("OPENAI_API_KEY")
+        let salt = "fixture-salt"
+        let runtime = pi_resolve_executable_stamp(tmp.path())?
+        let profile = pi_resolve_profile_identity(.None, salt)?
+        let witness = std.json.encode(PiPreOfferWitness { runtime, salt: salt.clone(), profile })
+        let selection = std.json.encode(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration { agent_id: "pi", model: .None, options: Map.new() },
+            profile_id: .None,
+        })
+        provide { PiIdentity.Local(tmp.path()) } {
+            validate_pi_pre_offer(witness.clone(), selection.clone(), "onboarding")?
+            std.sys.Env.Test.set("OPENAI_API_KEY", "synthetic-two")
+            let result = try validate_pi_pre_offer(witness, selection, "onboarding")
+            assert result is .Err(PiWitnessError.AuthRequired)
+        }
+    }
+}
+
+test "pi executable stamp changes when the executable changes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-stamp-change")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        std.sys.Env.Test.set("PATH", "")
+        defer std.sys.Env.Test.unset("PATH")
+
+        let root = std.path.join(tmp.path(), "data")
+        let first = std.path.join(tmp.path(), "pi-a")
+        let second = std.path.join(tmp.path(), "pi-b")
+        pe_test_make_executable(first)?
+        pe_test_make_executable(second)?
+
+        std.sys.Env.Test.set("SAKTI_PI_BIN", first)
+        let stamp_a = pi_resolve_executable_stamp(root)?
+        assert !stamp_a.is_empty()
+
+        std.sys.Env.Test.set("SAKTI_PI_BIN", second)
+        let stamp_b = pi_resolve_executable_stamp(root)?
+        assert stamp_a != stamp_b
+
+        // Replacing the same path changes its inode/ctime fingerprint.
+        pe_test_make_executable(first)?
+        std.sys.Env.Test.set("SAKTI_PI_BIN", first)
+        let stamp_a_replaced = pi_resolve_executable_stamp(root)?
+        assert stamp_a_replaced != stamp_a
+    }
+}
+
+test "pi executable rejects explicit invalid override without PATH fallback" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-override")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        defer std.sys.Env.Test.unset("PATH")
+
+        let root = std.path.join(tmp.path(), "data")
+        let bin = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        pe_test_make_executable(std.path.join(bin, "pi"))?
+        std.sys.Env.Test.set("PATH", bin)
+        let from_path = pi_resolve_executable_stamp(root)?
+        assert !from_path.is_empty()
+
+        std.sys.Env.Test.set("SAKTI_PI_BIN", std.path.join(tmp.path(), "missing-pi"))
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+
+        std.sys.Env.Test.set("SAKTI_PI_BIN", "bin/pi")
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+
+        let plain = std.path.join(tmp.path(), "plain-pi")
+        std.sys.write_text(plain, "not executable\n")?
+        std.sys.Env.Test.set("SAKTI_PI_BIN", plain)
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+        assert !from_path.is_empty()
+    }
+}
+
+test "pi executable observation validates fingerprint and availability" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-observation")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("PATH", "")
+        defer std.sys.Env.Test.unset("PATH")
+        defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+
+        let root = std.path.join(tmp.path(), "data")
+        let executable = std.path.join(tmp.path(), "pi")
+        pe_test_make_executable(executable)?
+        std.sys.Env.Test.set("SAKTI_PI_BIN", executable)
+        let plain_stamp = pi_resolve_executable_stamp(root)?
+        let .Some(fp) = pe_test_fingerprint(executable) else { assert false }
+
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                executable, fp.0, fp.1, fp.2, fp.3, "pi", "available",
+            ),
+        )?
+        assert pi_resolve_executable_stamp(root)? == plain_stamp
+
+        // A changed ctime nanosecond invalidates the observation.
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                executable, fp.0, fp.1, fp.2, fp.3 + 1i64, "pi", "available",
+            ),
+        )?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                executable, fp.0, fp.1, fp.2, fp.3, "pi", "unavailable",
+            ),
+        )?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .AuthRequired,
+        )
+
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                executable, fp.0, fp.1, fp.2, fp.3, "pi", "unsupported",
+            ),
+        )?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .PolicyUnsupported,
+        )
+
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                executable, fp.0, fp.1, fp.2, fp.3, "codex", "available",
+            ),
+        )?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+
+        // Replacing the configured Pi executable invalidates the observation:
+        // a stale probe for another executable is ignored, not rejected.
+        let stale = std.path.join(tmp.path(), "old-pi")
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                stale, 0u64, 0u64, 0i64, 0i64, "pi", "unavailable",
+            ),
+        )?
+        assert pi_resolve_executable_stamp(root)? == plain_stamp
+
+        pe_test_write_probe(root, "not-json")?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+
+        pe_test_write_probe(
+            root,
+            pe_test_observation(
+                executable, fp.0, fp.1, fp.2, fp.3, "pi", "ready",
+            ),
+        )?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+    }
+}
+
+test "pi executable uses only trusted absolute PATH directories" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-path")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        defer std.sys.Env.Test.unset("SAKTI_PI_BIN")
+        defer std.sys.Env.Test.unset("PATH")
+
+        let root = std.path.join(tmp.path(), "data")
+        let bin = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        pe_test_make_executable(std.path.join(bin, "pi"))?
+
+        // Relative entries are ignored; the absolute trusted entry still wins.
+        std.sys.Env.Test.set("PATH", "relative-bin:${bin}")
+        let stamp = pi_resolve_executable_stamp(root)?
+        assert !stamp.is_empty()
+
+        pe_test_chmod_dir(bin, 0o775u32)?
+        std.sys.Env.Test.set("PATH", bin)
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+
+        pe_test_chmod_dir(bin, 0o755u32)?
+        let restored = pi_resolve_executable_stamp(root)?
+        assert restored == stamp
+
+        // A non-executable pi file in a trusted directory is skipped.
+        let fd = std.sys.Fs.open(std.path.join(bin, "pi"), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o644u32)?
+        assert pe_test_rejected(
+            try { pi_resolve_executable_stamp(root)? },
+            .Unavailable,
+        )
+    }
+}

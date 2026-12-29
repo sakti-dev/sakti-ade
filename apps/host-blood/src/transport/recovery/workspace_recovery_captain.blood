@@ -41,7 +41,7 @@ pub service CaptainRecoveryAuthority {
 /// Fails closed whenever registry metadata, Git state, or saved Seal revisions
 /// are missing or altered.
 pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
-    host_blood.agents.Selections, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    host_blood.agents.Selections, host_blood.agents.providers.pi.PiIdentityResolver,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn selection_available(
@@ -71,7 +71,7 @@ pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
 
     fn pi_witness_current(witness_json: str, selection_json: str) -> bool {
         match try {
-            host_blood.harnesses.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "captain")?
+            host_blood.agents.providers.pi.validate_pi_pre_offer(witness_json, selection_json, "captain")?
         } {
             .Ok(_) => true,
             .Err(_) => false,
@@ -79,7 +79,7 @@ pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
     }
 
     fn continuation_available() -> bool {
-        host_blood.harnesses.providers.pi.pi_native_launcher_available()
+        host_blood.agents.providers.pi.pi_native_launcher_available()
     }
 }
 

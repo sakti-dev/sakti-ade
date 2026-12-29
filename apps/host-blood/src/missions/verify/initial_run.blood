@@ -526,7 +526,7 @@ pub fn drive_initial_verify(path: str) -> i32 needs {
         path, run.run.clone(), request.effective_selection.configuration.agent_id.clone(),
     ) {
         host_blood.conversations.record_raw_prompt(
-            path, run.run.clone(), "verify_review", host_blood.harnesses.providers.vibe.prompt_blocks(request.clone()),
+            path, run.run.clone(), "verify_review", host_blood.agents.prompt_blocks(request.clone()),
         )
     }
     let spec = host_blood.agents.runtime.AgentSpec {

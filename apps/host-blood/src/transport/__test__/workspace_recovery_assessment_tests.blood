@@ -121,13 +121,13 @@ priv layer WravRejectVerifier: host_blood.toolkits.codemode.AssessmentRecoveryVe
     }
 }
 
-priv layer WravPiIdentity: host_blood.harnesses.providers.pi.PiIdentityResolver {
+priv layer WravPiIdentity: host_blood.agents.providers.pi.PiIdentityResolver {
     fn resolve(
         _role: str, _model: Option<str>, _salt: str,
-    ) -> host_blood.harnesses.providers.pi.PiCurrentIdentity fails {
-        host_blood.harnesses.providers.pi.PiWitnessError,
+    ) -> host_blood.agents.providers.pi.PiCurrentIdentity fails {
+        host_blood.agents.providers.pi.PiWitnessError,
     } {
-        host_blood.harnesses.providers.pi.PiCurrentIdentity {
+        host_blood.agents.providers.pi.PiCurrentIdentity {
             runtime: "stamp".clone(),
             profile: "profile".clone(),
         }
@@ -432,8 +432,8 @@ test "assessment production verifier checks the Pi witness and private directory
             },
             profile_id: .None,
         })
-        let witness = std.json.encode(host_blood.harnesses.providers.pi.PiPreOfferWitness {
-            runtime: host_blood.harnesses.providers.pi.pi_witness_runtime(
+        let witness = std.json.encode(host_blood.agents.providers.pi.PiPreOfferWitness {
+            runtime: host_blood.agents.providers.pi.pi_witness_runtime(
                 "assessment".clone(), "stamp".clone(),
             ),
             salt: "salt".clone(),
@@ -457,8 +457,8 @@ test "assessment production verifier checks the Pi witness and private directory
             assert host_blood.toolkits.codemode.AssessmentRecoveryVerifier.continuation_available()
 
             // Wrong role, missing model, or changed private directory fail closed.
-            let wrong_role = std.json.encode(host_blood.harnesses.providers.pi.PiPreOfferWitness {
-                runtime: host_blood.harnesses.providers.pi.pi_witness_runtime(
+            let wrong_role = std.json.encode(host_blood.agents.providers.pi.PiPreOfferWitness {
+                runtime: host_blood.agents.providers.pi.pi_witness_runtime(
                     "captain".clone(), "stamp".clone(),
                 ),
                 salt: "salt".clone(),

@@ -76,7 +76,7 @@ priv fn prepare_captain_proposal(path: str) -> i32 needs {
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide {
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
+        host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path.clone()),
         host_blood.missions.approval.ProposalDrafts.Sqlite(path.clone()),
     } {

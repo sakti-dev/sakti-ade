@@ -1,0 +1,67 @@
+namespace host_blood.agents.providers.vibe
+
+// Vibe CodeDB MCP tool allowlist, prompt guidance prefix, and registration builder.
+// Port of apps/host/src/harnesses/providers/vibe/worker/codedb.rs.
+
+pub const VIBE_CODEDB_MAX_PROMPT_BYTES: u64 = 256 * 1024
+
+pub const VIBE_CODEDB_TOOLS: [str; 14] = [
+    "read_file",
+    "edit",
+    "write_file",
+    "bash",
+    "codedb_codedb_context",
+    "codedb_codedb_explain",
+    "codedb_codedb_callpath",
+    "codedb_codedb_list_dir",
+    "codedb_codedb_status",
+    "codedb_codedb_search",
+    "codedb_codedb_symbol",
+    "codedb_codedb_callers",
+    "codedb_codedb_outline",
+    "codedb_codedb_read",
+]
+
+/// Prepend guidance only if the combined prompt stays within 256 KiB.
+/// Port from `worker/codedb.rs:28-35`.
+pub fn vibe_codedb_guided(guidance: str, text: str) -> str {
+    if text.len() + guidance.len() <= VIBE_CODEDB_MAX_PROMPT_BYTES {
+        return "${guidance}${text}"
+    }
+    text.clone()
+}
+
+/// Build the stdio MCP server registration JSON object for Vibe ACP.
+/// Port from `worker/codedb.rs:37-51`: absolute command, UTF-8 command and
+/// args, no NUL bytes, and the closed `{"type":"stdio","name","command",
+/// "args","env":[]}` shape.
+pub fn vibe_codedb_registration_json(server_name: str, command: str, args: Vec<str>) -> Option<str> {
+    if !std.path.is_abs(command.clone()) {
+        return .None
+    }
+    if command.contains("\0") {
+        return .None
+    }
+    let out = "{\"type\":\"stdio\",\"name\":${std.json.encode(server_name.clone())},\"command\":${std.json.encode(command.clone())},\"args\":["
+    let first = true
+    for arg in args {
+        if arg.contains("\0") {
+            return .None
+        }
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(std.json.encode(arg.clone()))
+    }
+    out.push("],\"env\":[]}")
+    .Some(out)
+}
+
+/// Return true only for reviewed conformant Vibe versions (currently empty allowlist).
+/// Port from `worker/codedb.rs:59-62`.
+pub fn vibe_codedb_version_supported(version: str) -> bool {
+    let _ = version
+    // Matches Rust CONFORMANT_PINS = &[].
+    false
+}

@@ -128,7 +128,7 @@ priv fn lrw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Erro
             sql.text("proposal-${LRW_MISSION}"),
             sql.text("77777777-7777-4777-8777-777777777777"),
             sql.text(std.json.encode(brief)),
-            sql.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
+            sql.text(std.json.encode(host_blood.agents.managed_default())),
         ],
     )?
     let project = std.json.encode(host_blood.missions.approval.ProposalProject {

@@ -210,8 +210,8 @@ pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError 
     if b.model is .Some(model) {
         let valid = match provider {
             .Vibe => vibe_model_valid(model),
-            .Pi => host_blood.harnesses.providers.pi.pi_split_model(model.clone()) is .Some(_),
-            .Codex => host_blood.harnesses.providers.codex.codex_valid_token(model),
+            .Pi => host_blood.agents.providers.pi.pi_split_model(model.clone()) is .Some(_),
+            .Codex => host_blood.agents.providers.codex.codex_valid_token(model),
         }
         if !valid {
             fail .InvalidModel {

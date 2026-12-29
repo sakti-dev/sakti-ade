@@ -45,7 +45,7 @@ pub fn run_reserved_assessment_attempt(
                     host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
                     host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
                     host_blood.agents.Granted,
-                    host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
+                    host_blood.agents.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
                 } {
                     ar_execute_selected(request, cwd, false)
                 },
@@ -56,7 +56,7 @@ pub fn run_reserved_assessment_attempt(
                     host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
                     host_blood.toolkits.codemode.ContextToolDispatcher(path.clone(), binding.attempt_id.clone()),
                     host_blood.agents.Granted,
-                    host_blood.harnesses.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
+                    host_blood.agents.providers.ManagedProviders(program, args, cwd.clone(), request.root.clone(), cwd.clone()),
                 } {
                     ar_execute_selected(request, cwd, true)
                 },

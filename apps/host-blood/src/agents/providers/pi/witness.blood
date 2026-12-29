@@ -1,0 +1,146 @@
+namespace host_blood.agents.providers.pi
+
+/// The saved Pi identity has a role-scoped executable stamp and a salted
+/// profile fingerprint. Neither field carries raw launch credentials.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PiPreOfferWitness {
+    pub runtime: str,
+    pub salt: str,
+    pub profile: str,
+}
+
+/// Current local identity resolved by the trusted Host layer. This is never
+/// serialized or returned to a client; the witness stores only salted hashes.
+pub struct PiCurrentIdentity {
+    pub runtime: str,
+    pub profile: str,
+}
+
+/// Typed result of validating one saved Pi pre-offer witness. No variant
+/// carries a private path, credential or profile value.
+@derive(Copy, Eq)
+pub enum PiWitnessError {
+    /// The saved witness or pinned selection cannot be decoded or is empty.
+    InvalidProof,
+    /// The role or selection is outside the supported Pi pre-offer policy.
+    PolicyUnsupported,
+    /// The selected model/options are not supported by local Pi configuration.
+    UnsupportedConfiguration,
+    /// No local Pi runtime/executable matches the role-selected executable stamp.
+    Unavailable,
+    /// The salted profile of the pinned model and local credentials changed.
+    AuthRequired,
+}
+
+pub fn pi_witness_runtime(role: str, stamp: str) -> str {
+    if role == "onboarding" {
+        return stamp.clone()
+    }
+    let scoped = "pi:"
+    scoped.push(role)
+    scoped.push(":v1:")
+    scoped.push(stamp)
+    scoped
+}
+
+/// The native Pi pre-offer roles accepted by the reference Host's
+/// `PiPreOffer::validate_role`.
+pub fn pi_witness_role_supported(role: str) -> bool {
+    match role {
+        "onboarding" | "captain" | "leader" | "verify" | "subagent" | "assessment" => true,
+        _ => false,
+    }
+}
+
+/// Roles whose recovery pin requires an explicit configured model rather than
+/// the ambient provider credentials used by Pi onboarding.
+priv fn pi_witness_role_needs_model(role: str) -> bool {
+    match role {
+        "verify" | "subagent" | "assessment" => true,
+        _ => false,
+    }
+}
+
+/// Trusted local identity resolution. Implementations must inspect only local
+/// Host configuration (the selected executable and Pi profile/model config)
+/// and must never spawn a provider or accept identity material from the saved
+/// witness. `model` is the exact pinned selection model; `salt` is the saved
+/// witness salt used to derive the current salted profile fingerprint.
+pub service PiIdentityResolver {
+    fn resolve(role: str, model: Option<str>, salt: str) -> PiCurrentIdentity fails { PiWitnessError }
+}
+
+/// Returns `true` now that the private native Pi RPC launcher,
+/// `models.json` provider-config boundary, Code Mode `lifecycle.mjs` Unix
+/// socket bridge, and Assessment successor launcher are wired.
+pub fn pi_native_launcher_available() -> bool {
+    true
+}
+
+/// Validate the local identity without starting Pi. A matching fingerprint
+/// still requires an independent proof that the old run stopped pre-offer.
+pub layer PiIdentity.Local(root: str): PiIdentityResolver needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} {
+    fn resolve(role: str, model: Option<str>, salt: str) -> PiCurrentIdentity fails { PiWitnessError } {
+        if !pi_witness_role_supported(role) { fail .PolicyUnsupported }
+        let runtime = pi_resolve_executable_stamp(root)?
+        let profile = pi_resolve_profile_identity(model, salt)?
+        PiCurrentIdentity { runtime, profile }
+    }
+}
+
+/// Fail-closed production placeholder until the native Pi launcher/config
+/// resolver is available. Every saved witness is refused.
+pub layer PiIdentity.FailClosed: PiIdentityResolver {
+    fn resolve(_role: str, _model: Option<str>, _salt: str) -> PiCurrentIdentity fails { PiWitnessError } {
+        fail .Unavailable
+    }
+}
+
+/// Validate one saved Pi pre-offer witness from private storage against the
+/// pinned selection and current local identity.
+///
+/// The supported role, selected Pi runtime, role-separated executable stamp
+/// and salted profile are checked independently. A changed executable maps to
+/// `Unavailable`; a changed profile, credential, or selected model maps to
+/// `AuthRequired`, matching `PiPreOffer::validate_role` in the reference Host.
+/// Malformed or mismatched proof is rejected without exposing private values.
+pub fn validate_pi_pre_offer(
+    witness_json: str, selection_json: str, role: str,
+) -> () needs { PiIdentityResolver } fails { PiWitnessError } {
+    if !pi_witness_role_supported(role) {
+        fail .PolicyUnsupported
+    }
+    let saved = std.json.decode<PiPreOfferWitness>(witness_json) ?? fail .InvalidProof
+    if saved.runtime.is_empty() || saved.salt.is_empty() || saved.profile.is_empty() {
+        fail .InvalidProof
+    }
+    let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .InvalidProof
+    if selection.configuration.agent_id != "pi" {
+        fail .PolicyUnsupported
+    }
+    let model = selection.configuration.model.clone()
+    if model is .Some(value) {
+        if value.is_empty() {
+            fail .InvalidProof
+        }
+    } else if pi_witness_role_needs_model(role) {
+        fail .PolicyUnsupported
+    }
+    let current = PiIdentityResolver.resolve(role, model, saved.salt)?
+    if current.runtime.is_empty() {
+        fail .Unavailable
+    }
+    if current.profile.is_empty() {
+        fail .AuthRequired
+    }
+    if saved.runtime != pi_witness_runtime(role, current.runtime) {
+        fail .Unavailable
+    }
+    if saved.profile != current.profile {
+        fail .AuthRequired
+    }
+    ()
+}

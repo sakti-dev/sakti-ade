@@ -38,7 +38,7 @@ priv fn aacp_log(dir: str) -> str {
 }
 
 priv fn aacp_binding() -> AssessmentBinding {
-    let selection = host_blood.harnesses.providers.vibe.managed_default()
+    let selection = host_blood.agents.managed_default()
     AssessmentBinding {
         kind: .Worker,
         session_id: "session-1".clone(),
@@ -241,7 +241,7 @@ test "assessment ACP fake provider discovers and accepts one bound submission" {
         let log = aacp_log(dir.path())
         std.sys.write_text(marker.clone(), "current".clone())?
         let binding = aacp_binding()
-        let selection = host_blood.harnesses.providers.vibe.managed_default()
+        let selection = host_blood.agents.managed_default()
         provide {
             sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
             AacpFileOwner(marker.clone()),
@@ -249,7 +249,7 @@ test "assessment ACP fake provider discovers and accepts one bound submission" {
             AacpRuntime,
             AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(
+            host_blood.agents.providers.vibe.Vibe(
                 "/bin/sh", aacp_fake_args("accept".clone(), log.clone(), marker.clone()),
                 dir.path().clone(),
             ),
@@ -304,7 +304,7 @@ test "assessment ACP fake provider receives a rejection and stores no submission
             AacpRuntime,
             AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(
+            host_blood.agents.providers.vibe.Vibe(
                 "/bin/sh", aacp_fake_args("reject".clone(), log.clone(), marker.clone()),
                 dir.path().clone(),
             ),
@@ -352,7 +352,7 @@ test "assessment ACP cancelled turn closes the provider process" {
             AacpRuntime,
             AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(
+            host_blood.agents.providers.vibe.Vibe(
                 "/bin/sh", aacp_fake_args("cancel".clone(), log.clone(), marker.clone()),
                 dir.path().clone(),
             ),
@@ -394,7 +394,7 @@ test "assessment ACP stale owner closes the provider process and pre-start cance
             AacpRuntime,
             AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(
+            host_blood.agents.providers.vibe.Vibe(
                 "/bin/sh", aacp_fake_args("stale".clone(), log.clone(), marker.clone()),
                 dir.path().clone(),
             ),
@@ -430,7 +430,7 @@ test "assessment ACP stale owner closes the provider process and pre-start cance
             AacpRuntime,
             AssessmentResultDispatcher(cancel_path.clone(), binding.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(
+            host_blood.agents.providers.vibe.Vibe(
                 "/bin/sh", aacp_fake_args("accept".clone(), cancel_log.clone(), marker.clone()),
                 dir.path().clone(),
             ),
@@ -470,7 +470,7 @@ test "assessment ACP adapter error stays a failure and reaps the provider" {
             AacpRuntime,
             AssessmentResultDispatcher(path.clone(), binding.clone()),
             host_blood.agents.Granted,
-            host_blood.harnesses.providers.vibe.Vibe(
+            host_blood.agents.providers.vibe.Vibe(
                 "/bin/sh", aacp_fake_args("error".clone(), log.clone(), marker.clone()),
                 dir.path().clone(),
             ),

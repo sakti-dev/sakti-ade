@@ -211,7 +211,7 @@ priv fn canonical_approval_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     let reply = provide {
         host_blood.plan.Store.Sqlite(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
+        host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.missions.approval.CanonicalApproval.Sqlite(path),
     } {

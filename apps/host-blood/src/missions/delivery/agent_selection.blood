@@ -106,8 +106,8 @@ pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std
             )?
             if rows.is_empty() {
                 return BuildSelections {
-                    worker: host_blood.harnesses.providers.vibe.managed_default(),
-                    verify: host_blood.harnesses.providers.vibe.managed_default(),
+                    worker: host_blood.agents.managed_default(),
+                    verify: host_blood.agents.managed_default(),
                 }
             }
             let row = rows[0].clone()

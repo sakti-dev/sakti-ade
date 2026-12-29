@@ -1,0 +1,166 @@
+namespace host_blood.agents.providers
+
+/// Bundled Host-owned native tool allowlist (`native_tools.json`).
+/// No workspace discovery, patterns or arbitrary paths.
+pub const BUNDLED_NATIVE_TOOLS_JSON: str = r#"{"version":1,"codex":{"web_search":"live"},"pi":{"additive_extensions":[]},"mistral_vibe":{"additive_tools":[]}}"#
+
+@derive(Copy, Eq)
+pub enum CodexWebSearch {
+    Disabled,
+    Cached,
+    Live,
+}
+
+pub fn codex_web_search_str(mode: CodexWebSearch) -> str {
+    match mode {
+        .Disabled => "disabled",
+        .Cached => "cached",
+        .Live => "live",
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RawCodexTools {
+    pub web_search: str,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RawPiTools {
+    pub additive_extensions: Vec<str>,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RawVibeTools {
+    pub additive_tools: Vec<str>,
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct RawNativeToolsConfig {
+    pub version: u64,
+    pub codex: RawCodexTools,
+    pub pi: RawPiTools,
+    pub mistral_vibe: RawVibeTools,
+}
+
+@derive(Eq)
+pub struct NativeToolsConfig {
+    pub codex_web_search: CodexWebSearch,
+    pub pi_additive_extensions: Vec<str>,
+    pub vibe_additive_tools: Vec<str>,
+}
+
+@derive(Eq)
+pub struct EffectiveNativeTools {
+    pub codex_web_search: CodexWebSearch,
+    pub pi_additive_extensions: Vec<str>,
+    pub vibe_additive_tools: Vec<str>,
+}
+
+@derive(Copy, Eq)
+pub enum NativeToolsError {
+    InvalidConfig,
+    InvalidAllowlist,
+}
+
+priv fn nt_is_overlap(name: str) -> bool {
+    match name {
+        "bash" | "shell" | "read" | "ls" | "find" | "grep" | "edit" | "write"
+        | "move" | "rm" | "apply_patch" | "update_plan" | "ask_question"
+        | "request_user_input" | "task" | "codemode" | "sakti_codemode"
+        | "read_file" | "write_file" | "search_replace" | "todo"
+        | "ask_user_question" => true,
+        _ => false,
+    }
+}
+
+/// Match `native_tools::valid_names`: at most 32 unique names, each <= 64
+/// bytes, starting with ASCII lowercase, containing only `[a-z0-9_]`, and not
+/// overlapping any built-in Sakti/provider tool.
+pub fn valid_native_tool_names(names: Vec<str>) -> bool {
+    if names.len() > 32u64 {
+        return false
+    }
+    let seen: Map<str, bool> = Map.new()
+    for name in names.view_of() {
+        if name.is_empty() || name.len() > 64u64 {
+            return false
+        }
+        let first = name.byte(0u64)
+        if first < 97u8 || first > 122u8 {
+            return false
+        }
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !ok {
+                return false
+            }
+        }
+        if nt_is_overlap(name.clone()) {
+            return false
+        }
+        if seen.contains(name.clone()) {
+            return false
+        }
+        seen.insert(name.clone(), true)
+    }
+    true
+}
+
+priv fn nt_parse_web_search(value: str) -> Option<CodexWebSearch> {
+    match value {
+        "disabled" => .Some(.Disabled),
+        "cached" => .Some(.Cached),
+        "live" => .Some(.Live),
+        _ => .None,
+    }
+}
+
+pub fn parse_native_tools_config(text: str) -> NativeToolsConfig fails { NativeToolsError } {
+    let raw = std.json.decode<RawNativeToolsConfig>(text) ?? fail .InvalidConfig
+    let .Some(codex_web_search) = nt_parse_web_search(raw.codex.web_search) else {
+        fail .InvalidConfig
+    }
+    if raw.version != 1u64
+        || !valid_native_tool_names(raw.pi.additive_extensions.clone())
+        || !valid_native_tool_names(raw.mistral_vibe.additive_tools.clone())
+    {
+        fail .InvalidAllowlist
+    }
+    NativeToolsConfig {
+        codex_web_search,
+        pi_additive_extensions: raw.pi.additive_extensions,
+        vibe_additive_tools: raw.mistral_vibe.additive_tools,
+    }
+}
+
+pub fn bundled_native_tools_config() -> NativeToolsConfig fails { NativeToolsError } {
+    parse_native_tools_config(BUNDLED_NATIVE_TOOLS_JSON.clone())?
+}
+
+/// Resolve the effective native tools for a role. `is_build_worker` always
+/// disables direct provider tools alongside its Host bridge.
+pub fn effective_native_tools(
+    cfg: NativeToolsConfig,
+    allow_additive_native_tools: bool,
+    is_build_worker: bool,
+) -> EffectiveNativeTools {
+    let enabled = allow_additive_native_tools && !is_build_worker
+    if enabled {
+        EffectiveNativeTools {
+            codex_web_search: cfg.codex_web_search,
+            pi_additive_extensions: cfg.pi_additive_extensions.clone(),
+            vibe_additive_tools: cfg.vibe_additive_tools.clone(),
+        }
+    } else {
+        EffectiveNativeTools {
+            codex_web_search: .Disabled,
+            pi_additive_extensions: [],
+            vibe_additive_tools: [],
+        }
+    }
+}

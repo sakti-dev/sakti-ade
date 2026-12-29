@@ -1140,7 +1140,7 @@ priv fn handoff_admit(
                      VALUES(${build_id.clone()},${mission_id.clone()},${bound.revision.to_i64()},${bound.original_request_id.clone()},${std.json.encode(graph)},${ts_ms.to_i64()})",
                 )?
                 if bound.verify_selection is .Some(verify) {
-                    let worker = host_blood.harnesses.providers.vibe.managed_default()
+                    let worker = host_blood.agents.managed_default()
                     let _ = tx.exec(
                         sql"INSERT INTO blood_build_agent_selections(build_id,worker_selection,verify_selection)
                          VALUES(${build_id.clone()},${std.json.encode(worker)},${std.json.encode(verify)})",

@@ -21,7 +21,7 @@ test "Leader context captures ACP prompt blocks and excludes the tool binding" {
             history: [host_blood.agents.Exchange { user_text: "prior user", assistant_text: "prior reply" }],
             tool_binding: .Some("private-binding"),
         }
-        let input = host_blood.harnesses.providers.vibe.prompt_blocks(request)
+        let input = host_blood.agents.prompt_blocks(request)
         record_prepared_input(path.clone(), "leader-turn", "leader", selection, input, 123u64)?
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let payload = sql.scalar<str>(

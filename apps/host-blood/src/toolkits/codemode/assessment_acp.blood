@@ -243,7 +243,7 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
     ) {
         host_blood.conversations.record_raw_prompt(
             request.path.clone(), binding.attempt_id.clone(), "assessment",
-            host_blood.harnesses.providers.vibe.prompt_blocks(provider_request.clone()),
+            host_blood.agents.prompt_blocks(provider_request.clone()),
         )
     }
     let raw_completed = std.sync.Shared.new_mutex(false)

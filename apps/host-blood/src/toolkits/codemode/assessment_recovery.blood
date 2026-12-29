@@ -226,7 +226,7 @@ priv fn ar_candidate_cwd_ok(
 pub layer AssessmentRecoveryVerifier.Local(
     root: str,
 ): AssessmentRecoveryVerifier needs {
-    std.sys.Fs, std.os.Libc, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    std.sys.Fs, std.os.Libc, host_blood.agents.providers.pi.PiIdentityResolver,
 } {
     fn verify(
         candidate: AssessmentRecoveryCandidate,
@@ -244,7 +244,7 @@ pub layer AssessmentRecoveryVerifier.Local(
         let .Some(model) = selection.configuration.model.clone() else { return .None }
         if model.is_empty() { return .None }
         if !ar_candidate_cwd_ok(root.clone(), candidate.clone()) { return .None }
-        match try host_blood.harnesses.providers.pi.validate_pi_pre_offer(
+        match try host_blood.agents.providers.pi.validate_pi_pre_offer(
             witness.clone(), candidate.selection_json.clone(), "assessment",
         ) {
             .Ok(_) => (),
@@ -257,7 +257,7 @@ pub layer AssessmentRecoveryVerifier.Local(
     }
 
     fn continuation_available() -> bool {
-        host_blood.harnesses.providers.pi.pi_native_launcher_available()
+        host_blood.agents.providers.pi.pi_native_launcher_available()
     }
 }
 

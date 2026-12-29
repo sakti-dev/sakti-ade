@@ -1,0 +1,66 @@
+namespace host_blood.agents.lifecycle
+
+// Archive verification and extraction path/size policy mirroring
+// `apps/host/src/harnesses/installation/archive.rs`.
+
+pub const HARNESS_ARCHIVE_LIMIT: u64 = 192 * 1024 * 1024
+pub const HARNESS_ARCHIVE_EXPANDED: u64 = 512 * 1024 * 1024
+pub const HARNESS_ARCHIVE_MAX_ENTRIES: u64 = 8192
+
+pub fn harness_archive_sha(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn harness_archive_format_supported(filename: str) -> bool {
+    filename.ends_with(".tar.gz") || filename.ends_with(".tgz") || filename.ends_with(".zip")
+}
+
+/// Validate one archive entry against path-traversal, count, and size limits.
+pub fn harness_archive_entry_allowed(
+    index: u64,
+    name: str,
+    is_dir: bool,
+    is_file: bool,
+    size: u64,
+    total_so_far: u64,
+) -> Option<u64> {
+    if index >= HARNESS_ARCHIVE_MAX_ENTRIES || name.len() > 1024u64 {
+        return .None
+    }
+    if !is_dir && !is_file {
+        return .None
+    }
+    for scalar in name.chars() {
+        if scalar == 92u32
+            || scalar == 58u32
+            || scalar < 32u32
+            || (scalar >= 127u32 && scalar <= 159u32)
+        {
+            return .None
+        }
+    }
+    let path_text = if is_dir && name.ends_with("/") {
+        name[0u64..name.len() - 1u64].clone()
+    } else {
+        name.clone()
+    }
+    if path_text.is_empty() {
+        return .None
+    }
+    for component in path_text.split("/") {
+        if component.is_empty() || component == ".." {
+            return .None
+        }
+    }
+    if is_dir {
+        return .Some(total_so_far)
+    }
+    if size > HARNESS_ARCHIVE_LIMIT {
+        return .None
+    }
+    let next = total_so_far.checked_add(size) ?? return .None
+    if next > HARNESS_ARCHIVE_EXPANDED {
+        return .None
+    }
+    .Some(next)
+}

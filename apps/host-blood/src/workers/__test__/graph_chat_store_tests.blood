@@ -161,7 +161,7 @@ test "Graph Worker inbox fences generations and never repeats an interrupted off
             host_blood.toolkits.codemode.NoCancellation,
         } {
             let config = RunConfig {
-                selection: host_blood.harnesses.providers.vibe.managed_default(),
+                selection: host_blood.agents.managed_default(),
                 use_claim_base: true, context_db: .Some(path.clone()), graph_chat: true,
             }
             assert run_turn(config, claim).is_ok()

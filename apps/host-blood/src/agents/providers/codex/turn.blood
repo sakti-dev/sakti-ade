@@ -1,0 +1,102 @@
+namespace host_blood.agents.providers.codex
+
+// Starter draft for apps/host/src/harnesses/providers/codex/client/turn.rs
+// Turn failure classification, allowed item types, retry count parsing, and item admission.
+
+pub fn codex_allowed_item_type(item_type: str) -> bool {
+    match item_type {
+        "userMessage" | "agentMessage" | "reasoning" => true,
+        _ => false,
+    }
+}
+
+/// Classify a Codex turn error object (`codexErrorInfo`) into `CodexClientError`.
+/// Port from `client/turn.rs:10-24`.
+pub fn codex_turn_failure(error_json: str) -> CodexClientError {
+    let error = std.json.decode<std.json.Value>(error_json.clone()) ?? return .ProviderFailed
+    let .Some(info) = error.get_view("codexErrorInfo") else { return .ProviderFailed }
+    let info_kind: Option<str> = info.as_str()
+    let kind = match info_kind {
+        .Some(text) => text,
+        .None => "",
+    }
+    if kind == "unauthorized" || kind == "authenticationFailed" {
+        return .AuthRequired
+    }
+    match info.get_view("httpConnectionFailed") {
+        .Some(http) => {
+            match http.get_view("httpStatusCode") {
+                .Some(status_value) => {
+                    match status_value.as_u64() {
+                        .Some(status) => {
+                            if status == 401u64 || status == 403u64 {
+                                return .AuthRequired
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if kind == "modelCap" || kind == "badRequest" {
+        return .UnsupportedConfiguration
+    }
+    .ProviderFailed
+}
+
+priv fn cdx_turn_retry_fallback(previous: u32) -> (u32, Option<u32>) {
+    (previous.saturating_add(1u32), .None)
+}
+
+/// Parse `attempt/limit` fractions from Codex retry progress messages.
+/// Port from `client/turn.rs:32-48`.
+pub fn codex_retry_counts(message: str, previous: u32) -> (u32, Option<u32>) {
+    let pair = std.text.split_once(message, "/") catch {
+        _ => return cdx_turn_retry_fallback(previous),
+    }
+    let left = pair.before.trim_end()
+    let right = pair.after.trim_start()
+    let left_bytes: [u8] = left
+    let left_len = left_bytes.len()
+    let left_start = left_len
+    while left_start > 0u64 {
+        let byte = left_bytes[left_start - 1u64]
+        if byte >= 48u8 && byte <= 57u8 {
+            left_start -= 1u64
+        } else {
+            break
+        }
+    }
+    if left_start == left_len {
+        return cdx_turn_retry_fallback(previous)
+    }
+    let attempt_text = left[left_start..left_len].clone()
+    let attempt = std.num.parse_u32(attempt_text) catch {
+        _ => return cdx_turn_retry_fallback(previous),
+    }
+    let right_bytes: [u8] = right
+    let right_len = right_bytes.len()
+    let right_end = 0u64
+    while right_end < right_len {
+        let byte = right_bytes[right_end]
+        if byte >= 48u8 && byte <= 57u8 {
+            right_end += 1u64
+        } else {
+            break
+        }
+    }
+    if right_end == 0u64 {
+        return cdx_turn_retry_fallback(previous)
+    }
+    let limit_text = right[0u64..right_end].clone()
+    let limit = std.num.parse_u32(limit_text) catch {
+        _ => return cdx_turn_retry_fallback(previous),
+    }
+    if attempt > 0u32 && attempt <= limit {
+        return (attempt, .Some(limit))
+    }
+    cdx_turn_retry_fallback(previous)
+}

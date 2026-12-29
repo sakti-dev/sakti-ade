@@ -1,0 +1,78 @@
+namespace host_blood.agents.providers
+
+test "bundled native tools config enables codex live search and empty additive lists" {
+    let cfg = bundled_native_tools_config()?
+    assert cfg.codex_web_search == .Live
+    assert codex_web_search_str(cfg.codex_web_search) == "live"
+    assert cfg.pi_additive_extensions.is_empty()
+    assert cfg.vibe_additive_tools.is_empty()
+}
+
+test "native tools config validates allowlist grammar, overlaps, duplicates and limits" {
+    let valid = parse_native_tools_config(
+        r#"{"version":1,"codex":{"web_search":"cached"},"pi":{"additive_extensions":["custom_ext_1"]},"mistral_vibe":{"additive_tools":["domain_helper"]}}"#,
+    )?
+    assert valid.codex_web_search == .Cached
+    assert valid.pi_additive_extensions.len() == 1u64
+    assert valid.vibe_additive_tools.len() == 1u64
+
+    let bad_version = try {
+        parse_native_tools_config(
+            r#"{"version":2,"codex":{"web_search":"live"},"pi":{"additive_extensions":[]},"mistral_vibe":{"additive_tools":[]}}"#,
+        )?
+    }
+    assert bad_version is .Err(.InvalidAllowlist)
+
+    let bad_search = try {
+        parse_native_tools_config(
+            r#"{"version":1,"codex":{"web_search":"turbo"},"pi":{"additive_extensions":[]},"mistral_vibe":{"additive_tools":[]}}"#,
+        )?
+    }
+    assert bad_search is .Err(.InvalidConfig)
+
+    let unknown_field = try {
+        parse_native_tools_config(
+            r#"{"version":1,"extra":true,"codex":{"web_search":"live"},"pi":{"additive_extensions":[]},"mistral_vibe":{"additive_tools":[]}}"#,
+        )?
+    }
+    assert unknown_field is .Err(.InvalidConfig)
+
+    // Reject overlapping built-in tool names, duplicates, uppercase, leading digits.
+    assert !valid_native_tool_names(["bash"])
+    assert !valid_native_tool_names(["sakti_codemode"])
+    assert !valid_native_tool_names(["read_file"])
+    assert !valid_native_tool_names(["ok_tool", "ok_tool"])
+    assert !valid_native_tool_names(["Bad"])
+    assert !valid_native_tool_names(["1bad"])
+    assert !valid_native_tool_names(["bad-name"])
+    assert !valid_native_tool_names(["a".repeat(65u64)])
+    assert valid_native_tool_names(["a".repeat(64u64)])
+
+    let thirty_two: Vec<str> = []
+    for i in 0..32 {
+        thirty_two.push("tool_$i")
+    }
+    assert valid_native_tool_names(thirty_two.clone())
+    thirty_two.push("tool_32")
+    assert !valid_native_tool_names(thirty_two)
+}
+
+test "effective native tools always disables additive tools for build workers" {
+    let cfg = parse_native_tools_config(
+        r#"{"version":1,"codex":{"web_search":"live"},"pi":{"additive_extensions":["ext_a"]},"mistral_vibe":{"additive_tools":["tool_b"]}}"#,
+    )?
+    let enabled = effective_native_tools(cfg.clone(), true, false)
+    assert enabled.codex_web_search == .Live
+    assert enabled.pi_additive_extensions.len() == 1u64
+    assert enabled.vibe_additive_tools.len() == 1u64
+
+    let worker = effective_native_tools(cfg.clone(), true, true)
+    assert worker.codex_web_search == .Disabled
+    assert worker.pi_additive_extensions.is_empty()
+    assert worker.vibe_additive_tools.is_empty()
+
+    let disallowed = effective_native_tools(cfg, false, false)
+    assert disallowed.codex_web_search == .Disabled
+    assert disallowed.pi_additive_extensions.is_empty()
+    assert disallowed.vibe_additive_tools.is_empty()
+}

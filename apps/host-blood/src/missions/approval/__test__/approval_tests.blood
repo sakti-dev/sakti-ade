@@ -103,13 +103,13 @@ priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock } fai
             request_id: A_PLAN_TURN,
             text: "Plan both Projects",
             project_ids: [A_PROJECT_BETA, A_PROJECT_ALPHA],
-            agent_selection: .Some(host_blood.harnesses.providers.vibe.managed_default()),
+            agent_selection: .Some(host_blood.agents.managed_default()),
         }
         let scope: Vec<host_blood.plan.ProjectScope> = [
             host_blood.plan.ProjectScope { project_id: A_PROJECT_ALPHA, name: "Alpha", commit: .None },
             host_blood.plan.ProjectScope { project_id: A_PROJECT_BETA, name: "Beta", commit: .None },
         ]
-        let _ = host_blood.plan.Store.accept(submission, scope, host_blood.harnesses.providers.vibe.managed_default(), 100)?
+        let _ = host_blood.plan.Store.accept(submission, scope, host_blood.agents.managed_default(), 100)?
         host_blood.plan.Store.finish(A_PLAN_TURN, .Completed, 200)?
     }
 }
@@ -281,7 +281,7 @@ test "two members, exact replay after restart, and refusal of changed or stale r
         assert canonical_uuid(conversation)
         assert conversation != mission_id
         let saved_selection = a_query_text_at(path, "SELECT selection_json AS value FROM mission_approvals", 0)?
-        assert saved_selection == std.json.encode(host_blood.harnesses.providers.vibe.managed_default())
+        assert saved_selection == std.json.encode(host_blood.agents.managed_default())
     }
 }
 

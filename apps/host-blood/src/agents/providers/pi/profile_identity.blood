@@ -1,0 +1,597 @@
+namespace host_blood.agents.providers.pi
+
+priv const PI_PROFILE_LIMIT: u64 = 1024 * 1024
+priv const PI_PROFILE_KEY_LIMIT: u64 = 4096
+
+fn pi_profile_hex_lower(bytes: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte = bytes[i]
+        let high = byte >> 4u8
+        let low = byte & 15u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
+    }
+    match try out.to_str() {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+}
+
+priv fn pi_model_component(value: str) -> bool {
+    if value.is_empty() || value.starts_with("-") { return false }
+    let bytes: [u8] = value
+    for byte in bytes {
+        let ascii_alnum = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if !ascii_alnum && byte != 45 && byte != 95 && byte != 46 && byte != 47 && byte != 58 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pi_split_model(value: str) -> Option<(str, str)> {
+    if value.len() > 256 { return .None }
+    let slash = value.find("/") ?? return .None
+    let provider = value[0..slash].clone()
+    let model = value[slash + 1..].clone()
+    if !pi_model_component(provider.clone()) || !pi_model_component(model.clone()) { return .None }
+    .Some((provider, model))
+}
+
+fn pi_profile_source() -> Option<str> needs { std.sys.Env } {
+    let agent = match std.sys.Env.var("PI_CODING_AGENT_DIR") {
+        .Some(dir) => dir,
+        .None => {
+            let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+            std.path.join(home, ".pi/agent")
+        },
+    }
+    if !std.path.is_abs(agent) {
+        return .None
+    }
+    .Some(std.path.join(agent, "models.json"))
+}
+
+priv fn pi_profile_source_metadata_allowed(
+    regular: bool,
+    size: u64,
+    mode: u16,
+    uid: u32,
+    owner_uid: u32,
+) -> bool {
+    regular && size <= PI_PROFILE_LIMIT && (mode & 0o022) == 0 && uid == owner_uid
+}
+
+fn pi_profile_read_path(path: str) -> Option<str> needs {
+    std.sys.Fs, std.os.Libc,
+} {
+    let .Some(owner_uid) = std.os.current_euid() else { return .None }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let stat = std.os.Fd.fstat(fd) catch {
+        std.os.Errno { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    let metadata = std.sys.stat_meta(stat)
+    if !pi_profile_source_metadata_allowed(
+        metadata.kind == .File,
+        metadata.len,
+        std.sys.stat_mode(stat),
+        std.sys.stat_uid(stat),
+        owner_uid,
+    ) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, PI_PROFILE_LIMIT + 1u64) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > PI_PROFILE_LIMIT {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let _ = std.json.decode<std.json.Value>(text.clone()) ?? return .None
+    .Some(text)
+}
+
+priv fn pi_cursor_str(c: std.json.Cursor) -> Option<str> {
+    if host_blood.util.json_kind(c) != .Some(.Str) {
+        return .None
+    }
+    match try c.as_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// Owned copy of one JSON value's raw text, so lookups do not retain a cursor
+/// borrowed from a temporary parser.
+fn pi_cursor_raw_str(c: std.json.Cursor) -> Option<str> {
+    let raw_bytes = match try c.raw() {
+        .Ok(bytes) => bytes,
+        .Err(_) => return .None,
+    }
+    match try std.text.from_utf8_slice(raw_bytes) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+/// Last occurrence of an object member's raw JSON text. serde_json's
+/// insertion-order map keeps a duplicate key's first position and last value.
+fn pi_object_field_raw_last(text: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    let found: Option<str> = .None
+    let it = c
+    loop {
+        match host_blood.util.json_next_field(mut it) {
+            .Some(field) => {
+                let name = match try field.key_str() {
+                    .Ok(value) => value,
+                    .Err(_) => return .None,
+                }
+                if name == key {
+                    let .Some(raw) = pi_cursor_raw_str(field.value) else { return .None }
+                    found = .Some(raw)
+                }
+            },
+            .None => break,
+        }
+    }
+    found
+}
+
+fn pi_json_kind(text: str) -> Option<std.json.Kind> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    host_blood.util.json_kind(c)
+}
+
+fn pi_json_string(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    pi_cursor_str(c)
+}
+
+priv fn pi_headers_absent(text: str) -> bool {
+    let .Some(headers) = pi_object_field_raw_last(text, "headers") else { return true }
+    let bytes = std.bytes.of_str(headers)
+    let c = std.json.Cursor.new(bytes)
+    if host_blood.util.json_kind(c) != .Some(.Object) {
+        return false
+    }
+    let it = c
+    match host_blood.util.json_next_field(mut it) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+priv fn pi_effective_str(provider_text: str, model_text: str, key: str) -> Option<str> {
+    match pi_object_field_raw_last(model_text, key.clone()) {
+        .Some(raw) => pi_json_string(raw),
+        .None => {
+            let .Some(raw) = pi_object_field_raw_last(provider_text, key) else { return .None }
+            pi_json_string(raw)
+        },
+    }
+}
+
+priv fn pi_accepted_api(api: str) -> bool {
+    api == "openai-completions"
+        || api == "openai-responses"
+        || api == "anthropic-messages"
+        || api == "google-generative-ai"
+        || api == "mistral-conversations"
+}
+
+priv fn pi_endpoint_ok(value: str) -> bool {
+    let url = match try std.url.parse(value) {
+        .Ok(parsed) => parsed,
+        .Err(_) => return false,
+    }
+    if url.host.is_empty() {
+        return false
+    }
+    let local = url.host == "localhost" || url.host == "127.0.0.1"
+        || url.host == "[::1]" || url.host == "::1"
+    if url.scheme != "https" && !(local && url.scheme == "http") {
+        return false
+    }
+    if !url.userinfo.is_empty() {
+        return false
+    }
+    if url.query is .Some(_) || url.fragment is .Some(_) {
+        return false
+    }
+    true
+}
+
+/// Resolve a configured credential without executing any shell form. The
+/// returned value is hash material only and never leaves this module.
+priv fn pi_resolve_credential(value: str) -> Option<str> needs { std.sys.Env } {
+    let trimmed = value.trim()
+    if trimmed.starts_with("!") {
+        return .None
+    }
+    let key = if trimmed.starts_with("$") {
+        let rest = trimmed[1..trimmed.len()]
+        let name = if rest.len() >= 2 && rest.starts_with("{") && rest.ends_with("}") {
+            rest[1..rest.len() - 1].clone()
+        } else {
+            rest.clone()
+        }
+        if name.is_empty() {
+            return .None
+        }
+        for i in 0..name.len() {
+            let byte = name.byte(i)
+            let digit = byte >= 48 && byte <= 57
+            let upper = byte >= 65 && byte <= 90
+            let lower = byte >= 97 && byte <= 122
+            if !(digit || upper || lower || byte == 95) {
+                return .None
+            }
+        }
+        let .Some(resolved) = std.sys.Env.var(name) else { return .None }
+        resolved
+    } else {
+        trimmed.clone()
+    }
+    if key.is_empty() || key.len() > PI_PROFILE_KEY_LIMIT || host_blood.util.has_control_char(key.clone()) {
+        return .None
+    }
+    .Some(key)
+}
+
+priv fn pi_canonical_number(raw: str) -> Option<str> {
+    let negative = raw.starts_with("-")
+    let digits = if negative { raw[1..raw.len()].clone() } else { raw.clone() }
+    let fractional = false
+    for i in 0..digits.len() {
+        let byte = digits.byte(i)
+        if byte == 46 || byte == 101 || byte == 69 {
+            fractional = true
+        }
+    }
+    if !fractional {
+        if !negative {
+            let parsed = std.num.parse_u64(digits.clone()) ?? 0
+            if parsed > 0 || digits == "0" {
+                return .Some(std.json.encode(parsed))
+            }
+        } else {
+            let magnitude = std.num.parse_u64(digits.clone()) ?? 0
+            if magnitude == 0 {
+                if digits == "0" {
+                    return .Some("-0.0")
+                }
+            } else if magnitude <= 9223372036854775808u64 {
+                let text = "-"
+                text.push(digits.clone())
+                return .Some(text)
+            }
+        }
+    }
+    let value = std.num.parse_f64(raw.clone()) ?? return .None
+    .Some(std.json.encode(value))
+}
+
+/// Serialize one parsed JSON value exactly as serde_json::to_vec does with
+/// insertion-order maps: normalized scalars, original member order, and
+/// duplicate keys collapsed to their last value at the first key position.
+priv fn pi_canonical_cursor(c: std.json.Cursor, mut out: std.bytes.Bytes) -> bool {
+    let .Some(kind) = host_blood.util.json_kind(c) else { return false }
+    match kind {
+        .Null => {
+            out.push_str("null")
+            return true
+        },
+        .Bool => {
+            let value = match try c.as_bool() {
+                .Ok(parsed) => parsed,
+                .Err(_) => return false,
+            }
+            out.push_str(if value { "true" } else { "false" })
+            return true
+        },
+        .Number => {
+            let .Some(raw) = pi_cursor_raw_str(c) else { return false }
+            let .Some(number) = pi_canonical_number(raw) else { return false }
+            out.push_str(number)
+            return true
+        },
+        .Str => {
+            let .Some(value) = pi_cursor_str(c) else { return false }
+            out.push_str(std.json.encode(value))
+            return true
+        },
+        .Array => {
+            out.push_str("[")
+            let first = true
+            let it = c
+            loop {
+                match host_blood.util.json_next_elem(mut it) {
+                    .Some(elem) => {
+                        if !first {
+                            out.push_str(",")
+                        }
+                        first = false
+                        if !pi_canonical_cursor(elem, mut out) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            out.push_str("]")
+            return true
+        },
+        .Object => {
+            let members: Map<str, str> = Map.new()
+            let it = c
+            loop {
+                match host_blood.util.json_next_field(mut it) {
+                    .Some(field) => {
+                        let key = match try field.key_str() {
+                            .Ok(value) => value,
+                            .Err(_) => return false,
+                        }
+                        let member_out = std.bytes.Bytes.with_capacity(64)
+                        if !pi_canonical_cursor(field.value, mut member_out) {
+                            return false
+                        }
+                        let member = match try member_out.to_str() {
+                            .Ok(value) => value,
+                            .Err(_) => return false,
+                        }
+                        members.insert(key, member)
+                    },
+                    .None => break,
+                }
+            }
+            out.push_str("{")
+            let first = true
+            for key in members.keys_view() {
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                out.push_str(std.json.encode(key.clone()))
+                out.push_str(":")
+                let .Some(member) = members.lookup(key.clone()) else { return false }
+                out.push_str(member)
+            }
+            out.push_str("}")
+            return true
+        },
+    }
+}
+
+priv fn pi_canonical_json(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    if !pi_canonical_cursor(c, mut out) {
+        return .None
+    }
+    match try out.to_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pi_configured_definition(
+    provider_id: str,
+    provider_text: str,
+    model_text: str,
+    api: str,
+    url: str,
+) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"providers\":{")
+    out.push_str(std.json.encode(provider_id.clone()))
+    out.push_str(":{\"api\":")
+    out.push_str(std.json.encode(api.clone()))
+    out.push_str(",\"baseUrl\":")
+    out.push_str(std.json.encode(url.clone()))
+    out.push_str(",\"apiKey\":\"$$SAKTI_PI_CONFIGURED_API_KEY\",\"models\":[{")
+    let fields = [
+        "id",
+        "name",
+        "reasoning",
+        "input",
+        "contextWindow",
+        "maxTokens",
+        "cost",
+        "compat",
+        "inputLimits",
+        "promptCache",
+        "thinkingLevelMap",
+    ]
+    let first = true
+    for field_name in fields {
+        if pi_object_field_raw_last(model_text, field_name.clone()) is .Some(raw_value) {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str(std.json.encode(field_name.clone()))
+            out.push_str(":")
+            let .Some(member) = pi_canonical_json(raw_value) else { return .None }
+            out.push_str(member)
+        }
+    }
+    out.push_str("}]")
+    if pi_object_field_raw_last(provider_text, "compat") is .Some(raw_compat) {
+        out.push_str(",\"compat\":")
+        let .Some(member) = pi_canonical_json(raw_compat) else { return .None }
+        out.push_str(member)
+    }
+    out.push_str("}}}")
+    match try out.to_str() {
+        .Ok(definition) => .Some(definition),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pi_model_id_matches(model_text: str, id: str) -> bool {
+    let .Some(id_raw) = pi_object_field_raw_last(model_text, "id") else { return false }
+    let .Some(actual) = pi_json_string(id_raw) else { return false }
+    actual == id
+}
+
+priv fn pi_model_from_provider(
+    provider_id: str,
+    provider_text: str,
+    model_text: str,
+) -> Option<(str, str)> needs { std.sys.Env } {
+    if !pi_headers_absent(provider_text.clone()) || !pi_headers_absent(model_text.clone()) {
+        return .None
+    }
+    let .Some(api) = pi_effective_str(provider_text.clone(), model_text.clone(), "api") else {
+        return .None
+    }
+    if !pi_accepted_api(api.clone()) {
+        return .None
+    }
+    let .Some(url) = pi_effective_str(provider_text.clone(), model_text.clone(), "baseUrl") else {
+        return .None
+    }
+    if !pi_endpoint_ok(url.clone()) {
+        return .None
+    }
+    let .Some(raw_key) = pi_effective_str(provider_text.clone(), model_text.clone(), "apiKey") else {
+        return .None
+    }
+    let .Some(key) = pi_resolve_credential(raw_key) else { return .None }
+    let .Some(definition) = pi_configured_definition(
+        provider_id, provider_text, model_text, api, url,
+    ) else {
+        return .None
+    }
+    .Some((definition, key))
+}
+
+/// Select one configured model from models.json. Absent providers, files or
+/// model ids mean the ambient profile; an invalid selected model or duplicate
+/// id is unsupported configuration.
+fn pi_select_configured_model(
+    config_text: str,
+    provider_id: str,
+    id: str,
+) -> Option<(str, str)> needs { std.sys.Env } fails { PiWitnessError } {
+    let .Some(providers_raw) = pi_object_field_raw_last(config_text, "providers") else {
+        return .None
+    }
+    let .Some(provider_raw) = pi_object_field_raw_last(providers_raw, provider_id.clone()) else {
+        return .None
+    }
+    let .Some(models_raw) = pi_object_field_raw_last(provider_raw.clone(), "models") else {
+        return .None
+    }
+    if pi_json_kind(models_raw.clone()) != .Some(.Array) {
+        return .None
+    }
+    let bytes = std.bytes.of_str(models_raw)
+    let c = std.json.Cursor.new(bytes)
+    let found: Option<str> = .None
+    let count: u64 = 0
+    let it = c
+    loop {
+        match host_blood.util.json_next_elem(mut it) {
+            .Some(elem) => {
+                let .Some(model_raw) = pi_cursor_raw_str(elem) else { return .None }
+                if pi_model_id_matches(model_raw, id) {
+                    count += 1
+                    if count == 1 {
+                        found = .Some(model_raw)
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    if count == 0 {
+        return .None
+    }
+    if count > 1 {
+        fail .UnsupportedConfiguration
+    }
+    let .Some(model_raw) = found else { return .None }
+    let .Some(selected) = pi_model_from_provider(provider_id, provider_raw, model_raw) else {
+        fail .UnsupportedConfiguration
+    }
+    .Some(selected)
+}
+
+fn pi_identity_material(source: str, definition: str, key: str, salt: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128 + definition.len())
+    buf.push_str("sakti.pi.plan.profile.v1")
+    buf.push_str(salt.clone())
+    buf.push_str(source.clone())
+    buf.push_byte(0)
+    buf.push_str(definition.clone())
+    buf.push_byte(0)
+    buf.push_str(key.clone())
+    pi_profile_hex_lower(std.crypto.sha256(buf.view_of()))
+}
+
+/// Salted ambient provider profile from the sorted provider-key subset.
+fn pi_ambient_identity(salt: str) -> str needs { std.sys.Env } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("sakti.pi.onboarding.ambient.v1")
+    buf.push_str(salt.clone())
+    let keys = [
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "MISTRAL_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    for name in keys {
+        if std.sys.Env.var(name.clone()) is .Some(value) {
+            buf.push_str(name.clone())
+            buf.push_u64_be(value.len())
+            buf.push_str(value)
+        }
+    }
+    pi_profile_hex_lower(std.crypto.sha256(buf.view_of()))
+}
+
+/// Resolve the private Pi profile fingerprint for the pinned selection model
+/// and saved witness salt. A configured model hashes its normalized single
+/// model definition and resolved credential; absent files/models or no model
+/// hash only the sorted ambient provider-key subset. No credential content is
+/// returned.
+pub fn pi_resolve_profile_identity(
+    model: Option<str>, salt: str,
+) -> str needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} fails { PiWitnessError } {
+    let .Some(selected) = model else { return pi_ambient_identity(salt) }
+    let .Some(parts) = pi_split_model(selected) else { return pi_ambient_identity(salt) }
+    let provider_id = parts.0
+    let id = parts.1
+    let .Some(path) = pi_profile_source() else { return pi_ambient_identity(salt) }
+    let .Some(config_text) = pi_profile_read_path(path.clone()) else {
+        return pi_ambient_identity(salt)
+    }
+    let selection = pi_select_configured_model(config_text, provider_id, id)?
+    let .Some((definition, key)) = selection else { return pi_ambient_identity(salt) }
+    let source = match try std.path.resolve(path) {
+        .Ok(canonical) => canonical,
+        .Err(_) => fail .AuthRequired,
+    }
+    pi_identity_material(source, definition, key, salt)
+}

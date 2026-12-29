@@ -100,7 +100,7 @@ pub fn drive_verify_follow_up(path: str) -> i32 needs {
         path, run.run.clone(), request.effective_selection.configuration.agent_id.clone(),
     ) {
         host_blood.conversations.record_raw_prompt(
-            path, run.run.clone(), "verify_follow_up", host_blood.harnesses.providers.vibe.prompt_blocks(request.clone()),
+            path, run.run.clone(), "verify_follow_up", host_blood.agents.prompt_blocks(request.clone()),
         )
     }
     let spec = host_blood.agents.runtime.AgentSpec {

@@ -7,7 +7,7 @@ priv fn agent_config_request(route: IrohRoute, text: str) -> str needs {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide {
-        host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd),
+        host_blood.agents.providers.ManagedCatalog(program, cwd.clone(), cwd),
         host_blood.agents.Profiles.Sqlite(path),
         host_blood.agents.Preferences.Sqlite(path),
     } {

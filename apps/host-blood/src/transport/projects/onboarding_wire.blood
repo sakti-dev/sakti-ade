@@ -496,12 +496,12 @@ priv fn onboarding_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
-    let configured: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.harnesses.providers.vibe.managed_default()) }
+    let configured: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
         host_blood.projects.onboarding.Store.Sqlite(path), host_blood.projects.onboarding.MissionStore.Sqlite(path),
         host_blood.projects.SqliteStore(path),
         host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
-        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd)
+        host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd)
     } {
         if is_get {
             if project_route { return project_session_reply(id) }
@@ -1007,8 +1007,8 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
         let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
         let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         provide {
-            host_blood.harnesses.providers.ManagedProviders(program.clone(), ["acp"], cwd.clone(), pi_root, cwd.clone()),
-            host_blood.harnesses.providers.ManagedCatalog(program.clone(), cwd.clone(), cwd.clone()),
+            host_blood.agents.providers.ManagedProviders(program.clone(), ["acp"], cwd.clone(), pi_root, cwd.clone()),
+            host_blood.agents.providers.ManagedCatalog(program.clone(), cwd.clone(), cwd.clone()),
         } {
             let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? ""
             let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""

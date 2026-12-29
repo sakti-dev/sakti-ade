@@ -78,7 +78,7 @@ pub layer LeaderSubagentTools(
         }
         let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         let reply = provide {
-            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
+            host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
             LeaderParentAuthority(path.clone(), turn.clone(), stamp.clone(), false),
             LeaderChildCancellation(path.clone(), resolved.grant.parent.clone(), stamp),
             PlanChildTools(selected),
@@ -943,7 +943,7 @@ pub fn leader_background_tick(path: str) -> i32 needs {
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide {
         host_blood.projects.GitCheckoutResolver,
-        host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
+        host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
         LeaderParentAuthority(
             path.clone(), candidate.parent.turn_id.clone(), candidate.parent_stamp.clone(), true,
         ),

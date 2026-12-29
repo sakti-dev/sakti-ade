@@ -534,11 +534,11 @@ priv fn sgrt_row(encoded: str) -> WorkspaceRecoveryRow {
     std.json.decode<WorkspaceRecoveryRow>(encoded) ?? assert false
 }
 
-priv layer SgrtPiIdentity: host_blood.harnesses.providers.pi.PiIdentityResolver {
+priv layer SgrtPiIdentity: host_blood.agents.providers.pi.PiIdentityResolver {
     fn resolve(
         _role: str, _model: Option<str>, _salt: str,
-    ) -> host_blood.harnesses.providers.pi.PiCurrentIdentity fails { host_blood.harnesses.providers.pi.PiWitnessError } {
-        host_blood.harnesses.providers.pi.PiCurrentIdentity {
+    ) -> host_blood.agents.providers.pi.PiCurrentIdentity fails { host_blood.agents.providers.pi.PiWitnessError } {
+        host_blood.agents.providers.pi.PiCurrentIdentity {
             runtime: "stamp-a".clone(),
             profile: "profile-a".clone(),
         }

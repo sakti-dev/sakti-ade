@@ -349,7 +349,7 @@ pub layer Judge.Agent(
         let isolated = host_blood.agents.runtime.provider_env_with_cwd(env.clone(), temp_dir)
         let outcome = provide {
             host_blood.agents.runtime.NoopAgentObserver,
-            host_blood.harnesses.providers.ManagedProviders(
+            host_blood.agents.providers.ManagedProviders(
                 isolated.vibe_program,
                 isolated.vibe_args,
                 isolated.vibe_cwd,

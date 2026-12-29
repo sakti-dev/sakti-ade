@@ -64,7 +64,7 @@ pub service OnboardingRecoveryAuthority {
 }
 
 pub layer OnboardingRecoveryAuthority.Local: OnboardingRecoveryAuthority needs {
-    std.sys.Fs, std.sys.Clock, host_blood.agents.Adapter, host_blood.harnesses.providers.pi.PiIdentityResolver,
+    std.sys.Fs, std.sys.Clock, host_blood.agents.Adapter, host_blood.agents.providers.pi.PiIdentityResolver,
 } {
     fn project_active(path: str, project_id: str) -> bool {
         // The Blood turn document records an in-flight turn as running on its
@@ -113,11 +113,11 @@ pub layer OnboardingRecoveryAuthority.Local: OnboardingRecoveryAuthority needs {
     fn pi_witness_check(
         witness_json: str, selection_json: str,
     ) -> OnboardingWitnessCheck {
-        match try host_blood.harnesses.providers.pi.validate_pi_pre_offer(
+        match try host_blood.agents.providers.pi.validate_pi_pre_offer(
             witness_json, selection_json, "onboarding",
         ) {
             .Ok(_) => .Valid,
-            .Err(host_blood.harnesses.providers.pi.PiWitnessError.AuthRequired) => .AuthRequired,
+            .Err(host_blood.agents.providers.pi.PiWitnessError.AuthRequired) => .AuthRequired,
             .Err(_) => .Unavailable,
         }
     }

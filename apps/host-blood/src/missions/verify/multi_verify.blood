@@ -607,7 +607,7 @@ priv fn mv_review_turn(
 ) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
-        effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
+        effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
         text: "${input.workflow_context}${MV_REVIEW_TEXT_VERDICT}${mv_review_prompt(input, diffs)}${MV_REVIEW_TOOL_FREE_NOTE}",
         history: [],
         tool_binding: .None,
@@ -695,7 +695,7 @@ priv fn mv_review_turn_tools(
     grant.tools.push("verify.submit_verdict")
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
-        effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
+        effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
         text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${mv_review_tools_note(code_db_available)}\nInspect a pinned Project with verify.commit or verify.diff, then call verify.submit_verdict. Submit passed with a summary or findings with Project IDs, summaries and evidence.",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),

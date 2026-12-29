@@ -475,7 +475,7 @@ priv fn worker_exchange(
         host_blood.conversations.record_raw_prompt(
             path, request.request_id,
             if config.graph_chat { "worker_chat" } else { "session/prompt" },
-            host_blood.harnesses.providers.vibe.prompt_blocks(request),
+            host_blood.agents.prompt_blocks(request),
         )
     }
     let spec = host_blood.agents.runtime.AgentSpec {

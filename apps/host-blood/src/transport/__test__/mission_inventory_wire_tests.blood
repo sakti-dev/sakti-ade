@@ -371,7 +371,7 @@ priv fn mi_seed_delivery(
             sql.text("proposal-${mission_id}"),
             sql.text("conversation-${mission_id}"),
             sql.text(brief_json),
-            sql.text(std.json.encode(host_blood.harnesses.providers.vibe.managed_default())),
+            sql.text(std.json.encode(host_blood.agents.managed_default())),
         ],
     )?
     let project_json = if brief_kind == 0 {

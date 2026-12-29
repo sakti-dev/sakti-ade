@@ -206,7 +206,7 @@ priv layer IdleCodeMode: host_blood.toolkits.codemode.ProviderCodeMode {
 }
 
 priv fn run_config() -> RunConfig {
-    RunConfig { selection: host_blood.harnesses.providers.vibe.managed_default() }
+    RunConfig { selection: host_blood.agents.managed_default() }
 }
 
 /// The one Project entry a Worker test registers.
