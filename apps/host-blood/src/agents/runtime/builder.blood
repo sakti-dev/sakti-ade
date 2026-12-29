@@ -1,0 +1,346 @@
+namespace host_blood.agents.runtime
+
+/// Provider capabilities for the AgentBuilder. Kept in sync with each adapter's
+/// verified wire contract (Vibe: up to 8 options; Pi/Codex: 1 option; Codex uses
+/// `model_reasoning_effort` with no `off`/`max`).
+pub fn capabilities_for(provider: ProviderKind) -> ProviderCapabilities {
+    match provider {
+        .Vibe => ProviderCapabilities {
+            provider: .Vibe,
+            supports_codemode: true,
+            supports_thinking: true,
+            thinking_key: "thinking",
+            thinking_values: ["off", "low", "medium", "high", "max"],
+            supports_usage: false,
+            supports_sampling_params: true,
+            max_options: 8u64,
+            max_prompt_bytes: 262_144u64,
+            max_reply_bytes: 32_768u64,
+        },
+        .Pi => ProviderCapabilities {
+            provider: .Pi,
+            supports_codemode: true,
+            supports_thinking: true,
+            thinking_key: "thinking",
+            thinking_values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            supports_usage: true,
+            supports_sampling_params: false,
+            max_options: 1u64,
+            max_prompt_bytes: 262_144u64,
+            max_reply_bytes: 32_768u64,
+        },
+        .Codex => ProviderCapabilities {
+            provider: .Codex,
+            supports_codemode: true,
+            supports_thinking: true,
+            thinking_key: "model_reasoning_effort",
+            thinking_values: ["minimal", "low", "medium", "high", "xhigh"],
+            supports_usage: true,
+            supports_sampling_params: false,
+            max_options: 1u64,
+            max_prompt_bytes: 262_144u64,
+            max_reply_bytes: 32_768u64,
+        },
+    }
+}
+
+/// Pure-data fluent builder for one provider turn. Holds owned values so it can
+/// be cloned, patched, and rebuilt for eval target overrides.
+pub struct AgentBuilder {
+    pub role: AgentRole,
+    pub provider: Option<ProviderKind> = .None,
+    pub model: Option<str> = .None,
+    pub thinking: Option<str> = .None,
+    pub temperature: Option<f64> = .None,
+    pub seed: Option<u64> = .None,
+    pub policy: LoopPolicy,
+    pub grant: Option<host_blood.toolkits.codemode.TurnGrant> = .None,
+    pub binding: str = "",
+    pub request_id: str = "",
+    pub prompt: str = "",
+    pub history: Vec<host_blood.agents.Exchange> = [],
+    pub existing_run_id: Option<str> = .None,
+    pub close_on_exit: bool = true,
+    pub span_id: str = "root",
+    pub parent_span_id: Option<str> = .None,
+    pub record_trace: bool = true,
+}
+
+pub fn AgentBuilder.new(role: AgentRole) -> AgentBuilder {
+    let preset = preset_for(role)
+    AgentBuilder {
+        role: role,
+        provider: .None,
+        model: .None,
+        thinking: .None,
+        temperature: .None,
+        seed: .None,
+        policy: preset.default_policy,
+        grant: .None,
+        binding: "",
+        request_id: "",
+        prompt: "",
+        history: [],
+        existing_run_id: .None,
+        close_on_exit: true,
+        span_id: "root",
+        parent_span_id: .None,
+        record_trace: true,
+    }
+}
+
+pub fn AgentBuilder.from_preset(preset: RolePreset) -> AgentBuilder {
+    let builder = AgentBuilder.new(preset.role)
+    builder.policy = preset.default_policy.clone()
+    builder
+}
+
+pub fn AgentBuilder.from_spec(spec: AgentSpec) -> AgentBuilder {
+    let configuration = spec.request.effective_selection.configuration.clone()
+    let provider = provider_from_agent_id(configuration.agent_id.clone())
+    let builder = AgentBuilder {
+        role: spec.role,
+        provider: provider,
+        model: configuration.model.clone(),
+        thinking: .None,
+        temperature: .None,
+        seed: .None,
+        policy: spec.policy.clone(),
+        grant: spec.grant.clone(),
+        binding: spec.binding.clone(),
+        request_id: spec.request.request_id.clone(),
+        prompt: spec.request.text.clone(),
+        history: spec.request.history.clone(),
+        existing_run_id: spec.existing_run_id.clone(),
+        close_on_exit: spec.close_on_exit,
+        span_id: spec.span_id.clone(),
+        parent_span_id: spec.parent_span_id.clone(),
+        record_trace: spec.record_trace,
+    }
+    if provider is .Some(kind) {
+        let caps = capabilities_for(kind)
+        if configuration.options.get_view(caps.thinking_key) is .Some(level) {
+            builder.thinking = .Some(level.to_owned())
+        }
+    }
+    builder
+}
+
+pub fn AgentBuilder.provider(move b: AgentBuilder, provider: ProviderKind) -> AgentBuilder {
+    b.provider = .Some(provider)
+    b
+}
+
+pub fn AgentBuilder.model(move b: AgentBuilder, model: str) -> AgentBuilder {
+    b.model = .Some(model.clone())
+    b
+}
+
+pub fn AgentBuilder.thinking(move b: AgentBuilder, level: str) -> AgentBuilder {
+    b.thinking = .Some(level.clone())
+    b
+}
+
+pub fn AgentBuilder.temperature(move b: AgentBuilder, value: f64) -> AgentBuilder {
+    b.temperature = .Some(value)
+    b
+}
+
+pub fn AgentBuilder.seed(move b: AgentBuilder, value: u64) -> AgentBuilder {
+    b.seed = .Some(value)
+    b
+}
+
+pub fn AgentBuilder.timeout_total_ms(move b: AgentBuilder, ms: u64) -> AgentBuilder {
+    b.policy.timeout = .TotalMs(ms)
+    b
+}
+
+pub fn AgentBuilder.timeout_idle_ms(move b: AgentBuilder, ms: u64) -> AgentBuilder {
+    b.policy.timeout = .IdleMs(ms)
+    b
+}
+
+pub fn AgentBuilder.max_frames(move b: AgentBuilder, frames: u64) -> AgentBuilder {
+    b.policy.max_frames = .Some(frames)
+    b
+}
+
+pub fn AgentBuilder.reply_limit(move b: AgentBuilder, limit: ReplyLimitMode) -> AgentBuilder {
+    b.policy.reply_limit = .Some(limit.clone())
+    b
+}
+
+pub fn AgentBuilder.codemode_policy(move b: AgentBuilder, policy: CodeModePolicy) -> AgentBuilder {
+    b.policy.codemode_policy = policy.clone()
+    b
+}
+
+pub fn AgentBuilder.tool_call_policy(move b: AgentBuilder, policy: ToolCallPolicy) -> AgentBuilder {
+    b.policy.tool_call_policy = policy.clone()
+    b
+}
+
+pub fn AgentBuilder.reset_ledger_deadline_per_call(move b: AgentBuilder, enabled: bool) -> AgentBuilder {
+    b.policy.reset_ledger_deadline_per_call = enabled
+    b
+}
+
+pub fn AgentBuilder.grant(move b: AgentBuilder, grant: host_blood.toolkits.codemode.TurnGrant) -> AgentBuilder {
+    b.grant = .Some(grant.clone())
+    b
+}
+
+pub fn AgentBuilder.binding(move b: AgentBuilder, binding: str) -> AgentBuilder {
+    b.binding = binding.clone()
+    b
+}
+
+pub fn AgentBuilder.request_id(move b: AgentBuilder, request_id: str) -> AgentBuilder {
+    b.request_id = request_id.clone()
+    b
+}
+
+pub fn AgentBuilder.prompt(move b: AgentBuilder, prompt: str) -> AgentBuilder {
+    b.prompt = prompt.clone()
+    b
+}
+
+pub fn AgentBuilder.history(move b: AgentBuilder, history: Vec<host_blood.agents.Exchange>) -> AgentBuilder {
+    b.history = history.clone()
+    b
+}
+
+pub fn AgentBuilder.existing_run_id(move b: AgentBuilder, run_id: str) -> AgentBuilder {
+    b.existing_run_id = .Some(run_id.clone())
+    b
+}
+
+pub fn AgentBuilder.close_on_exit(move b: AgentBuilder, close: bool) -> AgentBuilder {
+    b.close_on_exit = close
+    b
+}
+
+pub fn AgentBuilder.span(move b: AgentBuilder, span_id: str) -> AgentBuilder {
+    b.span_id = span_id.clone()
+    b
+}
+
+pub fn AgentBuilder.parent_span_id(move b: AgentBuilder, parent_span_id: str) -> AgentBuilder {
+    b.parent_span_id = .Some(parent_span_id.clone())
+    b
+}
+
+pub fn AgentBuilder.record_trace(move b: AgentBuilder, record: bool) -> AgentBuilder {
+    b.record_trace = record
+    b
+}
+
+priv fn provider_from_agent_id(agent_id: str) -> Option<ProviderKind> {
+    match agent_id {
+        "vibe" | "mistral-vibe" => .Some(.Vibe),
+        "pi" => .Some(.Pi),
+        "codex" => .Some(.Codex),
+        _ => .None,
+    }
+}
+
+priv fn vibe_model_valid(model: str) -> bool {
+    if model.trim().is_empty() || model.len() > 256u64 || model.trim() != model {
+        return false
+    }
+    for scalar in model.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn model_error_reason(provider: ProviderKind, model: str, valid: bool) -> str {
+    let _ = provider
+    if model.trim().is_empty() { return "empty" }
+    if model.len() > 256u64 { return "too_large" }
+    if !valid { return "invalid_model" }
+    ""
+}
+
+pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError } {
+    let .Some(provider) = b.provider else { fail .MissingProvider }
+    let caps = capabilities_for(provider)
+
+    if b.model is .Some(model) {
+        let valid = match provider {
+            .Vibe => vibe_model_valid(model),
+            .Pi => host_blood.harnesses.providers.pi.pi_split_model(model.clone()) is .Some(_),
+            .Codex => host_blood.harnesses.providers.codex.codex_valid_token(model),
+        }
+        if !valid {
+            fail .InvalidModel {
+                provider: provider,
+                model: model.clone(),
+                reason: model_error_reason(provider, model.clone(), valid),
+            }
+        }
+    }
+
+    let options: Map<str, str> = Map.new()
+    if b.thinking is .Some(level) {
+        if !caps.supports_thinking {
+            fail .UnsupportedThinking { provider: provider, level: level.clone() }
+        }
+        if !caps.thinking_values.contains(level.clone()) {
+            fail .UnsupportedThinking { provider: provider, level: level.clone() }
+        }
+        options.insert(caps.thinking_key.clone(), level)
+    }
+
+    let has_sampling = b.temperature is .Some(_) || b.seed is .Some(_)
+    if has_sampling && !caps.supports_sampling_params {
+        fail .UnsupportedSamplingParams { provider: provider }
+    }
+
+    if options.len() > caps.max_options {
+        fail .TooManyOptions { provider: provider, count: options.len(), max: caps.max_options }
+    }
+
+    if b.prompt.len() > caps.max_prompt_bytes {
+        fail .PromptTooLarge { provider: provider, bytes: b.prompt.len(), max_bytes: caps.max_prompt_bytes }
+    }
+
+    if b.grant is .Some(_) && !caps.supports_codemode {
+        fail .CodeModeUnsupported { provider: provider }
+    }
+
+    let tool_binding: Option<str> = if b.binding.is_empty() {
+        .None
+    } else {
+        .Some(b.binding.clone())
+    }
+
+    AgentSpec {
+        role: b.role,
+        request: host_blood.agents.RunRequest {
+            request_id: b.request_id,
+            effective_selection: host_blood.agents.Selection {
+                configuration: host_blood.agents.Configuration {
+                    agent_id: provider_to_agent_id(provider),
+                    model: b.model,
+                    options: options,
+                },
+                profile_id: .None,
+            },
+            text: b.prompt,
+            history: b.history,
+            tool_binding: tool_binding,
+        },
+        grant: b.grant,
+        binding: b.binding,
+        policy: b.policy,
+        existing_run_id: b.existing_run_id,
+        close_on_exit: b.close_on_exit,
+        span_id: b.span_id,
+        parent_span_id: b.parent_span_id,
+        record_trace: b.record_trace,
+    }
+}

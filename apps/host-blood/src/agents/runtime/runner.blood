@@ -1,0 +1,609 @@
+namespace host_blood.agents.runtime
+
+/// Hard byte cap enforced by `ReplyLimitMode.Fail`.
+pub const MAX_REPLY_BYTES: u64 = 32_768u64
+
+priv struct ReplyAcc {
+    pub text: str
+    pub scalars: u64
+    pub truncated: bool
+}
+
+priv fn ReplyAcc.append(
+    mut acc: ReplyAcc,
+    delta: str,
+    fail_code: Option<str>,
+    limit_chars: Option<u64>,
+) -> Option<str> {
+    if fail_code is .Some(code) {
+        if acc.text.len() + delta.len() > MAX_REPLY_BYTES {
+            return .Some(code.clone())
+        }
+        acc.text.push(delta.clone())
+        return .None
+    }
+    if limit_chars is .Some(max_chars) {
+        for ch in delta.chars() {
+            if acc.scalars < max_chars {
+                std.text.push_scalar(mut acc.text, ch)
+                acc.scalars += 1u64
+            } else {
+                acc.truncated = true
+            }
+        }
+        return .None
+    }
+    acc.text.push(delta.clone())
+    .None
+}
+
+priv struct TraceState {
+    pub enabled: bool,
+    pub provider: str,
+    pub model: str,
+    pub span_id: str,
+    pub parent_span_id: Option<str>,
+    pub role: SpanRole,
+    pub started_ns: u64,
+    pub events: Vec<TraceEvent>,
+    pub next_seq: u64,
+    pub total_tool_calls: u64,
+}
+
+priv fn TraceState.invoke(mut trace: TraceState, prompt: str) {
+    if !trace.enabled { return }
+    trace.events.push(TraceEvent.InvokeAgent {
+        seq: trace.next_seq,
+        ts_ms: 0u64,
+        span_id: trace.span_id.clone(),
+        parent_span_id: trace.parent_span_id.clone(),
+        role: trace.role.clone(),
+        provider: trace.provider.clone(),
+        model: trace.model.clone(),
+        prompt: prompt.clone(),
+    })
+    trace.next_seq += 1u64
+}
+
+priv fn TraceState.tool_call(
+    mut trace: TraceState,
+    frame: str,
+    status: ToolStatus,
+    output_preview: str,
+    duration_ms: u64,
+) needs { std.sys.Clock } {
+    trace.total_tool_calls += 1u64
+    if !trace.enabled { return }
+    let now_ns: u64 = std.sys.Clock.now()
+    let ts_ms: u64 = (now_ns - trace.started_ns) / 1_000_000u64
+    let parsed_id: Option<str> = host_blood.agents.frame_call_id(frame.clone())
+    let call_id: str = parsed_id ?? ""
+    trace.events.push(TraceEvent.ToolCallEvent {
+        seq: trace.next_seq,
+        ts_ms: ts_ms,
+        span_id: trace.span_id.clone(),
+        parent_span_id: trace.parent_span_id.clone(),
+        role: trace.role.clone(),
+        tool_name: host_blood.agents.CODEMODE_NAME.clone(),
+        call_id: call_id,
+        source: ToolSource.Codemode,
+        args_json: frame.clone(),
+        args_hash: "",
+        status: status.clone(),
+        output_preview: output_preview.clone(),
+        duration_ms: duration_ms,
+    })
+    trace.next_seq += 1u64
+}
+
+priv fn TraceState.finalize(
+    trace: TraceState,
+    termination: TerminationReason,
+    final_text: str,
+) -> Option<EvalTrace> needs { std.sys.Clock } {
+    if !trace.enabled { return .None }
+    let now_ns: u64 = std.sys.Clock.now()
+    .Some(EvalTrace {
+        provider: trace.provider.clone(),
+        model: trace.model.clone(),
+        termination: termination.clone(),
+        final_text: final_text.clone(),
+        events: trace.events.clone(),
+        duration_ms: (now_ns - trace.started_ns) / 1_000_000u64,
+        total_tool_calls: trace.total_tool_calls,
+    })
+}
+
+priv fn completed_outcome(
+    trace: TraceState,
+    run_id: str,
+    text: str,
+    truncated: bool,
+) -> AgentOutcome needs { std.sys.Clock } {
+    .Completed {
+        run_id: run_id.clone(),
+        text: text.clone(),
+        truncated: truncated,
+        trace: trace.finalize(.Completed, text.clone()),
+    }
+}
+
+priv fn failed_outcome(
+    trace: TraceState,
+    run_id: str,
+    code: str,
+    partial: str,
+) -> AgentOutcome needs { std.sys.Clock } {
+    .Failed {
+        run_id: run_id.clone(),
+        code: code.clone(),
+        partial_text: partial.clone(),
+        trace: trace.finalize(.Error { code: code.clone() }, partial.clone()),
+    }
+}
+
+priv fn max_frames_outcome(
+    trace: TraceState,
+    run_id: str,
+    partial: str,
+) -> AgentOutcome needs { std.sys.Clock } {
+    .Failed {
+        run_id: run_id.clone(),
+        code: "max_frames",
+        partial_text: partial.clone(),
+        trace: trace.finalize(.MaxFrames, partial.clone()),
+    }
+}
+
+priv fn timed_out_outcome(
+    trace: TraceState,
+    run_id: str,
+    partial: str,
+) -> AgentOutcome needs { std.sys.Clock } {
+    .TimedOut {
+        run_id: run_id.clone(),
+        partial_text: partial.clone(),
+        trace: trace.finalize(.Timeout, partial.clone()),
+    }
+}
+
+priv fn observer_outcome(
+    trace: TraceState,
+    action: ObserverAction,
+    run_id: str,
+    partial: str,
+    truncated: bool,
+) -> AgentOutcome needs { std.sys.Clock } {
+    match action {
+        .StopCancelled => .Cancelled {
+            run_id: run_id.clone(),
+            partial_text: partial.clone(),
+            trace: trace.finalize(.Cancelled, partial.clone()),
+        },
+        .StopStale => .Stale {
+            run_id: run_id.clone(),
+            partial_text: partial.clone(),
+            trace: trace.finalize(.Stale, partial.clone()),
+        },
+        .StopCompleted => completed_outcome(trace, run_id, partial, truncated),
+        .StopUnavailable => .Unavailable {
+            run_id: run_id.clone(),
+            partial_text: partial.clone(),
+            trace: trace.finalize(.Error { code: "unavailable" }, partial.clone()),
+        },
+        .StopFailed { code } => failed_outcome(trace, run_id, code, partial),
+        .Continue => .Completed {
+            run_id: run_id.clone(),
+            text: partial.clone(),
+            truncated: truncated,
+            trace: trace.finalize(.Completed, partial.clone()),
+        },
+    }
+}
+
+priv fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
+    match error {
+        .Unavailable => "harness_unavailable",
+        .AuthRequired => "harness_auth_required",
+        .Failed => "harness_failed",
+        .TimedOut => "harness_timeout",
+    }
+}
+
+priv fn role_name(role: AgentRole) -> str {
+    match role {
+        .Plan => "plan",
+        .Specify => "specify",
+        .Worker => "worker",
+        .Verify => "verify",
+        .Explore => "explore",
+        .Onboarding => "onboarding",
+        .Assessment => "assessment",
+        .Judge => "judge",
+    }
+}
+
+priv fn init_trace(spec: AgentSpec) -> TraceState needs { std.sys.Clock } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let provider: str = spec.request.effective_selection.configuration.agent_id.clone()
+    let model_opt: Option<str> = spec.request.effective_selection.configuration.model.clone()
+    let model: str = match model_opt {
+        .Some(value) => value,
+        .None => "",
+    }
+    let span_id: str = spec.span_id.clone()
+    let span_role: SpanRole = if span_id == "root" {
+        .Root
+    } else {
+        .Worker { role: role_name(spec.role) }
+    }
+    let trace: TraceState = TraceState {
+        enabled: spec.record_trace,
+        provider: provider,
+        model: model,
+        span_id: span_id,
+        parent_span_id: spec.parent_span_id.clone(),
+        role: span_role,
+        started_ns: started_ns,
+        events: [],
+        next_seq: 0u64,
+        total_tool_calls: 0u64,
+    }
+    trace.invoke(spec.request.text.clone())
+    trace
+}
+
+/// Run one provider turn with the Host tool transport on the existing `ProviderCall`/`AcpReply` seam.
+pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    AgentObserver,
+    std.sys.Clock,
+} {
+    let trace: TraceState = init_trace(spec)
+    let request_id: str = spec.request.request_id.clone()
+    let binding: str = spec.binding.clone()
+    let close_on_exit: bool = spec.close_on_exit
+    let poll_wait_ms: u64 = spec.policy.poll_wait_ms
+    let max_frames: Option<u64> = spec.policy.max_frames
+    let reset_ledger_deadline: bool = spec.policy.reset_ledger_deadline_per_call
+
+    let reply_fail_code: Option<str> = .None
+    let reply_limit_chars: Option<u64> = .None
+    let reply_limit: Option<ReplyLimitMode> = spec.policy.reply_limit.clone()
+    match reply_limit {
+        .None => (),
+        .Some(.Fail { code }) => { reply_fail_code = .Some(code.clone()) },
+        .Some(.TruncateChars(limit)) => { reply_limit_chars = .Some(limit) },
+    }
+
+    let codemode_fail_code: Option<str> = .None
+    let codemode_dispatch: bool = false
+    let codemode_policy: CodeModePolicy = spec.policy.codemode_policy.clone()
+    match codemode_policy {
+        .Ignore => (),
+        .Fail { code } => { codemode_fail_code = .Some(code.clone()) },
+        .DispatchObserver => { codemode_dispatch = true },
+    }
+
+    let tool_fail_code: Option<str> = .None
+    let tool_policy: ToolCallPolicy = spec.policy.tool_call_policy.clone()
+    match tool_policy {
+        .Allow => (),
+        .Fail { code } => { tool_fail_code = .Some(code.clone()) },
+    }
+
+    let timeout_mode: TimeoutMode = spec.policy.timeout
+    let idle_timeout: bool = timeout_mode is .IdleMs(_)
+    let timeout_ms: u64 = match timeout_mode {
+        .TotalMs(ms) => {
+            if spec.grant is .Some(g) && g.timeout_ms > 0u64 && g.timeout_ms < ms {
+                g.timeout_ms
+            } else {
+                ms
+            }
+        }
+        .IdleMs(ms) => ms,
+    }
+    let timeout_ns: u64 = timeout_ms * 1_000_000u64
+    let started_ns: u64 = trace.started_ns
+    let deadline_ns: u64 = started_ns + timeout_ns
+
+    let run_id: str = match spec.existing_run_id.clone() {
+        .Some(id) => id,
+        .None => host_blood.agents.Adapter.start(spec.request.clone()) catch {
+            error => {
+                let code: str = adapter_error_code(error)
+                return failed_outcome(trace, "", code, "")
+            }
+        },
+    }
+    defer {
+        if close_on_exit {
+            host_blood.agents.Adapter.close(run_id.clone()) ?? ()
+        }
+    }
+
+    let grant: Option<host_blood.toolkits.codemode.TurnGrant> = spec.grant.clone()
+    let ledger = host_blood.agents.empty_ledger()
+    let reply_acc: ReplyAcc = ReplyAcc { text: "", scalars: 0u64, truncated: false }
+    let frames = 0u64
+    loop {
+        let top_action: ObserverAction = AgentObserver.check_continue(request_id.clone(), CHECKPOINT_LOOP_TOP)
+        if !(top_action is .Continue) {
+            return observer_outcome(trace, top_action, run_id, reply_acc.text.clone(), reply_acc.truncated)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return timed_out_outcome(trace, run_id, reply_acc.text.clone())
+        }
+        if max_frames is .Some(limit) && frames >= limit {
+            return max_frames_outcome(trace, run_id, reply_acc.text.clone())
+        }
+
+        let update: host_blood.agents.RunUpdate = host_blood.agents.Adapter.next(run_id.clone(), poll_wait_ms) catch {
+            error => {
+                let code: str = adapter_error_code(error)
+                return failed_outcome(trace, run_id, code, reply_acc.text.clone())
+            }
+        }
+        if !(update is .Pending) {
+            frames += 1u64
+            if idle_timeout {
+                deadline_ns = std.sys.Clock.now() + timeout_ns
+            }
+        }
+        match update {
+            .Pending => (),
+            .Completed => {
+                let before: ObserverAction = AgentObserver.check_continue(
+                    request_id.clone(), CHECKPOINT_BEFORE_COMPLETED,
+                )
+                if !(before is .Continue) {
+                    return observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+                let done: ObserverAction = AgentObserver.on_completed(
+                    request_id.clone(), reply_acc.text.clone(), reply_acc.truncated,
+                )
+                if !(done is .Continue) {
+                    return observer_outcome(trace, done, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+                return completed_outcome(trace, run_id, reply_acc.text.clone(), reply_acc.truncated)
+            },
+            .TextDelta(delta) => {
+                let failed: Option<str> = reply_acc.append(delta, reply_fail_code.clone(), reply_limit_chars)
+                if failed is .Some(code) {
+                    return failed_outcome(trace, run_id, code, reply_acc.text.clone())
+                }
+                let action: ObserverAction = AgentObserver.on_text_delta(request_id.clone(), delta.clone())
+                if !(action is .Continue) {
+                    return observer_outcome(trace, action, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+            },
+            .CodeMode(code) => {
+                if codemode_fail_code is .Some(code_fail) {
+                    return failed_outcome(trace, run_id, code_fail.clone(), reply_acc.text.clone())
+                }
+                if codemode_dispatch {
+                    let action: ObserverAction = AgentObserver.on_codemode(request_id.clone(), code.clone())
+                    if !(action is .Continue) {
+                        return observer_outcome(trace, action, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                    }
+                }
+            },
+            .ProviderCall { session_id, frame } => {
+                let before: ObserverAction = AgentObserver.check_continue(
+                    request_id.clone(), CHECKPOINT_BEFORE_TOOL_CALL,
+                )
+                if !(before is .Continue) {
+                    trace.tool_call(frame.clone(), ToolStatus.Blocked { reason: "observer_stop".clone() }, "", 0u64)
+                    return observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+                let denied: Option<str> = .None
+                if tool_fail_code is .Some(code) {
+                    denied = .Some(code.clone())
+                } else if grant is .None {
+                    denied = .Some("tool_not_permitted".clone())
+                }
+                if denied is .Some(code) {
+                    trace.tool_call(frame.clone(), ToolStatus.Blocked { reason: code.clone() }, "", 0u64)
+                    return failed_outcome(trace, run_id, code, reply_acc.text.clone())
+                }
+                let now_ns: u64 = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    return timed_out_outcome(trace, run_id, reply_acc.text.clone())
+                }
+                let remaining_ms: u64 = (deadline_ns - now_ns) / 1_000_000u64
+                let selected_grant: Option<host_blood.toolkits.codemode.TurnGrant> = grant.clone()
+                let turn_grant: host_blood.toolkits.codemode.TurnGrant = match selected_grant {
+                    .Some(g) => g,
+                    .None => {
+                        trace.tool_call(frame.clone(), ToolStatus.Blocked { reason: "tool_not_permitted".clone() }, "", 0u64)
+                        return failed_outcome(trace, run_id, "tool_not_permitted", reply_acc.text.clone())
+                    }
+                }
+                turn_grant.timeout_ms = remaining_ms
+                let call_started_ns: u64 = std.sys.Clock.now()
+                if reset_ledger_deadline {
+                    ledger.deadline_ms = .None
+                }
+                let transport: host_blood.agents.TurnTransport = host_blood.agents.TurnTransport {
+                    session_id: session_id.clone(),
+                    binding: binding.clone(),
+                    version: host_blood.agents.TRANSPORT_VERSION,
+                    list_method: host_blood.agents.LIST_METHOD,
+                    call_method: host_blood.agents.CALL_METHOD,
+                }
+                let answered = host_blood.agents.answer(
+                    transport,
+                    turn_grant,
+                    move ledger,
+                    frame.clone(),
+                    std.sys.Clock.now() / 1_000_000u64,
+                )
+                ledger = answered.ledger
+                if !answered.frame.is_empty() {
+                    host_blood.agents.AcpReply.reply(run_id.clone(), answered.frame.clone()) catch {
+                        error => {
+                            let code: str = adapter_error_code(error)
+                            let call_ms: u64 = (std.sys.Clock.now() - call_started_ns) / 1_000_000u64
+                            trace.tool_call(frame.clone(), ToolStatus.Error { kind: code.clone() }, "", call_ms)
+                            return failed_outcome(trace, run_id, code, reply_acc.text.clone())
+                        },
+                    }
+                }
+                let call_ms: u64 = (std.sys.Clock.now() - call_started_ns) / 1_000_000u64
+                trace.tool_call(frame.clone(), ToolStatus.Ok, answered.frame.clone(), call_ms)
+                let observed: ObserverAction = AgentObserver.on_provider_call(
+                    request_id.clone(), frame.clone(), answered.frame.clone(), call_ms,
+                )
+                if !(observed is .Continue) {
+                    return observer_outcome(trace, observed, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+                if idle_timeout {
+                    deadline_ns = std.sys.Clock.now() + timeout_ns
+                }
+            },
+        }
+    }
+}
+
+/// Run one provider turn with tools denied by policy (no `AcpReply`/`ProviderCodeMode` services).
+pub fn run_agent_tool_free(spec: AgentSpec) -> AgentOutcome needs {
+    host_blood.agents.Adapter,
+    AgentObserver,
+    std.sys.Clock,
+} {
+    let trace: TraceState = init_trace(spec)
+    let request_id: str = spec.request.request_id.clone()
+    let close_on_exit: bool = spec.close_on_exit
+    let poll_wait_ms: u64 = spec.policy.poll_wait_ms
+    let max_frames: Option<u64> = spec.policy.max_frames
+
+    let reply_fail_code: Option<str> = .None
+    let reply_limit_chars: Option<u64> = .None
+    let reply_limit: Option<ReplyLimitMode> = spec.policy.reply_limit.clone()
+    match reply_limit {
+        .None => (),
+        .Some(.Fail { code }) => { reply_fail_code = .Some(code.clone()) },
+        .Some(.TruncateChars(limit)) => { reply_limit_chars = .Some(limit) },
+    }
+
+    let codemode_fail_code: Option<str> = .None
+    let codemode_dispatch: bool = false
+    let codemode_policy: CodeModePolicy = spec.policy.codemode_policy.clone()
+    match codemode_policy {
+        .Ignore => (),
+        .Fail { code } => { codemode_fail_code = .Some(code.clone()) },
+        .DispatchObserver => { codemode_dispatch = true },
+    }
+
+    let tool_deny_code: str = match spec.policy.tool_call_policy.clone() {
+        .Fail { code } => code,
+        .Allow => "tool_not_permitted",
+    }
+
+    let timeout_mode: TimeoutMode = spec.policy.timeout
+    let idle_timeout: bool = timeout_mode is .IdleMs(_)
+    let timeout_ms: u64 = match timeout_mode {
+        .TotalMs(ms) => {
+            if spec.grant is .Some(g) && g.timeout_ms > 0u64 && g.timeout_ms < ms {
+                g.timeout_ms
+            } else {
+                ms
+            }
+        }
+        .IdleMs(ms) => ms,
+    }
+    let timeout_ns: u64 = timeout_ms * 1_000_000u64
+    let started_ns: u64 = trace.started_ns
+    let deadline_ns: u64 = started_ns + timeout_ns
+
+    let run_id: str = match spec.existing_run_id.clone() {
+        .Some(id) => id,
+        .None => host_blood.agents.Adapter.start(spec.request.clone()) catch {
+            error => {
+                let code: str = adapter_error_code(error)
+                return failed_outcome(trace, "", code, "")
+            }
+        },
+    }
+    defer {
+        if close_on_exit {
+            host_blood.agents.Adapter.close(run_id.clone()) ?? ()
+        }
+    }
+
+    let reply_acc: ReplyAcc = ReplyAcc { text: "", scalars: 0u64, truncated: false }
+    let frames = 0u64
+    loop {
+        let top_action: ObserverAction = AgentObserver.check_continue(request_id.clone(), CHECKPOINT_LOOP_TOP)
+        if !(top_action is .Continue) {
+            return observer_outcome(trace, top_action, run_id, reply_acc.text.clone(), reply_acc.truncated)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return timed_out_outcome(trace, run_id, reply_acc.text.clone())
+        }
+        if max_frames is .Some(limit) && frames >= limit {
+            return max_frames_outcome(trace, run_id, reply_acc.text.clone())
+        }
+
+        let update: host_blood.agents.RunUpdate = host_blood.agents.Adapter.next(run_id.clone(), poll_wait_ms) catch {
+            error => {
+                let code: str = adapter_error_code(error)
+                return failed_outcome(trace, run_id, code, reply_acc.text.clone())
+            }
+        }
+        if !(update is .Pending) {
+            frames += 1u64
+            if idle_timeout {
+                deadline_ns = std.sys.Clock.now() + timeout_ns
+            }
+        }
+        match update {
+            .Pending => (),
+            .Completed => {
+                let before: ObserverAction = AgentObserver.check_continue(
+                    request_id.clone(), CHECKPOINT_BEFORE_COMPLETED,
+                )
+                if !(before is .Continue) {
+                    return observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+                let done: ObserverAction = AgentObserver.on_completed(
+                    request_id.clone(), reply_acc.text.clone(), reply_acc.truncated,
+                )
+                if !(done is .Continue) {
+                    return observer_outcome(trace, done, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+                return completed_outcome(trace, run_id, reply_acc.text.clone(), reply_acc.truncated)
+            },
+            .TextDelta(delta) => {
+                let failed: Option<str> = reply_acc.append(delta, reply_fail_code.clone(), reply_limit_chars)
+                if failed is .Some(code) {
+                    return failed_outcome(trace, run_id, code, reply_acc.text.clone())
+                }
+                let action: ObserverAction = AgentObserver.on_text_delta(request_id.clone(), delta.clone())
+                if !(action is .Continue) {
+                    return observer_outcome(trace, action, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                }
+            },
+            .CodeMode(code) => {
+                if codemode_fail_code is .Some(code_fail) {
+                    return failed_outcome(trace, run_id, code_fail.clone(), reply_acc.text.clone())
+                }
+                if codemode_dispatch {
+                    let action: ObserverAction = AgentObserver.on_codemode(request_id.clone(), code.clone())
+                    if !(action is .Continue) {
+                        return observer_outcome(trace, action, run_id, reply_acc.text.clone(), reply_acc.truncated)
+                    }
+                }
+            },
+            .ProviderCall { frame, .. } => {
+                trace.tool_call(
+                    frame.clone(), ToolStatus.Blocked { reason: tool_deny_code.clone() }, "", 0u64,
+                )
+                return failed_outcome(trace, run_id, tool_deny_code, reply_acc.text.clone())
+            },
+        }
+    }
+}

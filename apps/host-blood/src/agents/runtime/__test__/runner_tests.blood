@@ -1,0 +1,399 @@
+namespace host_blood.agents.runtime.tests
+
+priv layer ScriptedAdapter(
+    updates: Vec<host_blood.agents.RunUpdate>,
+): host_blood.agents.Adapter {
+    let index: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let starts: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        let n = starts.with { mut s =>
+            s += 1u64
+            s
+        }
+        "fake-run-${n}"
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        index.with { mut i =>
+            if i >= updates.len() {
+                return host_blood.agents.RunUpdate.Completed
+            }
+            let .Some(item) = updates.get_cloned(i) else {
+                return host_blood.agents.RunUpdate.Completed
+            }
+            i += 1u64
+            item
+        }
+    }
+
+    fn close(_run_id: str) fails { host_blood.agents.AdapterError } {}
+}
+
+priv layer TrackingAdapter(
+    updates: Vec<host_blood.agents.RunUpdate>,
+    starts_out: view std.sync.Shared<std.sync.Mutex<u64>>,
+    closes_out: view std.sync.Shared<std.sync.Mutex<u64>>,
+): host_blood.agents.Adapter {
+    let idx: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        let count = std.sync.Shared.with_mutex(starts_out) { mut n =>
+            n += 1u64
+            n
+        }
+        "tracked-run-${count}"
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        idx.with { mut i =>
+            if i >= updates.len() {
+                return host_blood.agents.RunUpdate.Completed
+            }
+            let .Some(item) = updates.get_cloned(i) else {
+                return host_blood.agents.RunUpdate.Completed
+            }
+            i += 1u64
+            item
+        }
+    }
+
+    fn close(_run_id: str) fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(closes_out) { mut n =>
+            n += 1u64
+        }
+    }
+}
+
+priv layer StopAtObserver(
+    target_checkpoint: str,
+    action: host_blood.agents.runtime.ObserverAction,
+): host_blood.agents.runtime.AgentObserver {
+    fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint == target_checkpoint {
+            action.clone()
+        } else {
+            .Continue
+        }
+    }
+    fn on_text_delta(_request_id: str, _text: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+    fn on_provider_call(_request_id: str, _frame: str, _reply_frame: str, _duration_ms: u64) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+    fn on_completed(_request_id: str, _final_text: str, _truncated: bool) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+}
+
+priv fn must_build(move b: host_blood.agents.runtime.AgentBuilder) -> host_blood.agents.runtime.AgentSpec {
+    match try b.build() {
+        .Ok(spec) => spec,
+        .Err(_) => {
+            assert false
+            host_blood.agents.runtime.AgentSpec {
+                role: .Verify,
+                request: host_blood.agents.RunRequest {
+                    request_id: "",
+                    effective_selection: host_blood.agents.Selection {
+                        configuration: host_blood.agents.Configuration { agent_id: "vibe" },
+                    },
+                    text: "",
+                    history: [],
+                },
+                policy: host_blood.agents.runtime.preset_for(.Verify).default_policy,
+            }
+        },
+    }
+}
+
+priv fn make_tool_free_spec() -> host_blood.agents.runtime.AgentSpec {
+    must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Verify)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .request_id("req-1")
+            .prompt("hello")
+            .tool_call_policy(.Fail { code: "tool_not_permitted" })
+    )
+}
+
+test "AgentBuilder validates capabilities and maps thinking keys" {
+    let missing = try host_blood.agents.runtime.AgentBuilder.new(.Worker).build()
+    assert missing is .Err(host_blood.agents.runtime.BuildError.MissingProvider)
+
+    let vibe = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Worker)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .thinking("high")
+    )
+    assert vibe.request.effective_selection.configuration.agent_id == "vibe"
+    assert vibe.request.effective_selection.configuration.options.get_view("thinking") == .Some("high")
+
+    let pi = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Worker)
+            .provider(.Pi)
+            .model("anthropic/claude-sonnet-4-6")
+            .thinking("max")
+    )
+    assert pi.request.effective_selection.configuration.agent_id == "pi"
+    assert pi.request.effective_selection.configuration.options.get_view("thinking") == .Some("max")
+
+    let pi_bad_model = try host_blood.agents.runtime.AgentBuilder.new(.Worker)
+        .provider(.Pi)
+        .model("no-slash-model")
+        .build()
+    assert pi_bad_model is .Err(host_blood.agents.runtime.BuildError.InvalidModel { .. })
+
+    let pi_temp = try host_blood.agents.runtime.AgentBuilder.new(.Worker)
+        .provider(.Pi)
+        .model("anthropic/claude-sonnet-4-6")
+        .temperature(0.2)
+        .build()
+    assert pi_temp is .Err(host_blood.agents.runtime.BuildError.UnsupportedSamplingParams { .. })
+
+    let codex = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Worker)
+            .provider(.Codex)
+            .model("gpt-5-codex")
+            .thinking("medium")
+    )
+    assert codex.request.effective_selection.configuration.options.get_view("model_reasoning_effort") == .Some("medium")
+
+    let codex_off = try host_blood.agents.runtime.AgentBuilder.new(.Worker)
+        .provider(.Codex)
+        .model("gpt-5-codex")
+        .thinking("off")
+        .build()
+    assert codex_off is .Err(host_blood.agents.runtime.BuildError.UnsupportedThinking { .. })
+
+    let codex_seed = try host_blood.agents.runtime.AgentBuilder.new(.Worker)
+        .provider(.Codex)
+        .model("gpt-5-codex")
+        .seed(42u64)
+        .build()
+    assert codex_seed is .Err(host_blood.agents.runtime.BuildError.UnsupportedSamplingParams { .. })
+
+    assert host_blood.agents.runtime.provider_to_leader_worker_id(.Vibe) == "mistral-vibe"
+    assert host_blood.agents.runtime.provider_to_leader_worker_id(.Pi) == "pi"
+    assert host_blood.agents.runtime.provider_to_leader_worker_id(.Codex) == "codex"
+}
+
+test "build_preset_grant filters withheld tools and deduplicates" {
+    let scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: "m1",
+        attempt_id: "a1",
+    }
+    let worker_preset = host_blood.agents.runtime.preset_for(.Worker)
+    let worker_grant = host_blood.agents.runtime.build_preset_grant(worker_preset, scope.clone(), .None, .None)
+    assert worker_grant.tools.contains("read")
+    assert !worker_grant.tools.contains("specify.submit")
+    assert !worker_grant.tools.contains("subagent.run")
+
+    let plan_preset = host_blood.agents.runtime.preset_for(.Plan)
+    let plan_grant = host_blood.agents.runtime.build_preset_grant(plan_preset, scope, .None, .None)
+    assert plan_grant.tools.contains("mission.propose")
+    assert !plan_grant.tools.contains("bash")
+    assert !plan_grant.tools.contains("write")
+}
+
+test "run_agent_tool_free completes and records trace" {
+    let spec = make_tool_free_spec()
+    let outcome = provide {
+        std.sys.Clock.Live,
+        host_blood.agents.runtime.NoopAgentObserver,
+        ScriptedAdapter([
+            .TextDelta("hel"),
+            .TextDelta("lo"),
+            .Completed,
+        ]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(spec)
+    }
+    match outcome {
+        .Completed { text, truncated, trace, .. } => {
+            assert text == "hello"
+            assert !truncated
+            let .Some(tr) = trace else {
+                assert false
+                return
+            }
+            assert tr.final_text == "hello"
+            assert tr.events.len() >= 1u64
+            let rendered = host_blood.agents.runtime.format_trace(tr)
+            assert rendered.contains("completed")
+        },
+        _ => assert false,
+    }
+}
+
+test "run_agent_tool_free enforces TruncateChars, Fail reply_too_large, max_frames, and refuses ProviderCall" {
+    let trunc_spec = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Explore)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .request_id("req-trunc")
+            .prompt("p")
+            .reply_limit(.TruncateChars(5u64))
+    )
+    let trunc_out = provide {
+        std.sys.Clock.Live,
+        host_blood.agents.runtime.NoopAgentObserver,
+        ScriptedAdapter([.TextDelta("héllo world"), .Completed]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(trunc_spec)
+    }
+    match trunc_out {
+        .Completed { text, truncated, .. } => {
+            assert text == "héllo"
+            assert truncated
+        },
+        _ => assert false,
+    }
+
+    let huge = ""
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for _i in 0u64..600u64 {
+        huge.push(chunk.clone())
+    }
+    let fail_spec = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Verify)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .request_id("req-big")
+            .prompt("p")
+            .reply_limit(.Fail { code: "reply_too_large" })
+    )
+    let big_out = provide {
+        std.sys.Clock.Live,
+        host_blood.agents.runtime.NoopAgentObserver,
+        ScriptedAdapter([.TextDelta(huge), .Completed]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(fail_spec)
+    }
+    match big_out {
+        .Failed { code, .. } => assert code == "reply_too_large",
+        _ => assert false,
+    }
+
+    let max_spec = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Verify)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .request_id("req-max")
+            .prompt("p")
+            .max_frames(2u64)
+    )
+    let max_out = provide {
+        std.sys.Clock.Live,
+        host_blood.agents.runtime.NoopAgentObserver,
+        ScriptedAdapter([.TextDelta("a"), .TextDelta("b"), .TextDelta("c"), .Completed]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(max_spec)
+    }
+    match max_out {
+        .Failed { code, .. } => assert code == "max_frames",
+        _ => assert false,
+    }
+
+    let denied_out = provide {
+        std.sys.Clock.Live,
+        host_blood.agents.runtime.NoopAgentObserver,
+        ScriptedAdapter([.ProviderCall { session_id: "s1", frame: "{}" }, .Completed]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(make_tool_free_spec())
+    }
+    match denied_out {
+        .Failed { code, .. } => assert code == "tool_not_permitted",
+        _ => assert false,
+    }
+}
+
+test "run_agent_tool_free maps ObserverAction and honors existing_run_id with close_on_exit false" {
+    let stale_out = provide {
+        std.sys.Clock.Live,
+        StopAtObserver(host_blood.agents.runtime.CHECKPOINT_LOOP_TOP, .StopStale),
+        ScriptedAdapter([.Completed]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(make_tool_free_spec())
+    }
+    assert stale_out is .Stale { .. }
+
+    let unavail_out = provide {
+        std.sys.Clock.Live,
+        StopAtObserver(host_blood.agents.runtime.CHECKPOINT_BEFORE_COMPLETED, .StopUnavailable),
+        ScriptedAdapter([.Completed]),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(make_tool_free_spec())
+    }
+    assert unavail_out is .Unavailable { .. }
+
+    let starts: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    let closes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move starts)
+    defer std.sync.Shared.release_mutex(move closes)
+    let existing_spec = must_build(
+        host_blood.agents.runtime.AgentBuilder.new(.Plan)
+            .provider(.Vibe)
+            .model("devstral-2")
+            .request_id("req-existing")
+            .prompt("p")
+            .existing_run_id("pre-started-1")
+            .close_on_exit(false)
+    )
+    let existing_out = provide {
+        std.sys.Clock.Live,
+        host_blood.agents.runtime.NoopAgentObserver,
+        TrackingAdapter([.TextDelta("ok"), .Completed], starts, closes),
+    } {
+        host_blood.agents.runtime.run_agent_tool_free(existing_spec)
+    }
+    assert existing_out is .Completed { run_id: "pre-started-1", text: "ok", .. }
+    assert std.sync.Shared.with_mutex(starts) { mut n => n } == 0u64
+    assert std.sync.Shared.with_mutex(closes) { mut n => n } == 0u64
+}
+
+test "summarize_tool_errors separates tool calls from CodeModeExec and format_trace guards NaN" {
+    let tr = host_blood.agents.runtime.empty_trace("vibe", "devstral-2")
+    tr.cost_usd = 0.0 / 0.0
+    tr.events = [
+        .ToolCallEvent {
+            seq: 1u64, ts_ms: 5u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "read", call_id: "c1", source: .Codemode,
+            args_json: "{}", args_hash: "h1", status: .Ok, output_preview: "ok", duration_ms: 2u64,
+        },
+        .ToolCallEvent {
+            seq: 2u64, ts_ms: 8u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "bogus", call_id: "c2", source: .Codemode,
+            args_json: "{}", args_hash: "h2", status: .Error { kind: "unknown_tool" }, output_preview: "no", duration_ms: 1u64,
+        },
+        .CodeModeExec {
+            seq: 3u64, ts_ms: 10u64, span_id: "root", parent_span_id: .None,
+            role: .Root, script: "api()", ok: false, error_kind: .Some("runtime_error"),
+            error_line: .Some(1u64), console_preview: "boom\nline2", duration_ms: 3u64,
+        },
+    ]
+    let summary = host_blood.agents.runtime.summarize_tool_errors(tr.clone())
+    assert summary.total_calls == 2u64
+    assert summary.ok_calls == 1u64
+    assert summary.unknown_tool == 1u64
+    assert summary.script_runs == 1u64
+    assert summary.script_failures == 1u64
+
+    let formatted = host_blood.agents.runtime.format_trace(tr)
+    assert !formatted.contains("NaN")
+    assert formatted.contains("boom\\nline2")
+}

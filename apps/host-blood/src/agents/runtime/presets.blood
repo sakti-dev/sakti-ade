@@ -1,0 +1,263 @@
+namespace host_blood.agents.runtime
+
+/// One per-role preset matching the Host turn-loop matrix. `allowed_tools` is the
+/// candidate catalog for the role; `withheld_tools` always wins when a grant is
+/// built through `build_preset_grant`.
+pub fn preset_for(role: AgentRole) -> RolePreset {
+    match role {
+        .Plan => RolePreset {
+            role: .Plan,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(30_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .None,
+                codemode_policy: .Ignore,
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "workspace.read_text", "workspace.search_text",
+                "read", "ls", "find", "grep",
+                "read_skill", "skill.read", "skill.list",
+                "web_fetch",
+                "subagent.run", "provider.list",
+                "project.list", "project.open",
+                "mission.list", "mission.get", "mission.propose",
+                "worker.list", "worker.status", "worker.read",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                "bash", "manage_script", "script.manage",
+            ],
+            withheld_tools: [
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                "bash", "manage_script", "script.manage",
+            ],
+            default_timeout_ms: 30_000u64,
+            shell_allowed: false,
+        },
+        .Specify => RolePreset {
+            role: .Specify,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(30_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .None,
+                codemode_policy: .Fail { code: "harness_failed" },
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "read", "ls", "find", "grep",
+                "workspace.read_text", "workspace.search_text", "workspace.write_text",
+                "workspace.edit_text", "workspace.apply_patch",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "bash", "specify.propose", "specify.submit",
+                "read_skill", "skill.read", "skill.list",
+                "subagent.run", "provider.list",
+                "worker.list", "worker.status", "worker.read",
+                "web_fetch",
+                "codedb.context", "codedb.explain", "codedb.callpath",
+                "codedb.symbol", "codedb.callers", "codedb.outline",
+                "manage_script", "script.manage",
+            ],
+            withheld_tools: ["manage_script", "script.manage"],
+            default_timeout_ms: 30_000u64,
+            shell_allowed: true,
+        },
+        .Worker => RolePreset {
+            role: .Worker,
+            default_policy: LoopPolicy {
+                timeout: .IdleMs(55_000u64),
+                reset_ledger_deadline_per_call: true,
+                max_frames: .Some(8192u64),
+                reply_limit: .Some(ReplyLimitMode.Fail { code: "reply_too_large" }),
+                codemode_policy: .Fail { code: "harness_failed" },
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "workspace.read_text", "workspace.search_text", "workspace.write_text",
+                "workspace.edit_text", "workspace.apply_patch",
+                "read", "ls", "find", "grep",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "bash", "read_skill", "skill.read", "skill.list",
+                "manage_script", "script.manage",
+                "web_fetch",
+                "codedb.context", "codedb.explain", "codedb.callpath",
+                "codedb.symbol", "codedb.callers", "codedb.outline",
+                "git.status", "git.diff", "git.log", "git.show", "git.branches",
+                "specify.propose", "specify.submit", "subagent.run",
+            ],
+            withheld_tools: ["specify.propose", "specify.submit", "subagent.run"],
+            default_timeout_ms: 55_000u64,
+            shell_allowed: true,
+        },
+        .Verify => RolePreset {
+            role: .Verify,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(30_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .Some(ReplyLimitMode.Fail { code: "reply_too_large" }),
+                codemode_policy: .Fail { code: "tool_not_permitted" },
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "codedb.context", "codedb.explain", "codedb.callpath",
+                "codedb.symbol", "codedb.callers", "codedb.outline",
+                "read", "ls", "find", "grep",
+                "workspace.read_text", "workspace.search_text",
+                "verify.commit", "verify.diff", "verify.submit_verdict",
+                "skill.read", "skill.list",
+                "web_fetch",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                "bash", "read_skill", "manage_script", "script.manage",
+            ],
+            withheld_tools: [
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                "bash", "read_skill", "manage_script", "script.manage",
+            ],
+            default_timeout_ms: 30_000u64,
+            shell_allowed: false,
+        },
+        .Explore => RolePreset {
+            role: .Explore,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(300_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .Some(ReplyLimitMode.TruncateChars(16_384u64)),
+                codemode_policy: .Fail { code: "harness_failed" },
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "read", "ls", "find", "grep", "web_fetch",
+                "workspace.read_text", "workspace.search_text",
+                "codedb.context", "codedb.explain", "codedb.callpath",
+                "codedb.symbol", "codedb.callers", "codedb.outline",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                "bash", "read_skill", "manage_script", "script.manage", "subagent.run",
+            ],
+            withheld_tools: [
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
+                "bash", "read_skill", "manage_script", "script.manage", "subagent.run",
+            ],
+            default_timeout_ms: 300_000u64,
+            shell_allowed: false,
+        },
+        .Onboarding => RolePreset {
+            role: .Onboarding,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(30_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .None,
+                codemode_policy: .DispatchObserver,
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "onboarding.ready", "onboarding.main_status",
+                "onboarding.commit_existing_changes",
+                "read_skill", "skill.read", "skill.list",
+                "provider.list", "subagent.run", "bash",
+                "read", "ls", "find", "grep",
+                "write", "edit", "hashline_edit", "apply_patch",
+                "workspace.read_text", "workspace.search_text", "workspace.write_text",
+                "workspace.edit_text", "workspace.apply_patch",
+                "git.status", "git.diff", "git.log", "git.show", "git.branches",
+                "web_fetch",
+                "codedb.context", "codedb.explain", "codedb.callpath",
+                "codedb.symbol", "codedb.callers", "codedb.outline",
+                "manage_script", "script.manage",
+            ],
+            withheld_tools: ["manage_script", "script.manage"],
+            default_timeout_ms: 30_000u64,
+            shell_allowed: true,
+        },
+        .Assessment => RolePreset {
+            role: .Assessment,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(30_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .None,
+                codemode_policy: .Fail { code: "harness_failed" },
+                tool_call_policy: .Allow,
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [
+                "assessment.submit_worker_recovery_advice",
+                "assessment.submit_merge_candidate",
+            ],
+            withheld_tools: [
+                "read", "ls", "find", "grep",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.read_text", "workspace.search_text", "workspace.write_text",
+                "workspace.edit_text", "workspace.apply_patch",
+                "bash", "manage_script", "script.manage",
+            ],
+            default_timeout_ms: 30_000u64,
+            shell_allowed: false,
+        },
+        .Judge => RolePreset {
+            role: .Judge,
+            default_policy: LoopPolicy {
+                timeout: .TotalMs(60_000u64),
+                reset_ledger_deadline_per_call: false,
+                max_frames: .None,
+                reply_limit: .None,
+                codemode_policy: .Fail { code: "judge_tool_denied" },
+                tool_call_policy: .Fail { code: "judge_tool_denied" },
+                poll_wait_ms: 100u64,
+            },
+            allowed_tools: [],
+            withheld_tools: [
+                "read", "ls", "find", "grep",
+                "write", "edit", "apply_patch", "hashline_edit",
+                "workspace.read_text", "workspace.search_text", "workspace.write_text",
+                "workspace.edit_text", "workspace.apply_patch",
+                "bash", "read_skill", "skill.read", "skill.list",
+                "manage_script", "script.manage", "subagent.run", "web_fetch",
+            ],
+            default_timeout_ms: 60_000u64,
+            shell_allowed: false,
+        },
+    }
+}
+
+/// Build a role's TurnGrant, removing any withheld tool from the candidate
+/// allowed list while preserving order and skipping duplicates.
+pub fn build_preset_grant(
+    preset: RolePreset,
+    scope: host_blood.toolkits.codemode.RunScope,
+    session_id: Option<str>,
+    context_operation_id: Option<str>,
+) -> host_blood.toolkits.codemode.TurnGrant {
+    let tools: Vec<str> = []
+    for candidate in preset.allowed_tools.view_of() {
+        if preset.withheld_tools.contains(candidate.clone()) {
+            continue
+        }
+        if tools.contains(candidate.clone()) {
+            continue
+        }
+        tools.push(candidate.clone())
+    }
+    host_blood.toolkits.codemode.TurnGrant {
+        scope: scope.clone(),
+        tools: tools,
+        timeout_ms: preset.default_timeout_ms,
+        shell_allowed: preset.shell_allowed,
+        session_id: session_id.clone(),
+        context_operation_id: context_operation_id.clone(),
+    }
+}

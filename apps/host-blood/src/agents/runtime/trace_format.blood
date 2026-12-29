@@ -1,0 +1,338 @@
+namespace host_blood.agents.runtime
+
+priv const PROMPT_PREVIEW_BYTES: u64 = 160u64
+priv const ARGS_PREVIEW_BYTES: u64 = 160u64
+priv const OUTPUT_PREVIEW_BYTES: u64 = 200u64
+priv const QUERY_PREVIEW_BYTES: u64 = 120u64
+priv const SCRIPT_PREVIEW_BYTES: u64 = 160u64
+priv const CONSOLE_PREVIEW_BYTES: u64 = 160u64
+priv const PATH_PREVIEW_BYTES: u64 = 160u64
+priv const NAME_PREVIEW_BYTES: u64 = 64u64
+priv const MAX_PREVIEW_NAMES: u64 = 8u64
+priv const MAX_SPAN_DEPTH: u64 = 64u64
+
+/// Tool-call status taxonomy plus Code Mode script outcomes.
+/// `total_calls` counts only `ToolCallEvent`s; Code Mode scripts are tracked
+/// separately in `script_runs` / `script_failures` to avoid double counting.
+@derive(std.Json, Eq)
+pub struct ToolErrorSummary {
+    pub total_calls: u64 = 0u64,
+    pub ok_calls: u64 = 0u64,
+    pub unknown_tool: u64 = 0u64,
+    pub invalid_request: u64 = 0u64,
+    pub runtime_error: u64 = 0u64,
+    pub blocked: u64 = 0u64,
+    pub other_error: u64 = 0u64,
+    pub script_runs: u64 = 0u64,
+    pub script_failures: u64 = 0u64,
+}
+
+pub fn summarize_tool_errors(trace: EvalTrace) -> ToolErrorSummary {
+    let summary = ToolErrorSummary {}
+    let events = trace.events.clone()
+    for ev in move events {
+        match ev {
+            .ToolCallEvent { status, .. } => {
+                summary.total_calls += 1u64
+                match status {
+                    .Ok => summary.ok_calls += 1u64,
+                    .Blocked { .. } => summary.blocked += 1u64,
+                    .Error { kind } => {
+                        if kind == "unknown_tool" {
+                            summary.unknown_tool += 1u64
+                        } else if kind == "invalid_request" {
+                            summary.invalid_request += 1u64
+                        } else if kind == "runtime_error" {
+                            summary.runtime_error += 1u64
+                        } else {
+                            summary.other_error += 1u64
+                        }
+                    },
+                }
+            },
+            .CodeModeExec { ok, .. } => {
+                summary.script_runs += 1u64
+                if !ok {
+                    summary.script_failures += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    summary
+}
+
+pub fn termination_label(term: TerminationReason) -> str {
+    match term {
+        .Completed => "completed",
+        .Cancelled => "cancelled",
+        .Stale => "stale",
+        .Timeout => "timeout",
+        .MaxFrames => "max_frames",
+        .Error { code } => {
+            if code.is_empty() {
+                "error"
+            } else {
+                "error:${code}"
+            }
+        },
+    }
+}
+
+pub fn format_trace(trace: EvalTrace) -> str {
+    let out = "trace target=${trace.target_id} provider=${trace.provider} model=${trace.model} termination=${termination_label(trace.termination)} duration_ms=${trace.duration_ms} turns=${trace.total_turns} tool_calls=${trace.total_tool_calls}"
+    if trace.has_usage {
+        out.push(" has_usage=true tokens=in:${trace.input_tokens},out:${trace.output_tokens},cached:${trace.cached_tokens}")
+        let used = trace.context_used_tokens
+        if used is .Some(u) {
+            let size = trace.context_size_tokens
+            if size is .Some(s) {
+                out.push(" ctx=${u}/${s}")
+            } else {
+                out.push(" ctx=${u}")
+            }
+        }
+    } else {
+        out.push(" has_usage=false usage=none")
+    }
+    if std.f64.is_finite(trace.cost_usd) {
+        out.push(" cost_usd=${trace.cost_usd}")
+    } else {
+        out.push(" cost_usd=unavailable")
+    }
+    let spans = collect_spans(trace)
+    let events = trace.events.clone()
+    for ev in move events {
+        match ev {
+            .InvokeAgent {
+                seq, ts_ms, parent_span_id, role, provider, model, prompt, ..
+            } => {
+                push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
+                out.push("invoke provider=${provider} model=${model} prompt=\"${compact_preview(prompt, PROMPT_PREVIEW_BYTES)}\"")
+            },
+            .ToolCallEvent {
+                seq, ts_ms, parent_span_id, role, tool_name, source, status,
+                args_json, output_preview, duration_ms, ..
+            } => {
+                push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
+                out.push("tool ${tool_name} source=${tool_source_label(source)} status=${tool_status_label(status)} duration_ms=${duration_ms} args=\"${compact_preview(args_json, ARGS_PREVIEW_BYTES)}\" out=\"${compact_preview(output_preview, OUTPUT_PREVIEW_BYTES)}\"")
+            },
+            .CodeModeSearch {
+                seq, ts_ms, parent_span_id, role, query, returned_tools, ..
+            } => {
+                push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
+                out.push("search query=\"${compact_preview(query, QUERY_PREVIEW_BYTES)}\" tools=[${preview_tool_names(returned_tools)}]")
+            },
+            .CodeModeExec {
+                seq, ts_ms, parent_span_id, role, script, ok, error_kind,
+                error_line, console_preview, duration_ms, ..
+            } => {
+                push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
+                out.push("codemode ")
+                if ok {
+                    out.push("ok")
+                } else {
+                    out.push("failed")
+                }
+                out.push(" error_kind=${opt_label(error_kind)} error_line=${opt_u64(error_line)} duration_ms=${duration_ms} console=\"${compact_preview(console_preview, CONSOLE_PREVIEW_BYTES)}\" script=\"${compact_preview(script, SCRIPT_PREVIEW_BYTES)}\"")
+            },
+            .SkillEvent {
+                seq, ts_ms, parent_span_id, role, action, skill_name, path,
+                content_hash, ..
+            } => {
+                push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
+                out.push("skill ${skill_action_label(action)} name=${skill_name} path=\"${compact_preview(path, PATH_PREVIEW_BYTES)}\" hash=${content_hash}")
+            },
+            .TurnUsage {
+                seq, ts_ms, parent_span_id, role, sample, ..
+            } => {
+                push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
+                out.push("usage mode=${usage_mode_label(sample.mode)} in=${sample.input_tokens} out=${sample.output_tokens} cached=${sample.cached_tokens}")
+                let used = sample.context_used_tokens
+                if used is .Some(u) {
+                    let size = sample.context_size_tokens
+                    if size is .Some(s) {
+                        out.push(" ctx=${u}/${s}")
+                    } else {
+                        out.push(" ctx=${u}")
+                    }
+                }
+                let cost = sample.cost_usd
+                if cost is .Some(c) {
+                    if std.f64.is_finite(c) {
+                        out.push(" cost_usd=${c}")
+                    } else {
+                        out.push(" cost_usd=unavailable")
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn collect_spans(trace: EvalTrace) -> Vec<(str, Option<str>)> {
+    let spans: Vec<(str, Option<str>)> = []
+    let events = trace.events.clone()
+    for ev in move events {
+        match ev {
+            .InvokeAgent { span_id, parent_span_id, .. } => {
+                spans.push((span_id, parent_span_id))
+            },
+            .ToolCallEvent { span_id, parent_span_id, .. } => {
+                spans.push((span_id, parent_span_id))
+            },
+            .CodeModeSearch { span_id, parent_span_id, .. } => {
+                spans.push((span_id, parent_span_id))
+            },
+            .CodeModeExec { span_id, parent_span_id, .. } => {
+                spans.push((span_id, parent_span_id))
+            },
+            .SkillEvent { span_id, parent_span_id, .. } => {
+                spans.push((span_id, parent_span_id))
+            },
+            .TurnUsage { span_id, parent_span_id, .. } => {
+                spans.push((span_id, parent_span_id))
+            },
+        }
+    }
+    spans
+}
+
+priv fn span_depth(spans: Vec<(str, Option<str>)>, parent_span_id: Option<str>) -> u64 {
+    let depth = 0u64
+    let current = parent_span_id.clone()
+    while depth < MAX_SPAN_DEPTH {
+        let .Some(pid) = current.clone() else {
+            break
+        }
+        depth += 1u64
+        let next: Option<str> = .None
+        for pair in spans {
+            if pair.0 == pid {
+                if pair.1 is .Some(up) {
+                    next = .Some(up.clone())
+                }
+                break
+            }
+        }
+        current = next
+    }
+    depth
+}
+
+priv fn push_event_head(
+    mut out: str,
+    spans: Vec<(str, Option<str>)>,
+    seq: u64,
+    ts_ms: u64,
+    parent_span_id: Option<str>,
+    role: SpanRole,
+) {
+    let depth = span_depth(spans, parent_span_id)
+    out.push("\n")
+    for _ in 0..depth {
+        out.push("  ")
+    }
+    out.push("[${seq}] +${ts_ms}ms ${role_label(role)} ")
+}
+
+priv fn role_label(span_role: SpanRole) -> str {
+    match span_role {
+        .Root => "root",
+        .Worker { role } => "worker:${role}",
+    }
+}
+
+priv fn tool_source_label(source: ToolSource) -> str {
+    match source {
+        .SaktiSdk => "sakti_sdk",
+        .Codemode => "codemode",
+        .Mcp => "mcp",
+        .BuiltinNative => "builtin_native",
+    }
+}
+
+priv fn tool_status_label(status: ToolStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Blocked { reason } => {
+            if reason.is_empty() {
+                "blocked"
+            } else {
+                "blocked:${reason}"
+            }
+        },
+        .Error { kind } => {
+            if kind.is_empty() {
+                "error"
+            } else {
+                "error:${kind}"
+            }
+        },
+    }
+}
+
+priv fn skill_action_label(action: SkillAction) -> str {
+    match action {
+        .Listed => "listed",
+        .Read => "read",
+        .ResourceRead => "resource_read",
+    }
+}
+
+priv fn usage_mode_label(mode: UsageMode) -> str {
+    match mode {
+        .Delta => "delta",
+        .Cumulative => "cumulative",
+        .ContextSnapshot => "context_snapshot",
+    }
+}
+
+priv fn opt_label(value: Option<str>) -> str {
+    match value {
+        .Some(text) => {
+            if text.is_empty() {
+                "-"
+            } else {
+                text.clone()
+            }
+        },
+        .None => "-",
+    }
+}
+
+priv fn opt_u64(value: Option<u64>) -> str {
+    match value {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+}
+
+priv fn compact_preview(text: str, limit: u64) -> str {
+    let no_cr = text.replace("\r", "\\r")
+    let no_lf = no_cr.replace("\n", "\\n")
+    let one_line = no_lf.replace("\t", "\\t")
+    if one_line.len() <= limit {
+        return one_line
+    }
+    let end = one_line.floor_char_boundary(limit)
+    "${one_line[0u64..end]}..."
+}
+
+priv fn preview_tool_names(names: Vec<str>) -> str {
+    let out = ""
+    let count = 0u64
+    for name in names {
+        if count >= MAX_PREVIEW_NAMES {
+            out.push(",...")
+            break
+        }
+        if count > 0u64 {
+            out.push(",")
+        }
+        out.push(compact_preview(name.clone(), NAME_PREVIEW_BYTES))
+        count += 1u64
+    }
+    out
+}
