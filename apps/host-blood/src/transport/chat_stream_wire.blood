@@ -220,13 +220,6 @@ pub fn chat_stream_snapshot_route(
     }
 }
 
-// Focused seam taking the raw method and path.
-pub fn chat_stream_wire(
-    method: str, path: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    chat_stream_snapshot_route(method, path)
-}
-
 // Environment-bound poll helper for parent wiring in `poll_subscription`.
 pub fn chat_stream_poll_env(
     subscription: host_blood.conversations.Subscription, cursor: u64,

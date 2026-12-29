@@ -78,26 +78,6 @@ priv fn role_distinct(items: Vec<SkillItem>) -> Vec<SkillItem> {
     unique
 }
 
-/// Bounded enabled-skill metadata for Plan, Specify, and Onboarding prompts.
-pub fn role_skill_context(
-    role: host_blood.toolkits.codemode.ToolkitRole,
-    projects: Vec<str>,
-) -> str needs { Registry } {
-    let items = role_enabled_items(role, projects) catch { _ => return "" }
-    let unique = role_distinct(items)
-    if unique.is_empty() { return "" }
-    let context = "\n\nAvailable enabled skills. Use read_skill with {} to browse or with a name and optional relative path to read.\n"
-    for item in unique.view_of() {
-        let line = std.json.encode(SkillListEntry {
-            name: item.name.clone(), description: item.description.clone(),
-        })
-        if context.len() + line.len() + 1 > 4096 { break }
-        context.push(line)
-        context.push("\n")
-    }
-    context
-}
-
 priv fn role_pinned_error_code(error: InstallError) -> str {
     match error {
         .InvalidRequest => "invalid_request",

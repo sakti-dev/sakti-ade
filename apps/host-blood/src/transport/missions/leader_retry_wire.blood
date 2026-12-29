@@ -110,13 +110,3 @@ pub fn leader_retry_route(
         params: [RouteParam { name: "mission_id", value: mission_id }],
     })
 }
-
-/// Test seam with explicit method, path and outer Iroh request text.
-pub fn leader_retry_wire(method: str, path: str, text: str) -> Option<str> needs {
-    std.sys.Env,
-    std.sys.Fs,
-    std.sys.Clock,
-    std.sys.Random,
-} {
-    leader_retry_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
-}

@@ -83,12 +83,6 @@ priv struct LocalEntry {
     pub enabled: bool,
 }
 
-@derive(std.Json)
-priv struct ProjectSkillRef {
-    pub id: str,
-    pub name: str,
-}
-
 priv fn collapse_space(value: str) -> str {
     let text = value.trim().clone()
     loop {
@@ -473,26 +467,6 @@ priv fn insert_files(
                     ],
                 )?
             }
-        }
-    } catch {
-        _ => fail .Unavailable,
-    }
-    ()
-}
-
-priv fn copy_files(path: str, skill_id: str, from_revision: u64, to_revision: u64) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    install_require_exists(path)?
-    let _ = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.exec(
-                "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content)
-                 SELECT skill_id, ?, path, content FROM blood_skill_files WHERE skill_id = ? AND revision = ?",
-                [
-                    sql.int(to_revision.to_i64()),
-                    sql.text(skill_id),
-                    sql.int(from_revision.to_i64()),
-                ],
-            )?
         }
     } catch {
         _ => fail .Unavailable,
@@ -1051,16 +1025,6 @@ priv fn set_local_enabled_skill(
 
 // --- Project inventory publication -------------------------------------------
 
-priv fn project_role(index: u64) -> Option<host_blood.toolkits.codemode.ToolkitRole> {
-    match index {
-        0u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Plan),
-        1u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Specify),
-        2u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Worker),
-        3u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Verify),
-        _ => .None,
-    }
-}
-
 /// Publish one approved Project workflow inventory from durable approval.
 ///
 /// Global skill eligibility stays in the Registry; this only freezes the
@@ -1143,14 +1107,5 @@ pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
 
     fn publish_project(approval_key: str, project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError } {
         publish_project_inventory(path, approval_key, project_id, workflow_json, data_dir)?
-    }
-}
-
-priv fn lbl(role: host_blood.toolkits.codemode.ToolkitRole) -> str {
-    match role {
-        .Plan => "plan",
-        .Specify => "specify",
-        .Worker => "worker",
-        .Verify => "verify",
     }
 }

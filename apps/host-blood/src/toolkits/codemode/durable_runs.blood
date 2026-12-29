@@ -46,32 +46,7 @@ pub struct DurableRunFinish {
     pub ended_ms: u64,
 }
 
-pub const DURABLE_RUN_NEXT_ORDINAL_SQL: str = "SELECT COALESCE(MAX(ordinal), 0) + 1
-    FROM codemode_runs WHERE scope=? AND turn_id=?"
-
 priv const DURABLE_RUN_I64_MAX: u64 = 9_223_372_036_854_775_807u64
-
-priv const DURABLE_RUN_INSERT_SQL: str = "INSERT INTO codemode_runs
-    (script_id, scope, conversation_id, turn_id, ordinal, code, line_count, status, started_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)"
-
-priv const DURABLE_RUN_SETTLE_SQL: str = "UPDATE codemode_runs
-    SET status = ?, console_output = ?, return_preview = ?,
-        error_message = ?, error_line = ?, overflow_artifact_id = ?,
-        ended_ms = MAX(started_ms, ?), paused_line = NULL
-    WHERE script_id = ? AND scope = ? AND conversation_id = ? AND turn_id = ? AND status = 'running'"
-
-priv const DURABLE_RUN_INTERRUPT_SQL: str = "UPDATE codemode_runs
-    SET status = 'interrupted', ended_ms = MAX(started_ms, ?), paused_line = NULL
-    WHERE status = 'running'"
-
-priv const DURABLE_RUN_INTERRUPT_WITH_APPROVALS_SQL: str = "UPDATE codemode_runs
-    SET status = 'interrupted', ended_ms = MAX(started_ms, ?),
-        paused_line = CASE WHEN EXISTS(
-            SELECT 1 FROM codemode_pending_approvals p
-            WHERE p.script_id = codemode_runs.script_id AND p.status = 'pending'
-        ) THEN paused_line ELSE NULL END
-    WHERE status = 'running'"
 
 priv fn durable_int(value: u64) -> i64 fails { DurabilityError } {
     if value > DURABLE_RUN_I64_MAX { fail .LimitExceeded }

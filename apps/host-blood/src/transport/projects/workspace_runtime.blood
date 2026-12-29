@@ -69,15 +69,6 @@ priv fn workspace_nibble(byte: u8) -> Option<u8> {
     .None
 }
 
-priv fn workspace_dispatch(request: [u8]) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-    host_blood.toolkits.scripts.ScriptBridge,
-} {
-    let text = std.text.from_utf8_slice(request) ?? return .None
-    let route = std.json.decode<IrohRoute>(text) ?? return .None
-    workspace_route(route, text)
-}
-
 priv fn workspace_route_for_action(route_action: str, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
     host_blood.toolkits.scripts.ScriptBridge,
@@ -170,56 +161,6 @@ priv fn workspace_route_for_action(route_action: str, ctx: RequestCtx) -> Option
         let value = host_blood.toolkits.workspace.WorkspaceRead.files(tree) catch { error => return .Some(workspace_view_error(error)) }
         .Some(iroh_reply(200, value))
     }
-}
-
-priv fn workspace_route(route: IrohRoute, text: str) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-    host_blood.toolkits.scripts.ScriptBridge,
-} {
-    let base = match try route.path.find("?") {
-        .Ok(idx) => route.path[0..idx].clone(),
-        .Err(_) => route.path.clone(),
-    }
-    let query: Option<str> = match try route.path.find("?") {
-        .Ok(idx) => .Some(route.path[idx + 1u64..route.path.len()].clone()),
-        .Err(_) => .None,
-    }
-    let parts = base.split("/")
-    let (action, params): (str, Vec<RouteParam>) = if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "projects" {
-        let act = match (route.method, parts[4]) {
-            ("GET", "git") => "project_git",
-            ("GET", "files") => "project_files",
-            ("GET", "scripts") => "project_scripts_get",
-            ("POST", "scripts") => "project_scripts_post",
-            _ => return .None,
-        }
-        (act, [RouteParam { name: "id", value: parts[3].clone() }])
-    } else if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "missions" {
-        let act = match (route.method, parts[4]) {
-            ("GET", "git") => "mission_git",
-            ("GET", "scripts") => "mission_scripts_get",
-            ("POST", "scripts") => "mission_scripts_post",
-            _ => return .None,
-        }
-        (act, [RouteParam { name: "mission_id", value: parts[3].clone() }])
-    } else if parts.len() == 7u64 && parts[1] == "v1" && parts[2] == "missions" && parts[4] == "projects" {
-        let act = match (route.method, parts[6]) {
-            ("GET", "files") => "mission_member_files",
-            ("GET", "diff") => "mission_member_diff",
-            _ => return .None,
-        }
-        (act, [RouteParam { name: "mission_id", value: parts[3].clone() }, RouteParam { name: "project_id", value: parts[5].clone() }])
-    } else {
-        return .None
-    }
-    workspace_route_for_action(action, RequestCtx {
-        raw_method: route.method.clone(),
-        raw_path: route.path.clone(),
-        path: base,
-        query,
-        body: text.clone(),
-        params,
-    })
 }
 
 priv fn workspace_scripts(scope: str, members: Vec<host_blood.toolkits.workspace.WorkspaceMember>, method: str, text: str) -> str needs {

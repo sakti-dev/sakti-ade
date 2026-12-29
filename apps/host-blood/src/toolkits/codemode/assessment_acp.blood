@@ -31,25 +31,6 @@ pub struct AssessmentRunRequest {
 
 priv const MAX_ASSESSMENT_TURN_MS: u64 = 600_000u64
 
-priv const ASSESSMENT_CURRENT_SQL: str = """
-SELECT 1 FROM assessment_sessions s
-JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
-WHERE s.id=?1 AND s.active=?2 AND s.parent=?3 AND s.mission=?4
-  AND s.kind=?5 AND s.seal=?6 AND s.selection=?7 AND a.state='running'
-LIMIT 1
-"""
-
-priv const ASSESSMENT_SUBMISSION_SQL: str = """
-SELECT submission FROM assessment_attempts WHERE id=?1 AND session=?2
-"""
-
-priv const ASSESSMENT_APPEND_PARTIAL_SQL: str = """
-UPDATE assessment_attempts SET partial=partial || ?1
-WHERE id=?2 AND session=?3 AND state='running'
-  AND length(CAST(partial AS BLOB)) <= ?4
-  AND EXISTS (SELECT 1 FROM assessment_sessions WHERE id=?3 AND active=?2)
-"""
-
 @derive(sql.Row)
 priv struct AssessmentSubmissionRow {
     pub submission: Option<str>,

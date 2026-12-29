@@ -10,7 +10,6 @@ priv fn supports_custom_models(agent: str) -> bool {
     }
 }
 
-priv const PROFILE_LIMIT: u64 = 128
 priv const PROFILE_NAME_LIMIT: u64 = 128
 priv const PREFERENCE_LIST_LIMIT: u64 = 128
 priv const PREFERENCE_ID_LIMIT: u64 = 256

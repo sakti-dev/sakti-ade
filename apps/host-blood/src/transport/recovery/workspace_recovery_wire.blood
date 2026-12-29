@@ -424,12 +424,6 @@ priv fn wr_result_valid(result: WorkspaceRecoveryResult) -> bool {
     (state == "resumed" || state == "blocked" || state == "stale") && reason_ok
 }
 
-pub fn workspace_recovery_receipt_in(
-    tx: sql.Tx, request_id: str, target: WorkspaceRecoveryTarget,
-) -> Option<WorkspaceRecoveryResult> needs { sql.Db } fails { WorkspaceRecoveryError } {
-    wr_sql_receipt_in(tx, request_id, target)?
-}
-
 /// Read one durable receipt from the shared journal. The tuple must belong to
 /// the stored request, the saved attempt must equal the requested attempt, and
 /// the saved outcome/reason must satisfy the public shape. Missing result rows
@@ -642,21 +636,6 @@ priv fn wr_db_path() -> Option<str> needs { std.sys.Env } {
         .Some(path) => if path.is_empty() { .None } else { .Some(path) },
         .None => .None,
     }
-}
-
-/// Route one request envelope using the configured Host database environment.
-/// The parent binds this matcher in Iroh dispatch after role layers exist.
-pub fn workspace_recovery_route(
-    route: IrohRoute, text: str,
-) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
-} {
-    if route.path != "/v1/workspace/recovery"
-        && route.path != "/v1/workspace/recovery/resume-all" {
-        return .None
-    }
-    let path = wr_db_path() ?? return .Some(workspace_recovery_error_reply(.Store))
-    workspace_recovery_route_at(path, route, text)
 }
 
 /// Focused wire seam taking the public JSON envelope directly.

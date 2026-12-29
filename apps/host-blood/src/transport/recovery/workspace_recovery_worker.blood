@@ -139,12 +139,6 @@ priv enum WrcCheck {
     Ready { job: WrcJob },
 }
 
-@derive(Copy, Eq)
-priv enum WrcEffect {
-    NoEffect,
-    Effect,
-}
-
 priv fn wrc_db_error(_error: sql.Error) -> WorkspaceRecoveryError {
     .Store
 }
@@ -153,13 +147,6 @@ priv fn wrc_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { s
     match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)? {
         sql.BatchOut.Rows { rows } => rows,
         sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn wrc_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
     }
 }
 
@@ -192,13 +179,6 @@ priv fn wrc_optional_text(
     let .Some(cell) = wrc_val_at(rows, row, column) else { fail .Store }
     if cell.is_null() { return .None }
     let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.to_owned())
-}
-
-priv fn wrc_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = wrc_val_at(rows, row, column) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
     .Some(text.to_owned())
 }
 
@@ -773,10 +753,6 @@ priv fn wrc_json_opt(value: Option<str>) -> str {
     }
 }
 
-priv fn wrc_json_bool(value: bool) -> str {
-    if value { "true" } else { "false" }
-}
-
 priv fn wrc_config_json(configuration: host_blood.agents.Configuration) -> str {
     let keys: Vec<str> = []
     for key in configuration.options.keys_view() { keys.push(key.clone()) }
@@ -1323,43 +1299,6 @@ priv fn wrc_row(title: str, mission: str, attempt: str, check: WrcCheck) -> Opti
             reason: .None,
         })),
     }
-}
-
-priv fn wrc_saved_in(
-    tx: sql.Tx, request_id: str, target: WorkspaceRecoveryTarget,
-) -> Option<WorkspaceRecoveryResult> needs { sql.Db, std.sys.Fs } fails { WorkspaceRecoveryError } {
-    if !wr_sql_request_member(
-        tx, request_id.clone(), target.clone(),
-    )? { fail .Store }
-    let rows = wrc_rows_tx(tx,
-        "SELECT attempt_id,outcome,reason FROM workspace_recovery_results
-         WHERE request_id=?1 AND mission_id=?2",
-        [
-            sql.text(request_id),
-            sql.text(target.mission_id.clone()),
-        ],
-    ) catch { error => fail wrc_db_error(error) }
-    if rows.is_empty() { return .None }
-    let attempt = wrc_text(rows, 0u64, 0u64)?
-    let outcome = wrc_text(rows, 0u64, 1u64)?
-    let reason = wrc_optional_text(rows, 0u64, 2u64)?
-    if attempt != target.attempt_id { fail .Store }
-    let valid = if outcome == "resumed" {
-        reason is .None
-    } else if outcome == "blocked" || outcome == "stale" {
-        match reason {
-            .Some(text) => !text.trim().is_empty(),
-            .None => false,
-        }
-    } else { false }
-    if !valid { fail .Store }
-    .Some(WorkspaceRecoveryResult {
-        scope: target.scope.clone(),
-        mission_id: target.mission_id.clone(),
-        attempt_id: target.attempt_id.clone(),
-        outcome: outcome,
-        reason: reason,
-    })
 }
 
 /// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.

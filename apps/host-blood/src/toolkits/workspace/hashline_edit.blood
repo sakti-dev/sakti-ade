@@ -69,14 +69,6 @@ pub fn HashlineEditError.message(e: HashlineEditError) -> str {
     }
 }
 
-pub fn format_hashline_replace_header(start: u32, end: u32) -> str {
-    "PUT ${start}.=${end}:"
-}
-
-pub fn format_hashline_cut_header(start: u32, end: u32) -> str {
-    "CUT ${start}.=${end}"
-}
-
 /// A section header peeked before opening a file.
 pub struct HashlineHeader {
     pub path: str,
@@ -718,13 +710,6 @@ priv fn strip_uniform_bare_prefixes(rows: Vec<PayloadRow>) -> Vec<PayloadRow> {
         }
     }
     out
-}
-
-priv fn payload_has_nonblank(rows: Vec<PayloadRow>) -> bool {
-    for row in rows.view_of() {
-        if !row.text.trim().is_empty() { return true }
-    }
-    false
 }
 
 priv fn finalize_pending(pending: Pending, mut hunks: Vec<HashlineHunk>, mut warnings: Vec<str>) fails { HashlineEditError } {
@@ -1407,19 +1392,6 @@ priv fn apply_hashline_hunks(
         warnings: warnings.clone(),
         disk_text: disk_text,
     }
-}
-
-/// Convenience wrapper for a caller that already selected one issued snapshot.
-pub fn apply_single_file_edit_with_snapshot(
-    input: str,
-    snapshot: Option<HashlineSnapshot>,
-    current_text: str,
-) -> HashlineEditOutcome fails { HashlineEditError } {
-    let lookup = match snapshot {
-        .Some(found) => HashlineTagLookup.Current(found.clone()),
-        .None => HashlineTagLookup.NeverIssued,
-    }
-    apply_single_file_edit(input, lookup, current_text)?
 }
 
 priv fn find_opt(text: str, needle: str) -> Option<u64> {

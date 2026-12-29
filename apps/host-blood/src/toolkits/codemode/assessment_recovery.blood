@@ -118,21 +118,6 @@ priv const AR_SUCCESSOR_USED: str =
 priv const AR_BOUNDARY: str =
     "The native Pi Assessment continuation boundary is unavailable in this Host."
 
-priv const AR_LOAD_SQL: str = """
-SELECT s.id,s.parent,s.kind,s.mission,s.seal,s.selection,s.cwd_identity,
-       a.id,a.state,a.previous IS NOT NULL,a.witness
-FROM assessment_sessions s
-JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
-WHERE s.id=?1
-"""
-
-priv const AR_VISIBLE_IDS_SQL: str = """
-SELECT s.id FROM assessment_sessions s
-JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
-WHERE a.state IN ('interrupted','unknown')
-ORDER BY s.id
-"""
-
 priv const AR_NO_EFFECTS_SQL: str = """
 SELECT EXISTS(
     SELECT 1 FROM assessment_attempts
@@ -148,24 +133,6 @@ AND NOT EXISTS(
     SELECT 1 FROM codemode_pending_approvals WHERE turn_id=?1 AND scope='specify'
 )
 """
-
-priv const AR_REQUEST_TARGETS_SQL: str =
-    "SELECT targets FROM workspace_recovery_requests WHERE request_id=?1"
-
-priv const AR_CACHED_RECEIPT_SQL: str =
-    "SELECT attempt_id,outcome,reason FROM workspace_recovery_results
-     WHERE request_id=?1 AND mission_id=?2"
-
-priv const AR_INSERT_RESULT_SQL: str =
-    "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
-     VALUES(?1,?2,?3,?4,?5)"
-
-priv const AR_INSERT_SUCCESSOR_SQL: str =
-    "INSERT INTO assessment_attempts(id,session,previous,state,witness)
-     VALUES(?1,?2,?3,'reserved',?4)"
-
-priv const AR_SET_ACTIVE_SQL: str =
-    "UPDATE assessment_sessions SET active=?1 WHERE id=?2 AND active=?3"
 
 priv fn ar_sql_error(error: sql.Error) -> AssessmentRecoveryError {
     if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {

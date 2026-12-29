@@ -76,12 +76,6 @@ priv fn mpw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } 
     }
 }
 
-priv fn mpw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-    let _ = sql.exec(statement, params)?
-    }
-}
-
 priv fn mpw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

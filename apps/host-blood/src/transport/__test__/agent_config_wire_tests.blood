@@ -44,13 +44,6 @@ priv fn agent_wire_configuration(agent_id: str, model: str) -> host_blood.agents
     }
 }
 
-priv fn agent_wire_selection(agent_id: str, model: str, profile_id: Option<str>) -> host_blood.agents.Selection {
-    host_blood.agents.Selection {
-        configuration: agent_wire_configuration(agent_id, model),
-        profile_id: profile_id.clone(),
-    }
-}
-
 priv fn agent_wire_preferences(revision: u64) -> host_blood.agents.AgentPreferences {
     host_blood.agents.AgentPreferences {
         revision: revision,

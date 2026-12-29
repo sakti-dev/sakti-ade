@@ -301,32 +301,6 @@ pub fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { h
     })
 }
 
-pub fn skill_local_wire(route: IrohRoute, text: str) -> Option<str> needs {
-    host_blood.skills.SkillInstall, std.sys.Env,
-} {
-    if route.path == "/v1/skills/local" {
-        if route.method != "GET" { return .Some(iroh_error(405u16, "method_not_allowed")) }
-        return skill_local_wire_ctx("local_list", RequestCtx {
-            raw_method: route.method.clone(),
-            raw_path: route.path.clone(),
-            path: route.path.clone(),
-            query: .None,
-            body: text.clone(),
-            params: [],
-        })
-    }
-    let rest = match_single_param(route.path, "/v1/skills/local/", "") ?? return .None
-    if route.method != "PUT" { return .Some(iroh_error(405u16, "method_not_allowed")) }
-    skill_local_wire_ctx("local_enable", RequestCtx {
-        raw_method: route.method.clone(),
-        raw_path: route.path.clone(),
-        path: route.path.clone(),
-        query: .None,
-        body: text.clone(),
-        params: [RouteParam { name: "rest", value: rest }],
-    })
-}
-
 priv fn skill_source_request_ctx(action: str, ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {

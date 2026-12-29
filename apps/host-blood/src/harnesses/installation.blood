@@ -475,15 +475,6 @@ pub fn harness_install_not_platform(values_json: str, host: str) -> bool {
     negated_match || (has_positive && !has_host_or_any)
 }
 
-/// Validate an active installation receipt against the on-disk prefix.
-pub fn harness_install_validate_active(
-    base: str,
-    record: InstallRecord,
-    active: InstallActiveReceipt,
-) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    install_validate_active_fs(base, record, active)
-}
-
 /// Read `<root>/harnesses/operations.json`, returning an empty ledger if absent.
 pub fn harness_install_read_ledger(root: str) -> InstallLedger needs { std.sys.Fs } fails { HarnessError } {
     let path = std.path.join(root, "harnesses/operations.json")

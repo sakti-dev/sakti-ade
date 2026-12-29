@@ -62,27 +62,6 @@ pub struct AssessmentSettlementReceipt {
     pub result_json: Option<str>,
 }
 
-priv const SETTLEMENT_ATTEMPT_SQL: str = """
-SELECT a.previous IS NOT NULL, a.submission
-FROM assessment_attempts a
-JOIN assessment_sessions s ON s.id=a.session
-WHERE a.id=?1 AND a.session=?2 AND a.state='running'
-  AND s.active=?1 AND s.parent=?3 AND s.mission=?4
-  AND s.kind=?5 AND s.seal=?6 AND s.selection=?7
-"""
-
-priv const SETTLEMENT_ADVISORY_SQL: str = """
-INSERT INTO assessment_advisories(parent,attempt,result) VALUES(?1,?2,?3)
-"""
-
-priv const SETTLEMENT_UPDATE_SQL: str = """
-UPDATE assessment_attempts SET state=?1, witness=?2
-WHERE id=?3 AND session=?4 AND state='running'
-AND EXISTS(
-    SELECT 1 FROM assessment_sessions WHERE id=?4 AND active=?3
-)
-"""
-
 priv fn settlement_kind_key(kind: AssessmentKind) -> str {
     match kind {
         .Worker => "worker",

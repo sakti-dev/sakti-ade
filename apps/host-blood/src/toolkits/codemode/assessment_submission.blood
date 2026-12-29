@@ -67,17 +67,6 @@ pub enum AssessmentSubmissionError {
     Unavailable,
 }
 
-priv const ASSESSMENT_SUBMIT_SQL: str = """
-UPDATE assessment_attempts
-SET submission=?1
-WHERE id=?2 AND session=?3 AND state='running' AND submission IS NULL
-AND EXISTS (
-    SELECT 1 FROM assessment_sessions
-    WHERE id=?3 AND active=?2 AND parent=?4 AND mission=?5
-      AND kind=?6 AND seal=?7 AND selection=?8
-)
-"""
-
 pub fn submit_assessment_result(
     path: str, binding: AssessmentBinding, call: ToolCall,
 ) -> () needs {

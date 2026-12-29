@@ -147,23 +147,6 @@ priv fn iroh_http_error_response(status: u16, code: str) -> http.Response {
     iroh_http_response(iroh_error(status, code))
 }
 
-/// Extract the raw JSON bytes of the envelope's `"body"` field so `pkg/http`
-/// handlers receive the HTTP payload directly.
-priv fn iroh_envelope_raw_body(text: str, max_bytes: u64) -> Option<str> {
-    let body = try {
-        let _ = std.json.decode<std.json.Value>(text) ?? fail AgentWireDecodeError.Invalid
-        let root = std.json.Cursor.new(std.bytes.of_str(text))
-        wire_check_object(root, ["method", "path", "body"], ["method", "path", "body"])?
-        let body_cursor = wire_field(root, "body")?
-        let raw = body_cursor.raw() ?? fail AgentWireDecodeError.Invalid
-        if raw.len() > max_bytes { fail AgentWireDecodeError.Invalid }
-        std.text.from_utf8_slice(raw) catch { _ => fail AgentWireDecodeError.Invalid }
-    } catch {
-        _ => return .None,
-    }
-    .Some(body)
-}
-
 /// Lenient body extractor for general Iroh dispatch: returns `""` when `"body"`
 /// is absent (e.g. GET requests), or the raw JSON slice of `"body"`.
 priv fn iroh_envelope_raw_body_opt(text: str) -> str {

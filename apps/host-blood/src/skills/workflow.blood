@@ -148,15 +148,6 @@ priv fn workflow_role_index(role: host_blood.toolkits.codemode.ToolkitRole) -> u
     }
 }
 
-priv fn workflow_role_label(role: host_blood.toolkits.codemode.ToolkitRole) -> str {
-    match role {
-        .Plan => "plan",
-        .Specify => "specify",
-        .Worker => "worker",
-        .Verify => "verify",
-    }
-}
-
 priv fn workflow_table_exists_tx(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
     let count = tx.scalar<i64>(
         sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",

@@ -13,7 +13,6 @@ priv const TURNS_REQ_4: str = "44444444-4444-4444-8444-444444444444"
 priv const TURNS_REQ_MIXED: str = "abcdef01-2345-4678-9abc-def012345678"
 
 priv const TURNS_PROJ_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-priv const TURNS_PROJ_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const TURNS_PROJ_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
 priv const TURNS_AGENT: str = "vibe"
@@ -88,14 +87,6 @@ priv fn turns_first_terminal(store: std.sync.Shared<std.sync.Mutex<TurnsMemorySt
         return turn.terminal.clone()
     }
     .None
-}
-
-/// The Project scope of the first committed turn.
-priv fn turns_first_scope(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> Vec<ProjectScope> {
-    for turn in turns_state(store).turns {
-        return turn.project_scope.clone()
-    }
-    []
 }
 
 /// The effective selection of the first committed turn.
@@ -682,10 +673,6 @@ priv fn turns_step_failure(step: Step) -> Option<TurnFailure> {
         .Finished(.Failed { code, project_id: _ }) => .Some(code),
         _ => .None,
     }
-}
-
-priv fn turns_step_unavailable(step: Step) -> bool {
-    step is .Unavailable
 }
 
 /// A message of `count` UTF-8 bytes.

@@ -642,13 +642,3 @@ pub fn workspace_canonical_edit_with_project_names(
         result_json: std.json.encode(result),
     }
 }
-
-/// Compatibility alias matching the Rust workspace tool name.
-pub fn workspace_edit(
-    scope: host_blood.toolkits.codemode.RunScope,
-    project_id: str,
-    args_json: str,
-    mut snapshots: HashlineSnapshotStore,
-) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
-    workspace_canonical_edit(scope, project_id, args_json, mut snapshots)
-}

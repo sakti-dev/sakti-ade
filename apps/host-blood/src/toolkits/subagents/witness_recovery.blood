@@ -19,8 +19,9 @@ pub enum WitnessRecoveryError {
     Unavailable,
 }
 
-/// One durable candidate from `WITNESS_CANDIDATE_SQL`. A result is only a
-/// candidate for proof; it does not authorize a replacement by itself.
+/// One durable candidate from the child's current attempt and witness. A
+/// result is only a candidate for proof; it does not authorize a replacement
+/// by itself.
 @derive(sql.Row)
 pub struct WitnessCandidate {
     pub child_id: str,
@@ -101,16 +102,6 @@ priv const WITNESS_EFFECT_REASON: str =
     "The child may have received its prompt or called a tool. It cannot be replayed."
 priv const WITNESS_PROOF_REASON: str =
     "The pinned evidence or original Pi runtime, account, or model cannot be verified."
-priv const WITNESS_CACHED_RECEIPT_SQL: str =
-    "SELECT attempt_id,outcome,reason FROM workspace_recovery_results
-     WHERE request_id=?1 AND mission_id=?2"
-
-priv const WITNESS_REQUEST_MEMBERSHIP_SQL: str =
-    "SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests q,json_each(q.targets) t
-     WHERE q.request_id=?1 AND json_extract(t.value,'$.scope')='subagent'
-       AND json_extract(t.value,'$.mission_id')=?2
-       AND json_extract(t.value,'$.attempt_id')=?3)"
-
 @derive(sql.Row)
 priv struct WitnessReceiptRow {
     pub attempt_id: str,
@@ -224,36 +215,6 @@ priv fn wr_preflight(
     }
     result
 }
-
-/// Start with the existing child, its current attempt, and its durable witness.
-/// A result from this query is a candidate for validation, never resume authority.
-priv const WITNESS_CANDIDATE_SQL: str =
-    "SELECT r.id AS child_id,r.parent_scope AS parent_scope,r.parent_id AS parent_id,
-            a.current_attempt AS attempt_id,
-            a.parent_conversation AS parent_conversation,a.parent_stamp AS parent_stamp,
-            a.assignment_stamp AS assignment_stamp,a.policy_stamp AS policy_stamp,
-            a.selection_json AS selection_json,a.mounts AS mounts,
-            x.witness AS witness,x.blocker AS blocker
-     FROM subagent_runs r
-     JOIN subagent_assignments a ON a.child_id=r.id
-     JOIN subagent_attempts x ON x.child_id=r.id AND x.attempt_id=a.current_attempt
-     WHERE r.id=? AND a.cancelled=0 AND r.status IN ('interrupted','failed')
-       AND r.result_json IS NULL AND x.state='pre_offer' AND x.witness IS NOT NULL"
-
-priv const WITNESS_CANDIDATE_IDS_SQL: str =
-    "SELECT r.id
-     FROM subagent_runs r
-     JOIN subagent_assignments a ON a.child_id=r.id
-     JOIN subagent_attempts x ON x.child_id=r.id AND x.attempt_id=a.current_attempt
-     WHERE a.cancelled=0 AND r.status IN ('interrupted','failed')
-       AND r.result_json IS NULL AND x.state='pre_offer' AND x.witness IS NOT NULL
-     ORDER BY r.id"
-
-priv const WITNESS_NO_EFFECTS_SQL: str =
-    "SELECT NOT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='subagent' AND turn_id=?1)
-     AND NOT EXISTS(SELECT 1 FROM conversation_tool_calls WHERE scope='subagent' AND turn_id=?1)
-     AND NOT EXISTS(SELECT 1 FROM subagent_attempts x JOIN subagent_runs s ON s.id=x.child_id
-         WHERE x.attempt_id=?1 AND (length(x.reply)>0 OR length(s.reply)>0 OR s.result_json IS NOT NULL))"
 
 priv fn wr_sql_error(error: sql.Error) -> WitnessRecoveryError {
     if error is .UniqueViolation || error is .ForeignKeyViolation || error is .Constraint {

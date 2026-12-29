@@ -159,13 +159,6 @@ priv fn t_bool(text: str, key: str) -> bool {
     value ?? false
 }
 
-priv fn t_num(text: str, key: str) -> i64 {
-    let src = std.bytes.of_str(text)
-    let c = std.json.Cursor.new(src)
-    let value = try { c.opt_i64(key)? } catch { _ => return -999 }
-    value ?? -999
-}
-
 test "mission observation scopes Captain grants and denies foreign Projects" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("observation-mission")?

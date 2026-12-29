@@ -7,13 +7,6 @@ pub enum JournalError {
     Unavailable,
 }
 
-pub const CURRENT_ATTEMPT_SQL: str =
-    "SELECT r.status, a.current_attempt, a.cancelled, t.state
-     FROM subagent_runs r
-     JOIN subagent_assignments a ON a.child_id=r.id
-     JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
-     WHERE r.parent_scope=? AND r.parent_id=? AND r.id=?"
-
 pub struct CurrentAttempt {
     pub child_status: str,
     pub attempt_id: str,
@@ -24,61 +17,6 @@ pub struct CurrentAttempt {
 priv const JOURNAL_I64_MAX: u64 = 9_223_372_036_854_775_807u64
 priv const JOURNAL_MAX_CHILDREN: u64 = 8u64
 priv const JOURNAL_TITLE_LIMIT: u64 = 96u64
-
-priv const JOURNAL_DEDUP_SQL: str =
-    "SELECT id,status,result_json,parent_ordinal FROM subagent_runs
-     WHERE parent_scope=? AND parent_id=? AND preset=? AND arguments=?"
-
-priv const JOURNAL_COUNT_SQL: str =
-    "SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?"
-
-priv const JOURNAL_OPEN_BACKGROUND_SQL: str =
-    "SELECT count(*) FROM subagent_runs s JOIN subagent_assignments a ON a.child_id=s.id
-     WHERE s.parent_scope=? AND a.parent_conversation=? AND s.status='running'
-       AND a.cancelled=0 AND json_extract(s.arguments,'$.background')=1"
-
-priv const JOURNAL_OWNER_SQL: str =
-    "SELECT EXISTS(SELECT 1 FROM subagent_assignments
-     WHERE child_id=? AND selection_json=? AND parent_stamp=? AND policy_stamp=?
-       AND assignment_stamp=? AND parent_conversation=? AND mounts=? AND cancelled=0)"
-
-priv const JOURNAL_CLAIM_SQL: str =
-    "UPDATE subagent_attempts SET state='executing'
-     WHERE attempt_id=?1 AND child_id=?2 AND state='admitted'
-       AND EXISTS(SELECT 1 FROM subagent_assignments a JOIN subagent_runs s ON s.id=a.child_id
-         WHERE a.child_id=?2 AND a.current_attempt=?1 AND a.cancelled=0
-           AND s.status='running' AND s.parent_scope=?3 AND s.parent_id=?4
-           AND a.parent_conversation=?5)"
-
-priv const JOURNAL_SETTLE_ROW_SQL: str =
-    "SELECT s.parent_scope,s.parent_id,a.parent_conversation,a.current_attempt,
-            a.cancelled,s.status,x.state
-     FROM subagent_attempts x
-     JOIN subagent_assignments a ON a.child_id=x.child_id
-     JOIN subagent_runs s ON s.id=a.child_id
-     WHERE x.attempt_id=? AND x.child_id=?"
-
-priv const JOURNAL_RECOVER_SQL: str =
-    "UPDATE subagent_runs
-     SET status='interrupted', ended_ms=MAX(started_ms, ?)
-     WHERE status='running' AND id NOT IN (
-         SELECT a.child_id FROM subagent_assignments a
-         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=a.child_id
-         JOIN subagent_runs r ON r.id=a.child_id
-         JOIN plan_turns p ON p.request_id=r.parent_id
-         WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='plan'
-           AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
-           AND p.status='completed'
-     )
-     AND id NOT IN (
-         SELECT a.child_id FROM subagent_assignments a
-         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=a.child_id
-         JOIN subagent_runs r ON r.id=a.child_id
-         JOIN specify_turns l ON l.turn_id=r.parent_id
-         WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='specify'
-           AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
-           AND l.state='completed' AND l.cancel_requested=0
-     )"
 
 @derive(sql.Row)
 priv struct JournalDedupRow {

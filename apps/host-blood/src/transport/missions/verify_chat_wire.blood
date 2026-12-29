@@ -194,10 +194,3 @@ pub fn verify_follow_route(
         .Err(error) => .Some(verify_follow_error(error)),
     }
 }
-
-// Focused route seam using the raw envelope text.
-pub fn verify_follow_wire(
-    method: str, path: str, text: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    verify_follow_route(method, path, text)
-}

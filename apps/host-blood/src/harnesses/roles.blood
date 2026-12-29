@@ -9,7 +9,6 @@ pub enum HarnessError {
     Unavailable,
     AuthRequired,
     InvalidManifest,
-    UnsafeArchive,
     StoreUnavailable,
 }
 

@@ -22,9 +22,6 @@ pub const GIT_MAX_OUTPUT_BYTES: u64 = 262_144u64
 /// The most bytes one Git inventory or metadata query accepts.
 pub const GIT_MAX_INVENTORY_BYTES: u64 = 16_777_216u64
 
-/// The most bytes one pinned blob may have, matching the shared evidence bound.
-pub const GIT_MAX_BLOB_BYTES: u64 = 33_554_432u64
-
 /// The longest revision or path argument accepted.
 pub const GIT_MAX_ARG_BYTES: u64 = 1_024u64
 

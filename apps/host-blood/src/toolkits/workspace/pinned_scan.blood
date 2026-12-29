@@ -15,12 +15,6 @@ namespace host_blood.toolkits.workspace
 // live scan surface; the committed view has no `.gitignore` filtering because
 // Git's committed tree already contains exactly the tracked paths.
 
-/// Obtain a listing from a Host-resolved committed tree view.
-pub fn pinned_scan_listing(tree: ViewRoot) -> FileListing needs { WorkspaceRead } fails { ViewError } {
-    if tree.commit.is_none() { fail .InvalidRequest }
-    WorkspaceRead.files(tree)?
-}
-
 /// Bounded `read` of one committed regular file.
 pub fn pinned_scan_read(
     tree: ViewRoot,

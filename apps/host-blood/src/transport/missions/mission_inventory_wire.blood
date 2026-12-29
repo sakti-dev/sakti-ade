@@ -73,21 +73,6 @@ priv fn inv_parse_limit(value: str) -> Option<u64> {
     .Some(parsed)
 }
 
-priv fn inv_query_text(path: str) -> str {
-    let parts = path.split("?")
-    if parts.len() < 2 {
-        return "".clone()
-    }
-    let joined = parts[1].clone()
-    if parts.len() > 2 {
-        for index in 2..parts.len() {
-            joined.push("?")
-            joined.push(parts[index])
-        }
-    }
-    joined
-}
-
 priv fn inv_parse_query(raw: str, proposals: bool) -> Option<InvQuery> {
     let origin: Option<str> = .None
     let limit_text: Option<str> = .None

@@ -161,8 +161,6 @@ pub fn ReadyIntent.validate(i: ReadyIntent) -> () fails { ReadyError } {
 @derive(Copy, std.Eq)
 pub enum StageError {
     StaleAttempt
-    NoChanges
-    AlreadyStaged
     Unavailable
 }
 

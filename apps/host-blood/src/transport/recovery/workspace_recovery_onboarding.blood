@@ -230,13 +230,6 @@ priv fn ob_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sq
     }
 }
 
-priv fn ob_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
 priv fn ob_val_at(rows: sql.Rows, row: u64, column: u64) -> Option<sql.Val> {
     let .Some(record) = rows.items.get_view(row) else { return .None }
     let .Some(val) = record.vals.get_view(column) else { return .None }
@@ -249,13 +242,6 @@ priv fn ob_text_cell(
     let .Some(cell) = ob_val_at(rows, row, column) else { fail .Store }
     let .Some(text) = cell.as_str() else { fail .Store }
     text.to_owned()
-}
-
-priv fn ob_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = ob_val_at(rows, row, column) else { return .None }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.to_owned())
 }
 
 priv fn ob_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
@@ -273,14 +259,6 @@ priv fn ob_valid_id(value: str) -> bool {
         if byte >= 65 && byte <= 70 { return false }
     }
     true
-}
-
-priv fn ob_db_error(error: sql.Error) -> WorkspaceRecoveryError {
-    if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {
-        .Conflict
-    } else {
-        .Store
-    }
 }
 
 priv fn ob_candidate(doc: ObDocument) -> bool {

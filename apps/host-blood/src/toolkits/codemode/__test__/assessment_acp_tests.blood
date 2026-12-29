@@ -56,12 +56,6 @@ priv fn aacp_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Err
     }
 }
 
-priv fn aacp_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-        sql.exec_script(query)?
-    }
-}
-
 priv fn aacp_submission(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>("SELECT submission FROM assessment_attempts WHERE id='attempt-1'", [])?

@@ -9,10 +9,7 @@ namespace host_blood.toolkits.workspace
 // overflow receipt publication stay with the dispatcher integration.
 
 pub const DEFAULT_MAX_CHARS: u64 = 65_536u64
-pub const MIN_MAX_CHARS: u64 = 256u64
-pub const MAX_MAX_CHARS: u64 = 200_000u64
 pub const DEFAULT_TIMEOUT_MS: u64 = 20_000u64
-pub const MIN_TIMEOUT_MS: u64 = 1_000u64
 pub const MAX_TIMEOUT_MS: u64 = 60_000u64
 pub const MAX_HELPER_REQUEST_BYTES: u64 = 65_536u64
 pub const MAX_HELPER_STDOUT_BYTES: u64 = 32u64 * 1024u64 * 1024u64

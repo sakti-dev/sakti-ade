@@ -63,51 +63,6 @@ pub fn list_assessment_workspace_recovery(
     out
 }
 
-/// Launch one reserved Pi Assessment recovery successor using the verified
-/// pre-offer witness and owner-private session directory. Refuses non-Pi
-/// selections or malformed proof without launching a process.
-pub fn launch_assessment_pi_successor(
-    root: str,
-    launch: host_blood.toolkits.codemode.AssessmentRecoveryLaunch,
-    instructions: str,
-    user_message: str,
-) -> Result<host_blood.harnesses.providers.pi.PiSessionResult, (host_blood.harnesses.providers.pi.PiSessionError, host_blood.harnesses.providers.pi.PiSessionBoundary)> needs {
-    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
-} {
-    let empty_boundary = host_blood.harnesses.providers.pi.PiSessionBoundary {}
-    let selection = std.json.decode<host_blood.agents.Selection>(
-        launch.candidate.selection_json.clone(),
-    ) ?? return .Err((.Protocol, empty_boundary))
-    if selection.configuration.agent_id != "pi" {
-        return .Err((.PolicyUnsupported, empty_boundary))
-    }
-    let witness = std.json.decode<host_blood.harnesses.providers.pi.PiPreOfferWitness>(
-        launch.proof.witness_json.clone(),
-    ) ?? return .Err((.Protocol, empty_boundary))
-    let base_name = match launch.candidate.kind {
-        "worker" => "leader-cwd",
-        "merge" => "proposal-cwd",
-        _ => return .Err((.PolicyUnsupported, empty_boundary)),
-    }
-    let cwd = std.path.join(std.path.join(root.clone(), base_name), launch.candidate.session_id.clone())
-    let executable = host_blood.harnesses.providers.pi.pi_rpc_program() catch {
-        _ => return .Err((.Unavailable, empty_boundary)),
-    }
-    host_blood.harnesses.providers.pi.pi_run_session(host_blood.harnesses.providers.pi.PiSessionRequest {
-        root: root.clone(),
-        cwd,
-        executable,
-        role: "assessment",
-        selection,
-        instructions: instructions.clone(),
-        user_message: user_message.clone(),
-        required_onboarding_identity: .Some(witness),
-        operation_id: .Some(launch.candidate.attempt_id.clone()),
-        persistent: true,
-        review_session: true,
-    })
-}
-
 /// Bind one public Assessment recovery target to the existing transactional
 /// reserve-and-replay contract.
 pub fn resume_assessment_workspace_recovery(
@@ -178,40 +133,4 @@ pub layer WorkspaceRecoveryRoles.Sqlite(path: str): WorkspaceRecoveryRoles needs
             _ => fail .Invalid,
         }
     }
-}
-
-priv fn live_workspace_recovery_route(
-    route: IrohRoute, text: str,
-) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc,
-} {
-    if route.path != "/v1/workspace/recovery"
-        && route.path != "/v1/workspace/recovery/resume-all" {
-        return .None
-    }
-    let path = wr_db_path() ?? return .Some(workspace_recovery_error_reply(.Store))
-    let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return .Some(workspace_recovery_error_reply(.Store))
-    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
-    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
-    let result = try {
-        provide {
-            sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()),
-            host_blood.harnesses.providers.ManagedCatalog(program, cwd.clone(), cwd.clone()),
-            host_blood.agents.Profiles.Sqlite(path),
-            host_blood.agents.Preferences.Sqlite(path),
-            host_blood.agents.Selections.Live,
-            host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), root.clone(), cwd),
-            host_blood.harnesses.providers.pi.PiIdentity.Local(root.clone()),
-            OnboardingRecoveryAuthority.Local,
-            CaptainRecoveryAuthority.Local,
-            LeaderRecoveryAuthority.LocalAt(root.clone()),
-            SubagentRecoveryAuthority.Local,
-            AssessmentRecoveryOwner,
-            host_blood.toolkits.codemode.AssessmentRecoveryVerifier.Local(root),
-            WorkspaceRecoveryRoles.Sqlite(path),
-        } {
-            workspace_recovery_route_at(path, route, text)
-        }
-    } catch { _ => return .Some(workspace_recovery_error_reply(.Store)) }
-    result
 }

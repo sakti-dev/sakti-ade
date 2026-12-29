@@ -449,20 +449,6 @@ priv fn ctx_parse_after_generation(query: Option<str>) -> u32 fails { ContextErr
     }
 }
 
-priv fn ctx_query_parts(path: str) -> (str, Option<str>) {
-    let parts = path.split("?")
-    let base = parts[0].clone()
-    if parts.len() < 2u64 { return (base, .None) }
-    let query = parts[1].clone()
-    if parts.len() > 2u64 {
-        for index in 2..parts.len() {
-            query.push("?")
-            query.push(parts[index])
-        }
-    }
-    (base.clone(), .Some(query))
-}
-
 // --- Transcript -------------------------------------------------------------
 
 priv fn ctx_transcript(
@@ -1075,52 +1061,4 @@ priv fn ctx_handle_ctx(
         .Some(reply) => reply,
         .None => .Some(iroh_error(503, "context_unavailable")),
     }
-}
-
-/// Route the three read-only conversation context endpoints. Returns `.None`
-/// for unowned paths so the shared dispatcher can continue.
-pub fn conversation_context_route_ctx(
-    action: str,
-    ctx: RequestCtx,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    ctx_handle_ctx(action, ctx)
-}
-
-pub fn conversation_context_route(
-    method: str, path: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let base = match try path.find("?") {
-        .Ok(idx) => path[0..idx].clone(),
-        .Err(_) => path.clone(),
-    }
-    let query: Option<str> = match try path.find("?") {
-        .Ok(idx) => .Some(path[idx + 1u64..path.len()].clone()),
-        .Err(_) => .None,
-    }
-    let parts = base.split("/")
-    let (action, id): (str, str) = if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "conversation-context" && parts[3] == "workers" {
-        ("workers", parts[4].clone())
-    } else if parts.len() == 5u64 && parts[1] == "v1" && parts[2] == "conversation-context" && parts[4] == "raw" {
-        ("raw", parts[3].clone())
-    } else if parts.len() == 4u64 && parts[1] == "v1" && parts[2] == "conversation-context" {
-        ("operation", parts[3].clone())
-    } else {
-        return .None
-    }
-    if method != "GET" { return .Some(iroh_error(405u16, "method_not_allowed")) }
-    conversation_context_route_ctx(action, RequestCtx {
-        raw_method: method.clone(),
-        raw_path: path.clone(),
-        path: base,
-        query,
-        body: "",
-        params: [RouteParam { name: "id", value: id }],
-    })
-}
-
-/// Focused route seam taking the raw method and path.
-pub fn conversation_context_wire(
-    method: str, path: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    conversation_context_route(method, path)
 }

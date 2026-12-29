@@ -19,7 +19,6 @@ pub struct RunConfig {
 /// Rust's Worker RPC refreshes this deadline when it waits for another frame.
 priv const WORKER_IDLE_NS: u64 = 55_000_000_000u64
 priv const WORKER_MAX_FRAMES: u64 = 8192u64
-priv const WORKER_REPLY_BYTES: u64 = 32_768u64
 
 /// One bounded read from the provider stream.
 priv const READ_WAIT_MS: u64 = 100u64

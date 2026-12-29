@@ -186,21 +186,6 @@ priv struct DiscoveryConfig {
     pub fail_resolve: Option<ScriptError>,
 }
 
-priv fn mt_discovery(
-    project_id: str,
-    script_names: Vec<str>,
-    tree: Option<host_blood.toolkits.workspace.ViewRoot>,
-) -> DiscoveryConfig {
-    DiscoveryConfig {
-        project_id: project_id.clone(),
-        script_names: script_names.clone(),
-        tree: tree.clone(),
-        resolved_id: .None,
-        fail_catalog: .None,
-        fail_resolve: .None,
-    }
-}
-
 priv layer MtDiscovery(
     cfg: DiscoveryConfig,
     cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,

@@ -7,7 +7,6 @@ priv const CC_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const CC_ATTEMPT: str = "attempt-current"
 priv const CC_OLD: str = "attempt-old"
 priv const CC_MISSION_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-priv const CC_BUILD_B: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
 priv struct CcSeal {
     pub seals: u64 = 0,
@@ -116,13 +115,6 @@ priv fn cc_count(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock
             .None => 0i64,
         }
         value.to_u64()
-    }
-}
-
-priv fn cc_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-        sql.exec_script(query)?
-        ()
     }
 }
 

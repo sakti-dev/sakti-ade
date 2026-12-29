@@ -847,25 +847,6 @@ pub fn save_review(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.C
     ()
 }
 
-pub fn saved_review(path: str, mission_id: str, confirmed: bool) -> DraftReview needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
-    let row = try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Option<OnboardingTextRow> {
-                let confirmed_bound: i64 = if confirmed { 1i64 } else { 0i64 }
-                tx.query_opt<OnboardingTextRow>(
-                    sql"SELECT review_json AS text_value FROM blood_onboarding WHERE mission_id = ${mission_id.clone()} AND review_json IS NOT NULL AND confirmed >= ${confirmed_bound}",
-                )?
-            })?
-        }
-    } catch {
-        _ => fail .StoreUnavailable,
-    }
-    let .Some(found) = row else { fail .StaleProposal }
-    let .Some(text) = found.text_value.clone() else { fail .StaleProposal }
-    std.json.decode<DraftReview>(text) ?? fail .StoreUnavailable
-}
-
 pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let approval_key = "${approved.review.key.mission_id}:${approved.review.key.attempt_id}:${approved.review.key.proposal_id}"
     let workflow_json = if approved.review.workflow_skills.len() == 4u64 {

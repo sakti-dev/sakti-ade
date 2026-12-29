@@ -103,23 +103,6 @@ priv fn proposal_known_path(route_path: str) -> bool {
         && (parts[4] == "approve" || parts[4] == "approval")
 }
 
-pub fn mission_approval_wire(route: IrohRoute, text: str) -> str needs { host_blood.missions.approval.Missions } {
-    let .Some((action, params)) = proposal_match_action(route.clone()) else {
-        if proposal_known_path(route.path) {
-            return iroh_error(405, iroh_wrong_method_code(route.path))
-        }
-        return iroh_error(404, "unknown_request")
-    }
-    mission_approval_wire_ctx(action, RequestCtx {
-        raw_method: route.method.clone(),
-        raw_path: route.path.clone(),
-        path: route.path.clone(),
-        query: .None,
-        body: text.clone(),
-        params,
-    })
-}
-
 priv fn mission_approval_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc } {
     let .Some((action, params)) = proposal_match_action(route.clone()) else {
         if proposal_known_path(route.path) {

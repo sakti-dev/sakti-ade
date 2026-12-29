@@ -95,13 +95,6 @@ priv fn ob_opt_i64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
     }
 }
 
-priv fn ob_i64(rows: sql.Rows, ordinal: u64, column: u64) -> i64 fails { ObservationError } {
-    match ob_opt_i64(rows, ordinal, column) {
-        .Some(number) => number,
-        .None => fail .StoreUnavailable,
-    }
-}
-
 priv fn ob_score(rows: sql.Rows, ordinal: u64, column: u64) -> i64 {
     ob_opt_i64(rows, ordinal, column) ?? 0i64
 }

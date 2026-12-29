@@ -22,17 +22,6 @@ priv struct CawSliceReply {
     pub body: host_blood.toolkits.codemode.CodemodeOverflowSlice,
 }
 
-@derive(std.Json)
-priv struct CawErrorReply {
-    pub status: u16,
-    pub body: CawErrorBody,
-}
-
-@derive(std.Json)
-priv struct CawErrorBody {
-    pub code: str,
-}
-
 priv fn caw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?

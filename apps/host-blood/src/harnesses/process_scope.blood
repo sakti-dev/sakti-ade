@@ -40,49 +40,12 @@ pub struct ScopeProps {
     pub delegate: bool,
 }
 
-/// Find a root-owned non-group/world-writable tool under `/run/current-system/sw/bin` or `/usr/bin`.
-pub fn harness_systemd_tool(name: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    for dir in ["/run/current-system/sw/bin", "/usr/bin"] {
-        let candidate = std.path.join(dir, name.clone())
-        let stat = std.os.stat_bytes(std.bytes.of_str(candidate.clone()).view_of()) catch {
-            std.os.Errno { .. } => continue,
-        }
-        if std.sys.stat_meta(stat).kind != .File {
-            continue
-        }
-        if std.sys.stat_uid(stat) != 0u32 {
-            continue
-        }
-        if (std.sys.stat_mode(stat) & 0o022u16) != 0u16 {
-            continue
-        }
-        return .Some(candidate)
-    }
-    .None
-}
-
 /// Pure syntax check for a cgroup v2 relative path.
 pub fn harness_systemd_cgroup_syntax_ok(path: str) -> bool {
     if !path.starts_with("/") || path == "/" || path.contains("..") || path.contains("//") {
         return false
     }
     true
-}
-
-/// Validate cgroup path syntax and canonical `/sys/fs/cgroup<path>` target.
-pub fn harness_systemd_cgroup_path(path: str) -> Option<str> needs { std.sys.Fs } {
-    if !harness_systemd_cgroup_syntax_ok(path.clone()) {
-        return .None
-    }
-    let target = "/sys/fs/cgroup${path}"
-    let _ = std.sys.Fs.lstat(target.clone()) catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    let canonical = std.path.resolve(target.clone()) ?? return .None
-    if canonical != target {
-        return .None
-    }
-    .Some(target)
 }
 
 /// Escape a systemd unit name to its D-Bus object path.

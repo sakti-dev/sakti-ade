@@ -20,7 +20,6 @@ pub const CODEDB_SCANNER_TOOL_BYTES: u64 = 131_072u64
 pub const CODEDB_INDEX_IDLE_NS: i64 = 120_000_000_000i64
 pub const CODEDB_PATH_LIST_BYTES: u64 = 2_097_152u64
 pub const CODEDB_GIT_INVENTORY_BYTES: u64 = 16_777_216u64
-pub const CODEDB_GIT_META_BYTES: u64 = 8_192u64
 pub const CODEDB_IGNORE_BYTES: u64 = 262_144u64
 
 pub fn scanner_from_env() -> Option<str> needs { std.sys.Env } {

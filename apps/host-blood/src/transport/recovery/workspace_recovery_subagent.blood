@@ -1,21 +1,5 @@
 namespace host_blood
 
-/// Observe the failed or interrupted children that can reach the reference
-/// Host's blocker logic, including candidates with ambiguous delivery.
-pub fn subagent_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { WorkspaceRecoveryError } {
-    workspace_recovery_candidate_rows(path, """
-SELECT s.id, x.attempt_id, 'Subagent'
-FROM subagent_assignments a
-JOIN subagent_runs s ON s.id=a.child_id
-JOIN subagent_attempts x ON x.child_id=s.id AND x.attempt_id=a.current_attempt
-WHERE a.cancelled=0 AND s.status IN ('failed','interrupted')
-  AND s.result_json IS NULL AND x.state NOT IN ('completed','cancelled')
-ORDER BY s.id
-""")?
-}
-
 // Exact Subagent blocker text from `apps/host/src/toolkits/subagents/recovery.rs`.
 priv const SGR_EFFECT_REASON: str =
     "The child may have received its prompt or called a tool. It cannot be replayed."
@@ -223,10 +207,6 @@ priv struct SgrLaunch {
 priv struct SgrOutcome {
     pub receipt: WorkspaceRecoveryResult,
     pub launch: Option<SgrLaunch>,
-}
-
-priv fn sgr_db_error(_error: sql.Error) -> WorkspaceRecoveryError {
-    .Store
 }
 
 priv fn sgr_rows_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {

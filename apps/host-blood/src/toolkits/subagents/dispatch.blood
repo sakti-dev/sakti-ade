@@ -17,13 +17,6 @@ pub fn parse_preset(name: str) -> Option<Preset> {
     }
 }
 
-pub fn preset_key(preset: Preset) -> str {
-    match preset {
-        .General => "general",
-        .Explore => "explore",
-    }
-}
-
 pub fn preset_role_key(preset: Preset) -> str {
     match preset {
         .General => "subagent_general",
@@ -199,36 +192,6 @@ pub fn error_code(error: DispatchError) -> str {
         .JournalStale => "journal_stale",
         .JournalUnavailable => "journal_unavailable",
         .ChildStorageUnavailable => "child_storage_unavailable",
-    }
-}
-
-pub fn error_message(error: DispatchError) -> str {
-    match error {
-        .NestedSubagent => "Subagents cannot spawn nested subagents",
-        .ParentStopped => "Parent stopped",
-        .ParentRevalidationFailed => "Parent scope mismatch",
-        .InvalidChildArguments => "Invalid child arguments",
-        .InvalidChildTask => "Invalid child task",
-        .BackgroundNotAllowed => "Background execution is available for Explore from Captain and Leader",
-        .BackgroundExternalPathNotAllowed => "Background Explore requires Project scope. Use foreground Explore for external paths.",
-        .GeneralHasNoWorkspace => "General children have no workspace",
-        .ProjectOutsideParentScope => "Project outside parent scope",
-        .InvalidExternalScope => "Invalid external scope",
-        .ExternalPathDenied => "External path denied",
-        .ExternalPathUnavailable => "External path unavailable",
-        .PathOverlapsUngrantedProject => "Path overlaps ungranted Project",
-        .UnknownPreset => "Unknown subagent preset",
-        .ParentScopeMismatch => "Parent scope mismatch",
-        .ProviderAndModelRequired => "provider_and_model_required",
-        .InvalidProviderOrModel => "invalid_provider_or_model",
-        .ProviderCatalogUnavailable => "provider_catalog_unavailable",
-        .ProviderDisabled => "provider_disabled",
-        .ChildUnavailable => "Child failed; no safe replay",
-        .Interrupted => "Parent stopped before child completion",
-        .JournalInvalidRequest => "Invalid subagent state",
-        .JournalStale => "Stale subagent attempt",
-        .JournalUnavailable => "Child storage unavailable",
-        .ChildStorageUnavailable => "Child storage unavailable",
     }
 }
 

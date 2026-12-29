@@ -34,7 +34,6 @@ CREATE TABLE IF NOT EXISTS blood_script_run_leases (
 
 priv const LEASE_ATTEMPTS: u64 = 400
 priv const LEASE_SLEEP_MS: i64 = 5
-priv const DB_BUSY_MS: i64 = 2000
 
 priv struct RunRow {
     pub script_id: str,

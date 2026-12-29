@@ -115,15 +115,6 @@ priv fn wrn_notice_state(path: str, notice_id: str) -> Option<str> needs { std.s
     }
 }
 
-priv fn wrn_state(path: str, attempt_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-        sql.scalar_opt<str>(
-            "SELECT state FROM worker_recovery_notices WHERE attempt_id=?1",
-            [sql.text(attempt_id)],
-        )?
-    }
-}
-
 priv fn wrn_uuid_shape(value: str) -> bool {
     if value.len() != 36u64 {
         return false

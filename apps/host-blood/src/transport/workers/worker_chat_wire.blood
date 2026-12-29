@@ -253,10 +253,3 @@ pub fn worker_chat_route(
         .Err(error) => .Some(worker_chat_error(error)),
     }
 }
-
-// Focused route seam using the envelope body text.
-pub fn worker_chat_wire(
-    method: str, path: str, text: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    worker_chat_route(method, path, text)
-}

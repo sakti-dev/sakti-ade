@@ -187,14 +187,6 @@ priv struct WcLocation {
     pub common: str,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct WcAssignment {
-    pub slice: WcSliceDecl,
-    pub specification: host_blood.missions.specify.ReferenceRevision,
-    pub requirements: ChatRequirements,
-}
-
 priv struct WcScope {
     pub mission: str,
     pub build: str,

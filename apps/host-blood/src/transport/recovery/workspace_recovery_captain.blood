@@ -1,16 +1,5 @@
 namespace host_blood
 
-/// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
-pub fn captain_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
-    std.sys.Fs, std.sys.Clock,
-} fails { WorkspaceRecoveryError } {
-    workspace_recovery_candidate_rows(path, "SELECT i.mission_id,coalesce(a.attempt_id,t.request_id),'Captain'
-     FROM plan_turns t CROSS JOIN captain_identity i
-     LEFT JOIN captain_attempts a ON a.logical_id=t.request_id
-     WHERE i.singleton=1 AND t.sequence=(SELECT max(sequence) FROM plan_turns)
-       AND t.status IN ('interrupted','failed')")?
-}
-
 /// Exact Rust blocker text for Captain recovery.
 priv const CAPTAIN_NO_SELECTION: str =
     "This older Captain turn has no verified selection."
@@ -341,14 +330,6 @@ pub fn list_captain_workspace_recovery(
         WorkspaceRecoveryError.Conflict => fail .Conflict,
         WorkspaceRecoveryError.Store => fail .Store,
         _ => fail .Store,
-    }
-}
-
-priv fn cp_db_error(error: sql.Error) -> WorkspaceRecoveryError {
-    if error is .Constraint || error is .UniqueViolation || error is .ForeignKeyViolation {
-        .Conflict
-    } else {
-        .Store
     }
 }
 

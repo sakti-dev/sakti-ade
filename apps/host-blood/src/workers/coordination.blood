@@ -656,25 +656,6 @@ pub fn worker_complete(
     result
 }
 
-/// Read the current attempt's saved checklist, or its launch-handoff seed.
-pub fn read_worker_todos(
-    db_path: str,
-    run: CoordinationRun,
-) -> Option<Vec<TodoItem>> needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
-    if !(std.sys.Fs.exists(db_path) ?? false) { fail CoordinationError.StoreUnavailable }
-    let result = try {
-        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Option<Vec<TodoItem>> {
-                if !coord_table_exists(tx, "blood_worker_todos")? { return .None }
-                coord_read_todos(tx, run.clone())?
-            })?
-        }
-    } catch {
-        _ => fail CoordinationError.StoreUnavailable,
-    }
-    result
-}
-
 priv fn coord_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
     host_blood.toolkits.codemode.ToolReply {
         ok: false,

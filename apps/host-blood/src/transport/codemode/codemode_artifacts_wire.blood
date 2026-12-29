@@ -23,14 +23,6 @@ priv fn codemode_artifacts_route(route: IrohRoute) -> Option<str> needs {
     })
 }
 
-priv fn codemode_artifacts_dispatch(request: [u8]) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
-} {
-    let text = std.text.from_utf8_slice(request) ?? return .None
-    let route = std.json.decode<IrohRoute>(text) ?? return .None
-    codemode_artifacts_route(route)
-}
-
 // Connected by the integration owner when the domain reader is ready. The
 // handler needs `std.os.Libc` in the Iroh entry point's provider list because
 // the artifact reader pins descriptor-relative directories and files.

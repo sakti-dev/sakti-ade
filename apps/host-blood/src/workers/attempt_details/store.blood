@@ -246,19 +246,6 @@ priv struct SingleDeliverable {
     pub title: str = "",
 }
 
-@derive(std.Json)
-priv struct StoredSelection {
-    pub configuration: StoredConfiguration,
-    pub profile_id: Option<str> = .None,
-}
-
-@derive(std.Json)
-priv struct StoredConfiguration {
-    pub agent_id: str,
-    pub model: Option<str> = .None,
-    pub options: Map<str, str> = Map.new(),
-}
-
 // --- SQLite helpers ---------------------------------------------------------
 
 priv struct AdRawRow {

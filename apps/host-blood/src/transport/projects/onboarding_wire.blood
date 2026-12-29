@@ -703,20 +703,6 @@ pub fn onboarding_mission_read(method: str, path: str) -> str needs { host_blood
     }) ?? iroh_error(404, "unknown_mission")
 }
 
-/// Test and dispatch seam: `GET /v1/missions/{id}/git` by method and path.
-pub fn onboarding_mission_git(method: str, path: str) -> str needs { host_blood.projects.onboarding.MissionStore, host_blood.projects.Store } {
-    let mission_id = match_mission_segment(path, "/git") ?? return iroh_error(404, "unknown_request")
-    if method != "GET" { return iroh_error(405, "method_not_allowed") }
-    mission_git_ctx(RequestCtx {
-        raw_method: method.clone(),
-        raw_path: path.clone(),
-        path: path.clone(),
-        query: .None,
-        body: "",
-        params: [RouteParam { name: "mission_id", value: mission_id }],
-    })
-}
-
 /// Test and dispatch seam: `GET /v1/chat-stream/onboarding/{id}` by method and path.
 pub fn onboarding_activity_read(method: str, path: str) -> str needs { host_blood.projects.onboarding.MissionStore } {
     let id = match_single_param(path, "/v1/chat-stream/onboarding/", "") ?? return iroh_error(404, "unknown_request")

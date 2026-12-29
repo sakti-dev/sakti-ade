@@ -54,19 +54,6 @@ pub fn workspace_hashline_edit_with_project_names(
     }
 }
 
-/// Restricted-entrypoint compatibility: callers that do not wire named
-/// selectors keep the legacy Omitted resolution.
-pub fn workspace_hashline_edit_with_admission(
-    scope: host_blood.toolkits.codemode.RunScope,
-    project_id: str,
-    args_json: str,
-    mut snapshots: HashlineSnapshotStore,
-) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, HashlineWriteAdmission, std.sys.Fs } {
-    provide { ProjectNames.Omitted } {
-        workspace_hashline_edit_with_admission_and_project_names(scope, project_id, args_json, mut snapshots)
-    }
-}
-
 /// Restricted admission seam with Host Project registration wired for selectors.
 pub fn workspace_hashline_edit_with_admission_and_project_names(
     scope: host_blood.toolkits.codemode.RunScope,

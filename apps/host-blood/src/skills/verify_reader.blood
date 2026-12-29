@@ -103,20 +103,6 @@ priv fn absolute_skill_env(name: str) -> Option<str> needs { std.sys.Env } {
     .Some(value)
 }
 
-/// Verify `skill.read` over the Host data directory and standard local roots.
-pub fn verify_skill_read_tool(args_json: str, root: str) -> host_blood.toolkits.codemode.ToolReply needs {
-    Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Env,
-} {
-    verify_skill_tool("skill.read", args_json, root, local_skill_roots())
-}
-
-/// Verify `skill.list` over the Host data directory and standard local roots.
-pub fn verify_skill_list_tool(args_json: str, root: str) -> host_blood.toolkits.codemode.ToolReply needs {
-    Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Env,
-} {
-    verify_skill_tool("skill.list", args_json, root, local_skill_roots())
-}
-
 /// The Verify `skill.read` and `skill.list` tools over the live enabled
 /// catalog, porting Rust `codemode_skill` and `codemode_skill_list`.
 ///

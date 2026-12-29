@@ -5,8 +5,6 @@ namespace host_blood.toolkits.codemode
 /// clean EOF that is distinct from a truncated or malformed frame.
 pub const MAX_FRAME_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 
-pub const DEFAULT_TIMEOUT_MS: u64 = 60_000u64
-
 /// The first frame carries only the Host-issued conversation snapshot.
 pub fn eval_frame_with_store(
     code: str, tools: Vec<str>, timeout_ms: u64, store_snapshot: Vec<StoreEntry>,
@@ -64,10 +62,6 @@ priv fn c_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fai
 
 priv fn c_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { RuntimeError } {
     c.next_elem() catch { std.json.Bad { .. } => fail .InvalidFrame }
-}
-
-priv fn c_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { RuntimeError } {
-    c.next_field() catch { std.json.Bad { .. } => fail .InvalidFrame }
 }
 
 priv fn c_as_str(c: std.json.Cursor) -> str fails { RuntimeError } {
@@ -273,12 +267,4 @@ pub fn tool_result_frame(call_id: u64, reply: ToolReply) -> str {
     let ok: str = if reply.ok { "true" } else { "false" }
     let quoted: str = std.json.encode(reply.result_json)
     "{\"type\":\"tool_result\",\"call_id\":${call_id},\"ok\":${ok},\"result_json\":${quoted}}"
-}
-
-priv fn c_as_bool(c: std.json.Cursor) -> bool fails { RuntimeError } {
-    c.as_bool() catch { std.json.Bad { .. } => fail .InvalidFrame }
-}
-
-priv fn c_as_f64(c: std.json.Cursor) -> f64 fails { RuntimeError } {
-    c.as_f64() catch { std.json.Bad { .. } => fail .InvalidFrame }
 }
