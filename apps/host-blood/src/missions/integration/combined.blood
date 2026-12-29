@@ -21,13 +21,13 @@ pub fn combine(root: str, target: str, mission: str) -> str needs {
         return target.clone()
     }
     let merged = run_guarded(git, root, ["merge-tree", "--write-tree", "--no-messages", target.clone(), mission.clone()], GIT_META_LIMIT, .None) ?? fail CombineError.Unavailable
-    let output = text_of(merged.out.clone()) ?? fail CombineError.Unavailable
+    let output = host_blood.util.utf8_text(merged.out.clone()) ?? fail CombineError.Unavailable
     let tree = output.split("\n")[0].clone()
     if !host_blood.util.is_full_oid(tree) { fail .Unavailable }
     if !merged.ok { fail .Conflict }
     let commit = spawn(git, root, ["commit-tree", tree, "-p", target.clone(), "-p", mission.clone(), "-m", "Sakti reviewed Mission merge"], GIT_META_LIMIT, commit_env(git), .None) ?? fail CombineError.Unavailable
     if !commit.ok { fail .Unavailable }
-    let oid = text_of(commit.out.clone()) ?? fail CombineError.Unavailable
+    let oid = host_blood.util.utf8_text(commit.out.clone()) ?? fail CombineError.Unavailable
     host_blood.util.without_final_newline(oid) ?? fail CombineError.Unavailable
 }
 

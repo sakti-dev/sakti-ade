@@ -34,7 +34,7 @@ pub layer GitCheckoutResolver: CheckoutResolver needs { std.sys.Process, std.sys
             fail .InvalidCheckout
         }
         let .Some(commit) = head_commit(probe, root) else { fail .InvalidCheckout }
-        if !full_oid(commit) {
+        if !host_blood.util.is_full_oid(commit) {
             fail .InvalidCheckout
         }
         Checkout {
@@ -195,24 +195,6 @@ priv fn is_inside(path: str, root: str) -> bool {
         return false
     }
     path.byte(root.len()) == '/'
-}
-
-/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
-/// Neither an abbreviated ID nor a symbolic name is a commit the Host accepts.
-priv fn full_oid(text: str) -> bool {
-    let n = text.len()
-    if n != 40 && n != 64 {
-        return false
-    }
-    for i in 0..n {
-        let b = text.byte(i)
-        let digit = b >= '0' && b <= '9'
-        let lower = b >= 'a' && b <= 'f'
-        if !digit && !lower {
-            return false
-        }
-    }
-    true
 }
 
 /// The last non-empty segment of a canonical path: the checkout's name. A canonical root is

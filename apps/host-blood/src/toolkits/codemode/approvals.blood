@@ -322,28 +322,6 @@ priv fn approval_now_ms() -> u64 needs { std.sys.Clock } {
     ns.to_u64() / 1000000
 }
 
-priv fn approval_rows_tx(
-    tx: sql.Tx,
-    statement: str,
-    params: [sql.Val],
-) -> sql.Rows needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, statement, params, 0u64)? {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
-    }
-}
-
-priv fn approval_exec_tx(
-    tx: sql.Tx,
-    statement: str,
-    params: [sql.Val],
-) -> i64 needs { sql.Db } fails { sql.Error } {
-    match sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, statement, params, 0u64)? {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
-    }
-}
-
 priv fn approval_uuid(value: str) -> bool {
     match try std.Uuid.parse(value) {
         .Ok(_) => true,
@@ -411,7 +389,7 @@ priv fn approval_specify_conversation(
     if !approval_table_exists(tx, "mission_approvals")? {
         return conversation_id.clone()
     }
-    let rows = approval_rows_tx(
+    let rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT conversation_id FROM mission_approvals
          WHERE mission_id=? OR conversation_id=? LIMIT 1",
@@ -442,7 +420,7 @@ priv fn approval_append_specify_event(
     if scope != "specify" { return }
     if !approval_table_exists(tx, "chat_stream_events")? { return }
     let journal_conversation = approval_specify_conversation(tx, conversation_id)?
-    let head_rows = approval_rows_tx(
+    let head_rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT COALESCE(max(last_seq),0) FROM chat_stream_events
          WHERE scope='specify' AND conversation=?",
@@ -814,7 +792,7 @@ priv struct StoredReceipt {
 }
 
 priv fn approval_load_lease(tx: sql.Tx, lease_id: str) -> Option<LeaseRow> needs { sql.Db } fails { sql.Error } {
-    let rows = approval_rows_tx(
+    let rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT lease_id,scope,conversation_id,turn_id,script_id,mission_id,mode,
                 can_switch_mode,session_id,session_target,active
@@ -840,7 +818,7 @@ priv fn approval_load_lease(tx: sql.Tx, lease_id: str) -> Option<LeaseRow> needs
 }
 
 priv fn approval_load_binding(tx: sql.Tx, approval_id: str) -> Option<TicketBinding> needs { sql.Db } fails { sql.Error } {
-    let rows = approval_rows_tx(
+    let rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT approval_id,lease_id,scope,conversation_id,turn_id,script_id,tool_name,
                 action_json,issued_mode,can_approve_for_session,ordinal,decision_claimed,resolved_status
@@ -868,7 +846,7 @@ priv fn approval_load_binding(tx: sql.Tx, approval_id: str) -> Option<TicketBind
 }
 
 priv fn approval_load_receipt(tx: sql.Tx, approval_id: str) -> Option<StoredReceipt> needs { sql.Db } fails { sql.Error } {
-    let rows = approval_rows_tx(
+    let rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT scope,conversation_id,turn_id,script_id,project,can_switch_mode,status,
                 decision_note,switched_mode
@@ -976,7 +954,7 @@ pub fn pending_turn_approval(
 /// A lease is live only while its row is open and the shared Rust
 /// `codemode_runs` row still names the same scope/turn as running.
 priv fn approval_lease_live(tx: sql.Tx, lease_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let rows = approval_rows_tx(
+    let rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT 1 FROM blood_codemode_approval_leases l
          JOIN codemode_runs r ON r.script_id=l.script_id
@@ -1001,7 +979,7 @@ priv fn approval_clear_tool_pending(
     }
     match ordinal {
         .Some(value) => {
-            let _ = approval_exec_tx(
+            let _ = host_blood.db.sql_exec_tx(
                 tx,
                 "UPDATE conversation_tool_calls SET pending_approval=0
                  WHERE scope=? AND turn_id=? AND ordinal=? AND failed IS NULL AND ended_ms IS NULL",
@@ -1013,7 +991,7 @@ priv fn approval_clear_tool_pending(
             )?
         },
         .None => {
-            let _ = approval_exec_tx(
+            let _ = host_blood.db.sql_exec_tx(
                 tx,
                 "UPDATE conversation_tool_calls SET pending_approval=0
                  WHERE scope=? AND turn_id=? AND parent_script_id=? AND pending_approval=1",
@@ -1038,7 +1016,7 @@ priv fn approval_retire_tx(
     script_id: str,
     now: i64,
 ) needs { sql.Db } fails { sql.Error } {
-    let changed = approval_exec_tx(
+    let changed = host_blood.db.sql_exec_tx(
         tx,
         "UPDATE codemode_pending_approvals
          SET status='interrupted', resolved_ms=max(created_ms,?)
@@ -1048,13 +1026,13 @@ priv fn approval_retire_tx(
             sql.text(approval_id.clone()),
         ],
     )?
-    let _ = approval_exec_tx(
+    let _ = host_blood.db.sql_exec_tx(
         tx,
         "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
         [sql.text(script_id.clone())],
     )?
     approval_clear_tool_pending(tx, scope.clone(), turn_id.clone(), ordinal, script_id)?
-    let _ = approval_exec_tx(
+    let _ = host_blood.db.sql_exec_tx(
         tx,
         "UPDATE blood_codemode_approval_tickets SET resolved_status='interrupted'
          WHERE approval_id=?",
@@ -1083,7 +1061,7 @@ priv fn approval_close_lease_tx(
     let .Some(lease) = approval_load_lease(tx, lease_id.clone())? else {
         return 0u64
     }
-    let _ = approval_exec_tx(
+    let _ = host_blood.db.sql_exec_tx(
         tx,
         "UPDATE blood_codemode_approval_leases
          SET active=0, closed_ms=max(created_ms,?)
@@ -1093,7 +1071,7 @@ priv fn approval_close_lease_tx(
             sql.text(lease_id.clone()),
         ],
     )?
-    let pending = approval_rows_tx(
+    let pending = host_blood.db.sql_rows_tx(
         tx,
         "SELECT t.approval_id,t.scope,t.conversation_id,t.turn_id,t.script_id,t.ordinal
          FROM blood_codemode_approval_tickets t
@@ -1109,7 +1087,7 @@ priv fn approval_close_lease_tx(
         let turn_id = approval_cell_text(pending, index, 3)
         let script_id = approval_cell_text(pending, index, 4)
         let ordinal = approval_cell_u64(pending, index, 5)
-        let changed = approval_exec_tx(
+        let changed = host_blood.db.sql_exec_tx(
             tx,
             "UPDATE codemode_pending_approvals
              SET status='interrupted', resolved_ms=max(created_ms,?)
@@ -1134,14 +1112,14 @@ priv fn approval_close_lease_tx(
             )?
         }
         approval_clear_tool_pending(tx, scope, turn_id, .Some(ordinal), script_id)?
-        let _ = approval_exec_tx(
+        let _ = host_blood.db.sql_exec_tx(
             tx,
             "UPDATE blood_codemode_approval_tickets SET resolved_status='interrupted'
              WHERE approval_id=?",
             [sql.text(approval_id)],
         )?
     }
-    let _ = approval_exec_tx(
+    let _ = host_blood.db.sql_exec_tx(
         tx,
         "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
         [sql.text(lease.script_id)],
@@ -1167,7 +1145,7 @@ pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
             sql.tx_write(|mut tx: sql.Tx| -> bool {
-                let existing = approval_rows_tx(
+                let existing = host_blood.db.sql_rows_tx(
                     tx,
                     "SELECT lease_id,scope,conversation_id,turn_id,script_id,mission_id,mode,
                             can_switch_mode,session_id,session_target,active
@@ -1193,7 +1171,7 @@ pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.
                     }
                     fail ApprovalError.Conflict
                 }
-                let running = approval_rows_tx(
+                let running = host_blood.db.sql_rows_tx(
                     tx,
                     "SELECT 1 FROM codemode_runs
                      WHERE script_id=? AND scope=? AND conversation_id=? AND turn_id=? AND status='running'",
@@ -1212,7 +1190,7 @@ pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.
                 let switch_flag = if lease.can_switch_mode { 1i64 } else { 0i64 }
                 let session_val = host_blood.db.sql_opt_text(lease.session_id.clone())
                 let target_val = host_blood.db.sql_opt_text(lease.session_target.clone())
-                let _ = approval_exec_tx(
+                let _ = host_blood.db.sql_exec_tx(
                     tx,
                     "INSERT INTO blood_codemode_approval_leases(
                         lease_id,scope,conversation_id,turn_id,script_id,mission_id,mode,
@@ -1286,7 +1264,7 @@ pub fn stage_approval(
                 let lease_script = lease.script_id.clone()
                 let lease_mode = lease.mode.clone()
                 let can_switch = if lease.can_switch_mode { 1i64 } else { 0i64 }
-                let _ = approval_exec_tx(
+                let _ = host_blood.db.sql_exec_tx(
                     tx,
                     "INSERT INTO codemode_pending_approvals (
                          approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
@@ -1313,7 +1291,7 @@ pub fn stage_approval(
                         sql.int(now_i),
                     ],
                 )?
-                let paused = approval_exec_tx(
+                let paused = host_blood.db.sql_exec_tx(
                     tx,
                     "UPDATE codemode_runs SET paused_line=?
                      WHERE script_id=? AND scope=? AND conversation_id=? AND turn_id=? AND status='running'",
@@ -1329,7 +1307,7 @@ pub fn stage_approval(
                     fail ApprovalError.Conflict
                 }
                 if approval_table_exists(tx, "conversation_tool_calls")? {
-                    let _ = approval_exec_tx(
+                    let _ = host_blood.db.sql_exec_tx(
                         tx,
                         "UPDATE conversation_tool_calls SET pending_approval=1
                          WHERE scope=? AND turn_id=? AND ordinal=? AND failed IS NULL AND ended_ms IS NULL",
@@ -1340,7 +1318,7 @@ pub fn stage_approval(
                         ],
                     )?
                 }
-                let _ = approval_exec_tx(
+                let _ = host_blood.db.sql_exec_tx(
                     tx,
                     "INSERT INTO blood_codemode_approval_tickets(
                         approval_id,lease_id,scope,conversation_id,turn_id,script_id,tool_name,
@@ -1515,7 +1493,7 @@ pub fn decide_live_approval(
                         }
                     },
                 }
-                let claimed = approval_exec_tx(
+                let claimed = host_blood.db.sql_exec_tx(
                     tx,
                     "UPDATE blood_codemode_approval_tickets
                      SET decision_claimed=1, resolved_status=?
@@ -1537,7 +1515,7 @@ pub fn decide_live_approval(
                     .SwitchMode => request.mode.clone(),
                     _ => .None,
                 }
-                let updated = approval_exec_tx(
+                let updated = host_blood.db.sql_exec_tx(
                     tx,
                     "UPDATE codemode_pending_approvals
                      SET status=?, decision_note=?, switched_mode=?, resolved_ms=max(created_ms,?)
@@ -1567,13 +1545,13 @@ pub fn decide_live_approval(
                     )?
                 } else if request.decision is .SwitchMode {
                     // Changing a Mission's mode invalidates every earlier grant.
-                    let _ = approval_exec_tx(
+                    let _ = host_blood.db.sql_exec_tx(
                         tx,
                         "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
                         [sql.text(lease.mission_id.clone())],
                     )?
                 }
-                let _ = approval_exec_tx(
+                let _ = host_blood.db.sql_exec_tx(
                     tx,
                     "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
                     [sql.text(receipt.script_id.clone())],
@@ -1822,7 +1800,7 @@ pub fn recover_approval_leases(path: str) -> () needs { std.sys.Fs, std.sys.Cloc
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
                 if !approval_table_exists(tx, "blood_codemode_approval_leases")? { return false }
-                let rows = approval_rows_tx(
+                let rows = host_blood.db.sql_rows_tx(
                     tx,
                     "SELECT lease_id FROM blood_codemode_approval_leases WHERE active=1",
                     [],
@@ -1881,7 +1859,7 @@ priv fn close_approval_owner(
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
             sql.tx_write(|mut tx: sql.Tx| -> u64 {
-                let leases = approval_rows_tx(
+                let leases = host_blood.db.sql_rows_tx(
                     tx,
                     "SELECT lease_id FROM blood_codemode_approval_leases
                      WHERE scope=?1 AND conversation_id=?2 AND turn_id=?3 AND active=1

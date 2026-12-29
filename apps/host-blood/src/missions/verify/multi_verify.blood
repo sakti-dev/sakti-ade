@@ -882,7 +882,7 @@ priv fn mv_commit(git: MvGit, where: str, commit: str) -> bool needs { std.sys.P
         return false
     }
     if !answer.ok { return false }
-    let .Some(text) = mv_text_of(answer.out) else { return false }
+    let .Some(text) = host_blood.util.utf8_text(answer.out) else { return false }
     let .Some(oid) = host_blood.util.without_final_newline(text) else { return false }
     oid == commit
 }
@@ -895,17 +895,10 @@ priv fn mv_ref_tip(git: MvGit, where: str, reference: str) -> Option<Option<str>
         if answer.out.is_empty() { return .Some(.None) }
         return .None
     }
-    let .Some(text) = mv_text_of(answer.out) else { return .None }
+    let .Some(text) = host_blood.util.utf8_text(answer.out) else { return .None }
     let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
     if !host_blood.util.is_full_oid(oid) { return .None }
     .Some(.Some(oid))
-}
-
-priv fn mv_text_of(move out: Vec<u8>) -> Option<str> {
-    match try std.text.from_utf8(out) {
-        .Ok(text) => .Some(text),
-        .Err(_) => .None,
-    }
 }
 
 priv fn mv_heads_ref(text: str) -> bool {

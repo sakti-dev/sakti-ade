@@ -479,7 +479,7 @@ priv fn ge_live_status(grant: EvidenceGrant) -> GitStatus needs { std.sys.Env, s
     let root = ge_mount_root(grant.mount)?
     let git = GeGit { program: program, started: std.sys.Clock.now() }
     let live = ge_live(git, root)?
-    defer ge_discard(live.scratch.clone())
+    defer host_blood.util.discard_tree(live.scratch.clone())
     let args: Vec<str> = [
         "status", "--porcelain=v1", "-z", "--untracked-files=all",
         "--no-renames", "--ignore-submodules=all",
@@ -531,7 +531,7 @@ priv fn ge_live_diff(git: GeGit, root: str, request: GitDiffRequest, paths: Vec<
         .None => .None,
     }
     let live = ge_live(git, root)?
-    defer ge_discard(live.scratch.clone())
+    defer host_blood.util.discard_tree(live.scratch.clone())
     let args: Vec<str> = [
         "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
         "--no-renames", "--no-color",
@@ -588,7 +588,7 @@ priv fn ge_live(git: GeGit, root: str) -> GeLive needs { std.sys.Env, std.sys.Fs
     match try ge_copy_index(index_path, target.clone()) {
         .Ok(_) => (),
         .Err(error) => {
-            let _ = ge_discard(scratch.clone())
+            let _ = host_blood.util.discard_tree(scratch.clone())
             fail error
         },
     }
@@ -598,13 +598,13 @@ priv fn ge_live(git: GeGit, root: str) -> GeLive needs { std.sys.Env, std.sys.Fs
                 let name = ge_basename(path.clone())
                 let valid_name = name.starts_with("sharedindex.") && host_blood.util.is_full_oid(name[12..name.len()].clone())
                 if !valid_name {
-                    let _ = ge_discard(scratch.clone())
+                    let _ = host_blood.util.discard_tree(scratch.clone())
                     fail .Unavailable
                 }
                 match try ge_copy_index(path, std.path.join(scratch.clone(), name)) {
                     .Ok(_) => (),
                     .Err(error) => {
-                        let _ = ge_discard(scratch.clone())
+                        let _ = host_blood.util.discard_tree(scratch.clone())
                         fail error
                     },
                 }
@@ -873,15 +873,6 @@ priv fn ge_preview(
     if !out.truncated && !ok { fail .Unavailable }
     let (text, cut) = ge_bounded(out.stdout.view_of(), limit)
     (text, cut)
-}
-
-priv fn ge_discard(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove_tree(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
 }
 
 priv fn ge_scratch_dir() -> Option<str> needs {

@@ -61,3 +61,26 @@ pub fn is_full_oid(text: str) -> bool {
     }
     true
 }
+
+/// Best-effort recursive directory removal, returning `false` on I/O failure.
+pub fn discard_tree(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Decode UTF-8 process output bytes into an owned string, or `.None` on malformed UTF-8.
+pub fn utf8_text(move out: Vec<u8>) -> Option<str> {
+    match try std.text.from_utf8(out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+/// Lowercase hex SHA-256 digest of UTF-8 text.
+pub fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}

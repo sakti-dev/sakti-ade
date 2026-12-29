@@ -159,17 +159,6 @@ priv fn cp_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
     value != 0i64
 }
 
-priv fn cp_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
-    let .Some(text) = cell.as_str() else { return .None }
-    .Some(text.to_owned())
-}
-
-priv fn cp_opt_i64(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
-    cell.as_i64()
-}
-
 /// Canonical lowercase UUIDv4, matching Rust's Captain attempt check.
 priv fn cp_uuid(value: str) -> bool {
     if !host_blood.missions.specify.valid_uuid(value) { return false }
@@ -443,10 +432,6 @@ priv const CPT_REGISTRY_SQL: str =
       FROM projects p LEFT JOIN exploration_projects x ON x.project_id=p.project_id
       AND x.exploration_id=(SELECT exploration_id FROM explorations WHERE request_id=?1) ORDER BY p.project_id LIMIT 129"
 
-priv fn cpt_sha256_str(text: str) -> str {
-    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
-}
-
 priv fn cpt_fsid(path: str) -> Option<(u64, u64)> needs { std.sys.Fs, std.os.Libc } {
     let resolved = match try std.path.resolve(path.clone()) {
         .Ok(v) => v,
@@ -514,23 +499,23 @@ priv fn cpt_build_registry(
                 let kind = if kind_rows.is_empty() {
                     false
                 } else {
-                    (cp_opt_i64(kind_rows, 0u64, 0u64) ?? return .None) != 0i64
+                    (host_blood.db.sql_int_at(kind_rows, 0u64, 0u64) ?? return .None) != 0i64
                 }
                 let ids: Vec<str> = []
                 let stamp_json = "["
                 for i in 0..rows.len() {
                     if i > 0u64 { stamp_json.push(",") }
-                    let pid = cp_opt_text(rows, i, 0u64) ?? return .None
-                    let name = cp_opt_text(rows, i, 1u64) ?? return .None
-                    let root_path = cp_opt_text(rows, i, 2u64) ?? return .None
-                    let common = cp_opt_text(rows, i, 3u64) ?? return .None
+                    let pid = host_blood.db.sql_opt_text_at(rows, i, 0u64) ?? return .None
+                    let name = host_blood.db.sql_opt_text_at(rows, i, 1u64) ?? return .None
+                    let root_path = host_blood.db.sql_opt_text_at(rows, i, 2u64) ?? return .None
+                    let common = host_blood.db.sql_opt_text_at(rows, i, 3u64) ?? return .None
                     let pin_cell = host_blood.db.sql_val_at(rows, i, 4u64) ?? return .None
                     let pin_json = if pin_cell.is_null() {
                         "null"
                     } else {
-                        std.json.encode(cp_opt_text(rows, i, 4u64) ?? return .None)
+                        std.json.encode(host_blood.db.sql_opt_text_at(rows, i, 4u64) ?? return .None)
                     }
-                    let active = (cp_opt_i64(rows, i, 5u64) ?? return .None) != 0i64
+                    let active = (host_blood.db.sql_int_at(rows, i, 5u64) ?? return .None) != 0i64
                     if active {
                         ids.push(pid.clone())
                         let (rdev, rino) = cpt_fsid(root_path.clone()) ?? return .None
@@ -548,12 +533,12 @@ priv fn cpt_build_registry(
                 }
                 stamp_json.push("]")
                 let home_json = match std.sys.Env.var("HOME") {
-                    .Some(h) => std.json.encode(cpt_sha256_str(h)),
+                    .Some(h) => std.json.encode(host_blood.util.sha256_hex(h)),
                     .None => "null",
                 }
                 let kind_json = if kind { "true" } else { "false" }
                 let encoded = "[\"captain-mounts-v1\",${kind_json},${home_json},${stamp_json}]"
-                .Some((cpt_sha256_str(encoded), ids))
+                .Some((host_blood.util.sha256_hex(encoded), ids))
             })?
         }
     } {
@@ -617,7 +602,7 @@ priv fn cpt_inputs_current(
                         [sql.text(id.clone())],
                     ) catch { _ => return false }
                     if p_rows.is_empty() { return false }
-                    let root_path = cp_opt_text(p_rows, 0u64, 0u64) ?? return false
+                    let root_path = host_blood.db.sql_opt_text_at(p_rows, 0u64, 0u64) ?? return false
                     let head = cpt_git_text(root_path.clone(), ["rev-parse", "--verify", "HEAD^{commit}"]) ?? return false
                     let branch = cpt_git_text(root_path, ["rev-parse", "--symbolic-full-name", "HEAD"]) ?? return false
                     let pin_rows = host_blood.db.sql_rows_tx(
@@ -642,7 +627,7 @@ priv fn cpt_inputs_current(
                     .Ok(text) => text,
                     .Err(_) => return false,
                 }
-                let fingerprint = cpt_sha256_str("[${checked_json},${std.json.encode(rules)},null,${std.json.encode(revision)}]")
+                let fingerprint = host_blood.util.sha256_hex("[${checked_json},${std.json.encode(rules)},null,${std.json.encode(revision)}]")
                 fingerprint == saved
             })?
         }

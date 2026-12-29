@@ -61,15 +61,6 @@ priv fn verify_follow_error(error: host_blood.missions.verify.VerifyChatError) -
     )
 }
 
-priv fn verify_follow_digits(value: str) -> bool {
-    if value.is_empty() { return false }
-    for index in 0..value.len() {
-        let byte = value.byte(index)
-        if byte < 48u8 || byte > 57u8 { return false }
-    }
-    true
-}
-
 priv fn verify_follow_page(
     query: Option<str>,
 ) -> Option<(Option<u64>, Option<u32>)> {
@@ -82,11 +73,11 @@ priv fn verify_follow_page(
                 let kv = pair.split("=")
                 if kv.len() != 2u64 { return .None }
                 if kv[0] == "after_sequence" && after is .None {
-                    if !verify_follow_digits(kv[1].clone()) { return .None }
+                    if !host_blood.util.is_ascii_digits(kv[1].clone()) { return .None }
                     let parsed = std.num.parse_u64(kv[1].clone()) catch { _ => return .None }
                     after = .Some(parsed)
                 } else if kv[0] == "limit" && limit is .None {
-                    if !verify_follow_digits(kv[1].clone()) { return .None }
+                    if !host_blood.util.is_ascii_digits(kv[1].clone()) { return .None }
                     let parsed = std.num.parse_u32(kv[1].clone()) catch { _ => return .None }
                     limit = .Some(parsed)
                 } else if kv[0] == "after_sequence" || kv[0] == "limit" {

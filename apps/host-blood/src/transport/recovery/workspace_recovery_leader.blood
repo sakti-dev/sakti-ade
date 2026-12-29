@@ -822,10 +822,6 @@ pub fn resume_leader_workspace_recovery(
     }
 }
 
-priv fn ldr_sha256_str(text: str) -> str {
-    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
-}
-
 priv fn ldr_git_exact(path: str) -> bool needs { std.sys.Fs } {
     if !path.starts_with("/") { return false }
     let resolved = match try std.path.resolve(path.clone()) {
@@ -1000,11 +996,6 @@ priv fn ldr_opt_text(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
     .Some(text.to_owned())
 }
 
-priv fn ldr_opt_i64(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { return .None }
-    cell.as_i64()
-}
-
 priv fn ldr_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } {
     let rows = host_blood.db.sql_rows_tx(tx,
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
@@ -1077,7 +1068,7 @@ priv fn ldr_compute_stamp(
     let revision: u64 = if gate_rows.is_empty() {
         0u64
     } else {
-        let raw = ldr_opt_i64(gate_rows, 0u64, 0u64) ?? return .None
+        let raw = host_blood.db.sql_int_at(gate_rows, 0u64, 0u64) ?? return .None
         if raw < 0i64 { return .None }
         raw.to_u64()
     }
@@ -1110,10 +1101,10 @@ priv fn ldr_compute_stamp(
     ) catch { _ => return .None }
     if rows.is_empty() { return .None }
     let raw_phase = ldr_opt_text(rows, 0u64, 0u64) ?? return .None
-    let raw_version = ldr_opt_i64(rows, 0u64, 1u64) ?? return .None
+    let raw_version = host_blood.db.sql_int_at(rows, 0u64, 1u64) ?? return .None
     if raw_version < 0i64 { return .None }
     let review = ldr_opt_text(rows, 0u64, 2u64)
-    let parked = (ldr_opt_i64(rows, 0u64, 3u64) ?? return .None) != 0i64
+    let parked = (host_blood.db.sql_int_at(rows, 0u64, 3u64) ?? return .None) != 0i64
     let blocker = ldr_opt_text(rows, 0u64, 4u64)
     let prep = ldr_opt_text(rows, 0u64, 5u64) ?? return .None
     let conflict = if raw_phase == "build" && ldr_table_exists(tx, "wi_operations") {
@@ -1210,7 +1201,7 @@ priv fn ldr_registry_digest(
         owned_json.push("[${std.json.encode(pid)},${std.json.encode(pjson)},${rstamp},${cstamp}]")
     }
     owned_json.push("]")
-    .Some(ldr_sha256_str("[${owned_json},${deny_json}]"))
+    .Some(host_blood.util.sha256_hex("[${owned_json},${deny_json}]"))
 }
 
 priv fn ldr_current_authority_at(
@@ -1277,7 +1268,7 @@ priv fn ldr_current_authority_at(
                 } else {
                     ""
                 }
-                if ldr_sha256_str(skills) != seal.workflow { return false }
+                if host_blood.util.sha256_hex(skills) != seal.workflow { return false }
                 for m in seal.mounts.view_of() {
                     if !ldr_git_exact(m.path.clone()) { return false }
                     let actual_inode = ldr_git_stamp(m.path.clone()) ?? return false

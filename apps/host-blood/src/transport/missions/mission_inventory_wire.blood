@@ -7,13 +7,6 @@ priv struct InvQuery {
     pub board: bool,
 }
 
-priv fn inv_hex(byte: u8) -> Option<u8> {
-    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
-    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
-    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
-    .None
-}
-
 priv fn inv_percent_decode(value: str) -> Option<str> {
     let out = std.bytes.Bytes.new()
     let index: u64 = 0
@@ -26,8 +19,8 @@ priv fn inv_percent_decode(value: str) -> Option<str> {
             if index + 2 >= value.len() {
                 return .None
             }
-            let high = inv_hex(value.byte(index + 1)) ?? return .None
-            let low = inv_hex(value.byte(index + 2)) ?? return .None
+            let high = host_blood.util.hex_nibble(value.byte(index + 1)) ?? return .None
+            let low = host_blood.util.hex_nibble(value.byte(index + 2)) ?? return .None
             out.push_byte(high * 16u8 + low)
             index += 3
         } else {

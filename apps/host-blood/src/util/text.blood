@@ -1,0 +1,19 @@
+namespace host_blood.util
+
+/// True when `value` is non-empty and consists solely of ASCII digits `0..=9`.
+pub fn is_ascii_digits(value: str) -> bool {
+    if value.is_empty() { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48u8 || byte > 57u8 { return false }
+    }
+    true
+}
+
+/// Decode one ASCII hexadecimal character byte to its `0..=15` value.
+pub fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    .None
+}

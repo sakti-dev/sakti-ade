@@ -403,7 +403,7 @@ priv fn attributes_clear(git: GitTool, where: str, paths: Vec<str>) -> bool need
 /// reviewed tree includes staged, unstaged, and untracked files exactly as a commit would.
 priv fn staged_tree(git: GitTool, root: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let .Some(scratch) = scratch_dir() else { return .None }
-    defer discard(scratch)
+    defer host_blood.util.discard_tree(scratch)
     let .Some(index) = absolute_join(scratch, "index") else { return .None }
     let .Some(_) = guarded_text(git, root, ["add", "-A", "--", "."], GIT_META_LIMIT, .Some(index.clone())) else { return .None }
     let .Some(text) = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(index)) else { return .None }
@@ -568,7 +568,7 @@ priv fn local_overlaps(git: GitTool, where: str, reviewed: Vec<str>) -> Vec<str>
 /// different tree into the commit.
 priv fn composed_tree(git: GitTool, where: str, splice: Splice) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let .Some(scratch) = scratch_dir() else { return .None }
-    defer discard(scratch)
+    defer host_blood.util.discard_tree(scratch)
     let .Some(index) = absolute_join(scratch, "index") else { return .None }
     let .Some(_) = guarded_text(git, where, ["read-tree", "-i", "-m", "--aggressive", "--no-sparse-checkout", splice.base.clone(), splice.parent.clone(), splice.reviewed.clone()], GIT_META_LIMIT, .Some(index.clone())) else {
         return .None
@@ -838,19 +838,6 @@ priv fn fs_present(path: str) -> Option<bool> needs { std.sys.Fs } {
     match try std.sys.Fs.exists(path) {
         .Ok(present) => .Some(present),
         .Err(_) => .None,
-    }
-}
-
-/// Remove one private scratch directory, answering whether the tree is gone.
-///
-/// A cleanup failure is not a review failure: the directory is temporary and the next operation
-/// uses a fresh one.
-priv fn discard(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove_tree(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
     }
 }
 

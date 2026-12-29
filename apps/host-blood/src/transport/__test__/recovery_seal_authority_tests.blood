@@ -104,7 +104,7 @@ test "leader local seal authority verifies clean mounts and current authority an
             assert false
             return
         }
-        let workflow = ldr_sha256_str("")
+        let workflow = host_blood.util.sha256_hex("")
         let selection = host_blood.agents.Selection {
             configuration: host_blood.agents.Configuration {
                 agent_id: "pi", model: .Some("fixture/model"), options: [],
@@ -187,7 +187,7 @@ test "captain local seal authority computes registry revision and verifies pinne
         }
         assert revision.len() == 64u64
         let checked_json = "[{\"project_id\":${std.json.encode(RSA_PROJECT)},\"branch\":\"refs/heads/main\",\"commit\":${std.json.encode(head)}}]"
-        let expected_inputs = cpt_sha256_str("[${checked_json},\"\",null,${std.json.encode(revision)}]")
+        let expected_inputs = host_blood.util.sha256_hex("[${checked_json},\"\",null,${std.json.encode(revision)}]")
         rsa_exec_params(db_path.clone(), "INSERT INTO captain_attempts VALUES(?1,?2)", [
             sql.text(RSA_LOGICAL), sql.text(expected_inputs),
         ])?

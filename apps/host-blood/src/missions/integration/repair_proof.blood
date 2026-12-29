@@ -41,7 +41,7 @@ priv fn repair_conflict(
     let answer = run_guarded(git, root, ["merge-tree", "--write-tree", "--name-only",
         "--no-messages", "-z", target.clone(), mission.clone()], 131072u64, .None) ?? return .None
     if answer.exit_code != .Some(1i64) { return .None }
-    let text = text_of(answer.out) ?? return .None
+    let text = host_blood.util.utf8_text(answer.out) ?? return .None
     if !text.ends_with("\0") { return .None }
     let body = text[0..text.len() - 1u64].clone()
     let parts = body.split("\0")

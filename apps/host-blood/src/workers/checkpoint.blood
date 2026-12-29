@@ -739,15 +739,6 @@ priv fn ck_scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys
     }
 }
 
-priv fn ck_discard(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove_tree(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
 /// Stage the worktree into a private temporary index, validate the entire raw
 /// change set against the frozen parent, and write its tree object. The real
 /// index and HEAD are never opened for writing.
@@ -755,7 +746,7 @@ priv fn ck_snapshot_tree(git: ck_GitTool, worktree: str, base: str) -> Result<st
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
     let .Some(scratch) = ck_scratch_dir() else { return .Err(.Failed) }
-    defer ck_discard(scratch.clone())
+    defer host_blood.util.discard_tree(scratch.clone())
     let index = std.path.join(scratch, "index")
     let .Some(seed) = ck_run_git(git, worktree.clone(), ["read-tree", base.clone()], .Some(index.clone())) else {
         return .Err(.Failed)

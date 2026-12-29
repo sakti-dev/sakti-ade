@@ -5,7 +5,7 @@ Own `apps/host-blood/src/missions/specify/live_leader_runtime.blood`,
 its integration in `missions/specify/run.blood`, and narrowly related
 Leader coordination files. The Worker lane owns Worker runtime files.
 
-Use the in-place `live_leader_tool_names` starter. Compare live grants
+Use the in-place starter (`live_leader_tool_names` was later removed as unused in `4e7ea24a`). Compare live grants
 and effects with `apps/host/src/missions/specify/bindings.rs`.
 Wire `LeaderCoordinationTools` and scoped Worker observation only for
 a current turn with authority over the same Mission and Build. Keep

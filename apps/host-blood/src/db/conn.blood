@@ -72,3 +72,16 @@ pub fn sql_exec_tx(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db 
         sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
     }
 }
+
+/// Extract an optional `i64` cell at `(row, column)` from `sql.Rows`.
+pub fn sql_int_at(rows: sql.Rows, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = sql_val_at(rows, row, column) else { return .None }
+    cell.as_i64()
+}
+
+/// Extract an optional text cell at `(row, column)` from `sql.Rows`.
+pub fn sql_opt_text_at(rows: sql.Rows, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = sql_val_at(rows, row, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.to_owned())
+}

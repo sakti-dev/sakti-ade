@@ -154,7 +154,7 @@ priv fn apply_patch(git: GitTool, where: str, base: str, patch: str) -> Staged n
         return .Conflict
     }
     let .Some(scratch) = scratch_dir() else { return .Failed }
-    defer discard(scratch)
+    defer host_blood.util.discard_tree(scratch)
     let .Some(index) = absolute_join(scratch, "index") else { return .Failed }
     let .Some(_) = guarded_text(git, where, ["read-tree", base.clone()], GIT_META_LIMIT, .Some(index.clone())) else {
         return .Failed
@@ -228,7 +228,7 @@ priv fn make_commit(git: GitTool, where: str, tree: str, parent: str, job: Job) 
     if !answer.ok {
         return .None
     }
-    let .Some(text) = text_of(answer.out) else { return .None }
+    let .Some(text) = host_blood.util.utf8_text(answer.out) else { return .None }
     let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
     if !host_blood.util.is_full_oid(oid) {
         return .None
@@ -248,7 +248,7 @@ priv fn ref_tip(git: GitTool, where: str, reference: str) -> Option<Option<str>>
         }
         return .None
     }
-    let .Some(text) = text_of(answer.out) else { return .None }
+    let .Some(text) = host_blood.util.utf8_text(answer.out) else { return .None }
     let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
     if !host_blood.util.is_full_oid(oid) {
         return .None
@@ -389,7 +389,7 @@ priv fn guarded_text(git: GitTool, where: str, args: [str], limit: u64, index: O
     if !answer.ok {
         return .None
     }
-    text_of(answer.out)
+    host_blood.util.utf8_text(answer.out)
 }
 
 /// Run one guarded Git call: the global options, `-C <where>`, then `args`.
@@ -460,30 +460,11 @@ priv fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
 }
 
-/// Remove one private scratch directory. A cleanup failure is not a publish failure: the
-/// directory is temporary and the next operation uses a fresh one.
-priv fn discard(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove_tree(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
 /// `base` and `name` as one canonical absolute path, or nothing when it does not resolve.
 priv fn absolute_join(base: str, name: str) -> Option<str> needs { std.sys.Fs } {
     let joined = std.path.join(base, name)
     let resolved = std.path.resolve(joined) ?? return .None
     .Some(resolved)
-}
-
-/// The text a Git answer printed, or nothing when it is not valid UTF-8.
-priv fn text_of(move out: Vec<u8>) -> Option<str> {
-    match try std.text.from_utf8(out) {
-        .Ok(text) => .Some(text),
-        .Err(_) => .None,
-    }
 }
 
 /// `text` with the single line ending a Git answer writes, or nothing when it is not one line.

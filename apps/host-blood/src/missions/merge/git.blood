@@ -553,7 +553,7 @@ priv fn mg_ref_tip(git: MgGit, where: str, reference: str) -> Option<Option<str>
         }
         return .None
     }
-    let .Some(text) = mg_text_of(answer.out) else { return .None }
+    let .Some(text) = host_blood.util.utf8_text(answer.out) else { return .None }
     let .Some(oid) = host_blood.util.without_final_newline(text) else { return .None }
     if !host_blood.util.is_full_oid(oid) {
         return .None
@@ -701,7 +701,7 @@ priv fn mg_text(git: MgGit, where: str, args: [str]) -> Option<str> needs { std.
     if !answer.ok {
         return .None
     }
-    mg_text_of(answer.out)
+    host_blood.util.utf8_text(answer.out)
 }
 
 /// Whether one guarded Git call exited zero.
@@ -739,14 +739,6 @@ priv fn mg_run(git: MgGit, where: str, args: [str]) -> Option<MgAnswer> needs { 
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------------------------
-
-/// The text a Git answer printed, or nothing when it is not valid UTF-8.
-priv fn mg_text_of(move out: Vec<u8>) -> Option<str> {
-    match try std.text.from_utf8(out) {
-        .Ok(text) => .Some(text),
-        .Err(_) => .None,
-    }
-}
 
 /// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
 /// The NUL-separated fields of one Git listing, keeping empty record separators.

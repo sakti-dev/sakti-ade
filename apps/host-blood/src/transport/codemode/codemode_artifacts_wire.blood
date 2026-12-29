@@ -27,13 +27,6 @@ priv fn codemode_artifacts_route(route: IrohRoute) -> Option<str> needs {
 // handler needs `std.os.Libc` in the Iroh entry point's provider list because
 // the artifact reader pins descriptor-relative directories and files.
 
-priv fn codemode_artifacts_nibble(byte: u8) -> Option<u8> {
-    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
-    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
-    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
-    .None
-}
-
 priv fn codemode_artifacts_decode(raw: str, plus_space: bool) -> Option<str> {
     let out: Vec<u8> = []
     let index = 0u64
@@ -43,8 +36,8 @@ priv fn codemode_artifacts_decode(raw: str, plus_space: bool) -> Option<str> {
             if index + 2u64 >= raw.len() {
                 return .None
             }
-            let high = codemode_artifacts_nibble(raw.byte(index + 1u64)) ?? return .None
-            let low = codemode_artifacts_nibble(raw.byte(index + 2u64)) ?? return .None
+            let high = host_blood.util.hex_nibble(raw.byte(index + 1u64)) ?? return .None
+            let low = host_blood.util.hex_nibble(raw.byte(index + 2u64)) ?? return .None
             out.push(high * 16u8 + low)
             index += 3u64
         } else {

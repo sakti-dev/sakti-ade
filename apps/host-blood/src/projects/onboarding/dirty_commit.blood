@@ -116,7 +116,7 @@ priv fn dirty_candidate(
     let before = dirty_checkout_changes(git, checkout)?
     if before.token != token || !before.can_commit || before.entries.is_empty() { fail .StaleProposal }
     let scratch = scratch_dir() ?? fail .GitFailed
-    defer discard(scratch)
+    defer host_blood.util.discard_tree(scratch)
     let index = std.path.join(scratch, "index")
     let tree = stage_dirty_index(git, root, index)?
     let after = dirty_checkout_changes(git, checkout)?
@@ -194,7 +194,7 @@ priv fn publish_dirty_commit(
     if !before.can_commit || before.token != token { fail .StaleProposal }
     let expected_tree = tree_of(git, root, target) ?? fail .GitFailed
     let scratch = scratch_dir_in(admin) ?? fail .GitFailed
-    defer discard(scratch)
+    defer host_blood.util.discard_tree(scratch)
     let sealed = std.path.join(scratch, "index")
     if stage_dirty_index(git, root, sealed)? != expected_tree { fail .StaleProposal }
     let mode = std.sys.Fs.lstat(index) ?? fail .GitFailed

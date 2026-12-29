@@ -638,7 +638,7 @@ priv fn lc_multi_all_merged(tx: sql.Tx, build_id: str) -> bool needs { sql.Db } 
         "SELECT count(*) FROM blood_multi_pins WHERE build_id=?",
         [sql.text(build_id)],
     )?
-    let .Some(pin_cell) = lc_int_at(pin_rows, 0, 0) else { return false }
+    let .Some(pin_cell) = host_blood.db.sql_int_at(pin_rows, 0, 0) else { return false }
     if pin_cell <= 0 {
         return false
     }
@@ -646,7 +646,7 @@ priv fn lc_multi_all_merged(tx: sql.Tx, build_id: str) -> bool needs { sql.Db } 
         "SELECT count(*) FROM blood_multi_merge_receipts WHERE build_id=?",
         [sql.text(build_id)],
     )?
-    let .Some(receipt_cell) = lc_int_at(receipt_rows, 0, 0) else { return false }
+    let .Some(receipt_cell) = host_blood.db.sql_int_at(receipt_rows, 0, 0) else { return false }
     receipt_cell >= pin_cell
 }
 
@@ -870,7 +870,7 @@ priv fn lc_prepare_resume(
                 let completed = false
                 let saved_build: Option<str> = .None
                 if !existing.is_empty() {
-                    completed = (lc_int_at(existing, 0, 0) ?? 0) != 0
+                    completed = (host_blood.db.sql_int_at(existing, 0, 0) ?? 0) != 0
                     saved_build = lc_text_at(existing, 0, 1)
                 }
                 if completed {
@@ -1470,13 +1470,8 @@ priv fn lc_text_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
     .Some(text.to_owned())
 }
 
-priv fn lc_int_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<i64> {
-    let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
-    val.as_i64()
-}
-
 priv fn lc_u64_at(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
-    let .Some(value) = lc_int_at(rows, ordinal, column) else { return .None }
+    let .Some(value) = host_blood.db.sql_int_at(rows, ordinal, column) else { return .None }
     if value < 0 { return .None }
     .Some(value.to_u64())
 }
