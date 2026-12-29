@@ -1,0 +1,101 @@
+namespace workspace_layer
+
+// Auto-squash wrapper, startup crash-recovery orphan sweeps, and TTL garbage
+// collection for unreachable layer branches and unreferenced frozen bases.
+
+/// Remove unregistered scratch directories under `<store_root>/ov/<session_id>`.
+pub fn recover_session_orphans(
+    store_root: str,
+    session_id: str,
+) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let registered = registered_upper_paths(session_id.clone())?
+    let ov_dir = session_ov_dir(store_root, session_id)
+    cleanup_orphan_layers(ov_dir, registered.view_of())?
+}
+
+/// Sweep unregistered scratch directories across every persisted session.
+/// Returns `"<session_id>/<seq>"` labels for removed directories.
+pub fn recover_all_orphans(
+    store_root: str,
+) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let removed: Vec<str> = []
+    let sessions = all_sessions()?
+    for session in sessions {
+        let names = recover_session_orphans(store_root.clone(), session.id.clone())?
+        for name in names {
+            removed.push("${session.id}/${name}")
+        }
+    }
+    removed
+}
+
+/// Delete unreachable expired `fs_layers` rows and remove their `seq_dir` trees
+/// from disk. Returns the deleted layer IDs.
+pub fn gc_expired_layer_dirs(
+    now_ts: i64,
+    ttl_seconds: i64,
+) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let expired = gc_expired_layers(now_ts, ttl_seconds)?
+    let ids: Vec<str> = []
+    for layer in expired {
+        let seq_dir = std.path.parent(layer.upper_path.clone()) catch {
+            _ => fail .InvalidPath { reason: "invalid upper_path parent for layer ${layer.id}" },
+        }
+        remove_overlay_dir(seq_dir)?
+        ids.push(layer.id.clone())
+    }
+    ids
+}
+
+/// Delete unreferenced `g<N>` directories and their `workspace_bases` rows.
+/// Returns the deleted base IDs (`<repo_id>-g<N>`).
+pub fn gc_all_unreferenced_bases(
+    store_root: str,
+    repo_id: str,
+) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let active = active_base_ids()?
+    let removed_gens = gc_unreferenced_bases(store_root, repo_id.clone(), active.view_of())?
+    let removed_ids: Vec<str> = []
+    for gen in removed_gens {
+        let base_id = "${repo_id}-${gen}"
+        delete_base(base_id.clone())?
+        removed_ids.push(base_id)
+    }
+    removed_ids
+}
+
+/// Execute `run_tracked_rw`, automatically calling `squash_session_head` first
+/// whenever `session_id`'s stack depth has reached `config.max_stack`.
+pub fn run_tracked_rw_auto_squash(
+    store_root: str,
+    config: RunnerConfig,
+    session_id: str,
+    layer_id: str,
+    turn_id: str,
+    tool_call_id: Option<str>,
+    tool_name: str,
+    command: str,
+    created_at: i64,
+) -> Option<Layer> needs { sql.Db, OverlayRunner, std.sys.Fs, std.sys.Process, std.sys.Clock, XattrBridge } fails { Error } {
+    let stack = resolve_stack(session_id.clone())?
+    if stack.len() >= config.max_stack {
+        let _ = squash_session_head(
+            store_root.clone(),
+            config,
+            session_id.clone(),
+            "${layer_id}-sq",
+            turn_id.clone(),
+            created_at,
+        )?
+    }
+    run_tracked_rw(
+        store_root,
+        session_id,
+        layer_id,
+        turn_id,
+        tool_call_id,
+        tool_name,
+        command,
+        created_at,
+    )?
+}

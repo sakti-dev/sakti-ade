@@ -421,3 +421,89 @@ pub fn delete_base(id: str) needs { sql.Db } fails { Error } {
         [sql.text(id.clone())],
     ) catch { err => fail db_err(err) }
 }
+
+/// List every persisted session ordered by creation time.
+pub fn all_sessions() -> Vec<Session> needs { sql.Db } fails { Error } {
+    let rows = sql.query_as<SessionRow>(
+        "SELECT id, base_id, active_head, next_seq, created_at FROM sessions ORDER BY created_at ASC, id ASC",
+        [],
+    ) catch { err => fail db_err(err) }
+    let out: Vec<Session> = []
+    for row in rows {
+        out.push(session_from_row(row.clone()))
+    }
+    out
+}
+
+/// Return every persisted layer across all sessions, newest sequence first.
+pub fn all_layers_desc() -> Vec<Layer> needs { sql.Db } fails { Error } {
+    let rows = sql.query_as<LayerRow>(
+        "SELECT id, session_id, parent_id, turn_id, tool_call_id, tool_name, seq, upper_path, file_count, bytes_used, created_at FROM fs_layers ORDER BY created_at DESC, seq DESC",
+        [],
+    ) catch { err => fail db_err(err) }
+    let out: Vec<Layer> = []
+    for row in rows {
+        out.push(layer_from_row(row.clone()))
+    }
+    out
+}
+
+/// Return all layer IDs reachable from any session's current `active_head`.
+pub fn reachable_layer_ids() -> Set<str> needs { sql.Db } fails { Error } {
+    let reachable: Set<str> = Set.new()
+    let sessions = all_sessions()?
+    for session in sessions {
+        let cursor = session.active_head.clone()
+        loop {
+            match cursor {
+                .None => break,
+                .Some(id) => {
+                    if reachable.contains(id.clone()) {
+                        break
+                    }
+                    let _ = reachable.insert(id.clone())
+                    let layer = get_layer(id)?
+                    cursor = layer.parent_id
+                },
+            }
+        }
+    }
+    reachable
+}
+
+/// Delete unreachable `fs_layers` rows older than `ttl_seconds` (relative to `now_ts`)
+/// and return the deleted rows so callers can remove their upper directories on disk.
+/// Loops until no more expired leaf layers qualify, so dead multi-layer branches clear cleanly.
+pub fn gc_expired_layers(now_ts: i64, ttl_seconds: i64) -> Vec<Layer> needs { sql.Db } fails { Error } {
+    let reachable = reachable_layer_ids()?
+    let removed: Vec<Layer> = []
+    loop {
+        let layers = all_layers_desc()?
+        let deleted_any = false
+        for layer in layers {
+            if reachable.contains(layer.id.clone()) {
+                continue
+            }
+            if layer.created_at + ttl_seconds > now_ts {
+                continue
+            }
+            let child_count = sql.scalar<i64>(
+                "SELECT count(*) FROM fs_layers WHERE parent_id = ?",
+                [sql.text(layer.id.clone())],
+            ) catch { err => fail db_err(err) }
+            if child_count > 0i64 {
+                continue
+            }
+            let _ = sql.exec(
+                "DELETE FROM fs_layers WHERE id = ?",
+                [sql.text(layer.id.clone())],
+            ) catch { err => fail db_err(err) }
+            removed.push(layer.clone())
+            deleted_any = true
+        }
+        if !deleted_any {
+            break
+        }
+    }
+    removed
+}

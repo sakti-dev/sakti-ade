@@ -1,0 +1,161 @@
+namespace workspace_layer
+
+priv fn run_gc_sh(script: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-lc")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn make_gc_scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+    let root = std.path.join(home, ".sk-wl-gc-${label}-${std.perf.now_ns()}")
+    std.sys.Fs.make_dir_all(root.clone())?
+    root
+}
+
+test "gc_expired_layers keeps active, forked, and non-expired layers and prunes dead branches" {
+    provide { std.sys.Clock.Live } {
+        provide { sql.sqlite.Memory } {
+            migrate_schema()?
+            insert_base(WorkspaceBase {
+                id: "r1-g1",
+                repo_path: "/repos/sakti",
+                base_path: "/home/u/.sk/bases/r1/g1",
+                git_commit: "abc",
+                created_at: 10i64,
+            })?
+            let _ = create_session("s1", "r1-g1", 11i64)?
+
+            // l1 (old, active via fork s2) -> l2 (old, dead child) -> l3 (old, dead grandchild)
+            record_layer(Layer {
+                id: "l1",
+                session_id: "s1",
+                parent_id: .None,
+                turn_id: "t1",
+                tool_call_id: .None,
+                tool_name: "bash",
+                seq: 0i64,
+                upper_path: "/home/u/.sk/ov/s1/0/u",
+                file_count: 1i64,
+                bytes_used: 1i64,
+                created_at: 100i64,
+            })?
+            record_layer(Layer {
+                id: "l2",
+                session_id: "s1",
+                parent_id: .Some("l1"),
+                turn_id: "t2",
+                tool_call_id: .None,
+                tool_name: "bash",
+                seq: 1i64,
+                upper_path: "/home/u/.sk/ov/s1/1/u",
+                file_count: 1i64,
+                bytes_used: 1i64,
+                created_at: 110i64,
+            })?
+            record_layer(Layer {
+                id: "l3",
+                session_id: "s1",
+                parent_id: .Some("l2"),
+                turn_id: "t3",
+                tool_call_id: .None,
+                tool_name: "bash",
+                seq: 2i64,
+                upper_path: "/home/u/.sk/ov/s1/2/u",
+                file_count: 1i64,
+                bytes_used: 1i64,
+                created_at: 120i64,
+            })?
+            // Unreachable layer still within TTL (keep for Redo!).
+            record_layer(Layer {
+                id: "l4_recent",
+                session_id: "s1",
+                parent_id: .Some("l1"),
+                turn_id: "t4",
+                tool_call_id: .None,
+                tool_name: "bash",
+                seq: 3i64,
+                upper_path: "/home/u/.sk/ov/s1/3/u",
+                file_count: 1i64,
+                bytes_used: 1i64,
+                created_at: 990i64,
+            })?
+            // Fork s2 points at old l1; s1 rewinds to l1 too (or None).
+            let _ = fork_session("s2", "s1", .Some("l1"), 13i64)?
+            rewind_to("s1", .None)?
+
+            let expired = gc_expired_layers(1000i64, 50i64)?
+            assert expired.len() == 2u64
+            let ids: Vec<str> = []
+            for layer in expired {
+                ids.push(layer.id.clone())
+            }
+            assert ids.contains("l2")
+            assert ids.contains("l3")
+            assert !ids.contains("l1")
+            assert !ids.contains("l4_recent")
+        }
+    }
+}
+
+test "auto-squash keeps stack bounded across 7 turns and orphan recovery cleans crash dirs" {
+    provide { std.sys.Host } {
+        let scratch = make_gc_scratch("auto")?
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        run_gc_sh("cd '${repo}' && echo base > count.txt && echo drop > drop.txt")?
+
+        let cfg = RunnerConfig { max_stack: 4u64, unshare_net: true }
+        provide { sql.sqlite.Memory, BwrapRunner(cfg), XattrBridge } {
+            migrate_schema()?
+            let _ = create_base(store.clone(), "r1", 1u64, repo, "HEAD", 1i64)?
+            let _ = create_session("s1", "r1-g1", 2i64)?
+
+            // 7 mutating turns exceed max_stack=4 without failing; auto-squash keeps depth bounded.
+            for i in 1..=7 {
+                let cmd = if i == 1 {
+                    "echo ${i} > count.txt && rm drop.txt"
+                } else {
+                    "echo ${i} > count.txt && echo step${i} > f${i}.txt"
+                }
+                let created = run_tracked_rw_auto_squash(
+                    store.clone(),
+                    cfg,
+                    "s1",
+                    "l${i}",
+                    "t${i}",
+                    .Some("c${i}"),
+                    "bash",
+                    cmd,
+                    10i64 + i.to_i64(),
+                )?
+                assert created is .Some(_)
+                assert resolve_stack("s1")?.len() <= cfg.max_stack
+            }
+
+            let out = OverlayRunner.exec_ro(
+                resolve_stack("s1")?.view_of(),
+                "test ! -e drop.txt && echo \"c=$(cat count.txt) f7=$(cat f7.txt) f2=$(cat f2.txt)\"",
+            )?
+            assert out.stdout.trim() == "c=7 f7=step7 f2=step2"
+
+            // Plant an unregistered crash scratch dir and verify orphan recovery removes only it.
+            let crash_u = layer_paths(store.clone(), "s1", 999i64).upper_dir
+            std.sys.Fs.make_dir_all(crash_u.clone())?
+            let removed = recover_all_orphans(store.clone())?
+            assert removed == ["s1/999"]
+            assert !(std.sys.Fs.exists(crash_u)?)
+
+            // Old pre-squash layers become eligible for TTL GC while active head stays intact.
+            let pruned_ids = gc_expired_layer_dirs(1000i64, 100i64)?
+            assert !pruned_ids.is_empty()
+
+            let still_ok = OverlayRunner.exec_ro(resolve_stack("s1")?.view_of(), "cat count.txt")?
+            assert still_ok.stdout.trim() == "7"
+        }
+    }
+}
