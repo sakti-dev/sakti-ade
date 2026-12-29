@@ -821,6 +821,78 @@ priv layer SpecifyCancellation: host_blood.toolkits.codemode.Cancellation needs 
     }
 }
 
+/// Keep the Specify Leader turn loop's Store error mapping, private-turn trace
+/// suppression, and raw audit stream on the shared agent runtime observer.
+priv layer SpecifyLeaderObserver(
+    path: str,
+    mission_id: str,
+    turn_id: str,
+    tracing: bool,
+): host_blood.agents.runtime.AgentObserver needs {
+    Store, std.sys.Fs, std.sys.Clock,
+} {
+    fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint != host_blood.agents.runtime.CHECKPOINT_LOOP_TOP { return .Continue }
+        let current = Store.turn(mission_id.clone(), turn_id.clone())
+            ?? return .StopFailed { code: "store_unavailable".clone() }
+        if current.state != .Running { return .StopCancelled }
+        .Continue
+    }
+
+    fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
+        let now_ms = host_blood.projects.onboarding.now_ms()
+        match try Store.append(mission_id.clone(), turn_id.clone(), text.clone(), now_ms) {
+            .Ok(_) => (),
+            .Err(.StaleAttempt) => return .StopCancelled,
+            .Err(.InvalidRequest) => return .StopFailed { code: "harness_failed".clone() },
+            .Err(_) => return .StopFailed { code: "store_unavailable".clone() },
+        }
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), turn_id.clone(), "text_delta", "agent_message_chunk",
+                "{\"text\":${std.json.encode(text.clone())}}",
+            )
+        }
+        .Continue
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str,
+        frame: str,
+        reply_frame: str,
+        _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), turn_id.clone(), "provider_call", "session/request", frame.clone(),
+            )
+            if !reply_frame.is_empty() {
+                host_blood.conversations.record_raw_reply(
+                    path.clone(), turn_id.clone(), .None, "session/response", reply_frame.clone(),
+                )
+            }
+        }
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str,
+        _final_text: str,
+        _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            host_blood.conversations.close_raw_trace(
+                path.clone(), turn_id.clone(), true, "Provider turn completed",
+            )
+        }
+        .Continue
+    }
+}
+
 priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str, tools: Vec<str>) -> Terminal needs {
     Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock, std.sys.Fs
 } {
@@ -839,84 +911,64 @@ priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, con
         request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
         text, history: [], tool_binding: if context.is_some() || tools.is_empty() { .None } else { .Some(binding.clone()) },
     }
-    let run_id = host_blood.agents.Adapter.start(request) ?? return .Failed { code: "harness_failed" }
-    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let run_id = host_blood.agents.Adapter.start(request.clone()) ?? return .Failed { code: "harness_failed" }
+    defer { host_blood.agents.Adapter.close(run_id.clone()) ?? () }
     let tracing = context.is_none() && host_blood.conversations.open_raw_trace(
-        path, turn.turn_id, job.selection.configuration.agent_id,
+        path, turn.turn_id.clone(), job.selection.configuration.agent_id.clone(),
     )
     defer {
         if tracing {
-            host_blood.conversations.close_raw_trace(path, turn.turn_id, false, "Provider turn interrupted")
+            host_blood.conversations.close_raw_trace(path, turn.turn_id.clone(), false, "Provider turn interrupted")
         }
     }
     // Recovery context can contain private notices. Keep those turns out of
     // the public context journal, just as the Rust Host does.
     if context.is_none() {
         host_blood.conversations.record_started_acp_input(
-            path, "leader", host_blood.conversations.prepare_acp_input(request),
+            path, "leader", host_blood.conversations.prepare_acp_input(request.clone()),
         )
     }
     if tracing {
         host_blood.conversations.record_raw_prompt(
-            path, turn.turn_id, "session/prompt",
-            host_blood.harnesses.providers.vibe.prompt_blocks(request),
+            path, turn.turn_id.clone(), "session/prompt",
+            host_blood.harnesses.providers.vibe.prompt_blocks(request.clone()),
         )
     }
-    let ledger = host_blood.agents.empty_ledger()
-    let start = std.sys.Clock.now()
-    loop {
-        let current = Store.turn(job.mission_id, job.turn_id) ?? return .Failed { code: "store_unavailable" }
-        if current.state != .Running { return .Cancelled }
-        if std.sys.Clock.now() - start >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
-        let update = host_blood.agents.Adapter.next(run_id, 100) ?? return .Failed { code: "harness_failed" }
-        let now_ms = host_blood.projects.onboarding.now_ms()
-        match update {
-            .Pending => (),
-            .Completed => {
-                if tracing {
-                    host_blood.conversations.close_raw_trace(path, turn.turn_id, true, "Provider turn completed")
-                }
-                return .Completed
-            },
-            .TextDelta(delta) => {
-                match try Store.append(job.mission_id, job.turn_id, delta, now_ms) {
-                    .Ok(_) => (),
-                    .Err(.StaleAttempt) => return .Cancelled,
-                    .Err(.InvalidRequest) => return .Failed { code: "harness_failed" },
-                    .Err(_) => return .Failed { code: "store_unavailable" },
-                }
-                if tracing {
-                    host_blood.conversations.record_raw_update(
-                        path, turn.turn_id, "text_delta", "agent_message_chunk",
-                        "{\"text\":${std.json.encode(delta)}}",
-                    )
-                }
-            },
-            .CodeMode(_) => return .Failed { code: "harness_failed" },
-            .ProviderCall { session_id, frame } => {
-                let elapsed = std.sys.Clock.now() - start
-                if elapsed >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
-                let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
-                grant.timeout_ms = remaining_ms
-                if tracing {
-                    host_blood.conversations.record_raw_update(path, turn.turn_id, "provider_call", "session/request", frame)
-                }
-                let transport = host_blood.agents.TurnTransport {
-                    session_id, binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
-                    list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
-                }
-                let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
-                ledger = result.ledger
-                if !result.frame.is_empty() {
-                    host_blood.agents.AcpReply.reply(run_id, result.frame) ?? return .Failed { code: "harness_failed" }
-                    if tracing {
-                        host_blood.conversations.record_raw_reply(
-                            path, turn.turn_id, .None, "session/response", result.frame,
-                        )
-                    }
-                }
-            },
-        }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: host_blood.agents.runtime.AgentRole.Specify,
+        request: request.clone(),
+        grant: .Some(grant.clone()),
+        binding: binding.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(30_000u64),
+            reset_ledger_deadline_per_call: false,
+            max_frames: .None,
+            reply_limit: .None,
+            codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "harness_failed".clone() },
+            tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
+            poll_wait_ms: 100u64,
+        },
+        existing_run_id: .Some(run_id.clone()),
+        close_on_exit: false,
+    }
+    let outcome = provide {
+        SpecifyLeaderObserver(path.clone(), job.mission_id.clone(), job.turn_id.clone(), tracing),
+    } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { .. } => .Completed,
+        .Cancelled { .. } => .Cancelled,
+        .Stale { .. } => .Cancelled,
+        .TimedOut { .. } => .Failed { code: "harness_timeout".clone() },
+        .Unavailable { .. } => .Failed { code: "harness_failed".clone() },
+        .Failed { code, .. } => {
+            if code == "store_unavailable" {
+                .Failed { code: "store_unavailable".clone() }
+            } else {
+                .Failed { code: "harness_failed".clone() }
+            }
+        },
     }
 }
 

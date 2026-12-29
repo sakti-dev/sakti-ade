@@ -129,6 +129,75 @@ priv fn assessment_stored_submission(
     .Some(row.submission.clone())
 }
 
+/// Assessment ACP observer: the three named checkpoints check cancellation
+/// before owner/staleness so `.StopCancelled` and `.StopStale` stay distinct,
+/// while raw audit capture and partial persistence match the inline loop.
+priv layer AssessmentAcpObserver(
+    path: str,
+    binding: AssessmentBinding,
+    scope: RunScope,
+    raw_completed: view std.sync.Shared<std.sync.Mutex<bool>>,
+): host_blood.agents.runtime.AgentObserver needs {
+    sql.Db,
+    AssessmentSubmissionOwner,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn check_continue(
+        _request_id: str, checkpoint: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        let is_loop_top = checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP
+        let is_tool_call = checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_TOOL_CALL
+        let is_completed = checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_COMPLETED
+        if !(is_loop_top || is_tool_call || is_completed) { return .Continue }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+            return .StopCancelled
+        }
+        if !assessment_binding_current(path.clone(), binding.clone()) {
+            return .StopStale
+        }
+        .Continue
+    }
+
+    fn on_text_delta(
+        _request_id: str, text: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        host_blood.conversations.record_raw_update(
+            path.clone(), binding.attempt_id.clone(), "text_delta",
+            "agent_message_chunk", "{\"text\":${std.json.encode(text.clone())}}",
+        )
+        if !assessment_append_partial(path.clone(), binding.clone(), text) {
+            return .StopFailed { code: "append_partial_failed".clone() }
+        }
+        .Continue
+    }
+
+    fn on_codemode(
+        _request_id: str, _code: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str, _frame: str, _reply_frame: str, _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str, _final_text: str, _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        std.sync.Shared.with_mutex(raw_completed) { mut state =>
+            state = true
+        }
+        host_blood.conversations.close_raw_trace(
+            path.clone(), binding.attempt_id.clone(), true, "Provider turn completed",
+        )
+        .Continue
+    }
+}
+
 /// Claim the reserved attempt, then drive one Vibe ACP provider turn under the
 /// assessment-only grant. The bound submission tool is reached only through
 /// the normal `_sakti/tools/*` request/reply path. The provider process is
@@ -170,7 +239,6 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
     if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
 
     let budget_ms = std.num.min(request.timeout_ms, MAX_ASSESSMENT_TURN_MS)
-    let budget_ns = budget_ms * 1_000_000u64
     let provider_request = host_blood.agents.RunRequest {
         request_id: binding.attempt_id.clone(),
         effective_selection: selection,
@@ -197,82 +265,56 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
             host_blood.harnesses.providers.vibe.prompt_blocks(provider_request.clone()),
         )
     }
-    let raw_completed = false
+    let raw_completed = std.sync.Shared.new_mutex(false)
     defer {
-        if !raw_completed {
+        let done = std.sync.Shared.with_mutex(raw_completed) { state => state }
+        if !done {
             host_blood.conversations.close_raw_trace(
                 request.path.clone(), binding.attempt_id.clone(), false, "Provider turn interrupted",
             )
         }
+        std.sync.Shared.release_mutex(move raw_completed)
     }
-    let ledger = host_blood.agents.empty_ledger()
-    let start = std.sys.Clock.now()
-    loop {
-        if Cancellation.requested(scope.clone()) { return .Cancelled }
-        if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
-        let elapsed = std.sys.Clock.now() - start
-        if elapsed >= budget_ns { return .Finished(.Failed) }
-        let update = host_blood.agents.Adapter.next(run_id, ASSESSMENT_READ_WAIT_MS) catch {
-            error => {
-                let _ = error
-                return .Finished(.Failed)
-            },
-        }
-        match update {
-            .Pending => (),
-            .TextDelta(chunk) => {
-                host_blood.conversations.record_raw_update(
-                    request.path.clone(), binding.attempt_id.clone(), "text_delta",
-                    "agent_message_chunk", "{\"text\":${std.json.encode(chunk.clone())}}",
-                )
-                if !assessment_append_partial(request.path.clone(), binding.clone(), chunk) {
-                    return .Finished(.Failed)
-                }
-            },
-            // A bound assessment turn accepts only the negotiated request/reply
-            // transport; the legacy notification cannot carry authority here.
-            .CodeMode(_) => return .Finished(.Failed),
-            .Completed => {
-                if Cancellation.requested(scope.clone()) { return .Cancelled }
-                if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
-                raw_completed = true
-                host_blood.conversations.close_raw_trace(
-                    request.path.clone(), binding.attempt_id.clone(), true, "Provider turn completed",
-                )
-                match assessment_stored_submission(request.path.clone(), binding.clone()) {
-                    .Some(result_json) => return .Finished(.Completed { result_json: result_json }),
-                    .None => return .Finished(.Failed),
-                }
-            },
-            .ProviderCall { session_id, frame } => {
-                if Cancellation.requested(scope.clone()) { return .Cancelled }
-                if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
-                let elapsed = std.sys.Clock.now() - start
-                if elapsed >= budget_ns { return .Finished(.Failed) }
-                let remaining_ms = (budget_ns - elapsed) / 1_000_000u64
-                let grant = assessment_turn_grant(binding.clone(), remaining_ms)
-                let transport = host_blood.agents.TurnTransport {
-                    session_id: session_id,
-                    binding: request.binding_token.clone(),
-                    version: host_blood.agents.TRANSPORT_VERSION,
-                    list_method: host_blood.agents.LIST_METHOD,
-                    call_method: host_blood.agents.CALL_METHOD,
-                }
-                let answered = host_blood.agents.answer(
-                    transport,
-                    grant,
-                    move ledger,
-                    frame,
-                    std.sys.Clock.now() / 1_000_000u64,
-                )
-                ledger = answered.ledger
-                if !answered.frame.is_empty() {
-                    host_blood.agents.AcpReply.reply(run_id, answered.frame) catch {
-                        _ => return .Finished(.Failed),
-                    }
-                }
-            },
-        }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: .Assessment,
+        request: provider_request.clone(),
+        grant: .Some(assessment_turn_grant(binding.clone(), budget_ms)),
+        binding: request.binding_token.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: .TotalMs(budget_ms),
+            reset_ledger_deadline_per_call: false,
+            max_frames: .None,
+            reply_limit: .None,
+            codemode_policy: .Fail { code: "unexpected_codemode".clone() },
+            tool_call_policy: .Allow,
+            poll_wait_ms: ASSESSMENT_READ_WAIT_MS,
+        },
+        existing_run_id: .Some(run_id.clone()),
+        close_on_exit: false,
+        record_trace: false,
+    }
+    let outcome = provide {
+        AssessmentAcpObserver(
+            request.path.clone(),
+            binding.clone(),
+            scope.clone(),
+            raw_completed,
+        ),
+    } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { .. } => {
+            match assessment_stored_submission(request.path.clone(), binding.clone()) {
+                .Some(result_json) => return .Finished(.Completed { result_json: result_json }),
+                .None => return .Finished(.Failed),
+            }
+        },
+        .Cancelled { .. } => .Cancelled,
+        .Stale { .. } => .Stale,
+        .Unavailable { .. } => .Finished(.Failed),
+        .TimedOut { .. } => .Finished(.Failed),
+        .Failed { .. } => .Finished(.Failed),
     }
 }
 

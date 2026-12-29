@@ -828,46 +828,183 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
     }
 }
 
-priv fn onboarding_call_reply(
-    path: str, root: str, helper: str, transport: host_blood.agents.TurnTransport,
-    grant: host_blood.toolkits.codemode.TurnGrant, move ledger: host_blood.agents.Ledger, frame: str,
-    program: str, cwd: str,
-) -> host_blood.agents.Answered needs {
+priv fn onboarding_code_mode_catalog(
+    path: str, root: str, helper: str, program: str, cwd: str,
+    grant: host_blood.toolkits.codemode.TurnGrant,
+) -> host_blood.toolkits.codemode.Catalog needs {
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     provide {
-        host_blood.projects.onboarding.MissionStore.Sqlite(path),
-        host_blood.projects.SqliteStore(path),
+        host_blood.projects.onboarding.MissionStore.Sqlite(path.clone()),
+        host_blood.projects.SqliteStore(path.clone()),
         host_blood.projects.onboarding.DraftRoot.Configured(root.clone()), host_blood.projects.onboarding.Worktree.Host,
         host_blood.projects.onboarding.OnboardingWorkspaceAccess,
         host_blood.projects.onboarding.OnboardingGitAccess,
         host_blood.projects.onboarding.OnboardingCodeDbAccess,
         host_blood.toolkits.workspace.GitEvidence.Host,
-        host_blood.toolkits.codemode.CodeDbBackend.Pinned(root),
+        host_blood.toolkits.codemode.CodeDbBackend.Pinned(root.clone()),
         host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host,
         host_blood.toolkits.workspace.ProjectNames.Host,
-        host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
+        host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path.clone()),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.skills.Registry.Sqlite(path),
+        host_blood.skills.Registry.Sqlite(path.clone()),
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
-        host_blood.skills.SkillInstall.Sqlite(path),
+        host_blood.skills.SkillInstall.Sqlite(path.clone()),
         host_blood.projects.onboarding.ActiveTurn,
     } {
         provide {
-            OnboardingSubagentTools(path, root, helper, program, cwd, host_blood.toolkits.codemode.deadline_in(grant.timeout_ms)),
-            OnboardingRuntime(helper, path), host_blood.agents.Granted,
+            OnboardingSubagentTools(
+                path.clone(), root.clone(), helper.clone(), program.clone(), cwd.clone(),
+                host_blood.toolkits.codemode.deadline_in(grant.timeout_ms),
+            ),
+            OnboardingRuntime(helper.clone(), path.clone()), host_blood.agents.Granted,
         } {
-            host_blood.agents.answer(transport, grant, move ledger, frame, host_blood.plan.now_ms())
+            host_blood.toolkits.codemode.ProviderCodeMode.catalog(grant)
         }
+    }
+}
+
+priv fn onboarding_code_mode_run(
+    path: str, root: str, helper: str, program: str, cwd: str,
+    grant: host_blood.toolkits.codemode.TurnGrant,
+    call: host_blood.toolkits.codemode.ProviderScriptCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    provide {
+        host_blood.projects.onboarding.MissionStore.Sqlite(path.clone()),
+        host_blood.projects.SqliteStore(path.clone()),
+        host_blood.projects.onboarding.DraftRoot.Configured(root.clone()), host_blood.projects.onboarding.Worktree.Host,
+        host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+        host_blood.projects.onboarding.OnboardingGitAccess,
+        host_blood.projects.onboarding.OnboardingCodeDbAccess,
+        host_blood.toolkits.workspace.GitEvidence.Host,
+        host_blood.toolkits.codemode.CodeDbBackend.Pinned(root.clone()),
+        host_blood.toolkits.workspace.Files.Host,
+        host_blood.toolkits.workspace.Scan.Host,
+        host_blood.toolkits.workspace.ProjectNames.Host,
+        host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path.clone()),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.skills.Registry.Sqlite(path.clone()),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(path.clone()),
+        host_blood.projects.onboarding.ActiveTurn,
+    } {
+        provide {
+            OnboardingSubagentTools(
+                path.clone(), root.clone(), helper.clone(), program.clone(), cwd.clone(),
+                host_blood.toolkits.codemode.deadline_in(grant.timeout_ms),
+            ),
+            OnboardingRuntime(helper.clone(), path.clone()), host_blood.agents.Granted,
+        } {
+            host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
+        }
+    }
+}
+
+/// Re-enter the per-call Onboarding service stack for every ProviderCodeMode
+/// call made by `run_agent` (the shared runner invokes `ProviderCodeMode`
+/// from `agents.answer` instead of a local per-frame loop).
+priv layer OnboardingProviderCodeMode(
+    path: str, root: str, helper: str, program: str, cwd: str,
+): host_blood.toolkits.codemode.ProviderCodeMode needs {
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+        onboarding_code_mode_catalog(
+            path.clone(), root.clone(), helper.clone(), program.clone(), cwd.clone(), grant,
+        )
+    }
+
+    fn run(
+        grant: host_blood.toolkits.codemode.TurnGrant,
+        call: host_blood.toolkits.codemode.ProviderScriptCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        onboarding_code_mode_run(
+            path.clone(), root.clone(), helper.clone(), program.clone(), cwd.clone(), grant, call,
+        )
     }
 }
 
 priv fn onboarding_db() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("SAKTI_BLOOD_DATA_DIR").is_none() && std.sys.Env.var("SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT").is_none() { return .None }
     std.sys.Env.var("SAKTI_BLOOD_PLAN_DB")
+}
+
+priv struct OnboardingDrive {
+    pub run: host_blood.projects.onboarding.Run
+}
+
+priv layer OnboardingObserver(
+    path: str,
+    attempt: str,
+    tracing: bool,
+    scope: host_blood.toolkits.codemode.RunScope,
+    bound: bool,
+    run_cell: view std.sync.Shared<std.sync.Mutex<OnboardingDrive>>,
+): host_blood.agents.runtime.AgentObserver needs {
+    host_blood.projects.onboarding.Store,
+    host_blood.agents.Catalog,
+    host_blood.agents.Adapter,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if bound && checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_TOOL_CALL
+            && !host_blood.projects.onboarding.turn_is_active(scope.clone()) {
+            return .StopStale
+        }
+        .Continue
+    }
+
+    fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
+        let step = std.sync.Shared.with_mutex(run_cell) { mut state =>
+            host_blood.projects.onboarding.apply_update(
+                mut state.run,
+                host_blood.agents.RunUpdate.TextDelta(text.clone()),
+                bound,
+            )
+        }
+        match step {
+            .Unavailable => .StopUnavailable,
+            .Finished(_) => .StopCompleted,
+            _ => .Continue,
+        }
+    }
+
+    fn on_codemode(_request_id: str, code: str) -> host_blood.agents.runtime.ObserverAction {
+        if !execute_onboarding_script(path.clone(), scope.clone(), code) {
+            return .StopFailed { code: "codemode_failed".clone() }
+        }
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str, frame: str, reply_frame: str, _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), attempt.clone(), "provider_call", "session/request", frame,
+            )
+            if !reply_frame.is_empty() {
+                host_blood.conversations.record_raw_reply(
+                    path.clone(), attempt.clone(), .None, "session/response", reply_frame,
+                )
+            }
+        }
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str, _final_text: str, _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
 }
 
 priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
@@ -894,7 +1031,7 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
             } else {
                 .Some(std.Uuid.text(std.Uuid.v4() ?? return -1))
             }
-            let started = host_blood.projects.onboarding.begin_bound(mission, attempt, binding.clone()) ?? return -1
+            let started = host_blood.projects.onboarding.begin_bound(mission, attempt.clone(), binding.clone()) ?? return -1
             let .Running(run) = started else { return 1 }
             host_blood.conversations.record_started_acp_input(path, "onboarding", run.prepared_input)
             let runtime_id = match run.prepared_input.selection.agent_id {
@@ -913,69 +1050,103 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
                 host_blood.conversations.record_raw_prompt(path, attempt.clone(), "onboarding", "{\"mission\":${std.json.encode(mission.clone())}}")
             }
             let scope = host_blood.toolkits.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
-            let tools = onboarding_tools()
-            let ledger = host_blood.agents.empty_ledger()
-            let start = std.sys.Clock.now()
-            loop {
-                if std.sys.Clock.now() - start >= 30000000000u64 {
-                    let result = host_blood.projects.onboarding.abort(run)
+            let has_binding = binding.is_some()
+            let selection = host_blood.agents.Selection {
+                configuration: run.prepared_input.selection.clone(),
+            }
+            let adapter_run_id = run.adapter_run_id.clone()
+            let grant: Option<host_blood.toolkits.codemode.TurnGrant> = if has_binding {
+                .Some(host_blood.toolkits.codemode.TurnGrant {
+                    scope: scope.clone(), tools: onboarding_tools(),
+                    timeout_ms: 30_000u64, shell_allowed: true,
+                })
+            } else { .None }
+            let spec = host_blood.agents.runtime.AgentSpec {
+                role: host_blood.agents.runtime.AgentRole.Onboarding,
+                request: host_blood.agents.RunRequest {
+                    request_id: attempt.clone(),
+                    effective_selection: selection,
+                    text: "",
+                    history: [],
+                    tool_binding: binding.clone(),
+                },
+                grant: grant,
+                binding: binding.clone() ?? "",
+                policy: host_blood.agents.runtime.LoopPolicy {
+                    timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(30_000u64),
+                    codemode_policy: host_blood.agents.runtime.CodeModePolicy.DispatchObserver,
+                    tool_call_policy: if has_binding {
+                        host_blood.agents.runtime.ToolCallPolicy.Allow
+                    } else {
+                        host_blood.agents.runtime.ToolCallPolicy.Fail { code: "harness_failed".clone() }
+                    },
+                    poll_wait_ms: 100u64,
+                },
+                existing_run_id: .Some(adapter_run_id),
+                close_on_exit: false,
+                record_trace: false,
+            }
+            let run_cell = std.sync.Shared.new_mutex(OnboardingDrive { run: run })
+            defer std.sync.Shared.release_mutex(move run_cell)
+            let outcome = provide {
+                OnboardingObserver(path.clone(), attempt.clone(), tracing, scope, has_binding, run_cell),
+            } {
+                provide {
+                    OnboardingProviderCodeMode(
+                        path.clone(), root.clone(), helper.clone(), program.clone(), cwd.clone(),
+                    ),
+                } {
+                    host_blood.agents.runtime.run_agent(spec)
+                }
+            }
+            match outcome {
+                .Completed { .. } => {
+                    let step = std.sync.Shared.with_mutex(run_cell) { state =>
+                        host_blood.projects.onboarding.finish_step(
+                            state.run, host_blood.projects.onboarding.Ending.Completed, .None,
+                        )
+                    }
+                    if step is .Unavailable { return -1 }
+                    if tracing {
+                        raw_completed = true
+                        host_blood.conversations.close_raw_trace(path, attempt.clone(), true, "Provider turn completed")
+                    }
+                    return 1
+                },
+                .Failed { code, .. } => {
+                    let step = std.sync.Shared.with_mutex(run_cell) { state =>
+                        host_blood.projects.onboarding.finish_step(
+                            state.run, host_blood.projects.onboarding.Ending.Failed, .Some(code.clone()),
+                        )
+                    }
+                    if step is .Unavailable { return -1 }
+                    if tracing && code != "codemode_failed" {
+                        raw_completed = true
+                        host_blood.conversations.close_raw_trace(path, attempt.clone(), true, "Provider turn completed")
+                    }
+                    return 1
+                },
+                .Unavailable { .. } => return -1,
+                .Stale { .. } => {
+                    std.sync.Shared.with_mutex(run_cell) { state =>
+                        let _ = host_blood.agents.Adapter.close(state.run.adapter_run_id) ?? ()
+                    }
+                    return 1
+                },
+                .Cancelled { .. } => {
+                    let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                        host_blood.projects.onboarding.abort(state.run)
+                    }
                     if result is .Unavailable { return -1 }
                     return 1
-                }
-                match host_blood.projects.onboarding.pump_bound(mut run, 100, binding.is_some()) {
-                    .Unavailable => return -1,
-                    .Finished(_) => {
-                        if tracing {
-                            raw_completed = true
-                            host_blood.conversations.close_raw_trace(path, attempt.clone(), true, "Provider turn completed")
-                        }
-                        return 1
-                    },
-                    .ProviderCall { session_id, frame } => {
-                        let .Some(token) = binding.clone() else { return -1 }
-                        if tracing {
-                            host_blood.conversations.record_raw_update(path, attempt.clone(), "provider_call", "session/request", frame.clone())
-                        }
-                        if !host_blood.projects.onboarding.turn_is_active(scope) {
-                            let _ = try host_blood.agents.Adapter.close(run.adapter_run_id)
-                            return 1
-                        }
-                        let elapsed = std.sys.Clock.now() - start
-                        if elapsed >= 30000000000u64 {
-                            let result = host_blood.projects.onboarding.abort(run)
-                            if result is .Unavailable { return -1 }
-                            return 1
-                        }
-                        let transport = host_blood.agents.TurnTransport {
-                            session_id, binding: token, version: host_blood.agents.TRANSPORT_VERSION,
-                            list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
-                        }
-                        let grant = host_blood.toolkits.codemode.TurnGrant {
-                            scope: scope.clone(), tools: tools.clone(),
-                            timeout_ms: (30000000000u64 - elapsed) / 1000000u64, shell_allowed: true,
-                        }
-                        let answered = onboarding_call_reply(path, root, helper, transport, grant, move ledger, frame, program, cwd)
-                        ledger = answered.ledger
-                        if !answered.frame.is_empty() {
-                            if tracing {
-                                host_blood.conversations.record_raw_reply(path, attempt.clone(), .None, "session/response", answered.frame.clone())
-                            }
-                            if (try host_blood.agents.AcpReply.reply(run.adapter_run_id, answered.frame)).is_err() {
-                                let result = host_blood.projects.onboarding.finish_step(run, .Failed, .Some("harness_failed"))
-                                if result is .Unavailable { return -1 }
-                                return 1
-                            }
-                        }
-                    },
-                    .CodeMode(code) => {
-                        if !execute_onboarding_script(path, scope, code) {
-                            let result = host_blood.projects.onboarding.finish_step(run, .Failed, .Some("codemode_failed"))
-                            if result is .Unavailable { return -1 }
-                            return 1
-                        }
-                    },
-                    _ => (),
-                }
+                },
+                .TimedOut { .. } => {
+                    let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                        host_blood.projects.onboarding.abort(state.run)
+                    }
+                    if result is .Unavailable { return -1 }
+                    return 1
+                },
             }
         }
     }

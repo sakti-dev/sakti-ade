@@ -270,16 +270,26 @@ pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents
 pub fn pump_bound(mut run: Run, wait_ms: u64, bound: bool) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
     let update = try host_blood.agents.Adapter.next(run.adapter_run_id, wait_ms)
     match update {
-        .Ok(.Pending) => .Pending,
-        .Ok(.TextDelta(delta)) => save_delta(mut run, delta),
-        .Ok(.CodeMode(code)) => .CodeMode(code),
-        .Ok(.ProviderCall { session_id, frame }) => if bound {
-            .ProviderCall { session_id, frame }
+        .Ok(update) => apply_update(mut run, update, bound),
+        .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
+    }
+}
+
+/// Apply one adapter update without reading the adapter.
+///
+/// Extracted from [[pump_bound]] so the shared agent runtime can drive the
+/// same commit, recovery, and terminal semantics when it owns `Adapter.next`.
+pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate, bound: bool) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    match update {
+        .Pending => .Pending,
+        .TextDelta(delta) => save_delta(mut run, delta),
+        .CodeMode(code) => .CodeMode(code.clone()),
+        .ProviderCall { session_id, frame } => if bound {
+            .ProviderCall { session_id: session_id.clone(), frame: frame.clone() }
         } else {
             finish_step(run, .Failed, .Some("harness_failed"))
         },
-        .Ok(.Completed) => finish_step(run, .Completed, .None),
-        .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
+        .Completed => finish_step(run, .Completed, .None),
     }
 }
 

@@ -150,6 +150,64 @@ priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.
     }
 }
 
+priv struct PlanPumpDrive {
+    pub run: host_blood.plan.Run
+}
+
+priv layer PlanPumpObserver(
+    request_id: str,
+    run_cell: view std.sync.Shared<std.sync.Mutex<PlanPumpDrive>>,
+): host_blood.agents.runtime.AgentObserver needs {
+    host_blood.plan.Store,
+    host_blood.agents.Adapter,
+    std.sys.Clock,
+} {
+    fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP
+            && !(host_blood.plan.run_is_active(request_id.clone()) ?? true) {
+            return .StopCancelled
+        }
+        .Continue
+    }
+
+    fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
+        let step = std.sync.Shared.with_mutex(run_cell) { mut state =>
+            host_blood.plan.apply_update(
+                mut state.run,
+                host_blood.agents.RunUpdate.TextDelta(text.clone()),
+            )
+        }
+        match step {
+            .Unavailable => .StopUnavailable,
+            .Finished(_) => .StopCompleted,
+            _ => .Continue,
+        }
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str, _frame: str, _reply_frame: str, _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str, _final_text: str, _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+}
+
+priv fn plan_run_failure(code: str) -> host_blood.plan.TurnFailure {
+    if code == "harness_unavailable" { return .HarnessUnavailable }
+    if code == "harness_auth_required" { return .HarnessAuthRequired }
+    if code == "harness_timeout" { return .HarnessTimeout }
+    .HarnessFailed
+}
+
 priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
     host_blood.plan.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
@@ -157,8 +215,12 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
     provide { host_blood.harnesses.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd) } {
-        let started = host_blood.plan.begin_with_context(request_id, context, .None) ?? return -1
+        let started = host_blood.plan.begin_with_context(request_id, context.clone(), .None) ?? return -1
         let .Running(run) = started else { return 1 }
+        let prepared_selection: Option<host_blood.agents.Configuration> = match run.prepared_input.clone() {
+            .Some(input) => .Some(input.selection.clone()),
+            .None => .None,
+        }
         if run.prepared_input is .Some(input) {
             host_blood.conversations.record_started_acp_input(path, "captain", input)
         }
@@ -180,28 +242,78 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
         if tracing {
             host_blood.conversations.record_raw_prompt(path, request_id.clone(), "captain_plan", "{\"text\":${std.json.encode(context.clone())}}")
         }
-        let start = std.sys.Clock.now()
-        loop {
-            if !(host_blood.plan.run_is_active(request_id) ?? true) {
-                let _ = host_blood.plan.abort(run)
+        let selection = host_blood.agents.Selection {
+            configuration: prepared_selection ?? host_blood.agents.Configuration { agent_id: "vibe" },
+        }
+        let adapter_run_id = run.adapter_run_id.clone()
+        let spec = host_blood.agents.runtime.AgentSpec {
+            role: host_blood.agents.runtime.AgentRole.Plan,
+            request: host_blood.agents.RunRequest {
+                request_id: request_id.clone(),
+                effective_selection: selection,
+                text: context.clone(),
+                history: [],
+                tool_binding: .None,
+            },
+            policy: host_blood.agents.runtime.LoopPolicy {
+                timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(30_000u64),
+                codemode_policy: host_blood.agents.runtime.CodeModePolicy.Ignore,
+                tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
+                poll_wait_ms: 100u64,
+            },
+            existing_run_id: .Some(adapter_run_id),
+            close_on_exit: false,
+            record_trace: false,
+        }
+        let run_cell = std.sync.Shared.new_mutex(PlanPumpDrive { run: run })
+        defer std.sync.Shared.release_mutex(move run_cell)
+        let outcome = provide { PlanPumpObserver(request_id.clone(), run_cell) } {
+            host_blood.agents.runtime.run_agent_tool_free(spec)
+        }
+        match outcome {
+            .Completed { .. } => {
+                let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                    host_blood.plan.finish_run(state.run, .Completed)
+                }
+                if result is .Unavailable { return -1 }
+                if tracing {
+                    raw_completed = true
+                    host_blood.conversations.close_raw_trace(path, request_id.clone(), true, "Provider turn completed")
+                }
                 return 1
-            }
-            if std.sys.Clock.now() - start >= 30000000000u64 {
-                let result = host_blood.plan.abort(run)
+            },
+            .Failed { code, .. } => {
+                let terminal_code = plan_run_failure(code)
+                let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                    host_blood.plan.finish_run(state.run, .Failed { code: terminal_code })
+                }
+                if result is .Unavailable { return -1 }
+                if tracing {
+                    raw_completed = true
+                    host_blood.conversations.close_raw_trace(path, request_id.clone(), true, "Provider turn completed")
+                }
+                return 1
+            },
+            .Unavailable { .. } => return -1,
+            .Cancelled { .. } => {
+                let _ = std.sync.Shared.with_mutex(run_cell) { state =>
+                    host_blood.plan.abort(state.run)
+                }
+                return 1
+            },
+            .Stale { .. } => {
+                let _ = std.sync.Shared.with_mutex(run_cell) { state =>
+                    host_blood.plan.abort(state.run)
+                }
+                return 1
+            },
+            .TimedOut { .. } => {
+                let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                    host_blood.plan.abort(state.run)
+                }
                 if result is .Unavailable { return -1 }
                 return 1
-            }
-            match host_blood.plan.pump(mut run, 100) {
-                .Unavailable => return -1,
-                .Finished(_) => {
-                    if tracing {
-                        raw_completed = true
-                        host_blood.conversations.close_raw_trace(path, request_id.clone(), true, "Provider turn completed")
-                    }
-                    return 1
-                },
-                _ => (),
-            }
+            },
         }
     }
 }

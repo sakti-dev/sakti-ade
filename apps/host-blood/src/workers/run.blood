@@ -331,6 +331,99 @@ priv fn worker_history_text(text: str) -> str {
     text[0u64..boundary].clone()
 }
 
+/// Raw trace capture, cancellation, partial-text persistence and reply audit
+/// for one Worker turn, preserving the pre-runtime `context_capture.blood`
+/// call sites.
+priv layer WorkerTurnObserver(
+    context_db: Option<str>,
+    tracing: bool,
+    claim: host_blood.missions.work_slices.Claim,
+    scope: host_blood.toolkits.codemode.RunScope,
+    message: Option<u64>,
+    use_claim_base: bool,
+): host_blood.agents.runtime.AgentObserver needs {
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn check_continue(
+        _request_id: str,
+        checkpoint: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_COMPLETED { return .Continue }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { return .StopCancelled }
+        .Continue
+    }
+
+    fn on_text_delta(
+        request_id: str,
+        text: str,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if text.is_empty() { return .Continue }
+        let .Some(path) = context_db.clone() else { return .Continue }
+        if tracing {
+            host_blood.conversations.record_raw_update(
+                path.clone(), request_id.clone(), "text_delta", "agent_message_chunk",
+                "{\"text\":${std.json.encode(text.clone())}}",
+            )
+        }
+        let now = host_blood.projects.onboarding.now_ms()
+        let appended = if message is .Some(sequence) {
+            update_graph_chat(path.clone(), graph_chat_owner(claim.clone()), sequence, text.clone(), false) catch {
+                _ => return .StopUnavailable,
+            }
+        } else if use_claim_base {
+            host_blood.missions.delivery.append_worker_text(path.clone(), claim.clone(), text.clone(), now) catch {
+                _ => return .StopUnavailable,
+            }
+        } else {
+            host_blood.missions.work_slices.append_worker_text(path.clone(), claim.clone(), text.clone(), now) catch {
+                _ => return .StopUnavailable,
+            }
+        }
+        if !appended { return .StopCancelled }
+        .Continue
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        request_id: str,
+        frame: str,
+        reply_frame: str,
+        _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if !tracing { return .Continue }
+        let .Some(path) = context_db.clone() else { return .Continue }
+        host_blood.conversations.record_raw_update(
+            path.clone(), request_id.clone(), "provider_call", "session/request",
+            "{\"frame\":${std.json.encode(frame.clone())}}",
+        )
+        if !reply_frame.is_empty() {
+            host_blood.conversations.record_raw_reply(
+                path.clone(), request_id, .None, "session/response", reply_frame.clone(),
+            )
+        }
+        .Continue
+    }
+
+    fn on_completed(
+        request_id: str,
+        _final_text: str,
+        _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        if tracing {
+            let .Some(path) = context_db.clone() else { return .Continue }
+            host_blood.conversations.close_raw_trace(
+                path, request_id, true, "Provider turn completed",
+            )
+        }
+        .Continue
+    }
+}
+
 priv fn worker_exchange(
     config: RunConfig, claim: host_blood.missions.work_slices.Claim, request: host_blood.agents.RunRequest,
     message: Option<u64>,
@@ -386,101 +479,47 @@ priv fn worker_exchange(
             host_blood.harnesses.providers.vibe.prompt_blocks(request),
         )
     }
-    let ledger = host_blood.agents.empty_ledger()
-    let last_progress = std.sys.Clock.now()
-    let frames = 0u64
-    let reply_bytes = 0u64
-    let reply = ""
-    loop {
-        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
-        if std.sys.Clock.now() - last_progress >= WORKER_IDLE_NS {
-            return .Err(.HarnessTimeout)
-        }
-        let pulled = try host_blood.agents.Adapter.next(run_id, READ_WAIT_MS)
-        let update = match pulled {
-            .Ok(update) => update,
-            .Err(_) => return .Err(.HarnessFailed),
-        }
-        if !(update is .Pending) {
-            frames += 1u64
-            if frames > WORKER_MAX_FRAMES { return .Err(.HarnessFailed) }
-            last_progress = std.sys.Clock.now()
-        }
-        match update {
-            .Pending => (),
-            .Completed => {
-                if trace is .Some(path) {
-                    host_blood.conversations.close_raw_trace(
-                        path, request.request_id.clone(), true, "Provider turn completed",
-                    )
-                }
-                return .Ok(reply)
-            },
-            .TextDelta(delta) => {
-                if config.context_db is .Some(path) {
-                    if reply_bytes + delta.len() > WORKER_REPLY_BYTES { return .Err(.ReplyTooLarge) }
-                    if !delta.is_empty() {
-                        if trace is .Some(trace_path) {
-                            host_blood.conversations.record_raw_update(
-                                trace_path, request.request_id, "text_delta", "agent_message_chunk",
-                                "{\"text\":${std.json.encode(delta)}}",
-                            )
-                        }
-                        let now = host_blood.projects.onboarding.now_ms()
-                        let appended = if message is .Some(sequence) {
-                            update_graph_chat(path, graph_chat_owner(claim), sequence, delta, false)
-                                ?? return .Err(.StoreUnavailable)
-                        } else if config.use_claim_base {
-                            host_blood.missions.delivery.append_worker_text(path, claim, delta.clone(), now) catch {
-                                _ => return .Err(.StoreUnavailable),
-                            }
-                        } else {
-                            host_blood.missions.work_slices.append_worker_text(path, claim, delta.clone(), now) catch {
-                                _ => return .Err(.StoreUnavailable),
-                            }
-                        }
-                        if !appended { return .Err(.Interrupted) }
-                        reply_bytes += delta.len()
-                        if config.graph_chat { reply.push(delta) }
-                    }
-                }
-            },
-            .CodeMode(_) => return .Err(.HarnessFailed),
-            .ProviderCall { session_id, frame } => {
-                if trace is .Some(path) {
-                    host_blood.conversations.record_raw_update(
-                        path, request.request_id.clone(), "provider_call", "session/request",
-                        "{\"frame\":${std.json.encode(frame.clone())}}",
-                    )
-                }
-                let transport = host_blood.agents.TurnTransport {
-                    session_id,
-                    binding: scope.attempt_id.clone(),
-                    version: host_blood.agents.TRANSPORT_VERSION,
-                    list_method: host_blood.agents.LIST_METHOD,
-                    call_method: host_blood.agents.CALL_METHOD,
-                }
-                if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
-                // Keep the call ledger for deduplication across frames. Each
-                // provider request receives its own bounded dispatch window.
-                ledger.deadline_ms = .None
-                let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
-                ledger = result.ledger
-                if !result.frame.is_empty() {
-                    let sent = try host_blood.agents.AcpReply.reply(run_id, result.frame)
-                    let _ = match sent {
-                        .Ok(()) => (),
-                        .Err(_) => return .Err(.HarnessFailed),
-                    }
-                    if trace is .Some(path) {
-                        host_blood.conversations.record_raw_reply(
-                            path, request.request_id, .None, "session/response", result.frame,
-                        )
-                    }
-                }
-                last_progress = std.sys.Clock.now()
-            },
-        }
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: host_blood.agents.runtime.AgentRole.Worker,
+        request: request.clone(),
+        grant: .Some(grant),
+        binding: scope.attempt_id.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(WORKER_IDLE_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
+            max_frames: .Some(WORKER_MAX_FRAMES),
+            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "harness_failed" },
+            tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
+            poll_wait_ms: READ_WAIT_MS,
+        },
+        existing_run_id: .Some(run_id.clone()),
+        close_on_exit: false,
+        record_trace: false,
+    }
+    let outcome = provide {
+        WorkerTurnObserver(
+            config.context_db.clone(),
+            trace.is_some(),
+            claim.clone(),
+            scope.clone(),
+            message,
+            config.use_claim_base,
+        )
+    } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { text, .. } => .Ok(text),
+        .Cancelled { .. } => .Err(.Interrupted),
+        .Stale { .. } => .Err(.Interrupted),
+        .Unavailable { .. } => .Err(.StoreUnavailable),
+        .TimedOut { .. } => .Err(.HarnessTimeout),
+        .Failed { code, .. } => if code == "reply_too_large" {
+            .Err(.ReplyTooLarge)
+        } else {
+            .Err(.HarnessFailed)
+        },
     }
 }
 

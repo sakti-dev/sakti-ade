@@ -22,6 +22,60 @@ priv fn plan_evidence_context(turn: host_blood.plan.Turn, excerpts: Vec<host_blo
     context
 }
 
+priv struct PlanExplorationDrive {
+    pub run: host_blood.plan.Run
+    pub recovered_terminal: bool
+}
+
+priv layer PlanExplorationObserver(
+    request_id: str,
+    run_cell: view std.sync.Shared<std.sync.Mutex<PlanExplorationDrive>>,
+): host_blood.agents.runtime.AgentObserver needs {
+    host_blood.plan.Store,
+    host_blood.agents.Adapter,
+    std.sys.Clock,
+} {
+    fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
+        if checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP
+            && !(host_blood.plan.run_is_active(request_id.clone()) ?? true) {
+            return .StopCancelled
+        }
+        .Continue
+    }
+
+    fn on_text_delta(_request_id: str, text: str) -> host_blood.agents.runtime.ObserverAction {
+        let step = std.sync.Shared.with_mutex(run_cell) { mut state =>
+            let result = host_blood.plan.apply_update(
+                mut state.run,
+                host_blood.agents.RunUpdate.TextDelta(text.clone()),
+            )
+            if result is .Finished(_) { state.recovered_terminal = true }
+            result
+        }
+        match step {
+            .Unavailable => .StopUnavailable,
+            .Finished(_) => .StopCompleted,
+            _ => .Continue,
+        }
+    }
+
+    fn on_codemode(_request_id: str, _code: str) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_provider_call(
+        _request_id: str, _frame: str, _reply_frame: str, _duration_ms: u64,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+
+    fn on_completed(
+        _request_id: str, _final_text: str, _truncated: bool,
+    ) -> host_blood.agents.runtime.ObserverAction {
+        .Continue
+    }
+}
+
 priv fn drive_exploration(
     path: str, request_id: str, context: str, binding: str,
     unscoped: bool,
@@ -33,11 +87,15 @@ priv fn drive_exploration(
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock, std.sys.Env, std.sys.Fs,
 } {
-    let started = host_blood.plan.begin_with_context(request_id, context, .Some(binding.clone())) catch {
+    let started = host_blood.plan.begin_with_context(request_id, context.clone(), .Some(binding.clone())) catch {
         host_blood.plan.RunError.AlreadyFinished => return 0,
         _ => return -1,
     }
     let .Running(run) = started else { return 1 }
+    let prepared_selection: Option<host_blood.agents.Configuration> = match run.prepared_input.clone() {
+        .Some(input) => .Some(input.selection.clone()),
+        .None => .None,
+    }
     if run.prepared_input is .Some(input) {
         host_blood.conversations.record_started_acp_input(path, "captain", input)
     }
@@ -60,67 +118,87 @@ priv fn drive_exploration(
             grant.tools.push(name.clone())
         }
     }
-    let ledger = host_blood.agents.empty_ledger()
     if unscoped {
         for name in captain_project_mutations() { grant.tools.push(name.clone()) }
     }
-    let start = std.sys.Clock.now()
-    loop {
-        if std.sys.Clock.now() - start >= 30000000000u64 {
-            let result = host_blood.plan.finish_run(run, .Failed { code: .HarnessTimeout })
-            return if result is .Unavailable { -1 } else { 1 }
-        }
-        if !(host_blood.plan.run_is_active(request_id) ?? true) {
-            let _ = host_blood.plan.abort(run)
+    let selection = host_blood.agents.Selection {
+        configuration: prepared_selection ?? host_blood.agents.Configuration { agent_id: "vibe" },
+    }
+    let adapter_run_id = run.adapter_run_id.clone()
+    let spec = host_blood.agents.runtime.AgentSpec {
+        role: host_blood.agents.runtime.AgentRole.Plan,
+        request: host_blood.agents.RunRequest {
+            request_id: request_id.clone(),
+            effective_selection: selection,
+            text: context.clone(),
+            history: [],
+            tool_binding: .Some(binding.clone()),
+        },
+        grant: .Some(grant),
+        binding: binding.clone(),
+        policy: host_blood.agents.runtime.LoopPolicy {
+            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(30_000u64),
+            codemode_policy: host_blood.agents.runtime.CodeModePolicy.Ignore,
+            tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
+            poll_wait_ms: 100u64,
+        },
+        existing_run_id: .Some(adapter_run_id),
+        close_on_exit: false,
+        record_trace: false,
+    }
+    let run_cell = std.sync.Shared.new_mutex(PlanExplorationDrive {
+        run: run,
+        recovered_terminal: false,
+    })
+    defer std.sync.Shared.release_mutex(move run_cell)
+    let outcome = provide { PlanExplorationObserver(request_id.clone(), run_cell) } {
+        host_blood.agents.runtime.run_agent(spec)
+    }
+    match outcome {
+        .Completed { .. } => {
+            let recovered = std.sync.Shared.with_mutex(run_cell) { state => state.recovered_terminal }
+            if recovered { return 1 }
+            let proposal = std.sync.Shared.with_mutex(staged) { saved => saved.clone() }
+            host_blood.plan.finish_captain_turn(
+                path, request_id.clone(), proposal, host_blood.plan.now_ms(),
+            ) catch {
+                _ => {
+                    let failed = std.sync.Shared.with_mutex(run_cell) { state =>
+                        host_blood.plan.finish_run(state.run, .Failed { code: .IndexUnavailable })
+                    }
+                    return if failed is .Unavailable { -1 } else { 1 }
+                },
+            }
+            std.sync.Shared.with_mutex(run_cell) { state =>
+                let _ = host_blood.agents.Adapter.close(state.run.adapter_run_id) ?? ()
+            }
             return 1
-        }
-        let update = host_blood.agents.Adapter.next(run.adapter_run_id, 100) catch {
-            _ => {
-                let result = host_blood.plan.finish_run(run, .Failed { code: .HarnessFailed })
-                return if result is .Unavailable { -1 } else { 1 }
-            },
-        }
-        if update is .ProviderCall { session_id, frame } {
-            let elapsed = std.sys.Clock.now() - start
-            if elapsed >= 30000000000u64 {
-                let result = host_blood.plan.finish_run(run, .Failed { code: .HarnessTimeout })
-                return if result is .Unavailable { -1 } else { 1 }
+        },
+        .Cancelled { .. } => {
+            let _ = std.sync.Shared.with_mutex(run_cell) { state =>
+                host_blood.plan.abort(state.run)
             }
-            let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
-            grant.timeout_ms = remaining_ms
-            let transport = host_blood.agents.TurnTransport {
-                session_id: session_id.clone(), binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
-                list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
+            return 1
+        },
+        .Stale { .. } => {
+            let _ = std.sync.Shared.with_mutex(run_cell) { state =>
+                host_blood.plan.abort(state.run)
             }
-            let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
-            ledger = result.ledger
-            if !result.frame.is_empty() {
-                let replied = try host_blood.agents.AcpReply.reply(run.adapter_run_id, result.frame)
-                if replied.is_err() {
-                    let terminal = host_blood.plan.finish_run(run, .Failed { code: .HarnessFailed })
-                    return if terminal is .Unavailable { -1 } else { 1 }
-                }
+            return 1
+        },
+        .Unavailable { .. } => return -1,
+        .TimedOut { .. } => {
+            let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                host_blood.plan.finish_run(state.run, .Failed { code: .HarnessTimeout })
             }
-        } else {
-            if update is .Completed {
-                let proposal = std.sync.Shared.with_mutex(staged) { saved => saved.clone() }
-                host_blood.plan.finish_captain_turn(
-                    path, request_id, proposal, host_blood.plan.now_ms(),
-                ) catch {
-                    _ => {
-                        let failed = host_blood.plan.finish_run(run, .Failed { code: .IndexUnavailable })
-                        return if failed is .Unavailable { -1 } else { 1 }
-                    },
-                }
-                host_blood.agents.Adapter.close(run.adapter_run_id) ?? ()
-                return 1
+            return if result is .Unavailable { -1 } else { 1 }
+        },
+        .Failed { .. } => {
+            let result = std.sync.Shared.with_mutex(run_cell) { state =>
+                host_blood.plan.finish_run(state.run, .Failed { code: .HarnessFailed })
             }
-            match host_blood.plan.apply_update(mut run, update) {
-                .Unavailable => return -1,
-                .Finished(_) => return 1,
-                _ => (),
-            }
-        }
+            return if result is .Unavailable { -1 } else { 1 }
+        },
     }
 }
 @derive(std.Json)
