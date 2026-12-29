@@ -884,38 +884,18 @@ pub fn codex_rpc_program() -> str needs { std.sys.Env, std.os.Libc } fails { Cod
 }
 
 pub fn codex_option_key_valid(key: str) -> bool {
-    match key {
-        "reasoning_effort" | "reasoning-effort" | "effort" | "thought_level"
-        | "thinking_level" | "thinkingLevel" | "thinking" => true,
-        _ => false,
-    }
+    host_blood.agents.provider_option_key_valid(host_blood.agents.provider_spec(.Codex), key)
 }
 
 /// Validate a Codex agent selection without launching a subprocess.
 pub fn codex_adapter_resolve(
     selection: host_blood.agents.Selection,
 ) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
-    if selection.configuration.agent_id != "codex" { fail .Unavailable }
-    if selection.profile_id is .Some(id) {
-        if !host_blood.util.valid_uuid(id) { fail .Unavailable }
-    }
-    if selection.configuration.model is .Some(model) {
-        if !codex_valid_token(model) { fail .Unavailable }
-    }
-    if selection.configuration.options.len() > 1u64 { fail .Unavailable }
-    for key in selection.configuration.options.keys_view() {
-        if !codex_option_key_valid(key.clone()) { fail .Unavailable }
-        let .Some(value) = selection.configuration.options.get_view(key) else { fail .Unavailable }
-        if !codex_valid_token(value.to_owned()) { fail .Unavailable }
-    }
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
-            agent_id: "codex",
-            model: selection.configuration.model.clone(),
-            options: selection.configuration.options.clone(),
-        },
-        profile_id: selection.profile_id.clone(),
-    }
+    host_blood.agents.validate_provider_selection(
+        host_blood.agents.provider_spec(.Codex),
+        selection,
+        false,
+    )?
 }
 
 /// Check if an idle notification matches `self.policy` and `self.owner`.

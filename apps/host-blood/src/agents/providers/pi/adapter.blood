@@ -177,22 +177,11 @@ pub fn pi_adapter_release(move state: std.sync.Mutex<PiAdapterState>) -> () need
 pub fn pi_adapter_resolve(
     selection: host_blood.agents.Selection,
 ) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
-    if selection.configuration.agent_id != "pi" { fail .Unavailable }
-    if selection.profile_id is .Some(id) {
-        if !host_blood.util.valid_uuid(id) { fail .Unavailable }
-    }
-    if selection.configuration.model is .Some(model_id) {
-        if pi_split_model(model_id) is .None { fail .Unavailable }
-    }
-    let _ = ps_extract_option_level(selection.clone()) catch { _ => fail .Unavailable }
-    host_blood.agents.Selection {
-        configuration: host_blood.agents.Configuration {
-            agent_id: "pi",
-            model: selection.configuration.model.clone(),
-            options: selection.configuration.options.clone(),
-        },
-        profile_id: selection.profile_id.clone(),
-    }
+    host_blood.agents.validate_provider_selection(
+        host_blood.agents.provider_spec(.Pi),
+        selection,
+        true,
+    )?
 }
 
 priv fn pa_history_json(history: Vec<host_blood.agents.Exchange>) -> str {

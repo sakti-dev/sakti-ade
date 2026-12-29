@@ -25,15 +25,7 @@ pub enum CodexFrameKind {
 
 /// Validate a Codex JSON-RPC string token: non-empty, <= 256 bytes, trimmed, no control chars.
 pub fn codex_valid_token(value: str) -> bool {
-    if value.is_empty() || value.len() > 256u64 || value.trim() != value {
-        return false
-    }
-    for scalar in value.chars() {
-        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
-            return false
-        }
-    }
-    true
+    host_blood.agents.valid_strict_provider_token(value, 256u64)
 }
 
 /// Classify a decoded JSON-RPC frame envelope into Reply, Request, or Notice.

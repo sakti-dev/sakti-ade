@@ -239,40 +239,30 @@ priv fn mp_codex_available(cwd: str) -> bool needs { std.sys.Env, std.sys.Fs, st
 
 priv fn mp_pi_descriptor(pi_cwd: str) -> host_blood.agents.AgentDescriptor needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let available = mp_pi_available(pi_cwd)
+    let spec = host_blood.agents.provider_spec(.Pi)
     let models = if available {
         host_blood.agents.providers.pi.pi_config_inventory()
     } else {
         []
     }
     host_blood.agents.AgentDescriptor {
-        agent_id: "pi",
-        name: "pi ACP",
+        agent_id: spec.agent_id.clone(),
+        name: spec.display_name.clone(),
         availability: if available { .Available } else { .Unavailable },
         models,
-        options: [
-            host_blood.agents.AgentOption {
-                option_id: "thought_level",
-                name: "Reasoning",
-                values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            },
-        ],
+        options: [host_blood.agents.provider_thinking_option(spec)],
     }
 }
 
 priv fn mp_codex_descriptor(cwd: str) -> host_blood.agents.AgentDescriptor needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let available = mp_codex_available(cwd)
+    let spec = host_blood.agents.provider_spec(.Codex)
     host_blood.agents.AgentDescriptor {
-        agent_id: "codex",
-        name: "Codex",
+        agent_id: spec.agent_id.clone(),
+        name: spec.display_name.clone(),
         availability: if available { .Available } else { .Unavailable },
         models: [],
-        options: [
-            host_blood.agents.AgentOption {
-                option_id: "reasoning_effort",
-                name: "Reasoning",
-                values: ["minimal", "low", "medium", "high", "xhigh"],
-            },
-        ],
+        options: [host_blood.agents.provider_thinking_option(spec)],
     }
 }
 
@@ -301,9 +291,10 @@ priv fn mp_validate_pi(
     execution: bool,
     pi_cwd: str,
 ) -> () needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { host_blood.agents.ConfigError } {
+    let spec = host_blood.agents.provider_spec(.Pi)
     if configuration.model is .Some(model) {
-        if model.len() > 256u64 { fail .RequestTooLarge }
-        if host_blood.agents.providers.pi.pi_split_model(model.clone()) is .None {
+        if model.len() > spec.max_model_bytes { fail .RequestTooLarge }
+        if !host_blood.agents.valid_provider_model(spec.clone(), model.clone()) {
             let found_custom = false
             for c in custom_models.view_of() {
                 if c == model { found_custom = true }
@@ -311,16 +302,14 @@ priv fn mp_validate_pi(
             if !found_custom { fail .UnsupportedConfiguration }
         }
     }
-    if configuration.options.len() > 1u64 { fail .UnsupportedConfiguration }
+    if configuration.options.len() > spec.max_options { fail .UnsupportedConfiguration }
     for key in configuration.options.keys_view() {
-        let valid_key = match key {
-            "thought_level" | "thinking_level" | "thinkingLevel" | "thinking" => true,
-            _ => false,
+        if !host_blood.agents.provider_option_key_valid(spec.clone(), key.clone()) {
+            fail .UnsupportedConfiguration
         }
-        if !valid_key { fail .UnsupportedConfiguration }
         let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
-        if value.len() > 256u64 { fail .RequestTooLarge }
-        if !host_blood.agents.providers.pi.pi_thinking_level_valid(value.to_owned()) {
+        if value.len() > spec.max_option_bytes { fail .RequestTooLarge }
+        if !host_blood.agents.provider_thinking_value_valid(spec.clone(), value.to_owned()) {
             fail .UnsupportedConfiguration
         }
     }
@@ -334,20 +323,21 @@ priv fn mp_validate_codex(
     execution: bool,
     cwd: str,
 ) -> () needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { host_blood.agents.ConfigError } {
+    let spec = host_blood.agents.provider_spec(.Codex)
     if configuration.model is .Some(model) {
-        if model.len() > 256u64 { fail .RequestTooLarge }
-        if !host_blood.agents.providers.codex.codex_valid_token(model.clone()) {
+        if model.len() > spec.max_model_bytes { fail .RequestTooLarge }
+        if !host_blood.agents.valid_provider_model(spec.clone(), model.clone()) {
             fail .UnsupportedConfiguration
         }
     }
-    if configuration.options.len() > 1u64 { fail .UnsupportedConfiguration }
+    if configuration.options.len() > spec.max_options { fail .UnsupportedConfiguration }
     for key in configuration.options.keys_view() {
-        if !host_blood.agents.providers.codex.codex_option_key_valid(key.clone()) {
+        if !host_blood.agents.provider_option_key_valid(spec.clone(), key.clone()) {
             fail .UnsupportedConfiguration
         }
         let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
-        if value.len() > 256u64 { fail .RequestTooLarge }
-        if !host_blood.agents.providers.codex.codex_valid_token(value.to_owned()) {
+        if value.len() > spec.max_option_bytes { fail .RequestTooLarge }
+        if !host_blood.agents.valid_strict_provider_token(value.to_owned(), spec.max_option_bytes) {
             fail .UnsupportedConfiguration
         }
     }

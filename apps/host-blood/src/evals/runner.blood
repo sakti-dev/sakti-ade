@@ -4,7 +4,7 @@ namespace host_blood.evals
 /// target builder. Switching provider without `--model` clears the previous model.
 pub fn apply_target_overrides(
     base: EvalTarget,
-    provider_opt: Option<host_blood.agents.runtime.ProviderKind>,
+    provider_opt: Option<host_blood.agents.ProviderKind>,
     model_opt: Option<str>,
     thinking_opt: Option<str>,
 ) -> EvalTarget {
@@ -15,7 +15,7 @@ pub fn apply_target_overrides(
             builder.model = .None
         }
         builder.provider = .Some(next_provider)
-        id = "${host_blood.agents.runtime.provider_to_agent_id(next_provider)}-override"
+        id = "${host_blood.agents.provider_spec(next_provider).agent_id}-override"
     }
     if model_opt is .Some(m) {
         builder.model = .Some(m.clone())
@@ -51,7 +51,7 @@ pub fn resolve_targets(suite: Suite, opts: EvalRunOptions) -> Vec<EvalTarget> fa
         let prov = opts.override_provider.unwrap_or(.Vibe)
         seed_builder.provider = .Some(prov)
         let adhoc = EvalTarget {
-            id: "adhoc-${host_blood.agents.runtime.provider_to_agent_id(prov)}",
+            id: "adhoc-${host_blood.agents.provider_spec(prov).agent_id}",
             builder: seed_builder,
         }
         return [apply_target_overrides(

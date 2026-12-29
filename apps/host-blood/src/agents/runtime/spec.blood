@@ -13,33 +13,15 @@ pub enum AgentRole {
     Judge,
 }
 
-@derive(std.Json, Copy, Eq)
-pub enum ProviderKind {
-    Vibe,
-    Pi,
-    Codex,
-}
-
-pub struct ProviderCapabilities {
-    pub provider: ProviderKind,
-    pub supports_codemode: bool,
-    pub supports_thinking: bool,
-    pub thinking_key: str,
-    pub thinking_values: Vec<str>,
-    pub supports_sampling_params: bool,
-    pub max_options: u64,
-    pub max_prompt_bytes: u64,
-}
-
 @derive(std.Json, Eq)
 pub enum BuildError {
     MissingProvider,
-    InvalidModel { provider: ProviderKind, model: str, reason: str },
-    UnsupportedThinking { provider: ProviderKind, level: str },
-    UnsupportedSamplingParams { provider: ProviderKind },
-    CodeModeUnsupported { provider: ProviderKind },
-    TooManyOptions { provider: ProviderKind, count: u64, max: u64 },
-    PromptTooLarge { provider: ProviderKind, bytes: u64, max_bytes: u64 },
+    InvalidModel { provider: host_blood.agents.ProviderKind, model: str, reason: str },
+    UnsupportedThinking { provider: host_blood.agents.ProviderKind, level: str },
+    UnsupportedSamplingParams { provider: host_blood.agents.ProviderKind },
+    CodeModeUnsupported { provider: host_blood.agents.ProviderKind },
+    TooManyOptions { provider: host_blood.agents.ProviderKind, count: u64, max: u64 },
+    PromptTooLarge { provider: host_blood.agents.ProviderKind, bytes: u64, max_bytes: u64 },
 }
 
 @derive(Copy, Eq)
@@ -111,22 +93,4 @@ pub enum AgentOutcome {
     Unavailable { run_id: str, partial_text: str, trace: Option<EvalTrace> },
     TimedOut { run_id: str, partial_text: str, trace: Option<EvalTrace> },
     Failed { run_id: str, code: str, partial_text: str, trace: Option<EvalTrace> },
-}
-
-/// Maps runtime `ProviderKind` to the worker agent_id expected by
-/// `leader_control.blood::lc_valid_worker` (`"mistral-vibe"` vs `"vibe"`).
-pub fn provider_to_leader_worker_id(provider: ProviderKind) -> str {
-    match provider {
-        .Vibe => "mistral-vibe",
-        .Pi => "pi",
-        .Codex => "codex",
-    }
-}
-
-pub fn provider_to_agent_id(provider: ProviderKind) -> str {
-    match provider {
-        .Vibe => "vibe",
-        .Pi => "pi",
-        .Codex => "codex",
-    }
 }

@@ -1,0 +1,295 @@
+namespace host_blood.agents
+
+/// Canonical provider identifiers for the managed runtimes supported by the Host.
+@derive(std.Json, Copy, Eq)
+pub enum ProviderKind {
+    Vibe,
+    Pi,
+    Codex,
+}
+
+/// Wire-level model identifier syntax enforced for a provider.
+@derive(Copy, Eq)
+pub enum ModelSyntax {
+    /// Non-empty bounded token without ASCII control characters (Vibe catalog/ACP).
+    Token,
+    /// `provider/model` split with valid ASCII components (Pi).
+    ProviderSlashModel,
+    /// Non-empty bounded token with no outer whitespace or C0/C1 controls (Codex, AgentBuilder).
+    StrictToken,
+}
+
+/// Single source of truth describing a managed provider's IDs, limits,
+/// capability flags, and reasoning/thinking option contract.
+pub struct ProviderSpec {
+    pub kind: ProviderKind,
+    pub agent_id: str,
+    pub display_name: str,
+    pub run_id_prefix: str,
+    pub aliases: Vec<str>,
+    pub leader_worker_id: str,
+    pub model_syntax: ModelSyntax,
+    pub max_model_bytes: u64,
+    pub max_option_key_bytes: u64,
+    pub max_option_bytes: u64,
+    pub max_options: u64,
+    pub max_prompt_bytes: u64,
+    pub supports_codemode: bool,
+    pub supports_sampling_params: bool,
+    /// Option ID advertised in `AgentDescriptor.options`.
+    pub thinking_option_id: str,
+    /// Option key emitted by `AgentBuilder` onto `Configuration.options`.
+    pub thinking_wire_key: str,
+    /// All option keys accepted when validating/resolving a configuration.
+    pub thinking_accepted_keys: Vec<str>,
+    /// Allowed reasoning/thinking level values.
+    pub thinking_values: Vec<str>,
+}
+
+/// Return the canonical `ProviderSpec` for `kind`.
+pub fn provider_spec(kind: ProviderKind) -> ProviderSpec {
+    match kind {
+        .Vibe => ProviderSpec {
+            kind: .Vibe,
+            agent_id: "vibe",
+            display_name: "Mistral Vibe",
+            run_id_prefix: "vibe-run-",
+            aliases: ["vibe", "mistral-vibe"],
+            leader_worker_id: "mistral-vibe",
+            model_syntax: .Token,
+            max_model_bytes: 256u64,
+            max_option_key_bytes: 64u64,
+            max_option_bytes: 256u64,
+            max_options: 8u64,
+            max_prompt_bytes: 262_144u64,
+            supports_codemode: true,
+            supports_sampling_params: true,
+            thinking_option_id: "thought_level",
+            thinking_wire_key: "thinking",
+            thinking_accepted_keys: [
+                "thinking",
+                "reasoning",
+                "reasoning_effort",
+                "reasoning-effort",
+                "thought_level",
+                "thought-level",
+                "thinking_level",
+                "thinkingLevel",
+            ],
+            thinking_values: ["off", "low", "medium", "high", "max"],
+        },
+        .Pi => ProviderSpec {
+            kind: .Pi,
+            agent_id: "pi",
+            display_name: "pi ACP",
+            run_id_prefix: "pi-run-",
+            aliases: ["pi"],
+            leader_worker_id: "pi",
+            model_syntax: .ProviderSlashModel,
+            max_model_bytes: 256u64,
+            max_option_key_bytes: 64u64,
+            max_option_bytes: 256u64,
+            max_options: 1u64,
+            max_prompt_bytes: 262_144u64,
+            supports_codemode: true,
+            supports_sampling_params: false,
+            thinking_option_id: "thought_level",
+            thinking_wire_key: "thinking",
+            thinking_accepted_keys: [
+                "thought_level",
+                "thinking_level",
+                "thinkingLevel",
+                "thinking",
+            ],
+            thinking_values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        },
+        .Codex => ProviderSpec {
+            kind: .Codex,
+            agent_id: "codex",
+            display_name: "Codex",
+            run_id_prefix: "codex-run-",
+            aliases: ["codex"],
+            leader_worker_id: "codex",
+            model_syntax: .StrictToken,
+            max_model_bytes: 256u64,
+            max_option_key_bytes: 64u64,
+            max_option_bytes: 256u64,
+            max_options: 1u64,
+            max_prompt_bytes: 262_144u64,
+            supports_codemode: true,
+            supports_sampling_params: false,
+            thinking_option_id: "reasoning_effort",
+            thinking_wire_key: "model_reasoning_effort",
+            thinking_accepted_keys: [
+                "reasoning_effort",
+                "reasoning-effort",
+                "effort",
+                "thought_level",
+                "thinking_level",
+                "thinkingLevel",
+                "thinking",
+            ],
+            thinking_values: ["minimal", "low", "medium", "high", "xhigh"],
+        },
+    }
+}
+
+/// All managed provider specs in canonical order.
+pub fn all_provider_specs() -> Vec<ProviderSpec> {
+    [provider_spec(.Vibe), provider_spec(.Pi), provider_spec(.Codex)]
+}
+
+/// Look up a `ProviderSpec` by canonical `agent_id` or known alias
+/// (for example `"mistral-vibe"` resolves to `.Vibe`).
+pub fn provider_spec_by_id(agent_id: str) -> Option<ProviderSpec> {
+    for spec in all_provider_specs() {
+        if spec.aliases.contains(agent_id.clone()) {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+/// True when `agent_id` names any managed provider (canonical id or alias).
+pub fn is_managed_agent_id(agent_id: str) -> bool {
+    provider_spec_by_id(agent_id) is .Some(_)
+}
+
+/// Build the advertised `AgentOption` for a provider's reasoning/thinking control.
+pub fn provider_thinking_option(spec: ProviderSpec) -> AgentOption {
+    AgentOption {
+        option_id: spec.thinking_option_id.clone(),
+        name: "Reasoning",
+        values: spec.thinking_values.clone(),
+    }
+}
+
+/// A bounded, control-character-free token (used for catalog/Vibe ACP tokens).
+pub fn valid_provider_token(text: str, limit: u64) -> bool {
+    if text.trim().is_empty() || text.len() > limit {
+        return false
+    }
+    for c in text.chars() {
+        if c < 0x20 || c == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// A bounded token with no outer whitespace and no C0/C1 control characters
+/// (used by Codex and `AgentBuilder`).
+pub fn valid_strict_provider_token(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len() > limit || value.trim() != value {
+        return false
+    }
+    for scalar in value.chars() {
+        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn model_component_valid(value: str) -> bool {
+    if value.is_empty() || value.starts_with("-") {
+        return false
+    }
+    let bytes: [u8] = value
+    for byte in bytes {
+        let ascii_alnum = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if !ascii_alnum && byte != 45 && byte != 95 && byte != 46 && byte != 47 && byte != 58 {
+            return false
+        }
+    }
+    true
+}
+
+/// Split a Pi-style `provider/model` identifier into validated components.
+pub fn split_provider_slash_model(value: str) -> Option<(str, str)> {
+    if value.len() > 256u64 {
+        return .None
+    }
+    let slash = value.find("/") ?? return .None
+    let provider = value[0..slash].clone()
+    let model = value[slash + 1..].clone()
+    if !model_component_valid(provider.clone()) || !model_component_valid(model.clone()) {
+        return .None
+    }
+    .Some((provider, model))
+}
+
+/// Check a model identifier against `spec.model_syntax` and `spec.max_model_bytes`.
+pub fn valid_provider_model(spec: ProviderSpec, model: str) -> bool {
+    match spec.model_syntax {
+        .Token => valid_provider_token(model, spec.max_model_bytes),
+        .ProviderSlashModel => split_provider_slash_model(model) is .Some(_),
+        .StrictToken => valid_strict_provider_token(model, spec.max_model_bytes),
+    }
+}
+
+/// True when `key` is accepted as a reasoning/thinking option key for `spec`.
+pub fn provider_option_key_valid(spec: ProviderSpec, key: str) -> bool {
+    spec.thinking_accepted_keys.contains(key)
+}
+
+/// True when `value` is a recognized reasoning/thinking level for `spec`.
+pub fn provider_thinking_value_valid(spec: ProviderSpec, value: str) -> bool {
+    spec.thinking_values.contains(value)
+}
+
+/// Validate a `Selection` against `spec` for `Adapter.resolve`.
+/// When `strict_values` is true, option values must match `spec.thinking_values`;
+/// otherwise they must be valid bounded tokens matching `spec.model_syntax`.
+pub fn validate_provider_selection(
+    spec: ProviderSpec,
+    selection: Selection,
+    strict_values: bool,
+) -> Selection fails { AdapterError } {
+    if selection.configuration.agent_id != spec.agent_id {
+        fail .Unavailable
+    }
+    if selection.profile_id is .Some(id) {
+        if !host_blood.util.valid_uuid(id) {
+            fail .Unavailable
+        }
+    }
+    if selection.configuration.model is .Some(model) {
+        if !valid_provider_model(spec.clone(), model) {
+            fail .Unavailable
+        }
+    }
+    if selection.configuration.options.len() > spec.max_options {
+        fail .Unavailable
+    }
+    for key in selection.configuration.options.keys_view() {
+        if !provider_option_key_valid(spec.clone(), key.clone()) {
+            fail .Unavailable
+        }
+        let .Some(value) = selection.configuration.options.get_view(key) else {
+            fail .Unavailable
+        }
+        let owned = value.to_owned()
+        let ok = if strict_values {
+            provider_thinking_value_valid(spec.clone(), owned)
+        } else {
+            match spec.model_syntax {
+                .StrictToken => valid_strict_provider_token(owned, spec.max_option_bytes),
+                _ => valid_provider_token(owned, spec.max_option_bytes),
+            }
+        }
+        if !ok {
+            fail .Unavailable
+        }
+    }
+    Selection {
+        configuration: Configuration {
+            agent_id: spec.agent_id.clone(),
+            model: selection.configuration.model.clone(),
+            options: selection.configuration.options.clone(),
+        },
+        profile_id: selection.profile_id.clone(),
+    }
+}

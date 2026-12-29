@@ -4,10 +4,7 @@ namespace host_blood.agents
 /// Blood's managed adapter is named `vibe`; the Rust Host calls it
 /// `mistral-vibe`, so both spellings participate in the managed rule.
 priv fn supports_custom_models(agent: str) -> bool {
-    match agent {
-        "codex" | "pi" | "mistral-vibe" | "vibe" => true,
-        _ => false,
-    }
+    is_managed_agent_id(agent)
 }
 
 priv const PROFILE_NAME_LIMIT: u64 = 128

@@ -18,26 +18,8 @@ fn pi_profile_hex_lower(bytes: [u8; 32]) -> str {
     }
 }
 
-priv fn pi_model_component(value: str) -> bool {
-    if value.is_empty() || value.starts_with("-") { return false }
-    let bytes: [u8] = value
-    for byte in bytes {
-        let ascii_alnum = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
-            || (byte >= 97 && byte <= 122)
-        if !ascii_alnum && byte != 45 && byte != 95 && byte != 46 && byte != 47 && byte != 58 {
-            return false
-        }
-    }
-    true
-}
-
 pub fn pi_split_model(value: str) -> Option<(str, str)> {
-    if value.len() > 256 { return .None }
-    let slash = value.find("/") ?? return .None
-    let provider = value[0..slash].clone()
-    let model = value[slash + 1..].clone()
-    if !pi_model_component(provider.clone()) || !pi_model_component(model.clone()) { return .None }
-    .Some((provider, model))
+    host_blood.agents.split_provider_slash_model(value)
 }
 
 fn pi_profile_source() -> Option<str> needs { std.sys.Env } {

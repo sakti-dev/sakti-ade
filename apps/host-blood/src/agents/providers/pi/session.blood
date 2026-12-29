@@ -89,13 +89,6 @@ pub fn pi_required_string(value: str) -> Option<str> {
     .Some(value.clone())
 }
 
-pub fn pi_thinking_level_valid(level: str) -> bool {
-    match level {
-        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
-        _ => false,
-    }
-}
-
 pub fn pi_admit_codemode_event(event_json: str) -> bool {
     let tool_name = match pi_object_field_raw_last(event_json.clone(), "toolName") {
         .Some(raw) => pi_json_string(raw) ?? "",
@@ -380,18 +373,13 @@ pub fn pi_parse_descriptor(data_json: str) -> host_blood.agents.AgentDescriptor 
         }
     }
     if models.is_empty() { fail .AuthRequired }
+    let spec = host_blood.agents.provider_spec(.Pi)
     host_blood.agents.AgentDescriptor {
-        agent_id: "pi",
-        name: "pi ACP",
+        agent_id: spec.agent_id.clone(),
+        name: spec.display_name.clone(),
         availability: .Available,
         models,
-        options: [
-            host_blood.agents.AgentOption {
-                option_id: "thought_level",
-                name: "Reasoning",
-                values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            },
-        ],
+        options: [host_blood.agents.provider_thinking_option(spec)],
     }
 }
 
@@ -407,19 +395,16 @@ priv fn ps_map_wire_error(code: PiRpcErrorCode) -> PiSessionError {
 }
 
 priv fn ps_extract_option_level(selection: host_blood.agents.Selection) -> Option<str> fails { PiSessionError } {
+    let spec = host_blood.agents.provider_spec(.Pi)
     let level: Option<str> = .None
     for key in selection.configuration.options.keys_view() {
-        let valid_key = match key {
-            "thought_level" | "thinking_level" | "thinkingLevel" | "thinking" => true,
-            _ => false,
-        }
-        if !valid_key || level is .Some(_) {
+        if !host_blood.agents.provider_option_key_valid(spec.clone(), key.clone()) || level is .Some(_) {
             fail .UnsupportedConfiguration
         }
         let .Some(value) = selection.configuration.options.get_view(key) else {
             fail .UnsupportedConfiguration
         }
-        if !pi_thinking_level_valid(value.clone()) {
+        if !host_blood.agents.provider_thinking_value_valid(spec.clone(), value.to_owned()) {
             fail .UnsupportedConfiguration
         }
         level = .Some(value.to_owned())

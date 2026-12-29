@@ -133,17 +133,11 @@ priv fn preferences_uuid(value: str) -> Option<str> {
 /// Role overrides are only meaningful for read-only providers, matching the
 /// Rust Host policy gate.
 priv fn preferences_role_allowed(agent_id: str) -> bool {
-    match agent_id {
-        "vibe" | "mistral-vibe" | "pi" | "codex" => true,
-        _ => false,
-    }
+    is_managed_agent_id(agent_id)
 }
 
 priv fn preferences_supports_custom(agent_id: str) -> bool {
-    match agent_id {
-        "vibe" | "mistral-vibe" | "pi" | "codex" => true,
-        _ => false,
-    }
+    is_managed_agent_id(agent_id)
 }
 
 // --- SQLite plumbing ---------------------------------------------------------

@@ -187,9 +187,9 @@ test "AgentBuilder validates capabilities and maps thinking keys" {
         .build()
     assert codex_seed is .Err(host_blood.agents.runtime.BuildError.UnsupportedSamplingParams { .. })
 
-    assert host_blood.agents.runtime.provider_to_leader_worker_id(.Vibe) == "mistral-vibe"
-    assert host_blood.agents.runtime.provider_to_leader_worker_id(.Pi) == "pi"
-    assert host_blood.agents.runtime.provider_to_leader_worker_id(.Codex) == "codex"
+    assert host_blood.agents.provider_spec(.Vibe).leader_worker_id == "mistral-vibe"
+    assert host_blood.agents.provider_spec(.Pi).leader_worker_id == "pi"
+    assert host_blood.agents.provider_spec(.Codex).leader_worker_id == "codex"
 }
 
 test "build_preset_grant filters withheld tools and deduplicates" {

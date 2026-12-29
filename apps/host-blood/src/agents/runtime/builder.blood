@@ -1,48 +1,10 @@
 namespace host_blood.agents.runtime
 
-/// Provider capabilities for the AgentBuilder. Kept in sync with each adapter's
-/// verified wire contract (Vibe: up to 8 options; Pi/Codex: 1 option; Codex uses
-/// `model_reasoning_effort` with no `off`/`max`).
-pub fn capabilities_for(provider: ProviderKind) -> ProviderCapabilities {
-    match provider {
-        .Vibe => ProviderCapabilities {
-            provider: .Vibe,
-            supports_codemode: true,
-            supports_thinking: true,
-            thinking_key: "thinking",
-            thinking_values: ["off", "low", "medium", "high", "max"],
-            supports_sampling_params: true,
-            max_options: 8u64,
-            max_prompt_bytes: 262_144u64,
-        },
-        .Pi => ProviderCapabilities {
-            provider: .Pi,
-            supports_codemode: true,
-            supports_thinking: true,
-            thinking_key: "thinking",
-            thinking_values: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            supports_sampling_params: false,
-            max_options: 1u64,
-            max_prompt_bytes: 262_144u64,
-        },
-        .Codex => ProviderCapabilities {
-            provider: .Codex,
-            supports_codemode: true,
-            supports_thinking: true,
-            thinking_key: "model_reasoning_effort",
-            thinking_values: ["minimal", "low", "medium", "high", "xhigh"],
-            supports_sampling_params: false,
-            max_options: 1u64,
-            max_prompt_bytes: 262_144u64,
-        },
-    }
-}
-
 /// Pure-data fluent builder for one provider turn. Holds owned values so it can
 /// be cloned, patched, and rebuilt for eval target overrides.
 pub struct AgentBuilder {
     pub role: AgentRole,
-    pub provider: Option<ProviderKind> = .None,
+    pub provider: Option<host_blood.agents.ProviderKind> = .None,
     pub model: Option<str> = .None,
     pub thinking: Option<str> = .None,
     pub temperature: Option<f64> = .None,
@@ -83,7 +45,7 @@ pub fn AgentBuilder.new(role: AgentRole) -> AgentBuilder {
     }
 }
 
-pub fn AgentBuilder.provider(move b: AgentBuilder, provider: ProviderKind) -> AgentBuilder {
+pub fn AgentBuilder.provider(move b: AgentBuilder, provider: host_blood.agents.ProviderKind) -> AgentBuilder {
     b.provider = .Some(provider)
     b
 }
@@ -183,70 +145,55 @@ pub fn AgentBuilder.record_trace(move b: AgentBuilder, record: bool) -> AgentBui
     b
 }
 
-priv fn vibe_model_valid(model: str) -> bool {
-    if model.trim().is_empty() || model.len() > 256u64 || model.trim() != model {
-        return false
-    }
-    for scalar in model.chars() {
-        if scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn model_error_reason(provider: ProviderKind, model: str, valid: bool) -> str {
-    let _ = provider
+priv fn model_error_reason(model: str, max_bytes: u64, valid: bool) -> str {
     if model.trim().is_empty() { return "empty" }
-    if model.len() > 256u64 { return "too_large" }
+    if model.len() > max_bytes { return "too_large" }
     if !valid { return "invalid_model" }
     ""
 }
 
 pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError } {
     let .Some(provider) = b.provider else { fail .MissingProvider }
-    let caps = capabilities_for(provider)
+    let spec = host_blood.agents.provider_spec(provider)
 
     if b.model is .Some(model) {
         let valid = match provider {
-            .Vibe => vibe_model_valid(model),
-            .Pi => host_blood.agents.providers.pi.pi_split_model(model.clone()) is .Some(_),
-            .Codex => host_blood.agents.providers.codex.codex_valid_token(model),
+            // `AgentBuilder` applies strict token rules for Vibe/Codex and
+            // `provider/model` splitting for Pi.
+            .Vibe => host_blood.agents.valid_strict_provider_token(model.clone(), spec.max_model_bytes),
+            _ => host_blood.agents.valid_provider_model(spec.clone(), model.clone()),
         }
         if !valid {
             fail .InvalidModel {
                 provider: provider,
                 model: model.clone(),
-                reason: model_error_reason(provider, model.clone(), valid),
+                reason: model_error_reason(model.clone(), spec.max_model_bytes, valid),
             }
         }
     }
 
     let options: Map<str, str> = Map.new()
     if b.thinking is .Some(level) {
-        if !caps.supports_thinking {
+        if !host_blood.agents.provider_thinking_value_valid(spec.clone(), level.clone()) {
             fail .UnsupportedThinking { provider: provider, level: level.clone() }
         }
-        if !caps.thinking_values.contains(level.clone()) {
-            fail .UnsupportedThinking { provider: provider, level: level.clone() }
-        }
-        options.insert(caps.thinking_key.clone(), level)
+        options.insert(spec.thinking_wire_key.clone(), level)
     }
 
     let has_sampling = b.temperature is .Some(_) || b.seed is .Some(_)
-    if has_sampling && !caps.supports_sampling_params {
+    if has_sampling && !spec.supports_sampling_params {
         fail .UnsupportedSamplingParams { provider: provider }
     }
 
-    if options.len() > caps.max_options {
-        fail .TooManyOptions { provider: provider, count: options.len(), max: caps.max_options }
+    if options.len() > spec.max_options {
+        fail .TooManyOptions { provider: provider, count: options.len(), max: spec.max_options }
     }
 
-    if b.prompt.len() > caps.max_prompt_bytes {
-        fail .PromptTooLarge { provider: provider, bytes: b.prompt.len(), max_bytes: caps.max_prompt_bytes }
+    if b.prompt.len() > spec.max_prompt_bytes {
+        fail .PromptTooLarge { provider: provider, bytes: b.prompt.len(), max_bytes: spec.max_prompt_bytes }
     }
 
-    if b.grant is .Some(_) && !caps.supports_codemode {
+    if b.grant is .Some(_) && !spec.supports_codemode {
         fail .CodeModeUnsupported { provider: provider }
     }
 
@@ -262,7 +209,7 @@ pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError 
             request_id: b.request_id,
             effective_selection: host_blood.agents.Selection {
                 configuration: host_blood.agents.Configuration {
-                    agent_id: provider_to_agent_id(provider),
+                    agent_id: spec.agent_id,
                     model: b.model,
                     options: options,
                 },

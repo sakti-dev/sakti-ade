@@ -57,8 +57,7 @@ pub fn provider_list_tool(
             let more = false
             for agent in catalog.agents.view_of() {
                 if agent.availability != .Available
-                    || !(agent.agent_id == "vibe" || agent.agent_id == "mistral-vibe"
-                        || agent.agent_id == "pi" || agent.agent_id == "codex") { continue }
+                    || !is_managed_agent_id(agent.agent_id.clone()) { continue }
                 if has_disabled {
                     let disabled = sql.scalar_opt<i64>(
                         "SELECT 1 FROM agents_disabled WHERE agent_id=?",

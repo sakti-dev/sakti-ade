@@ -1,12 +1,7 @@
 namespace host_blood.evals.cli
 
-priv fn parse_provider(raw: str) -> Option<host_blood.agents.runtime.ProviderKind> {
-    match raw {
-        "vibe" | "mistral-vibe" => .Some(.Vibe),
-        "pi" => .Some(.Pi),
-        "codex" => .Some(.Codex),
-        _ => .None,
-    }
+priv fn parse_provider(raw: str) -> Option<host_blood.agents.ProviderKind> {
+    host_blood.agents.provider_spec_by_id(raw).map { move s => s.kind }
 }
 
 priv fn parse_tiers(raw: str) -> Vec<host_blood.evals.GraderTier> {
@@ -175,7 +170,7 @@ pub fn main() -> u8 {
                 }
                 let judge_builder = host_blood.evals.definitions.default_judge_builder()
                 let eff_judge = host_blood.evals.resolve_judge_builder(judge_builder.clone(), opts.clone())
-                let jp: Option<str> = if opts.no_judge { .None } else { eff_judge.provider.map { move p => host_blood.agents.runtime.provider_to_agent_id(p) } }
+                let jp: Option<str> = if opts.no_judge { .None } else { eff_judge.provider.map { move p => host_blood.agents.provider_spec(p).agent_id } }
                 let jm: Option<str> = if opts.no_judge { .None } else { eff_judge.model.clone() }
                 let jt: Option<str> = if opts.no_judge { .None } else { eff_judge.thinking.clone() }
                 let meta = host_blood.evals.RunMeta {
