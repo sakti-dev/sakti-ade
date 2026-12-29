@@ -89,14 +89,6 @@ priv struct FzMemberRow {
     pub directory_id: str,
 }
 
-priv fn fz_table_exists(name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let count = sql.scalar<i64>(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [sql.text(name)],
-    )?
-    count > 0i64
-}
-
 priv fn fz_full_oid(value: str) -> bool {
     if value.len() != 40u64 && value.len() != 64u64 { return false }
     for byte in std.bytes.of_str(value).view_of() {
@@ -227,7 +219,7 @@ priv fn fz_split_nul(raw: Vec<u8>) -> Vec<str> {
 priv fn fz_selection(mission_id: str) -> Option<(str, u64, host_blood.missions.specify.OrchestrationModes)> needs {
     sql.Db,
 } fails { sql.Error } {
-    if !fz_table_exists("orchestration_approvals")? || !fz_table_exists("orchestration_submissions")? {
+    if !host_blood.db.sql_table_exists("orchestration_approvals")? || !host_blood.db.sql_table_exists("orchestration_submissions")? {
         return .None
     }
     let found = sql.query_opt<FzSubmissionRow>(
@@ -296,7 +288,7 @@ priv fn fz_freeze_steps(
 priv fn fz_member(mission_id: str, revision: u64, project_id: str) -> Option<FreezeMember> needs {
     sql.Db,
 } fails { sql.Error } {
-    if !fz_table_exists("build_members")? { return .None }
+    if !host_blood.db.sql_table_exists("build_members")? { return .None }
     let revision_i64 = revision.to_i64()
     let found = sql.query_opt<FzMemberRow>(
         "SELECT b.build_id AS build_id,m.project_id AS project_id,m.base_commit AS base_commit,m.branch AS branch,m.location AS location,m.path AS path,m.directory_id AS directory_id
@@ -411,7 +403,7 @@ priv fn fz_check_matches(
 }
 
 priv fn fz_stored_check(build_id: str, step_id: str) -> Option<FreezeCheckReceipt> needs { sql.Db } fails { sql.Error } {
-    if !fz_table_exists("blood_leader_freeze_checks")? { return .None }
+    if !host_blood.db.sql_table_exists("blood_leader_freeze_checks")? { return .None }
     let raw_opt = sql.scalar_opt<str>(
         "SELECT check_json FROM blood_leader_freeze_checks WHERE build_id=? AND step_id=?",
         [sql.text(build_id), sql.text(step_id)],

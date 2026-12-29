@@ -218,30 +218,6 @@ priv fn sgr_uuid(value: str) -> bool {
     true
 }
 
-priv fn sgr_text_cell(
-    rows: sql.Rows, row: u64, column: u64,
-) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    text.to_owned()
-}
-
-priv fn sgr_opt_text_cell(
-    rows: sql.Rows, row: u64, column: u64,
-) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.to_owned())
-}
-
-priv fn sgr_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
-    if rows.is_empty() { fail .Store }
-    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
-    let value = cell.as_i64() ?? fail .Store
-    value != 0i64
-}
-
 priv fn sgr_table_exists(
     tx: sql.Tx, name: str,
 ) -> bool needs { sql.Db } fails { WorkspaceRecoveryError } {
@@ -249,7 +225,7 @@ priv fn sgr_table_exists(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [sql.text(name)],
     ) catch { _ => fail .Store }
-    sgr_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn sgr_row(rows: sql.Rows, index: u64) -> SgrRow fails {
@@ -258,16 +234,16 @@ priv fn sgr_row(rows: sql.Rows, index: u64) -> SgrRow fails {
     let .Some(background_cell) = host_blood.db.sql_val_at(rows, index, 10u64) else { fail .Store }
     let background_value = background_cell.as_i64() ?? fail .Store
     SgrRow {
-        id: sgr_text_cell(rows, index, 0u64)?,
-        scope: sgr_text_cell(rows, index, 1u64)?,
-        parent: sgr_text_cell(rows, index, 2u64)?,
-        op: sgr_text_cell(rows, index, 3u64)?,
-        selection: sgr_text_cell(rows, index, 4u64)?,
-        stamp: sgr_text_cell(rows, index, 5u64)?,
-        state: sgr_text_cell(rows, index, 6u64)?,
-        witness: sgr_opt_text_cell(rows, index, 7u64)?,
-        reason: sgr_opt_text_cell(rows, index, 8u64)?,
-        parent_selection: sgr_text_cell(rows, index, 9u64)?,
+        id: wr_sql_text_cell(rows, index, 0u64)?,
+        scope: wr_sql_text_cell(rows, index, 1u64)?,
+        parent: wr_sql_text_cell(rows, index, 2u64)?,
+        op: wr_sql_text_cell(rows, index, 3u64)?,
+        selection: wr_sql_text_cell(rows, index, 4u64)?,
+        stamp: wr_sql_text_cell(rows, index, 5u64)?,
+        state: wr_sql_text_cell(rows, index, 6u64)?,
+        witness: wr_sql_optional_text_cell(rows, index, 7u64)?,
+        reason: wr_sql_optional_text_cell(rows, index, 8u64)?,
+        parent_selection: wr_sql_text_cell(rows, index, 9u64)?,
         background: background_value != 0i64,
     }
 }
@@ -314,7 +290,7 @@ priv fn sgr_no_effects(
     let rows = host_blood.db.sql_rows_tx(tx, SGR_NO_EFFECTS_SQL, [
         sql.text(attempt_id),
     ]) catch { _ => fail .Store }
-    sgr_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn sgr_old_has_effects(
@@ -342,7 +318,7 @@ priv fn sgr_plan_legacy_current(
         sql.text(parent),
         sql.text(selection),
     ]) catch { _ => fail .Store }
-    sgr_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn sgr_plan_legacy_stamp(
@@ -353,7 +329,7 @@ priv fn sgr_plan_legacy_stamp(
         sql.text(selection),
     ]) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
-    let raw = sgr_text_cell(rows, 0u64, 0u64)?
+    let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
     .Some(host_blood.missions.specify.reference_digest(raw))
 }
 
@@ -380,14 +356,14 @@ priv fn sgr_parent_stamp_plan(
         let owns = host_blood.db.sql_rows_tx(tx, SGR_PLAN_OWNS_SQL, [
             sql.text(parent.clone()),
         ]) catch { _ => fail .Store }
-        if sgr_flag(owns)? { return .None }
+        if wr_sql_flag(owns)? { return .None }
         if !sgr_plan_legacy_current(tx, parent.clone(), selection.clone())? {
             return .None
         }
         return sgr_plan_legacy_stamp(tx, parent, selection)?
     }
-    let logical = sgr_text_cell(rows, 0u64, 0u64)?
-    let revision = sgr_opt_text_cell(rows, 0u64, 1u64)?
+    let logical = wr_sql_text_cell(rows, 0u64, 0u64)?
+    let revision = wr_sql_optional_text_cell(rows, 0u64, 1u64)?
     let .Some(saved_revision) = revision else { return .None }
     let .Some(current_revision) = SubagentRecoveryAuthority.plan_registry_revision(
         path, logical,
@@ -398,7 +374,7 @@ priv fn sgr_parent_stamp_plan(
         sql.int(if background { 1i64 } else { 0i64 }),
     ]) catch { _ => fail .Store }
     if plan_rows.is_empty() { return .None }
-    let raw = sgr_text_cell(plan_rows, 0u64, 0u64)?
+    let raw = wr_sql_text_cell(plan_rows, 0u64, 0u64)?
     .Some(host_blood.missions.specify.reference_digest(raw))
 }
 
@@ -417,7 +393,7 @@ priv fn sgr_parent_stamp(
                 sql.text(selection),
             ]) catch { _ => fail .Store }
             if rows.is_empty() { return .None }
-            let raw = sgr_text_cell(rows, 0u64, 0u64)?
+            let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
             .Some(host_blood.missions.specify.reference_digest(raw))
         },
         "specify" => {
@@ -427,7 +403,7 @@ priv fn sgr_parent_stamp(
                 sql.int(if background { 1i64 } else { 0i64 }),
             ]) catch { _ => fail .Store }
             if rows.is_empty() { return .None }
-            let raw = sgr_text_cell(rows, 0u64, 0u64)?
+            let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
             .Some(host_blood.missions.specify.reference_digest(raw))
         },
         _ => .None,
@@ -464,7 +440,7 @@ priv fn sgr_runtime_enabled(
         "SELECT EXISTS(SELECT 1 FROM agents_disabled WHERE agent_id=?1)",
         [sql.text(agent)],
     ) catch { _ => fail .Store }
-    !sgr_flag(rows)?
+    !wr_sql_flag(rows)?
 }
 
 priv fn sgr_validate_proof(

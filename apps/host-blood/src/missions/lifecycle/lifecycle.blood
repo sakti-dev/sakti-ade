@@ -313,7 +313,7 @@ priv fn lc_snapshot_legacy(
     let result_phase = ""
     let result_raw: Option<str> = .None
     let result_review: Option<str> = .None
-    let has_delivery = lc_table_exists(tx, "blood_delivery_results")?
+    let has_delivery = host_blood.db.sql_table_exists_tx(tx, "blood_delivery_results")?
     if has_delivery {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT phase,result,review_id FROM blood_delivery_results WHERE build_id=?",
@@ -326,7 +326,7 @@ priv fn lc_snapshot_legacy(
         }
     }
 
-    let has_slices = lc_table_exists(tx, "work_slices")?
+    let has_slices = host_blood.db.sql_table_exists_tx(tx, "work_slices")?
     let slice_state = ""
     let slice_error: Option<str> = .None
     if has_slices {
@@ -340,7 +340,7 @@ priv fn lc_snapshot_legacy(
         }
     }
 
-    if slice_state == "" && lc_table_exists(tx, "slice_generations")? {
+    if slice_state == "" && host_blood.db.sql_table_exists_tx(tx, "slice_generations")? {
         let generations = host_blood.db.sql_rows_tx(tx, 
             "SELECT state,error_code FROM slice_generations WHERE build_id=?",
             [sql.text(build_id.clone())],
@@ -369,7 +369,7 @@ priv fn lc_snapshot_legacy(
         }
     }
 
-    if slice_state == "" && lc_table_exists(tx, "build_authorizations")? {
+    if slice_state == "" && host_blood.db.sql_table_exists_tx(tx, "build_authorizations")? {
         let auth = host_blood.db.sql_rows_tx(tx, 
             "SELECT state,error FROM build_authorizations WHERE build_id=?",
             [sql.text(build_id.clone())],
@@ -514,7 +514,7 @@ priv struct LcReviewRow {
 priv fn lc_read_review(tx: sql.Tx, build_id: str) -> LcReviewRow needs { sql.Db } fails { sql.Error, host_blood.missions.delivery.Error } {
     let phase = ""
     let raw: Option<str> = .None
-    if lc_table_exists(tx, "blood_multi_reviews")? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_reviews")? {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT phase,review_json FROM blood_multi_reviews WHERE build_id=?",
             [sql.text(build_id)],
@@ -568,7 +568,7 @@ priv fn lc_read_multi_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql
     let phase = ""
     let review_id: Option<str> = .None
     let error_code: Option<str> = .None
-    if lc_table_exists(tx, "blood_multi_merge_operations")? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_operations")? {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT phase,review_id,error_code FROM blood_multi_merge_operations
              WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
@@ -579,8 +579,8 @@ priv fn lc_read_multi_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql
             review_id = lc_text_at(rows, 0, 1)
             error_code = lc_text_at(rows, 0, 2)
         }
-        if lc_table_exists(tx, "blood_multi_merge_repairs")?
-            && lc_table_exists(tx, "blood_multi_merge_steps")?
+        if host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_repairs")?
+            && host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_steps")?
         {
             let repairs = host_blood.db.sql_rows_tx(tx, 
                 "SELECT o.state,o.review_id,o.reason,
@@ -631,7 +631,7 @@ priv fn lc_read_multi_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sql
 }
 
 priv fn lc_multi_all_merged(tx: sql.Tx, build_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if !lc_table_exists(tx, "blood_multi_pins")? || !lc_table_exists(tx, "blood_multi_merge_receipts")? {
+    if !host_blood.db.sql_table_exists_tx(tx, "blood_multi_pins")? || !host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_receipts")? {
         return false
     }
     let pin_rows = host_blood.db.sql_rows_tx(tx, 
@@ -654,7 +654,7 @@ priv fn lc_read_legacy_merge(tx: sql.Tx, build_id: str) -> LcMergeRow needs { sq
     let phase = ""
     let review_id: Option<str> = .None
     let error_code: Option<str> = .None
-    if lc_table_exists(tx, "blood_merge_operations")? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_merge_operations")? {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT phase,review_id,error_code FROM blood_merge_operations
              WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
@@ -697,7 +697,7 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
 
     let gate_revision = mission_revision
     let gate_build: Option<str> = .None
-    if lc_table_exists(tx, "mission_delivery_gate")? {
+    if host_blood.db.sql_table_exists_tx(tx, "mission_delivery_gate")? {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
             [sql.text(mission_id)],
@@ -711,7 +711,7 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
         }
     }
 
-    if lc_table_exists(tx, "blood_multi_builds")? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_builds")? {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT build_id,revision FROM blood_multi_builds
              WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
@@ -731,7 +731,7 @@ priv fn lc_mission_state(tx: sql.Tx, mission_id: str) -> LcMission needs { sql.D
 
     let build_id = gate_build
     let revision = gate_revision
-    if lc_table_exists(tx, "build_authorizations")? {
+    if host_blood.db.sql_table_exists_tx(tx, "build_authorizations")? {
         let rows = host_blood.db.sql_rows_tx(tx, 
             "SELECT build_id,revision FROM build_authorizations
              WHERE mission_id=? ORDER BY rowid DESC LIMIT 1",
@@ -858,7 +858,7 @@ priv fn lc_prepare_resume(
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
-                lc_exec_script_tx(tx, LIFECYCLE_RESUME_SCHEMA)?
+                host_blood.db.sql_exec_script_tx(tx, LIFECYCLE_RESUME_SCHEMA)?
                 let existing = host_blood.db.sql_rows_tx(tx,
                     "SELECT completed,build_id FROM blood_lifecycle_resumes
                      WHERE mission_id=? AND request_id=?",
@@ -913,7 +913,7 @@ priv fn lc_prepare_resume(
 /// attempt id. A legacy Build interrupted before its Worker row exists is also
 /// refused rather than launched as a replacement.
 priv fn lc_legacy_worker_unresumable(tx: sql.Tx, mission_id: str, build_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if lc_table_exists(tx, "work_slices")? {
+    if host_blood.db.sql_table_exists_tx(tx, "work_slices")? {
         let slices = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM work_slices
              WHERE build_id=? AND state='interrupted' AND error_code='host_interrupted'
@@ -933,7 +933,7 @@ priv fn lc_legacy_worker_unresumable(tx: sql.Tx, mission_id: str, build_id: str)
     }
     // A Rust-written current Build records its interrupted Worker in
     // slice_generations before any legacy Work Slice exists.
-    if lc_table_exists(tx, "slice_generations")? {
+    if host_blood.db.sql_table_exists_tx(tx, "slice_generations")? {
         let generations = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM slice_generations
              WHERE build_id=? AND state='interrupted' AND error_code='host_interrupted' LIMIT 1",
@@ -943,7 +943,7 @@ priv fn lc_legacy_worker_unresumable(tx: sql.Tx, mission_id: str, build_id: str)
             return !handoff_eligible_tx(tx, mission_id.clone(), build_id.clone())
         }
     }
-    if lc_table_exists(tx, "build_authorizations")? {
+    if host_blood.db.sql_table_exists_tx(tx, "build_authorizations")? {
         let auth = host_blood.db.sql_rows_tx(tx, 
             "SELECT 1 FROM build_authorizations
              WHERE build_id=? AND state='interrupted' AND error='host_interrupted' LIMIT 1",
@@ -955,7 +955,7 @@ priv fn lc_legacy_worker_unresumable(tx: sql.Tx, mission_id: str, build_id: str)
 }
 
 priv fn lc_is_multi_build(tx: sql.Tx, build_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if !lc_table_exists(tx, "blood_multi_builds")? {
+    if !host_blood.db.sql_table_exists_tx(tx, "blood_multi_builds")? {
         return false
     }
     let rows = host_blood.db.sql_rows_tx(tx, 
@@ -1256,7 +1256,7 @@ priv fn lc_resume_multi_verify(
         if !seen.is_empty() {
             return ()
         }
-        if !lc_table_exists(tx, "blood_multi_reviews")? {
+        if !host_blood.db.sql_table_exists_tx(tx, "blood_multi_reviews")? {
             return ()
         }
         let rows = host_blood.db.sql_rows_tx(tx, 
@@ -1290,7 +1290,7 @@ priv fn lc_resume_multi_verify(
         }
         // Queue the same retry state as Verify Retry. Never create or alter a
         // Merge authorization.
-        if lc_table_exists(tx, "blood_multi_merge_operations")? {
+        if host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_operations")? {
             let active = host_blood.db.sql_rows_tx(tx, 
                 "SELECT 1 FROM blood_multi_merge_operations
                  WHERE build_id=? AND phase IN ('queued','running','done') LIMIT 1",
@@ -1359,7 +1359,7 @@ priv fn lc_resume_legacy_verify(
         if !seen.is_empty() {
             return ()
         }
-        if !lc_table_exists(tx, "blood_delivery_results")? {
+        if !host_blood.db.sql_table_exists_tx(tx, "blood_delivery_results")? {
             return ()
         }
         let rows = host_blood.db.sql_rows_tx(tx, 
@@ -1391,7 +1391,7 @@ priv fn lc_resume_legacy_verify(
         if !interrupted {
             return ()
         }
-        if lc_table_exists(tx, "blood_merge_operations")? {
+        if host_blood.db.sql_table_exists_tx(tx, "blood_merge_operations")? {
             let active = host_blood.db.sql_rows_tx(tx, 
                 "SELECT 1 FROM blood_merge_operations
                  WHERE build_id=? AND phase IN ('queued','running','done') LIMIT 1",
@@ -1438,24 +1438,6 @@ priv fn lc_resume_legacy_verify(
 }
 
 // --- Cells and helpers ------------------------------------------------------
-
-priv fn lc_exec_script_tx(tx: sql.Tx, script: str) needs { sql.Db } fails { sql.Error } {
-    for part in script.split(";") {
-        let stmt = part.trim()
-        if stmt.is_empty() { continue }
-        let _ = host_blood.db.sql_exec_tx(tx, stmt.clone(), [])?
-    }
-}
-
-priv fn lc_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let count = tx.scalar_opt<i64>(
-        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
-    )?
-    match count {
-        .Some(value) => value > 0i64,
-        .None => false,
-    }
-}
 
 priv fn lc_text(rows: sql.Rows, ordinal: u64, column: u64) -> str fails { host_blood.missions.delivery.Error } {
     match lc_text_at(rows, ordinal, column) {

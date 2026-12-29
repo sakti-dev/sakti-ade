@@ -185,16 +185,6 @@ priv struct PreferencesConfigurationRow {
     pub configuration: str,
 }
 
-priv fn preferences_require_existing(path: str) needs { std.sys.Fs } fails { ConfigError } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(value) => value,
-        .Err(_) => fail .StoreUnavailable,
-    }
-    if !exists {
-        fail .StoreUnavailable
-    }
-}
-
 priv fn preferences_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
     let found = tx.scalar_opt<i64>(
         sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
@@ -430,7 +420,7 @@ priv fn preferences_pin_was_pinned_tx(tx: sql.Tx, agent_id: str) -> bool needs {
 // --- Preferences operations --------------------------------------------------
 
 priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
-    preferences_require_existing(path)?
+    profiles_require_existing(path)?
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> AgentPreferences {
@@ -448,7 +438,7 @@ priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.
 priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferences needs { Catalog, std.sys.Fs, std.sys.Clock } fails { ConfigError } {
     let request = preferences_canonical_update(input)?
     let body = std.json.encode(request.clone())
-    preferences_require_existing(path)?
+    profiles_require_existing(path)?
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> AgentPreferences {
@@ -606,7 +596,7 @@ priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferenc
 priv fn preferences_record(path: str, input: RecordAgentSelection) -> AgentPreferences needs { Catalog, std.sys.Fs, std.sys.Clock } fails { ConfigError } {
     let request = preferences_canonical_record(input)?
     let body = std.json.encode(request.clone())
-    preferences_require_existing(path)?
+    profiles_require_existing(path)?
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> AgentPreferences {

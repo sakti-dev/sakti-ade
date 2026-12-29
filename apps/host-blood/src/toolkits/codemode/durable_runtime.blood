@@ -52,7 +52,7 @@ pub fn execute_durable(
         scope: kind, conversation_id,
         turn_id: scope.attempt_id.clone(), script_id: script_id.clone(),
     }
-    let started_ms = host_blood.plan.now_ms()
+    let started_ms = host_blood.util.now_ms()
     let _ = admit_durable_run(path, owner, script.code, started_ms) ?? fail .Unavailable
     let state = try {
         let snapshot = load_conversation_store(path, kind, owner.conversation_id) ?? fail RuntimeError.Unavailable
@@ -93,7 +93,7 @@ priv fn finish_durable_error(
             sql.tx_write(|mut tx: sql.Tx| -> bool {
                 let _ = settle_durable_run(tx, owner, DurableRunFinish {
                     status, error_message: .Some(message),
-                    ended_ms: std.num.max(started_ms, host_blood.plan.now_ms()),
+                    ended_ms: std.num.max(started_ms, host_blood.util.now_ms()),
                 }) ?? fail .Unavailable
                 true
             })?
@@ -110,7 +110,7 @@ priv fn publish_durable_outcome(
         let produced = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> Outcome {
                 if Cancellation.requested(scope) { fail .Cancelled }
-                let ended_ms = std.num.max(started_ms, host_blood.plan.now_ms())
+                let ended_ms = std.num.max(started_ms, host_blood.util.now_ms())
                 let status = match state.status {
                     .Completed => DurableRunStatus.Completed,
                     .TimedOut => DurableRunStatus.TimedOut,

@@ -521,16 +521,8 @@ priv fn cd_digest(material: str) -> str {
     cd_hex_lower(std.hash.blake3(std.bytes.of_str(material)))
 }
 
-priv fn cd_split_path(path: str) -> Vec<str> {
-    let parts: Vec<str> = []
-    for part in path.split("/") {
-        if !part.is_empty() { parts.push(part.clone()) }
-    }
-    parts
-}
-
 priv fn cd_basename(path: str) -> str {
-    let parts = cd_split_path(path)
+    let parts = cb_split_path(path)
     if parts.is_empty() { return path.clone() }
     parts[parts.len() - 1u64].clone()
 }
@@ -550,7 +542,7 @@ priv fn cd_safe_directory(path: str) -> bool needs { std.sys.Fs } {
     if !std.path.is_abs(path.clone()) { return false }
     let resolved = std.path.resolve(path.clone()) catch { std.sys.IoError { .. } => return false }
     if resolved != path { return false }
-    let parts = cd_split_path(path.clone())
+    let parts = cb_split_path(path.clone())
     if parts.is_empty() { return false }
     let current = "/"
     let count = parts.len()
@@ -635,7 +627,7 @@ priv fn cd_uuid4(text: str) -> bool {
 }
 
 priv fn cd_worker_parts(path: str) -> Option<(str, str)> {
-    let parts = cd_split_path(path)
+    let parts = cb_split_path(path)
     let n = parts.len()
     if n < 4u64 { return .None }
     if parts[n - 4u64] != "missions" || parts[n - 2u64] != "workers" { return .None }

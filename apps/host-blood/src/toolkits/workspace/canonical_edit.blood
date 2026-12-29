@@ -439,18 +439,6 @@ priv fn ce_group_ops(ops: Vec<CeLineOp>, radius: u64) -> Vec<Vec<CeLineOp>> {
     groups
 }
 
-priv fn ce_hunk_range(start: u64, end: u64) -> str {
-    let beginning = start + 1u64
-    let len = if end > start { end - start } else { 0u64 }
-    if len == 1u64 {
-        return "${beginning}"
-    }
-    if len == 0u64 {
-        return "${beginning - 1u64},0"
-    }
-    "${beginning},${len}"
-}
-
 priv fn ce_append_change(mut out: str, tag: str, token: str) {
     out.push(tag)
     out.push(token.clone())
@@ -474,7 +462,7 @@ priv fn ce_unified_diff(before: str, after: str) -> str {
         let old_end = last.old_start + last.old_len
         let new_start = first.new_start
         let new_end = last.new_start + last.new_len
-        out.push("@@ -${ce_hunk_range(old_start, old_end)} +${ce_hunk_range(new_start, new_end)} @@\n")
+        out.push("@@ -${cp_hunk_range(old_start, old_end)} +${cp_hunk_range(new_start, new_end)} @@\n")
         for op in group.view_of() {
             if op.kind == "equal" {
                 let k = 0u64

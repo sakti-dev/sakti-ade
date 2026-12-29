@@ -331,14 +331,6 @@ priv fn store_exists(path: str) -> () needs { std.sys.Fs } fails { PreviewError 
     }
 }
 
-priv fn table_exists_sql(name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let count = sql.scalar<i64>(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
-        [sql.text(name)],
-    )?
-    count > 0i64
-}
-
 priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -372,7 +364,7 @@ priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, st
         if gate_build is .Some(_) {
             return true
         }
-        if !table_exists_sql("build_authorizations")? {
+        if !host_blood.db.sql_table_exists("build_authorizations")? {
             return false
         }
         let found = sql.scalar_opt<i64>(
@@ -386,7 +378,7 @@ priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, st
 priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-        if !table_exists_sql("orchestration_submissions")? { return false }
+        if !host_blood.db.sql_table_exists("orchestration_submissions")? { return false }
         let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM orchestration_submissions WHERE mission_id=? AND revision=? LIMIT 1",
             [sql.text(mission_id), sql.int(revision.to_i64())],
@@ -1158,21 +1150,21 @@ priv fn build_has_project_at(db_path: str, build_id: str, project_id: str) -> bo
 /// True when the Build authorized this Project through Single-Project
 /// admission, a Rust `build_members` row, or a Multi-Project graph pin.
 priv fn build_has_project(build_id: str, project_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if table_exists_sql("build_admissions")? {
+    if host_blood.db.sql_table_exists("build_admissions")? {
         let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM build_admissions WHERE build_id=? AND project_id=? LIMIT 1",
             [sql.text(build_id.clone()), sql.text(project_id.clone())],
         )?
         if found is .Some(_) { return true }
     }
-    if table_exists_sql("build_members")? {
+    if host_blood.db.sql_table_exists("build_members")? {
         let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM build_members WHERE build_id=? AND project_id=? LIMIT 1",
             [sql.text(build_id.clone()), sql.text(project_id.clone())],
         )?
         if found is .Some(_) { return true }
     }
-    if table_exists_sql("blood_multi_pins")? {
+    if host_blood.db.sql_table_exists("blood_multi_pins")? {
         let found = sql.scalar_opt<i64>(
             "SELECT 1 FROM blood_multi_pins WHERE build_id=? AND project_id=? LIMIT 1",
             [sql.text(build_id.clone()), sql.text(project_id.clone())],
@@ -1438,7 +1430,7 @@ priv fn approved_documents(path: str, mission_id: str, revision: u64) -> Map<str
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     let loaded: Option<Vec<PreviewReferenceRow>> = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
-            if !table_exists_sql("specify_revision_references")? {
+            if !host_blood.db.sql_table_exists("specify_revision_references")? {
                 Option.None
             } else {
                 let rows = sql.query_as<PreviewReferenceRow>(

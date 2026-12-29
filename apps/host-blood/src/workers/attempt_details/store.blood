@@ -483,15 +483,6 @@ priv fn ad_parse_selection(raw: str, allow_managed_vibe: bool) -> ParsedSelectio
 
 // --- Mission, Build and declarations ---------------------------------------
 
-priv fn ad_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
-}
-
 priv fn ad_effective_mode_canonical(
     tx: sql.Tx, mission_id: str,
 ) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db } fails { sql.Error } {
@@ -502,7 +493,7 @@ priv fn ad_effective_mode_canonical(
         )?
         if !rows.is_empty() {
             let .Some(label) = ad_optional_text(rows, 0, 0) else { fail sql.Error.Decode }
-            let .Some(parsed) = ad_mode_from_label(label) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.workers.capability_mode_from_label(label) else { fail sql.Error.Decode }
             return .Some(parsed)
         }
     }
@@ -512,7 +503,7 @@ priv fn ad_effective_mode_canonical(
         )?
         if !rows.is_empty() {
             let .Some(label) = ad_optional_text(rows, 0, 0) else { fail sql.Error.Decode }
-            let .Some(parsed) = ad_mode_from_label(label) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.workers.capability_mode_from_label(label) else { fail sql.Error.Decode }
             return .Some(parsed)
         }
     }
@@ -522,7 +513,7 @@ priv fn ad_effective_mode_canonical(
         )?
         if !rows.is_empty() {
             let .Some(label) = ad_optional_text(rows, 0, 0) else { fail sql.Error.Decode }
-            let .Some(parsed) = ad_mode_from_label(label) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.workers.capability_mode_from_label(label) else { fail sql.Error.Decode }
             return .Some(parsed)
         }
     }

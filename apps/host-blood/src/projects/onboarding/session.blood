@@ -366,11 +366,7 @@ pub fn complete(approved: ApprovedReview) -> ReviewResult needs { Store, Review 
 
 /// Wall-clock milliseconds, the timestamp every Store and journal commit carries.
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns <= 0 {
-        return 0
-    }
-    ns.to_u64() / 1000000
+    host_blood.util.now_ms()
 }
 
 // ---------------------------------------------------------------------------------------------

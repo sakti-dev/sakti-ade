@@ -223,21 +223,6 @@ priv enum ObObserved {
     },
 }
 
-priv fn ob_text_cell(
-    rows: sql.Rows, row: u64, column: u64,
-) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    text.to_owned()
-}
-
-priv fn ob_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
-    if rows.is_empty() { fail .Store }
-    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
-    let value = cell.as_i64() ?? fail .Store
-    value != 0i64
-}
-
 /// Canonical lowercase UUIDv4, matching Rust's `valid_id`.
 priv fn ob_valid_id(value: str) -> bool {
     if !host_blood.missions.specify.valid_uuid(value) { return false }
@@ -266,7 +251,7 @@ priv fn ob_approval(
             sql.text(attempt),
         ],
     ) catch { _ => fail .Store }
-    ob_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn ob_has_effects(
@@ -282,7 +267,7 @@ priv fn ob_has_effects(
             sql.text(attempt),
         ],
     ) catch { _ => fail .Store }
-    ob_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn ob_witness_json(doc: ObDocument) -> Option<str> {
@@ -427,7 +412,7 @@ priv fn ob_mission_project(
         [sql.text(mission)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
-    .Some(ob_text_cell(rows, 0u64, 0u64)?)
+    .Some(wr_sql_text_cell(rows, 0u64, 0u64)?)
 }
 
 priv fn ob_document(
@@ -438,7 +423,7 @@ priv fn ob_document(
         [sql.text(project)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
-    .Some(ob_text_cell(rows, 0u64, 0u64)?)
+    .Some(wr_sql_text_cell(rows, 0u64, 0u64)?)
 }
 
 priv fn ob_observe(

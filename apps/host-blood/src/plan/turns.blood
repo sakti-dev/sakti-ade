@@ -224,11 +224,7 @@ pub fn request_uuid(text: str) -> Option<str> {
 
 /// Wall-clock milliseconds, the timestamp every Store and journal commit carries.
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns <= 0 {
-        return 0
-    }
-    ns.to_u64() / 1000000
+    host_blood.util.now_ms()
 }
 
 /// The process-local handle for one accepted, still running turn.
@@ -486,19 +482,9 @@ priv fn close_run(run: Run) needs { host_blood.agents.Adapter } {
     match closed {
         .Ok(_) => (),
         .Err(error) => {
-            let code = adapter_error_code(error)
+            let code = host_blood.agents.runtime.adapter_error_code(error)
             let _ = dbg("plan_run_close_failed run=${run.adapter_run_id} code=$code")
         },
-    }
-}
-
-/// A stable text code for a typed adapter failure.
-priv fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
-    match error {
-        .Unavailable => "unavailable",
-        .AuthRequired => "auth_required",
-        .Failed => "failed",
-        .TimedOut => "timed_out",
     }
 }
 

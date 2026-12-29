@@ -22,12 +22,7 @@ pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
 
 /// Decode the stored spelling. Unknown text is not a default; callers refuse it.
 pub fn permission_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
+    host_blood.workers.capability_mode_from_label(label)
 }
 
 priv fn permission_require_existing(path: str) needs { std.sys.Fs } fails { StoreError } {

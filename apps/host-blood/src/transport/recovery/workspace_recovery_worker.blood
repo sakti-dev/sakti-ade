@@ -154,21 +154,6 @@ priv fn wrc_table_exists(tx: sql.Tx, name: str) -> bool needs {
     (cell.as_i64() ?? fail .Store) != 0i64
 }
 
-priv fn wrc_text(rows: sql.Rows, row: u64, column: u64) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    text.to_owned()
-}
-
-priv fn wrc_optional_text(
-    rows: sql.Rows, row: u64, column: u64,
-) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.to_owned())
-}
-
 priv fn wrc_i64(
     rows: sql.Rows, row: u64, column: u64,
 ) -> i64 fails { WorkspaceRecoveryError } {
@@ -340,7 +325,7 @@ priv fn wrc_authorized(
         [sql.text(mid.clone())],
     ) catch { error => fail wrc_db_error(error) }
     if build_rows.is_empty() { return .None }
-    let build = wrc_text(build_rows, 0u64, 0u64)?
+    let build = wr_sql_text_cell(build_rows, 0u64, 0u64)?
     let ledger_rows = host_blood.db.sql_rows_tx(tx,
         "SELECT b.mission_id,b.revision,b.specification FROM build_authorizations b
          JOIN mission_delivery_gate d USING(mission_id,build_id)
@@ -349,9 +334,9 @@ priv fn wrc_authorized(
         [sql.text(build.clone())],
     ) catch { error => fail wrc_db_error(error) }
     if ledger_rows.is_empty() { return .None }
-    let mission = wrc_text(ledger_rows, 0u64, 0u64)?
+    let mission = wr_sql_text_cell(ledger_rows, 0u64, 0u64)?
     let revision = wrc_u64(ledger_rows, 0u64, 1u64)?
-    let specification = wrc_text(ledger_rows, 0u64, 2u64)?
+    let specification = wr_sql_text_cell(ledger_rows, 0u64, 2u64)?
     if wrc_exists_one(
         tx,
         "SELECT EXISTS(SELECT 1 FROM build_members WHERE build_id=?1 AND state!='ready')",
@@ -374,9 +359,9 @@ priv fn wrc_authorized(
         ],
     ) catch { error => fail wrc_db_error(error) }
     if approved_rows.is_empty() { return .None }
-    let origin = wrc_text(approved_rows, 0u64, 0u64)?
-    let source = wrc_optional_text(approved_rows, 0u64, 1u64)?
-    let content_raw = wrc_text(approved_rows, 0u64, 2u64)?
+    let origin = wr_sql_text_cell(approved_rows, 0u64, 0u64)?
+    let source = wr_sql_optional_text_cell(approved_rows, 0u64, 1u64)?
+    let content_raw = wr_sql_text_cell(approved_rows, 0u64, 2u64)?
     let content = std.json.decode<host_blood.missions.specify.ReferenceContent>(content_raw) ?? fail .Store
     if spec.mission_id != mid
         || spec.revision != revision
@@ -399,13 +384,13 @@ priv fn wrc_authorized(
     for index in 0..member_rows.len() {
         let present = wrc_flag(member_rows, index, 7u64)?
         if !present { fail .Store }
-        let id = wrc_text(member_rows, index, 0u64)?
-        let base_branch = wrc_text(member_rows, index, 1u64)?
-        let base_commit = wrc_text(member_rows, index, 2u64)?
-        let branch = wrc_text(member_rows, index, 3u64)?
-        let location = wrc_text(member_rows, index, 4u64)?
-        let path = wrc_text(member_rows, index, 5u64)?
-        let directory_id = wrc_text(member_rows, index, 6u64)?
+        let id = wr_sql_text_cell(member_rows, index, 0u64)?
+        let base_branch = wr_sql_text_cell(member_rows, index, 1u64)?
+        let base_commit = wr_sql_text_cell(member_rows, index, 2u64)?
+        let branch = wr_sql_text_cell(member_rows, index, 3u64)?
+        let location = wr_sql_text_cell(member_rows, index, 4u64)?
+        let path = wr_sql_text_cell(member_rows, index, 5u64)?
+        let directory_id = wr_sql_text_cell(member_rows, index, 6u64)?
         members.push(WrcMember {
             id: id, base_branch: base_branch, base_commit: base_commit,
             branch: branch, location: location, path: path, directory_id: directory_id,
@@ -430,9 +415,9 @@ priv fn wrc_authorized(
             ],
         ) catch { error => fail wrc_db_error(error) }
         if project_rows.is_empty() { return .None }
-        let project_raw = wrc_text(project_rows, 0u64, 0u64)?
-        let root = wrc_text(project_rows, 0u64, 1u64)?
-        let common = wrc_text(project_rows, 0u64, 2u64)?
+        let project_raw = wr_sql_text_cell(project_rows, 0u64, 0u64)?
+        let root = wr_sql_text_cell(project_rows, 0u64, 1u64)?
+        let common = wr_sql_text_cell(project_rows, 0u64, 2u64)?
         let project = std.json.decode<WrcProjectJson>(project_raw) ?? fail .Store
         let loc = std.json.decode<WrcLocation>(member.location.clone()) ?? fail .Store
         if project.project_id != member.id
@@ -525,8 +510,8 @@ priv fn wrc_mode(tx: sql.Tx, build: str) -> str needs {
         [sql.text(build.clone())],
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { return "full_access" }
-    let mission = wrc_text(rows, 0u64, 0u64)?
-    match wrc_optional_text(rows, 0u64, 1u64)? {
+    let mission = wr_sql_text_cell(rows, 0u64, 0u64)?
+    match wr_sql_optional_text_cell(rows, 0u64, 1u64)? {
         .Some(mode) => mode,
         .None => {
             let effective = wrc_effective_mode(tx, mission)?
@@ -550,7 +535,7 @@ priv fn wrc_effective_selection(
         [sql.text(attempt)],
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { fail .Store }
-    let raw = wrc_text(rows, 0u64, 0u64)?
+    let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
     std.json.decode<host_blood.agents.Selection>(raw) ?? fail .Store
 }
 
@@ -563,7 +548,7 @@ priv fn wrc_plan_runtime_enabled(
         [],
     ) catch { error => fail wrc_db_error(error) }
     for index in 0..rows.len() {
-        if wrc_text(rows, index, 0u64)? == agent { return false }
+        if wr_sql_text_cell(rows, index, 0u64)? == agent { return false }
     }
     true
 }
@@ -578,7 +563,7 @@ priv fn wrc_profile_matches(
         [sql.text(profile_id)],
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { return false }
-    let raw = wrc_text(rows, 0u64, 0u64)?
+    let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
     let stored = std.json.decode<host_blood.agents.Configuration>(raw) ?? fail .Store
     stored == selection.configuration
 }
@@ -606,11 +591,11 @@ priv fn wrc_current_selection(
         [sql.text(mid.clone())],
     ) catch { error => fail wrc_db_error(error) }
     if gate_rows.is_empty() { return .None }
-    let .Some(graph_build) = wrc_optional_text(gate_rows, 0u64, 0u64)? else {
+    let .Some(graph_build) = wr_sql_optional_text_cell(gate_rows, 0u64, 0u64)? else {
         return .None
     }
     if graph_build != build { return .None }
-    let graph_raw = wrc_optional_text(gate_rows, 0u64, 3u64)?
+    let graph_raw = wr_sql_optional_text_cell(gate_rows, 0u64, 3u64)?
     let slices: Vec<WrcSliceDecl> = []
     match graph_raw {
         .Some(raw) => {
@@ -625,7 +610,7 @@ priv fn wrc_current_selection(
             [sql.text(build.clone())],
         ) catch { error => fail wrc_db_error(error) }
         for index in 0..rework.len() {
-            let raw = wrc_text(rework, index, 1u64)?
+            let raw = wr_sql_text_cell(rework, index, 1u64)?
             let extra = std.json.decode<Vec<WrcSliceDecl>>(raw) ?? fail .Store
             for item in extra.view_of() { slices.push(item.clone()) }
         }
@@ -637,7 +622,7 @@ priv fn wrc_current_selection(
             [sql.text(build.clone())],
         ) catch { error => fail wrc_db_error(error) }
         for index in 0..rows.len() {
-            let _ = retired.insert(wrc_text(rows, index, 0u64)?)
+            let _ = retired.insert(wr_sql_text_cell(rows, index, 0u64)?)
         }
     }
     let held: Set<str> = Set.new()
@@ -649,7 +634,7 @@ priv fn wrc_current_selection(
             [sql.text(build.clone())],
         ) catch { error => fail wrc_db_error(error) }
         for index in 0..rows.len() {
-            let _ = held.insert(wrc_text(rows, index, 0u64)?)
+            let _ = held.insert(wr_sql_text_cell(rows, index, 0u64)?)
         }
     }
     let chosen: Option<WrcSliceDecl> = .None
@@ -666,7 +651,7 @@ priv fn wrc_current_selection(
             ],
         ) catch { error => fail wrc_db_error(error) }
         if rows.is_empty() { continue }
-        let state = wrc_text(rows, 0u64, 0u64)?
+        let state = wr_sql_text_cell(rows, 0u64, 0u64)?
         if state != "prepared" { continue }
         chosen = .Some(item.clone())
         break
@@ -685,14 +670,14 @@ priv fn wrc_current_selection(
         ],
     ) catch { error => fail wrc_db_error(error) }
     if frozen_rows.is_empty() { return .None }
-    let frozen_raw = wrc_text(frozen_rows, 0u64, 0u64)?
+    let frozen_raw = wr_sql_text_cell(frozen_rows, 0u64, 0u64)?
     let frozen = std.json.decode<host_blood.agents.Selection>(frozen_raw) ?? fail .Store
     let approved_rows = host_blood.db.sql_rows_tx(tx,
         "SELECT selection_json FROM mission_approvals WHERE mission_id=?1",
         [sql.text(mid)],
     ) catch { error => fail wrc_db_error(error) }
     if approved_rows.is_empty() { fail .Store }
-    let approved_raw = wrc_text(approved_rows, 0u64, 0u64)?
+    let approved_raw = wr_sql_text_cell(approved_rows, 0u64, 0u64)?
     let approved = std.json.decode<host_blood.agents.Selection>(approved_raw) ?? fail .Store
     let expected = wrc_resolve_worker(declaration.worker.clone(), approved)
     if frozen != expected || !wrc_profile_matches(tx, expected.clone())? {
@@ -773,11 +758,11 @@ priv fn wrc_refs_json(
     ) catch { error => fail wrc_db_error(error) }
     let resolved: Vec<host_blood.missions.specify.ResolvedReference> = []
     for index in 0..rows.len() {
-        let raw = wrc_text(rows, index, 2u64)?
-        let text = wrc_text(rows, index, 3u64)?
-        let digest = wrc_text(rows, index, 4u64)?
+        let raw = wr_sql_text_cell(rows, index, 2u64)?
+        let text = wr_sql_text_cell(rows, index, 3u64)?
+        let digest = wr_sql_text_cell(rows, index, 4u64)?
         let metadata = std.json.decode<host_blood.missions.specify.ReferenceMetadata>(raw) ?? fail .Store
-        if metadata.id != wrc_text(rows, index, 1u64)?
+        if metadata.id != wr_sql_text_cell(rows, index, 1u64)?
             || host_blood.missions.specify.reference_digest(text.clone()) != digest
         { fail .Store }
         let audience = metadata.audience_project_ids.clone()
@@ -817,8 +802,8 @@ priv fn wrc_workflow(
         let out = "["
         for index in 0..rows.len() {
             if index > 0u64 { out.push(",") }
-            let id = wrc_text(rows, index, 0u64)?
-            let value = wrc_optional_text(rows, index, 1u64)?
+            let id = wr_sql_text_cell(rows, index, 0u64)?
+            let value = wr_sql_optional_text_cell(rows, index, 1u64)?
             out.push("[")
             out.push(std.json.encode(id))
             out.push(",")
@@ -834,7 +819,7 @@ priv fn wrc_workflow(
         [sql.text(project_id)],
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { return .None }
-    wrc_optional_text(rows, 0u64, 0u64)?
+    wr_sql_optional_text_cell(rows, 0u64, 0u64)?
 }
 
 priv fn wrc_authority(
@@ -869,9 +854,9 @@ priv fn wrc_authority(
         [sql.text(row_attempt.clone())],
     ) catch { error => fail wrc_db_error(error) }
     if assign_rows.is_empty() { fail .Store }
-    let assign_slice_raw = wrc_text(assign_rows, 0u64, 0u64)?
-    let assign_spec_raw = wrc_text(assign_rows, 0u64, 1u64)?
-    let assign_req_raw = wrc_text(assign_rows, 0u64, 2u64)?
+    let assign_slice_raw = wr_sql_text_cell(assign_rows, 0u64, 0u64)?
+    let assign_spec_raw = wr_sql_text_cell(assign_rows, 0u64, 1u64)?
+    let assign_req_raw = wr_sql_text_cell(assign_rows, 0u64, 2u64)?
     let assign_slice = std.json.decode<WrcSliceDecl>(assign_slice_raw) ?? fail .Store
     let assign_spec = std.json.decode<host_blood.missions.specify.ReferenceRevision>(assign_spec_raw) ?? fail .Store
     let assign_req = std.json.decode<WrcRequirements>(assign_req_raw) ?? fail .Store
@@ -945,33 +930,33 @@ priv fn wrc_check(
     ) catch { error => fail wrc_db_error(error) }
     if rows.is_empty() { return .Stale }
 
-    let attempt_id = wrc_text(rows, 0u64, 0u64)?
-    let build = wrc_text(rows, 0u64, 1u64)?
-    let slice = wrc_text(rows, 0u64, 2u64)?
-    let project = wrc_text(rows, 0u64, 3u64)?
-    let mission = wrc_text(rows, 0u64, 4u64)?
+    let attempt_id = wr_sql_text_cell(rows, 0u64, 0u64)?
+    let build = wr_sql_text_cell(rows, 0u64, 1u64)?
+    let slice = wr_sql_text_cell(rows, 0u64, 2u64)?
+    let project = wr_sql_text_cell(rows, 0u64, 3u64)?
+    let mission = wr_sql_text_cell(rows, 0u64, 4u64)?
     let version = wrc_u64(rows, 0u64, 5u64)?
     let generation = wrc_u64(rows, 0u64, 6u64)?
-    let pin = wrc_text(rows, 0u64, 7u64)?
-    let branch = wrc_text(rows, 0u64, 8u64)?
-    let path = wrc_text(rows, 0u64, 9u64)?
-    let directory = wrc_text(rows, 0u64, 10u64)?
-    let mode = wrc_text(rows, 0u64, 11u64)?
-    let state = wrc_text(rows, 0u64, 12u64)?
-    let code = wrc_optional_text(rows, 0u64, 13u64)?
+    let pin = wr_sql_text_cell(rows, 0u64, 7u64)?
+    let branch = wr_sql_text_cell(rows, 0u64, 8u64)?
+    let path = wr_sql_text_cell(rows, 0u64, 9u64)?
+    let directory = wr_sql_text_cell(rows, 0u64, 10u64)?
+    let mode = wr_sql_text_cell(rows, 0u64, 11u64)?
+    let state = wr_sql_text_cell(rows, 0u64, 12u64)?
+    let code = wr_sql_optional_text_cell(rows, 0u64, 13u64)?
     let safe = wrc_flag(rows, 0u64, 14u64)?
-    let checkpoint = wrc_optional_text(rows, 0u64, 15u64)?
-    let permission = wrc_optional_text(rows, 0u64, 16u64)?
-    let dispatch = wrc_text(rows, 0u64, 17u64)?
+    let checkpoint = wr_sql_optional_text_cell(rows, 0u64, 15u64)?
+    let permission = wr_sql_optional_text_cell(rows, 0u64, 16u64)?
+    let dispatch = wr_sql_text_cell(rows, 0u64, 17u64)?
     let pid = host_blood.db.sql_int_at(rows, 0u64, 18u64)
     let reaped = wrc_flag(rows, 0u64, 19u64)?
-    let output = wrc_text(rows, 0u64, 20u64)?
-    let phase = wrc_text(rows, 0u64, 21u64)?
+    let output = wr_sql_text_cell(rows, 0u64, 20u64)?
+    let phase = wr_sql_text_cell(rows, 0u64, 21u64)?
     let round = wrc_u64(rows, 0u64, 22u64)?
     let state_version = wrc_u64(rows, 0u64, 23u64)?
     let parked = wrc_flag(rows, 0u64, 24u64)?
-    let blocker = wrc_optional_text(rows, 0u64, 25u64)?
-    let review = wrc_optional_text(rows, 0u64, 26u64)?
+    let blocker = wr_sql_optional_text_cell(rows, 0u64, 25u64)?
+    let review = wr_sql_optional_text_cell(rows, 0u64, 26u64)?
     if wrc_exists_one(
         tx,
         "SELECT EXISTS(SELECT 1 FROM worker_user_pauses WHERE attempt_id=?1)",
@@ -1019,7 +1004,7 @@ priv fn wrc_check(
     if seal_rows.is_empty() {
         return .Blocked { reason: WRC_NO_SEAL.clone() }
     }
-    let seal_authority = wrc_text(seal_rows, 0u64, 0u64)?
+    let seal_authority = wr_sql_text_cell(seal_rows, 0u64, 0u64)?
     let old_round = wrc_u64(seal_rows, 0u64, 1u64)?
     let old_version = wrc_u64(seal_rows, 0u64, 2u64)?
     let offered = wrc_flag(seal_rows, 0u64, 3u64)?
@@ -1095,7 +1080,7 @@ priv fn wrc_check(
     if source_rows.is_empty() {
         return .Blocked { reason: WRC_AUTH.clone() }
     }
-    let source_raw = wrc_text(source_rows, 0u64, 0u64)?
+    let source_raw = wr_sql_text_cell(source_rows, 0u64, 0u64)?
     let source = std.json.decode<host_blood.agents.Selection>(source_raw) ?? fail .Store
     if source != current.selection {
         return .Blocked { reason: WRC_AUTH.clone() }
@@ -1176,7 +1161,7 @@ priv fn wrc_required_skills_available(
             [sql.text(mission)],
         ) catch { error => fail wrc_db_error(error) }
         for index in 0..rows.len() {
-            projects.push(wrc_text(rows, index, 0u64)?)
+            projects.push(wr_sql_text_cell(rows, index, 0u64)?)
         }
     } else {
         projects.push(project.clone())
@@ -1188,7 +1173,7 @@ priv fn wrc_required_skills_available(
             [sql.text(member.clone())],
         ) catch { error => fail wrc_db_error(error) }
         if rows.is_empty() { continue }
-        let .Some(raw) = wrc_optional_text(rows, 0u64, 0u64)? else { continue }
+        let .Some(raw) = wr_sql_optional_text_cell(rows, 0u64, 0u64)? else { continue }
         let workflow = std.json.decode<Vec<Vec<WrcWorkflowSelection>>>(raw) ?? return false
         if workflow.len() < 3u64 { return false }
         if workflow[2u64].len() > 0u64 { return false }
@@ -1291,10 +1276,10 @@ pub fn worker_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryC
                 ) catch { error => fail wrc_db_error(error) }
                 let out: Vec<WorkspaceRecoveryCandidate> = []
                 for index in 0..rows.len() {
-                    let mission_id = wrc_text(rows, index, 0u64)?
-                    let attempt_id = wrc_text(rows, index, 1u64)?
-                    let title = wrc_text(rows, index, 2u64)?
-                    let worker_attempt = wrc_text(rows, index, 3u64)?
+                    let mission_id = wr_sql_text_cell(rows, index, 0u64)?
+                    let attempt_id = wr_sql_text_cell(rows, index, 1u64)?
+                    let title = wr_sql_text_cell(rows, index, 2u64)?
+                    let worker_attempt = wr_sql_text_cell(rows, index, 3u64)?
                     let generation = wrc_u64(rows, index, 4u64)?
                     if !recovery_wire_uuid(mission_id.clone()) || !recovery_wire_uuid(attempt_id.clone()) {
                         continue

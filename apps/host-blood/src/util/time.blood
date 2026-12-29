@@ -5,3 +5,12 @@ pub fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= deadline { 0u64 } else { deadline - now }
 }
+
+/// Wall-clock milliseconds, clamped to zero for pre-epoch timestamps.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        return 0
+    }
+    ns.to_u64() / 1000000
+}

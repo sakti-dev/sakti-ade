@@ -888,18 +888,8 @@ priv fn scan_local(path: str, roots: Vec<str>) -> Vec<LocalEntry> needs {
             })
         }
     }
-    entries.sort_by { left, right => local_order(left.slug, right.slug, left.id, right.id) }
+    entries.sort_by { left, right => role_item_order(left.slug, right.slug, left.id, right.id) }
     entries
-}
-
-priv fn local_order(
-    left_slug: str, right_slug: str, left_id: str, right_id: str,
-) -> Ordering {
-    if left_slug < right_slug { return .Less }
-    if left_slug > right_slug { return .Greater }
-    if left_id < right_id { return .Less }
-    if left_id > right_id { return .Greater }
-    .Equal
 }
 
 priv fn local_item(entry: LocalEntry, enabled: bool) -> LocalSkillItem {

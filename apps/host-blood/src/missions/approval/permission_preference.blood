@@ -17,12 +17,7 @@ pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
 
 /// Decode a stored canonical permission label. Unknown text is refused.
 pub fn permission_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
+    host_blood.workers.capability_mode_from_label(label)
 }
 
 @derive(Copy)

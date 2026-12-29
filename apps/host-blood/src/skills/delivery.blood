@@ -404,15 +404,6 @@ priv fn delivery_registry_error(error: SkillError) -> SkillError {
     }
 }
 
-priv fn delivery_scope_allows(allowed: Vec<str>, bound: Vec<str>) -> bool {
-    if allowed.is_empty() { return true }
-    if bound.is_empty() { return false }
-    for project in bound.view_of() {
-        if !allowed.contains(project.clone()) { return false }
-    }
-    true
-}
-
 priv fn delivery_text_order(left: str, right: str) -> Ordering {
     if left < right { return .Less }
     if left > right { return .Greater }
@@ -493,7 +484,7 @@ priv fn delivery_select(binding: host_blood.toolkits.codemode.ToolkitBinding) ->
     for item in listed {
         if !item.enabled || item.revision == 0u64 { continue }
         if !item.roles.contains(binding.role) { continue }
-        if !delivery_scope_allows(item.project_ids, binding.project_ids) { continue }
+        if !role_scope_allows(item.project_ids, binding.project_ids) { continue }
         eligible.push(item.clone())
     }
     eligible.sort_by { left, right => delivery_text_order(left.skill_id, right.skill_id) }

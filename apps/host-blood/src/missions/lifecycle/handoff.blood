@@ -87,18 +87,10 @@ priv struct HhBound {
     pub verify_selection: Option<host_blood.agents.Selection>,
 }
 
-priv fn hh_exec_script_tx(tx: sql.Tx, script: str) needs { sql.Db } fails { sql.Error } {
-    for part in script.split(";") {
-        let stmt = part.trim()
-        if stmt.is_empty() { continue }
-        let _ = host_blood.db.sql_exec_tx(tx, stmt.clone(), [])?
-    }
-}
-
 priv fn hh_launch_verify(
     tx: sql.Tx, mission: str, revision: u64,
 ) -> Option<host_blood.agents.Selection> needs { sql.Db } fails { sql.Error } {
-    if !hh_table_exists(tx, "orchestration_approvals")? { return .None }
+    if !host_blood.db.sql_table_exists_tx(tx, "orchestration_approvals")? { return .None }
     let rows = host_blood.db.sql_rows_tx(
         tx,
         "SELECT a.revision,a.mode,s.payload FROM orchestration_approvals a
@@ -140,16 +132,6 @@ priv struct HhTip {
 }
 
 const HH_GIT_TIMEOUT_NS: u64 = 10000000000
-
-priv fn hh_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let count = tx.scalar_opt<i64>(
-        sql"SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=${name.clone()}",
-    )?
-    match count {
-        .Some(value) => value > 0i64,
-        .None => false,
-    }
-}
 
 priv fn hh_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<str> {
     let .Some(val) = host_blood.db.sql_val_at(rows, ordinal, column) else { return .None }
@@ -281,7 +263,7 @@ priv fn hh_bound_tx(
         || hh_text(gate_rows, 0, 2) != .Some(build_id.clone()) {
         return .None
     }
-    if !hh_table_exists(tx, "specify_approvals")? {
+    if !host_blood.db.sql_table_exists_tx(tx, "specify_approvals")? {
         return .None
     }
     let approved = host_blood.db.sql_rows_tx(tx, 
@@ -313,7 +295,7 @@ priv fn hh_bound_tx(
     let graph_payload = hh_text(generation_rows, 0, 3)
     let graph_saved = graph_payload.is_some()
     let pre_worker = inherited_interrupted_generation(generation_state, generation_error, graph_saved)
-    let has_worker_table = hh_table_exists(tx, "lifecycle_worker_attempts")?
+    let has_worker_table = host_blood.db.sql_table_exists_tx(tx, "lifecycle_worker_attempts")?
     let ready = generation_state == "ready" && graph_saved
     let ready_with_workers = ready && has_worker_table && hh_count(tx,
             "SELECT count(*) FROM lifecycle_worker_attempts WHERE build_id=?",
@@ -353,40 +335,40 @@ priv fn hh_bound_tx(
     if hh_count(tx, "SELECT count(*) FROM blood_multi_builds WHERE build_id=? OR mission_id=?", [
         sql.text(build_id), sql.text(mission_id),
     ])? { return .None }
-    if hh_table_exists(tx, "work_slices")? && hh_count(tx, "SELECT count(*) FROM work_slices WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "work_slices")? && hh_count(tx, "SELECT count(*) FROM work_slices WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "work_slice_attempts")? && hh_count(tx, "SELECT count(*) FROM work_slice_attempts WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "work_slice_attempts")? && hh_count(tx, "SELECT count(*) FROM work_slice_attempts WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "slice_attempts")? && hh_count(tx,
+    if host_blood.db.sql_table_exists_tx(tx, "slice_attempts")? && hh_count(tx,
         "SELECT count(*) FROM slice_attempts WHERE build_id=? AND state!='prepared'",
         [sql.text(build_id.clone())],
     )? {
         return .None
     }
-    if hh_table_exists(tx, "build_admissions")? && hh_count(tx, "SELECT count(*) FROM build_admissions WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "build_admissions")? && hh_count(tx, "SELECT count(*) FROM build_admissions WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_multi_slices")? && hh_count(tx, "SELECT count(*) FROM blood_multi_slices WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_slices")? && hh_count(tx, "SELECT count(*) FROM blood_multi_slices WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_multi_attempts")? && hh_count(tx, "SELECT count(*) FROM blood_multi_attempts WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_attempts")? && hh_count(tx, "SELECT count(*) FROM blood_multi_attempts WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_multi_integrations")? && hh_count(tx, "SELECT count(*) FROM blood_multi_integrations WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_integrations")? && hh_count(tx, "SELECT count(*) FROM blood_multi_integrations WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_delivery_results")? && hh_count(tx, "SELECT count(*) FROM blood_delivery_results WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_delivery_results")? && hh_count(tx, "SELECT count(*) FROM blood_delivery_results WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_merge_operations")? && hh_count(tx, "SELECT count(*) FROM blood_merge_operations WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_merge_operations")? && hh_count(tx, "SELECT count(*) FROM blood_merge_operations WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_multi_reviews")? && hh_count(tx, "SELECT count(*) FROM blood_multi_reviews WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_reviews")? && hh_count(tx, "SELECT count(*) FROM blood_multi_reviews WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
-    if hh_table_exists(tx, "blood_multi_merge_operations")? && hh_count(tx, "SELECT count(*) FROM blood_multi_merge_operations WHERE build_id=?", [sql.text(build_id)])? {
+    if host_blood.db.sql_table_exists_tx(tx, "blood_multi_merge_operations")? && hh_count(tx, "SELECT count(*) FROM blood_multi_merge_operations WHERE build_id=?", [sql.text(build_id)])? {
         return .None
     }
 
@@ -399,7 +381,7 @@ priv fn hh_bound_tx(
     }
     let .Some(original_request_id) = hh_text(original_rows, 0, 0) else { return .None }
     if original_request_id.is_empty()
-        || hh_table_exists(tx, "blood_multi_builds")?
+        || host_blood.db.sql_table_exists_tx(tx, "blood_multi_builds")?
             && hh_count(tx, "SELECT count(*) FROM blood_multi_builds WHERE request_id=?", [sql.text(original_request_id.clone())])? {
         return .None
     }
@@ -446,7 +428,7 @@ priv fn hh_bound_tx(
     if (hh_i64(member_count_rows, 0, 0) ?? -1) != mission_rows.len().to_i64() {
         return .None
     }
-    if !hh_table_exists(tx, "projects")? {
+    if !host_blood.db.sql_table_exists_tx(tx, "projects")? {
         return .None
     }
     let members: Vec<HhMember> = []
@@ -532,7 +514,7 @@ priv fn hh_bound_tx(
     if ready {
         let raw = graph_payload.clone() ?? return .None
         let graph = std.json.decode<host_blood.missions.specify.SettledLaunchGraph>(raw) ?? return .None
-        let has_handoffs = hh_table_exists(tx, "orchestration_handoffs")?
+        let has_handoffs = host_blood.db.sql_table_exists_tx(tx, "orchestration_handoffs")?
         for slice in graph.slices.view_of() {
             if slice.title.len() > 128u64 || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64 {
                 return .None
@@ -607,9 +589,9 @@ priv fn hh_bound_tx(
     // ambiguous rows stay refused rather than being dropped silently.
     let workers: Vec<HhWorker> = []
     if ready_with_workers {
-        let has_current = hh_table_exists(tx, "lifecycle_current_workers")?
-        let has_completed = hh_table_exists(tx, "lifecycle_completed_attempts")?
-        let has_integrations = hh_table_exists(tx, "lifecycle_integrations")?
+        let has_current = host_blood.db.sql_table_exists_tx(tx, "lifecycle_current_workers")?
+        let has_completed = host_blood.db.sql_table_exists_tx(tx, "lifecycle_completed_attempts")?
+        let has_integrations = host_blood.db.sql_table_exists_tx(tx, "lifecycle_integrations")?
         if !has_completed || !has_integrations {
             return .None
         }
@@ -962,7 +944,7 @@ priv fn hh_existing_handoff(
     mission_id: str,
     request_id: str,
 ) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
-    if !hh_table_exists(tx, "blood_lifecycle_handoffs")? {
+    if !host_blood.db.sql_table_exists_tx(tx, "blood_lifecycle_handoffs")? {
         return .None
     }
     let rows = host_blood.db.sql_rows_tx(
@@ -1013,7 +995,7 @@ priv fn handoff_admit(
                     }
                     return false
                 }
-                if hh_table_exists(tx, "blood_lifecycle_resumes")? {
+                if host_blood.db.sql_table_exists_tx(tx, "blood_lifecycle_resumes")? {
                     let existing = tx.scalar_opt<i64>(
                         sql"SELECT 1 FROM blood_lifecycle_resumes WHERE mission_id=${mission_id.clone()} AND request_id=${request_id.clone()}",
                     )?
@@ -1066,8 +1048,8 @@ priv fn handoff_admit(
     let converted = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
-                hh_exec_script_tx(tx, HANDOFF_SCHEMA)?
-                hh_exec_script_tx(tx, LIFECYCLE_RESUME_SCHEMA)?
+                host_blood.db.sql_exec_script_tx(tx, HANDOFF_SCHEMA)?
+                host_blood.db.sql_exec_script_tx(tx, LIFECYCLE_RESUME_SCHEMA)?
                 // A concurrent exact replay may have committed while Git was checked.
                 let raced = hh_existing_handoff(tx, mission_id.clone(), request_id.clone())?
                 if raced is .Some(saved) {

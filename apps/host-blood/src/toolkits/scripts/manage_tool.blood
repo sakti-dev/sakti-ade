@@ -244,17 +244,6 @@ pub fn manage_script(
     ok(std.json.encode(result))
 }
 
-priv fn canonical_state_label(state: RunState) -> str {
-    match state {
-        .Running => "running",
-        .Finished => "finished",
-        .Failed => "failed",
-        .Stopped => "stopped",
-        .Interrupted => "interrupted",
-        .CleanupFailed => "cleanup_failed",
-    }
-}
-
 priv fn canonical_run(run: ScriptRun) -> ManageScriptViewRun {
     ManageScriptViewRun {
         script_id: run.script_id.clone(),
@@ -285,7 +274,7 @@ priv fn canonical_project_view(
             let exit_code: Option<i32> = .None
             for run in runs.view_of() {
                 if run.script_id == script.id {
-                    state = canonical_state_label(run.state)
+                    state = runs_state_label(run.state)
                     exit_code = run.exit_code
                 }
             }

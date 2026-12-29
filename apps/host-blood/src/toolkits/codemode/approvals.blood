@@ -314,14 +314,6 @@ priv fn parse_approval_status(label: str) -> Option<ApprovalStatus> {
     }
 }
 
-priv fn approval_now_ms() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns <= 0 {
-        return 0
-    }
-    ns.to_u64() / 1000000
-}
-
 priv fn approval_uuid(value: str) -> bool {
     match try std.Uuid.parse(value) {
         .Ok(_) => true,
@@ -1140,7 +1132,7 @@ pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.
     }
     let scope = approval_scope_key(lease.scope)
     let mode = approval_mode_key(lease.mode)
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let outcome = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
@@ -1235,7 +1227,7 @@ pub fn stage_approval(
     }
     let fresh = std.Uuid.v4() ?? fail .StoreUnavailable
     let approval_id = std.Uuid.text(fresh)
-    let now = approval_now_ms()
+    let now = host_blood.util.now_ms()
     let now_i = now.to_i64()
     let card = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1419,7 +1411,7 @@ pub fn decide_live_approval(
     if !approval_uuid(approval_id) || !approval_request_valid(request) {
         fail .InvalidRequest
     }
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let outcome = try {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
             sql.tx_write(|mut tx: sql.Tx| -> DecisionTxn {
@@ -1620,7 +1612,7 @@ pub fn resolve_approval(
     {
         fail .InvalidRequest
     }
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let resolution = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
@@ -1712,7 +1704,7 @@ pub fn interrupt_approval(path: str, approval_id: str) -> bool needs { std.sys.F
     if !approval_uuid(approval_id) {
         fail .InvalidRequest
     }
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let interrupted = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
@@ -1779,7 +1771,7 @@ pub fn close_approval_lease(path: str, lease_id: str) -> u64 needs { std.sys.Fs,
     if !approval_valid_text(lease_id, APPROVAL_ID_LIMIT) {
         fail .InvalidRequest
     }
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let retired = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?
@@ -1795,7 +1787,7 @@ pub fn close_approval_lease(path: str, lease_id: str) -> u64 needs { std.sys.Fs,
 
 /// A restarted Host has no live approval waiters from its previous process.
 pub fn recover_approval_leases(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -1854,7 +1846,7 @@ priv fn close_approval_owner(
         fail .InvalidRequest
     }
     let scope_key = approval_scope_key(scope)
-    let now = approval_now_ms().to_i64()
+    let now = host_blood.util.now_ms().to_i64()
     let retired = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec_script(APPROVAL_LEASE_SCHEMA)?

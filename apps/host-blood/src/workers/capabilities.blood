@@ -9,6 +9,16 @@ pub enum CapabilityMode {
     FullAccess,
 }
 
+/// Decode a stored canonical capability mode label. Unknown text is refused.
+pub fn capability_mode_from_label(label: str) -> Option<CapabilityMode> {
+    match label {
+        "ask_for_approval" => .Some(.AskForApproval),
+        "accept_edits" => .Some(.AcceptEdits),
+        "full_access" => .Some(.FullAccess),
+        _ => .None,
+    }
+}
+
 @derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum Enforcement {

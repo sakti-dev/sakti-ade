@@ -69,13 +69,6 @@ priv struct CpReplacement {
 // Parser
 // ---------------------------------------------------------------------------------------------
 
-priv fn cp_strip_cr(raw: str) -> str {
-    if raw.ends_with("\r") {
-        return raw[0..raw.len() - 1u64].clone()
-    }
-    raw.clone()
-}
-
 priv fn cp_patch_lines(patch: str) -> Vec<str> {
     let trimmed = patch.trim()
     let lines: Vec<str> = []
@@ -86,13 +79,13 @@ priv fn cp_patch_lines(patch: str) -> Vec<str> {
     let i: u64 = 0u64
     while i < trimmed.len() {
         if trimmed.byte(i) == 10u8 {
-            lines.push(cp_strip_cr(trimmed[start..i].clone()))
+            lines.push(strip_cr(trimmed[start..i].clone()))
             start = i + 1u64
         }
         i += 1u64
     }
     if start < trimmed.len() {
-        lines.push(cp_strip_cr(trimmed[start..trimmed.len()].clone()))
+        lines.push(strip_cr(trimmed[start..trimmed.len()].clone()))
     }
     lines
 }

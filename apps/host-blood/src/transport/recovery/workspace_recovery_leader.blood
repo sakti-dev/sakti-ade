@@ -240,30 +240,6 @@ priv enum LeaderCandidate {
     Ready(LeaderEvidence),
 }
 
-priv fn leader_text_cell(
-    rows: sql.Rows, row: u64, column: u64,
-) -> str fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    text.to_owned()
-}
-
-priv fn leader_optional_text_cell(
-    rows: sql.Rows, row: u64, column: u64,
-) -> Option<str> fails { WorkspaceRecoveryError } {
-    let .Some(cell) = host_blood.db.sql_val_at(rows, row, column) else { fail .Store }
-    if cell.is_null() { return .None }
-    let .Some(text) = cell.as_str() else { fail .Store }
-    .Some(text.to_owned())
-}
-
-priv fn leader_flag(rows: sql.Rows) -> bool fails { WorkspaceRecoveryError } {
-    if rows.is_empty() { fail .Store }
-    let .Some(cell) = host_blood.db.sql_val_at(rows, 0u64, 0u64) else { fail .Store }
-    let value = cell.as_i64() ?? fail .Store
-    value != 0i64
-}
-
 /// Canonical lowercase UUIDv4, matching Rust's `valid_id`.
 priv fn leader_valid_id(value: str) -> bool {
     if !host_blood.missions.specify.valid_uuid(value) { return false }
@@ -306,7 +282,7 @@ priv fn leader_accepted(
         [sql.text(id)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { fail .Store }
-    let raw = leader_text_cell(rows, 0u64, 0u64)?
+    let raw = wr_sql_text_cell(rows, 0u64, 0u64)?
     let value = std.json.decode<std.json.Value>(raw) ?? fail .Store
     let source = match try value.get("source") {
         .Ok(std.json.Value.Str { value }) => value.clone(),
@@ -331,7 +307,7 @@ priv fn leader_bound_grant(
          OR EXISTS (SELECT 1 FROM leader_adjustment_messages WHERE turn_id=?1)",
         [sql.text(id)],
     ) catch { _ => fail .Store }
-    leader_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn leader_same_attempt(
@@ -352,7 +328,7 @@ priv fn leader_same_attempt(
             sql.int(if empty_reply { 1i64 } else { 0i64 }),
         ],
     ) catch { _ => fail .Store }
-    leader_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn leader_no_effects(
@@ -370,7 +346,7 @@ priv fn leader_no_effects(
             sql.text(conversation),
         ],
     ) catch { _ => fail .Store }
-    leader_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn leader_in_flight(
@@ -386,7 +362,7 @@ priv fn leader_in_flight(
             sql.text(conversation),
         ],
     ) catch { _ => fail .Store }
-    leader_flag(rows)?
+    wr_sql_flag(rows)?
 }
 
 priv fn leader_spine(
@@ -402,7 +378,7 @@ priv fn leader_spine(
         ],
     ) catch { _ => fail .Store }
     if rows.is_empty() { fail .Store }
-    let frozen = leader_text_cell(rows, 0u64, 0u64)?
+    let frozen = wr_sql_text_cell(rows, 0u64, 0u64)?
     if host_blood.missions.specify.reference_digest(frozen) != e.seal.prompt {
         return .Some(LEADER_AMBIGUOUS.clone())
     }
@@ -487,16 +463,16 @@ priv fn leader_evidence(
         [sql.text(id)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .None }
-    let seal_json = leader_text_cell(rows, 0u64, 0u64)?
+    let seal_json = wr_sql_text_cell(rows, 0u64, 0u64)?
     let seal = std.json.decode<LeaderSeal>(seal_json.clone()) ?? fail .Store
-    let selection_json = leader_text_cell(rows, 0u64, 1u64)?
+    let selection_json = wr_sql_text_cell(rows, 0u64, 1u64)?
     let selection = std.json.decode<host_blood.agents.Selection>(selection_json) ?? fail .Store
-    let witness_json = leader_optional_text_cell(rows, 0u64, 2u64)?
+    let witness_json = wr_sql_optional_text_cell(rows, 0u64, 2u64)?
     let witness: Option<LeaderPiWitness> = match witness_json.clone() {
         .Some(raw) => .Some(std.json.decode<LeaderPiWitness>(raw) ?? fail .Store),
         .None => .None,
     }
-    let dispatch = leader_optional_text_cell(rows, 0u64, 3u64)?
+    let dispatch = wr_sql_optional_text_cell(rows, 0u64, 3u64)?
     let agent = selection.configuration.agent_id
     let mode: LeaderMode = if agent == "pi" {
         if witness is .Some(_) { .Unoffered } else { return .None }
@@ -534,9 +510,9 @@ priv fn leader_candidate(
         [sql.text(mid)],
     ) catch { _ => fail .Store }
     if rows.is_empty() { return .Stale }
-    let last = leader_text_cell(rows, 0u64, 0u64)?
-    let state = leader_text_cell(rows, 0u64, 1u64)?
-    let selection_json = leader_text_cell(rows, 0u64, 2u64)?
+    let last = wr_sql_text_cell(rows, 0u64, 0u64)?
+    let state = wr_sql_text_cell(rows, 0u64, 1u64)?
+    let selection_json = wr_sql_text_cell(rows, 0u64, 2u64)?
     let .Some(cancel_cell) = host_blood.db.sql_val_at(rows, 0u64, 3u64) else { fail .Store }
     let cancel_value = cancel_cell.as_i64() ?? fail .Store
     if last != id || cancel_value != 0i64 || (state != "interrupted" && state != "failed") {
@@ -652,7 +628,7 @@ priv fn leader_launch_successor(
             ],
         ) catch { _ => fail .Store }
         if rows.is_empty() { fail .Store }
-        let objective = leader_text_cell(rows, 0u64, 0u64)?
+        let objective = wr_sql_text_cell(rows, 0u64, 0u64)?
         let prompt = leader_continuation(objective)
         host_blood.db.sql_exec_tx(tx,
             "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)

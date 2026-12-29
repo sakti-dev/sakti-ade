@@ -118,15 +118,6 @@ priv fn table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql
     count > 0i64
 }
 
-priv fn ps_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
-    match label {
-        "ask_for_approval" => .Some(.AskForApproval),
-        "accept_edits" => .Some(.AcceptEdits),
-        "full_access" => .Some(.FullAccess),
-        _ => .None,
-    }
-}
-
 priv fn ps_effective_mode_canonical(
     tx: sql.Tx, mission_id: str,
 ) -> Option<host_blood.workers.CapabilityMode> needs { sql.Db } fails { sql.Error } {
@@ -136,7 +127,7 @@ priv fn ps_effective_mode_canonical(
                 JOIN worker_modes w USING(build_id) WHERE g.mission_id=${mission_id.clone()}",
         )?
         if mode is .Some(label) {
-            let .Some(parsed) = ps_mode_from_label(label.clone()) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.workers.capability_mode_from_label(label.clone()) else { fail sql.Error.Decode }
             return .Some(parsed)
         }
     }
@@ -145,7 +136,7 @@ priv fn ps_effective_mode_canonical(
             sql"SELECT mode FROM mission_permission_overrides WHERE mission_id=${mission_id.clone()}",
         )?
         if mode is .Some(label) {
-            let .Some(parsed) = ps_mode_from_label(label.clone()) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.workers.capability_mode_from_label(label.clone()) else { fail sql.Error.Decode }
             return .Some(parsed)
         }
     }
@@ -154,7 +145,7 @@ priv fn ps_effective_mode_canonical(
             sql"SELECT mode FROM mission_permission_modes WHERE mission_id=${mission_id.clone()}",
         )?
         if mode is .Some(label) {
-            let .Some(parsed) = ps_mode_from_label(label.clone()) else { fail sql.Error.Decode }
+            let .Some(parsed) = host_blood.workers.capability_mode_from_label(label.clone()) else { fail sql.Error.Decode }
             return .Some(parsed)
         }
     }
