@@ -85,6 +85,57 @@ pub fn sha256_hex(text: str) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of()))
 }
 
+/// Lowercase hex SHA-256 digest of raw bytes.
+pub fn sha256_bytes_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Encode arbitrary bytes as lowercase hexadecimal text.
+pub fn hex_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        let high = byte >> 4u8
+        let low = byte & 15u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
+    }
+    out.to_str() ?? ""
+}
+
+/// Core hardening flags common to every non-interactive `git` invocation.
+pub fn git_guard_base(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+}
+
+/// Core hardening plus disabling network protocols and background maintenance.
+pub fn git_guard_offline(mut cmd: std.sys.Command) {
+    git_guard_base(mut cmd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+}
+
+/// Offline hardening plus disabling auto-gc, submodule recursion, and GPG signing.
+/// Callers append any command-specific flags (`core.quotePath`, `core.attributesFile`,
+/// `core.excludesFile`, `core.untrackedCache`, `core.splitIndex`, `--literal-pathspecs`).
+pub fn git_guard_probe(mut cmd: std.sys.Command) {
+    git_guard_offline(mut cmd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
 /// Whether `path` exists, or `.None` when the filesystem cannot answer.
 pub fn fs_present(path: str) -> Option<bool> needs { std.sys.Fs } {
     match try std.sys.Fs.exists(path) {
