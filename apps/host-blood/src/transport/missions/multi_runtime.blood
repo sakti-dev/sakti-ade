@@ -326,7 +326,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
     host_blood.toolkits.scripts.ScriptBridge, std.os.Libc, workspace_layer.XattrBridge,
 } {
     if !multi_enabled() { return 0 }
-    let layered = (std.sys.Env.var("SAKTI_BLOOD_LAYERED_WORKSPACE") ?? "") == "1"
+    let layered = (std.sys.Env.var("SAKTI_BLOOD_LAYERED_WORKSPACE") ?? "") != "0"
     let now = host_blood.util.now_ms()
     let adopted = host_blood.missions.lifecycle.adopt_ready_launch(path, now)
     if !multi_worker_ready(path) { return if adopted { 1 } else { 0 } }
