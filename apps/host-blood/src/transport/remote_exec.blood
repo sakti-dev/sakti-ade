@@ -1,0 +1,120 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct RemoteExecRequest {
+    pub command: str,
+    pub cwd: Option<str> = .None,
+    pub timeout_ms: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct RemoteExecResponse {
+    pub exit_code: Option<i64> = .None,
+    pub timed_out: bool = false,
+    pub output: str = "",
+}
+
+@derive(std.Json)
+priv struct RemoteBashArgs {
+    pub command: str,
+    pub cwd: Option<str> = .None,
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// Returns `(url, bearer_token)` when the Harbor hybrid bridge is enabled via
+/// `SAKTI_BLOOD_REMOTE_EXEC_URL` (set only by `sakti-run` via `Env.Overlay`).
+pub fn remote_exec_configured() -> Option<(str, Option<str>)> needs { std.sys.Env } {
+    let url = std.sys.Env.var("SAKTI_BLOOD_REMOTE_EXEC_URL") ?? return .None
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .None }
+    let tok_raw = std.sys.Env.var("SAKTI_BLOOD_REMOTE_EXEC_TOKEN")
+    let tok: Option<str> = match tok_raw {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+        _ => .None,
+    }
+    .Some((trimmed, tok))
+}
+
+/// Executes one shell command on the Harbor container over the local HTTP
+/// bridge (`127.0.0.1`). Uses `http.ClientFetch` with `allow_private_ips: true`
+/// so no `std.tasks.Tasks` pool is required.
+pub fn remote_exec_run(
+    url: str,
+    token: Option<str>,
+    command: str,
+    cwd: Option<str>,
+    timeout_ms: Option<u64>,
+) -> Result<RemoteExecResponse, str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+} {
+    let body = std.json.encode(RemoteExecRequest {
+        command: command.clone(),
+        cwd: cwd.clone(),
+        timeout_ms: timeout_ms,
+    })
+    let resp_opt: Option<http.ClientResponse> = try {
+        provide {
+            http.Client = http.ClientFetch(http.ClientFetchConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }),
+        } {
+            http.Client.post(
+                url,
+                .Json { data: body },
+                http.RequestOptions { bearer: token.clone() },
+            )?
+        }
+    }
+    let .Some(resp) = resp_opt else {
+        return .Err("remote_exec_unreachable")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("remote_exec_http_${resp.status}")
+    }
+    let text_res: Result<str, std.Malformed> = try std.text.from_utf8(resp.body)
+    let .Ok(text) = text_res else {
+        return .Err("remote_exec_bad_utf8")
+    }
+    match try std.json.decode<RemoteExecResponse>(text) {
+        .Ok(r) => .Ok(r),
+        .Err(_) => .Err("remote_exec_bad_json"),
+    }
+}
+
+/// Handles a `"bash"` Code Mode tool call by forwarding it to the Harbor
+/// container bridge and returning the standard layered bash reply JSON.
+pub fn remote_exec_bash_reply(
+    url: str,
+    token: Option<str>,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+} {
+    let args = match try std.json.decode<RemoteBashArgs>(args_json) {
+        .Ok(a) => a,
+        .Err(_) => {
+            return host_blood.toolkits.codemode.ToolReply {
+                ok: false,
+                result_json: "{\"code\":\"invalid_request\"}",
+            }
+        },
+    }
+    match remote_exec_run(url, token, args.command, args.cwd, args.timeout_ms) {
+        .Ok(outcome) => {
+            let code_json = match outcome.exit_code {
+                .Some(c) => "${c}",
+                .None => "null",
+            }
+            let timed_out_json = if outcome.timed_out { "true" } else { "false" }
+            host_blood.toolkits.codemode.ToolReply {
+                ok: true,
+                result_json: "{\"exit_code\":${code_json},\"timed_out\":${timed_out_json},\"output\":${std.json.encode(outcome.output)},\"receipt\":\"remote\"}",
+            }
+        },
+        .Err(code) => host_blood.toolkits.codemode.ToolReply {
+            ok: false,
+            result_json: "{\"code\":${std.json.encode(code)}}",
+        },
+    }
+}

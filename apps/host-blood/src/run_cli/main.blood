@@ -18,6 +18,8 @@ pub struct RunRequest {
     pub max_repairs: u64 = 1u64,
     pub max_ticks: u64 = 200u64,
     pub keep_git: bool = false,
+    pub remote_exec_url: Option<str> = .None,
+    pub remote_exec_token: Option<str> = .None,
     pub timeout_ms: u64 = 60_000u64,
     pub cwd: str = ".",
     pub request_id: str = "sakti-run",
@@ -585,7 +587,7 @@ priv fn next_arg(args: Vec<str>, idx: u64) -> Option<str> {
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage:")
-    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--mode <single|seq|dag|max>] [--max-repairs N] [--max-ticks N] [--keep-git] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
+    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--mode <single|seq|dag|max>] [--max-repairs N] [--max-ticks N] [--keep-git] [--remote-exec-url <url>] [--remote-exec-token <tok>] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
     std.sys.Stdio.eprintln("  sakti-run validate-dag   # reads ValidateDagRequest JSON from stdin, writes ValidateDagResponse JSON to stdout")
 }
 
@@ -770,6 +772,8 @@ pub fn main() -> u8 {
         let max_repairs: u64 = 1u64
         let max_ticks: u64 = 200u64
         let keep_git = false
+        let remote_exec_url: Option<str> = .None
+        let remote_exec_token: Option<str> = .None
         let timeout_ms: u64 = 60_000u64
         let cwd = "."
         let request_id = "sakti-run"
@@ -803,6 +807,8 @@ pub fn main() -> u8 {
                     }
                 },
                 "--keep-git" => { keep_git = true },
+                "--remote-exec-url" => { if next_arg(args.clone(), i) is .Some(v) { remote_exec_url = .Some(v); i += 2u64; continue } },
+                "--remote-exec-token" => { if next_arg(args.clone(), i) is .Some(v) { remote_exec_token = .Some(v); i += 2u64; continue } },
                 "--timeout-ms" => {
                     if next_arg(args.clone(), i) is .Some(v) {
                         timeout_ms = (try std.num.parse_u64(v)).ok().unwrap_or(60_000u64)
@@ -860,6 +866,8 @@ pub fn main() -> u8 {
                 max_repairs: max_repairs,
                 max_ticks: max_ticks,
                 keep_git: keep_git,
+                remote_exec_url: remote_exec_url,
+                remote_exec_token: remote_exec_token,
                 timeout_ms: timeout_ms,
                 cwd: cwd,
                 request_id: request_id,
@@ -884,6 +892,8 @@ pub fn main() -> u8 {
                 max_repairs: req.max_repairs,
                 max_ticks: req.max_ticks,
                 keep_git: req.keep_git,
+                remote_exec_url: req.remote_exec_url,
+                remote_exec_token: req.remote_exec_token,
             })
         } else {
             .Err("invalid --mode '${req.mode}' (expected single, seq, dag, or max)")

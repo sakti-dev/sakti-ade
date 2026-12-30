@@ -15,6 +15,8 @@ pub struct BenchMissionRequest {
     pub max_repairs: u64 = 1u64,
     pub max_ticks: u64 = 200u64,
     pub keep_git: bool = false,
+    pub remote_exec_url: Option<str> = .None,
+    pub remote_exec_token: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -163,6 +165,8 @@ priv fn bench_build_env_patch(
     db_path: str,
     data_dir: str,
     abs_cwd: str,
+    remote_exec_url: Option<str>,
+    remote_exec_token: Option<str>,
 ) -> Result<std.sys.EnvPatch, str> needs { std.sys.Env } {
     let p = std.sys.EnvPatch.new()
     let filled: Result<std.sys.EnvPatch, std.Malformed> = try {
@@ -174,9 +178,18 @@ priv fn bench_build_env_patch(
         let p = p.set("SAKTI_BLOOD_MULTI_PROJECT", "1")?
         let p = p.set("SAKTI_BLOOD_VERIFY", "1")?
         let p = p.set("SAKTI_BLOOD_MERGE", "1")?
-        if bench_codemode_helper() is .Some(helper) {
-            let p = p.set("SAKTI_BLOOD_CODEMODE_HELPER", helper)?
+        let p = if bench_codemode_helper() is .Some(helper) {
+            p.set("SAKTI_BLOOD_CODEMODE_HELPER", helper)?
+        } else {
             p
+        }
+        let p = if remote_exec_url is .Some(url) && !url.trim().is_empty() {
+            p.set("SAKTI_BLOOD_REMOTE_EXEC_URL", url.trim())?
+        } else {
+            p
+        }
+        if remote_exec_token is .Some(tok) && !tok.trim().is_empty() {
+            p.set("SAKTI_BLOOD_REMOTE_EXEC_TOKEN", tok.trim())?
         } else {
             p
         }
@@ -391,7 +404,13 @@ pub fn run_bench_mission(req: BenchMissionRequest) -> Result<eval_trace.EvalTrac
         }
     }.project
     let mission_id = bench_seed_mission(db_path.clone(), project, req.prompt.clone(), selection.clone())?
-    let patch = bench_build_env_patch(db_path.clone(), data_dir.clone(), abs_cwd.clone())?
+    let patch = bench_build_env_patch(
+        db_path.clone(),
+        data_dir.clone(),
+        abs_cwd.clone(),
+        req.remote_exec_url.clone(),
+        req.remote_exec_token.clone(),
+    )?
     let deadline_ns = started_ns + req.timeout_ms * 1_000_000u64
 
     provide { std.sys.Env.Overlay(patch) } {
