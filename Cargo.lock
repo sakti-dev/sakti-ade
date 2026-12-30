@@ -4045,7 +4045,6 @@ dependencies = [
  "libloading",
  "rcgen",
  "reqwest 0.12.28",
- "reylo",
  "rustls",
  "sakti-web-reader",
  "serde",

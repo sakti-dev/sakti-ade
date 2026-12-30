@@ -13,7 +13,6 @@ iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 libc = "0.2"
 libloading = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-reylo = { version = "=0.13.0", default-features = false, features = ["sqlx_0_9", "sqlite", "migrate"] }
 sakti-web-reader = { path = "../../../crates/web-reader" }
 serde.workspace = true
 serde_json.workspace = true

@@ -76,14 +76,18 @@ test "0001_baseline.sql applies cleanly onto a fresh SQLite database via sql.mig
         let dir = std.test.TempDir.with_prefix("host-blood-baseline")?
         defer std.test.TempDir.close_quiet(move dir)
         let db_path = dir.join("fresh.sqlite3")?
-        let baseline_dir = "migrations"
+        let baseline_dir = if std.sys.Fs.exists("apps/host-blood/migrations") ?? false {
+            "apps/host-blood/migrations"
+        } else {
+            "migrations"
+        }
         let loaded = load_migrations_dir(baseline_dir)?
         assert loaded.len() >= 1u64
         assert loaded[0].version == 1i64
         assert loaded[0].name == "baseline"
-        let applied = migrate_dir(db_path.clone(), baseline_dir)?
+        let applied = prepare_db_at(db_path.clone(), baseline_dir)?
         assert applied == loaded.len()
-        let rerun = migrate_dir(db_path.clone(), baseline_dir)?
+        let rerun = prepare_db_at(db_path.clone(), baseline_dir)?
         assert rerun == 0u64
         provide { sql.sqlite.Open(db_path, db_open_options()) } {
             let projects_table = sql.scalar<i64>(
@@ -91,6 +95,8 @@ test "0001_baseline.sql applies cleanly onto a fresh SQLite database via sql.mig
                 [],
             )?
             assert projects_table == 1i64
+            let mode = sql.scalar<str>("PRAGMA journal_mode", [])?
+            assert mode == "wal" || mode == "WAL"
         }
     }
 }

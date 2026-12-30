@@ -213,7 +213,7 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let identity = if let Some(root) = root.as_ref() {
-        bootstrap_db::prepare_database(root.database()).await?;
+        bootstrap_db::prepare_database(&library, root.database())?;
         Some(endpoint_identity::load_or_create(root.path())?)
     } else {
         None

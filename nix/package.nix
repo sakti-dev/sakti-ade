@@ -149,8 +149,7 @@ let
     '';
   };
 
-  # The Iroh executable carries the shared Rust migration module and Reylo
-  # inputs from apps/host as well as the probe crate.
+  # The Iroh executable no longer depends on Reylo, sqlx, or apps/host.
   irohHost = pkgs.rustPlatform.buildRustPackage {
     pname = "sakti-iroh-spike";
     inherit version;
@@ -159,7 +158,6 @@ let
       fileset = lib.fileset.unions [
         ../Cargo.toml
         ../Cargo.lock
-        ../apps/host
         ../apps/host-blood/iroh
         ../contracts
         ../crates
@@ -169,23 +167,25 @@ let
     cargoBuildFlags = [ "-p" "sakti-iroh-spike" ];
     doCheck = false;
     nativeBuildInputs = [ pkgs.pkg-config pkgs.clang ];
-    buildInputs = [ pkgs.sqlite pkgs.aws-lc pkgs.zstd ];
+    buildInputs = [ pkgs.aws-lc pkgs.zstd ];
   };
 
   saktiHostBlood = pkgs.runCommand "sakti-host-blood-${version}" {
     nativeBuildInputs = [ pkgs.makeWrapper ];
     meta.mainProgram = "sakti-host-blood";
   } ''
-    mkdir -p "$out/bin" "$out/lib"
+    mkdir -p "$out/bin" "$out/lib" "$out/share/sakti-host-blood"
     install -Dm755 ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-iroh-spike"
     install -Dm755 ${irohHost}/bin/sakti-web-fetch "$out/lib/sakti-web-fetch"
     install -Dm755 ${hostBloodLibrary}/lib/libhost_blood.so "$out/lib/libhost_blood.so"
     install -Dm755 ${psychoscriptHelper}/bin/sakti-psychoscript-helper "$out/lib/sakti-psychoscript-helper"
+    cp -R ${../apps/host-blood/migrations} "$out/share/sakti-host-blood/migrations"
     makeWrapper ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-host-blood" \
       --suffix PATH : ${lib.makeBinPath (runtimeTools ++ [ pkgs.bash pkgs.coreutils pkgs.curl ])} \
       --set-default SAKTI_CODEDB_BIN ${codedb}/bin/codedb \
       --set-default SAKTI_BLOOD_CODEMODE_HELPER "$out/lib/sakti-psychoscript-helper" \
       --set-default SAKTI_BLOOD_WEB_FETCH_HELPER "$out/lib/sakti-web-fetch" \
+      --set-default SAKTI_BLOOD_MIGRATIONS_DIR "$out/share/sakti-host-blood/migrations" \
       --add-flags "${hostBloodLibrary}/lib/libhost_blood.so --serve --packaged"
   '';
 

@@ -4,9 +4,8 @@ namespace host_blood.db
 // `cli/src/migrations.blood` pattern (`NNNN_<name>.sql` -> sort -> dedup ->
 // `sql.Migration.checksum` -> `sql.migrate`).
 //
-// NOTE: Do NOT call `migrate_dir` against a Rust/Reylo-managed database until
-// Blood takes over schema ownership; Reylo and `sql.migrate` maintain separate
-// migration ledgers.
+// Owns the Blood Host SQLite schema bootstrap (`sakti_iroh_prepare_db`) —
+// replaces the legacy Rust/Reylo bootstrapper completely.
 
 @derive(Eq, Show)
 pub enum MigrationError {
@@ -143,5 +142,60 @@ pub fn migrate_dir(
         }
     } catch {
         err => fail .Sql { err },
+    }
+}
+
+/// Apply all pending Blood Host migrations from `dir` to `db_path` and enable
+/// `WAL` journal mode. Used by the Iroh bootstrapper (`sakti_iroh_prepare_db`)
+/// and tests.
+pub fn prepare_db_at(
+    db_path: str,
+    dir: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { MigrationError } {
+    let loaded = load_migrations_dir(dir)?
+    if loaded.is_empty() {
+        fail .Io { path: dir.clone() }
+    }
+    let migrations = to_sql_migrations(loaded.view_of())
+    try {
+        provide { sql.sqlite.Open(db_path, db_open_options()) } {
+            let applied = sql.migrate(migrations.view_of())?
+            let journal = sql.scalar<str>("PRAGMA journal_mode = WAL", [])?
+            if journal != "wal" && journal != "WAL" {
+                fail sql.Error.Connection
+            }
+            applied
+        }
+    } catch {
+        err => fail .Sql { err },
+    }
+}
+
+priv fn resolve_migrations_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("SAKTI_BLOOD_MIGRATIONS_DIR") {
+        .Some(raw) if !raw.trim().is_empty() => return .Some(raw.trim()),
+        _ => (),
+    }
+    if std.sys.Fs.exists("apps/host-blood/migrations") ?? false {
+        return .Some("apps/host-blood/migrations")
+    }
+    if std.sys.Fs.exists("migrations") ?? false {
+        return .Some("migrations")
+    }
+    .None
+}
+
+/// C-ABI startup hook called by `sakti-iroh-spike` to bootstrap `host.sqlite3`
+/// using pure Blood `sql.migrate` (replaces Reylo/sqlx).
+/// Returns 0 on success, -1 if migrations dir is missing, -2 on migration/WAL failure.
+@export("sakti_iroh_prepare_db")
+pub fn iroh_prepare_db() -> i32 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let db_path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return 0
+        let .Some(mig_dir) = resolve_migrations_dir() else { return -1 }
+        match try prepare_db_at(db_path, mig_dir) {
+            .Ok(_) => 0,
+            .Err(_) => -2,
+        }
     }
 }

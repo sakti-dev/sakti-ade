@@ -2,7 +2,7 @@ Package {
     name: "host_blood"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["sakti_iroh_request", "sakti_iroh_serve_loop", "sakti_iroh_poll", "sakti_iroh_plan_tick", "sakti_iroh_stop_worker_recovery", "sakti_iroh_script_bridge", "sakti_iroh_recover_scripts", "sakti_iroh_adopt_skills", "sakti_script_process_*", "sakti_skill_catalog_cache_*", "sakti_router_queue_*", "sakti_worker_recovery_*", "sakti_pi_lifecycle_*"],
+        symbols: ["sakti_iroh_request", "sakti_iroh_serve_loop", "sakti_iroh_poll", "sakti_iroh_plan_tick", "sakti_iroh_stop_worker_recovery", "sakti_iroh_script_bridge", "sakti_iroh_recover_scripts", "sakti_iroh_adopt_skills", "sakti_iroh_prepare_db", "sakti_script_process_*", "sakti_skill_catalog_cache_*", "sakti_router_queue_*", "sakti_worker_recovery_*", "sakti_pi_lifecycle_*"],
         common: Link { c_sources: ["src/toolkits/scripts/process_bridge.c", "src/skills/catalog_cache.c", "src/transport/iroh_router_cache.c", "src/transport/recovery/worker_recovery_stop.c", "src/agents/providers/pi/lifecycle_socket.c"] },
     }
     deps: [
