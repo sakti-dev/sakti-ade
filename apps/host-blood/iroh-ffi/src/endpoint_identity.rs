@@ -27,7 +27,7 @@ const PRIVATE_DIR_MASK: u32 = 0o077;
 ///
 /// The caller must hold the data-root guard. Existing corrupt, non-regular,
 /// linked, or insufficiently private files are rejected without modification.
-pub(crate) fn load_or_create(root: &Path) -> Result<SecretKey> {
+pub fn load_or_create(root: &Path) -> Result<SecretKey> {
     let root_metadata = fs::symlink_metadata(root)
         .with_context(|| format!("inspect data root {}", root.display()))?;
     ensure!(

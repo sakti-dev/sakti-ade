@@ -175,7 +175,7 @@ def run(probe, library, root, args):
             env["SAKTI_BLOOD_IROH_TRUST_ROOT"] = str(trust_root)
 
         host_command = in_namespace(
-            args.host_netns_pid, [str(probe), str(library), "--serve"]
+            args.host_netns_pid, [str(library), "--serve"]
         )
         with started_process(host_command, env, "host_started") as startup:
             target = [startup["endpoint_id"]]

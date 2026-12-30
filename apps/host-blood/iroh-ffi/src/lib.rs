@@ -34,6 +34,12 @@ mod subscription;
 
 use peer_policy::PeerPolicy;
 
+#[doc(hidden)]
+pub mod probe_support {
+    pub use crate::endpoint_identity::load_or_create as load_or_create_identity;
+    pub use crate::peer_policy::trust_root_from_der_file;
+}
+
 pub const ALPN: &[u8] = b"sakti/health/1";
 pub const SUBSCRIPTION_ALPN: &[u8] = b"sakti/conversation-fixture/1";
 const MAX_REQUEST: usize = 64 * 1024;
@@ -81,7 +87,7 @@ struct PollReply {
 
 struct Handle {
     stop: Arc<AtomicBool>,
-    events: Mutex<mpsc::Receiver<TransportEvent>>,
+    events: Mutex<Option<mpsc::Receiver<TransportEvent>>>,
     pending_requests: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>,
     pending_polls: Arc<Mutex<HashMap<u64, oneshot::Sender<PollReply>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -415,7 +421,7 @@ pub unsafe extern "C" fn sakti_iroh_ffi_start(
             let _ = write_slice(addr_ptr, addr_cap, addr_json.as_bytes());
             let handle = Box::new(Handle {
                 stop,
-                events: Mutex::new(ev_rx),
+                events: Mutex::new(Some(ev_rx)),
                 pending_requests,
                 pending_polls,
                 thread: Mutex::new(Some(thread)),
@@ -452,7 +458,11 @@ pub unsafe extern "C" fn sakti_iroh_ffi_next_event(
         return EVENT_CLOSED;
     }
     let h = unsafe { &*(handle as usize as *const Handle) };
-    let Ok(rx) = h.events.lock() else {
+    let Ok(guard) = h.events.lock() else {
+        unsafe { *kind_out = EVENT_CLOSED };
+        return EVENT_CLOSED;
+    };
+    let Some(ref rx) = *guard else {
         unsafe { *kind_out = EVENT_CLOSED };
         return EVENT_CLOSED;
     };
@@ -565,6 +575,15 @@ pub unsafe extern "C" fn sakti_iroh_ffi_stop(handle: u64) {
     }
     let h = unsafe { Box::from_raw(handle as usize as *mut Handle) };
     h.stop.store(true, Ordering::Relaxed);
+    if let Ok(mut guard) = h.events.lock() {
+        let _ = guard.take();
+    }
+    if let Ok(mut reqs) = h.pending_requests.lock() {
+        reqs.clear();
+    }
+    if let Ok(mut polls) = h.pending_polls.lock() {
+        polls.clear();
+    }
     if let Ok(mut guard) = h.thread.lock() {
         if let Some(t) = guard.take() {
             let _ = t.join();

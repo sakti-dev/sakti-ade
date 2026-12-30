@@ -47,7 +47,7 @@ def run(probe, library, root, *, host_bind="127.0.0.1:0", host_netns_pid=None, r
     subscription = json.dumps({
         "type": "subscribe", "scope": "plan", "id": "captain", "after_seq": 1,
     })
-    command = [probe, library, "--serve"]
+    command = [library, "--serve"]
     if host_netns_pid is not None:
         command = ["nsenter", "--target", str(host_netns_pid), "--net", "--", *command]
     relay = started_process([relay_fixture], env, "relay_started") if relay_fixture else nullcontext(None)

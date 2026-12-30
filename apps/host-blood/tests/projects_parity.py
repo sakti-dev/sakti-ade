@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Compare the Blood project registry with the Rust Host over live Iroh.
 
-The original Host answers real HTTP on loopback. The Blood library is reached
-through `sakti-iroh-spike LIB --request`, which carries one JSON envelope on
-stdin over a real loopback Iroh connection and prints the reply on stdout.
+The original Host answers real HTTP on loopback. The Blood Host (`sakti-host-blood`)
+is reached over a real loopback Iroh connection via `sakti-iroh-probe --connect`.
 
 Every fixture is private: isolated Host data directories, real temporary Git
 repositories, a Host-written snapshot for reads, and Project-only write fixtures.
 
     python3 apps/host-blood/tests/projects_parity.py \
         target/debug/sakti-host \
-        target/debug/sakti-iroh-spike \
-        apps/host-blood/target/libhost_blood.so
+        target/debug/sakti-iroh-probe \
+        path/to/sakti-host-blood
 """
 
 import json
@@ -173,27 +172,11 @@ def http_call(address, exchange):
 # Blood probe
 
 
-def probe_call(probe, library, database, exchange):
-    """One request through a fresh probe process and the inherited store."""
-    env = {**os.environ, "SAKTI_BLOOD_PROJECT_DB": str(database)}
+def probe_call(probe, host_binary, database, exchange):
+    """One request through a fresh Blood Host process over real Iroh QUIC."""
+    with iroh_host(probe, host_binary, database) as (call, _):
+        payload = call(json.dumps(exchange).encode("utf-8"))
     label = f"{exchange['method']} {exchange['path']}"
-    try:
-        completed = subprocess.run(
-            [str(probe), str(library), "--request"],
-            input=json.dumps(exchange).encode("utf-8"),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=PROBE_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        raise AssertionError(f"Iroh probe timed out on {label}") from None
-    if completed.returncode != 0:
-        detail = completed.stderr.decode("utf-8", "replace").strip()
-        raise AssertionError(
-            f"Iroh probe failed with {completed.returncode} on {label}:\n{detail}"
-        )
-    payload = json.loads(completed.stdout)
     assert isinstance(payload, dict), f"{label}: probe printed {payload!r}"
     assert set(payload) == {"status", "body"}, f"{label}: malformed reply {payload}"
     status = payload["status"]
@@ -299,7 +282,7 @@ def iroh_host(probe, library, database, *, fixture=None, plan_env=None, crash=Fa
     env.update(plan_env or {})
     if fixture is not None:
         env["SAKTI_BLOOD_CHAT_FIXTURE"] = str(fixture)
-    command = [probe, library, "--serve"]
+    command = [str(library), "--serve"]
     if packaged is not None:
         command = [packaged, "--data-dir", database.parent]
         for key in ("PROJECT_DB", "PLAN_DB", "DATA_DIR", "SPECIFY", "BUILD",
@@ -1640,10 +1623,10 @@ def main():
         args = args[1:]
     if len(args) != 3:
         raise SystemExit(
-            "usage: projects_parity.py [--native-check|--onboarding] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: projects_parity.py [--native-check|--onboarding] HOST_BINARY PROBE_BINARY BLOOD_HOST_BINARY"
         )
     host_binary, probe_binary, library = (Path(arg).resolve() for arg in args)
-    for path in (host_binary, probe_binary, library, library.with_name("sakti-psychoscript-helper")):
+    for path in (host_binary, probe_binary, library):
         assert path.is_file(), f"missing {path}"
     root = Path(tempfile.mkdtemp(prefix="sakti-projects-parity-")).resolve()
     try:

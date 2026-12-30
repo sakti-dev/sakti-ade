@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,6 +18,21 @@ static FnNextEvent g_next_event = NULL;
 static FnReplyRequest g_reply_request = NULL;
 static FnReplyPoll g_reply_poll = NULL;
 static FnStop g_stop = NULL;
+static volatile sig_atomic_t g_stop_requested = 0;
+
+static void handle_stop_signal(int _sig) {
+    (void)_sig;
+    g_stop_requested = 1;
+}
+
+static void install_stop_signals(void) {
+    struct sigaction sa;
+    sa.sa_handler = handle_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
 
 static int load_iroh_ffi(void) {
     if (g_iroh_lib != NULL) {
@@ -63,6 +79,8 @@ uint64_t sakti_iroh_bridge_start(
     if (load_iroh_ffi() != 0) {
         return 0;
     }
+    g_stop_requested = 0;
+    install_stop_signals();
     return g_start(cfg_ptr, cfg_len, addr_ptr, addr_cap, err_ptr, err_cap);
 }
 
@@ -76,7 +94,16 @@ int32_t sakti_iroh_bridge_next_event(
     if (load_iroh_ffi() != 0 || kind_len < 1 || id_len < 1 || cursor_len < 2) {
         return -1;
     }
-    return g_next_event(handle, timeout_ms, kind_out, id_out, cursor_out, body_out, body_cap);
+    if (g_stop_requested) {
+        *kind_out = -1;
+        return -1;
+    }
+    int32_t rc = g_next_event(handle, timeout_ms, kind_out, id_out, cursor_out, body_out, body_cap);
+    if (g_stop_requested) {
+        *kind_out = -1;
+        return -1;
+    }
+    return rc;
 }
 
 int32_t sakti_iroh_bridge_reply_request(

@@ -9,6 +9,10 @@ publish.workspace = true
 name = "sakti_iroh_ffi"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "sakti-iroh-probe"
+path = "src/bin/sakti_iroh_probe.rs"
+
 [dependencies]
 anyhow = "1"
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
