@@ -1,0 +1,853 @@
+namespace host_blood.run_cli
+
+@derive(std.Json)
+pub struct RunToolMock {
+    pub tool_name: str,
+    pub ok: bool = true,
+    pub result_json: str = "{}",
+    pub match_args_contains: str = "",
+}
+
+@derive(std.Json)
+pub struct RunRequest {
+    pub provider: str,
+    pub model: Option<str> = .None,
+    pub thinking: Option<str> = .None,
+    pub role: str = "worker",
+    pub timeout_ms: u64 = 60_000u64,
+    pub cwd: str = ".",
+    pub request_id: str = "sakti-run",
+    pub prompt: str,
+    pub allowed_tools: Vec<str> = [],
+    pub mocks: Vec<RunToolMock> = [],
+    pub tool_free: bool = false,
+    pub isolate_cwd: bool = false,
+    pub record_trace: bool = true,
+}
+
+@derive(std.Json)
+pub struct ValidateDagRequest {
+    pub name: str,
+    pub params_json: str,
+    pub final_text: str,
+}
+
+@derive(std.Json)
+pub struct ValidateDagResponse {
+    pub found: bool,
+    pub grader_name: str,
+    pub score: f64,
+    pub verdict: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
+priv struct ModeProjectsParams {
+    pub mode: str,
+    pub projects: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct CoversDeliverablesParams {
+    pub mode: str,
+    pub projects: Vec<str>,
+    pub deliverable_ids: Vec<str>,
+    pub deliverable_projects: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ParallelismParams {
+    pub mode: str,
+    pub projects: Vec<str>,
+    pub min_width: u64,
+}
+
+pub fn parse_provider(raw: str) -> Option<host_blood.contracts.ProviderKind> {
+    host_blood.agents.provider_spec_by_id(raw).map { move s => s.kind }
+}
+
+pub fn parse_agent_role(raw: str) -> host_blood.agents.runtime.AgentRole {
+    match raw {
+        "plan" => .Plan,
+        "specify" => .Specify,
+        "verify" => .Verify,
+        "explore" => .Explore,
+        "onboarding" => .Onboarding,
+        "assessment" => .Assessment,
+        "judge" => .Judge,
+        _ => .Worker,
+    }
+}
+
+pub fn resolve_tool_mock(
+    mocks: Vec<RunToolMock>,
+    tool_name: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply {
+    for mock in mocks.view_of() {
+        if mock.tool_name == tool_name && !mock.match_args_contains.is_empty() {
+            if args_json.contains(mock.match_args_contains) {
+                return host_blood.toolkits.codemode.ToolReply {
+                    ok: mock.ok,
+                    result_json: mock.result_json.clone(),
+                }
+            }
+        }
+    }
+    for mock in mocks.view_of() {
+        if mock.tool_name == tool_name && mock.match_args_contains.is_empty() {
+            return host_blood.toolkits.codemode.ToolReply {
+                ok: mock.ok,
+                result_json: mock.result_json.clone(),
+            }
+        }
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":\"unknown_tool\"}",
+    }
+}
+
+priv layer StaticMockDispatcher(
+    mocks: Vec<RunToolMock>,
+): host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(
+        _scope: host_blood.contracts.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        resolve_tool_mock(mocks.clone(), call.name, call.args_json)
+    }
+}
+
+priv layer NeverCancelled: host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool {
+        false
+    }
+}
+
+priv layer TraceCodeModeObserver(
+    sink: view std.sync.Shared<std.sync.Mutex<Vec<eval_trace.TraceEvent>>>,
+    started_ns: u64,
+): host_blood.agents.runtime.CodeModeObserver needs { std.sys.Clock } {
+    fn on_search(query: str, returned_tools: Vec<str>) {
+        let ts_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        std.sync.Shared.with_mutex(sink) { mut events =>
+            let seq = events.len()
+            events.push(.CodeModeSearch {
+                seq: seq,
+                ts_ms: ts_ms,
+                span_id: "root",
+                parent_span_id: .None,
+                role: .Root,
+                query: query.clone(),
+                returned_tools: returned_tools.clone(),
+            })
+        }
+    }
+
+    fn on_tool_call(
+        tool_name: str,
+        args_json: str,
+        ok: bool,
+        error_kind: Option<str>,
+        result_preview: str,
+        duration_ms: u64,
+    ) {
+        let ts_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        let status: eval_trace.ToolStatus = if ok {
+            .Ok
+        } else {
+            .Error { kind: error_kind.clone().unwrap_or("tool_error") }
+        }
+        std.sync.Shared.with_mutex(sink) { mut events =>
+            let seq = events.len()
+            events.push(.ToolCallEvent {
+                seq: seq,
+                ts_ms: ts_ms,
+                span_id: "root",
+                parent_span_id: .None,
+                role: .Root,
+                tool_name: tool_name.clone(),
+                call_id: "cm-${seq}",
+                source: .Codemode,
+                args_json: args_json.clone(),
+                args_hash: "",
+                status: status,
+                output_preview: result_preview.clone(),
+                duration_ms: duration_ms,
+            })
+        }
+    }
+
+    fn on_script_done(
+        script: str,
+        ok: bool,
+        error_kind: Option<str>,
+        error_line: Option<u64>,
+        console_preview: str,
+        duration_ms: u64,
+    ) {
+        let ts_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        std.sync.Shared.with_mutex(sink) { mut events =>
+            let seq = events.len()
+            events.push(.CodeModeExec {
+                seq: seq,
+                ts_ms: ts_ms,
+                span_id: "root",
+                parent_span_id: .None,
+                role: .Root,
+                script: script.clone(),
+                ok: ok,
+                error_kind: error_kind.clone(),
+                error_line: error_line,
+                console_preview: console_preview.clone(),
+                duration_ms: duration_ms,
+            })
+        }
+    }
+}
+
+priv fn merge_codemode_events(
+    mut trace: eval_trace.EvalTrace,
+    observed: Vec<eval_trace.TraceEvent>,
+) {
+    let next_seq = trace.events.len()
+    for ev in observed.view_of() {
+        match ev.clone() {
+            .CodeModeSearch { ts_ms, span_id, parent_span_id, role, query, returned_tools, .. } => {
+                trace.events.push(.CodeModeSearch {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    query: query,
+                    returned_tools: returned_tools,
+                })
+                next_seq += 1u64
+            },
+            .ToolCallEvent { ts_ms, span_id, parent_span_id, role, tool_name, call_id, source, args_json, args_hash, status, output_preview, duration_ms, .. } => {
+                trace.events.push(.ToolCallEvent {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    tool_name: tool_name,
+                    call_id: call_id,
+                    source: source,
+                    args_json: args_json,
+                    args_hash: args_hash,
+                    status: status,
+                    output_preview: output_preview,
+                    duration_ms: duration_ms,
+                })
+                trace.total_tool_calls += 1u64
+                next_seq += 1u64
+            },
+            .CodeModeExec { ts_ms, span_id, parent_span_id, role, script, ok, error_kind, error_line, console_preview, duration_ms, .. } => {
+                trace.events.push(.CodeModeExec {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    script: script,
+                    ok: ok,
+                    error_kind: error_kind,
+                    error_line: error_line,
+                    console_preview: console_preview,
+                    duration_ms: duration_ms,
+                })
+                next_seq += 1u64
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn load_codemode_helper_bin() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_BIN") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p)
+    }
+    if std.sys.Env.var("SAKTI_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn extract_single_json_fence(raw: str) -> Option<str> {
+    let lines = raw.lines()
+    let open_idx: Option<u64> = .None
+    let close_idx: Option<u64> = .None
+    let fence_count: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let .Some(line) = lines.get_view(i) else { continue }
+        let trimmed = line.trim()
+        if open_idx is .None {
+            if trimmed == "```json" {
+                open_idx = .Some(i)
+                fence_count += 1u64
+            } else if trimmed == "```" {
+                return .None
+            }
+        } else if close_idx is .None {
+            if trimmed == "```" {
+                close_idx = .Some(i)
+            }
+        } else if trimmed == "```json" || trimmed == "```" {
+            return .None
+        }
+    }
+    if fence_count != 1u64 { return .None }
+    let .Some(start) = open_idx else { return .None }
+    let .Some(end) = close_idx else { return .None }
+    if end <= start + 1u64 { return .None }
+    let body_lines: Vec<str> = []
+    for i in (start + 1u64)..end {
+        if lines.get_cloned(i) is .Some(l) {
+            body_lines.push(l)
+        }
+    }
+    .Some(std.text.join(body_lines, "\n"))
+}
+
+priv fn normalize_worker_id(agent_id: str) -> str {
+    if agent_id == "vibe" {
+        host_blood.agents.provider_spec(.Vibe).leader_worker_id
+    } else {
+        agent_id.clone()
+    }
+}
+
+priv fn normalize_step_agent(
+    step: host_blood.missions.specify.OrchestrationStep,
+) -> host_blood.missions.specify.OrchestrationStep {
+    match step.clone() {
+        .Todo { id, title } => .Todo { id: id.clone(), title: title.clone() },
+        .WorkSlice { id, title, project_id, depends_on, agent } => {
+            let fixed = agent.clone()
+            fixed.agent_id = normalize_worker_id(fixed.agent_id)
+            .WorkSlice { id: id.clone(), title: title.clone(), project_id: project_id.clone(), depends_on: depends_on.clone(), agent: fixed }
+        },
+        .ContractFreeze { id, title, project_id, depends_on, agent, summary } => {
+            let fixed = agent.clone()
+            fixed.agent_id = normalize_worker_id(fixed.agent_id)
+            .ContractFreeze { id: id.clone(), title: title.clone(), project_id: project_id.clone(), depends_on: depends_on.clone(), agent: fixed, summary: summary.clone() }
+        },
+        .Verify { id, title, depends_on, agent } => {
+            let fixed = agent.clone()
+            fixed.agent_id = normalize_worker_id(fixed.agent_id)
+            .Verify { id: id.clone(), title: title.clone(), depends_on: depends_on.clone(), agent: fixed }
+        },
+    }
+}
+
+priv fn extract_submit_orchestration(
+    final_text: str,
+) -> Option<host_blood.missions.specify.SubmitOrchestration> {
+    match try std.json.decode<host_blood.missions.specify.SubmitOrchestration>(final_text.clone()) {
+        .Ok(sub) => return .Some(sub),
+        .Err(_) => (),
+    }
+    if extract_single_json_fence(final_text) is .Some(body) {
+        match try std.json.decode<host_blood.missions.specify.SubmitOrchestration>(body) {
+            .Ok(sub) => return .Some(sub),
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+priv fn mode_steps(
+    modes: host_blood.missions.specify.OrchestrationModes,
+    mode: str,
+) -> Vec<host_blood.missions.specify.OrchestrationStep> {
+    let raw = match mode {
+        "seq" => modes.seq.steps,
+        "dag" => modes.dag.steps,
+        "max" => modes.max.steps,
+        _ => [],
+    }
+    let out: Vec<host_blood.missions.specify.OrchestrationStep> = []
+    for s in raw {
+        out.push(normalize_step_agent(s))
+    }
+    out
+}
+
+priv fn max_parallel_width(ancestors: Map<str, Vec<str>>) -> u64 {
+    let depth_counts: Map<u64, u64> = Map.new()
+    let max_width: u64 = 0u64
+    for key in ancestors.keys_view() {
+        let anc = ancestors.lookup(key.clone()).unwrap_or([])
+        let level: u64 = anc.len()
+        let next = depth_counts.lookup(level).unwrap_or(0u64) + 1u64
+        depth_counts.insert(level, next)
+        if next > max_width {
+            max_width = next
+        }
+    }
+    max_width
+}
+
+priv fn clamp_unit(raw: f64) -> f64 {
+    if !std.f64.is_finite(raw) { return 0.0 }
+    if raw < 0.0 { return 0.0 }
+    if raw > 1.0 { return 1.0 }
+    raw
+}
+
+priv fn dag_ok(name: str, score: f64, reason: str) -> ValidateDagResponse {
+    ValidateDagResponse {
+        found: true,
+        grader_name: name.clone(),
+        score: clamp_unit(score),
+        verdict: "pass",
+        reason: reason.clone(),
+    }
+}
+
+priv fn dag_err(name: str, score: f64, reason: str) -> ValidateDagResponse {
+    ValidateDagResponse {
+        found: true,
+        grader_name: name.clone(),
+        score: clamp_unit(score),
+        verdict: "fail",
+        reason: reason.clone(),
+    }
+}
+
+priv fn dag_not_found() -> ValidateDagResponse {
+    ValidateDagResponse {
+        found: false,
+        grader_name: "",
+        score: 0.0,
+        verdict: "unknown",
+        reason: "unknown_dag_grader",
+    }
+}
+
+pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
+    match req.name {
+        "valid_orchestration_mode" => {
+            let params = match try std.json.decode<ModeProjectsParams>(req.params_json) {
+                .Ok(p) => p,
+                .Err(_) => return dag_err("valid_orchestration:invalid_params", 0.0, "invalid ModeProjectsParams json"),
+            }
+            let .Some(sub) = extract_submit_orchestration(req.final_text) else {
+                return dag_err("valid_orchestration:${params.mode}", 0.0, "missing SubmitOrchestration json")
+            }
+            let steps = mode_steps(sub.modes, params.mode.clone())
+            if params.mode == "seq" {
+                match host_blood.missions.specify.validate_seq_steps(steps) {
+                    .None => dag_ok("valid_orchestration:seq", 1.0, "seq steps valid"),
+                    .Some(err) => dag_err("valid_orchestration:seq", 0.0, err),
+                }
+            } else {
+                match host_blood.missions.specify.validate_parallel_steps(steps, params.projects, params.mode == "max") {
+                    .Ok(_) => dag_ok("valid_orchestration:${params.mode}", 1.0, "${params.mode} steps valid"),
+                    .Err(err) => dag_err("valid_orchestration:${params.mode}", 0.0, err),
+                }
+            }
+        },
+        "no_cycles" => {
+            let params = match try std.json.decode<ModeProjectsParams>(req.params_json) {
+                .Ok(p) => p,
+                .Err(_) => return dag_err("no_cycles:invalid_params", 0.0, "invalid ModeProjectsParams json"),
+            }
+            let .Some(sub) = extract_submit_orchestration(req.final_text) else {
+                return dag_err("no_cycles:${params.mode}", 0.0, "missing SubmitOrchestration json")
+            }
+            if params.mode == "seq" {
+                return dag_ok("no_cycles:seq", 1.0, "sequential mode is acyclic")
+            }
+            let steps = mode_steps(sub.modes, params.mode.clone())
+            match host_blood.missions.specify.validate_parallel_steps(steps, params.projects, params.mode == "max") {
+                .Ok(_) => dag_ok("no_cycles:${params.mode}", 1.0, "no cycles detected"),
+                .Err(err) => dag_err("no_cycles:${params.mode}", 0.0, err),
+            }
+        },
+        "covers_all_deliverables" => {
+            let params = match try std.json.decode<CoversDeliverablesParams>(req.params_json) {
+                .Ok(p) => p,
+                .Err(_) => return dag_err("covers_deliverables:invalid_params", 0.0, "invalid CoversDeliverablesParams json"),
+            }
+            let .Some(sub) = extract_submit_orchestration(req.final_text) else {
+                return dag_err("covers_deliverables:${params.mode}", 0.0, "missing SubmitOrchestration json")
+            }
+            let .Some(coverage_all) = sub.modes.coverage.clone() else {
+                return dag_err("covers_deliverables:${params.mode}", 0.0, "coverage_required")
+            }
+            let steps = mode_steps(sub.modes.clone(), params.mode.clone())
+            let deliverables: Vec<host_blood.missions.specify.Deliverable> = []
+            for i in 0u64..params.deliverable_ids.len() {
+                let .Some(did) = params.deliverable_ids.get_cloned(i) else { continue }
+                let dproj = params.deliverable_projects.get_cloned(i).unwrap_or("")
+                deliverables.push(host_blood.missions.specify.Deliverable {
+                    id: did,
+                    title: "",
+                    project_id: dproj,
+                    r#requires: [],
+                })
+            }
+            let anc: Map<str, Vec<str>> = if params.mode == "seq" {
+                if host_blood.missions.specify.validate_seq_steps(steps.clone()) is .Some(err) {
+                    return dag_err("covers_deliverables:seq", 0.0, err)
+                }
+                Map.new()
+            } else {
+                match host_blood.missions.specify.validate_parallel_steps(steps.clone(), params.projects, params.mode == "max") {
+                    .Ok(map) => map,
+                    .Err(err) => return dag_err("covers_deliverables:${params.mode}", 0.0, err),
+                }
+            }
+            let mode_cov = match params.mode {
+                "seq" => coverage_all.seq,
+                "dag" => coverage_all.dag,
+                "max" => coverage_all.max,
+                _ => Map.new(),
+            }
+            match host_blood.missions.specify.validate_mode_coverage(params.mode.clone(), steps, anc, mode_cov, deliverables) {
+                .None => dag_ok("covers_deliverables:${params.mode}", 1.0, "all deliverables covered"),
+                .Some(issue) => dag_err("covers_deliverables:${params.mode}", 0.0, issue.error),
+            }
+        },
+        "disjoint_parallel_scopes" => {
+            let params = match try std.json.decode<ModeProjectsParams>(req.params_json) {
+                .Ok(p) => p,
+                .Err(_) => return dag_err("disjoint_parallel_scopes:invalid_params", 0.0, "invalid ModeProjectsParams json"),
+            }
+            let launch = match try std.json.decode<host_blood.missions.specify.LeaderControlLaunch>(req.final_text.clone()) {
+                .Ok(l) => l,
+                .Err(_) => {
+                    return dag_ok("disjoint_parallel_scopes:${params.mode}", 1.0, "no launch handoffs in final text; skipped")
+                },
+            }
+            let .Some(sub) = extract_submit_orchestration(req.final_text) else {
+                return dag_ok("disjoint_parallel_scopes:${params.mode}", 1.0, "no orchestration preview paired with launch")
+            }
+            let steps = mode_steps(sub.modes, params.mode.clone())
+            let anc = match host_blood.missions.specify.validate_parallel_steps(steps.clone(), params.projects, params.mode == "max") {
+                .Ok(map) => map,
+                .Err(err) => return dag_err("disjoint_parallel_scopes:${params.mode}", 0.0, err),
+            }
+            let step_projects: Map<str, str> = Map.new()
+            for step in steps.view_of() {
+                match step {
+                    .WorkSlice { id, project_id, .. } | .ContractFreeze { id, project_id, .. } => {
+                        step_projects.insert(id.clone(), project_id.clone())
+                    },
+                    _ => (),
+                }
+            }
+            match host_blood.missions.specify.validate_handoffs_disjoint(launch.handoffs, step_projects, anc) {
+                .None => dag_ok("disjoint_parallel_scopes:${params.mode}", 1.0, "parallel handoff scopes disjoint"),
+                .Some(err) => dag_err("disjoint_parallel_scopes:${params.mode}", 0.0, err),
+            }
+        },
+        "dag_parallelism_quality" => {
+            let params = match try std.json.decode<ParallelismParams>(req.params_json) {
+                .Ok(p) => p,
+                .Err(_) => return dag_err("dag_parallelism_quality:invalid_params", 0.0, "invalid ParallelismParams json"),
+            }
+            let .Some(sub) = extract_submit_orchestration(req.final_text) else {
+                return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "missing SubmitOrchestration json")
+            }
+            let steps = mode_steps(sub.modes, params.mode.clone())
+            let anc = match host_blood.missions.specify.validate_parallel_steps(steps, params.projects, params.mode == "max") {
+                .Ok(map) => map,
+                .Err(err) => return dag_err("dag_parallelism_quality:${params.mode}", 0.0, err),
+            }
+            let width = max_parallel_width(anc)
+            let denom = if params.min_width > 0u64 { params.min_width.to_f64() } else { 1.0 }
+            let score = clamp_unit(width.to_f64() / denom)
+            if width >= params.min_width {
+                dag_ok("dag_parallelism_quality:${params.mode}", score, "max_width=${width} >= min_width=${params.min_width}")
+            } else {
+                dag_err("dag_parallelism_quality:${params.mode}", score, "max_width=${width} < min_width=${params.min_width}")
+            }
+        },
+        _ => dag_not_found(),
+    }
+}
+
+priv fn next_arg(args: Vec<str>, idx: u64) -> Option<str> {
+    args.get_cloned(idx + 1u64)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage:")
+    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
+    std.sys.Stdio.eprintln("  sakti-run validate-dag   # reads ValidateDagRequest JSON from stdin, writes ValidateDagResponse JSON to stdout")
+}
+
+priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let .Some(provider) = parse_provider(req.provider.clone()) else {
+        return .Err("unknown provider: ${req.provider}")
+    }
+    let builder = host_blood.agents.runtime.AgentBuilder.new(parse_agent_role(req.role.clone()))
+        .provider(provider)
+        .timeout_total_ms(req.timeout_ms)
+        .prompt(req.prompt.clone())
+        .request_id(req.request_id.clone())
+        .record_trace(req.record_trace)
+    if req.model.clone() is .Some(m) {
+        builder = builder.model(m)
+    }
+    if req.thinking.clone() is .Some(t) {
+        builder = builder.thinking(t)
+    }
+    if req.tool_free {
+        builder = builder
+            .tool_call_policy(.Fail { code: "judge_tool_denied" })
+            .codemode_policy(.Fail { code: "judge_tool_denied" })
+    }
+
+    let helper_bin = load_codemode_helper_bin()
+    let use_codemode = !req.tool_free && !req.allowed_tools.is_empty() && helper_bin is .Some(_)
+    if use_codemode {
+        let scope = host_blood.contracts.RunScope {
+            mission_id: req.request_id.clone(),
+            attempt_id: req.request_id.clone(),
+        }
+        let grant = host_blood.contracts.TurnGrant {
+            scope: scope,
+            tools: req.allowed_tools.clone(),
+            timeout_ms: req.timeout_ms,
+            shell_allowed: false,
+        }
+        builder = builder.grant(grant).binding("eval-${req.request_id}")
+    }
+
+    let built: Result<host_blood.agents.runtime.AgentSpec, host_blood.agents.runtime.BuildError> = try {
+        builder.build()?
+    }
+    let spec = match built {
+        .Ok(s) => s,
+        .Err(_) => return .Err("failed to build AgentSpec for provider ${req.provider}"),
+    }
+
+    let base_env = host_blood.agents.runtime.load_provider_env(req.cwd.clone())
+    let temp_dir: Option<str> = .None
+    let env = if req.isolate_cwd {
+        let nonce_uuid = std.Uuid.v4() catch {
+            std.os.Errno { .. } => return .Err("failed to generate temp dir uuid"),
+        }
+        let dir = "/tmp/sakti-run-${std.text.show(nonce_uuid)}"
+        let created = try std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)
+        if created.is_err() {
+            return .Err("failed to create isolated temp dir")
+        }
+        temp_dir = .Some(dir.clone())
+        host_blood.agents.runtime.provider_env_with_cwd(base_env, dir)
+    } else {
+        base_env
+    }
+    defer {
+        if temp_dir.clone() is .Some(dir) {
+            std.sys.Fs.remove_tree(dir) ?? ()
+        }
+    }
+
+    let provider_label = spec.request.effective_selection.configuration.agent_id.clone()
+    let model_label = spec.request.effective_selection.configuration.model.clone().unwrap_or("")
+    let cm_sink: std.sync.Shared<std.sync.Mutex<Vec<eval_trace.TraceEvent>>> =
+        std.sync.Shared.new_mutex([])
+    let cm_start_ns = std.sys.Clock.now()
+
+    let outcome = if use_codemode {
+        let helper = helper_bin.clone().unwrap_or("")
+        provide {
+            host_blood.agents.runtime.NoopAgentObserver,
+            StaticMockDispatcher(req.mocks.clone()),
+            NeverCancelled,
+            TraceCodeModeObserver(cm_sink, cm_start_ns),
+            host_blood.toolkits.codemode.ProcessRuntime.Observed(helper),
+            host_blood.agents.Granted,
+            host_blood.agents.providers.ManagedProviders(
+                env.vibe_program.clone(),
+                env.vibe_args.clone(),
+                env.vibe_cwd.clone(),
+                env.pi_root.clone(),
+                env.pi_cwd.clone(),
+            ),
+        } {
+            host_blood.agents.runtime.run_agent(spec)
+        }
+    } else {
+        provide {
+            host_blood.agents.runtime.NoopAgentObserver,
+            host_blood.agents.providers.ManagedProviders(
+                env.vibe_program.clone(),
+                env.vibe_args.clone(),
+                env.vibe_cwd.clone(),
+                env.pi_root.clone(),
+                env.pi_cwd.clone(),
+            ),
+        } {
+            host_blood.agents.runtime.run_agent_tool_free(spec)
+        }
+    }
+    let observed_cm = std.sync.Shared.with_mutex(cm_sink) { mut evs => evs.clone() }
+    std.sync.Shared.release_mutex(move cm_sink)
+
+    let trace = match outcome {
+        .Completed { text, trace: .Some(tr), .. } => {
+            if tr.final_text.is_empty() { tr.final_text = text }
+            tr
+        },
+        .Completed { text, trace: .None, .. } => {
+            let tr = eval_trace.empty_trace(provider_label, model_label)
+            tr.final_text = text
+            tr.termination = .Completed
+            tr
+        },
+        .Cancelled { trace: .Some(tr), .. } => tr,
+        .Stale { trace: .Some(tr), .. } => tr,
+        .Unavailable { trace: .Some(tr), .. } => tr,
+        .TimedOut { trace: .Some(tr), .. } => tr,
+        .Failed { trace: .Some(tr), .. } => tr,
+        _ => eval_trace.empty_trace(provider_label, model_label),
+    }
+    if !observed_cm.is_empty() {
+        merge_codemode_events(mut trace, observed_cm)
+    }
+    .Ok(trace)
+}
+
+/// Headless single-turn runner binary (`sakti-run`) used by external `sakti-evals`
+/// and Harbor / Terminal-Bench (`harbor/sakti_agent.py`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0u64] == "validate-dag" {
+            let raw_opt: Option<str> = try {
+                std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+            }
+            let .Some(raw) = raw_opt else {
+                std.sys.Stdio.eprintln("error: failed to read valid UTF-8 stdin")
+                return 2u8
+            }
+            let decoded: Result<ValidateDagRequest, std.json.Bad> = try {
+                std.json.decode<ValidateDagRequest>(raw)?
+            }
+            let req = match decoded {
+                .Ok(r) => r,
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("error: invalid ValidateDagRequest json")
+                    return 2u8
+                },
+            }
+            let resp = validate_dag_request(req)
+            let line = "${std.json.encode(resp)}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+            return 0u8
+        }
+
+        let req_json_path: Option<str> = .None
+        let trace_out: Option<str> = .None
+        let provider = ""
+        let model: Option<str> = .None
+        let thinking: Option<str> = .None
+        let role = "worker"
+        let timeout_ms: u64 = 60_000u64
+        let cwd = "."
+        let request_id = "sakti-run"
+        let prompt = ""
+        let prompt_file: Option<str> = .None
+        let tool_free = false
+        let isolate_cwd = false
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            match args[i].clone() {
+                "--request-json" => { if next_arg(args.clone(), i) is .Some(v) { req_json_path = .Some(v); i += 2u64; continue } },
+                "--trace-out" => { if next_arg(args.clone(), i) is .Some(v) { trace_out = .Some(v); i += 2u64; continue } },
+                "--provider" => { if next_arg(args.clone(), i) is .Some(v) { provider = v; i += 2u64; continue } },
+                "--model" => { if next_arg(args.clone(), i) is .Some(v) { model = .Some(v); i += 2u64; continue } },
+                "--thinking" => { if next_arg(args.clone(), i) is .Some(v) { thinking = .Some(v); i += 2u64; continue } },
+                "--role" => { if next_arg(args.clone(), i) is .Some(v) { role = v; i += 2u64; continue } },
+                "--timeout-ms" => {
+                    if next_arg(args.clone(), i) is .Some(v) {
+                        timeout_ms = (try std.num.parse_u64(v)).ok().unwrap_or(60_000u64)
+                        i += 2u64
+                        continue
+                    }
+                },
+                "--cwd" => { if next_arg(args.clone(), i) is .Some(v) { cwd = v; i += 2u64; continue } },
+                "--request-id" => { if next_arg(args.clone(), i) is .Some(v) { request_id = v; i += 2u64; continue } },
+                "--prompt" => { if next_arg(args.clone(), i) is .Some(v) { prompt = v; i += 2u64; continue } },
+                "--prompt-file" => { if next_arg(args.clone(), i) is .Some(v) { prompt_file = .Some(v); i += 2u64; continue } },
+                "--tool-free" => { tool_free = true },
+                "--isolate-cwd" => { isolate_cwd = true },
+                "--help" | "-h" => {
+                    print_usage()
+                    return 0u8
+                },
+                _ => (),
+            }
+            i += 1u64
+        }
+
+        let req: RunRequest = if req_json_path.clone() is .Some(p) {
+            let text_opt: Option<str> = try std.sys.Fs.read_text(p.clone())
+            let .Some(text) = text_opt else {
+                std.sys.Stdio.eprintln("error: failed to read --request-json ${p}")
+                return 1u8
+            }
+            match try std.json.decode<RunRequest>(text) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("error: invalid RunRequest json in ${p}")
+                    return 2u8
+                },
+            }
+        } else {
+            if prompt_file.clone() is .Some(pf) {
+                let pf_opt: Option<str> = try std.sys.Fs.read_text(pf.clone())
+                let .Some(t) = pf_opt else {
+                    std.sys.Stdio.eprintln("error: failed to read --prompt-file ${pf}")
+                    return 1u8
+                }
+                prompt = t
+            }
+            if provider.is_empty() || prompt.is_empty() {
+                print_usage()
+                return 2u8
+            }
+            RunRequest {
+                provider: provider,
+                model: model,
+                thinking: thinking,
+                role: role,
+                timeout_ms: timeout_ms,
+                cwd: cwd,
+                request_id: request_id,
+                prompt: prompt,
+                tool_free: tool_free,
+                isolate_cwd: isolate_cwd,
+            }
+        }
+
+        let trace = match execute_run(req) {
+            .Ok(tr) => tr,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1u8
+            },
+        }
+        let encoded = std.json.encode(trace)
+        if trace_out.clone() is .Some(out_path) {
+            if (try std.sys.write_text(out_path.clone(), encoded)).is_err() {
+                std.sys.Stdio.eprintln("error: failed to write trace to ${out_path}")
+                return 1u8
+            }
+        } else {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${encoded}\n").view_of())
+        }
+        0u8
+    }
+}

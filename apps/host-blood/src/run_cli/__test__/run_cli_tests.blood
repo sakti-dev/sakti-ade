@@ -1,0 +1,47 @@
+namespace host_blood.run_cli.tests
+
+test "validate_dag_request validates dag and max modes and measures parallel width" {
+    let valid_json = """
+        {"revision":1,"modes":{"seq":{"builder":{"agent_id":"vibe","options":{}},"steps":[{"kind":"todo","id":"s1","title":"Step 1"},{"kind":"verify","id":"v1","title":"Verify","depends_on":["s1"],"agent":{"agent_id":"vibe","options":{}}}]},"dag":{"steps":[{"kind":"work_slice","id":"w1","title":"API","project_id":"proj_a","depends_on":[],"agent":{"agent_id":"vibe","options":{}}},{"kind":"work_slice","id":"w2","title":"UI","project_id":"proj_b","depends_on":[],"agent":{"agent_id":"pi","options":{}}},{"kind":"verify","id":"v1","title":"Verify","depends_on":["w1","w2"],"agent":{"agent_id":"codex","options":{}}}]},"max":{"steps":[{"kind":"contract_freeze","id":"f1","title":"Freeze A","project_id":"proj_a","depends_on":[],"agent":{"agent_id":"vibe","options":{}},"summary":"API contract"},{"kind":"work_slice","id":"w1","title":"API","project_id":"proj_a","depends_on":["f1"],"agent":{"agent_id":"vibe","options":{}}},{"kind":"work_slice","id":"w2","title":"UI","project_id":"proj_b","depends_on":["f1"],"agent":{"agent_id":"pi","options":{}}},{"kind":"verify","id":"v1","title":"Verify","depends_on":["f1","w1","w2"],"agent":{"agent_id":"codex","options":{}}}]}}}
+        """
+    let r_dag = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "valid_orchestration_mode",
+        params_json: "{\"mode\":\"dag\",\"projects\":[\"proj_a\",\"proj_b\"]}",
+        final_text: valid_json.clone(),
+    })
+    assert r_dag.found
+    assert r_dag.verdict == "pass"
+
+    let r_max = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "valid_orchestration_mode",
+        params_json: "{\"mode\":\"max\",\"projects\":[\"proj_a\",\"proj_b\"]}",
+        final_text: valid_json.clone(),
+    })
+    assert r_max.found
+    assert r_max.verdict == "pass"
+
+    let r_width = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "dag_parallelism_quality",
+        params_json: "{\"mode\":\"dag\",\"projects\":[\"proj_a\",\"proj_b\"],\"min_width\":2}",
+        final_text: valid_json,
+    })
+    assert r_width.found
+    assert r_width.verdict == "pass"
+
+    let r_unknown = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "nope",
+        params_json: "{}",
+        final_text: "",
+    })
+    assert !r_unknown.found
+}
+
+test "resolve_tool_mock prefers match_args_contains over wildcard" {
+    let mocks: Vec<host_blood.run_cli.RunToolMock> = [
+        host_blood.run_cli.RunToolMock { tool_name: "workspace.edit_text", ok: false, result_json: "{\"err\":\"wild\"}" },
+        host_blood.run_cli.RunToolMock { tool_name: "workspace.edit_text", ok: true, result_json: "{\"ok\":true}", match_args_contains: "helper_new" },
+    ]
+    assert host_blood.run_cli.resolve_tool_mock(mocks.clone(), "workspace.edit_text", "{\"new\":\"helper_new\"}").ok
+    assert !host_blood.run_cli.resolve_tool_mock(mocks.clone(), "workspace.edit_text", "{\"new\":\"other\"}").ok
+    assert !host_blood.run_cli.resolve_tool_mock(mocks, "bash", "{}").ok
+}
