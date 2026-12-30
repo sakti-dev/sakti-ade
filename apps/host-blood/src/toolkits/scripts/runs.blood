@@ -592,3 +592,224 @@ priv fn runs_close_row(path: str, scope: str, row: RunRow) needs {
     if current.run_id != row.run_id { fail .Busy }
     let _ = runs_stop_row(path, scope, current)?
 }
+
+pub const MAX_LIVE_PREVIEW_SYNC_BYTES: u64 = 256u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct LayeredSyncReport {
+    pub synced: u64 = 0u64,
+    pub restarted: u64 = 0u64,
+    pub needs_restart: bool = false,
+}
+
+@derive(sql.Row)
+priv struct RunningAttemptRow {
+    pub scope_key: str,
+    pub script_id: str,
+    pub name: str,
+    pub run_id: str,
+}
+
+priv fn running_scripts_for_attempt(
+    path: str,
+    mission_id: str,
+    attempt_id: str,
+) -> Vec<RunningAttemptRow> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return []
+    }
+    let pattern = "codemode:${mission_id}:${attempt_id}:%"
+    let rows: Option<Vec<RunningAttemptRow>> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.query_as<RunningAttemptRow>(
+                "SELECT scope_key,script_id,name,run_id
+                 FROM blood_script_runs WHERE scope_key LIKE ? AND state='running' ORDER BY script_id",
+                [sql.text(pattern)],
+            )?
+        }
+    }
+    rows ?? []
+}
+
+priv fn detect_manager_from_overlay(layers: [str]) -> Manager needs { workspace_layer.OverlayRunner } {
+    let check = try workspace_layer.OverlayRunner.exec_ro(
+        layers,
+        "if [ -f bun.lock ] || [ -f bun.lockb ]; then echo bun; elif [ -f pnpm-lock.yaml ]; then echo pnpm; elif [ -f yarn.lock ]; then echo yarn; else echo npm; fi",
+    )
+    match check {
+        .Ok(res) => match res.stdout.trim() {
+            "bun" => .Bun,
+            "pnpm" => .Pnpm,
+            "yarn" => .Yarn,
+            _ => .Npm,
+        },
+        .Err(_) => .Npm,
+    }
+}
+
+priv fn update_restarted_run_row(
+    path: str,
+    scope_key: str,
+    script_id: str,
+    new_run_id: str,
+    started: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let _: Option<()> = try {
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            if started {
+                let _ = sql.exec(
+                    "UPDATE blood_script_runs SET run_id=?, state='running', exit_code=NULL WHERE scope_key=? AND script_id=?",
+                    [sql.text(new_run_id), sql.text(scope_key), sql.text(script_id)],
+                )?
+            } else {
+                let _ = sql.exec(
+                    "UPDATE blood_script_runs SET state='stopped', exit_code=NULL WHERE scope_key=? AND script_id=?",
+                    [sql.text(scope_key), sql.text(script_id)],
+                )?
+            }
+        }
+    }
+}
+
+/// Synchronize every live layered preview script belonging to `(mission_id, session_id)`
+/// from `prev_head` to `next_head`:
+/// - Normal source edits, deletes, and `workspace_undo` rewinds push an inline
+///   atomic script straight into the running mount namespace (**0 restarts**).
+/// - Dependency/config changes (`needs_restart = true`), opaque directories, or
+///   oversized deltas (> 256 KiB) stop, dual-overlay refresh, and restart with
+///   a fresh `run_id` so the supervisor's retained map never shadows the new run.
+pub fn sync_session_layered_scripts(
+    scripts_db: str,
+    store_root: str,
+    mission_id: str,
+    session_id: str,
+    prev_head: Option<str>,
+    next_head: Option<str>,
+) -> LayeredSyncReport needs {
+    ScriptBridge,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    workspace_layer.XattrBridge,
+} {
+    if prev_head == next_head {
+        return LayeredSyncReport {}
+    }
+    let live = running_scripts_for_attempt(scripts_db.clone(), mission_id, session_id.clone())
+    if live.is_empty() {
+        return LayeredSyncReport {}
+    }
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+    let cfg = workspace_layer.RunnerConfig {}
+    let synced: u64 = 0u64
+    let restarted: u64 = 0u64
+    let needs_restart = false
+
+    let prepared: Option<(str, Vec<str>, workspace_layer.PreviewDelta, Option<str>)> = try {
+        provide {
+            sql.sqlite.Open(runtime.db_path.clone(), host_blood.db.db_open_options()),
+            workspace_layer.BwrapRunner(cfg.clone()),
+        } {
+            let session = workspace_layer.get_session(session_id.clone())?
+            let base = workspace_layer.get_base(session.base_id)?
+            let delta = workspace_layer.compute_preview_delta(prev_head.clone(), next_head.clone())?
+            if delta.opaque_dirs.is_empty() && delta.touched_paths.is_empty() {
+                (base.base_path, [], delta, .Some(""))
+            } else {
+                let stack = workspace_layer.resolve_stack_from(base.base_path.clone(), next_head.clone())?
+                let inline_opt: Option<str> = if delta.needs_restart {
+                    .None
+                } else {
+                    workspace_layer.build_inline_preview_sync_script(
+                        stack.view_of(),
+                        workspace_layer.PreviewDelta {
+                            opaque_dirs: delta.opaque_dirs.clone(),
+                            touched_paths: delta.touched_paths.clone(),
+                            needs_restart: delta.needs_restart,
+                        },
+                        "/workspace",
+                        MAX_LIVE_PREVIEW_SYNC_BYTES,
+                    )?
+                }
+                (base.base_path, stack, delta, inline_opt)
+            }
+        }
+    }
+    let .Some((base_path, stack, delta, inline_opt)) = prepared else {
+        return LayeredSyncReport {}
+    }
+    if delta.opaque_dirs.is_empty() && delta.touched_paths.is_empty() {
+        return LayeredSyncReport {}
+    }
+    needs_restart = delta.needs_restart
+
+    if inline_opt is .Some(script) && !delta.needs_restart {
+        if script.is_empty() {
+            return LayeredSyncReport {}
+        }
+        for row in live.view_of() {
+            let ok = match try sync_layered_script(row.run_id.clone(), script.clone()) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if ok {
+                synced += 1u64
+            } else {
+                needs_restart = true
+            }
+        }
+        if !needs_restart {
+            return LayeredSyncReport { synced: synced, restarted: 0u64, needs_restart: false }
+        }
+    }
+
+    // Fallback or dependency/config trigger: stop live scripts, refresh preview
+    // overlay via dual-overlay sync, and cold-restart each script with a fresh run_id.
+    let manager: Manager = provide { workspace_layer.BwrapRunner(cfg.clone()) } {
+        detect_manager_from_overlay(stack.view_of())
+    }
+    for row in live.view_of() {
+        let _ = try process_request(ProcessRequest { operation: "stop", run_id: row.run_id.clone() })
+    }
+    let refreshed: Option<workspace_layer.PreviewDirs> = try {
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            let dirs = workspace_layer.create_preview_dirs(store_root, session_id)?
+            if next_head is .Some(_) {
+                let _ = workspace_layer.sync_preview_dual_overlay(cfg, dirs.clone(), base_path.clone(), .None, next_head)?
+            }
+            dirs
+        }
+    }
+    let .Some(dirs) = refreshed else {
+        for row in live {
+            update_restarted_run_row(scripts_db.clone(), row.scope_key, row.script_id, row.run_id, false)
+        }
+        return LayeredSyncReport { synced: synced, restarted: 0u64, needs_restart: true }
+    }
+    for row in live {
+        let next_uuid = try std.Uuid.v4()
+        let .Some(new_id) = (match next_uuid {
+            .Ok(u) => .Some(std.Uuid.text(u)),
+            .Err(_) => .None,
+        }) else {
+            update_restarted_run_row(scripts_db.clone(), row.scope_key, row.script_id, row.run_id, false)
+            continue
+        }
+        let started = try start_layered_script(
+            new_id.clone(),
+            manager,
+            row.name.clone(),
+            base_path.clone(),
+            dirs.upper_dir.clone(),
+            dirs.work_dir.clone(),
+            true,
+        )
+        let ok = started is .Ok(_)
+        update_restarted_run_row(scripts_db.clone(), row.scope_key, row.script_id, new_id, ok)
+        if ok {
+            restarted += 1u64
+        }
+    }
+    LayeredSyncReport { synced: synced, restarted: restarted, needs_restart: true }
+}

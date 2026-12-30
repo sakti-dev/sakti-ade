@@ -109,7 +109,7 @@ pub fn start_layered_script(
     })? ?? fail .LaunchFailed
 }
 
-/// Push a length-framed POSIX sync script (e.g. from `workspace_layer.build_preview_sync_script`)
+/// Push a length-framed POSIX sync script (e.g. from `workspace_layer.build_inline_preview_sync_script`)
 /// into a running layered preview script's live `/workspace` mount namespace.
 pub fn sync_layered_script(
     run_id: str,
@@ -120,4 +120,58 @@ pub fn sync_layered_script(
         run_id: run_id.clone(),
         script: .Some(script.clone()),
     })? ?? fail .LaunchFailed
+}
+
+/// Live layered preview launcher: pre-syncs `<store_root>/preview/<session_id>`
+/// against the session's current `active_head` without copying `FrozenBase`,
+/// then launches the managed script inside that overlay with an open control
+/// pipe for zero-restart HMR syncing and optional localhost networking.
+pub layer ScriptProcess.Layered(
+    store_root: str,
+    session_id: str,
+    allow_net: bool,
+): ScriptProcess needs {
+    ScriptBridge,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    workspace_layer.XattrBridge,
+} {
+    fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
+        let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+        let cfg = workspace_layer.RunnerConfig {}
+        let prepared: Option<(str, workspace_layer.PreviewDirs)> = try {
+            provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                let session = workspace_layer.get_session(session_id.clone())?
+                let base = workspace_layer.get_base(session.base_id)?
+                let dirs = workspace_layer.create_preview_dirs(store_root.clone(), session_id.clone())?
+                if session.active_head is .Some(_) {
+                    let _ = workspace_layer.sync_preview_dual_overlay(
+                        cfg,
+                        dirs.clone(),
+                        base.base_path.clone(),
+                        .None,
+                        session.active_head,
+                    )?
+                }
+                (base.base_path, dirs)
+            }
+        }
+        let .Some((base_path, dirs)) = prepared else { fail .WorktreeNotReady }
+        start_layered_script(
+            run_id,
+            command.manager,
+            command.script.name.clone(),
+            base_path,
+            dirs.upper_dir,
+            dirs.work_dir,
+            allow_net,
+        )?
+    }
+    fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
+        process_request(ProcessRequest { operation: "poll", run_id: run_id.clone() })?
+    }
+    fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
+        process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
+    }
 }

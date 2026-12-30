@@ -77,14 +77,31 @@ test "preview delta sync handles edits, deletes, undo rewinds, opaque dirs, and 
 
             // Layer 3: dependency change -> needs_restart == true.
             let l3 = run_tracked_rw(
-                store, "s1", "l3", "t3", .Some("c3"), "bash",
+                store.clone(), "s1", "l3", "t3", .Some("c3"), "bash",
                 "echo '{}' > package.json",
                 4i64,
             )?
             assert l3 is .Some(_)
-            let d3 = sync_preview_dual_overlay(cfg, dirs.clone(), base, .Some("l1"), .Some("l3"))?
+            let d3 = sync_preview_dual_overlay(cfg.clone(), dirs.clone(), base.clone(), .Some("l1"), .Some("l3"))?
             assert d3.needs_restart
             assert d3.touched_paths.contains("package.json")
+
+            // Inline sync script applies edits + deletes directly inside a target root without /src.
+            let inline_dirs = create_preview_dirs(store.clone(), "s1_inline")?
+            let inline_delta = compute_preview_delta(.None, .Some("l2"))?
+            let stack_l2 = resolve_stack_from(base.clone(), .Some("l2"))?
+            let inline_opt = build_inline_preview_sync_script(stack_l2.view_of(), inline_delta, "/workspace", 262_144u64)?
+            let .Some(inline_script) = inline_opt else {
+                assert false
+                return
+            }
+            assert inline_script.contains("base64 -d")
+            let inline_seq = std.path.join(store.clone(), "inline_seq")
+            let _ = OverlayRunner.exec_rw([base], inline_seq, inline_dirs.upper_dir.clone(), inline_dirs.work_dir.clone(), inline_script)?
+            let check_inline = OverlayRunner.exec_ro([inline_dirs.upper_dir.clone(), std.path.join(scratch, "base")], "cat src/app.astro && test ! -e src/old.txt && cat src/new.txt")?
+            assert check_inline.stdout.contains("<h1>v2</h1>")
+            assert check_inline.stdout.contains("added")
+            remove_preview_dirs(store.clone(), "s1_inline")?
         }
 
         // Cleanup removes preview tree completely.

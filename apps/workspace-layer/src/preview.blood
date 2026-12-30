@@ -235,6 +235,56 @@ pub fn build_preview_sync_script(delta: PreviewDelta, target_root: str) -> str {
     script
 }
 
+/// Build a self-contained inline POSIX script (no `/src` mount required) that
+/// atomically writes changed files (via `base64 -d` + same-dir `mv -f`),
+/// recreates symlinks/dirs, and removes deleted paths inside `target_root`.
+/// Returns `.None` if an opaque directory or oversized payload requires a cold
+/// dual-overlay refresh instead.
+pub fn build_inline_preview_sync_script(
+    layers: [str],
+    delta: PreviewDelta,
+    target_root: str,
+    max_bytes: u64,
+) -> Option<str> needs { OverlayRunner } fails { Error } {
+    if !delta.opaque_dirs.is_empty() {
+        return .None
+    }
+    if delta.touched_paths.is_empty() {
+        return .Some("")
+    }
+    let inspect = "set -eu\n"
+    for i in 0..delta.touched_paths.len() {
+        let p = delta.touched_paths[i].clone()
+        let src = shell_quote("/workspace/${p}")
+        let dst = shell_quote("${target_root}/${p}")
+        let dst_q = shell_quote(dst)
+        let delim = "__SK_B64_${i}__"
+        inspect.push("if [ ! -e ${src} ] && [ ! -L ${src} ]; then\n")
+        inspect.push("  printf 'rm -rf %s\\n' ${dst_q}\n")
+        inspect.push("elif [ -L ${src} ]; then\n")
+        inspect.push("  lnk=$$(readlink ${src})\n")
+        inspect.push("  printf 'mkdir -p \"$$(dirname %s)\"\\nrm -rf %s\\nln -sfn %s %s\\n' ${dst_q} ${dst_q} \"$$(printf '%s' \"$$lnk\" | sed \"s/'/'\\\\\\\\''/g; s/^/'/; s/$$/'/\")\" ${dst_q}\n")
+        inspect.push("elif [ -d ${src} ]; then\n")
+        inspect.push("  printf 'if ([ -e %s ] || [ -L %s ]) && ([ ! -d %s ] || [ -L %s ]); then rm -f %s; fi\\nmkdir -p %s\\n' ${dst_q} ${dst_q} ${dst_q} ${dst_q} ${dst_q} ${dst_q}\n")
+        inspect.push("elif [ -f ${src} ]; then\n")
+        inspect.push("  mode=$$(stat -c '%a' ${src})\n")
+        inspect.push("  printf 'if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi\\np=$$(dirname %s)\\nmkdir -p \"$$p\"\\nt=\"$$p/.sk-prev-$$$$\"\\nbase64 -d <<\\047${delim}\\047 > \"$$t\"\\n' ${dst_q} ${dst_q} ${dst_q} ${dst_q}\n")
+        inspect.push("  base64 ${src}\n")
+        inspect.push("  printf '${delim}\\nchmod %s \"$$t\"\\nmv -f \"$$t\" %s\\n' \"$$mode\" ${dst_q}\n")
+        inspect.push("fi\n")
+    }
+    let res = OverlayRunner.exec_ro(layers, inspect)?
+    if res.stdout.is_empty() {
+        return .Some("")
+    }
+    let out = "set -eu\n"
+    out.push(res.stdout)
+    if max_bytes > 0u64 && out.len() > max_bytes {
+        return .None
+    }
+    .Some(out)
+}
+
 /// Apply `prev_head -> next_head` into a stopped preview overlay (`dirs`) via a
 /// single dual-overlay `bwrap` namespace without copying untouched `FrozenBase` files.
 pub fn sync_preview_dual_overlay(

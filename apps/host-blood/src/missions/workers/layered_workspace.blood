@@ -203,6 +203,113 @@ pub layer ClaimUndoGuard(claim: host_blood.missions.work_slices.Claim): host_blo
     fn on_workspace_rewound(_auth: host_blood.toolkits.undo.UndoAuthorization, _new_head: Option<str>) -> () {}
 }
 
+/// Script workspace resolver for layered Workers: exposes the session's
+/// `FrozenBase` directory (verified against `layers.db` and the active Claim)
+/// so `ScriptDiscovery` reads manifests without needing `worker-worktrees/`.
+pub layer LayeredScriptWorkspace(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+): host_blood.toolkits.scripts.ScriptWorkspace needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn member(
+        scope: host_blood.contracts.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.WorkspaceMember fails {
+        host_blood.toolkits.scripts.ScriptError,
+    } {
+        if project_id != claim.build.deliverable.project_id {
+            fail .WorktreeNotReady
+        }
+        let auth = try worker_undo_authorization(claim.clone(), false)
+        let .Ok(auth) = auth else { fail .WorktreeNotReady }
+        if scope.mission_id != auth.mission_id || scope.attempt_id != auth.attempt_id {
+            fail .WorktreeNotReady
+        }
+        if !claim_undo_guard_active(claim.clone(), auth.clone()) {
+            fail .WorktreeNotReady
+        }
+        let saved = host_blood.toolkits.workspace.RegisteredWorkspace.find(project_id) ?? fail .WorktreeNotReady
+        let .Some(original) = saved.tree else { fail .WorktreeNotReady }
+        let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+        let base_path: Option<str> = try {
+            provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                let session = workspace_layer.get_session(auth.session_id)?
+                let base = workspace_layer.get_base(session.base_id)?
+                base.base_path
+            }
+        }
+        let .Some(root) = base_path else { fail .WorktreeNotReady }
+        host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: saved.project_id.clone(),
+            name: saved.name.clone(),
+            status: "ready",
+            tree: .Some(host_blood.toolkits.workspace.ViewRoot {
+                root: root,
+                common_dir: original.common_dir.clone(),
+            }),
+        }
+    }
+}
+
+priv fn read_session_head(store_root: str, session_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root)
+    let head: Option<Option<str>> = try {
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.get_session(session_id)?.active_head
+        }
+    }
+    head ?? .None
+}
+
+/// Dispatch a layered Worker tool call and automatically push any `active_head`
+/// delta (forward edit, delete, or `workspace_undo` rewind) into running
+/// layered preview scripts stored in `scripts_db`.
+pub fn layered_worker_tool_with_scripts(
+    store_root: str,
+    scripts_db: str,
+    claim: host_blood.missions.work_slices.Claim,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.toolkits.scripts.ScriptBridge,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    workspace_layer.XattrBridge,
+} {
+    let mutating = match call.name {
+        "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => true,
+        _ => false,
+    }
+    let prev_head: Option<str> = if mutating {
+        read_session_head(store_root.clone(), claim.attempt_id.clone())
+    } else {
+        .None
+    }
+    let reply = layered_worker_tool(store_root.clone(), claim.clone(), scope.clone(), call)
+    if mutating && reply.ok {
+        let next_head = read_session_head(store_root.clone(), claim.attempt_id.clone())
+        if prev_head != next_head {
+            let _ = host_blood.toolkits.scripts.sync_session_layered_scripts(
+                scripts_db,
+                store_root,
+                claim.build.mission_id.clone(),
+                claim.attempt_id.clone(),
+                prev_head,
+                next_head,
+            )
+        }
+    }
+    reply
+}
+
 /// Self-contained `ToolDispatcher` for layered Workers: routes
 /// `workspace.{read_text,search_text,write_text}`, `bash`, and
 /// `workspace.undo` / `workspace_undo` through the session's overlayfs DAG
