@@ -75,6 +75,11 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
                 selection: host_blood.agents.managed_default(),
                 use_layered_workspace: layered,
+                store_root: if layered {
+                    .Some(host_blood.projects.resolve_workspaces_root(data_dir.clone()))
+                } else {
+                    .None
+                },
                 toolkit_tools: if layered {
                     .Some(host_blood.missions.workers.worker_layered_tools())
                 } else {

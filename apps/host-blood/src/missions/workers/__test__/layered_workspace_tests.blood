@@ -150,3 +150,123 @@ test "parallel Workers share one FrozenBase, isolate edits/undo, fork retries, c
         }
     }
 }
+
+priv layer LayeredEditingAdapter(store_root: str, attempt_id: str): host_blood.agents.Adapter needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, workspace_layer.XattrBridge,
+} {
+    fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+        let ran: Option<host_blood.toolkits.workspace.LayeredBashOutcome> = try {
+            provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                    store_root: store_root.clone(),
+                    session_id: attempt_id.clone(),
+                    layer_id: "live_l1",
+                    turn_id: "t1",
+                    tool_call_id: .Some("c1"),
+                    command: "echo from_layered_worker > LAYERED.md",
+                    created_at: 20i64,
+                })?
+            }
+        }
+        match ran {
+            .Some(_) => "run-layered",
+            .None => fail .Failed,
+        }
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        .Completed
+    }
+
+    fn close(_run_id: str) {}
+}
+
+test "Worker.Host with use_layered_workspace runs turn, captures ResultDiff, and retires session" {
+    provide { std.sys.Host, workspace_layer.XattrBridge } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-wl-live-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "workspaces")
+        let data = std.path.join(scratch.clone(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        wk_repo(repo.clone())?
+        let base = wk_head(repo.clone())
+        let attempt = work_attempt()
+        let claim = claim_at(base, attempt.clone())
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            LayeredEditingAdapter(store.clone(), attempt.clone()),
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(RunConfig {
+                selection: host_blood.agents.managed_default(),
+                use_layered_workspace: true,
+                store_root: .Some(store.clone()),
+            }),
+        } {
+            let outcome = Worker.run(claim)
+            match outcome {
+                .Finished(diff) => {
+                    assert wk_has(diff.paths, "LAYERED.md")
+                    assert diff.patch.contains("from_layered_worker")
+                },
+                .Failed { code } => assert code == "expected finished layered worker",
+                .Interrupted => assert false,
+            }
+        }
+
+        let runtime = host_blood.projects.layer_runtime_for_root(store)
+        let session = provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.get_session(attempt)?
+        }
+        assert session.state == .Retired
+    }
+}
+
+test "Worker.Host with use_layered_workspace refuses missing store_root" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-layered-missing")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo.clone())?
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let claim = claim_at(wk_head(repo.clone()), attempt)
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            EditingAdapter(std.path.join(tmp.path(), "unused")),
+            IgnoredReply,
+            IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
+            Worker.Host(RunConfig {
+                selection: host_blood.agents.managed_default(),
+                use_layered_workspace: true,
+            }),
+        } {
+            assert outcome_code(Worker.run(claim)) == "worktree_unavailable"
+        }
+    }
+}

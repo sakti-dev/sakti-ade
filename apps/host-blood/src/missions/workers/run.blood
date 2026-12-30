@@ -10,6 +10,7 @@ pub struct RunConfig {
     pub selection: host_blood.contracts.Selection,
     pub use_claim_base: bool = false,
     pub use_layered_workspace: bool = false,
+    pub store_root: Option<str> = .None,
     pub restricted: bool = false,
     pub toolkit_tools: Option<Vec<str>> = .None,
     pub toolkit_context: str = "",
@@ -126,9 +127,99 @@ priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Cla
     std.sys.Process,
     std.sys.Clock,
 } {
+    if config.use_layered_workspace {
+        let .Some(store_root) = config.store_root.clone() else { return .Err(.WorktreeUnavailable) }
+        let _ = prepare_layered(store_root.clone(), claim.clone(), config.use_claim_base)?
+        let turn_result = run_turn(config, claim.clone())
+        match turn_result {
+            .Err(.Parked) => return .Err(.Parked),
+            .Err(error) => {
+                retire_layered_attempt(store_root, claim.attempt_id)
+                return .Err(error)
+            },
+            .Ok(()) => {
+                let captured = capture_layered_result(store_root.clone(), claim.clone())
+                retire_layered_attempt(store_root, claim.attempt_id)
+                return captured
+            },
+        }
+    }
     let attempt = prepare(claim, config.use_claim_base)?
     run_turn(config, claim)?
     capture_result(claim, attempt.checkout, attempt.worktree_root)
+}
+
+priv fn prepare_layered(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+    use_claim_base: bool,
+) -> Result<ProvisionedLayeredWorkspace, RunError> needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.projects.Store,
+    host_blood.projects.onboarding.Review,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    match try worker_scope(claim.clone()) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.StaleAttempt),
+    }
+    durable_attempt(claim.clone())?
+    let checkout = resolve_checkout(claim.build.deliverable.project_id.clone())?
+    if use_claim_base { checkout.head_oid = claim.build.base_commit.clone() }
+    std.sys.Fs.make_dir_all(store_root.clone()) catch {
+        _ => return .Err(.WorktreeUnavailable),
+    }
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+    let now_s = (host_blood.util.now_ms() / 1000u64).to_i64()
+    let opened: Option<ProvisionedLayeredWorkspace> = try {
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.migrate_schema()?
+            provision_worker_workspace(store_root, claim, checkout, now_s)?
+        }
+    }
+    match opened {
+        .Some(ws) => .Ok(ws),
+        .None => .Err(.WorktreeUnavailable),
+    }
+}
+
+priv fn capture_layered_result(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+) -> Result<host_blood.missions.work_slices.ResultDiff, RunError> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root)
+    let captured: Option<workspace_layer.ResultDiff> = try {
+        provide {
+            sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()),
+            workspace_layer.BwrapRunner(workspace_layer.RunnerConfig {}),
+        } {
+            workspace_layer.enable_foreign_keys()?
+            capture_worker_result_diff(claim)?
+        }
+    }
+    match captured {
+        .Some(diff) => .Ok(host_blood.missions.work_slices.ResultDiff {
+            paths: diff.paths,
+            patch: diff.patch,
+        }),
+        .None => .Err(.DiffUnavailable),
+    }
+}
+
+priv fn retire_layered_attempt(store_root: str, attempt_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root)
+    let _: Option<()> = try {
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.enable_foreign_keys()?
+            retire_worker_workspace(attempt_id)?
+        }
+    }
 }
 
 /// Resolve the claim's own identity, its durable attempt, the registered
