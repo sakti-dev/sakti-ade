@@ -1,0 +1,203 @@
+namespace host_blood
+
+// Pure Blood Host entrypoint (`sakti-host-blood`).
+//
+// Blood owns `main()`, CLI parsing, data-directory locking, SQLite migrations,
+// WAL setup, layer recovery, request/subscription dispatch, and periodic ticks.
+// Rust (`libsakti_iroh_ffi.so`) is loaded via FFI strictly as the Iroh transport.
+
+priv fn cli_exit_err(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    1u8
+}
+
+priv fn parse_flag_value(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_mig_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("SAKTI_BLOOD_MIGRATIONS_DIR") {
+        .Some(raw) if !raw.trim().is_empty() => return .Some(raw.trim()),
+        _ => (),
+    }
+    if std.sys.Fs.exists("apps/host-blood/migrations") ?? false {
+        return .Some("apps/host-blood/migrations")
+    }
+    if std.sys.Fs.exists("migrations") ?? false {
+        return .Some("migrations")
+    }
+    .None
+}
+
+priv fn run_host(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, IrohFfiBridge,
+    WorkerRecoveryStop, workspace_layer.XattrBridge,
+} {
+    if parse_flag_value(args, "--peer-id") is .Some(peer_dir) {
+        match iroh_ffi_peer_id(peer_dir) {
+            .Ok(id) => {
+                std.sys.Stdio.write_out(std.bytes.of_str("${id}\n")) ?? return 1u8
+                return 0u8
+            },
+            .Err(msg) => return cli_exit_err("iroh peer-id failed: ${msg}"),
+        }
+    }
+
+    let data_dir_opt = parse_flag_value(args, "--data-dir")
+    if data_dir_opt.clone() is .Some(data_dir) {
+        std.sys.Fs.make_dir_all(data_dir.clone()) catch {
+            _ => return cli_exit_err("failed to create data directory: ${data_dir}"),
+        }
+        let lock_path = std.path.join(data_dir.clone(), "host.lock")
+        let lock = std.sys.Fs.lock_path(lock_path, .Exclusive) catch {
+            _ => return cli_exit_err("data directory is already in use by another Host"),
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        let db_path = std.path.join(data_dir.clone(), "host.sqlite3")
+        let .Some(mig_dir) = resolve_mig_dir() else {
+            return cli_exit_err("missing SAKTI_BLOOD_MIGRATIONS_DIR")
+        }
+        let _ = host_blood.db.prepare_db_at(db_path, mig_dir) catch {
+            _ => return cli_exit_err("failed to migrate Blood Host database"),
+        }
+        let _ = host_blood.projects.startup_layer_runtime(data_dir) catch {
+            _ => return cli_exit_err("failed to initialize workspace_layer runtime"),
+        }
+        return serve_host(args, data_dir_opt)
+    }
+    serve_host(args, .None)
+}
+
+priv fn serve_host(args: [str], data_dir_opt: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, IrohFfiBridge,
+    WorkerRecoveryStop, workspace_layer.XattrBridge,
+} {
+
+    if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some() {
+        if run_plan_tick(1u8) != 0 {
+            return cli_exit_err("plan recovery failed")
+        }
+    }
+
+    let _serve = has_flag(args, "--serve")
+    let cfg = IrohTransportConfig {
+        identity_dir: data_dir_opt.clone(),
+        mode: std.sys.Env.var("SAKTI_BLOOD_IROH_MODE"),
+        allowlist: std.sys.Env.var("SAKTI_BLOOD_IROH_ALLOWLIST"),
+        bind: std.sys.Env.var("SAKTI_BLOOD_IROH_BIND"),
+        relay: std.sys.Env.var("SAKTI_BLOOD_IROH_RELAY"),
+    }
+    let started = iroh_ffi_start(cfg)
+    let (handle, addr_json) = match started {
+        .Ok(pair) => pair,
+        .Err(msg) => return cli_exit_err("failed to start iroh transport: ${msg}"),
+    }
+    defer iroh_ffi_stop(handle)
+    std.sys.Stdio.write_out(std.bytes.of_str("${addr_json}\n")) ?? return 1u8
+
+    provide {
+        ProjectsApi.Live,
+        SkillsApi.Live,
+        AgentsApi.Live,
+        PlanApi.Live,
+        ProposalsApi.Live,
+        ChatStreamApi.Live,
+        ConversationContextApi.Live,
+        CodemodeApi.Live,
+        WorkspaceRecoveryApi.Live,
+        MissionsApi.Live,
+        HostApi.Live,
+        HostApi.Http.App,
+    } {
+        let router = try {
+            http.compile_app()?
+        } catch {
+            _ => return cli_exit_err("failed to compile HostApi router"),
+        }
+        let kind_buf: Vec<i32> = Vec.filled(1u64, 0i32)
+        let id_buf: Vec<u64> = Vec.filled(1u64, 0u64)
+        let cursor_buf: Vec<u64> = Vec.filled(2u64, 0u64)
+        let req_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+        let poll_out: Vec<u8> = Vec.filled(65536u64, 0u8)
+        let has_plan_db = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some()
+
+        loop {
+            let n = IrohFfiBridge.next_event(
+                handle,
+                50u32,
+                mut kind_buf,
+                mut id_buf,
+                mut cursor_buf,
+                mut req_buf,
+            )
+            let kind = kind_buf[0]
+            if kind == IROH_EVENT_CLOSED || n < 0i32 {
+                break
+            }
+            if kind == IROH_EVENT_REQUEST {
+                let len = n.to_u64()
+                let reply = std.bytes.of_str(dispatch_iroh_request_with_router(router, req_buf[0u64..len]))
+                let _ = IrohFfiBridge.reply_request(handle, id_buf[0], reply.view_of())
+            } else if kind == IROH_EVENT_POLL {
+                let len = n.to_u64()
+                let state: Vec<u64> = [cursor_buf[0], cursor_buf[1]]
+                let rc = poll_subscription(req_buf[0u64..len], mut state, mut poll_out)
+                if rc == 0i32 {
+                    let _ = IrohFfiBridge.reply_poll(handle, id_buf[0], 0i32, state[0], state[1], b"")
+                } else if rc > 0i32 {
+                    let out_len = rc.to_u64()
+                    let _ = IrohFfiBridge.reply_poll(handle, id_buf[0], 1i32, state[0], state[1], poll_out[0u64..out_len])
+                } else {
+                    let out_len = (0i32 - rc).to_u64()
+                    let _ = IrohFfiBridge.reply_poll(handle, id_buf[0], -1i32, state[0], state[1], poll_out[0u64..out_len])
+                }
+            } else if has_plan_db {
+                let _ = run_plan_tick(0u8)
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        host_blood.toolkits.scripts.ScriptBridge,
+        CatalogCacheBridge,
+        IrohFfiBridge,
+        WorkerRecoveryStop,
+        workspace_layer.XattrBridge,
+    } {
+        if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some() {
+            if recover_scripts() != 0 {
+                std.sys.Stdio.eprintln("script recovery failed")
+                return 1u8
+            }
+            if adopt_skills() != 0 {
+                std.sys.Stdio.eprintln("skill adoption failed")
+                return 1u8
+            }
+        }
+        let args = std.os.args()
+        run_host(args.view_of())
+    }
+}

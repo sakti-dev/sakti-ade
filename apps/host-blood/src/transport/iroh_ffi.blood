@@ -1,0 +1,81 @@
+namespace host_blood
+
+// Pull-based C FFI bindings for `libsakti_iroh_ffi.so` (pure Iroh transport).
+// Blood owns `main()`, locking, logging, SQLite migrations, recovery, and
+// request/subscription dispatch; Rust never loads `libhost_blood.so` or calls
+// back into Blood threads.
+
+extern service IrohFfiBridge {
+    fn peer_id(dir: [u8], mut out: [u8], mut err: [u8]) -> i32 = "sakti_iroh_bridge_peer_id"
+    fn start(cfg: [u8], mut addr: [u8], mut err: [u8]) -> u64 = "sakti_iroh_bridge_start"
+    fn next_event(
+        handle: u64,
+        timeout_ms: u32,
+        mut kind_out: [i32],
+        mut id_out: [u64],
+        mut cursor_out: [u64],
+        mut body_out: [u8],
+    ) -> i32 = "sakti_iroh_bridge_next_event"
+    fn reply_request(handle: u64, id: u64, body: [u8]) -> i32 = "sakti_iroh_bridge_reply_request"
+    fn reply_poll(
+        handle: u64,
+        id: u64,
+        status: i32,
+        c0: u64,
+        c1: u64,
+        body: [u8],
+    ) -> i32 = "sakti_iroh_bridge_reply_poll"
+    fn stop(handle: u64) -> () = "sakti_iroh_bridge_stop"
+}
+
+pub const IROH_EVENT_IDLE: i32 = 0i32
+pub const IROH_EVENT_REQUEST: i32 = 1i32
+pub const IROH_EVENT_POLL: i32 = 2i32
+pub const IROH_EVENT_CLOSED: i32 = -1i32
+
+@derive(std.Json)
+pub struct IrohTransportConfig {
+    pub identity_dir: Option<str> = .None,
+    pub mode: Option<str> = .None,
+    pub allowlist: Option<str> = .None,
+    pub bind: Option<str> = .None,
+    pub relay: Option<str> = .None,
+}
+
+priv fn trim_nul_text(bytes: [u8]) -> str {
+    let end: u64 = 0u64
+    while end < bytes.len() && bytes[end] != 0u8 {
+        end += 1u64
+    }
+    std.text.from_utf8_slice(bytes[0u64..end]) ?? ""
+}
+
+pub fn iroh_ffi_peer_id(identity_dir: str) -> Result<str, str> needs { IrohFfiBridge } {
+    let out: Vec<u8> = Vec.filled(256u64, 0u8)
+    let err: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let rc = IrohFfiBridge.peer_id(std.bytes.of_str(identity_dir), mut out, mut err)
+    if rc <= 0i32 {
+        let msg = trim_nul_text(err.view_of())
+        return .Err(if msg.is_empty() { "failed to load iroh identity" } else { msg })
+    }
+    let text = std.text.from_utf8_slice(out[0u64..rc.to_u64()]) ?? return .Err("invalid peer id utf8")
+    .Ok(text)
+}
+
+pub fn iroh_ffi_start(config: IrohTransportConfig) -> Result<(u64, str), str> needs { IrohFfiBridge } {
+    let cfg_json = std.json.encode(config)
+    let addr: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let err: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let handle = IrohFfiBridge.start(std.bytes.of_str(cfg_json), mut addr, mut err)
+    if handle == 0u64 {
+        let msg = trim_nul_text(err.view_of())
+        return .Err(if msg.is_empty() { "failed to start iroh transport" } else { msg })
+    }
+    .Ok((handle, trim_nul_text(addr.view_of())))
+}
+
+pub fn iroh_ffi_stop(handle: u64) needs { IrohFfiBridge } {
+    if handle != 0u64 {
+        IrohFfiBridge.stop(handle)
+    }
+}

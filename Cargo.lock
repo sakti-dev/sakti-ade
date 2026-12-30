@@ -4034,6 +4034,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sakti-iroh-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "iroh-relay",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "sakti-iroh-spike"
 version = "0.1.0"
 dependencies = [
