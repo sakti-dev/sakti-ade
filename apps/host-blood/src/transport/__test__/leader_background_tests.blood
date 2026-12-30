@@ -605,7 +605,8 @@ priv fn lb_seed_journal(
 
 test "leader background tick interrupts a stopped parent candidate and preserves a lost claim" {
     provide {
-        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live,
+        std.sys.TlsRoots.Live, std.sys.Env.Test, std.sys.Clock.Live,
         std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
     } {
         let dir = std.test.TempDir.with_prefix("leader-bg-tick")?
@@ -630,7 +631,7 @@ test "leader background tick interrupts a stopped parent candidate and preserves
         std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", data.clone())
         defer std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
 
-        let ticked = leader_background_tick(path.clone())
+        let ticked = provide { http.DnsLookup } { leader_background_tick(path.clone()) }
         assert ticked == 1
         assert lb_text(
             path.clone(),

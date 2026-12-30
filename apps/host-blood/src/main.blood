@@ -44,8 +44,9 @@ priv fn resolve_mig_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn run_host(args: [str]) -> u8 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-    std.sys.Stdio, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
+    std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, IrohFfiBridge,
     WorkerRecoveryStop, workspace_layer.XattrBridge,
 } {
@@ -85,8 +86,9 @@ priv fn run_host(args: [str]) -> u8 needs {
 }
 
 priv fn serve_host(args: [str], data_dir_opt: Option<str>) -> u8 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-    std.sys.Stdio, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
+    std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, IrohFfiBridge,
     WorkerRecoveryStop, workspace_layer.XattrBridge,
 } {
@@ -181,6 +183,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host,
         std.os.Libc,
+        http.DnsLookup,
         host_blood.toolkits.scripts.ScriptBridge,
         CatalogCacheBridge,
         IrohFfiBridge,

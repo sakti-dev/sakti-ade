@@ -1,7 +1,7 @@
 namespace host_blood.toolkits.workspace
 
 // Pure Blood native web_fetch engine replacing the Rust `sakti-web-fetch` binary.
-// Uses `pkg/http` (`http.Client.Live` + `http.Client.Decompress`) with a
+// Uses `pkg/http` (`http.ClientFetch` + `http.Client.Decompress`) with a
 // fail-closed `http.HostLookup` SSRF guard, manual redirect loop, and bounded
 // HTML -> text / markdown extraction.
 
@@ -317,7 +317,7 @@ pub fn render_html_page(html: str, markdown: bool) -> (Option<str>, str) {
     (title, collapse_blank_lines(out))
 }
 
-/// Fetch `url` natively in pure Blood using `pkg/http` (`http.Client.Live` +
+/// Fetch `url` natively in pure Blood using `pkg/http` (`http.ClientFetch` +
 /// `http.Client.Decompress`) with SSRF protection and manual redirect validation.
 pub fn fetch_web_page_native(
     url: str,

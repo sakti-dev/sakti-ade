@@ -775,7 +775,8 @@ priv fn onboarding_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 
 priv fn execute_onboarding_script(path: str, scope: host_blood.contracts.RunScope, code: str) -> bool needs {
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc
 } {
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return false
@@ -818,8 +819,9 @@ priv fn onboarding_code_mode_catalog(
     path: str, root: str, helper: str, program: str, cwd: str,
     grant: host_blood.contracts.TurnGrant,
 ) -> host_blood.toolkits.codemode.Catalog needs {
-    host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
-    std.sys.Clock, std.sys.Random, std.os.Libc,
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path.clone()),
@@ -858,8 +860,9 @@ priv fn onboarding_code_mode_run(
     grant: host_blood.contracts.TurnGrant,
     call: host_blood.toolkits.codemode.ProviderScriptCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
-    host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
-    std.sys.Clock, std.sys.Random, std.os.Libc,
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path.clone()),
@@ -899,8 +902,9 @@ priv fn onboarding_code_mode_run(
 priv layer OnboardingProviderCodeMode(
     path: str, root: str, helper: str, program: str, cwd: str,
 ): host_blood.toolkits.codemode.ProviderCodeMode needs {
-    host_blood.projects.onboarding.Store, host_blood.agents.Catalog, std.sys.Env, std.sys.Fs, std.sys.Process,
-    std.sys.Clock, std.sys.Random, std.os.Libc,
+    host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn catalog(grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         onboarding_code_mode_catalog(
@@ -938,7 +942,8 @@ priv layer OnboardingObserver(
     host_blood.projects.onboarding.Store,
     host_blood.agents.Catalog,
     host_blood.agents.Adapter,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if bound && checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_TOOL_CALL
@@ -993,7 +998,10 @@ priv layer OnboardingObserver(
     }
 }
 
-priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn onboarding_tick(path: str, recover: bool) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+} {
     if onboarding_db().is_none() { return 0 }
     provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
         if recover {

@@ -322,7 +322,8 @@ priv layer MultiLayeredWorkerTools(
 }
 
 priv fn multi_worker_tick(path: str) -> i32 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup,
     host_blood.toolkits.scripts.ScriptBridge, std.os.Libc, workspace_layer.XattrBridge,
 } {
     if !multi_enabled() { return 0 }

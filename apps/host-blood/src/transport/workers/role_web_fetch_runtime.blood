@@ -67,6 +67,40 @@ priv fn publish_role_web_overflow(
     artifact_id
 }
 
+priv fn invoke_role_web_fetch(
+    kind: host_blood.toolkits.codemode.OverflowScope,
+    path: str,
+    root: str,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.workspace.WebReader,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    let outcome = host_blood.toolkits.workspace.web_fetch(scope, call.args_json, deadline.remaining_ms())
+    let .Some(result) = outcome.result else { return outcome.reply.clone() }
+    let .Some(full) = result.overflow_content else { return outcome.reply.clone() }
+    let bytes = std.bytes.of_str(full)
+    let overflow_id: Option<str> = match try publish_role_web_overflow(
+        kind, path, root, scope, script_id.clone(), bytes.view_of(),
+    ) {
+        .Ok(id) => .Some(id.clone()),
+        .Err(host_blood.toolkits.codemode.RuntimeError.Cancelled) => {
+            return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
+        },
+        .Err(_) => .None,
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true, result_json: host_blood.toolkits.workspace.encode_web_fetch_result(result, overflow_id),
+    }
+}
+
 /// Route bounded web fetches admitted by the active grant. Every other call
 /// passes through the role's usual dispatcher.
 pub layer RoleWebFetchDispatcher(
@@ -78,7 +112,8 @@ pub layer RoleWebFetchDispatcher(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.Cancellation,
-    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -95,26 +130,8 @@ pub layer RoleWebFetchDispatcher(
         if call.name != "web_fetch" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        let outcome = provide { host_blood.toolkits.workspace.WebReader.Configured(scope.clone()) } {
-            host_blood.toolkits.workspace.web_fetch(scope, call.args_json, deadline.remaining_ms())
-        }
-        let .Some(result) = outcome.result else { return outcome.reply.clone() }
-        let .Some(full) = result.overflow_content else { return outcome.reply.clone() }
-        let bytes = std.bytes.of_str(full)
-        let overflow_id: Option<str> = match try publish_role_web_overflow(
-            kind, path, root, scope, script_id.clone(), bytes.view_of(),
-        ) {
-            .Ok(id) => .Some(id.clone()),
-            .Err(host_blood.toolkits.codemode.RuntimeError.Cancelled) => {
-                return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
-            },
-            .Err(_) => .None,
-        }
-        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
-            return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
-        }
-        host_blood.toolkits.codemode.ToolReply {
-            ok: true, result_json: host_blood.toolkits.workspace.encode_web_fetch_result(result, overflow_id),
+        provide { host_blood.toolkits.workspace.WebReader.Native(scope.clone(), false) } {
+            invoke_role_web_fetch(kind, path, root, script_id, deadline, scope, call)
         }
     }
 }
@@ -123,7 +140,8 @@ pub layer RoleWebFetchDispatcher(
 pub layer RoleWebFetchRuntime(program: str, path: str, kind: host_blood.toolkits.codemode.OverflowScope): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.Cancellation,
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,
@@ -155,7 +173,8 @@ pub layer LeaderWriteRuntime(program: str, path: str): host_blood.toolkits.codem
     host_blood.missions.specify.Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     host_blood.toolkits.scripts.ScriptBridge,
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,

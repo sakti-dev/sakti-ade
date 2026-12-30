@@ -118,12 +118,30 @@ priv fn ew_call(
     deadline: host_blood.toolkits.codemode.Deadline,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.Cancellation,
-    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     provide { EwInner } {
         provide { RoleWebFetchDispatcher(.Subagent, path, root, script_id, deadline) } {
             host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
+    }
+}
+
+priv fn ew_call_with_helper(
+    program: str,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    path: str,
+    root: str,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    provide { host_blood.toolkits.workspace.WebReader.Helper(program, scope.clone()) } {
+        invoke_role_web_fetch(.Subagent, path, root, script_id, deadline, scope, call)
     }
 }
 
@@ -134,18 +152,15 @@ priv fn ew_restore_helper(original: Option<str>) needs { std.sys.Env.TestControl
     }
 }
 
-test "explore web: configured helper succeeds and other calls pass through pinned tools" {
+test "explore web: native dispatcher passes through pinned tools and enforces deadline, cancel, and SSRF" {
     provide {
-        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess,
-        std.sys.Random.Live, std.os.Libc, host_blood.toolkits.codemode.NoCancellation,
+        std.sys.Host, std.os.Libc, http.DnsLookup,
+        host_blood.toolkits.codemode.NoCancellation,
     } {
-        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
         let dir = std.test.TempDir.with_prefix("sakti-explore-web")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = ew_fixture(dir)?
         let path = std.path.join(root.clone(), "host.sqlite3")
-        let program = ew_install_script(dir.path(), "helper-ok", ew_helper_body("hello explorer".clone()))?
-        std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", program)
         let scope = ew_scope()
         let deadline = host_blood.toolkits.codemode.deadline_in(30_000u64)
 
@@ -153,19 +168,13 @@ test "explore web: configured helper succeeds and other calls pass through pinne
         assert child.ok
         assert child.result_json == "{\"content\":\"pinned child read\"}"
 
-        let reply = ew_call(
+        let blocked = ew_call(
             scope.clone(),
-            ew_web_call("{\"url\":\"https://example.test/report\"}"),
+            ew_web_call("{\"url\":\"http://127.0.0.1:9/report\"}"),
             path.clone(), root.clone(), "script-1".clone(), deadline,
         )
-        assert reply.ok
-        let decoded = std.json.decode<EwWire>(reply.result_json)?
-        assert decoded.url == "https://example.test/report"
-        assert decoded.final_url == "https://example.test/report"
-        assert decoded.status == 200u64
-        assert decoded.content == "hello explorer"
-        assert !decoded.truncated
-        assert decoded.overflow_id.is_none()
+        assert !blocked.ok
+        assert blocked.result_json.contains("blocked private or loopback host")
 
         let expired = ew_call(
             scope.clone(),
@@ -184,36 +193,37 @@ test "explore web: configured helper succeeds and other calls pass through pinne
         }
         assert !cancelled.ok
         assert cancelled.result_json.contains("web_fetch stopped")
-        ew_restore_helper(original)
     }
 }
 
-test "explore web: missing helper fails closed with the web_fetch unavailable error" {
+test "explore web: native dispatcher ignores missing helper env and enforces SSRF instead" {
     provide {
-        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess,
-        std.sys.Random.Live, std.os.Libc, host_blood.toolkits.codemode.NoCancellation,
+        std.sys.Host, std.os.Libc, http.DnsLookup,
+        host_blood.toolkits.codemode.NoCancellation,
     } {
-        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
-        let dir = std.test.TempDir.with_prefix("sakti-explore-web-missing")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let root = ew_fixture(dir)?
-        let path = std.path.join(root.clone(), "host.sqlite3")
-        std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER")
-        let scope = ew_scope()
-        let reply = ew_call(
-            scope, ew_web_call("{\"url\":\"https://example.test/report\"}"),
-            path, root, "script-2".clone(), host_blood.toolkits.codemode.deadline_in(30_000u64),
-        )
-        assert !reply.ok
-        assert reply.result_json.contains("web_fetch helper unavailable")
-        ew_restore_helper(original)
+        provide { std.sys.Env.Test } {
+            let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
+            let dir = std.test.TempDir.with_prefix("sakti-explore-web-missing")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let root = ew_fixture(dir)?
+            let path = std.path.join(root.clone(), "host.sqlite3")
+            std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER")
+            let scope = ew_scope()
+            let reply = ew_call(
+                scope, ew_web_call("{\"url\":\"http://localhost/report\"}"),
+                path, root, "script-2".clone(), host_blood.toolkits.codemode.deadline_in(30_000u64),
+            )
+            assert !reply.ok
+            assert reply.result_json.contains("blocked private or loopback host")
+            ew_restore_helper(original)
+        }
     }
 }
 
 test "explore web: runtime layer installs the dispatcher and refuses a cancelled child turn" {
     provide {
-        EwInner, EwCancelled, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
-        std.sys.Random.Live, std.sys.Env.Test, std.os.Libc,
+        EwInner, EwCancelled, std.sys.Host, std.os.Libc,
+        http.DnsLookup,
     } {
         let script = host_blood.toolkits.codemode.Script {
             scope: ew_scope(),
@@ -238,7 +248,6 @@ test "explore web: overflow publishes one subagent artifact for the child attemp
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess,
         std.sys.Random.Live, std.os.Libc, host_blood.toolkits.codemode.NoCancellation,
     } {
-        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
         let dir = std.test.TempDir.with_prefix("sakti-explore-web-overflow")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = ew_fixture(dir)?
@@ -246,10 +255,10 @@ test "explore web: overflow publishes one subagent artifact for the child attemp
         let content = ""
         for _ in 0..300u64 { content.push("α") }
         let program = ew_install_script(dir.path(), "helper-overflow", ew_helper_body(content.clone()))?
-        std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", program)
         let scope = ew_scope()
         let script_id = "script-overflow".clone()
-        let reply = ew_call(
+        let reply = ew_call_with_helper(
+            program,
             scope.clone(),
             ew_web_call("{\"url\":\"https://example.test/report\",\"max_chars\":256}"),
             database.clone(), root.clone(), script_id.clone(),
@@ -283,6 +292,5 @@ test "explore web: overflow publishes one subagent artifact for the child attemp
         }
         assert slice.content == content
         assert slice.total_bytes == 600u64
-        ew_restore_helper(original)
     }
 }

@@ -963,7 +963,9 @@ priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, con
 }
 
 pub fn tick(config: RunConfig, recover: bool) -> i32 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+    std.os.Libc, host_blood.toolkits.scripts.ScriptBridge,
 } {
     provide {
         Store.Sqlite(config.db), Specify.Live,
@@ -1012,7 +1014,8 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
     Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
     host_blood.toolkits.scripts.ScriptBridge,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     let context = recovery_context(config.db, job) ?? return .Failed { code: "store_unavailable" }
     let authority = if context.is_some() { LeaderTurnAuthority.Recovery } else {
@@ -1072,7 +1075,8 @@ priv fn run_leader_job(
     Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
     host_blood.toolkits.scripts.ScriptBridge,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc
 } {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     let capabilities: Option<LeaderTurnCapabilities> = if context.is_some() {
@@ -1161,7 +1165,8 @@ priv fn run_completed_leader_job(
     turn: TurnRecord,
 ) -> Terminal needs {
     Store, Specify, host_blood.projects.CheckoutResolver,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc
 } {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     let projects = saved_members(config.db, job.mission_id) ?? return .Failed { code: "store_unavailable" }

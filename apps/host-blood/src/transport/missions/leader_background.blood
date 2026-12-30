@@ -46,7 +46,8 @@ pub layer LeaderSubagentTools(
     path: str, mission: str, turn: str, program: str, cwd: str, helper: str,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.projects.CheckoutResolver,
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
@@ -932,7 +933,8 @@ pub fn interrupt_leader_background(
 /// subagent journal. A stale grant or changed pin interrupts the candidate;
 /// a lost claim is never settled by this executor.
 pub fn leader_background_tick(path: str) -> i32 needs {
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return 0

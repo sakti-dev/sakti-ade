@@ -48,7 +48,8 @@ priv layer PlanCaptainTools(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.captain.Store,
     host_blood.agents.Adapter, host_blood.agents.AcpReply,
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,

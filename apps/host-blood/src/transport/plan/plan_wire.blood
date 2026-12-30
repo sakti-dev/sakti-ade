@@ -129,7 +129,10 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
     }
 }
 
-priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn plan_tick(path: str, recover: bool) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+} {
     provide { host_blood.captain.Store.Sqlite(path) } {
         if recover {
             if (try host_blood.captain.Store.recover(host_blood.util.now_ms())).is_err() {
@@ -320,14 +323,17 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
 
 @export("sakti_iroh_plan_tick")
 pub fn iroh_plan_tick(recover: u8) -> i32 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, WorkerRecoveryStop, workspace_layer.XattrBridge } {
-        run_plan_tick(recover)
+    provide { std.sys.Host, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, WorkerRecoveryStop, workspace_layer.XattrBridge } {
+        provide { http.DnsLookup } {
+            run_plan_tick(recover)
+        }
     }
 }
 
 /// Plain Blood entrypoint shared by `sakti_iroh_plan_tick` and Blood's `main()`.
 pub fn run_plan_tick(recover: u8) -> i32 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup,
     std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, WorkerRecoveryStop,
     workspace_layer.XattrBridge,
 } {

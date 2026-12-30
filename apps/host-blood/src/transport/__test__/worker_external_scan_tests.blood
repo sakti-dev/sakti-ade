@@ -80,7 +80,7 @@ test "Build Worker absolute reads require the live grant and exclude Host data, 
 }
 
 test "Leader external reads follow Specify Build and completed turn authority" {
-    provide { std.sys.Host, std.os.Libc, host_blood.toolkits.codemode.NoCancellation } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, host_blood.toolkits.codemode.NoCancellation } {
         let temp = std.test.TempDir.with_prefix("leader-external-read")?
         defer std.test.TempDir.close_quiet(move temp)
         let root = std.path.resolve(temp.path())?

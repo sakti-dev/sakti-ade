@@ -489,7 +489,7 @@ test "Onboarding Bash approval displays the exact command and pins its working d
 }
 
 test "Onboarding foreground Explore is scoped to the active draft and replays its receipt" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup } {
         let tmp = std.test.TempDir.with_prefix("onboarding-explore")?
         defer std.test.TempDir.close_quiet(move tmp)
         let external = std.test.TempDir.with_prefix("onboarding-explore-external")?

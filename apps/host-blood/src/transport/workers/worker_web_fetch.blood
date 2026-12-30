@@ -11,7 +11,8 @@ priv layer WorkerWebFetchDispatcher(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.Cancellation,
-    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, std.os.Libc,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -20,7 +21,7 @@ priv layer WorkerWebFetchDispatcher(
         if call.name != "web_fetch" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        let outcome = provide { host_blood.toolkits.workspace.WebReader.Configured(scope.clone()) } {
+        let outcome = provide { host_blood.toolkits.workspace.WebReader.Native(scope.clone(), false) } {
             host_blood.toolkits.workspace.web_fetch(scope, call.args_json, deadline.remaining_ms())
         }
         let .Some(result) = outcome.result else { return outcome.reply.clone() }

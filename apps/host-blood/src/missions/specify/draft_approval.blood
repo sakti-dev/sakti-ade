@@ -209,7 +209,8 @@ priv layer SpecifyDraftRuntime(program: str, db: str, projects: Vec<str>): host_
     host_blood.toolkits.workspace.Scan, host_blood.toolkits.workspace.ProjectNames,
     host_blood.skills.Registry, host_blood.skills.SkillInstall,
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
 } {
     fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
         let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
