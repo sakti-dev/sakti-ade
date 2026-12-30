@@ -31,7 +31,13 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
     if build_db().is_none() { return 0 }
     provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
         let now = host_blood.util.now_ms()
+        let layered = (std.sys.Env.var("SAKTI_BLOOD_LAYERED_WORKSPACE") ?? "") == "1"
         if recover {
+            if layered {
+                if std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") is .Some(data_dir) {
+                    let _ = host_blood.projects.startup_layer_runtime(data_dir) catch { _ => return -1 }
+                }
+            }
             let _ = host_blood.missions.work_slices.Slices.recover(now) ?? return -1
             let _ = host_blood.missions.build.interrupt_started_preparing(path)
             return 0
@@ -68,6 +74,12 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,
             host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
                 selection: host_blood.agents.managed_default(),
+                use_layered_workspace: layered,
+                toolkit_tools: if layered {
+                    .Some(host_blood.missions.workers.worker_layered_tools())
+                } else {
+                    .None
+                },
                 context_db: .Some(path.clone()),
             }),
         } {
