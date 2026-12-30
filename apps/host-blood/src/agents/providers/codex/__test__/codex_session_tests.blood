@@ -26,6 +26,14 @@ for line in sys.stdin:
     mid = msg["id"]
     if method == "initialize":
         emit({"id": mid, "result": {"platformOs": "linux", "platformFamily": "unix"}})
+    elif method == "account/read":
+        emit({"method": "account/updated", "params": {"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"}})
+        emit({"id": mid, "result": {
+            "requiresOpenaiAuth": True,
+            "account": {"type": "chatgpt"},
+            "userId": "user-test-1",
+            "workspaceRouting": {"chatgptAccountId": "ws-test-1"},
+        }})
     elif method == "thread/start":
         emit({"method": "thread/started", "params": {"thread": {"id": "thr-1", "status": {"type": "idle"}}}})
         emit({"id": mid, "result": {"thread": {"id": "thr-1"}}})
@@ -45,6 +53,7 @@ for line in sys.stdin:
             sys.stdin.readline()
             sys.exit(0)
         else:
+            emit({"method": "account/updated", "params": {"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"}})
             emit({"method": "item/started", "params": {"item": {"type": "agentMessage", "id": "it-1"}}})
             emit({"method": "item/agentMessage/delta", "params": {"delta": "codex:"}})
             emit({"method": "item/agentMessage/delta", "params": {"delta": text}})
@@ -214,5 +223,70 @@ test "codex fake peer streams deltas, enforces item policy, maps auth errors and
             let appr = try { host_blood.agents.Adapter.next(r4, 2000u64)? }
             assert appr is .Err(.Failed)
         }
+    }
+}
+
+test "codex codemode listener is non-blocking and sets codemode policy" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codex-cm")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "cwd")
+        let guard_dir = std.path.join(tmp.path(), "guard")
+        let catalog = std.path.join(tmp.path(), "models.json")
+        let peer = std.path.join(tmp.path(), "fake-codex")
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        std.sys.Fs.make_dir_all(guard_dir.clone())?
+        std.sys.write_text(catalog.clone(), "{\"models\":[]}")?
+        cs_test_write_exec(peer.clone(), cs_test_peer_script())?
+
+        let state: std.sync.Mutex<CodexAdapterState> = std.sync.Mutex.new(codex_adapter_new())
+        defer codex_adapter_release(move state)
+        let sel = host_blood.contracts.Selection {
+            configuration: host_blood.contracts.Configuration {
+                agent_id: "codex",
+                model: .Some("gpt-5"),
+            },
+        }
+        let outcome: Result<(), host_blood.agents.AdapterError> = state.with { mut st =>
+            try {
+                let run_id = codex_adapter_start_codemode(
+                    mut st,
+                    host_blood.agents.RunRequest {
+                        request_id: "cx-cm-1",
+                        effective_selection: sel,
+                        text: "hello",
+                        history: [],
+                        tool_binding: .Some("bind-1"),
+                    },
+                    peer,
+                    [],
+                    cwd,
+                    guard_dir,
+                    catalog,
+                )?
+                assert st.policy == .Codemode { allow_web_search: false }
+                assert st.owner == .Some(CodexOwner { user: "user-test-1", workspace: "ws-test-1" })
+                let out = ""
+                let done = false
+                for _ in 0..16 {
+                    let update = codex_adapter_next(mut st, run_id.clone(), 2000u64)?
+                    match update {
+                        .TextDelta(delta) => out.push(delta),
+                        .Completed => {
+                            done = true
+                            break
+                        },
+                        .Pending => (),
+                        _ => assert false,
+                    }
+                }
+                assert done
+                assert out == "codex:hello"
+                codex_adapter_close(mut st, run_id)
+                assert st.policy == .Restricted
+                assert st.owner is .None
+            }
+        }
+        outcome?
     }
 }

@@ -166,7 +166,9 @@ socket.on("close", () => process.exit(0));
 pub fn codex_mcp_servers_json(relay_path: str, socket_path: str) -> str {
     let relay = std.json.encode(relay_path)
     let socket = std.json.encode(socket_path)
-    "{\"sakti\":{\"command\":\"node\",\"args\":[${relay}],\"env\":{\"SAKTI_LIFECYCLE_SOCKET\":${socket}}}}"
+    // The Host grant authorizes each operation. Codex's default MCP prompt
+    // would otherwise reject sakti_codemode under approval_policy="never".
+    "{\"sakti\":{\"command\":\"node\",\"args\":[${relay}],\"env\":{\"SAKTI_LIFECYCLE_SOCKET\":${socket}},\"enabled\":true,\"required\":true,\"default_tools_approval_mode\":\"approve\"}}"
 }
 
 /// Classify a failed resume diagnostic string (always returns a static tag).

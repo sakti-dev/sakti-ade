@@ -462,15 +462,24 @@ priv fn merge_codemode_events(
     }
 }
 
-priv fn load_codemode_helper_bin() -> Option<str> needs { std.sys.Env } {
+priv fn load_codemode_helper_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
         return .Some(p)
     }
     if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_BIN") is .Some(p) && !p.trim().is_empty() {
         return .Some(p)
     }
-    if std.sys.Env.var("SAKTI_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
-        return .Some(p)
+    // Auto-resolve the sibling Blood Psychoscript helper next to `sakti-run`
+    // so callers (`sakti-eval`, Harbor) never need to set custom helper env vars.
+    let exe_opt: Option<str> = (try std.path.resolve("/proc/self/exe")).ok()
+    if exe_opt is .Some(exe) {
+        let dir_opt: Option<str> = (try std.path.parent(exe)).ok()
+        if dir_opt is .Some(dir) {
+            let sibling = std.path.join(dir, "sakti-psychoscript-helper")
+            if (try std.sys.Fs.exists(sibling.clone())).ok().unwrap_or(false) {
+                return .Some(sibling)
+            }
+        }
     }
     .None
 }

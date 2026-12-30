@@ -45,6 +45,7 @@ pub struct CodexAdapterState {
     pub phase: CodexAdapterPhase = .Idle,
     pub policy: CodexPolicy = .Restricted,
     pub owner: Option<CodexOwner> = .None,
+    pub child_env: Option<Vec<str>> = .None,
     pub output_bytes: u64 = 0,
     pub text_buffer: str = "",
     pub turn_deadline: u64 = 0,
@@ -442,6 +443,32 @@ priv fn cdx_sess_option_level(selection: host_blood.contracts.Selection) -> Opti
     .None
 }
 
+priv fn cdx_sess_restricted_config() -> str {
+    "{\"approval_policy\":\"never\",\"sandbox_mode\":\"read-only\",\"web_search\":\"disabled\",\"mcp_servers\":{},\"agents\":{\"enabled\":false},\"features\":{\"shell_tool\":false,\"view_image\":false,\"multi_agent\":false,\"multi_agent_v2\":false,\"hooks\":false,\"plugins\":false,\"apps\":false,\"goals\":false,\"code_mode\":false},\"tools\":{\"update_plan\":{\"enabled\":false},\"experimental_request_user_input\":{\"enabled\":false}}}"
+}
+
+priv fn cdx_sess_parse_owner(result_raw: str) -> Option<CodexOwner> {
+    let account_raw = cdx_sess_field_raw(result_raw.clone(), "account") ?? return .None
+    if cdx_sess_str_field(account_raw, "type") != .Some("chatgpt") {
+        return .None
+    }
+    let .Some(user) = cdx_sess_str_field(result_raw.clone(), "userId") else {
+        return .None
+    }
+    if user.is_empty() { return .None }
+    let workspace = match cdx_sess_field_raw(result_raw, "workspaceRouting") {
+        .Some(routing_raw) => cdx_sess_str_field(routing_raw, "chatgptAccountId") ?? "",
+        .None => "",
+    }
+    .Some(CodexOwner { user, workspace })
+}
+
+priv fn cdx_sess_apply_child_env(mut cmd: std.sys.Command, child_env: Option<Vec<str>>) {
+    if child_env is .Some(entries) {
+        cmd.env = .Some(entries.clone())
+    }
+}
+
 priv fn cdx_sess_thread_start_frame(
     cwd: str,
     model: Option<str>,
@@ -660,6 +687,12 @@ priv fn cdx_mcp_process_frame(
     }
     let binding = st.tool_binding.clone()
     if method == "tools/list" {
+        if !(st.phase is .Active) {
+            let desc = std.json.encode(host_blood.agents.CODEMODE_TOOL_DESCRIPTION)
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"result\":{\"tools\":[{\"name\":\"sakti_codemode\",\"description\":${desc},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}}"
+            let _ = cdx_raw_send_line(st.client_fd, reply)
+            return .None
+        }
         st.pending_tools.push(CodexPendingTool {
             request_id: request_id.clone(),
             jsonrpc_id: id_raw.clone(),
@@ -1060,11 +1093,14 @@ pub fn codex_adapter_start(
     }
     let _ = codex_adapter_resolve(request.effective_selection.clone())?
     st.codemode = false
+    st.policy = .Restricted
+    st.owner = .None
     st.pending_tools.clear()
     st.queued_tools.clear()
     st.tool_binding = request.tool_binding.clone()
     let cmd = std.sys.command(executable)
     std.sys.in_dir(mut cmd, cwd.clone())
+    cdx_sess_apply_child_env(mut cmd, st.child_env.clone())
     for a in args.view_of() {
         std.sys.arg(mut cmd, a.clone())
     }
@@ -1093,8 +1129,13 @@ pub fn codex_adapter_start(
             "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"sakti-blood-host\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":false}}}",
         )?
         let _init_reply = cdx_sess_await_reply(mut st, 1i64, setup_deadline)?
+        cdx_sess_send_adapter(mut st, "{\"id\":4,\"method\":\"account/read\",\"params\":{}}")?
+        let acct_reply = cdx_sess_await_reply(mut st, 4i64, setup_deadline)?
+        if cdx_sess_field_raw(acct_reply, "result") is .Some(acct_result_raw) {
+            st.owner = cdx_sess_parse_owner(acct_result_raw)
+        }
         let level = cdx_sess_option_level(request.effective_selection.clone())
-        let config_json = cdx_sess_config_with_effort("{}", level)
+        let config_json = cdx_sess_config_with_effort(cdx_sess_restricted_config(), level)
         let opening = cdx_sess_thread_start_frame(
             cwd.clone(),
             request.effective_selection.configuration.model.clone(),
@@ -1131,6 +1172,8 @@ pub fn codex_adapter_start(
     }
     if setup is .Err(err) {
         cdx_sess_abort_child(mut st)
+        st.owner = .None
+        st.child_env = .None
         st.pending.clear()
         st.pending_pos = 0u64
         fail err
@@ -1213,6 +1256,8 @@ pub fn codex_adapter_start_codemode(
     let _ = codex_adapter_resolve(request.effective_selection.clone())?
     cdx_sess_cleanup_socket(mut st)
     st.codemode = true
+    st.policy = .Codemode { allow_web_search: false }
+    st.owner = .None
     st.pending_tools.clear()
     st.queued_tools.clear()
     st.tool_binding = request.tool_binding.clone()
@@ -1255,12 +1300,18 @@ pub fn codex_adapter_start_codemode(
     st.socket_dir_owned = socket_dir_owned
     st.mcp_pending.clear()
     st.mcp_pending_pos = 0u64
+    let nb_outcome: Result<(), std.os.Errno> = try { std.os.fcntl_nonblocking(listen_fd, true)? }
+    if nb_outcome is .Err(_) {
+        cdx_sess_cleanup_socket(mut st)
+        fail .Unavailable
+    }
     let servers = codex_mcp_servers_json(relay_path.clone(), socket_path.clone())
     let config_base = codex_codemode_config(catalog_path.clone(), servers)
     let level = cdx_sess_option_level(request.effective_selection.clone())
     let config_json = cdx_sess_config_with_effort(config_base, level)
     let cmd = std.sys.command(executable)
     std.sys.in_dir(mut cmd, cwd.clone())
+    cdx_sess_apply_child_env(mut cmd, st.child_env.clone())
     for a in args.view_of() {
         std.sys.arg(mut cmd, a.clone())
     }
@@ -1292,6 +1343,11 @@ pub fn codex_adapter_start_codemode(
             "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"sakti-blood-host\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":false}}}",
         )?
         let _init_reply = cdx_sess_await_reply_mcp(mut st, 1i64, setup_deadline)?
+        cdx_sess_send_adapter(mut st, "{\"id\":4,\"method\":\"account/read\",\"params\":{}}")?
+        let acct_reply = cdx_sess_await_reply_mcp(mut st, 4i64, setup_deadline)?
+        if cdx_sess_field_raw(acct_reply, "result") is .Some(acct_result_raw) {
+            st.owner = cdx_sess_parse_owner(acct_result_raw)
+        }
         let opening = cdx_sess_thread_start_frame(
             cwd.clone(),
             request.effective_selection.configuration.model.clone(),
@@ -1329,6 +1385,8 @@ pub fn codex_adapter_start_codemode(
     if setup is .Err(err) {
         cdx_sess_abort_child(mut st)
         cdx_sess_cleanup_socket(mut st)
+        st.owner = .None
+        st.child_env = .None
         st.pending.clear()
         st.pending_pos = 0u64
         st.phase = .Failed
@@ -1814,6 +1872,9 @@ pub fn codex_adapter_close(
     st.mcp_pending.clear()
     st.mcp_pending_pos = 0u64
     st.codemode = false
+    st.policy = .Restricted
+    st.owner = .None
+    st.child_env = .None
     st.phase = .Idle
     st.run_id = ""
     st.pending.clear()

@@ -27,6 +27,10 @@ pub struct TurnTransport {
 
 pub const TRANSPORT_VERSION: u64 = 1u64
 pub const CODEMODE_NAME: str = "sakti_codemode"
+
+/// Shared tool description across Vibe, Pi, and Codex so models immediately know
+/// the exact Psychoscript calling contract (`tool_search`, `tool_call`, bindings).
+pub const CODEMODE_TOOL_DESCRIPTION: str = "Run bounded JavaScript (Psychoscript) against this turn's granted tools. Discover schemas with tool_search({ query: \"skill\" }). Call tools with tool_call({ name: \"skill.read\", arguments: { name: \"specify\" } }) or directly by global binding with dots replaced by underscores (e.g. skill_read({ name: \"specify\" }), workspace_read_text({ path: \"...\" })). Return a JSON-serializable value. Use load(key) and store(key, value) for scratch state."
 pub const LEGACY_METHOD: str = "_sakti/codemode"
 pub const LIST_METHOD: str = "_sakti/tools/list"
 pub const CALL_METHOD: str = "_sakti/tools/call"
@@ -552,12 +556,8 @@ priv fn tool_protocol_error(request_id: str, error: BridgeError, move raw_frame:
 }
 
 priv fn list_tools_reply(request_id: str, granted: host_blood.contracts.TurnGrant) -> ProviderToolReply needs { host_blood.toolkits.codemode.ProviderCodeMode } {
-    let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
-    let description: str = "Run bounded JavaScript against the tools granted for this turn."
-    if !catalog.tools.is_empty() {
-        description = "Run bounded JavaScript against this turn's granted tools."
-    }
-    let payload = "{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}"
+    let _catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
+    let payload = "{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(CODEMODE_TOOL_DESCRIPTION)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}"
     ProviderToolReply.Ok {
         request_id: request_id.clone(),
         result_json: payload,

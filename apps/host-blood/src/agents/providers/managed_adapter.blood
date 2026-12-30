@@ -49,7 +49,7 @@ pub layer ManagedProviders(
                             .None,
                             pi_root.clone(),
                             pi_cwd.clone(),
-                            "Run bounded JavaScript against this turn's granted tools.",
+                            host_blood.agents.CODEMODE_TOOL_DESCRIPTION,
                             schema,
                         )?
                     }
@@ -72,13 +72,14 @@ pub layer ManagedProviders(
             }
             let has_tools = request.tool_binding is .Some(_)
             let outcome: Result<str, host_blood.agents.AdapterError> = codex_state.with { mut st =>
+                let uid = std.Uuid.v4() catch { std.os.Errno { .. } => return .Err(.Unavailable) }
+                let short_id = std.Uuid.text(uid)[0u64..16u64].clone()
+                let guard_dir = "/tmp/sakti-cdx-${short_id}"
+                std.sys.Fs.create_dir_mode(guard_dir.clone(), 0o700u32) catch {
+                    std.sys.IoError { .. } => return .Err(.Unavailable),
+                }
+                st.child_env = mp_prepare_codex_env(guard_dir.clone())
                 if has_tools {
-                    let uid = std.Uuid.v4() catch { std.os.Errno { .. } => return .Err(.Unavailable) }
-                    let short_id = std.Uuid.text(uid)[0u64..16u64].clone()
-                    let guard_dir = "/tmp/sakti-cdx-${short_id}"
-                    std.sys.Fs.create_dir_mode(guard_dir.clone(), 0o700u32) catch {
-                        std.sys.IoError { .. } => return .Err(.Unavailable),
-                    }
                     let catalog_path = mp_prepare_codex_catalog(executable.clone(), guard_dir.clone())
                     try {
                         host_blood.agents.providers.codex.codex_adapter_start_codemode(
@@ -211,6 +212,60 @@ pub layer ManagedProviders(
 
 priv fn mp_is_run_of(run_id: str, kind: host_blood.contracts.ProviderKind) -> bool {
     run_id.starts_with(host_blood.agents.provider_spec(kind).run_id_prefix)
+}
+
+priv fn mp_push_env_var(mut env: Vec<str>, key: str) needs { std.sys.Env } {
+    if std.sys.Env.var(key.clone()) is .Some(val) {
+        env.push("${key}=${val}")
+    }
+}
+
+priv fn mp_prepare_codex_env(
+    guard_dir: str,
+) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let source_dir = match std.sys.Env.var("CODEX_HOME") {
+        .Some(dir) if !dir.trim().is_empty() => dir,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if !home.trim().is_empty() => std.path.join(home, ".codex"),
+            _ => return .None,
+        },
+    }
+    let src_auth = std.path.join(source_dir, "auth.json")
+    let auth_bytes: Vec<u8> = match try std.sys.Fs.read(src_auth) {
+        .Ok(bytes) => bytes,
+        .Err(_) => return .None,
+    }
+    let dst_auth = std.path.join(guard_dir.clone(), "auth.json")
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    let opened: Result<std.os.Fd, std.os.Errno> = try { std.os.open(dst_auth, flags, 0o600u32)? }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let chmod_res: Result<(), std.os.Errno> = try { std.os.fchmod(fd.borrow().raw_fd(), 0o600u32)? }
+    let write_res: Result<(), std.os.Errno> = try { std.os.write_all(fd, auth_bytes.view_of())? }
+    std.os.close_quiet(move fd)
+    if chmod_res.is_err() || write_res.is_err() {
+        return .None
+    }
+    let env: Vec<str> = ["CODEX_HOME=${guard_dir}"]
+    mp_push_env_var(mut env, "PATH")
+    mp_push_env_var(mut env, "HOME")
+    mp_push_env_var(mut env, "TMPDIR")
+    mp_push_env_var(mut env, "TERM")
+    mp_push_env_var(mut env, "LANG")
+    mp_push_env_var(mut env, "LC_ALL")
+    mp_push_env_var(mut env, "NO_COLOR")
+    mp_push_env_var(mut env, "SSL_CERT_FILE")
+    mp_push_env_var(mut env, "SSL_CERT_DIR")
+    mp_push_env_var(mut env, "NIX_SSL_CERT_FILE")
+    mp_push_env_var(mut env, "HTTP_PROXY")
+    mp_push_env_var(mut env, "HTTPS_PROXY")
+    mp_push_env_var(mut env, "NO_PROXY")
+    mp_push_env_var(mut env, "http_proxy")
+    mp_push_env_var(mut env, "https_proxy")
+    mp_push_env_var(mut env, "no_proxy")
+    .Some(env)
 }
 
 priv fn mp_prepare_codex_catalog(

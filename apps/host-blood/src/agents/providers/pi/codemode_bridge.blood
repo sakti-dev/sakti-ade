@@ -236,6 +236,15 @@ pub fn pi_lifecycle_open_libc(
         },
     }
     let listen_fd = std.os.into_raw(move fd)
+    let nb_outcome: Result<(), std.os.Errno> = try { std.os.fcntl_nonblocking(listen_fd, true)? }
+    if nb_outcome is .Err(_) {
+        std.os.close_quiet(std.os.from_raw(listen_fd))
+        std.os.unlink_quiet(socket_path.clone())
+        if socket_dir_owned is .Some(d) {
+            std.sys.Fs.remove_tree(d) catch { std.sys.IoError { .. } => () }
+        }
+        fail .Unavailable
+    }
     PiLifecycleBridge {
         listen_fd,
         socket_path,
