@@ -378,6 +378,32 @@ priv fn run_graph_exchanges(
         },
     }
     loop {
+        if host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
+            mission_id: owner.mission.clone(), attempt_id: owner.attempt.clone(),
+        }) { return .Err(.Interrupted) }
+        let board_steer = host_blood.missions.board.take_board_steer(
+            path, owner.build.clone(), owner.attempt.clone(), owner.generation, host_blood.util.now_ms(),
+        )
+        if board_steer is .Some(steer) {
+            let steer_history: Vec<host_blood.contracts.Exchange> = [original.clone()]
+            for previous in recent.view_of() { steer_history.push(previous.clone()) }
+            let hex = host_blood.missions.specify.reference_digest("board-steer:${owner.attempt}:${steer.seq}")
+            let steer_req_id = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+            let steer_request = host_blood.agents.RunRequest {
+                request_id: steer_req_id, effective_selection: config.selection.clone(),
+                text: steer.payload.clone(), history: steer_history, tool_binding: initial.tool_binding.clone(),
+            }
+            let steer_reply = match worker_exchange(config, claim, steer_request, .None) {
+                .Ok(reply) => reply,
+                .Err(error) => return .Err(error),
+            }
+            recent.push(host_blood.contracts.Exchange {
+                user_text: worker_history_text(steer.payload),
+                assistant_text: worker_history_text(steer_reply),
+            })
+            if recent.len() > 3u64 { let _ = recent.remove(0u64) ?? return .Err(.StoreUnavailable) }
+            continue
+        }
         let prompt = loop {
             if host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
                 mission_id: owner.mission.clone(), attempt_id: owner.attempt.clone(),

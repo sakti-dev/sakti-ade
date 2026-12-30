@@ -78,5 +78,6 @@ pub fn public_turn(turn: TurnRecord) -> Turn {
         request_id: turn.request_id.clone(), text: turn.text.clone(), assistant_text: turn.assistant_text.clone(),
         activity: turn.activity.clone(),
         status, error_code: turn.error_code.clone(),
+        source: turn.source.clone(),
     }
 }

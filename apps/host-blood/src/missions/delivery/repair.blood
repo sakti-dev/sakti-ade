@@ -293,6 +293,7 @@ pub fn queue_repair(path: str, graph: Graph, request: RepairRequest, ts_ms: u64)
                             state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
                         VALUES(${graph.build_id.clone()},$slice_ordinal,${slice.id.clone()},${slice.project_id.clone()},${slice.title.clone()},$requires_json,$references_json,'queued',NULL,NULL,NULL,NULL,NULL,$now_i64,$updated_ms)",
                     )?
+                    sync_slice_dependencies_tx(tx, graph.build_id.clone(), slice.id.clone(), slice.r#requires.clone())?
                     slice_ordinal += 1i64
                 }
 
@@ -328,62 +329,11 @@ pub fn queue_repair(path: str, graph: Graph, request: RepairRequest, ts_ms: u64)
 /// Kahn's algorithm over the new slices only; dependencies on already
 /// integrated slices can never participate in a cycle with the new graph.
 priv fn repair_cycle(slices: Vec<host_blood.missions.specify.Deliverable>) -> bool {
-    let degree = Map.new<str, u64>()
-    let dependents = Map.new<str, Vec<str>>()
+    let order: Vec<str> = []
+    let forward = Map.new<str, Vec<str>>()
     for slice in slices.view_of() {
-        degree.insert(slice.id.clone(), 0)
-        dependents.insert(slice.id.clone(), [])
+        order.push(slice.id.clone())
+        forward.insert(slice.id.clone(), slice.r#requires.clone())
     }
-    for slice in slices.view_of() {
-        for required in slice.r#requires.view_of() {
-            if degree.contains(required) {
-                let current = match degree.lookup(slice.id) {
-                    .Some(value) => value,
-                    .None => 0,
-                }
-                degree.insert(slice.id.clone(), current + 1)
-                let next = match dependents.lookup(required) {
-                    .Some(value) => value,
-                    .None => [],
-                }
-                let grown = next
-                grown.push(slice.id.clone())
-                dependents.insert(required.clone(), grown)
-            }
-        }
-    }
-    let ready: Vec<str> = []
-    for slice in slices.view_of() {
-        let current = match degree.lookup(slice.id) {
-            .Some(value) => value,
-            .None => 0,
-        }
-        if current == 0 {
-            ready.push(slice.id.clone())
-        }
-    }
-    let visited: u64 = 0
-    let cursor: u64 = 0
-    while cursor < ready.len() {
-        let .Some(id) = ready.get_cloned(cursor) else { break }
-        cursor += 1
-        visited += 1
-        let next = match dependents.lookup(id.clone()) {
-            .Some(value) => value,
-            .None => [],
-        }
-        for dependent in next.view_of() {
-            let current = match degree.lookup(dependent.clone()) {
-                .Some(value) => value,
-                .None => 0,
-            }
-            if current > 0 {
-                degree.insert(dependent.clone(), current - 1)
-                if current == 1 {
-                    ready.push(dependent.clone())
-                }
-            }
-        }
-    }
-    visited < slices.len()
+    find_cycle_from_edges(order, forward).is_some()
 }

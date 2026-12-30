@@ -25,6 +25,7 @@ pub struct TurnRecord {
     pub error_code: Option<str> = .None,
     pub revision: u64,
     pub activity: Option<TurnActivity> = .None,
+    pub source: Option<str> = .None,
 }
 
 pub struct AcceptOutcome {

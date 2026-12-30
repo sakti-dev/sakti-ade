@@ -1,0 +1,108 @@
+namespace host_blood.missions.specify
+
+test "board_wake respects Blood-native fences and skips leader_adjustment_messages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("board-wake")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let build = "b1111111-1111-4111-8111-111111111111"
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        sp_seed_legacy_revision(path)?
+        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script("""
+                CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,state TEXT,error TEXT,specification TEXT);
+                CREATE TABLE build_members(build_id TEXT,project_id TEXT,state TEXT);
+                CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY,phase TEXT,round INTEGER,version INTEGER,review_id TEXT,blocker TEXT,resume_required INTEGER);
+                CREATE TABLE leader_adjustment_messages(turn_id TEXT PRIMARY KEY,mission_id TEXT,conversation_id TEXT,request_id TEXT,build_id TEXT,revision INTEGER,phase TEXT,round INTEGER,version INTEGER,review_id TEXT);
+                CREATE TABLE blood_multi_builds(build_id TEXT PRIMARY KEY,mission_id TEXT,revision INTEGER,request_id TEXT,graph_json TEXT,created_ms INTEGER);
+                CREATE TABLE blood_multi_slices(build_id TEXT NOT NULL,ordinal INTEGER NOT NULL,slice_id TEXT NOT NULL,project_id TEXT NOT NULL,title TEXT NOT NULL,requires_json TEXT NOT NULL,reference_ids_json TEXT NOT NULL,state TEXT NOT NULL,attempt_id TEXT,base_commit TEXT,error_code TEXT,diff_paths TEXT,diff_patch TEXT,created_ms INTEGER NOT NULL,updated_ms INTEGER NOT NULL,PRIMARY KEY(build_id,slice_id),UNIQUE(build_id,ordinal));
+                CREATE TABLE blood_multi_reviews(build_id TEXT PRIMARY KEY,phase TEXT NOT NULL,review_json TEXT);
+                CREATE TABLE blood_multi_merge_operations(build_id TEXT PRIMARY KEY,phase TEXT NOT NULL);
+                CREATE TABLE mission_merge_operations(operation_id TEXT PRIMARY KEY,build_id TEXT NOT NULL,state TEXT NOT NULL);
+                CREATE TABLE mission_merge_steps(seq INTEGER PRIMARY KEY,operation_id TEXT NOT NULL,project_id TEXT NOT NULL,state TEXT NOT NULL);
+                INSERT INTO specify_approvals VALUES('${SP_MISSION}',1);
+                INSERT INTO build_authorizations VALUES('${build}','${SP_MISSION}',1,'ready',NULL,'{"content":{"markdown":"Build API"}}');
+                INSERT INTO build_members VALUES('${build}','${SP_PROJECT}','ready');
+                INSERT INTO lifecycle_state VALUES('${build}','build',0,1,NULL,NULL,0);
+                INSERT INTO blood_multi_builds VALUES('${build}','${SP_MISSION}',1,'req-b','{}',1);
+                INSERT INTO blood_multi_slices VALUES('${build}',0,'api','${SP_PROJECT}','API','[]','[]','running','att-1',NULL,NULL,NULL,NULL,1,1);
+                UPDATE mission_delivery_gate SET approved_revision=1,build_id='${build}';
+            """)?
+            let _ = sql.exec(
+                "UPDATE mission_approvals SET selection_json=?1",
+                [sql.text(r#"{"configuration":{"agent_id":"mistral-vibe","model":"default","options":{}}}"#)],
+            )?
+            let _ = sql.exec_script(host_blood.missions.board.BOARD_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = host_blood.missions.board.insert_board_post_tx(
+                    tx,
+                    host_blood.missions.board.BoardAuthor {
+                        mission_id: SP_MISSION, build_id: build.clone(), role: .Worker,
+                        slice_id: .Some("api"), attempt_id: .Some("att-1"), generation: 0u64,
+                    },
+                    host_blood.missions.board.BoardPostArgs {
+                        request_id: "20000000-0000-4000-8000-000000000001",
+                        kind: "blocker",
+                        title: "Auth 401",
+                        summary: "Empty cookie returns 401",
+                    },
+                    1000u64, false, false,
+                )?
+                true
+            })?
+        }
+        // Within debounce window -> does not wake yet.
+        assert !queue_board_wake_with_debounce(path.clone(), 1500u64, 2000u64)
+        // Blocked by Blood-native review -> does not wake.
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("INSERT INTO blood_multi_reviews VALUES(?1,'in_review',NULL)", [sql.text(build.clone())])?
+        }
+        assert !queue_board_wake_with_debounce(path.clone(), 4000u64, 2000u64)
+        // Clear review, add done merge -> still does not wake.
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("DELETE FROM blood_multi_reviews", [])?
+            let _ = sql.exec("INSERT INTO blood_multi_merge_operations VALUES(?1,'done')", [sql.text(build.clone())])?
+        }
+        assert !queue_board_wake_with_debounce(path.clone(), 4000u64, 2000u64)
+        // Clear merge -> test mission_merge_steps JOIN fence (no build_id column on mission_merge_steps).
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("DELETE FROM blood_multi_merge_operations", [])?
+            let _ = sql.exec("INSERT INTO mission_merge_operations VALUES('op-1',?1,'done_step')", [sql.text(build.clone())])?
+            let _ = sql.exec("INSERT INTO mission_merge_steps VALUES(1,'op-1',?1,'merging')", [sql.text(SP_PROJECT)])?
+        }
+        assert !queue_board_wake_with_debounce(path.clone(), 4000u64, 2000u64)
+        // Clear merge steps -> wakes once, normalizes selection, skips leader_adjustment_messages.
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec("DELETE FROM mission_merge_steps", [])?
+            let _ = sql.exec("DELETE FROM mission_merge_operations", [])?
+        }
+        assert queue_board_wake_with_debounce(path.clone(), 4000u64, 2000u64)
+        assert !queue_board_wake_with_debounce(path.clone(), 5000u64, 2000u64)
+        let .Some(queued) = next_job(path)? else { assert false; return }
+        assert queued.selection.configuration.agent_id == "vibe"
+        assert sp_query_text(path, "SELECT json_extract(payload,'$.source') FROM specify_operations WHERE result_key='${queued.turn_id}'")? == .Some("board_wake")
+        let counts = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> (i64, i64) {
+                let turns = tx.scalar<i64>(sql"SELECT count(*) FROM specify_turns")?
+                let adj = tx.scalar<i64>(sql"SELECT count(*) FROM leader_adjustment_messages")?
+                (turns, adj)
+            })?
+        }
+        assert counts == (1i64, 0i64)
+        let conv = store_conversation(path.clone(), SP_MISSION)?
+        assert conv.turns.len() == 1u64
+        assert conv.turns[0u64].source == .Some("board_wake")
+        // Verify failed board_wake turn resets last_wake_seq so it can re-wake cleanly.
+        let _ = provide { Store.Sqlite(path.clone()) } { Store.claim(SP_MISSION, queued.turn_id.clone())? }
+        let _ = provide { Store.Sqlite(path.clone()) } {
+            Store.finish(SP_MISSION, queued.turn_id.clone(), .Failed { code: "harness_failed" }, 5500u64)?
+        }
+        let reset_wake = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> i64 {
+                tx.scalar_opt<i64>(sql"SELECT last_wake_seq FROM board_cursors WHERE reader_kind='leader'")? ?? -1i64
+            })?
+        }
+        assert reset_wake == 0i64
+    }
+}

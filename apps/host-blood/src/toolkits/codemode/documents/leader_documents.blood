@@ -185,9 +185,34 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
     ]
 }
 
+pub fn board_namespace_declaration() -> NamespaceDeclaration {
+    NamespaceDeclaration {
+        name: "board",
+        summary: "Graph-aware Mission Board for sharing discoveries, warnings, blockers, questions, and Leader decisions within a Build.",
+    }
+}
+
+priv fn board_documents() -> Vec<ToolDeclaration> {
+    [
+        ToolDeclaration {
+            name: "board.post", r#namespace: .Some("board"),
+            summary: "Post a durable Build board entry (discovery, warning, contract_note, blocker, question, or leader-only decision).",
+            input_schema: r#"{"type":"object","properties":{"request_id":{"type":"string"},"kind":{"type":"string","enum":["discovery","warning","contract_note","blocker","question","decision"]},"title":{"type":"string","maxLength":120},"summary":{"type":"string","maxLength":400},"details":{"type":"string","maxLength":8192},"paths":{"type":"array","items":{"type":"string"},"maxItems":16},"mentions":{"type":"array","items":{"type":"string"},"maxItems":16}},"required":["request_id","kind","title","summary"],"additionalProperties":false}"#,
+            omit_project_for_single_project: true,
+        },
+        ToolDeclaration {
+            name: "board.read", r#namespace: .Some("board"),
+            summary: "Read Build board posts (overflow details or history lookup). Never poll when empty.",
+            input_schema: r#"{"type":"object","properties":{"after_seq":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"integer","minimum":1}},"kind":{"type":"string"},"path_prefix":{"type":"string"},"slice_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}"#,
+            omit_project_for_single_project: true,
+        },
+    ]
+}
+
 priv fn leader_documents_with(subagent: ToolDeclaration) -> Vec<ToolDeclaration> {
     let out = base_documents()
     out.push(subagent.clone())
+    for doc in board_documents().view_of() { out.push(doc.clone()) }
     out
 }
 

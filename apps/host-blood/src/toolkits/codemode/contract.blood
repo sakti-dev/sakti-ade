@@ -24,6 +24,8 @@ pub struct ToolCall {
 pub struct ToolReply {
     pub ok: bool,
     pub result_json: str,
+    @std.Json(omit_empty)
+    pub board_notice: Option<str> = .None,
 }
 
 @derive(Copy)
@@ -39,6 +41,7 @@ pub struct Outcome {
     pub result_json: str,
     pub console_output: Option<str> = .None,
     pub error_line: Option<u64> = .None,
+    pub board_notice: Option<str> = .None,
 }
 
 /// JSON text preserves values across the helper pipe and SQLite.

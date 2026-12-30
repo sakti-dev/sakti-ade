@@ -270,67 +270,15 @@ priv fn validate_deliverables_inner(
     }
 }
 
-/// Kahn's algorithm over `requires`; the Rust validator refuses a remaining
-/// cycle even when every named prerequisite exists.
+/// Cycle check delegated to the shared `SliceGraph` DFS validator.
 priv fn has_cycle(deliverables: Vec<Deliverable>) -> bool {
-    let degree = Map.new<str, u64>()
-    let dependents = Map.new<str, Vec<str>>()
+    let order: Vec<str> = []
+    let forward = Map.new<str, Vec<str>>()
     for deliverable in deliverables.view_of() {
-        degree.insert(deliverable.id.clone(), 0)
-        dependents.insert(deliverable.id.clone(), [])
+        order.push(deliverable.id.clone())
+        forward.insert(deliverable.id.clone(), deliverable.r#requires.clone())
     }
-    for deliverable in deliverables.view_of() {
-        for required in deliverable.r#requires.view_of() {
-            if degree.contains(required.clone()) {
-                let current = match degree.lookup(deliverable.id) {
-                    .Some(value) => value,
-                    .None => 0,
-                }
-                degree.insert(deliverable.id.clone(), current + 1)
-                let next = match dependents.lookup(required.clone()) {
-                    .Some(value) => value,
-                    .None => [],
-                }
-                let grown = next
-                grown.push(deliverable.id.clone())
-                dependents.insert(required.clone(), grown)
-            }
-        }
-    }
-    let ready: Vec<str> = []
-    for deliverable in deliverables.view_of() {
-        let current = match degree.lookup(deliverable.id.clone()) {
-            .Some(value) => value,
-            .None => 0,
-        }
-        if current == 0 {
-            ready.push(deliverable.id.clone())
-        }
-    }
-    let visited: u64 = 0
-    let cursor: u64 = 0
-    while cursor < ready.len() {
-        let .Some(id) = ready.get_cloned(cursor) else { break }
-        cursor += 1
-        visited += 1
-        let next = match dependents.lookup(id.clone()) {
-            .Some(value) => value,
-            .None => [],
-        }
-        for dependent in next.view_of() {
-            let current = match degree.lookup(dependent.clone()) {
-                .Some(value) => value,
-                .None => 0,
-            }
-            if current > 0 {
-                degree.insert(dependent.clone(), current - 1)
-                if current == 1 {
-                    ready.push(dependent.clone())
-                }
-            }
-        }
-    }
-    visited != deliverables.len()
+    host_blood.missions.delivery.find_cycle_from_edges(order, forward).is_some()
 }
 
 /// A verification check must name a literal, portable relative script path

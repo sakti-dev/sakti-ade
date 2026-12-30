@@ -245,7 +245,9 @@ priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, r
         let names: Vec<str> = []
         for tool in matches.view_of() { names.push(tool.name.clone()) }
         let json = discovery_json(
-            Catalog { tools: names.clone() }, matches.view_of(), [namespace_declaration(), git_namespace_declaration()],
+            Catalog { tools: names.clone() },
+            matches.view_of(),
+            [namespace_declaration(), git_namespace_declaration(), board_namespace_declaration()],
         ) ?? return invalid
         host_blood.agents.runtime.CodeModeObserver.on_search(query, names)
         return ToolReply { ok: true, result_json: json }

@@ -1,0 +1,402 @@
+namespace host_blood.missions.specify
+
+// Automated Mission Leader wake for urgent Mission Board posts while the
+// Mission is in `Live` Build authority. Strictly excluded from
+// `leader_adjustment_messages` (never grants human-only adjustment authority),
+// fenced against BOTH legacy and Blood-native Verify/Merge/Done/Adjustment
+// tables, and debounced so bursts coalesce into a single turn.
+
+pub const BOARD_WAKE_DEBOUNCE_MS: u64 = 2000u64
+pub const BOARD_WAKE_BURST_COUNT: u64 = 3u64
+priv const BOARD_WAKE_PROMPT_PREFIX: str =
+    "Urgent Build board updates arrived from Workers. Review them (call board.read if details are needed), then respond with board.post(kind='decision'), apply a safe action via work_slice.manage, or ask the user if approved scope/contracts must change.\n\n"
+
+@derive(std.Json)
+priv struct BoardWakeOperation {
+    pub source: str = "board_wake",
+    pub build_id: str,
+    pub post_seqs: Vec<u64>,
+    pub prev_wake_seq: u64,
+    pub max_post_seq: u64,
+    pub prompt: str,
+    pub selection: host_blood.contracts.Selection,
+}
+
+@derive(sql.Row)
+priv struct BwCandidateRow {
+    pub mission_id: str,
+    pub build_id: str,
+    pub revision: i64,
+    pub selection_json: str,
+}
+
+@derive(sql.Row)
+priv struct BwUrgentRow {
+    pub seq: i64,
+    pub author_role: str,
+    pub slice_id: Option<str>,
+    pub attempt_id: Option<str>,
+    pub kind: str,
+    pub mentions_json: str,
+    pub paths_json: str,
+    pub title: str,
+    pub summary: str,
+    pub details: str,
+    pub created_ms: i64,
+}
+
+priv fn bw_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()} LIMIT 1",
+    )?
+    found is .Some(_)
+}
+
+/// Full legacy + Blood-native eligibility fence for waking the Mission Leader
+/// on urgent board posts. Returns `true` ONLY while the Build is strictly in
+/// active `Live` execution with no review, merge, done, or adjustment fence.
+priv fn bw_build_live_tx(
+    tx: sql.Tx,
+    mission_id: str,
+    build_id: str,
+) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let ready = host_blood.db.sql_rows_tx(tx,
+        "SELECT b.state, b.revision, g.spec_revision, g.approved_revision
+         FROM build_authorizations b
+         JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+         JOIN specify_approvals sa ON sa.mission_id=b.mission_id AND sa.revision=b.revision
+         WHERE b.mission_id=?1 AND b.build_id=?2 LIMIT 1",
+        [sql.text(mission_id.clone()), sql.text(build_id.clone())],
+    )?
+    if ready.is_empty() { return false }
+    let state = lc_text(ready, 0u64, 0u64) ?? "".clone()
+    let rev = lc_u64(ready, 0u64, 1u64) ?? 0u64
+    let spec_rev = lc_u64(ready, 0u64, 2u64) ?? 0u64
+    let approved_rev = lc_u64(ready, 0u64, 3u64) ?? 0u64
+    if state != "ready" || rev != spec_rev || rev != approved_rev { return false }
+
+    if bw_table_exists(tx, "lifecycle_state")? {
+        let rows = host_blood.db.sql_rows_tx(tx,
+            "SELECT coalesce(phase,'build'), coalesce(resume_required,0), coalesce(review_id,''), coalesce(blocker,'')
+             FROM lifecycle_state WHERE build_id=?1 LIMIT 1",
+            [sql.text(build_id.clone())],
+        )?
+        if !rows.is_empty() {
+            let phase = lc_text(rows, 0u64, 0u64) ?? "".clone()
+            let resume_req = lc_u64(rows, 0u64, 1u64) ?? 0u64
+            let review_id = lc_text(rows, 0u64, 2u64) ?? "".clone()
+            let blocker = lc_text(rows, 0u64, 3u64) ?? "".clone()
+            if phase != "build" || resume_req != 0u64 || !review_id.is_empty() || !blocker.is_empty() {
+                return false
+            }
+        }
+    }
+    if bw_table_exists(tx, "blood_multi_reviews")? {
+        let blocked = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM blood_multi_reviews
+                WHERE build_id=${build_id.clone()}
+                  AND phase IN ('verifying','in_review','changes_requested','verify_blocked')
+                LIMIT 1",
+        )?
+        if blocked is .Some(_) { return false }
+    }
+    if bw_table_exists(tx, "blood_multi_merge_operations")? {
+        let blocked = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM blood_multi_merge_operations
+                WHERE build_id=${build_id.clone()}
+                  AND phase IN ('queued','running','done','blocked','stale')
+                LIMIT 1",
+        )?
+        if blocked is .Some(_) { return false }
+    }
+    if bw_table_exists(tx, "lifecycle_merged_projects")? {
+        let blocked = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM lifecycle_merged_projects WHERE build_id=${build_id.clone()} LIMIT 1",
+        )?
+        if blocked is .Some(_) { return false }
+    }
+    if bw_table_exists(tx, "mission_merge_operations")? {
+        let blocked = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM mission_merge_operations
+                WHERE build_id=${build_id.clone()}
+                  AND state IN ('queued','running','recovering','done')
+                LIMIT 1",
+        )?
+        if blocked is .Some(_) { return false }
+    }
+    if bw_table_exists(tx, "mission_merge_steps")?
+        && bw_table_exists(tx, "mission_merge_operations")?
+    {
+        let blocked = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM mission_merge_steps m
+                JOIN mission_merge_operations o USING(operation_id)
+                WHERE o.build_id=${build_id.clone()}
+                  AND m.state IN ('merging','repairing','uncertain')
+                LIMIT 1",
+        )?
+        if blocked is .Some(_) { return false }
+    }
+    if bw_table_exists(tx, "leader_adjustments")? {
+        let blocked = tx.scalar_opt<i64>(
+            sql"SELECT 1 FROM leader_adjustments
+                WHERE build_id=${build_id.clone()}
+                  AND state IN ('holding','approval_required','stale')
+                LIMIT 1",
+        )?
+        if blocked is .Some(_) { return false }
+    }
+    let busy = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM specify_turns
+            WHERE mission_id=${mission_id} AND state IN ('queued','running') LIMIT 1",
+    )?
+    busy is .None
+}
+
+/// Atomically re-verify live Build eligibility and advance `board_cursors`
+/// inside `store_start`'s writer transaction (eliminating the two-tx race).
+priv fn begin_board_wake(
+    tx: sql.Tx,
+    mission_id: str,
+    build_id: str,
+    max_post_seq: Option<u64>,
+    ts_ms: u64,
+) needs { sql.Db, std.sys.Fs } fails { sql.Error, StoreError } {
+    if !bw_build_live_tx(tx, mission_id.clone(), build_id.clone())? {
+        fail StoreError.StaleAttempt
+    }
+    if max_post_seq is .Some(seq) {
+        host_blood.missions.board.ensure_board_schema_tx(tx)?
+        let seq_i64 = seq.to_i64()
+        let _ = tx.exec(
+            sql"INSERT INTO board_cursors(build_id,reader_kind,reader_id,last_seen_seq,last_wake_seq,updated_ms)
+                VALUES(${build_id},'leader',${mission_id},$seq_i64,$seq_i64,${ts_ms.to_i64()})
+                ON CONFLICT(build_id,reader_kind,reader_id) DO UPDATE SET
+                    last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq),
+                    last_wake_seq=MAX(last_wake_seq, excluded.last_wake_seq),
+                    updated_ms=excluded.updated_ms",
+        )?
+    }
+}
+
+/// Reset ONLY `last_wake_seq` (never rewinding `last_seen_seq`) when a
+/// `board_wake` turn fails, is interrupted, or is cancelled so urgent posts
+/// can be re-delivered cleanly on the next eligible tick.
+priv fn settle_board_wake_tx(
+    tx: sql.Tx,
+    turn_id: str,
+    completed: bool,
+    ts_ms: u64,
+) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    if completed { return }
+    if !bw_table_exists(tx, "specify_operations")? || !bw_table_exists(tx, "board_cursors")? {
+        return
+    }
+    let rows = host_blood.db.sql_rows_tx(tx,
+        "SELECT mission_id, payload FROM specify_operations
+         WHERE result_key=?1 AND kind='turn' LIMIT 1",
+        [sql.text(turn_id)],
+    )?
+    if rows.is_empty() { return }
+    let .Some(mission_id) = lc_text(rows, 0u64, 0u64) else { return }
+    let .Some(payload) = lc_text(rows, 0u64, 1u64) else { return }
+    let op_opt: Option<BoardWakeOperation> = try std.json.decode<BoardWakeOperation>(payload)
+    let .Some(op) = op_opt else { return }
+    if op.source != "board_wake" { return }
+    let _ = tx.exec(
+        sql"UPDATE board_cursors
+            SET last_wake_seq=${op.prev_wake_seq.to_i64()},
+                updated_ms=${ts_ms.to_i64()}
+            WHERE build_id=${op.build_id} AND reader_kind='leader' AND reader_id=${mission_id}
+              AND last_wake_seq=${op.max_post_seq.to_i64()}",
+    )?
+}
+
+/// Queue one debounced Leader wake turn in `specify_turns` when urgent board
+/// posts target the Leader and the Mission is idle in `Live` Build authority.
+pub fn queue_board_wake(path: str, ts_ms: u64) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    queue_board_wake_with_debounce(path, ts_ms, BOARD_WAKE_DEBOUNCE_MS)
+}
+
+pub fn queue_board_wake_with_debounce(
+    path: str,
+    ts_ms: u64,
+    debounce_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return false }
+    let candidates = try {
+        provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Vec<BwCandidateRow> {
+                if !bw_table_exists(tx, "board_posts")? { return [] }
+                tx.query_as<BwCandidateRow>(
+                    sql"SELECT b.mission_id AS mission_id, b.build_id AS build_id,
+                               b.revision AS revision, a.selection_json AS selection_json
+                        FROM build_authorizations b
+                        JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+                        JOIN mission_approvals a ON a.mission_id=b.mission_id
+                        JOIN blood_multi_builds mb ON mb.build_id=b.build_id
+                        WHERE b.state='ready' AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+                        ORDER BY b.rowid ASC",
+                )?
+            })?
+        }
+    } catch { _ => return false }
+
+    for candidate in candidates.view_of() {
+        let .Some(selection) = rw_normalize_selection(candidate.selection_json.clone()) else {
+            continue
+        }
+        let prepared: Option<(u64, u64, Vec<u64>, str)> = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> Option<(u64, u64, Vec<u64>, str)> {
+                    if !bw_build_live_tx(tx, candidate.mission_id.clone(), candidate.build_id.clone())? {
+                        return .None
+                    }
+                    let prev_wake = if bw_table_exists(tx, "board_cursors")? {
+                        tx.scalar_opt<i64>(
+                            sql"SELECT last_wake_seq FROM board_cursors
+                                WHERE build_id=${candidate.build_id.clone()}
+                                  AND reader_kind='leader' AND reader_id=${candidate.mission_id.clone()}",
+                        )? ?? 0i64
+                    } else {
+                        0i64
+                    }
+                    let rows = tx.query_as<BwUrgentRow>(
+                        sql"SELECT seq AS seq, author_role AS author_role, slice_id AS slice_id,
+                                   attempt_id AS attempt_id, kind AS kind, mentions_json AS mentions_json,
+                                   paths_json AS paths_json, title AS title, summary AS summary,
+                                   details AS details, created_ms AS created_ms
+                            FROM board_posts
+                            WHERE build_id=${candidate.build_id.clone()}
+                              AND seq>$prev_wake
+                              AND author_role != 'leader'
+                            ORDER BY seq ASC LIMIT 64",
+                    )?
+                    if rows.is_empty() { return .None }
+                    let graph_opt: Option<host_blood.missions.delivery.SliceGraph> =
+                        try host_blood.missions.delivery.load_slice_graph_tx(tx, candidate.build_id.clone())
+                    let .Some(graph) = graph_opt else { return .None }
+
+                    let leader_target = host_blood.missions.board.BoardRecipient.Leader {
+                        mission_id: candidate.mission_id.clone(),
+                    }
+                    let urgent_items: Vec<host_blood.missions.board.BoardNoticeItem> = []
+                    let urgent_seqs: Vec<u64> = []
+                    let first_ms: i64 = 0i64
+                    let has_first = false
+                    for row in rows.view_of() {
+                        let kind = host_blood.missions.board.parse_post_kind(row.kind.clone()) ?? continue
+                        let role = match row.author_role.clone() {
+                            "host" => host_blood.missions.board.AuthorRole.Host,
+                            "leader" => host_blood.missions.board.AuthorRole.Leader,
+                            _ => host_blood.missions.board.AuthorRole.Worker,
+                        }
+                        let mentions = std.json.decode<Vec<str>>(row.mentions_json.clone()) ?? []
+                        let paths = std.json.decode<Vec<str>>(row.paths_json.clone()) ?? []
+                        let route_post = host_blood.missions.board.RoutePost {
+                            seq: row.seq.to_u64(),
+                            author_role: role,
+                            slice_id: row.slice_id.clone(),
+                            attempt_id: row.attempt_id.clone(),
+                            kind,
+                            mentions,
+                            paths: paths.clone(),
+                        }
+                        if !(host_blood.missions.board.classify_post(route_post, leader_target.clone(), graph.clone()) is .UrgentSteer) {
+                            continue
+                        }
+                        if !has_first {
+                            first_ms = row.created_ms
+                            has_first = true
+                        }
+                        let status = host_blood.missions.board.attempt_status_tx(
+                            tx, candidate.build_id.clone(), row.author_role.clone(), row.slice_id.clone(), row.attempt_id.clone(),
+                        )?
+                        let from = match role {
+                            .Host => "host",
+                            .Leader => "leader",
+                            .Worker => "worker:${row.slice_id.clone() ?? "unknown"}",
+                        }
+                        let impact: Option<str> = match row.slice_id.clone() {
+                            .Some(sid) => host_blood.missions.board.format_blast_radius(
+                                host_blood.missions.board.compute_blast_radius(graph.clone(), sid),
+                            ),
+                            .None => .None,
+                        }
+                        urgent_items.push(host_blood.missions.board.BoardNoticeItem {
+                            seq: row.seq.to_u64(),
+                            from,
+                            kind: row.kind.clone(),
+                            authoritative: false,
+                            attempt_status: status,
+                            title: row.title.clone(),
+                            summary: row.summary.clone(),
+                            paths,
+                            has_details: !row.details.is_empty(),
+                            graph_impact: impact,
+                        })
+                        urgent_seqs.push(row.seq.to_u64())
+                    }
+                    if urgent_items.is_empty() { return .None }
+                    let age = if ts_ms.to_i64() > first_ms { (ts_ms.to_i64() - first_ms).to_u64() } else { 0u64 }
+                    if urgent_items.len() < BOARD_WAKE_BURST_COUNT && age < debounce_ms {
+                        return .None
+                    }
+                    // Pack whole JSON items within TEXT_LIMIT (never slicing mid-JSON).
+                    let packed_items: Vec<host_blood.missions.board.BoardNoticeItem> = []
+                    let packed_seqs: Vec<u64> = []
+                    let max_seq: u64 = prev_wake.to_u64()
+                    let prompt = ""
+                    for idx in 0..urgent_items.len() {
+                        let candidate_items = packed_items.clone()
+                        candidate_items.push(urgent_items[idx].clone())
+                        let notice = host_blood.missions.board.format_board_notice("board_wake", candidate_items, [])
+                        let next_prompt = "${BOARD_WAKE_PROMPT_PREFIX}${notice}"
+                        if !packed_items.is_empty() && next_prompt.len() > TEXT_LIMIT {
+                            break
+                        }
+                        if next_prompt.len() <= TEXT_LIMIT {
+                            packed_items.push(urgent_items[idx].clone())
+                            packed_seqs.push(urgent_seqs[idx])
+                            if urgent_seqs[idx] > max_seq { max_seq = urgent_seqs[idx] }
+                            prompt = next_prompt
+                        }
+                    }
+                    if packed_items.is_empty() { return .None }
+                    .Some((prev_wake.to_u64(), max_seq, packed_seqs, prompt))
+                })?
+            }
+        } catch { _ => continue }
+        let .Some((prev_wake, max_seq, seqs, prompt)) = prepared else { continue }
+        let turn_id = std.Uuid.text(std.Uuid.v4() ?? return false)
+        let request_id = std.Uuid.text(std.Uuid.v4() ?? return false)
+        let receipt = std.json.encode(BoardWakeOperation {
+            build_id: candidate.build_id.clone(),
+            post_seqs: seqs,
+            prev_wake_seq: prev_wake,
+            max_post_seq: max_seq,
+            prompt: prompt.clone(),
+            selection: selection.clone(),
+        })
+        let accepted: Option<AcceptOutcome> = try store_start(
+            path.clone(),
+            candidate.mission_id.clone(),
+            request_id,
+            StartStrings {
+                turn_id: turn_id.clone(),
+                text: prompt,
+                selection_json: std.json.encode(selection),
+                requested_json: .Some(receipt),
+                board_build: .Some(candidate.build_id.clone()),
+                board_wake_max_seq: .Some(max_seq),
+            },
+            candidate.revision.to_u64(),
+            ts_ms,
+        )
+        if accepted is .Some(outcome) && !outcome.replayed {
+            return true
+        }
+    }
+    false
+}

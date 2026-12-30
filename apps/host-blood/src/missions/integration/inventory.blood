@@ -1988,6 +1988,10 @@ priv fn retry_accept_legacy(
                         VALUES(${prepared.check.build_id.clone()},$ordinal,${slice.slice_id.clone()},${slice.project_id.clone()},${slice.title.clone()},${slice.requires_json.clone()},${slice.reference_ids_json.clone()},
                             ${slice.state.clone()},$attempt_bind,$base_bind,$error_bind,$diff_paths_bind,$diff_patch_bind,$ts_i64,$updated_ms)",
                 )?
+                let decoded_deps = std.json.decode<Vec<str>>(slice.requires_json.clone()) ?? []
+                host_blood.missions.delivery.sync_slice_dependencies_tx(
+                    tx, prepared.check.build_id.clone(), slice.slice_id.clone(), decoded_deps,
+                )?
             }
             for index in 0..prepared.check.slices.len() {
                 let slice = prepared.check.slices[index].clone()

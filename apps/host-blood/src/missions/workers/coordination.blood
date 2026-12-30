@@ -161,6 +161,8 @@ priv struct CheckResult {
 priv struct CompleteArgs {
     pub report: str,
     pub checks: Option<Vec<std.json.Value>> = .None,
+    @std.Json(omit_empty)
+    pub board_notes: Option<Vec<host_blood.missions.board.BoardNoteInput>> = .None,
 }
 
 priv struct CheckOutcome {
@@ -494,6 +496,18 @@ pub fn worker_message_leader(
                                ${run.attempt_id.clone()},$generation,${args.kind.clone()},${args.text.clone()},
                                ${turn_id.clone()},'queued',$created_ms)",
                 )?
+                host_blood.missions.board.mirror_leader_note_tx(
+                    tx,
+                    run.mission_id.clone(),
+                    run.build_id.clone(),
+                    run.slice_id.clone(),
+                    run.attempt_id.clone(),
+                    run.generation,
+                    seq,
+                    args.kind.clone(),
+                    args.text.clone(),
+                    ts_ms,
+                )?
                 "{\"queued\":true,\"delivered\":false,\"turn_id\":${std.json.encode(turn_id)}}"
             })?
         }
@@ -517,6 +531,11 @@ pub fn worker_complete(
 } fails { CoordinationError } {
     if args_json.len() > 65536u64 { fail .InvalidRequest }
     let args = std.json.decode<CompleteArgs>(args_json.clone()) ?? fail .InvalidRequest
+    if args.board_notes.clone() is .Some(notes) {
+        if host_blood.missions.board.validate_complete_board_notes(notes).is_err() {
+            fail .InvalidRequest
+        }
+    }
     let decision = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.exec_script(WORKER_COORDINATION_SCHEMA)?
@@ -634,12 +653,29 @@ pub fn worker_complete(
                         VALUES(${run.build_id.clone()},${run.slice_id.clone()},${run.attempt_id.clone()},
                                $generation,${args_json.clone()},${sealed.clone()},$result_json,$created_ms)",
                 )?
+                if args.board_notes.clone() is .Some(notes) {
+                    if !notes.is_empty() {
+                        host_blood.missions.board.insert_complete_board_notes_tx(
+                            tx,
+                            run.mission_id.clone(),
+                            run.build_id.clone(),
+                            run.slice_id.clone(),
+                            run.attempt_id.clone(),
+                            run.generation,
+                            notes,
+                            ts_ms,
+                        )?
+                    }
+                }
                 if decision.chat_state.is_some() {
                     let _ = tx.exec(
                         sql"UPDATE blood_graph_chat SET state='sealed'
                             WHERE attempt_id=${run.attempt_id.clone()} AND generation=$generation AND state='sealing'",
                     )?
                 }
+                host_blood.missions.board.drop_attempt_board_steers_tx(
+                    tx, run.build_id.clone(), run.attempt_id.clone(),
+                )?
                 result_json
             })?
         }
@@ -695,7 +731,70 @@ pub layer WorkerCoordinationTools(db_path: str, run: CoordinationRun): host_bloo
                 }
                 coord_ok(value)
             },
+            "board.post" => {
+                match worker_board_post(db_path.clone(), run.clone(), call.args_json, now) {
+                    .Ok(value) => coord_ok(value),
+                    .Err(code) => coord_refused(code),
+                }
+            },
+            "board.read" => {
+                match worker_board_read(db_path.clone(), run.clone(), call.args_json) {
+                    .Ok(value) => coord_ok(value),
+                    .Err(code) => coord_refused(code),
+                }
+            },
             _ => coord_refused("unknown_tool"),
         }
     }
+}
+
+priv fn worker_board_post(
+    db_path: str,
+    run: CoordinationRun,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if args_json.len() > 16384u64 { return .Err("invalid_request".clone()) }
+    let args = std.json.decode<host_blood.missions.board.BoardPostArgs>(args_json) ?? return .Err("invalid_request".clone())
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Result<str, str> {
+                if !coord_live_worker(tx, run.clone())? { return .Err("stale_attempt".clone()) }
+                let author = host_blood.missions.board.BoardAuthor {
+                    mission_id: run.mission_id.clone(),
+                    build_id: run.build_id.clone(),
+                    role: .Worker,
+                    slice_id: .Some(run.slice_id.clone()),
+                    attempt_id: .Some(run.attempt_id.clone()),
+                    generation: run.generation,
+                }
+                match host_blood.missions.board.insert_board_post_tx(tx, author, args, ts_ms, false, false)? {
+                    .Ok(saved) => .Ok(std.json.encode(saved)),
+                    .Err(code) => .Err(code),
+                }
+            })?
+        }
+    } catch { _ => return .Err("store_unavailable".clone()) }
+    result
+}
+
+priv fn worker_board_read(
+    db_path: str,
+    run: CoordinationRun,
+    args_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if args_json.len() > 4096u64 { return .Err("invalid_request".clone()) }
+    let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(args_json) ?? return .Err("invalid_request".clone())
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
+                if !coord_live_worker(tx, run.clone())? { return .Err("stale_attempt".clone()) }
+                match host_blood.missions.board.board_read_tx(tx, run.build_id.clone(), args)? {
+                    .Ok(saved) => .Ok(std.json.encode(saved)),
+                    .Err(code) => .Err(code),
+                }
+            })?
+        }
+    } catch { _ => return .Err("store_unavailable".clone()) }
+    result
 }

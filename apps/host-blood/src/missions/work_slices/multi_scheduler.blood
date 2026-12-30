@@ -592,6 +592,7 @@ priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplie
                         ${deliverable.title.clone()},${std.json.encode(deliverable.r#requires.clone())},
                         ${std.json.encode(deliverable.reference_ids.clone())},'queued',NULL,NULL,NULL,NULL,NULL,0,0)",
                 )?
+                sync_slice_dependencies_tx(tx, candidate_id.clone(), deliverable.id.clone(), deliverable.r#requires.clone())?
                 slice_ordinal += 1u64
             }
             let updated = tx.exec(
@@ -707,57 +708,13 @@ pub fn validate_graph(content: host_blood.missions.specify.RevisionContent, proj
 }
 
 priv fn graph_has_cycle(deliverables: Vec<host_blood.missions.specify.Deliverable>) -> bool {
-    let degree = Map.new<str, u64>()
-    let dependents = Map.new<str, Vec<str>>()
+    let order: Vec<str> = []
+    let forward = Map.new<str, Vec<str>>()
     for deliverable in deliverables.view_of() {
-        degree.insert(deliverable.id.clone(), deliverable.r#requires.len())
-        dependents.insert(deliverable.id.clone(), [])
+        order.push(deliverable.id.clone())
+        forward.insert(deliverable.id.clone(), deliverable.r#requires.clone())
     }
-    for deliverable in deliverables.view_of() {
-        for required in deliverable.r#requires.view_of() {
-            let next = match dependents.lookup(required.clone()) {
-                .Some(value) => value,
-                .None => [],
-            }
-            let grown = next
-            grown.push(deliverable.id.clone())
-            dependents.insert(required.clone(), grown)
-        }
-    }
-    let ready: Vec<str> = []
-    for deliverable in deliverables.view_of() {
-        let current = match degree.lookup(deliverable.id.clone()) {
-            .Some(value) => value,
-            .None => 0,
-        }
-        if current == 0 {
-            ready.push(deliverable.id.clone())
-        }
-    }
-    let visited: u64 = 0
-    let cursor: u64 = 0
-    while cursor < ready.len() {
-        let .Some(id) = ready.get_cloned(cursor) else { break }
-        cursor += 1
-        visited += 1
-        let next = match dependents.lookup(id.clone()) {
-            .Some(value) => value,
-            .None => [],
-        }
-        for dependent in next.view_of() {
-            let current = match degree.lookup(dependent.clone()) {
-                .Some(value) => value,
-                .None => 0,
-            }
-            if current > 0 {
-                degree.insert(dependent.clone(), current - 1)
-                if current == 1 {
-                    ready.push(dependent.clone())
-                }
-            }
-        }
-    }
-    visited != deliverables.len()
+    find_cycle_from_edges(order, forward).is_some()
 }
 
 // --- Reads ------------------------------------------------------------------
@@ -857,17 +814,6 @@ priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys
 
 // --- Claims -----------------------------------------------------------------
 
-priv fn held_slice(tx: sql.Tx, build_id: str, slice_id: str) -> bool needs { std.sys.Fs, sql.Db } fails { sql.Error } {
-    if !table_exists(tx, "leader_adjustment_fences")? { return false }
-    let found = tx.scalar_opt<i64>(
-        sql"SELECT 1 FROM leader_adjustment_fences f
-         JOIN leader_adjustments j USING(turn_id)
-         WHERE j.build_id=${build_id.clone()} AND j.state IN ('holding','stale')
-           AND f.slice_id=${slice_id.clone()} LIMIT 1",
-    )?
-    found is .Some(_)
-}
-
 priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
     if attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT {
         fail Error.InvalidRequest
@@ -929,32 +875,27 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
                  WHERE s.state='queued'
                  ORDER BY CASE WHEN s.attempt_id IS NULL THEN 1 ELSE 0 END, b.sequence, s.ordinal",
             )?
+            let global_busy = load_global_busy_projects_tx(tx)?
+            let running_count = if running < 0i64 { 0u64 } else { running.to_u64() }
+            let graphs = Map.new<str, SliceGraph>()
             let chosen: Option<SliceRecord> = .None
             for row in rows.view_of() {
                 let record = slice_record(row.clone())?
-                if held_slice(tx, record.build_id.clone(), record.slice_id.clone())? {
-                    continue
+                let graph = match graphs.lookup(record.build_id.clone()) {
+                    .Some(saved) => saved,
+                    .None => {
+                        let loaded = load_slice_graph_tx(tx, record.build_id.clone())?
+                        graphs.insert(record.build_id.clone(), loaded.clone())
+                        loaded
+                    },
                 }
-                let deliverable = deliverable_from(record.clone())
-                let integrated_rows = tx.query_as<MsSliceIdRow>(
-                    sql"SELECT slice_id AS slice_id FROM blood_multi_integrations WHERE build_id=${record.build_id.clone()}",
-                )?
-                let integrated: Vec<str> = []
-                for value in integrated_rows.view_of() {
-                    integrated.push(value.slice_id.clone())
+                match slice_gate(graph, record.slice_id.clone(), global_busy.clone(), running_count, CAPACITY) {
+                    .Ready => {
+                        chosen = .Some(record)
+                        break
+                    },
+                    .Waiting { .. } | .Broken { .. } => continue,
                 }
-                if !prerequisites_integrated(deliverable, integrated) {
-                    continue
-                }
-                let busy = tx.scalar<i64>(
-                    sql"SELECT count(*) AS busy FROM blood_multi_slices
-                     WHERE project_id=${record.project_id.clone()} AND state IN ('running','awaiting_integration')",
-                )?
-                if busy > 0i64 {
-                    continue
-                }
-                chosen = .Some(record)
-                break
             }
             let .Some(record) = chosen else { return .None }
             match record.attempt_id.clone() {
@@ -1431,6 +1372,9 @@ priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: Integr
                             build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms)
                          VALUES(${build_id.clone()},${slice_id.clone()},${attempt_id.clone()},${project_id.clone()},
                             ${receipt.previous_tip.clone()},${receipt.commit.clone()},${ts_ms.to_i64()})",
+                    )?
+                    host_blood.missions.board.backfill_integration_commit_tx(
+                        tx, build_id.clone(), attempt_id.clone(), receipt.commit.clone(),
                     )?
                     let updated = tx.exec(
                         sql"UPDATE blood_multi_slices

@@ -28,6 +28,8 @@ priv struct SpecifyWireTurn {
     pub status: host_blood.missions.specify.TurnStatus,
     /// Null while queued, running, or completed, exactly as the reference encodes it.
     pub error_code: Option<str>,
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None,
 }
 
 /// `GET /v1/missions/{id}/conversation`: the durable transcript plus the activity cursor.
@@ -156,6 +158,7 @@ priv fn specify_wire_turn(turn: host_blood.missions.specify.Turn) -> SpecifyWire
         activity: turn.activity.clone(),
         status: turn.status,
         error_code: turn.error_code.clone(),
+        source: turn.source.clone(),
     }
 }
 

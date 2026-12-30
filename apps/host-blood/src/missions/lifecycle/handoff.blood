@@ -1195,6 +1195,9 @@ priv fn handoff_admit(
                             state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
                          VALUES(${build_id.clone()},${slice_ordinal.to_i64()},${deliverable.id.clone()},${deliverable.project_id.clone()},${deliverable.title.clone()},${std.json.encode(deliverable.r#requires.clone())},${std.json.encode(deliverable.reference_ids.clone())},${state.clone()},${attempt_bind.clone()},${base_bind.clone()},${error_bind.clone()},${diff_paths_bind.clone()},${diff_patch_bind.clone()},${ts_ms.to_i64()},${ts_ms.to_i64()})",
                     )?
+                    host_blood.missions.delivery.sync_slice_dependencies_tx(
+                        tx, build_id.clone(), deliverable.id.clone(), deliverable.r#requires.clone(),
+                    )?
                     if attempt_state != "" {
                         let .Some(attempt) = attempt_id.clone() else {
                             fail host_blood.missions.delivery.Error.StoreUnavailable

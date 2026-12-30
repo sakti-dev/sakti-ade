@@ -11,7 +11,7 @@ priv const LEADER_TURN_BUILD_SCHEMA: str =
 /// Build mutation or takeover authority.
 pub fn completed_leader_tool_names() -> Vec<str> {
     ["read", "ls", "find", "grep", "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
-     "worker.list", "worker.status", "worker.read"]
+     "worker.list", "worker.status", "worker.read", "board.read"]
 }
 
 /// The Host-resolved live Leader identity for one current Specify turn.
@@ -587,6 +587,8 @@ priv fn leader_turn_capabilities_tx(
         tools.push("orchestration.status")
         tools.push("worker.message")
         tools.push("work_slice.manage")
+        tools.push("board.post")
+        tools.push("board.read")
         if source == "graph" {
             tools.push("orchestration.launch")
         }

@@ -1372,14 +1372,19 @@ pub fn codex_adapter_reply_tool(
     let idx = found_idx.to_u64()
     let pending = st.pending_tools.remove(idx) catch { std.NotFound { .. } => fail .Failed }
     let payload = match reply {
-        .Ok { request_id: _, result_json, is_error, .. } => {
+        .Ok { request_id: _, result_json, is_error, board_notice, .. } => {
             if pending.is_list {
                 let trimmed = result_json.trim()
                 let body = if trimmed.is_empty() { "{}" } else { trimmed }
                 "{\"jsonrpc\":\"2.0\",\"id\":${pending.jsonrpc_id.clone()},\"result\":${body}}"
             } else {
                 let is_err = if is_error { "true" } else { "false" }
-                "{\"jsonrpc\":\"2.0\",\"id\":${pending.jsonrpc_id.clone()},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json.clone())}}],\"isError\":${is_err}}}"
+                match board_notice.clone() {
+                    .Some(notice) if !notice.is_empty() =>
+                        "{\"jsonrpc\":\"2.0\",\"id\":${pending.jsonrpc_id.clone()},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json.clone())}},{\"type\":\"text\",\"text\":${std.json.encode(notice)}}],\"isError\":${is_err}}}",
+                    _ =>
+                        "{\"jsonrpc\":\"2.0\",\"id\":${pending.jsonrpc_id.clone()},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json.clone())}}],\"isError\":${is_err}}}",
+                }
             }
         },
         .ProtocolError { request_id: _, code, message, .. } => {

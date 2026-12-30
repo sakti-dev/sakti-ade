@@ -359,6 +359,11 @@ priv fn lc_validate_parallel(
         }
         let _ = deps.insert(id, unique)
     }
+    let step_order: Vec<str> = []
+    for step in steps.view_of() { step_order.push(lc_step_id(step.clone())) }
+    if host_blood.missions.delivery.find_cycle_from_edges(step_order, deps.clone()).is_some() {
+        return false
+    }
     let ancestors: Map<str, Vec<str>> = Map.new()
     let progress = true
     while progress && ancestors.len() < steps.len() {
@@ -1126,22 +1131,8 @@ priv fn lc_validate_rework_graph(
     let all_ids: Vec<str> = []
     for id in existing_ids.view_of() { all_ids.push(id.clone()) }
     for id in extra_ids.view_of() { all_ids.push(id.clone()) }
-    let remaining: Vec<str> = []
-    for id in all_ids.view_of() { remaining.push(id.clone()) }
-    loop {
-        if remaining.is_empty() { break }
-        let chosen: Option<u64> = .None
-        for index in 0..remaining.len() {
-            let id = remaining[index].clone()
-            let .Some(required) = deps.lookup(id.clone()) else { chosen = .Some(index); break }
-            let ready = true
-            for dep in required.view_of() {
-                if remaining.contains(dep.clone()) { ready = false; break }
-            }
-            if ready { chosen = .Some(index); break }
-        }
-        let .Some(index) = chosen else { return .Err("invalid_rework".clone()) }
-        let _ = remaining.remove(index) ?? return .Err("invalid_rework")
+    if host_blood.missions.delivery.find_cycle_from_edges(all_ids, deps).is_some() {
+        return .Err("invalid_rework".clone())
     }
     .Ok(review_id)
             })?

@@ -106,6 +106,7 @@ pub struct RunReport {
     pub result_json: str,
     pub console_output: Option<str> = .None,
     pub error_line: Option<u64> = .None,
+    pub board_notice: Option<str> = .None,
 }
 
 /// The Host's own status for a runtime failure, so a deadline and a cancellation stay distinct
@@ -143,6 +144,7 @@ pub fn run_one(script: Script) -> RunReport needs { Runtime, Cancellation, std.s
             result_json: o.result_json,
             console_output: o.console_output,
             error_line: o.error_line,
+            board_notice: o.board_notice,
         },
         .Err(e) => RunReport { status: RuntimeError.status(e), result_json: "" },
     }

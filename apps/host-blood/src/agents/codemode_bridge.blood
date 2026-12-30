@@ -403,7 +403,12 @@ pub fn discovery_frame(call_id: str, tools: Vec<str>) -> str {
 /// returns, so a provider that reads either transport sees one result body.
 pub fn result_frame(call_id: str, reply: host_blood.toolkits.codemode.ToolReply) -> str {
     let is_error: str = if reply.ok { "false" } else { "true" }
-    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.result_json)}}],\"isError\":${is_error}}}"
+    match reply.board_notice.clone() {
+        .Some(notice) if !notice.is_empty() =>
+            "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.result_json)}},{\"type\":\"text\",\"text\":${std.json.encode(notice)}}],\"isError\":${is_error}}}",
+        _ =>
+            "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.result_json)}}],\"isError\":${is_error}}}",
+    }
 }
 
 priv fn code_size_ok(code: str) -> bool {
@@ -605,11 +610,22 @@ priv fn tool_result_reply(request_id: str, val: std.json.Value, raw_frame: str) 
         },
         .None => "{}",
     }
+    let board_notice: Option<str> = match res_val.get_view("content") {
+        .Some(content) => match content.at_view(1u64) {
+            .Some(item) => match item.get_view("text") {
+                .Some(t_val) => t_val.as_str(),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
     .Some(ProviderToolReply.Ok {
         request_id: request_id.clone(),
         result_json: text_out,
         is_error: is_err,
         raw_frame: .Some(raw_frame.clone()),
+        board_notice,
     })
 }
 
@@ -697,8 +713,8 @@ pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
         }
         let report: host_blood.toolkits.codemode.RunReport = host_blood.toolkits.codemode.run_one(script)
         match report.status {
-            .Completed => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: report.result_json },
-            .Failed => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: report.result_json },
+            .Completed => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: report.result_json, board_notice: report.board_notice },
+            .Failed => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: report.result_json, board_notice: report.board_notice },
             .TimedOut => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"timed_out\"}" },
             .Cancelled => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"cancelled\"}" },
             .InvalidReply => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_reply\"}" },

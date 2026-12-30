@@ -512,26 +512,7 @@ priv fn ladj_graph_has_cycle(
             if !ids.contains(dep.clone()) { return true }
         }
     }
-    let remaining: Vec<str> = []
-    for id in ids.view_of() { remaining.push(id.clone()) }
-    loop {
-        if remaining.is_empty() { return false }
-        let ready_index: Option<u64> = .None
-        for index in 0..remaining.len() {
-            let id = remaining[index].clone()
-            let .Some(required) = deps.lookup(id.clone()) else { continue }
-            let ready = true
-            for dep in required.view_of() {
-                if remaining.contains(dep.clone()) { ready = false; break }
-            }
-            if ready {
-                ready_index = .Some(index)
-                break
-            }
-        }
-        let .Some(index) = ready_index else { return true }
-        let _ = remaining.remove(index) ?? return true
-    }
+    find_cycle_from_edges(ids, deps).is_some()
 }
 
 priv fn ladj_validate_graph(
@@ -871,6 +852,7 @@ priv fn ladj_publish(
                 ${slice.title.clone()},${std.json.encode(slice.depends_on.clone())},'[]','queued',NULL,NULL,NULL,NULL,NULL,
                 ${ts_ms.to_i64()},${ts_ms.to_i64()})",
         ) catch { _ => fail .StoreUnavailable }
+        sync_slice_dependencies_tx(tx, g.build.clone(), slice.id.clone(), slice.depends_on.clone()) catch { _ => fail .StoreUnavailable }
         ordinal += 1u64
     }
     let effective: Vec<host_blood.missions.specify.Deliverable> = []

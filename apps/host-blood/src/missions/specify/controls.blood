@@ -75,6 +75,7 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
         discard_pending(tx, request.turn_id.clone())?
         settle_leader_launch(tx, request.turn_id, false, false)?
         settle_leader_rework(tx, request.turn_id, false, false, .Some("user_cancelled"), ts_ms)?
+        settle_board_wake_tx(tx, request.turn_id, false, ts_ms)?
         let updated = host_blood.db.sql_exec_tx(tx, 
             update,
             [sql.text(mission_id.clone()), sql.text(request.turn_id.clone())],

@@ -15,7 +15,7 @@ pub fn coordination_run_for_claim(
 }
 
 pub fn worker_coordination_tool_names() -> Vec<str> {
-    ["worker.update_todos", "worker.message_leader", "worker.complete"]
+    ["worker.update_todos", "worker.message_leader", "worker.complete", "board.post", "board.read"]
 }
 
 pub fn worker_coordination_scope_matches(
@@ -297,6 +297,23 @@ pub layer WorkerCoordinationRuntime(
             }
         }
         let outcome: host_blood.toolkits.codemode.Outcome = host_blood.toolkits.codemode.Runtime.execute(script)?
-        outcome
+        let notice = host_blood.missions.board.take_board_notice(
+            db_path.clone(),
+            run.build_id.clone(),
+            host_blood.missions.board.BoardRecipient.Worker {
+                slice_id: run.slice_id.clone(),
+                attempt_id: run.attempt_id.clone(),
+                project_id: run.project_id.clone(),
+                paths: [],
+            },
+            host_blood.util.now_ms(),
+        )
+        host_blood.toolkits.codemode.Outcome {
+            ok: outcome.ok,
+            result_json: outcome.result_json,
+            console_output: outcome.console_output,
+            error_line: outcome.error_line,
+            board_notice: notice,
+        }
     }
 }

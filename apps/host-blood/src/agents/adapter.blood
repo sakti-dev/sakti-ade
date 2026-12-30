@@ -57,6 +57,7 @@ pub enum ProviderToolReply {
         result_json: str,
         is_error: bool,
         raw_frame: Option<str> = .None,
+        board_notice: Option<str> = .None,
     },
     ProtocolError {
         request_id: str,

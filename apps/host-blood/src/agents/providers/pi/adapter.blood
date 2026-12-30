@@ -1128,14 +1128,19 @@ pub fn pi_adapter_reply_tool(
     let payload = ""
     let count_served = false
     match reply {
-        .Ok { request_id, result_json, is_error, .. } => {
+        .Ok { request_id, result_json, is_error, board_notice, .. } => {
             if request_id != pending.request_id { fail .Failed }
             if pending.is_list {
                 payload = "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"result\":${result_json}}"
             } else {
                 let is_err = if is_error { "true" } else { "false" }
                 let text_json = std.json.encode(result_json)
-                payload = "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"result\":{\"isError\":${is_err},\"content\":[{\"type\":\"text\",\"text\":${text_json}}]}}"
+                payload = match board_notice.clone() {
+                    .Some(notice) if !notice.is_empty() =>
+                        "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"result\":{\"isError\":${is_err},\"content\":[{\"type\":\"text\",\"text\":${text_json}},{\"type\":\"text\",\"text\":${std.json.encode(notice)}}]}}",
+                    _ =>
+                        "{\"jsonrpc\":\"2.0\",\"id\":${pending.request_id},\"result\":{\"isError\":${is_err},\"content\":[{\"type\":\"text\",\"text\":${text_json}}]}}",
+                }
                 count_served = true
             }
         },

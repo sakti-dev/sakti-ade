@@ -503,23 +503,11 @@ priv fn rw_validate_graph_tx(
             }
         }
     }
-    let remaining: Vec<str> = []
-    for id in existing_ids.view_of() { remaining.push(id.clone()) }
-    for id in extra_ids.view_of() { remaining.push(id.clone()) }
-    loop {
-        if remaining.is_empty() { break }
-        let chosen: Option<u64> = .None
-        for index in 0..remaining.len() {
-            let id = remaining[index].clone()
-            let .Some(required) = deps.lookup(id.clone()) else { chosen = .Some(index); break }
-            let ready = true
-            for dep in required.view_of() {
-                if remaining.contains(dep.clone()) { ready = false; break }
-            }
-            if ready { chosen = .Some(index); break }
-        }
-        let .Some(index) = chosen else { return .Err("verify_invalid_graph".clone()) }
-        let _ = remaining.remove(index) ?? return .Err("verify_invalid_graph")
+    let all_ids: Vec<str> = []
+    for id in existing_ids.view_of() { all_ids.push(id.clone()) }
+    for id in extra_ids.view_of() { all_ids.push(id.clone()) }
+    if host_blood.missions.delivery.find_cycle_from_edges(all_ids, deps).is_some() {
+        return .Err("verify_invalid_graph".clone())
     }
     .Ok(())
 }
@@ -563,6 +551,9 @@ priv fn rw_append_multi_slices(
                 sql.int(ts_ms.to_i64()),
                 sql.int(ts_ms.to_i64()),
             ],
+        )?
+        host_blood.missions.delivery.sync_slice_dependencies_tx(
+            tx, build_id.clone(), slice.id.clone(), slice.depends_on.clone(),
         )?
         ordinal += 1u64
     }

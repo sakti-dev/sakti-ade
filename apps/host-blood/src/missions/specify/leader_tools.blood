@@ -1224,6 +1224,17 @@ priv fn lt_manage_prepare(
                         if !valid { break }
                     }
                 }
+                if valid {
+                    let prop_order: Vec<str> = []
+                    let prop_deps = Map.new<str, Vec<str>>()
+                    for replacement in proposed.view_of() {
+                        prop_order.push(replacement.id.clone())
+                        prop_deps.insert(replacement.id.clone(), replacement.r#requires.clone())
+                    }
+                    if host_blood.missions.delivery.find_cycle_from_edges(prop_order, prop_deps).is_some() {
+                        valid = false
+                    }
+                }
                 if !valid {
                     return ManageStage.Done {
                         receipt: "{\"error\":\"invalid\",\"reason\":\"invalid_replacement_graph\"}",
@@ -1352,6 +1363,9 @@ priv fn lt_manage_prepare(
                                 sql.text(slice.id.clone()),
                             ],
                         )?
+                        host_blood.missions.delivery.sync_slice_dependencies_tx(
+                            tx, build_id.clone(), slice.id.clone(), slice.r#requires.clone(),
+                        )?
                     }
                 }
                 let max_rows = host_blood.db.sql_rows_tx(tx, 
@@ -1377,6 +1391,9 @@ priv fn lt_manage_prepare(
                             sql.int(ts_ms.to_i64()),
                             sql.int(ts_ms.to_i64()),
                         ],
+                    )?
+                    host_blood.missions.delivery.sync_slice_dependencies_tx(
+                        tx, build_id.clone(), replacement.id.clone(), replacement.r#requires.clone(),
                     )?
                     ordinal += 1u64
                 }
@@ -1913,7 +1930,7 @@ pub layer LeaderCoordinationTools(
         }
         let now = host_blood.util.now_ms()
         let live_tools: Vec<str> = [
-            "orchestration.status", "worker.message", "work_slice.manage",
+            "orchestration.status", "worker.message", "work_slice.manage", "board.post",
         ]
         if live_tools.contains(call.name.clone()) {
             let grant = current_leader_grant(
@@ -2085,7 +2102,75 @@ pub layer LeaderCoordinationTools(
                 )
                 lt_ok(value)
             },
+            "board.post" => {
+                match leader_board_post(
+                    db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
+                ) {
+                    .Ok(value) => lt_ok(value),
+                    .Err(code) => lt_refused(code),
+                }
+            },
+            "board.read" => {
+                match leader_board_read(
+                    db_path.clone(), build_id.clone(), call.args_json,
+                ) {
+                    .Ok(value) => lt_ok(value),
+                    .Err(code) => lt_refused(code),
+                }
+            },
             _ => lt_refused("unknown_tool"),
         }
     }
+}
+
+priv fn leader_board_post(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if build_id.is_empty() { return .Err("leader_authority_denied".clone()) }
+    if args_json.len() > 16384u64 { return .Err("invalid_request".clone()) }
+    let args = std.json.decode<host_blood.missions.board.BoardPostArgs>(args_json) ?? return .Err("invalid_request".clone())
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> Result<str, str> {
+                let author = host_blood.missions.board.BoardAuthor {
+                    mission_id: mission_id.clone(),
+                    build_id: build_id.clone(),
+                    role: .Leader,
+                    slice_id: .None,
+                    attempt_id: .None,
+                    generation: 0u64,
+                }
+                match host_blood.missions.board.insert_board_post_tx(tx, author, args, ts_ms, false, false)? {
+                    .Ok(saved) => .Ok(std.json.encode(saved)),
+                    .Err(code) => .Err(code),
+                }
+            })?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
+    result
+}
+
+priv fn leader_board_read(
+    db_path: str,
+    build_id: str,
+    args_json: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if build_id.is_empty() { return .Ok("{\"head_seq\":0,\"posts\":[]}".clone()) }
+    if args_json.len() > 4096u64 { return .Err("invalid_request".clone()) }
+    let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(args_json) ?? return .Err("invalid_request".clone())
+    let result = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
+                match host_blood.missions.board.board_read_tx(tx, build_id.clone(), args)? {
+                    .Ok(saved) => .Ok(std.json.encode(saved)),
+                    .Err(code) => .Err(code),
+                }
+            })?
+        }
+    } catch { _ => return .Err("leader_state_unavailable".clone()) }
+    result
 }

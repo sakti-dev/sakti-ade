@@ -22,6 +22,8 @@ priv struct ContextTranscriptLeaderTurn {
     pub assistant: str,
     pub state: str,
     pub error: Option<str>,
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -473,12 +475,24 @@ priv fn ctx_transcript(
         ) catch { _ => fail .Unavailable }
         if !rows.is_empty() {
             let row = rows[0].clone()
+            let source: Option<str> = if ctx_table("specify_operations") {
+                let op_src = sql.scalar_opt<str>(
+                    "SELECT json_extract(o.payload,'$.source')
+                     FROM specify_operations o
+                     WHERE o.result_key=?1 AND o.kind='turn' LIMIT 1",
+                    [sql.text(operation.clone())],
+                ) catch { _ => .None }
+                op_src
+            } else {
+                .None
+            }
             let value = ContextTranscriptLeaderTurn {
                 role: "leader".clone(),
                 user: row.prompt.clone(),
                 assistant: row.reply.clone(),
                 state: row.state.clone(),
                 error: row.error.clone(),
+                source,
             }
             return ctx_value_of(value)
         }

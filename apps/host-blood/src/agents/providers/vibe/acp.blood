@@ -709,7 +709,7 @@ priv fn line_text(bytes: [u8]) -> Option<str> {
 /// verbatim under `result`, and Code Mode results use the shared content wrapper.
 priv fn tool_reply_frame(reply: host_blood.agents.ProviderToolReply) -> str {
     match reply {
-        .Ok { request_id, result_json, is_error, raw_frame } => {
+        .Ok { request_id, result_json, is_error, raw_frame, board_notice } => {
             match raw_frame.clone() {
                 .Some(frame) => {
                     if is_response_frame(frame.clone()) { return frame }
@@ -721,7 +721,12 @@ priv fn tool_reply_frame(reply: host_blood.agents.ProviderToolReply) -> str {
                 return "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result_json}}"
             }
             let error_text: str = if is_error { "true" } else { "false" }
-            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json)}}],\"isError\":${error_text}}}"
+            match board_notice.clone() {
+                .Some(notice) if !notice.is_empty() =>
+                    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json)}},{\"type\":\"text\",\"text\":${std.json.encode(notice)}}],\"isError\":${error_text}}}",
+                _ =>
+                    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_json)}}],\"isError\":${error_text}}}",
+            }
         },
         .ProtocolError { request_id, code, message, raw_frame } => {
             match raw_frame.clone() {

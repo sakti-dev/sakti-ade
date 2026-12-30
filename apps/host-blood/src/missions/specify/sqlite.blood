@@ -185,6 +185,8 @@ priv struct StartStrings {
     pub requested_json: Option<str> = .None,
     pub graph_build: Option<str> = .None,
     pub rework_build: Option<str> = .None,
+    pub board_build: Option<str> = .None,
+    pub board_wake_max_seq: Option<u64> = .None,
 }
 
 priv struct AppendDelta {
@@ -243,6 +245,12 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
             }
             begin_leader_rework(tx, mission_id, build, turn_id)?
         }
+        if strings.board_build is .Some(build) {
+            if gate.build != .Some(build.clone()) {
+                fail StoreError.StaleRevision
+            }
+            begin_board_wake(tx, mission_id, build, strings.board_wake_max_seq, ts_ms)?
+        }
         let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
              VALUES(?,?,?,?,?,?,'queued')",
@@ -275,7 +283,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
         let adjustments = host_blood.db.sql_rows_tx(tx,
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='leader_adjustment_messages'", [],
         )?
-        if !adjustments.is_empty() {
+        if !adjustments.is_empty() && strings.board_build.is_none() {
             let _ = host_blood.db.sql_exec_tx(tx, 
                 "INSERT INTO leader_adjustment_messages
                  SELECT ?1,b.mission_id,a.conversation_id,?2,b.build_id,b.revision,
@@ -534,6 +542,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
         }
         settle_leader_launch(tx, turn_id, wanted == .Completed, wanted == .Interrupted)?
         settle_leader_rework(tx, turn_id, wanted == .Completed, wanted == .Interrupted, error.clone(), ts_ms)?
+        settle_board_wake_tx(tx, turn_id, wanted == .Completed, ts_ms)?
         let conversation_id = mission_conversation(tx, mission_id.clone())?
         append_activity(
             tx,
@@ -584,6 +593,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.
                 discard_pending(tx, turn_id.clone())?
                 settle_leader_launch(tx, turn_id, false, true)?
                 settle_leader_rework(tx, turn_id, false, true, .Some("host_interrupted"), ts_ms)?
+                settle_board_wake_tx(tx, turn_id, false, ts_ms)?
                 leader_attempt_sync_terminal(
                     tx,
                     mission_id.clone(),
@@ -632,9 +642,23 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
              FROM specify_turns WHERE mission_id=? ORDER BY seq",
             [sql.text(mission_id.clone())],
         )?
+        let op_sources = Map.new<str, str>()
+        if lc_table_exists(tx, "specify_operations") {
+            let op_rows = host_blood.db.sql_rows_tx(tx,
+                "SELECT result_key, json_extract(payload,'$.source')
+                 FROM specify_operations WHERE mission_id=? AND kind='turn'",
+                [sql.text(mission_id.clone())],
+            )?
+            for op_i in 0..op_rows.len() {
+                let .Some(key) = optional_text_cell(op_rows, op_i, 0) else { continue }
+                let .Some(src) = optional_text_cell(op_rows, op_i, 1) else { continue }
+                if !src.is_empty() { op_sources.insert(key, src) }
+            }
+        }
         let turns: Vec<TurnRecord> = []
         for ordinal in 0..rows.len() {
             let turn = turn_row(rows, ordinal)?
+            turn.source = op_sources.lookup(turn.turn_id.clone())
             if turn.state is .Running {
                 let approval = specify_pending_approval_tx(
                     tx, conversation_id, turn.turn_id,

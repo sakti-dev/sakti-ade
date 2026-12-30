@@ -623,6 +623,25 @@ priv layer CompletedLeaderTools(
                 }
                 ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
             },
+            "board.read" => {
+                if call.args_json.len() > 4096u64 { return refused("invalid_request") }
+                let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(call.args_json) ?? return refused("invalid_request")
+                let result = try {
+                    provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+                        sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
+                            match host_blood.missions.board.board_read_tx(tx, grant.build_id.clone(), args)? {
+                                .Ok(saved) => .Ok(std.json.encode(saved)),
+                                .Err(code) => .Err(code),
+                            }
+                        })?
+                    }
+                }
+                match result {
+                    .Ok(.Ok(value)) => ok(value),
+                    .Ok(.Err(code)) => refused(code),
+                    .Err(_) => refused("leader_state_unavailable"),
+                }
+            },
             "workspace.search_text" => {
                 let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
                 let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
@@ -983,6 +1002,9 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs {
         if next.is_none() && queue_leader_rework(config.db, host_blood.util.now_ms()) {
             next = next_job(config.db) ?? return -1
         }
+        if next.is_none() && queue_board_wake(config.db, host_blood.util.now_ms()) {
+            next = next_job(config.db) ?? return -1
+        }
         let .Some(job) = next else { return 0 }
         let turn = match try Store.claim(job.mission_id, job.turn_id) {
             .Ok(value) => value,
@@ -1121,6 +1143,7 @@ priv fn run_leader_job(
         },
     }
     let live = active || grant is .Some(_)
+    let board_build: Option<str> = if live && !build_id.is_empty() { .Some(build_id.clone()) } else { .None }
     let build_projects = saved_members(config.db.clone(), job.mission_id.clone()) ?? []
     provide {
         host_blood.agents.providers.ManagedProviders(config.program, ["acp"], config.cwd.clone(), config.data_dir.clone(), config.cwd),
@@ -1136,7 +1159,10 @@ priv fn run_leader_job(
         host_blood.agents.providers.ManagedCatalog(config.program.clone(), config.cwd.clone(), config.cwd.clone()),
         host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
             config.program.clone(), config.cwd.clone(), config.helper.clone()),
-        SpecifyCancellation, host_blood.LeaderWriteRuntime(config.helper, config.db), host_blood.agents.Granted
+        SpecifyCancellation,
+        host_blood.LeaderWriteRuntime(config.helper, config.db.clone()),
+        host_blood.LeaderBoardRuntime(config.db.clone(), job.mission_id.clone(), board_build),
+        host_blood.agents.Granted
     } {
         let required: str = ""
         let terminal = run_agent(config.db, job, turn, std.Uuid.text(id), context, required, tools)

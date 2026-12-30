@@ -443,6 +443,7 @@ pub fn adjust_slices(
                         ${slice.title.clone()},${std.json.encode(slice.r#requires.clone())},${std.json.encode(slice.reference_ids.clone())},
                         'queued',NULL,NULL,NULL,NULL,NULL,${ts_ms.to_i64()},${ts_ms.to_i64()})",
                 )?
+                sync_slice_dependencies_tx(tx, request.build_id.clone(), slice.id.clone(), slice.r#requires.clone())?
                 added_ids.push(slice.id.clone())
                 mut_ordinal += 1u64
             }

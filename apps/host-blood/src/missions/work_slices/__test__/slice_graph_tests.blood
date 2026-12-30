@@ -1,0 +1,172 @@
+namespace host_blood.missions.delivery
+
+priv fn sg_test_node(id: str, project_id: str, state: SliceState, integrated: bool) -> SliceNode {
+    SliceNode { id: id.clone(), project_id: project_id.clone(), state, retired: false, integrated, held: false }
+}
+
+test "SliceGraph detects readable cycle path" {
+    let nodes: Vec<SliceNode> = [
+        sg_test_node("api", "p1", .Queued, false),
+        sg_test_node("web", "p2", .Queued, false),
+        sg_test_node("e2e", "p3", .Queued, false),
+    ]
+    let edges: Vec<SliceEdge> = [
+        SliceEdge { slice_id: "api", depends_on_id: "web" },
+        SliceEdge { slice_id: "web", depends_on_id: "e2e" },
+        SliceEdge { slice_id: "e2e", depends_on_id: "api" },
+    ]
+    match validate_graph_edges(nodes, edges, 64u64, 32u64, false) {
+        .Err(.Cycle { path }) => {
+            assert format_cycle(path) == "api -> web -> e2e -> api"
+        },
+        _ => assert false,
+    }
+}
+
+test "SliceGraph validates structural limits and duplicates" {
+    let nodes: Vec<SliceNode> = [
+        sg_test_node("a", "p1", .Queued, false),
+        sg_test_node("b", "p1", .Queued, false),
+    ]
+    assert validate_graph_edges(
+        nodes.clone(), [SliceEdge { slice_id: "a", depends_on_id: "a" }], 64u64, 32u64, false,
+    ) is .Err(.SelfDependency { .. })
+    assert validate_graph_edges(
+        nodes.clone(), [SliceEdge { slice_id: "a", depends_on_id: "missing" }], 64u64, 32u64, false,
+    ) is .Err(.UnknownDependency { .. })
+    assert validate_graph_edges(
+        nodes.clone(),
+        [
+            SliceEdge { slice_id: "b", depends_on_id: "a" },
+            SliceEdge { slice_id: "b", depends_on_id: "a" },
+        ],
+        64u64, 32u64, false,
+    ) is .Err(.DuplicateDependency { .. })
+    assert validate_graph_edges(nodes, [], 1u64, 32u64, false) is .Err(.TooManySlices { .. })
+}
+
+test "SliceGraph gate respects precedence and global busy projects" {
+    let api = SliceNode { id: "api", project_id: "p1", state: .Integrated, retired: false, integrated: true, held: false }
+    let fail_dep = SliceNode { id: "bad", project_id: "p2", state: .Failed, retired: false, integrated: false, held: false }
+    let ret_dep = SliceNode { id: "old", project_id: "p2", state: .Retired, retired: true, integrated: false, held: false }
+    let wait_dep = SliceNode { id: "mid", project_id: "p2", state: .Running, retired: false, integrated: false, held: false }
+    let target = SliceNode { id: "web", project_id: "p1", state: .Queued, retired: false, integrated: false, held: false }
+    let held_target = SliceNode { id: "hold", project_id: "p3", state: .Queued, retired: false, integrated: false, held: true }
+
+    let .Ok(graph) = build_slice_graph(
+        [api, fail_dep, ret_dep, wait_dep, target, held_target],
+        [
+            SliceEdge { slice_id: "web", depends_on_id: "api" },
+            SliceEdge { slice_id: "web", depends_on_id: "mid" },
+            SliceEdge { slice_id: "web", depends_on_id: "bad" },
+            SliceEdge { slice_id: "web", depends_on_id: "old" },
+        ],
+    ) else { assert false; return }
+    let busy = Map.new<str, str>()
+    busy.insert("p1", "other_build_slice")
+
+    assert slice_gate(graph.clone(), "hold", busy.clone(), 0u64, 2u64) is .Waiting { reason: .HeldByAdjustment, .. }
+    assert slice_gate(graph.clone(), "web", busy.clone(), 0u64, 2u64) is .Broken { reason: .DepRetired, .. }
+
+    let .Ok(g2) = build_slice_graph(
+        [
+            sg_test_node("a", "p1", .Integrated, true),
+            sg_test_node("b", "p2", .Queued, false),
+        ],
+        [SliceEdge { slice_id: "b", depends_on_id: "a" }],
+    ) else { assert false; return }
+    let busy2 = Map.new<str, str>()
+    busy2.insert("p2", "other_slice")
+    assert slice_gate(g2.clone(), "b", busy2, 0u64, 2u64) is .Waiting { reason: .ProjectBusy, .. }
+    assert slice_gate(g2.clone(), "b", Map.new<str, str>(), 2u64, 2u64) is .Waiting { reason: .Capacity, .. }
+    assert slice_gate(g2, "b", Map.new<str, str>(), 1u64, 2u64) is .Ready
+}
+
+test "SliceGraph downstream skips retired nodes and finds transitive dependents" {
+    let nodes: Vec<SliceNode> = [
+        sg_test_node("api", "p1", .Running, false),
+        sg_test_node("mid", "p2", .Queued, false),
+        SliceNode { id: "old", project_id: "p2", state: .Retired, retired: true, integrated: false, held: false },
+        sg_test_node("web", "p3", .Queued, false),
+        sg_test_node("docs", "p4", .Running, false),
+    ]
+    let edges: Vec<SliceEdge> = [
+        SliceEdge { slice_id: "mid", depends_on_id: "api" },
+        SliceEdge { slice_id: "old", depends_on_id: "api" },
+        SliceEdge { slice_id: "web", depends_on_id: "mid" },
+    ]
+    let .Ok(graph) = build_slice_graph(nodes, edges) else { assert false; return }
+    let down = slice_downstream(graph.clone(), "api")
+    assert down.len() == 2u64
+    assert down.contains("mid")
+    assert down.contains("web")
+    assert !down.contains("old")
+    assert !down.contains("docs")
+    let up = slice_upstream(graph, "web")
+    assert up.len() == 2u64
+    assert up.contains("mid")
+    assert up.contains("api")
+}
+
+test "slice_dependencies dual-write keeps retired rows and avoids legacy fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sg-store")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "host.sqlite")
+        let ok = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(MULTI_SCHEDULER_SQLITE_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_slices(
+                        build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                        state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                     VALUES('b1',0,'api','p1','API','[]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)",
+                )?
+                let _ = tx.exec(
+                    sql"INSERT INTO blood_multi_slices(
+                        build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                        state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                     VALUES('b1',1,'web','p2','Web','[\"api\"]','[]','interrupted',NULL,NULL,'slice_retired',NULL,NULL,1,1)",
+                )?
+                sync_slice_dependencies_tx(tx, "b1", "api", [])?
+                sync_slice_dependencies_tx(tx, "b1", "web", ["api"])?
+                let graph = load_slice_graph_tx(tx, "b1")?
+                // Retired edge (web -> api) is preserved on disk but filtered from active SliceGraph.
+                assert slice_direct_upstream(graph.clone(), "web").is_empty()
+                assert slice_downstream(graph.clone(), "api").is_empty()
+                assert slice_gate(graph, "web", Map.new<str, str>(), 0u64, 2u64) is .Broken { reason: .DepRetired, .. }
+                true
+            })?
+        }
+        assert ok
+    }
+}
+
+test "sync_slice_dependencies_tx lazily backfills pre-migration edges on first write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sg-backfill")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "host.sqlite")
+        let ok = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(MULTI_SCHEDULER_SQLITE_SCHEMA)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',0,'a','p1','A','[]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',1,'b','p2','B','[\"a\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',2,'c','p3','C','[\"b\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)")?
+                // Sync ONLY 'c' — 'b -> a' must be backfilled automatically!
+                sync_slice_dependencies_tx(tx, "b1", "c", ["b"])?
+                let graph = load_slice_graph_tx(tx, "b1")?
+                assert slice_direct_upstream(graph.clone(), "b") == ["a"]
+                assert slice_direct_upstream(graph, "c") == ["b"]
+                true
+            })?
+        }
+        assert ok
+    }
+}
+
+test "build_slice_graph rejects dangling edges" {
+    let nodes: Vec<SliceNode> = [sg_test_node("a", "p1", .Queued, false)]
+    let edges: Vec<SliceEdge> = [SliceEdge { slice_id: "a", depends_on_id: "missing" }]
+    assert build_slice_graph(nodes, edges) is .Err(.UnknownDependency { .. })
+}

@@ -1,0 +1,299 @@
+namespace host_blood.missions.delivery
+
+/// Normalized dependency edge table (`slice_dependencies`). Dual-written
+/// atomically alongside `blood_multi_slices.requires_json` so every existing
+/// SQLite fixture keeps working while graph queries use relational rows.
+///
+/// Retired slices keep their rows in `slice_dependencies` and are filtered on
+/// read so the legacy `requires_json` fallback can never resurrect retired edges.
+pub const SLICE_DEPENDENCIES_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS slice_dependencies (
+    build_id      TEXT NOT NULL,
+    slice_id      TEXT NOT NULL,
+    depends_on_id TEXT NOT NULL,
+    PRIMARY KEY(build_id, slice_id, depends_on_id),
+    CHECK(slice_id <> depends_on_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS slice_dependencies_reverse
+    ON slice_dependencies(build_id, depends_on_id, slice_id);
+"""
+
+@derive(sql.Row)
+priv struct SgSliceRow {
+    pub slice_id: str,
+    pub project_id: str,
+    pub state: str,
+    pub requires_json: str,
+    pub error_code: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SgEdgeRow {
+    pub slice_id: str,
+    pub depends_on_id: str,
+}
+
+@derive(sql.Row)
+priv struct SgIdRow {
+    pub slice_id: str,
+}
+
+@derive(sql.Row)
+priv struct SgBusyProjectRow {
+    pub project_id: str,
+    pub slice_id: str,
+}
+
+@derive(std.Json)
+pub struct SliceWaitInfo {
+    pub slice_id: str,
+    pub project_id: str,
+    pub status: str,
+    @std.Json(omit_empty)
+    pub reason: Option<str> = .None,
+    pub on: Vec<str>,
+}
+
+priv fn sg_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM sqlite_schema WHERE type='table' AND name=${name.clone()} LIMIT 1",
+    )?
+    found is .Some(_)
+}
+
+/// Ensure `slice_dependencies` exists inside an active transaction.
+pub fn ensure_slice_dependencies_tx(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = host_blood.db.sql_exec_script_tx(tx, SLICE_DEPENDENCIES_SCHEMA)?
+}
+
+/// Replace the normalized prerequisite set for `(build_id, slice_id)` inside
+/// the caller's write transaction. When a pre-migration Build has zero rows in
+/// `slice_dependencies` yet, lazily backfills all existing non-retired slices'
+/// `requires_json` edges first so a single write can never drop older edges.
+pub fn sync_slice_dependencies_tx(
+    tx: sql.Tx,
+    build_id: str,
+    slice_id: str,
+    r#requires: Vec<str>,
+) needs { sql.Db } fails { sql.Error } {
+    ensure_slice_dependencies_tx(tx)?
+    let existing_count = tx.scalar<i64>(
+        sql"SELECT count(*) FROM slice_dependencies WHERE build_id=${build_id.clone()}",
+    )?
+    if existing_count == 0i64 && sg_table_exists(tx, "blood_multi_slices")? {
+        let legacy_rows = tx.query_as<SgSliceRow>(
+            sql"SELECT slice_id AS slice_id, project_id AS project_id, state AS state,
+                       requires_json AS requires_json, error_code AS error_code
+                FROM blood_multi_slices
+                WHERE build_id=${build_id.clone()} AND slice_id != ${slice_id.clone()}
+                  AND coalesce(error_code,'') != 'slice_retired'",
+        )?
+        for row in legacy_rows.view_of() {
+            let legacy_deps = std.json.decode<Vec<str>>(row.requires_json.clone()) ?? []
+            let seen_legacy = Set.new<str>()
+            for dep in legacy_deps.view_of() {
+                if dep.clone() == row.slice_id || !seen_legacy.insert(dep.clone()) { continue }
+                let _ = tx.exec(
+                    sql"INSERT OR IGNORE INTO slice_dependencies(build_id,slice_id,depends_on_id)
+                        VALUES(${build_id.clone()},${row.slice_id.clone()},${dep.clone()})",
+                )?
+            }
+        }
+    }
+    let _ = tx.exec(
+        sql"DELETE FROM slice_dependencies WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}",
+    )?
+    let seen = Set.new<str>()
+    for dep in r#requires.view_of() {
+        if dep.clone() == slice_id || !seen.insert(dep.clone()) { continue }
+        let _ = tx.exec(
+            sql"INSERT OR IGNORE INTO slice_dependencies(build_id,slice_id,depends_on_id)
+                VALUES(${build_id.clone()},${slice_id.clone()},${dep.clone()})",
+        )?
+    }
+}
+
+/// Load the global busy-project map across ALL Builds.
+pub fn load_global_busy_projects_tx(tx: sql.Tx) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let busy = Map.new<str, str>()
+    let rows = tx.query_as<SgBusyProjectRow>(
+        sql"SELECT project_id AS project_id, slice_id AS slice_id
+            FROM blood_multi_slices
+            WHERE state IN ('running','awaiting_integration')
+            ORDER BY updated_ms ASC, slice_id ASC",
+    )?
+    for row in rows.view_of() {
+        if !busy.contains(row.project_id.clone()) {
+            busy.insert(row.project_id.clone(), row.slice_id.clone())
+        }
+    }
+    busy
+}
+
+/// Load one Build's `SliceGraph` from `blood_multi_slices` +
+/// `slice_dependencies` (with safe fallback to `requires_json` only when a
+/// non-retired slice has edges and `slice_dependencies` has zero rows for the
+/// Build), enriched with `blood_multi_integrations`,
+/// `blood_multi_slice_retirements`, and `leader_adjustment_fences`.
+pub fn load_slice_graph_tx(
+    tx: sql.Tx,
+    build_id: str,
+) -> SliceGraph needs { sql.Db } fails { sql.Error, Error } {
+    let slice_rows = tx.query_as<SgSliceRow>(
+        sql"SELECT slice_id AS slice_id, project_id AS project_id, state AS state,
+                   requires_json AS requires_json, error_code AS error_code
+            FROM blood_multi_slices
+            WHERE build_id=${build_id.clone()}
+            ORDER BY ordinal ASC",
+    )?
+    let retired_set = Set.new<str>()
+    if sg_table_exists(tx, "blood_multi_slice_retirements")? {
+        let rows = tx.query_as<SgIdRow>(
+            sql"SELECT slice_id AS slice_id FROM blood_multi_slice_retirements
+                WHERE build_id=${build_id.clone()}",
+        )?
+        for row in rows.view_of() {
+            let _ = retired_set.insert(row.slice_id.clone())
+        }
+    }
+    let integrated_set = Set.new<str>()
+    if sg_table_exists(tx, "blood_multi_integrations")? {
+        let rows = tx.query_as<SgIdRow>(
+            sql"SELECT slice_id AS slice_id FROM blood_multi_integrations
+                WHERE build_id=${build_id.clone()}",
+        )?
+        for row in rows.view_of() {
+            let _ = integrated_set.insert(row.slice_id.clone())
+        }
+    }
+    let held_set = Set.new<str>()
+    if sg_table_exists(tx, "leader_adjustment_fences")?
+        && sg_table_exists(tx, "leader_adjustments")?
+    {
+        let rows = tx.query_as<SgIdRow>(
+            sql"SELECT f.slice_id AS slice_id
+                FROM leader_adjustment_fences f
+                JOIN leader_adjustments j USING(turn_id)
+                WHERE j.build_id=${build_id.clone()} AND j.state IN ('holding','stale')",
+        )?
+        for row in rows.view_of() {
+            let _ = held_set.insert(row.slice_id.clone())
+        }
+    }
+    let nodes: Vec<SliceNode> = []
+    let has_active_legacy_edges = false
+    for row in slice_rows.view_of() {
+        let retired = row.error_code == .Some("slice_retired") || retired_set.contains(row.slice_id.clone())
+        if !retired && row.requires_json != "[]" && !row.requires_json.trim().is_empty() {
+            has_active_legacy_edges = true
+        }
+        nodes.push(SliceNode {
+            id: row.slice_id.clone(),
+            project_id: row.project_id.clone(),
+            state: parse_slice_state(row.state.clone(), retired),
+            retired,
+            integrated: integrated_set.contains(row.slice_id.clone()),
+            held: held_set.contains(row.slice_id.clone()),
+        })
+    }
+    let edges: Vec<SliceEdge> = []
+    let loaded_normalized = false
+    if sg_table_exists(tx, "slice_dependencies")? {
+        let edge_rows = tx.query_as<SgEdgeRow>(
+            sql"SELECT slice_id AS slice_id, depends_on_id AS depends_on_id
+                FROM slice_dependencies
+                WHERE build_id=${build_id.clone()}
+                ORDER BY slice_id ASC, depends_on_id ASC",
+        )?
+        if !edge_rows.is_empty() {
+            loaded_normalized = true
+            let retired_by_error = Set.new<str>()
+            for sr in slice_rows.view_of() {
+                if sr.error_code == .Some("slice_retired") || retired_set.contains(sr.slice_id.clone()) {
+                    let _ = retired_by_error.insert(sr.slice_id.clone())
+                }
+            }
+            for row in edge_rows.view_of() {
+                if retired_by_error.contains(row.slice_id.clone()) { continue }
+                edges.push(SliceEdge {
+                    slice_id: row.slice_id.clone(),
+                    depends_on_id: row.depends_on_id.clone(),
+                })
+            }
+        }
+    }
+    if !loaded_normalized && has_active_legacy_edges {
+        for row in slice_rows.view_of() {
+            let retired = row.error_code == .Some("slice_retired") || retired_set.contains(row.slice_id.clone())
+            if retired { continue }
+            let required = std.json.decode<Vec<str>>(row.requires_json.clone()) ?? fail Error.StoreUnavailable
+            for dep in required.view_of() {
+                edges.push(SliceEdge {
+                    slice_id: row.slice_id.clone(),
+                    depends_on_id: dep.clone(),
+                })
+            }
+        }
+    }
+    match build_slice_graph(nodes, edges) {
+        .Ok(graph) => graph,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+}
+
+/// Compute human/UI-readable wait/break reasons for every queued slice in `build_id`.
+pub fn slice_wait_reasons_tx(
+    tx: sql.Tx,
+    build_id: str,
+    capacity: u64,
+) -> Vec<SliceWaitInfo> needs { sql.Db } fails { sql.Error, Error } {
+    let graph = load_slice_graph_tx(tx, build_id)?
+    let global_busy = load_global_busy_projects_tx(tx)?
+    let running_raw = tx.scalar<i64>(
+        sql"SELECT count(*) FROM blood_multi_slices WHERE state='running'",
+    )?
+    let running = if running_raw < 0i64 { 0u64 } else { running_raw.to_u64() }
+    let out: Vec<SliceWaitInfo> = []
+    for id in graph.order.view_of() {
+        let .Some(node) = graph.nodes.lookup(id.clone()) else { continue }
+        if node.retired || !(node.state is .Queued) { continue }
+        match slice_gate(graph.clone(), id.clone(), global_busy.clone(), running, capacity) {
+            .Ready => out.push(SliceWaitInfo {
+                slice_id: id.clone(),
+                project_id: node.project_id.clone(),
+                status: "ready",
+                reason: .None,
+                on: [],
+            }),
+            .Waiting { reason, on } => {
+                let code = match reason {
+                    .HeldByAdjustment => "held_by_adjustment",
+                    .WaitingDeps => "waiting_deps",
+                    .ProjectBusy => "project_busy",
+                    .Capacity => "capacity",
+                }
+                out.push(SliceWaitInfo {
+                    slice_id: id.clone(),
+                    project_id: node.project_id.clone(),
+                    status: "waiting",
+                    reason: .Some(code),
+                    on,
+                })
+            },
+            .Broken { reason, on } => {
+                let code = match reason {
+                    .DepFailed => "dep_failed",
+                    .DepRetired => "dep_retired",
+                }
+                out.push(SliceWaitInfo {
+                    slice_id: id.clone(),
+                    project_id: node.project_id.clone(),
+                    status: "broken",
+                    reason: .Some(code),
+                    on,
+                })
+            },
+        }
+    }
+    out
+}

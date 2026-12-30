@@ -1,0 +1,396 @@
+namespace host_blood.missions.delivery
+
+// Pure flat work-slice dependency graph (`needs {}`).
+//
+// Centralizes structural validation, deterministic DFS cycle detection with
+// readable cycle paths, Eta-style `gate()` readiness/wait/break reporting,
+// and upstream/downstream traversal for scheduling and Mission Board routing.
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SliceState {
+    Queued,
+    Running,
+    AwaitingIntegration,
+    Integrated,
+    Failed,
+    Interrupted,
+    Retired,
+}
+
+pub struct SliceNode {
+    pub id: str,
+    pub project_id: str,
+    pub state: SliceState,
+    pub retired: bool = false,
+    pub integrated: bool = false,
+    pub held: bool = false,
+}
+
+pub struct SliceEdge {
+    pub slice_id: str,
+    pub depends_on_id: str,
+}
+
+@derive(Eq)
+pub enum GraphError {
+    EmptyGraph,
+    TooManySlices { count: u64, limit: u64 },
+    TooManyEdges { slice_id: str, count: u64, limit: u64 },
+    DuplicateSlice { slice_id: str },
+    UnknownDependency { slice_id: str, depends_on_id: str },
+    SelfDependency { slice_id: str },
+    DuplicateDependency { slice_id: str, depends_on_id: str },
+    Cycle { path: Vec<str> },
+}
+
+pub fn format_cycle(path: Vec<str>) -> str {
+    std.text.join(path, " -> ")
+}
+
+pub fn GraphError.summary(error: GraphError) -> str {
+    match error {
+        .EmptyGraph => "empty_graph",
+        .TooManySlices { count, limit } => "too_many_slices:${count}/${limit}",
+        .TooManyEdges { slice_id, count, limit } => "too_many_edges:${slice_id}:${count}/${limit}",
+        .DuplicateSlice { slice_id } => "duplicate_slice:${slice_id}",
+        .UnknownDependency { slice_id, depends_on_id } => "unknown_dependency:${slice_id}->${depends_on_id}",
+        .SelfDependency { slice_id } => "self_dependency:${slice_id}",
+        .DuplicateDependency { slice_id, depends_on_id } => "duplicate_dependency:${slice_id}->${depends_on_id}",
+        .Cycle { path } => "cycle:${format_cycle(path)}",
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WaitReason {
+    HeldByAdjustment,
+    WaitingDeps,
+    ProjectBusy,
+    Capacity,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum BreakReason {
+    DepFailed,
+    DepRetired,
+}
+
+@derive(Eq)
+pub enum SliceGate {
+    Ready,
+    Waiting { reason: WaitReason, on: Vec<str> },
+    Broken { reason: BreakReason, on: Vec<str> },
+}
+
+pub struct SliceGraph {
+    pub order: Vec<str>,
+    pub nodes: Map<str, SliceNode>,
+    pub forward: Map<str, Vec<str>>,
+    pub reverse: Map<str, Vec<str>>,
+}
+
+/// Convert a persisted slice state string into `SliceState`.
+pub fn parse_slice_state(state: str, retired: bool) -> SliceState {
+    if retired { return .Retired }
+    match state {
+        "queued" => .Queued,
+        "running" => .Running,
+        "awaiting_integration" => .AwaitingIntegration,
+        "integrated" => .Integrated,
+        "failed" => .Failed,
+        "interrupted" => .Interrupted,
+        _ => .Interrupted,
+    }
+}
+
+/// Validate structural constraints and acyclicity without building reverse
+/// indexes. Callers may pass `allow_empty = true` when validating optional
+/// sub-graphs (such as orchestration step lists).
+pub fn validate_graph_edges(
+    nodes: Vec<SliceNode>,
+    edges: Vec<SliceEdge>,
+    max_slices: u64,
+    max_deps: u64,
+    allow_empty: bool,
+) -> Result<(), GraphError> {
+    if nodes.is_empty() {
+        if allow_empty { return .Ok(()) }
+        return .Err(.EmptyGraph)
+    }
+    if max_slices > 0u64 && nodes.len() > max_slices {
+        return .Err(.TooManySlices { count: nodes.len(), limit: max_slices })
+    }
+    let order: Vec<str> = []
+    let seen = Set.new<str>()
+    let forward = Map.new<str, Vec<str>>()
+    for node in nodes.view_of() {
+        if !seen.insert(node.id.clone()) {
+            return .Err(.DuplicateSlice { slice_id: node.id.clone() })
+        }
+        order.push(node.id.clone())
+        forward.insert(node.id.clone(), [])
+    }
+    let per_node_seen = Map.new<str, Set<str>>()
+    for edge in edges.view_of() {
+        if !seen.contains(edge.slice_id.clone()) {
+            return .Err(.UnknownDependency {
+                slice_id: edge.slice_id.clone(),
+                depends_on_id: edge.depends_on_id.clone(),
+            })
+        }
+        if edge.slice_id == edge.depends_on_id {
+            return .Err(.SelfDependency { slice_id: edge.slice_id.clone() })
+        }
+        if !seen.contains(edge.depends_on_id.clone()) {
+            return .Err(.UnknownDependency {
+                slice_id: edge.slice_id.clone(),
+                depends_on_id: edge.depends_on_id.clone(),
+            })
+        }
+        let local = match per_node_seen.lookup(edge.slice_id.clone()) {
+            .Some(existing) => existing,
+            .None => Set.new<str>(),
+        }
+        if !local.insert(edge.depends_on_id.clone()) {
+            return .Err(.DuplicateDependency {
+                slice_id: edge.slice_id.clone(),
+                depends_on_id: edge.depends_on_id.clone(),
+            })
+        }
+        per_node_seen.insert(edge.slice_id.clone(), local)
+        let deps = match forward.lookup(edge.slice_id.clone()) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        deps.push(edge.depends_on_id.clone())
+        if max_deps > 0u64 && deps.len() > max_deps {
+            return .Err(.TooManyEdges {
+                slice_id: edge.slice_id.clone(),
+                count: deps.len(),
+                limit: max_deps,
+            })
+        }
+        forward.insert(edge.slice_id.clone(), deps)
+    }
+    if find_cycle_in(order, forward) is .Some(path) {
+        return .Err(.Cycle { path })
+    }
+    .Ok(())
+}
+
+/// Convenience helper for simple `(id, requires)` cycle checking.
+pub fn find_cycle_from_edges(order: Vec<str>, forward: Map<str, Vec<str>>) -> Option<Vec<str>> {
+    find_cycle_in(order, forward)
+}
+
+/// Deterministic iterative DFS returning an exact cycle path starting and
+/// ending at the repeated node (e.g. `["api", "web", "api"]`).
+priv fn find_cycle_in(order: Vec<str>, forward: Map<str, Vec<str>>) -> Option<Vec<str>> {
+    // 0 = unvisited, 1 = on current DFS stack, 2 = fully explored
+    let color = Map.new<str, u8>()
+    let stack: Vec<str> = []
+    let next_index = Map.new<str, u64>()
+    for start in order.view_of() {
+        let start_color = color.lookup(start.clone()) ?? 0u8
+        if start_color != 0u8 { continue }
+        color.insert(start.clone(), 1u8)
+        next_index.insert(start.clone(), 0u64)
+        stack.push(start.clone())
+        while !stack.is_empty() {
+            let top_pos = stack.len() - 1u64
+            let .Some(current) = stack.get_cloned(top_pos) else { break }
+            let deps = forward.lookup(current.clone()) ?? []
+            let cursor = next_index.lookup(current.clone()) ?? 0u64
+            if cursor >= deps.len() {
+                color.insert(current.clone(), 2u8)
+                let _ = stack.pop() ?? break
+                continue
+            }
+            next_index.insert(current.clone(), cursor + 1u64)
+            let .Some(dep) = deps.get_cloned(cursor) else { continue }
+            if !forward.contains(dep.clone()) { continue }
+            let dep_color = color.lookup(dep.clone()) ?? 0u8
+            if dep_color == 1u8 {
+                let cycle: Vec<str> = []
+                let collecting = false
+                for item in stack.view_of() {
+                    if !collecting && item == dep {
+                        collecting = true
+                    }
+                    if collecting {
+                        cycle.push(item.clone())
+                    }
+                }
+                cycle.push(dep)
+                return .Some(cycle)
+            }
+            if dep_color == 0u8 {
+                color.insert(dep.clone(), 1u8)
+                next_index.insert(dep.clone(), 0u64)
+                stack.push(dep)
+            }
+        }
+    }
+    .None
+}
+
+/// Build an immutable query graph from nodes and edges. Retired nodes may stay
+/// in `nodes` so `gate()` can report `DepRetired` when an active slice points
+/// to a retired prerequisite.
+pub fn build_slice_graph(
+    nodes: Vec<SliceNode>,
+    edges: Vec<SliceEdge>,
+) -> Result<SliceGraph, GraphError> {
+    let order: Vec<str> = []
+    let node_map = Map.new<str, SliceNode>()
+    let forward = Map.new<str, Vec<str>>()
+    let reverse = Map.new<str, Vec<str>>()
+    for node in nodes.view_of() {
+        if node_map.contains(node.id.clone()) {
+            return .Err(.DuplicateSlice { slice_id: node.id.clone() })
+        }
+        order.push(node.id.clone())
+        node_map.insert(node.id.clone(), node.clone())
+        forward.insert(node.id.clone(), [])
+        reverse.insert(node.id.clone(), [])
+    }
+    for edge in edges.view_of() {
+        if !node_map.contains(edge.slice_id.clone()) || !node_map.contains(edge.depends_on_id.clone()) {
+            return .Err(.UnknownDependency {
+                slice_id: edge.slice_id.clone(),
+                depends_on_id: edge.depends_on_id.clone(),
+            })
+        }
+        if edge.slice_id == edge.depends_on_id {
+            return .Err(.SelfDependency { slice_id: edge.slice_id.clone() })
+        }
+        let fwd = forward.lookup(edge.slice_id.clone()) ?? []
+        if !fwd.contains(edge.depends_on_id.clone()) {
+            fwd.push(edge.depends_on_id.clone())
+            forward.insert(edge.slice_id.clone(), fwd)
+        }
+        let rev = reverse.lookup(edge.depends_on_id.clone()) ?? []
+        if !rev.contains(edge.slice_id.clone()) {
+            rev.push(edge.slice_id.clone())
+            reverse.insert(edge.depends_on_id.clone(), rev)
+        }
+    }
+    .Ok(SliceGraph {
+        order,
+        nodes: node_map,
+        forward,
+        reverse,
+    })
+}
+
+/// Evaluate whether `slice_id` can be claimed right now, or why it is waiting
+/// or broken. `global_busy_projects` and `global_running_count` MUST reflect
+/// state across ALL Builds so cross-Build write serialization is preserved.
+pub fn slice_gate(
+    graph: SliceGraph,
+    slice_id: str,
+    global_busy_projects: Map<str, str>,
+    global_running_count: u64,
+    capacity: u64,
+) -> SliceGate {
+    let .Some(node) = graph.nodes.lookup(slice_id.clone()) else {
+        return .Broken { reason: .DepRetired, on: [slice_id.clone()] }
+    }
+    if node.retired {
+        return .Broken { reason: .DepRetired, on: [slice_id.clone()] }
+    }
+    if node.held {
+        return .Waiting { reason: .HeldByAdjustment, on: [slice_id.clone()] }
+    }
+    let deps = graph.forward.lookup(slice_id.clone()) ?? []
+    let retired_deps: Vec<str> = []
+    let failed_deps: Vec<str> = []
+    let waiting_deps: Vec<str> = []
+    for dep_id in deps.view_of() {
+        match graph.nodes.lookup(dep_id.clone()) {
+            .None => retired_deps.push(dep_id.clone()),
+            .Some(dep) => {
+                if dep.retired {
+                    retired_deps.push(dep_id.clone())
+                } else if dep.state is .Failed {
+                    failed_deps.push(dep_id.clone())
+                } else if !dep.integrated {
+                    waiting_deps.push(dep_id.clone())
+                }
+            },
+        }
+    }
+    if !retired_deps.is_empty() {
+        return .Broken { reason: .DepRetired, on: retired_deps }
+    }
+    if !failed_deps.is_empty() {
+        return .Broken { reason: .DepFailed, on: failed_deps }
+    }
+    if !waiting_deps.is_empty() {
+        return .Waiting { reason: .WaitingDeps, on: waiting_deps }
+    }
+    if global_busy_projects.lookup(node.project_id.clone()) is .Some(other) {
+        return .Waiting { reason: .ProjectBusy, on: [other] }
+    }
+    if global_running_count >= capacity {
+        return .Waiting { reason: .Capacity, on: [] }
+    }
+    .Ready
+}
+
+/// Deterministic BFS returning all non-retired transitive dependents of `slice_id`.
+pub fn slice_downstream(graph: SliceGraph, slice_id: str) -> Vec<str> {
+    graph_bfs(graph, slice_id, false)
+}
+
+/// Deterministic BFS returning all transitive prerequisites of `slice_id`.
+pub fn slice_upstream(graph: SliceGraph, slice_id: str) -> Vec<str> {
+    graph_bfs(graph, slice_id, true)
+}
+
+/// Direct prerequisites of `slice_id`.
+pub fn slice_direct_upstream(graph: SliceGraph, slice_id: str) -> Vec<str> {
+    graph.forward.lookup(slice_id) ?? []
+}
+
+/// Direct non-retired dependents of `slice_id`.
+pub fn slice_direct_downstream(graph: SliceGraph, slice_id: str) -> Vec<str> {
+    let raw = graph.reverse.lookup(slice_id) ?? []
+    let out: Vec<str> = []
+    for id in raw.view_of() {
+        if graph.nodes.lookup(id.clone()) is .Some(node) && !node.retired {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+priv fn graph_bfs(graph: SliceGraph, start: str, follow_forward: bool) -> Vec<str> {
+    let visited = Set.new<str>()
+    let _ = visited.insert(start.clone())
+    let queue: Vec<str> = [start.clone()]
+    let out: Vec<str> = []
+    let cursor: u64 = 0u64
+    while cursor < queue.len() {
+        let .Some(current) = queue.get_cloned(cursor) else { break }
+        cursor += 1u64
+        let next = if follow_forward {
+            graph.forward.lookup(current.clone()) ?? []
+        } else {
+            graph.reverse.lookup(current.clone()) ?? []
+        }
+        for neighbor in next.view_of() {
+            if !visited.insert(neighbor.clone()) { continue }
+            if !follow_forward {
+                if graph.nodes.lookup(neighbor.clone()) is .Some(node) && node.retired {
+                    continue
+                }
+            }
+            out.push(neighbor.clone())
+            queue.push(neighbor.clone())
+        }
+    }
+    out
+}
