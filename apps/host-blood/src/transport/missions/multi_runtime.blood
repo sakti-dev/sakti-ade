@@ -280,11 +280,50 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
     1
 }
 
+priv layer MultiLayeredWorkerTools(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.GitEvidence,
+    host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.ProjectNames,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    host_blood.toolkits.codemode.CodeDbAccess,
+    host_blood.toolkits.codemode.CodeDbBackend,
+    host_blood.toolkits.scripts.ScriptWorkspace,
+    host_blood.toolkits.scripts.ScriptDiscovery,
+    host_blood.toolkits.scripts.ScriptRuns,
+    host_blood.skills.Delivery,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    workspace_layer.XattrBridge,
+} {
+    fn invoke(
+        scope: host_blood.contracts.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "workspace.read_text" | "workspace.search_text" | "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => {
+                host_blood.missions.workers.layered_worker_tool(store_root, claim, scope, call)
+            },
+            _ => provide { WorkerToolkitDispatcher } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            },
+        }
+    }
+}
+
 priv fn multi_worker_tick(path: str) -> i32 needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-    host_blood.toolkits.scripts.ScriptBridge, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, std.os.Libc, workspace_layer.XattrBridge,
 } {
     if !multi_enabled() { return 0 }
+    let layered = (std.sys.Env.var("SAKTI_BLOOD_LAYERED_WORKSPACE") ?? "") == "1"
     let now = host_blood.util.now_ms()
     let adopted = host_blood.missions.lifecycle.adopt_ready_launch(path, now)
     if !multi_worker_ready(path) { return if adopted { 1 } else { 0 } }
@@ -317,6 +356,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
         if !(host_blood.permissions.select_worker_dispatch(mode, .None, true) is .NativeFullAccess) {
             return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, worker, required))
         }
+        let store_root = host_blood.projects.resolve_workspaces_root(data_dir.clone())
         let coordination = coordination_run_for_claim(claim.clone())
         provide {
             host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
@@ -337,59 +377,125 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
             host_blood.toolkits.workspace.ProjectNames.Host,
             host_blood.missions.workers.Checkpoint.Host(path),
-            WorkerToolkitDispatcher,
-            WorkerExternalReads(path, data_dir),
-            WorkerCoordinationDispatcher(path, coordination.clone()),
             MultiWorkerCancellation(path, claim.clone()),
-            WorkerOverflowRuntime(helper, path, data_dir, coordination.clone()),
-            WorkerCoordinationRuntime(path, coordination),
-            host_blood.agents.Granted,
         } {
-            let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim.clone())) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
-            let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
-            let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
-            let tools = grant.tools.clone()
-            tools.push("bash")
-            if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
-            tools.push("workspace.edit_text")
-            tools.push("workspace.apply_patch")
-            tools.push("hashline_edit")
-            tools.push("apply_patch")
-            tools.push("edit")
-            tools.push("write")
-            tools.push("script.manage")
-            tools.push("skill.read")
-            tools.push("skill.list")
-            for name in worker_coordination_tool_names() { tools.push(name.clone()) }
-            for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
-            for name in worker_scan_tool_names() { tools.push(name.clone()) }
-            if host_blood.toolkits.codemode.scanner_from_env().is_some() {
-                for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
+            let outcome_result: i32 = if layered {
+                provide {
+                    MultiLayeredWorkerTools(store_root.clone(), claim.clone()),
+                    WorkerExternalReads(path, data_dir),
+                    WorkerCoordinationDispatcher(path, coordination.clone()),
+                    WorkerOverflowRuntime(helper, path, data_dir, coordination.clone()),
+                    WorkerCoordinationRuntime(path, coordination),
+                    host_blood.agents.Granted,
+                } {
+                    let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim.clone())) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
+                    let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
+                    let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
+                    let tools = grant.tools.clone()
+                    tools.push("bash")
+                    tools.push("workspace.undo")
+                    if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
+                    tools.push("workspace.edit_text")
+                    tools.push("workspace.apply_patch")
+                    tools.push("hashline_edit")
+                    tools.push("apply_patch")
+                    tools.push("edit")
+                    tools.push("write")
+                    tools.push("script.manage")
+                    tools.push("skill.read")
+                    tools.push("skill.list")
+                    for name in worker_coordination_tool_names() { tools.push(name.clone()) }
+                    for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
+                    for name in worker_scan_tool_names() { tools.push(name.clone()) }
+                    if host_blood.toolkits.codemode.scanner_from_env().is_some() {
+                        for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
+                    }
+                    let outcome = provide {
+                        host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
+                            selection: worker, use_claim_base: true,
+                            use_layered_workspace: true,
+                            store_root: .Some(store_root.clone()),
+                            toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
+                            context_db: .Some(path.clone()),
+                            graph_chat: true,
+                        }),
+                    } {
+                        host_blood.missions.workers.Worker.run(claim.clone())
+                    }
+                    let frozen = worker_completed_diff(path, claim.clone())
+                    let completed = frozen is .Some(_)
+                    let outcome = match frozen {
+                        .Some(diff) => host_blood.missions.work_slices.Outcome.Finished(diff),
+                        .None => outcome,
+                    }
+                    let cleanup_ok = match try host_blood.toolkits.scripts.close_attempt_scripts(path, binding) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if !cleanup_ok && !completed {
+                        multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
+                    } else {
+                        multi_finish_worker(claim, outcome)
+                    }
+                }
+            } else {
+                provide {
+                    WorkerToolkitDispatcher,
+                    WorkerExternalReads(path, data_dir),
+                    WorkerCoordinationDispatcher(path, coordination.clone()),
+                    WorkerOverflowRuntime(helper, path, data_dir, coordination.clone()),
+                    WorkerCoordinationRuntime(path, coordination),
+                    host_blood.agents.Granted,
+                } {
+                    let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim.clone())) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
+                    let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
+                    let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
+                    let tools = grant.tools.clone()
+                    tools.push("bash")
+                    if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
+                    tools.push("workspace.edit_text")
+                    tools.push("workspace.apply_patch")
+                    tools.push("hashline_edit")
+                    tools.push("apply_patch")
+                    tools.push("edit")
+                    tools.push("write")
+                    tools.push("script.manage")
+                    tools.push("skill.read")
+                    tools.push("skill.list")
+                    for name in worker_coordination_tool_names() { tools.push(name.clone()) }
+                    for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
+                    for name in worker_scan_tool_names() { tools.push(name.clone()) }
+                    if host_blood.toolkits.codemode.scanner_from_env().is_some() {
+                        for name in host_blood.toolkits.codemode.model_tool_names() { tools.push(name.clone()) }
+                    }
+                    let outcome = provide {
+                        host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
+                            selection: worker, use_claim_base: true,
+                            toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
+                            context_db: .Some(path.clone()),
+                            graph_chat: true,
+                        }),
+                    } {
+                        host_blood.missions.workers.Worker.run(claim.clone())
+                    }
+                    let frozen = worker_completed_diff(path, claim.clone())
+                    let completed = frozen is .Some(_)
+                    let outcome = match frozen {
+                        .Some(diff) => host_blood.missions.work_slices.Outcome.Finished(diff),
+                        .None => outcome,
+                    }
+                    let cleanup_ok = match try host_blood.toolkits.scripts.close_attempt_scripts(path, binding) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if !cleanup_ok && !completed {
+                        multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
+                    } else {
+                        multi_finish_worker(claim, outcome)
+                    }
+                }
             }
-            let outcome = provide {
-                host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
-                    selection: worker, use_claim_base: true,
-                    toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
-                    context_db: .Some(path.clone()),
-                    graph_chat: true,
-                }),
-            } {
-                host_blood.missions.workers.Worker.run(claim.clone())
-            }
-            let frozen = worker_completed_diff(path, claim.clone())
-            let completed = frozen is .Some(_)
-            let outcome = match frozen {
-                .Some(diff) => host_blood.missions.work_slices.Outcome.Finished(diff),
-                .None => outcome,
-            }
-            let cleanup_ok = match try host_blood.toolkits.scripts.close_attempt_scripts(path, binding) {
-                .Ok(_) => true,
-                .Err(_) => false,
-            }
-            if !cleanup_ok && !completed {
-                return multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
-            }
-            multi_finish_worker(claim, outcome)
+            return outcome_result
         }
     }
 }

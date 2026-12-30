@@ -18,6 +18,11 @@ priv struct ProcessRequest {
     pub name: Option<str> = .None,
     pub cwd: Option<str> = .None,
     pub directory_id: Option<str> = .None,
+    pub base_path: Option<str> = .None,
+    pub upper_dir: Option<str> = .None,
+    pub work_dir: Option<str> = .None,
+    pub allow_net: Option<bool> = .None,
+    pub script: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -78,4 +83,41 @@ pub layer ScriptProcess.Scoped: ScriptProcess needs { ScriptBridge, std.sys.Fs }
     fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
         process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
     }
+}
+
+/// Start a long-running managed script inside a live layered preview `bwrap`
+/// overlay (`[base_path] + upper_dir/work_dir` at `/workspace`) with an open
+/// control pipe for zero-restart HMR syncing and optional localhost networking.
+pub fn start_layered_script(
+    run_id: str,
+    manager: Manager,
+    name: str,
+    base_path: str,
+    upper_dir: str,
+    work_dir: str,
+    allow_net: bool,
+) -> ProcessSnapshot needs { ScriptBridge } fails { ScriptError } {
+    process_request(ProcessRequest {
+        operation: "start_layered",
+        run_id: run_id.clone(),
+        manager: .Some(manager),
+        name: .Some(name.clone()),
+        base_path: .Some(base_path.clone()),
+        upper_dir: .Some(upper_dir.clone()),
+        work_dir: .Some(work_dir.clone()),
+        allow_net: .Some(allow_net),
+    })? ?? fail .LaunchFailed
+}
+
+/// Push a length-framed POSIX sync script (e.g. from `workspace_layer.build_preview_sync_script`)
+/// into a running layered preview script's live `/workspace` mount namespace.
+pub fn sync_layered_script(
+    run_id: str,
+    script: str,
+) -> ProcessSnapshot needs { ScriptBridge } fails { ScriptError } {
+    process_request(ProcessRequest {
+        operation: "sync_layered",
+        run_id: run_id.clone(),
+        script: .Some(script.clone()),
+    })? ?? fail .LaunchFailed
 }
