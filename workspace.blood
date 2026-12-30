@@ -1,5 +1,5 @@
 Workspace {
-    members: ["apps/host-blood", "apps/workspace-layer"]
+    members: ["apps/host-blood", "apps/workspace-layer", "packages/eval-trace", "packages/sakti-eval-sdk"]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }

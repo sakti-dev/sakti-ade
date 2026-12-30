@@ -6,6 +6,7 @@ Package {
         common: Link { c_sources: ["src/toolkits/scripts/process_bridge.c", "src/skills/catalog_cache.c", "src/transport/iroh_router_cache.c", "src/transport/iroh_ffi_bridge.c", "src/transport/recovery/worker_recovery_stop.c", "src/agents/providers/pi/lifecycle_socket.c"] },
     }
     deps: [
+        Dep { name: "eval_trace" }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "regex", source: .Blood }

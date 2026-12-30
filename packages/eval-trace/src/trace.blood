@@ -1,4 +1,4 @@
-namespace host_blood.agents.runtime
+namespace eval_trace
 
 @derive(std.Json, Eq)
 pub enum SpanRole {

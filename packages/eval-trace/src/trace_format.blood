@@ -1,4 +1,4 @@
-namespace host_blood.agents.runtime
+namespace eval_trace
 
 priv const PROMPT_PREVIEW_BYTES: u64 = 160u64
 priv const ARGS_PREVIEW_BYTES: u64 = 160u64

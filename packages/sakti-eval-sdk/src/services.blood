@@ -1,4 +1,4 @@
-namespace host_blood.evals
+namespace sakti_eval_sdk
 
 @derive(Eq)
 pub enum EvalError {
@@ -16,11 +16,24 @@ pub service EvalStore {
     fn save_trial(trial: TrialRecord) fails { EvalError }
     fn save_grades(run_id: str, trial_id: str, grades: Vec<Grade>) fails { EvalError }
     fn find_run(id_or_tag: str) -> RunMeta fails { EvalError }
-    /// Resolves `trials` by walking `source_run_id` chains (replay-of-replay safe).
     fn load_trials_for_run(run_id: str) -> Vec<TrialRecord> fails { EvalError }
     fn load_grades_for_run(run_id: str) -> Vec<StoredGrade> fails { EvalError }
     fn load_trial(trial_id: str) -> TrialRecord fails { EvalError }
     fn load_grades_for_trial(trial_id: str) -> Vec<StoredGrade> fails { EvalError }
+}
+
+pub service EvalAgentRunner {
+    fn run_trial(run_id: str, trial_index: u64, target: TargetSpec, case_item: Case) -> TrialExecution fails { EvalError }
+}
+
+pub service CustomGrader {
+    fn eval_gate(name: str, params_json: str, ctx: GradeCtx) -> Option<Grade>
+    fn eval_scorer(name: str, params_json: str, ctx: GradeCtx) -> Option<Grade>
+}
+
+pub layer NoopCustomGrader: CustomGrader {
+    fn eval_gate(_name: str, _params_json: str, _ctx: GradeCtx) -> Option<Grade> { .None }
+    fn eval_scorer(_name: str, _params_json: str, _ctx: GradeCtx) -> Option<Grade> { .None }
 }
 
 pub service Judge {

@@ -244,7 +244,7 @@ test "run_agent_tool_free completes and records trace" {
             }
             assert tr.final_text == "hello"
             assert tr.events.len() >= 1u64
-            let rendered = host_blood.agents.runtime.format_trace(tr)
+            let rendered = eval_trace.format_trace(tr)
             assert rendered.contains("completed")
         },
         _ => assert false,
@@ -378,7 +378,7 @@ test "run_agent_tool_free maps ObserverAction and honors existing_run_id with cl
 }
 
 test "summarize_tool_errors separates tool calls from CodeModeExec and format_trace guards NaN" {
-    let tr = host_blood.agents.runtime.empty_trace("vibe", "devstral-2")
+    let tr = eval_trace.empty_trace("vibe", "devstral-2")
     tr.cost_usd = 0.0 / 0.0
     tr.events = [
         .ToolCallEvent {
@@ -397,14 +397,14 @@ test "summarize_tool_errors separates tool calls from CodeModeExec and format_tr
             error_line: .Some(1u64), console_preview: "boom\nline2", duration_ms: 3u64,
         },
     ]
-    let summary = host_blood.agents.runtime.summarize_tool_errors(tr.clone())
+    let summary = eval_trace.summarize_tool_errors(tr.clone())
     assert summary.total_calls == 2u64
     assert summary.ok_calls == 1u64
     assert summary.unknown_tool == 1u64
     assert summary.script_runs == 1u64
     assert summary.script_failures == 1u64
 
-    let formatted = host_blood.agents.runtime.format_trace(tr)
+    let formatted = eval_trace.format_trace(tr)
     assert !formatted.contains("NaN")
     assert formatted.contains("boom\\nline2")
 }

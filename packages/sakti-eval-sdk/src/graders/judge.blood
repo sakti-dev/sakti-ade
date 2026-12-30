@@ -1,14 +1,14 @@
-namespace host_blood.evals.graders
+namespace sakti_eval_sdk.graders
 
 /// Evaluates Tier 3 `SkillJudge` and `RubricJudge` scorers via `service Judge`.
 /// Never coerces `Verdict.Unknown` to `Verdict.Pass`.
 pub fn eval_judge_scorer(
-    scorer: host_blood.evals.Scorer,
-    ctx: host_blood.evals.GradeCtx,
-) -> Option<host_blood.evals.Grade> needs { host_blood.evals.Judge } {
+    scorer: sakti_eval_sdk.Scorer,
+    ctx: sakti_eval_sdk.GradeCtx,
+) -> Option<sakti_eval_sdk.Grade> needs { sakti_eval_sdk.Judge } {
     match scorer.clone() {
         .SkillJudge { skill_name, skill_content, skill_hash, rubric } => {
-            let grade = host_blood.evals.Judge.evaluate(host_blood.evals.JudgeRequest {
+            let grade = sakti_eval_sdk.Judge.evaluate(sakti_eval_sdk.JudgeRequest {
                 grader_name: "skill_judge:${skill_name}",
                 rubric: rubric.clone(),
                 skill_name: .Some(skill_name.clone()),
@@ -20,7 +20,7 @@ pub fn eval_judge_scorer(
             .Some(grade)
         },
         .RubricJudge { name, rubric } => {
-            let grade = host_blood.evals.Judge.evaluate(host_blood.evals.JudgeRequest {
+            let grade = sakti_eval_sdk.Judge.evaluate(sakti_eval_sdk.JudgeRequest {
                 grader_name: "rubric_judge:${name}",
                 rubric: rubric.clone(),
                 prompt: ctx.prompt.clone(),

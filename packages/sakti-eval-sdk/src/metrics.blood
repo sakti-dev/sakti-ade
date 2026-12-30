@@ -1,4 +1,4 @@
-namespace host_blood.evals
+namespace sakti_eval_sdk
 
 /// Unbiased `pass@k` estimator: `1 - C(n - c, k) / C(n, k)`.
 /// Computed multiplicatively to avoid factorial overflow.
@@ -62,8 +62,8 @@ pub fn trial_mean_score(grades: Vec<Grade>) -> f64 {
     finite_or_zero(sum / count.to_f64())
 }
 
-pub fn trace_schema_error_rate(trace: host_blood.agents.runtime.EvalTrace) -> f64 {
-    let summary = host_blood.agents.runtime.summarize_tool_errors(trace)
+pub fn trace_schema_error_rate(trace: eval_trace.EvalTrace) -> f64 {
+    let summary = eval_trace.summarize_tool_errors(trace)
     if summary.total_calls == 0u64 { return 0.0 }
     let errs = summary.unknown_tool + summary.invalid_request + summary.runtime_error
     finite_or_zero(errs.to_f64() / summary.total_calls.to_f64())

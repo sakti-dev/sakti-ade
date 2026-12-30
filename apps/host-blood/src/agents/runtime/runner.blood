@@ -43,9 +43,9 @@ priv struct TraceState {
     pub model: str,
     pub span_id: str,
     pub parent_span_id: Option<str>,
-    pub role: SpanRole,
+    pub role: eval_trace.SpanRole,
     pub started_ns: u64,
-    pub events: Vec<TraceEvent>,
+    pub events: Vec<eval_trace.TraceEvent>,
     pub next_seq: u64,
     pub total_tool_calls: u64,
     pub has_usage: bool = false,
@@ -61,7 +61,7 @@ priv fn TraceState.record_usage(
     mut trace: TraceState,
     sample: host_blood.agents.AdapterUsageSample,
 ) needs { std.sys.Clock } {
-    let mode: UsageMode = match sample.mode {
+    let mode: eval_trace.UsageMode = match sample.mode {
         .Delta => .Delta,
         .Cumulative => .Cumulative,
         .ContextSnapshot => .ContextSnapshot,
@@ -100,13 +100,13 @@ priv fn TraceState.record_usage(
     if !trace.enabled { return }
     let now_ns: u64 = std.sys.Clock.now()
     let ts_ms: u64 = (now_ns - trace.started_ns) / 1_000_000u64
-    trace.events.push(TraceEvent.TurnUsage {
+    trace.events.push(eval_trace.TraceEvent.TurnUsage {
         seq: trace.next_seq,
         ts_ms: ts_ms,
         span_id: trace.span_id.clone(),
         parent_span_id: trace.parent_span_id.clone(),
         role: trace.role.clone(),
-        sample: UsageSample {
+        sample: eval_trace.UsageSample {
             mode: mode,
             input_tokens: sample.input_tokens,
             output_tokens: sample.output_tokens,
@@ -121,7 +121,7 @@ priv fn TraceState.record_usage(
 
 priv fn TraceState.invoke(mut trace: TraceState, prompt: str) {
     if !trace.enabled { return }
-    trace.events.push(TraceEvent.InvokeAgent {
+    trace.events.push(eval_trace.TraceEvent.InvokeAgent {
         seq: trace.next_seq,
         ts_ms: 0u64,
         span_id: trace.span_id.clone(),
@@ -137,7 +137,7 @@ priv fn TraceState.invoke(mut trace: TraceState, prompt: str) {
 priv fn TraceState.tool_call(
     mut trace: TraceState,
     frame: str,
-    status: ToolStatus,
+    status: eval_trace.ToolStatus,
     output_preview: str,
     duration_ms: u64,
 ) needs { std.sys.Clock } {
@@ -147,7 +147,7 @@ priv fn TraceState.tool_call(
     let ts_ms: u64 = (now_ns - trace.started_ns) / 1_000_000u64
     let parsed_id: Option<str> = host_blood.agents.frame_call_id(frame.clone())
     let call_id: str = parsed_id ?? ""
-    trace.events.push(TraceEvent.ToolCallEvent {
+    trace.events.push(eval_trace.TraceEvent.ToolCallEvent {
         seq: trace.next_seq,
         ts_ms: ts_ms,
         span_id: trace.span_id.clone(),
@@ -155,7 +155,7 @@ priv fn TraceState.tool_call(
         role: trace.role.clone(),
         tool_name: host_blood.agents.CODEMODE_NAME.clone(),
         call_id: call_id,
-        source: ToolSource.Codemode,
+        source: eval_trace.ToolSource.Codemode,
         args_json: frame.clone(),
         args_hash: "",
         status: status.clone(),
@@ -167,13 +167,13 @@ priv fn TraceState.tool_call(
 
 priv fn TraceState.finalize(
     trace: TraceState,
-    termination: TerminationReason,
+    termination: eval_trace.TerminationReason,
     final_text: str,
-) -> Option<EvalTrace> needs { std.sys.Clock } {
+) -> Option<eval_trace.EvalTrace> needs { std.sys.Clock } {
     if !trace.enabled { return .None }
     let now_ns: u64 = std.sys.Clock.now()
     let safe_cost = if std.f64.is_finite(trace.cost_usd) { trace.cost_usd } else { 0.0 }
-    .Some(EvalTrace {
+    .Some(eval_trace.EvalTrace {
         provider: trace.provider.clone(),
         model: trace.model.clone(),
         termination: termination.clone(),
@@ -296,7 +296,7 @@ priv fn init_trace(spec: AgentSpec) -> TraceState needs { std.sys.Clock } {
         .None => "",
     }
     let span_id: str = spec.span_id.clone()
-    let span_role: SpanRole = if span_id == "root" {
+    let span_role: eval_trace.SpanRole = if span_id == "root" {
         .Root
     } else {
         .Worker { role: role_spec(spec.role).label }
@@ -475,7 +475,7 @@ priv fn prepare_tool_call(
         cfg.request_id.clone(), CHECKPOINT_BEFORE_TOOL_CALL,
     )
     if !(before is .Continue) {
-        trace.tool_call(raw_in, ToolStatus.Blocked { reason: "observer_stop".clone() }, "", 0u64)
+        trace.tool_call(raw_in, eval_trace.ToolStatus.Blocked { reason: "observer_stop".clone() }, "", 0u64)
         return .Done(observer_outcome(trace, before, run_id, reply_acc.text.clone(), reply_acc.truncated))
     }
     let denied: Option<str> = if cfg.tool_fail_code is .Some(code) {
@@ -486,7 +486,7 @@ priv fn prepare_tool_call(
         .None
     }
     if denied is .Some(code) {
-        trace.tool_call(raw_in, ToolStatus.Blocked { reason: code.clone() }, "", 0u64)
+        trace.tool_call(raw_in, eval_trace.ToolStatus.Blocked { reason: code.clone() }, "", 0u64)
         return .Done(failed_outcome(trace, run_id, code, reply_acc.text.clone()))
     }
     let now_ns: u64 = std.sys.Clock.now()
@@ -506,7 +506,7 @@ priv fn finish_tool_call(
     run_id: str,
     reply_acc: ReplyAcc,
     raw_in: str,
-    status: ToolStatus,
+    status: eval_trace.ToolStatus,
     raw_out: str,
     call_ms: u64,
 ) -> Option<AgentOutcome> needs { AgentObserver, std.sys.Clock } {
@@ -606,14 +606,14 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                         error => {
                             let code: str = adapter_error_code(error)
                             let call_ms: u64 = (std.sys.Clock.now() - call_started_ns) / 1_000_000u64
-                            trace.tool_call(frame.clone(), ToolStatus.Error { kind: code.clone() }, "", call_ms)
+                            trace.tool_call(frame.clone(), eval_trace.ToolStatus.Error { kind: code.clone() }, "", call_ms)
                             return failed_outcome(trace, run_id, code, reply_acc.text.clone())
                         },
                     }
                 }
                 let call_ms: u64 = (std.sys.Clock.now() - call_started_ns) / 1_000_000u64
                 if finish_tool_call(
-                    cfg, mut trace, run_id, reply_acc, frame.clone(), ToolStatus.Ok, answered.frame.clone(), call_ms,
+                    cfg, mut trace, run_id, reply_acc, frame.clone(), eval_trace.ToolStatus.Ok, answered.frame.clone(), call_ms,
                 ) is .Some(done) {
                     return done
                 }
@@ -647,7 +647,7 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                     error => {
                         let code: str = adapter_error_code(error)
                         let call_ms: u64 = (std.sys.Clock.now() - call_started_ns) / 1_000_000u64
-                        trace.tool_call(raw_in, ToolStatus.Error { kind: code.clone() }, "", call_ms)
+                        trace.tool_call(raw_in, eval_trace.ToolStatus.Error { kind: code.clone() }, "", call_ms)
                         return failed_outcome(trace, run_id, code, reply_acc.text.clone())
                     },
                 }
@@ -656,9 +656,9 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                     .Ok { raw_frame, result_json, .. } => raw_frame.unwrap_or(result_json),
                     .ProtocolError { raw_frame, message, .. } => raw_frame.unwrap_or(message),
                 }
-                let call_status: ToolStatus = match tool_reply {
-                    .Ok { is_error, .. } => if is_error { ToolStatus.Error { kind: "tool_error" } } else { ToolStatus.Ok },
-                    .ProtocolError { .. } => ToolStatus.Error { kind: "protocol_error" },
+                let call_status: eval_trace.ToolStatus = match tool_reply {
+                    .Ok { is_error, .. } => if is_error { eval_trace.ToolStatus.Error { kind: "tool_error" } } else { eval_trace.ToolStatus.Ok },
+                    .ProtocolError { .. } => eval_trace.ToolStatus.Error { kind: "protocol_error" },
                 }
                 if finish_tool_call(
                     cfg, mut trace, run_id, reply_acc, raw_in, call_status, raw_out, call_ms,
@@ -729,12 +729,12 @@ pub fn run_agent_tool_free(spec: AgentSpec) -> AgentOutcome needs {
                 }
             },
             .ProviderCall { frame, .. } => {
-                trace.tool_call(frame.clone(), ToolStatus.Blocked { reason: tool_deny_code.clone() }, "", 0u64)
+                trace.tool_call(frame.clone(), eval_trace.ToolStatus.Blocked { reason: tool_deny_code.clone() }, "", 0u64)
                 return failed_outcome(trace, run_id, tool_deny_code, reply_acc.text.clone())
             },
             .ToolRequest(req) => {
                 let raw_in = req.raw_frame.unwrap_or("")
-                trace.tool_call(raw_in, ToolStatus.Blocked { reason: tool_deny_code.clone() }, "", 0u64)
+                trace.tool_call(raw_in, eval_trace.ToolStatus.Blocked { reason: tool_deny_code.clone() }, "", 0u64)
                 return failed_outcome(trace, run_id, tool_deny_code, reply_acc.text.clone())
             },
         }

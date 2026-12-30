@@ -92,10 +92,10 @@ pub struct AgentSpec {
 }
 
 pub enum AgentOutcome {
-    Completed { run_id: str, text: str, truncated: bool, trace: Option<EvalTrace> },
-    Cancelled { run_id: str, partial_text: str, trace: Option<EvalTrace> },
-    Stale { run_id: str, partial_text: str, trace: Option<EvalTrace> },
-    Unavailable { run_id: str, partial_text: str, trace: Option<EvalTrace> },
-    TimedOut { run_id: str, partial_text: str, trace: Option<EvalTrace> },
-    Failed { run_id: str, code: str, partial_text: str, trace: Option<EvalTrace> },
+    Completed { run_id: str, text: str, truncated: bool, trace: Option<eval_trace.EvalTrace> },
+    Cancelled { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
+    Stale { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
+    Unavailable { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
+    TimedOut { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
+    Failed { run_id: str, code: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
 }

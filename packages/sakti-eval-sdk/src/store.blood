@@ -1,6 +1,16 @@
-namespace host_blood.evals
+namespace sakti_eval_sdk
 
 pub const EVAL_SCHEMA_VERSION: i64 = 1i64
+
+pub fn eval_db_open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: 0u64,
+        busy_ms: 5_000u64,
+        stmt_cache: .Lru { cap: sql.sqlite.DEFAULT_STMT_CACHE_CAP },
+        trusted: false,
+        scratch: .None,
+    }
+}
 pub const TRACE_CODEC_ZSTD: str = "zstd"
 pub const MAX_TRACE_DECOMPRESS_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
@@ -120,7 +130,7 @@ priv struct GradeRow {
 
 pub fn init_eval_db(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { EvalError } {
     try {
-        provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
+        provide { sql.sqlite.Open(path, eval_db_open_options()) } {
             sql.exec_script(EVAL_SCHEMA_DDL)?
             let ver = EVAL_SCHEMA_VERSION
             let _ = sql.exec(
@@ -134,12 +144,12 @@ pub fn init_eval_db(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails {
     }
 }
 
-pub fn compress_trace(trace: host_blood.agents.runtime.EvalTrace) -> Vec<u8> {
+pub fn compress_trace(trace: eval_trace.EvalTrace) -> Vec<u8> {
     let json = std.json.encode(trace)
     std.compress.zstd.compress(std.bytes.of_str(json).view_of())
 }
 
-pub fn decompress_trace(codec: str, blob: Vec<u8>) -> host_blood.agents.runtime.EvalTrace fails { EvalError } {
+pub fn decompress_trace(codec: str, blob: Vec<u8>) -> eval_trace.EvalTrace fails { EvalError } {
     if codec != TRACE_CODEC_ZSTD {
         fail .CompressionError { message: "unsupported trace codec: ${codec}" }
     }
@@ -149,7 +159,7 @@ pub fn decompress_trace(codec: str, blob: Vec<u8>) -> host_blood.agents.runtime.
     let text = std.text.from_utf8(raw) catch {
         _ => fail .CorruptTrace { message: "trace bytes are not valid utf-8" },
     }
-    std.json.decode<host_blood.agents.runtime.EvalTrace>(text) catch {
+    std.json.decode<eval_trace.EvalTrace>(text) catch {
         _ => fail .CorruptTrace { message: "trace json decode failed" },
     }
 }

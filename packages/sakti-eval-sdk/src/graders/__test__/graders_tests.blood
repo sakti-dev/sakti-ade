@@ -1,0 +1,109 @@
+namespace sakti_eval_sdk.graders.tests
+
+priv fn synth_ctx(final_text: str, events: Vec<eval_trace.TraceEvent>) -> sakti_eval_sdk.GradeCtx {
+    let tr = eval_trace.empty_trace("vibe", "devstral-2")
+    tr.final_text = final_text.clone()
+    tr.duration_ms = 500u64
+    tr.events = events.clone()
+    sakti_eval_sdk.GradeCtx {
+        case_id: "c1",
+        prompt: "p",
+        trace: tr,
+    }
+}
+
+test "trace gates enforce skill ordering, retry loops, and subagent discipline" {
+    let events: Vec<eval_trace.TraceEvent> = [
+        .InvokeAgent {
+            seq: 0u64, ts_ms: 0u64, span_id: "root", parent_span_id: .None,
+            role: .Root, provider: "vibe", model: "devstral-2", prompt: "go",
+        },
+        .SkillEvent {
+            seq: 1u64, ts_ms: 10u64, span_id: "root", parent_span_id: .None,
+            role: .Root, action: .Read, skill_name: "blood", path: "SKILL.md", content_hash: "h1",
+        },
+        .ToolCallEvent {
+            seq: 2u64, ts_ms: 20u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.read_text", call_id: "c1",
+            source: .Codemode, args_json: "{\"p\":\"a\"}", args_hash: "a1",
+            status: .Ok, output_preview: "ok", duration_ms: 5u64,
+        },
+        .ToolCallEvent {
+            seq: 3u64, ts_ms: 30u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.read_text", call_id: "c2",
+            source: .Codemode, args_json: "{\"p\":\"a\"}", args_hash: "a1",
+            status: .Ok, output_preview: "ok", duration_ms: 5u64,
+        },
+        .InvokeAgent {
+            seq: 4u64, ts_ms: 40u64, span_id: "w1", parent_span_id: .Some("root"),
+            role: .Worker { role: "implementer" }, provider: "vibe", model: "devstral-2", prompt: "sub",
+        },
+    ]
+    let ctx = synth_ctx("ok", events)
+    let g_read = sakti_eval_sdk.graders.eval_trace_gate(.ReadSkill { skill: "blood" }, ctx.clone())
+    assert g_read is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+
+    let g_order = sakti_eval_sdk.graders.eval_trace_gate(
+        .RootReadBefore { skill: "blood", tool: "workspace.read_text" }, ctx.clone(),
+    )
+    assert g_order is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+
+    let g_retry = sakti_eval_sdk.graders.eval_trace_gate(.NoRetryLoops { max_repeats: 1u64 }, ctx.clone())
+    assert g_retry is .Some(sakti_eval_sdk.Grade { verdict: .Fail, .. })
+
+    let g_sub = sakti_eval_sdk.graders.eval_trace_gate(.Subagents { min: 1u64, max: 2u64 }, ctx.clone())
+    assert g_sub is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+
+    let g_orphan = sakti_eval_sdk.graders.eval_trace_gate(.NoOrphanSubagents, ctx)
+    assert g_orphan is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+}
+
+test "toolkit scorers compute tool accuracy, trajectory, schema error rate, and efficiency" {
+    let events: Vec<eval_trace.TraceEvent> = [
+        .ToolCallEvent {
+            seq: 1u64, ts_ms: 10u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.read_text", call_id: "c1",
+            source: .Codemode, args_json: "{}", args_hash: "h1",
+            status: .Ok, output_preview: "ok", duration_ms: 2u64,
+        },
+        .ToolCallEvent {
+            seq: 2u64, ts_ms: 20u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "bogus", call_id: "c2",
+            source: .Codemode, args_json: "{}", args_hash: "h2",
+            status: .Error { kind: "unknown_tool" }, output_preview: "err", duration_ms: 1u64,
+        },
+        .ToolCallEvent {
+            seq: 3u64, ts_ms: 30u64, span_id: "root", parent_span_id: .None,
+            role: .Root, tool_name: "workspace.edit_text", call_id: "c3",
+            source: .Codemode, args_json: "{}", args_hash: "h3",
+            status: .Ok, output_preview: "ok", duration_ms: 3u64,
+        },
+    ]
+    let ctx = synth_ctx("ok", events)
+    let acc = sakti_eval_sdk.graders.eval_toolkit_scorer(
+        .ToolCallAccuracy { expected_tools: ["workspace.read_text", "workspace.edit_text"] }, ctx.clone(),
+    )
+    assert acc is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+
+    let traj = sakti_eval_sdk.graders.eval_toolkit_scorer(
+        .TrajectoryAccuracy { ordered_tools: ["workspace.read_text", "workspace.edit_text"] }, ctx.clone(),
+    )
+    assert traj is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+
+    let err_rate = sakti_eval_sdk.graders.eval_toolkit_scorer(.SchemaErrorRate { max_error_rate: 0.2 }, ctx.clone())
+    assert err_rate is .Some(sakti_eval_sdk.Grade { verdict: .Fail, .. })
+
+    let eff = sakti_eval_sdk.graders.eval_toolkit_scorer(.TurnsEfficiency { ideal_calls: 2u64, max_calls: 4u64 }, ctx)
+    assert eff is .Some(sakti_eval_sdk.Grade { verdict: .Pass, .. })
+}
+
+test "judge scorer never coerces Unknown to Pass" {
+    let ctx = synth_ctx("hello", [])
+    let grade = provide { sakti_eval_sdk.NoopJudge } {
+        sakti_eval_sdk.graders.eval_judge_scorer(
+            .RubricJudge { name: "r1", rubric: "check" },
+            ctx,
+        )
+    }
+    assert grade is .Some(sakti_eval_sdk.Grade { verdict: .Unknown, .. })
+}

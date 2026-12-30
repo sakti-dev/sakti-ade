@@ -1,0 +1,285 @@
+namespace sakti_eval_sdk
+
+/// Apply CLI overrides (`--provider`, `--model`, `--thinking`) onto a cloned
+/// target spec. Switching provider without `--model` clears the previous model.
+pub fn apply_target_overrides(
+    base: EvalTarget,
+    provider_opt: Option<str>,
+    model_opt: Option<str>,
+    thinking_opt: Option<str>,
+) -> EvalTarget {
+    let spec = base.spec.clone()
+    let id = base.id.clone()
+    if provider_opt is .Some(next_provider) {
+        if spec.provider != next_provider && model_opt is .None {
+            spec.model = .None
+        }
+        spec.provider = next_provider.clone()
+        id = "${next_provider}-override"
+    }
+    if model_opt is .Some(m) {
+        spec.model = .Some(m.clone())
+        id = "${id}:${m}"
+    }
+    if thinking_opt is .Some(level) {
+        spec.thinking = .Some(level.clone())
+    }
+    spec.id = id.clone()
+    EvalTarget { id: id, spec: spec }
+}
+
+pub fn resolve_targets(suite: Suite, opts: EvalRunOptions) -> Vec<EvalTarget> fails { EvalError } {
+    if opts.target_id.clone() is .Some(tid) {
+        for t in suite.targets.view_of() {
+            if t.id == tid {
+                return [apply_target_overrides(
+                    t.clone(),
+                    opts.override_provider.clone(),
+                    opts.override_model.clone(),
+                    opts.override_thinking.clone(),
+                )]
+            }
+        }
+        fail .NotFound { id: tid }
+    }
+    if opts.override_provider is .Some(_) || opts.override_model is .Some(_) || opts.override_thinking is .Some(_) {
+        let prov = opts.override_provider.clone().unwrap_or("vibe")
+        let adhoc = EvalTarget {
+            id: "adhoc-${prov}",
+            spec: TargetSpec {
+                id: "adhoc-${prov}",
+                provider: prov,
+                role: suite.default_role.clone(),
+                timeout_ms: suite.default_timeout_ms,
+            },
+        }
+        return [apply_target_overrides(
+            adhoc,
+            opts.override_provider.clone(),
+            opts.override_model.clone(),
+            opts.override_thinking.clone(),
+        )]
+    }
+    suite.targets.clone()
+}
+
+pub fn resolve_cases(suite: Suite, opts: EvalRunOptions) -> Vec<Case> fails { EvalError } {
+    if opts.case_id.clone() is .Some(cid) {
+        for c in suite.cases.view_of() {
+            if c.id == cid {
+                return [c.clone()]
+            }
+        }
+        fail .NotFound { id: cid }
+    }
+    suite.cases.clone()
+}
+
+pub fn resolve_judge_spec(default_spec: TargetSpec, opts: EvalRunOptions) -> TargetSpec {
+    let target = EvalTarget { id: "judge", spec: default_spec.clone() }
+    apply_target_overrides(
+        target,
+        opts.judge_provider.clone(),
+        opts.judge_model.clone(),
+        opts.judge_thinking.clone(),
+    ).spec
+}
+
+/// Evaluate all configured gates and scorers on a single trace.
+pub fn grade_trace(
+    ctx: GradeCtx,
+    case_item: Case,
+    tiers: Vec<GraderTier>,
+) -> Vec<Grade> needs { Judge, CustomGrader } {
+    let grades: Vec<Grade> = []
+    let run_trace = tiers.contains(.Trace)
+    let run_dag = tiers.contains(.Dag)
+    let run_toolkit = tiers.contains(.Toolkit)
+    let run_judge = tiers.contains(.Judge)
+    for gate in case_item.gates.view_of() {
+        match gate.clone() {
+            .Custom { name, params_json } => {
+                if run_dag || run_trace {
+                    if CustomGrader.eval_gate(name, params_json, ctx.clone()) is .Some(g) {
+                        grades.push(g)
+                    }
+                }
+            },
+            _ => {
+                if run_trace {
+                    if sakti_eval_sdk.graders.eval_trace_gate(gate.clone(), ctx.clone()) is .Some(g) {
+                        grades.push(g)
+                    }
+                }
+            },
+        }
+    }
+    for scorer in case_item.scorers.view_of() {
+        match scorer.clone() {
+            .Custom { name, params_json } => {
+                if run_dag || run_toolkit {
+                    if CustomGrader.eval_scorer(name, params_json, ctx.clone()) is .Some(g) {
+                        grades.push(g)
+                    }
+                }
+            },
+            _ => {
+                if run_toolkit {
+                    if sakti_eval_sdk.graders.eval_toolkit_scorer(scorer.clone(), ctx.clone()) is .Some(g) {
+                        grades.push(g)
+                        continue
+                    }
+                }
+                if run_judge {
+                    if sakti_eval_sdk.graders.eval_judge_scorer(scorer.clone(), ctx.clone()) is .Some(g) {
+                        grades.push(g)
+                    }
+                }
+            },
+        }
+    }
+    grades
+}
+
+pub struct PlannedTask {
+    pub target: EvalTarget,
+    pub case_item: Case,
+    pub trial_index: u64,
+}
+
+pub fn expand_matrix(targets: Vec<EvalTarget>, cases: Vec<Case>, trials_k: u64) -> Vec<PlannedTask> {
+    let out: Vec<PlannedTask> = []
+    for t in targets.view_of() {
+        for c in cases.view_of() {
+            for k in 0u64..trials_k {
+                out.push(PlannedTask {
+                    target: t.clone(),
+                    case_item: c.clone(),
+                    trial_index: k,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Runs a live eval matrix across `targets × cases × trials` using the
+/// provided `EvalAgentRunner`, `Judge`, `CustomGrader`, and `EvalStore`.
+pub fn run_live_matrix(
+    run_id: str,
+    suite: Suite,
+    opts: EvalRunOptions,
+    meta: RunMeta,
+) -> Vec<CaseRollup> needs {
+    EvalStore, EvalAgentRunner, Judge, CustomGrader, std.sys.Clock,
+} fails { EvalError } {
+    if opts.trials == 0u64 {
+        fail .InvalidConfig { message: "trials must be >= 1" }
+    }
+    let targets = resolve_targets(suite.clone(), opts.clone())?
+    let cases = resolve_cases(suite.clone(), opts.clone())?
+    let tasks = expand_matrix(targets, cases, opts.trials)
+    let tiers: Vec<GraderTier> = if opts.no_judge {
+        [.Trace, .Toolkit, .Dag]
+    } else {
+        [.Trace, .Toolkit, .Dag, .Judge]
+    }
+    let now_base_ms = std.sys.Clock.now() / 1_000_000u64
+    let results: Vec<TrialOutcome> = []
+    for idx in 0u64..tasks.len() {
+        let .Some(task) = tasks.get_cloned(idx) else {
+            fail .ExecutionFailed { message: "missing planned task" }
+        }
+        let exec = EvalAgentRunner.run_trial(
+            run_id.clone(), task.trial_index, task.target.spec.clone(), task.case_item.clone(),
+        )?
+        let ctx = GradeCtx {
+            case_id: task.case_item.id.clone(),
+            prompt: task.case_item.prompt.clone(),
+            trace: exec.trace.clone(),
+            allowed_tools: task.case_item.allowed_tools.clone(),
+        }
+        let grades = grade_trace(ctx, task.case_item.clone(), tiers.clone())
+        let trial_id = "${run_id}:${task.target.id}:${task.case_item.id}:${task.trial_index}"
+        results.push(TrialOutcome {
+            trial: TrialRecord {
+                trial_id: trial_id,
+                run_id: run_id.clone(),
+                target_id: task.target.id.clone(),
+                case_id: task.case_item.id.clone(),
+                trial_index: task.trial_index,
+                provider: task.target.spec.provider.clone(),
+                model: task.target.spec.model.clone().unwrap_or(""),
+                thinking: task.target.spec.thinking.clone(),
+                termination: exec.termination,
+                duration_ms: exec.duration_ms,
+                has_usage: exec.has_usage,
+                input_tokens: exec.input_tokens,
+                output_tokens: exec.output_tokens,
+                cached_tokens: exec.cached_tokens,
+                cost_usd: finite_or_zero(exec.cost_usd),
+                trace_schema_version: exec.trace.schema_version,
+                trace_codec: TRACE_CODEC_ZSTD,
+                trace: exec.trace,
+                created_at_ms: now_base_ms,
+            },
+            grades: grades,
+        })
+    }
+
+    EvalStore.save_run(meta)?
+    let saved_trials: Vec<TrialRecord> = []
+    let saved_grades: Vec<StoredGrade> = []
+    for outcome in results {
+        EvalStore.save_trial(outcome.trial.clone())?
+        EvalStore.save_grades(run_id.clone(), outcome.trial.trial_id.clone(), outcome.grades.clone())?
+        for g in outcome.grades.view_of() {
+            saved_grades.push(StoredGrade {
+                run_id: run_id.clone(),
+                trial_id: outcome.trial.trial_id.clone(),
+                grade: g.clone(),
+            })
+        }
+        saved_trials.push(outcome.trial.clone())
+    }
+    compute_rollups(saved_trials, saved_grades, opts.trials)
+}
+
+/// Replays saved traces from `source_run_id` at `$0` LLM cost.
+pub fn run_replay(
+    new_run_id: str,
+    suite: Suite,
+    source_meta: RunMeta,
+    new_meta: RunMeta,
+    tiers: Vec<GraderTier>,
+) -> Vec<CaseRollup> needs { EvalStore, Judge, CustomGrader } fails { EvalError } {
+    let trials = EvalStore.load_trials_for_run(source_meta.run_id.clone())?
+    EvalStore.save_run(new_meta)?
+    let saved_grades: Vec<StoredGrade> = []
+    for trial in trials.view_of() {
+        let matched_case: Option<Case> = .None
+        for c in suite.cases.view_of() {
+            if c.id == trial.case_id {
+                matched_case = .Some(c.clone())
+                break
+            }
+        }
+        let .Some(case_item) = matched_case else { continue }
+        let ctx = GradeCtx {
+            case_id: case_item.id.clone(),
+            prompt: case_item.prompt.clone(),
+            trace: trial.trace.clone(),
+            allowed_tools: case_item.allowed_tools.clone(),
+        }
+        let grades = grade_trace(ctx, case_item, tiers.clone())
+        EvalStore.save_grades(new_run_id.clone(), trial.trial_id.clone(), grades.clone())?
+        for g in grades.view_of() {
+            saved_grades.push(StoredGrade {
+                run_id: new_run_id.clone(),
+                trial_id: trial.trial_id.clone(),
+                grade: g.clone(),
+            })
+        }
+    }
+    compute_rollups(trials, saved_grades, source_meta.trials_k)
+}

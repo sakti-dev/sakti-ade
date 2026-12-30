@@ -1,34 +1,34 @@
-namespace host_blood.evals.graders
+namespace sakti_eval_sdk.graders
 
-priv fn span_is_root(role: host_blood.agents.runtime.SpanRole) -> bool {
+priv fn span_is_root(role: eval_trace.SpanRole) -> bool {
     role is .Root
 }
 
-priv fn span_is_worker_role(role: host_blood.agents.runtime.SpanRole, target: str) -> bool {
+priv fn span_is_worker_role(role: eval_trace.SpanRole, target: str) -> bool {
     match role {
         .Worker { role: r } => r == target,
         .Root => false,
     }
 }
 
-priv fn pass_grade(name: str, reason: str, seqs: Vec<u64>) -> host_blood.evals.Grade {
-    host_blood.evals.Grade {
+priv fn pass_grade(name: str, reason: str, seqs: Vec<u64>) -> sakti_eval_sdk.Grade {
+    sakti_eval_sdk.Grade {
         grader_name: name.clone(),
         tier: .Trace,
         is_gate: true,
-        score: host_blood.evals.UnitScore.pass(),
+        score: sakti_eval_sdk.UnitScore.pass(),
         verdict: .Pass,
         reason: reason.clone(),
         evidence_seqs: seqs.clone(),
     }
 }
 
-priv fn fail_grade(name: str, reason: str, seqs: Vec<u64>) -> host_blood.evals.Grade {
-    host_blood.evals.Grade {
+priv fn fail_grade(name: str, reason: str, seqs: Vec<u64>) -> sakti_eval_sdk.Grade {
+    sakti_eval_sdk.Grade {
         grader_name: name.clone(),
         tier: .Trace,
         is_gate: true,
-        score: host_blood.evals.UnitScore.fail(),
+        score: sakti_eval_sdk.UnitScore.fail(),
         verdict: .Fail,
         reason: reason.clone(),
         evidence_seqs: seqs.clone(),
@@ -36,7 +36,7 @@ priv fn fail_grade(name: str, reason: str, seqs: Vec<u64>) -> host_blood.evals.G
 }
 
 priv fn skill_read_seqs(
-    events: Vec<host_blood.agents.runtime.TraceEvent>,
+    events: Vec<eval_trace.TraceEvent>,
     skill: str,
 ) -> Vec<u64> {
     let seqs: Vec<u64> = []
@@ -54,7 +54,7 @@ priv fn skill_read_seqs(
 }
 
 priv fn tool_name_seqs(
-    events: Vec<host_blood.agents.runtime.TraceEvent>,
+    events: Vec<eval_trace.TraceEvent>,
     name: str,
 ) -> Vec<u64> {
     let seqs: Vec<u64> = []
@@ -73,9 +73,9 @@ priv fn tool_name_seqs(
 
 /// Evaluates one deterministic Tier 1 trace gate with exact `evidence_seqs`.
 pub fn eval_trace_gate(
-    gate: host_blood.evals.Gate,
-    ctx: host_blood.evals.GradeCtx,
-) -> Option<host_blood.evals.Grade> {
+    gate: sakti_eval_sdk.Gate,
+    ctx: sakti_eval_sdk.GradeCtx,
+) -> Option<sakti_eval_sdk.Grade> {
     let events = ctx.trace.events.clone()
     match gate {
         .ReadSkill { skill } => {
@@ -296,7 +296,7 @@ pub fn eval_trace_gate(
             if ctx.trace.termination is .Completed {
                 .Some(pass_grade("completed_cleanly", "run completed normally", []))
             } else {
-                let lbl = host_blood.agents.runtime.termination_label(ctx.trace.termination.clone())
+                let lbl = eval_trace.termination_label(ctx.trace.termination.clone())
                 .Some(fail_grade("completed_cleanly", "terminated as ${lbl}", []))
             }
         },
