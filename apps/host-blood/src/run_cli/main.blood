@@ -14,6 +14,10 @@ pub struct RunRequest {
     pub model: Option<str> = .None,
     pub thinking: Option<str> = .None,
     pub role: str = "worker",
+    pub mode: str = "single",
+    pub max_repairs: u64 = 1u64,
+    pub max_ticks: u64 = 200u64,
+    pub keep_git: bool = false,
     pub timeout_ms: u64 = 60_000u64,
     pub cwd: str = ".",
     pub request_id: str = "sakti-run",
@@ -267,6 +271,9 @@ priv fn merge_codemode_events(
 }
 
 priv fn load_codemode_helper_bin() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p)
+    }
     if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_BIN") is .Some(p) && !p.trim().is_empty() {
         return .Some(p)
     }
@@ -578,7 +585,7 @@ priv fn next_arg(args: Vec<str>, idx: u64) -> Option<str> {
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage:")
-    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
+    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--mode <single|seq|dag|max>] [--max-repairs N] [--max-ticks N] [--keep-git] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
     std.sys.Stdio.eprintln("  sakti-run validate-dag   # reads ValidateDagRequest JSON from stdin, writes ValidateDagResponse JSON to stdout")
 }
 
@@ -721,7 +728,13 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
 /// Headless single-turn runner binary (`sakti-run`) used by external `sakti-evals`
 /// and Harbor / Terminal-Bench (`harbor/sakti_agent.py`).
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        http.DnsLookup,
+        host_blood.toolkits.scripts.ScriptBridge,
+        workspace_layer.XattrBridge,
+    } {
         let args = std.os.args()
         if !args.is_empty() && args[0u64] == "validate-dag" {
             let raw_opt: Option<str> = try {
@@ -753,6 +766,10 @@ pub fn main() -> u8 {
         let model: Option<str> = .None
         let thinking: Option<str> = .None
         let role = "worker"
+        let mode = "single"
+        let max_repairs: u64 = 1u64
+        let max_ticks: u64 = 200u64
+        let keep_git = false
         let timeout_ms: u64 = 60_000u64
         let cwd = "."
         let request_id = "sakti-run"
@@ -770,6 +787,22 @@ pub fn main() -> u8 {
                 "--model" => { if next_arg(args.clone(), i) is .Some(v) { model = .Some(v); i += 2u64; continue } },
                 "--thinking" => { if next_arg(args.clone(), i) is .Some(v) { thinking = .Some(v); i += 2u64; continue } },
                 "--role" => { if next_arg(args.clone(), i) is .Some(v) { role = v; i += 2u64; continue } },
+                "--mode" => { if next_arg(args.clone(), i) is .Some(v) { mode = v; i += 2u64; continue } },
+                "--max-repairs" => {
+                    if next_arg(args.clone(), i) is .Some(v) {
+                        max_repairs = (try std.num.parse_u64(v)).ok().unwrap_or(1u64)
+                        i += 2u64
+                        continue
+                    }
+                },
+                "--max-ticks" => {
+                    if next_arg(args.clone(), i) is .Some(v) {
+                        max_ticks = (try std.num.parse_u64(v)).ok().unwrap_or(200u64)
+                        i += 2u64
+                        continue
+                    }
+                },
+                "--keep-git" => { keep_git = true },
                 "--timeout-ms" => {
                     if next_arg(args.clone(), i) is .Some(v) {
                         timeout_ms = (try std.num.parse_u64(v)).ok().unwrap_or(60_000u64)
@@ -823,6 +856,10 @@ pub fn main() -> u8 {
                 model: model,
                 thinking: thinking,
                 role: role,
+                mode: mode,
+                max_repairs: max_repairs,
+                max_ticks: max_ticks,
+                keep_git: keep_git,
                 timeout_ms: timeout_ms,
                 cwd: cwd,
                 request_id: request_id,
@@ -832,7 +869,26 @@ pub fn main() -> u8 {
             }
         }
 
-        let trace = match execute_run(req) {
+        let trace_res: Result<eval_trace.EvalTrace, str> = if req.mode == "single" {
+            execute_run(req)
+        } else if req.mode == "seq" || req.mode == "dag" || req.mode == "max" {
+            host_blood.run_bench_mission(host_blood.BenchMissionRequest {
+                provider: req.provider,
+                model: req.model,
+                thinking: req.thinking,
+                mode: req.mode,
+                cwd: req.cwd,
+                request_id: req.request_id,
+                prompt: req.prompt,
+                timeout_ms: req.timeout_ms,
+                max_repairs: req.max_repairs,
+                max_ticks: req.max_ticks,
+                keep_git: req.keep_git,
+            })
+        } else {
+            .Err("invalid --mode '${req.mode}' (expected single, seq, dag, or max)")
+        }
+        let trace = match trace_res {
             .Ok(tr) => tr,
             .Err(msg) => {
                 std.sys.Stdio.eprintln("error: ${msg}")

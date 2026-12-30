@@ -1,0 +1,634 @@
+namespace host_blood
+
+/// Configuration for one headless, zero-human-input benchmark Mission run.
+/// Drives `Specify -> Build -> Verify (with capped auto-repair) -> Merge`
+/// against `--cwd` inside a throwaway SQLite DB without Captain or UI gates.
+pub struct BenchMissionRequest {
+    pub provider: str,
+    pub model: Option<str> = .None,
+    pub thinking: Option<str> = .None,
+    pub mode: str,
+    pub cwd: str,
+    pub request_id: str,
+    pub prompt: str,
+    pub timeout_ms: u64 = 180_000u64,
+    pub max_repairs: u64 = 1u64,
+    pub max_ticks: u64 = 200u64,
+    pub keep_git: bool = false,
+}
+
+@derive(std.Json)
+priv struct BenchMissionSummary {
+    pub mode: str,
+    pub provider: str,
+    pub model: str,
+    pub mission_id: str,
+    pub build_id: Option<str> = .None,
+    pub phase: str,
+    pub repairs_used: u64,
+    pub max_repairs: u64,
+    pub slices_total: u64,
+    pub slices_integrated: u64,
+    pub board_posts: u64,
+    pub merged: bool,
+    pub ticks: u64,
+    pub created_git: bool,
+    pub error: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct BenchBrief {
+    pub title: str,
+    pub objective: str,
+    pub constraints: Vec<str>,
+    pub acceptance_criteria: Vec<str>,
+    pub exploration_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct BenchMemberProject {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+}
+
+priv fn bench_valid_mode(mode: str) -> bool {
+    mode == "seq" || mode == "dag" || mode == "max"
+}
+
+priv fn bench_selection(req: BenchMissionRequest) -> Result<host_blood.contracts.Selection, str> {
+    let .Some(spec) = host_blood.agents.provider_spec_by_id(req.provider.clone()) else {
+        return .Err("unknown provider: ${req.provider}")
+    }
+    let options: Map<str, str> = Map.new()
+    if req.thinking.clone() is .Some(level) && !level.trim().is_empty() {
+        options.insert(spec.thinking_wire_key.clone(), level.trim())
+    }
+    .Ok(host_blood.contracts.Selection {
+        configuration: host_blood.contracts.Configuration {
+            agent_id: spec.agent_id.clone(),
+            model: req.model.clone(),
+            options: options,
+        },
+    })
+}
+
+priv fn bench_migrations_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SAKTI_BLOOD_MIGRATIONS_DIR") is .Some(raw) && !raw.trim().is_empty() {
+        return .Some(raw.trim())
+    }
+    if std.sys.Fs.exists("apps/host-blood/migrations") ?? false {
+        return .Some("apps/host-blood/migrations")
+    }
+    if std.sys.Fs.exists("migrations") ?? false {
+        return .Some("migrations")
+    }
+    .None
+}
+
+priv fn bench_codemode_helper() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    if std.sys.Env.var("SAKTI_BLOOD_CODEMODE_BIN") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    if std.sys.Env.var("SAKTI_CODEMODE_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    .None
+}
+
+priv fn bench_abs_dir(cwd: str) -> Result<str, str> needs { std.sys.Process } {
+    if cwd.starts_with("/") {
+        return .Ok(std.path.normalize(cwd))
+    }
+    let cmd = std.sys.command("pwd")
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = out_opt else {
+        return .Err("failed to resolve working directory")
+    }
+    let base = out.stdout.trim()
+    if cwd == "." || cwd.is_empty() {
+        return .Ok(base)
+    }
+    .Ok(std.path.normalize(std.path.join(base, cwd)))
+}
+
+priv fn bench_ensure_git(abs_cwd: str) -> Result<bool, str> needs { std.sys.Process } {
+    let check = std.sys.command("git")
+    std.sys.arg(mut check, "-C")
+    std.sys.arg(mut check, abs_cwd.clone())
+    std.sys.arg(mut check, "rev-parse")
+    std.sys.arg(mut check, "--is-inside-work-tree")
+    let check_out: Option<std.sys.Output> = try std.sys.Process.run(check)
+    if check_out is .Some(o) && o.stdout.trim() == "true" {
+        return .Ok(false)
+    }
+    let init = std.sys.command("git")
+    std.sys.arg(mut init, "-C")
+    std.sys.arg(mut init, abs_cwd.clone())
+    std.sys.arg(mut init, "init")
+    std.sys.arg(mut init, "-b")
+    std.sys.arg(mut init, "main")
+    let init_out: Option<std.sys.Output> = try std.sys.Process.run(init)
+    if init_out.is_none() {
+        return .Err("git init failed in ${abs_cwd}")
+    }
+    let add = std.sys.command("git")
+    std.sys.arg(mut add, "-C")
+    std.sys.arg(mut add, abs_cwd.clone())
+    std.sys.arg(mut add, "add")
+    std.sys.arg(mut add, "-A")
+    let _add: Option<std.sys.Output> = try std.sys.Process.run(add)
+    let commit = std.sys.command("git")
+    std.sys.arg(mut commit, "-C")
+    std.sys.arg(mut commit, abs_cwd.clone())
+    std.sys.arg(mut commit, "-c")
+    std.sys.arg(mut commit, "user.name=sakti-bench")
+    std.sys.arg(mut commit, "-c")
+    std.sys.arg(mut commit, "user.email=bench@local")
+    std.sys.arg(mut commit, "commit")
+    std.sys.arg(mut commit, "--allow-empty")
+    std.sys.arg(mut commit, "-m")
+    std.sys.arg(mut commit, "bench baseline")
+    let commit_out: Option<std.sys.Output> = try std.sys.Process.run(commit)
+    if commit_out.is_none() {
+        return .Err("git baseline commit failed in ${abs_cwd}")
+    }
+    .Ok(true)
+}
+
+priv fn bench_build_env_patch(
+    db_path: str,
+    data_dir: str,
+    abs_cwd: str,
+) -> Result<std.sys.EnvPatch, str> needs { std.sys.Env } {
+    let p = std.sys.EnvPatch.new()
+    let filled: Result<std.sys.EnvPatch, std.Malformed> = try {
+        let p = p.set("SAKTI_BLOOD_PLAN_DB", db_path)?
+        let p = p.set("SAKTI_BLOOD_DATA_DIR", data_dir)?
+        let p = p.set("SAKTI_BLOOD_VIBE_CWD", abs_cwd)?
+        let p = p.set("SAKTI_BLOOD_SPECIFY", "1")?
+        let p = p.set("SAKTI_BLOOD_BUILD", "1")?
+        let p = p.set("SAKTI_BLOOD_MULTI_PROJECT", "1")?
+        let p = p.set("SAKTI_BLOOD_VERIFY", "1")?
+        let p = p.set("SAKTI_BLOOD_MERGE", "1")?
+        if bench_codemode_helper() is .Some(helper) {
+            let p = p.set("SAKTI_BLOOD_CODEMODE_HELPER", helper)?
+            p
+        } else {
+            p
+        }
+    }
+    match filled {
+        .Ok(patch) => .Ok(patch),
+        .Err(_) => .Err("failed to build env overlay"),
+    }
+}
+
+priv fn bench_uuid() -> Result<str, str> needs { std.sys.Random } {
+    let u = std.Uuid.v4() catch {
+        std.os.Errno { .. } => return .Err("failed to generate uuid"),
+    }
+    .Ok(std.Uuid.text(u))
+}
+
+priv fn bench_seed_mission(
+    db_path: str,
+    project: host_blood.projects.Project,
+    prompt: str,
+    selection: host_blood.contracts.Selection,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let mission_id = bench_uuid()?
+    let proposal_id = bench_uuid()?
+    let origin_id = bench_uuid()?
+    let conversation_id = bench_uuid()?
+    let brief_json = std.json.encode(BenchBrief {
+        title: "Benchmark task",
+        objective: prompt.clone(),
+        constraints: ["No human user is available; do not ask clarifying questions."],
+        acceptance_criteria: ["All task requirements verified in the workspace."],
+        exploration_ids: [],
+    })
+    let member_json = std.json.encode(BenchMemberProject {
+        project_id: project.project_id.clone(),
+        name: project.name.clone(),
+        root_path: project.root_path.clone(),
+    })
+    let sel_json = std.json.encode(selection)
+    let spec_proposal_json = std.json.encode(host_blood.missions.specify.Proposal {
+        markdown: prompt.clone(),
+        projects: [project.project_id.clone()],
+        deliverables: [],
+        verification_check: .None,
+    })
+    let seeded: Option<()> = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+                    [sql.text(proposal_id.clone()), sql.text(origin_id)],
+                )?
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,'{}')",
+                    [sql.text(proposal_id.clone()), sql.text(brief_json.clone())],
+                )?
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,?,?)",
+                    [
+                        sql.text(mission_id.clone()),
+                        sql.text(proposal_id),
+                        sql.text(conversation_id),
+                        sql.text(brief_json),
+                        sql.text(sel_json),
+                    ],
+                )?
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
+                    [sql.text(mission_id.clone()), sql.text(project.project_id.clone()), sql.text(member_json)],
+                )?
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,NULL,NULL)",
+                    [sql.text(mission_id.clone())],
+                )?
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+                    [sql.text(mission_id.clone()), sql.text(spec_proposal_json)],
+                )?
+                ()
+            })?
+        }
+    }
+    if seeded is .None {
+        return .Err("failed to seed benchmark mission")
+    }
+    .Ok(mission_id)
+}
+
+priv fn bench_count(db_path: str, query: str, param: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let out: Option<i64> = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.scalar<i64>(query, [sql.text(param)])?
+        }
+    }
+    match out {
+        .Some(v) if v > 0i64 => v.to_u64(),
+        _ => 0u64,
+    }
+}
+
+@derive(sql.Row)
+priv struct BenchTextRow {
+    pub value: str,
+}
+
+priv fn bench_latest_specify_turn_done(db_path: str, mission_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Option<Option<BenchTextRow>> = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.query_opt<BenchTextRow>(
+                "SELECT state AS value FROM specify_turns WHERE mission_id=? ORDER BY seq DESC LIMIT 1",
+                [sql.text(mission_id)],
+            )?
+        }
+    }
+    match out {
+        .Some(.Some(row)) => .Some(row.value),
+        _ => .None,
+    }
+}
+
+priv fn bench_record_orchestration_approval(
+    db_path: str,
+    mission_id: str,
+    submission_id: str,
+    revision: u32,
+    mode: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let req_id = bench_uuid()?
+    let saved: Option<()> = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = host_blood.db.sql_exec_tx(tx,
+                    "INSERT OR REPLACE INTO orchestration_approvals(mission_id,submission_id,revision,mode,request_id) VALUES(?,?,?,?,?)",
+                    [
+                        sql.text(mission_id),
+                        sql.text(submission_id),
+                        sql.int(revision.to_i64()),
+                        sql.text(mode),
+                        sql.text(req_id),
+                    ],
+                )?
+                ()
+            })?
+        }
+    }
+    if saved is .None { return .Err("failed to record orchestration approval") }
+    .Ok(())
+}
+
+priv fn bench_trace(
+    req: BenchMissionRequest,
+    summary: BenchMissionSummary,
+    started_ns: u64,
+    term: eval_trace.TerminationReason,
+) -> eval_trace.EvalTrace needs { std.sys.Clock } {
+    let duration_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+    let tr = eval_trace.empty_trace(req.provider.clone(), req.model.clone().unwrap_or(""))
+    tr.termination = term.clone()
+    tr.duration_ms = duration_ms
+    tr.final_text = std.json.encode(summary)
+    tr
+}
+
+/// Runs one headless benchmark Mission (`seq`, `dag`, or `max`) with zero
+/// human input using the real Host tick loop inside an isolated temp SQLite DB.
+pub fn run_bench_mission(req: BenchMissionRequest) -> Result<eval_trace.EvalTrace, str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    host_blood.toolkits.scripts.ScriptBridge, workspace_layer.XattrBridge,
+} {
+    let started_ns = std.sys.Clock.now()
+    if !bench_valid_mode(req.mode.clone()) {
+        return .Err("invalid bench mission mode: ${req.mode}")
+    }
+    let selection = bench_selection(req.clone())?
+    let .Some(mig_dir) = bench_migrations_dir() else {
+        return .Err("missing migrations dir (set SAKTI_BLOOD_MIGRATIONS_DIR)")
+    }
+    let abs_cwd = bench_abs_dir(req.cwd.clone())?
+    let created_git = bench_ensure_git(abs_cwd.clone())?
+    defer {
+        if created_git && !req.keep_git {
+            std.sys.Fs.remove_tree(std.path.join(abs_cwd.clone(), ".git")) ?? ()
+        }
+    }
+
+    let nonce = bench_uuid()?
+    let temp_dir = "/tmp/sakti-bench-${nonce}"
+    if (try std.sys.Fs.create_dir_mode(temp_dir.clone(), 0o700u32)).is_err() {
+        return .Err("failed to create temp bench dir ${temp_dir}")
+    }
+    defer { std.sys.Fs.remove_tree(temp_dir.clone()) ?? () }
+    let db_path = std.path.join(temp_dir.clone(), "host.sqlite3")
+    let data_dir = std.path.join(temp_dir.clone(), "data")
+    if (try std.sys.Fs.make_dir_all(data_dir.clone())).is_err() {
+        return .Err("failed to create temp bench data dir")
+    }
+    let _ = host_blood.db.prepare_db_at(db_path.clone(), mig_dir) catch {
+        _ => return .Err("failed to initialize bench SQLite DB"),
+    }
+    let _ = host_blood.projects.startup_layer_runtime(data_dir.clone()) catch {
+        _ => return .Err("failed to initialize workspace_layer runtime"),
+    }
+
+    let project = provide {
+        host_blood.projects.SqliteStore(db_path.clone()),
+        host_blood.projects.GitCheckoutResolver,
+    } {
+        host_blood.projects.register(abs_cwd.clone()) catch {
+            _ => return .Err("failed to register project at ${abs_cwd}"),
+        }
+    }.project
+    let mission_id = bench_seed_mission(db_path.clone(), project, req.prompt.clone(), selection.clone())?
+    let patch = bench_build_env_patch(db_path.clone(), data_dir.clone(), abs_cwd.clone())?
+    let deadline_ns = started_ns + req.timeout_ms * 1_000_000u64
+
+    provide { std.sys.Env.Overlay(patch) } {
+        let initial_prompt = "Automated benchmark run (no human user available). Do not ask clarifying questions; state assumptions clearly, propose the deliverable specification, and submit orchestration with seq, dag, and max modes for target mode '${req.mode}'.\n\nTask:\n${req.prompt}"
+        let first_req_id = bench_uuid()?
+        let accepted_first: Option<host_blood.missions.specify.AcceptOutcome> = try {
+            provide {
+                host_blood.missions.specify.Store.Sqlite(db_path.clone()),
+                host_blood.agents.Profiles.Sqlite(db_path.clone()),
+                host_blood.agents.Preferences.Sqlite(db_path.clone()),
+                host_blood.agents.Selections.Live,
+                host_blood.agents.providers.ManagedCatalog(
+                    std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? "",
+                    abs_cwd.clone(),
+                    abs_cwd.clone(),
+                ),
+            } {
+                host_blood.missions.specify.accept_configured(
+                    db_path.clone(),
+                    mission_id.clone(),
+                    host_blood.missions.specify.TurnRequest {
+                        request_id: first_req_id,
+                        text: initial_prompt,
+                        selection: .Some(selection.clone()),
+                    },
+                    .Some(selection.clone()),
+                )?
+            }
+        }
+        if accepted_first is .None {
+            return .Err("failed to queue initial Specify turn")
+        }
+
+        let nudged = false
+        let build_id: Option<str> = .None
+        let repairs_used: u64 = 0u64
+        let merged = false
+        let phase = "specify"
+        let err_msg: Option<str> = .None
+        let ticks: u64 = 0u64
+
+        while ticks < req.max_ticks {
+            if std.sys.Clock.now() >= deadline_ns {
+                err_msg = .Some("timeout")
+                break
+            }
+            ticks += 1u64
+            let did_work = false
+            if specify_tick(db_path.clone(), false) > 0 { did_work = true }
+            if leader_background_tick(db_path.clone()) > 0 { did_work = true }
+            if multi_worker_tick(db_path.clone()) > 0 { did_work = true }
+            if multi_tick(db_path.clone(), false) > 0 { did_work = true }
+            if build_tick(db_path.clone(), false) > 0 { did_work = true }
+            if delivery_tick(db_path.clone(), false) > 0 { did_work = true }
+            if merge_tick(db_path.clone(), false) > 0 { did_work = true }
+
+            if build_id is .None {
+                let preview = (try host_blood.missions.specify.read_orchestration_preview(db_path.clone(), mission_id.clone())).ok().unwrap_or(.None)
+                if preview is .Some(sub) {
+                    if bench_record_orchestration_approval(
+                        db_path.clone(), mission_id.clone(), sub.submission_id, sub.revision, req.mode.clone(),
+                    ) is .Err(e) {
+                        err_msg = .Some(e)
+                        break
+                    }
+                    let confirm_req = bench_uuid()?
+                    let _confirmed: Option<host_blood.missions.specify.Review> = try {
+                        provide { host_blood.missions.specify.Store.Sqlite(db_path.clone()) } {
+                            host_blood.missions.specify.Store.confirm(
+                                mission_id.clone(), confirm_req, sub.revision.to_u64(), host_blood.util.now_ms(),
+                            )?
+                        }
+                    }
+                    let build_req_id = bench_uuid()?
+                    let approved: Option<host_blood.missions.delivery.Accepted> = try {
+                        provide {
+                            host_blood.missions.delivery.Scheduler.Sqlite(db_path.clone()),
+                            host_blood.projects.SqliteStore(db_path.clone()),
+                            host_blood.projects.GitCheckoutResolver,
+                            host_blood.projects.onboarding.Review.Git,
+                        } {
+                            host_blood.missions.delivery.approve_registered_with_selections(
+                                db_path.clone(),
+                                mission_id.clone(),
+                                host_blood.missions.delivery.BuildRequest {
+                                    request_id: build_req_id,
+                                    revision: sub.revision.to_u64(),
+                                },
+                                .Some(host_blood.missions.delivery.BuildSelections {
+                                    worker: selection.clone(),
+                                    verify: selection.clone(),
+                                }),
+                            )?
+                        }
+                    }
+                    match approved {
+                        .Some(acc) => {
+                            build_id = .Some(acc.graph.build_id.clone())
+                            phase = "build"
+                            continue
+                        },
+                        .None => {
+                            err_msg = .Some("build_approval_failed")
+                            break
+                        },
+                    }
+                }
+                if bench_latest_specify_turn_done(db_path.clone(), mission_id.clone()) is .Some(st) {
+                    if st == "failed" || st == "cancelled" || st == "interrupted" {
+                        err_msg = .Some("specify_${st}")
+                        break
+                    }
+                    if st == "completed" {
+                        if nudged {
+                            err_msg = .Some("specify_missing_orchestration")
+                            break
+                        }
+                        nudged = true
+                        let nudge_id = bench_uuid()?
+                        let _nudge: Option<host_blood.missions.specify.AcceptOutcome> = try {
+                            provide {
+                                host_blood.missions.specify.Store.Sqlite(db_path.clone()),
+                                host_blood.agents.Profiles.Sqlite(db_path.clone()),
+                                host_blood.agents.Preferences.Sqlite(db_path.clone()),
+                                host_blood.agents.Selections.Live,
+                                host_blood.agents.providers.ManagedCatalog(
+                                    std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? "",
+                                    abs_cwd.clone(),
+                                    abs_cwd.clone(),
+                                ),
+                            } {
+                                host_blood.missions.specify.accept_configured(
+                                    db_path.clone(),
+                                    mission_id.clone(),
+                                    host_blood.missions.specify.TurnRequest {
+                                        request_id: nudge_id,
+                                        text: "No human user is available. State your assumptions and submit the proposal and orchestration with seq, dag, and max modes now.",
+                                        selection: .Some(selection.clone()),
+                                    },
+                                    .Some(selection.clone()),
+                                )?
+                            }
+                        }
+                        continue
+                    }
+                }
+            } else if build_id.clone() is .Some(bid) {
+                let rview = (try host_blood.missions.delivery.review_view(db_path.clone(), bid.clone())).ok().unwrap_or(.None)
+                if rview is .Some(rv) {
+                    phase = rv.phase.clone()
+                    if rv.review is .Some(rev) {
+                        match rev.verdict {
+                            .Passed => {
+                                let merge_req_id = bench_uuid()?
+                                let _merged: Option<()> = try {
+                                    provide {
+                                        host_blood.missions.delivery.Scheduler.Sqlite(db_path.clone()),
+                                        host_blood.projects.SqliteStore(db_path.clone()),
+                                        host_blood.projects.GitCheckoutResolver,
+                                        host_blood.missions.merge.Git.Host,
+                                        host_blood.missions.delivery.Merger.Sqlite(db_path.clone(), true),
+                                    } {
+                                        let _ = host_blood.missions.delivery.Merger.approve(
+                                            mission_id.clone(),
+                                            host_blood.missions.delivery.MergeRequest {
+                                                request_id: merge_req_id,
+                                                review_id: rev.review_id.clone(),
+                                            },
+                                            rev,
+                                        )?
+                                        let _ = host_blood.missions.delivery.Merger.tick()?
+                                        if host_blood.missions.delivery.Merger.current(bid.clone())? is .Some(mr) {
+                                            if mr.phase == "merged" || mr.phase == "completed" {
+                                                merged = true
+                                            }
+                                        }
+                                    }
+                                }
+                                if merged {
+                                    phase = "done"
+                                    break
+                                }
+                            },
+                            .ChangesRequested { .. } => {
+                                if repairs_used >= req.max_repairs {
+                                    err_msg = .Some("verify_changes_requested_max_repairs")
+                                    break
+                                }
+                                repairs_used += 1u64
+                                let _ = try host_blood.missions.delivery.queue_review(db_path.clone(), bid.clone())
+                                continue
+                            },
+                            .Blocked { code } => {
+                                err_msg = .Some("verify_blocked:${code}")
+                                break
+                            },
+                        }
+                    }
+                }
+            }
+            if !did_work {
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+
+        let bid_for_count = build_id.clone().unwrap_or("")
+        let slices_total = if bid_for_count.is_empty() { 0u64 } else {
+            bench_count(db_path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE build_id=?", bid_for_count.clone())
+        }
+        let slices_integrated = if bid_for_count.is_empty() { 0u64 } else {
+            bench_count(db_path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE build_id=? AND state='integrated'", bid_for_count.clone())
+        }
+        let board_posts = if bid_for_count.is_empty() { 0u64 } else {
+            bench_count(db_path.clone(), "SELECT count(*) FROM board_posts WHERE build_id=?", bid_for_count)
+        }
+        let summary = BenchMissionSummary {
+            mode: req.mode.clone(),
+            provider: req.provider.clone(),
+            model: req.model.clone().unwrap_or(""),
+            mission_id: mission_id,
+            build_id: build_id,
+            phase: phase,
+            repairs_used: repairs_used,
+            max_repairs: req.max_repairs,
+            slices_total: slices_total,
+            slices_integrated: slices_integrated,
+            board_posts: board_posts,
+            merged: merged,
+            ticks: ticks,
+            created_git: created_git,
+            error: err_msg.clone(),
+        }
+        let term: eval_trace.TerminationReason = match err_msg {
+            .None => .Completed,
+            .Some("timeout") => .Timeout,
+            .Some(code) => .Error { code },
+        }
+        .Ok(bench_trace(req, summary, started_ns, term))
+    }
+}
