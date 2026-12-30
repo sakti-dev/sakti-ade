@@ -1,6 +1,7 @@
 """Exercise fresh and adopted databases through the packaged Blood Host."""
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -21,11 +22,30 @@ from plan_to_delivery import check_plan_to_delivery
 from projects_parity import DB_FILE, RustHost, envelope, git, iroh_host, make_checkout, sqlite_snapshot
 
 
+def resolve_probe(package):
+    env_probe = os.environ.get("SAKTI_IROH_PROBE")
+    if env_probe:
+        probe = Path(env_probe).resolve()
+        assert probe.is_file(), f"missing SAKTI_IROH_PROBE: {probe}"
+        return probe
+    for candidate in (
+        package / "bin" / "sakti-iroh-probe",
+        Path(__file__).resolve().parents[3] / "target" / "debug" / "sakti-iroh-probe",
+    ):
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(
+        "missing sakti-iroh-probe; build it with "
+        "`forge build --locked -p sakti-iroh-ffi --bin sakti-iroh-probe --jobs 2` "
+        "or set SAKTI_IROH_PROBE"
+    )
+
+
 def delivery(package, database, home, *, adopted_project=None, toolkits=False):
     database.parent.mkdir(parents=True, exist_ok=True)
     home.mkdir()
     check_plan_to_delivery(
-        package / "bin" / "sakti-host-blood",
+        resolve_probe(package),
         None,
         database,
         home,
@@ -143,8 +163,10 @@ for line in sys.stdin:
         }),
     }
 
+    probe = resolve_probe(package)
+
     def host(*, crash=False):
-        return iroh_host(package / "bin" / "sakti-host-blood", None,
+        return iroh_host(probe, None,
                          database, plan_env=plan_env, packaged=package / "bin" / "sakti-host-blood",
                          crash=crash)
 
