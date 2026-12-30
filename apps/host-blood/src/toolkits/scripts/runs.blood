@@ -770,7 +770,7 @@ pub fn sync_session_layered_scripts(
         detect_manager_from_overlay(stack.view_of())
     }
     for row in live.view_of() {
-        let _ = try process_request(ProcessRequest { operation: "stop", run_id: row.run_id.clone() })
+        let _ = try stop_script_by_id(row.run_id.clone())
     }
     let refreshed: Option<workspace_layer.PreviewDirs> = try {
         provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {

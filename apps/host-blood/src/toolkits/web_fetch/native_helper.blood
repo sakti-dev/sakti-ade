@@ -1,0 +1,383 @@
+namespace host_blood.toolkits.workspace
+
+// Pure Blood native web_fetch engine replacing the Rust `sakti-web-fetch` binary.
+// Uses `pkg/http` (`http.Client.Live` + `http.Client.Decompress`) with a
+// fail-closed `http.HostLookup` SSRF guard, manual redirect loop, and bounded
+// HTML -> text / markdown extraction.
+
+pub const NATIVE_MAX_RAW_BYTES: u64 = 5u64 * 1024u64 * 1024u64
+pub const NATIVE_MAX_REDIRECTS: u64 = 10u64
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_ipv4(text: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = text.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let octets: Vec<u8> = []
+    for part in parts {
+        if part.is_empty() || part.len() > 3u64 {
+            return .None
+        }
+        let val: u64 = 0u64
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !is_ascii_digit(b) {
+                return .None
+            }
+            val = val * 10u64 + (b - '0').to_u64()
+        }
+        if val > 255u64 {
+            return .None
+        }
+        octets.push(val.to_u8())
+    }
+    .Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+/// True when an IPv4 address is loopback, private, link-local, CGNAT, unspecified,
+/// documentation, multicast, or reserved (must never be fetched by `web_fetch`).
+pub fn is_blocked_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    let _ = d
+    if a == 0u8 || a == 10u8 || a == 127u8 { return true }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }
+    if a == 169u8 && b == 254u8 { return true }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    if a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8) { return true }
+    if a == 192u8 && b == 168u8 { return true }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return true }
+    if a == 198u8 && b == 51u8 && c == 100u8 { return true }
+    if a == 203u8 && b == 0u8 && c == 113u8 { return true }
+    if a >= 224u8 { return true }
+    false
+}
+
+/// True when an IP literal (IPv4 or IPv6) must be blocked by SSRF policy.
+pub fn is_blocked_ip(ip: str) -> bool {
+    let clean = ip.trim()
+    let unwrapped = if clean.starts_with("[") && clean.ends_with("]") && clean.len() > 2u64 {
+        clean[1u64..clean.len() - 1u64].clone()
+    } else {
+        clean
+    }
+    if parse_ipv4(unwrapped.clone()) is .Some((a, b, c, d)) {
+        return is_blocked_ipv4(a, b, c, d)
+    }
+    let low = to_ascii_lower(unwrapped.clone())
+    if low == "::" || low == "::1" || low == "0:0:0:0:0:0:0:0" || low == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    if low.starts_with("::ffff:") {
+        let mapped = low[7u64..low.len()].clone()
+        if parse_ipv4(mapped) is .Some((a, b, c, d)) {
+            return is_blocked_ipv4(a, b, c, d)
+        }
+        return true
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8).
+    if low.starts_with("fc") || low.starts_with("fd")
+        || low.starts_with("fe8") || low.starts_with("fe9")
+        || low.starts_with("fea") || low.starts_with("feb")
+        || low.starts_with("ff") {
+        return true
+    }
+    // Unknown non-IPv4 colon format with zone id (`%`) is rejected conservatively.
+    if low.contains("%") {
+        return true
+    }
+    false
+}
+
+/// True when a hostname is forbidden before DNS lookup.
+pub fn is_blocked_hostname(host: str) -> bool {
+    let low = to_ascii_lower(host.trim())
+    if low.is_empty() { return true }
+    if low == "localhost" || low.ends_with(".localhost") || low == "metadata.google.internal" {
+        return true
+    }
+    if parse_ipv4(low.clone()) is .Some(_) || low.contains(":") {
+        return is_blocked_ip(low)
+    }
+    false
+}
+
+/// Extract `(scheme, host, origin, path_and_query)` from an `http://` or `https://` URL.
+/// Rejects userinfo (`@`), non-HTTP schemes, empty hosts, and control characters.
+pub fn parse_fetch_url(raw: str) -> (str, str, str, str) fails { WebFetchError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.contains("\r") || trimmed.contains("\n") || trimmed.contains("\0") {
+        fail .InvalidUrl { message: "invalid url" }
+    }
+    let low = to_ascii_lower(trimmed.clone())
+    let (scheme, rest) = if low.starts_with("https://") {
+        ("https", trimmed[8u64..trimmed.len()].clone())
+    } else if low.starts_with("http://") {
+        ("http", trimmed[7u64..trimmed.len()].clone())
+    } else {
+        fail .InvalidUrl { message: "url must use http:// or https://" }
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0u64..auth_end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        fail .InvalidUrl { message: "url must not contain credentials" }
+    }
+    let host = if authority.starts_with("[") {
+        let close = authority.find("]") catch { _ => fail .InvalidUrl { message: "invalid ipv6 host" } }
+        authority[0u64..close + 1u64].clone()
+    } else {
+        match try authority.find(":") {
+            .Ok(colon) => authority[0u64..colon].clone(),
+            .Err(_) => authority.clone(),
+        }
+    }
+    if host.is_empty() {
+        fail .InvalidUrl { message: "url is missing host" }
+    }
+    let path_part = if auth_end < rest.len() {
+        rest[auth_end..rest.len()].clone()
+    } else {
+        "/"
+    }
+    let clean_path = match try path_part.find("#") {
+        .Ok(hash) => path_part[0u64..hash].clone(),
+        .Err(_) => path_part,
+    }
+    let final_path = if clean_path.is_empty() { "/" } else { clean_path }
+    let origin = "${scheme}://${to_ascii_lower(authority)}"
+    (scheme, host, origin, final_path)
+}
+
+priv fn resolve_redirect_url(current_url: str, location: str) -> str fails { WebFetchError } {
+    let loc = location.trim()
+    let low = to_ascii_lower(loc.clone())
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return loc
+    }
+    let (_, _, origin, current_path) = parse_fetch_url(current_url)?
+    if loc.starts_with("//") {
+        let scheme = if origin.starts_with("https://") { "https:" } else { "http:" }
+        return "${scheme}${loc}"
+    }
+    if loc.starts_with("/") {
+        return "${origin}${loc}"
+    }
+    let base_dir = match try current_path.find("?") {
+        .Ok(q) => current_path[0u64..q].clone(),
+        .Err(_) => current_path,
+    }
+    let slash: u64 = 0u64
+    for i in 0..base_dir.len() {
+        if base_dir.byte(i) == '/' {
+            slash = i
+        }
+    }
+    "${origin}${base_dir[0u64..slash + 1u64]}${loc}"
+}
+
+/// Fail-closed `http.HostLookup` wrapper blocking SSRF targets at resolution time.
+pub layer SsrfHostLookup(allow_loopback: bool): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let low = to_ascii_lower(host.trim())
+        if !allow_loopback && is_blocked_hostname(low.clone()) {
+            fail http.FetchError.BadUrl { url: host.clone() }
+        }
+        let addrs = http.HostLookup.resolve(host.clone())?
+        if addrs.is_empty() {
+            fail http.FetchError.BadUrl { url: host.clone() }
+        }
+        if !allow_loopback {
+            for addr in addrs.view_of() {
+                if is_blocked_ip(addr) {
+                    fail http.FetchError.BadUrl { url: host.clone() }
+                }
+            }
+        }
+        addrs
+    }
+}
+
+priv fn decode_html_entities(text: str) -> str {
+    let out = text.replace("&amp;", "&")
+    out = out.replace("&lt;", "<")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&#39;", "'")
+    out = out.replace("&#x27;", "'")
+    out = out.replace("&nbsp;", " ")
+    out
+}
+
+priv fn extract_html_title(html: str) -> Option<str> {
+    let low = to_ascii_lower(html.clone())
+    let start = low.find("<title") catch { _ => return .None }
+    let gt = low.find_from(">", start) catch { _ => return .None }
+    let end = low.find_from("</title>", gt + 1u64) catch { _ => return .None }
+    let raw = decode_html_entities(html[gt + 1u64..end].trim())
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+priv fn collapse_blank_lines(text: str) -> str {
+    let out = ""
+    let blank_run: u64 = 0u64
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            blank_run += 1u64
+            if blank_run == 1u64 && !out.is_empty() {
+                out.push("\n")
+            }
+        } else {
+            blank_run = 0u64
+            out.push(t)
+            out.push("\n")
+        }
+    }
+    out.trim()
+}
+
+/// Convert HTML into readable plain text or lightweight markdown (strips scripts,
+/// styles, SVG, comments, decodes common entities, preserves headings/list breaks).
+pub fn render_html_page(html: str, markdown: bool) -> (Option<str>, str) {
+    let title = extract_html_title(html.clone())
+    let low = to_ascii_lower(html.clone())
+    let out = ""
+    let i: u64 = 0u64
+    let n = html.len()
+    while i < n {
+        if html.byte(i) == '<' {
+            if low[i..n].starts_with("<!--") {
+                match try low.find_from("-->", i + 4u64) {
+                    .Ok(end) => { i = end + 3u64; continue },
+                    .Err(_) => break,
+                }
+            }
+            let gt = low.find_from(">", i + 1u64) catch { _ => break }
+            let raw_tag = low[i + 1u64..gt].trim()
+            let tag_name = raw_tag.clone()
+            for k in 0..raw_tag.len() {
+                let b = raw_tag.byte(k)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' {
+                    tag_name = raw_tag[0u64..k].clone()
+                    break
+                }
+            }
+            // Skip non-content subtrees whole.
+            if tag_name == "script" || tag_name == "style" || tag_name == "noscript" || tag_name == "svg" || tag_name == "head" {
+                let close_pat = "</${tag_name}"
+                match try low.find_from(close_pat, gt + 1u64) {
+                    .Ok(cstart) => {
+                        let cend = low.find_from(">", cstart) catch { _ => n }
+                        i = if cend < n { cend + 1u64 } else { n }
+                        continue
+                    },
+                    .Err(_) => { i = gt + 1u64; continue },
+                }
+            }
+            if markdown && (tag_name == "h1" || tag_name == "h2" || tag_name == "h3" || tag_name == "h4" || tag_name == "h5" || tag_name == "h6") {
+                let level = (tag_name.byte(1u64) - '0').to_u64()
+                out.push("\n")
+                for _ in 0..level { out.push("#") }
+                out.push(" ")
+            } else if markdown && tag_name == "li" {
+                out.push("\n- ")
+            } else if tag_name == "p" || tag_name == "/p" || tag_name == "br" || tag_name == "div" || tag_name == "/div"
+                || tag_name == "/h1" || tag_name == "/h2" || tag_name == "/h3" || tag_name == "/h4" || tag_name == "/h5" || tag_name == "/h6"
+                || tag_name == "/li" || tag_name == "tr" || tag_name == "/tr" || tag_name == "blockquote" || tag_name == "/blockquote" {
+                out.push("\n")
+            }
+            i = gt + 1u64
+        } else {
+            let next_lt = html.find_from("<", i) catch { _ => n }
+            out.push(decode_html_entities(html[i..next_lt].clone()))
+            i = next_lt
+        }
+    }
+    (title, collapse_blank_lines(out))
+}
+
+/// Fetch `url` natively in pure Blood using `pkg/http` (`http.Client.Live` +
+/// `http.Client.Decompress`) with SSRF protection and manual redirect validation.
+pub fn fetch_web_page_native(
+    url: str,
+    format: str,
+    timeout_ms: u64,
+    allow_loopback: bool,
+) -> WebReaderPage needs { http.Client, std.sys.Clock } fails { WebFetchError } {
+    if format != "markdown" && format != "text" && format != "raw" {
+        fail .InvalidFormat
+    }
+    let current = url.trim()
+    let clamped_timeout = web_fetch_timeout_ms(timeout_ms)
+    let hops: u64 = 0u64
+
+    loop {
+        let (_, host, _, _) = parse_fetch_url(current.clone())?
+        if !allow_loopback && is_blocked_hostname(host) {
+            fail .InvalidUrl { message: "blocked private or loopback host" }
+        }
+        let req = http.ClientRequest.get(current.clone())
+        req = http.ClientRequest.with_max_response_bytes(move req, NATIVE_MAX_RAW_BYTES)
+        let req = req.with_header("user-agent", "sakti-code-web-fetch/1.0") catch {
+            _ => fail .InvalidRequest,
+        }
+        let req = req.with_timeout(http.ClientTimeout { total_ms: clamped_timeout })
+        let resp = provide { http.Call.FromClient } {
+            http.Call.execute(req) catch {
+                err => fail .Failed { code: "fetch_failed", message: http.ClientError.describe(err) },
+            }
+        }
+        let status = resp.status.to_u64()
+        if status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64 {
+            if hops >= NATIVE_MAX_REDIRECTS {
+                fail .Failed { code: "too_many_redirects", message: "exceeded redirect limit" }
+            }
+            let .Some(loc) = resp.header("location") else {
+                fail .Failed { code: "invalid_redirect", message: "redirect missing location header" }
+            }
+            current = resolve_redirect_url(current, loc)?
+            hops += 1u64
+            continue
+        }
+        let content_type = resp.header("content-type") ?? "text/plain"
+        let body_text = resp.text() catch {
+            _ => std.text.from_utf8_lossy(resp.bytes()),
+        }
+        let is_html = to_ascii_lower(content_type.clone()).contains("html")
+        let (title, rendered): (Option<str>, str) = if format == "raw" || !is_html {
+            (.None, body_text)
+        } else {
+            render_html_page(body_text, format == "markdown")
+        }
+        return WebReaderPage {
+            final_url: current,
+            status: status,
+            content_type: content_type,
+            format: format.clone(),
+            content: rendered,
+            truncated: false,
+            title: title,
+        }
+    }
+}

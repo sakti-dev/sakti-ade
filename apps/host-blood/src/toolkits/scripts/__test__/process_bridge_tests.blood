@@ -1,0 +1,44 @@
+namespace host_blood.toolkits.scripts
+
+test "native C script supervisor runs layered bwrap script with live sync and clean stop" {
+    provide { std.sys.Host, ScriptBridge } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let root = std.path.join(home, ".sk-script-c-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(root.clone()) catch { _ => () }
+        let base = std.path.join(root.clone(), "base")
+        let upper = std.path.join(root.clone(), "upper")
+        let work = std.path.join(root.clone(), "work")
+        std.sys.Fs.make_dir_all(base.clone())?
+        std.sys.Fs.make_dir_all(upper.clone())?
+        std.sys.Fs.make_dir_all(work.clone())?
+
+        let watch = "printf v0 > app.txt; while [ \"$$(cat app.txt)\" != \"v1\" ]; do sleep 0.05; done; echo BLOOD_HMR_OK"
+        std.sys.write_text(
+            std.path.join(base.clone(), "package.json"),
+            "{\"scripts\":{\"dev\":${std.json.encode(watch)}}}",
+        )?
+        let run_id = "22222222-2222-4222-8222-222222222222"
+        let started = start_layered_script(run_id, .Npm, "dev", base, upper, work, true)?
+        assert started.state == .Running
+
+        let synced = sync_layered_script(
+            run_id,
+            "printf v1 > /workspace/.sk-tmp && mv -f /workspace/.sk-tmp /workspace/app.txt\n",
+        )?
+        assert synced.state == .Running
+
+        let saw_hmr = false
+        for _ in 0..80 {
+            let polled = provide { ScriptProcess.Native } {
+                ScriptProcess.poll(run_id)?
+            }
+            if polled is .Some(snap) && snap.output.contains("BLOOD_HMR_OK") {
+                saw_hmr = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let _ = try stop_script_by_id(run_id)
+        assert saw_hmr
+    }
+}

@@ -2281,16 +2281,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link 0.2.1",
-]
-
-[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4045,26 +4035,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "sakti-iroh-spike"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "flate2",
- "iroh",
- "iroh-relay",
- "libc",
- "libloading",
- "rcgen",
- "reqwest 0.12.28",
- "rustls",
- "sakti-web-reader",
- "serde",
- "serde_json",
- "tokio",
- "url",
 ]
 
 [[package]]

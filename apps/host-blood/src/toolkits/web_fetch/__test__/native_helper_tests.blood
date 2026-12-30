@@ -1,0 +1,50 @@
+namespace host_blood.toolkits.workspace
+
+test "native web_fetch blocks SSRF loopback, private, metadata, and mapped IPv6 targets" {
+    assert is_blocked_hostname("localhost")
+    assert is_blocked_hostname("sub.localhost")
+    assert is_blocked_hostname("metadata.google.internal")
+    assert is_blocked_hostname("127.0.0.1")
+    assert is_blocked_hostname("10.0.0.1")
+    assert is_blocked_hostname("172.16.5.1")
+    assert is_blocked_hostname("192.168.1.1")
+    assert is_blocked_hostname("169.254.169.254")
+    assert is_blocked_hostname("100.64.0.1")
+    assert is_blocked_ip("::1")
+    assert is_blocked_ip("fc00::1")
+    assert is_blocked_ip("fe80::1")
+    assert is_blocked_ip("::ffff:127.0.0.1")
+    assert !is_blocked_hostname("example.com")
+    assert !is_blocked_ip("93.184.216.34")
+}
+
+test "native web_fetch parses URLs strictly and renders HTML to markdown/text" {
+    assert try {
+        let _ = parse_fetch_url("file:///etc/passwd")?
+        false
+    } catch {
+        WebFetchError.InvalidUrl { .. } => true,
+        _ => false,
+    }
+    assert try {
+        let _ = parse_fetch_url("https://user:pass@example.com/")?
+        false
+    } catch {
+        WebFetchError.InvalidUrl { .. } => true,
+        _ => false,
+    }
+    let (scheme, host, origin, path) = parse_fetch_url("https://Example.COM/docs?a=1#frag")?
+    assert scheme == "https"
+    assert host == "Example.COM"
+    assert origin == "https://example.com"
+    assert path == "/docs?a=1"
+
+    let sample = "<html><head><title>Hello &amp; World</title><style>body{color:red}</style></head><body><h1>Heading</h1><script>alert(1)</script><p>Line &lt;1&gt;</p><ul><li>Item A</li><li>Item B</li></ul></body></html>"
+    let (title, md) = render_html_page(sample, true)
+    assert title == .Some("Hello & World")
+    assert md.contains("# Heading")
+    assert md.contains("Line <1>")
+    assert md.contains("- Item A")
+    assert !md.contains("alert(1)")
+    assert !md.contains("color:red")
+}

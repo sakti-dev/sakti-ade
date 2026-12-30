@@ -104,13 +104,12 @@ let
       cd "$TMPDIR/build"
       blood pkg fetch
       blood load --stage-only .
-      blood build host_blood --emit cdylib --emit-header iroh_abi.h -o libhost_blood.so
+      blood build host_blood.main -o sakti-host-blood
       runHook postBuild
     '';
     installPhase = ''
       runHook preInstall
-      install -Dm755 libhost_blood.so "$out/lib/libhost_blood.so"
-      install -Dm644 iroh_abi.h "$out/include/iroh_abi.h"
+      install -Dm755 sakti-host-blood "$out/bin/sakti-host-blood"
       runHook postInstall
     '';
   };
@@ -149,22 +148,22 @@ let
     '';
   };
 
-  # The Iroh executable no longer depends on Reylo, sqlx, or apps/host.
-  irohHost = pkgs.rustPlatform.buildRustPackage {
-    pname = "sakti-iroh-spike";
+  # Pure Rust Iroh transport FFI library for the Blood Host (no Reylo, no sqlx).
+  irohFfi = pkgs.rustPlatform.buildRustPackage {
+    pname = "sakti-iroh-ffi";
     inherit version;
     src = lib.fileset.toSource {
       root = ../.;
       fileset = lib.fileset.unions [
         ../Cargo.toml
         ../Cargo.lock
-        ../apps/host-blood/iroh
+        ../apps/host-blood/iroh-ffi
         ../contracts
         ../crates
       ];
     };
     cargoLock.lockFile = ../Cargo.lock;
-    cargoBuildFlags = [ "-p" "sakti-iroh-spike" ];
+    cargoBuildFlags = [ "-p" "sakti-iroh-ffi" ];
     doCheck = false;
     nativeBuildInputs = [ pkgs.pkg-config pkgs.clang ];
     buildInputs = [ pkgs.aws-lc pkgs.zstd ];
@@ -174,19 +173,18 @@ let
     nativeBuildInputs = [ pkgs.makeWrapper ];
     meta.mainProgram = "sakti-host-blood";
   } ''
-    mkdir -p "$out/bin" "$out/lib" "$out/share/sakti-host-blood"
-    install -Dm755 ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-iroh-spike"
-    install -Dm755 ${irohHost}/bin/sakti-web-fetch "$out/lib/sakti-web-fetch"
-    install -Dm755 ${hostBloodLibrary}/lib/libhost_blood.so "$out/lib/libhost_blood.so"
+    mkdir -p "$out/bin" "$out/lib" "$out/libexec" "$out/share/sakti-host-blood"
+    install -Dm755 ${hostBloodLibrary}/bin/sakti-host-blood "$out/libexec/sakti-host-blood"
+    install -Dm755 ${irohFfi}/lib/libsakti_iroh_ffi.so "$out/lib/libsakti_iroh_ffi.so"
     install -Dm755 ${psychoscriptHelper}/bin/sakti-psychoscript-helper "$out/lib/sakti-psychoscript-helper"
     cp -R ${../apps/host-blood/migrations} "$out/share/sakti-host-blood/migrations"
-    makeWrapper ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-host-blood" \
+    makeWrapper "$out/libexec/sakti-host-blood" "$out/bin/sakti-host-blood" \
       --suffix PATH : ${lib.makeBinPath (runtimeTools ++ [ pkgs.bash pkgs.coreutils pkgs.curl ])} \
       --set-default SAKTI_CODEDB_BIN ${codedb}/bin/codedb \
+      --set-default SAKTI_IROH_FFI_LIB "$out/lib/libsakti_iroh_ffi.so" \
       --set-default SAKTI_BLOOD_CODEMODE_HELPER "$out/lib/sakti-psychoscript-helper" \
-      --set-default SAKTI_BLOOD_WEB_FETCH_HELPER "$out/lib/sakti-web-fetch" \
       --set-default SAKTI_BLOOD_MIGRATIONS_DIR "$out/share/sakti-host-blood/migrations" \
-      --add-flags "${hostBloodLibrary}/lib/libhost_blood.so --serve --packaged"
+      --add-flags "--serve --packaged"
   '';
 
   nsh = pkgs.stdenvNoCC.mkDerivation {

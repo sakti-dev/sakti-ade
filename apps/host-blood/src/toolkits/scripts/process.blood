@@ -1,8 +1,23 @@
 namespace host_blood.toolkits.scripts
 
+// Native process supervisor bridge implemented directly inside `host_blood`
+// (`process_bridge.c`, compiled by Blood's Clang — zero Rust crate, zero dlopen).
+// Supports `start`, `start_scoped`, `start_layered`, `sync_layered`, `poll`, `stop`.
+
 extern service ScriptBridge {
     fn register(address: u64) -> () = "sakti_script_process_register"
     fn dispatch(input: [u8], mut output: [u8]) -> u32 = "sakti_script_process_dispatch"
+    fn start(run_id: [u8], manager: [u8], name: [u8], cwd: [u8], mut output: [u8]) -> i32 = "sakti_script_process_start"
+    fn start_scoped(
+        run_id: [u8], manager: [u8], name: [u8], cwd: [u8], directory_id: [u8], allow_net: i32, mut output: [u8],
+    ) -> i32 = "sakti_script_process_start_scoped"
+    fn start_layered(
+        run_id: [u8], manager: [u8], name: [u8],
+        base_path: [u8], upper_dir: [u8], work_dir: [u8],
+        allow_net: i32, mut output: [u8],
+    ) -> i32 = "sakti_script_process_start_layered"
+    fn sync_layered(run_id: [u8], script: [u8], mut output: [u8]) -> i32 = "sakti_script_process_sync_layered"
+    fn poll_or_stop(run_id: [u8], stop_now: i32, mut output: [u8]) -> i32 = "sakti_script_process_poll_or_stop"
 }
 
 @export("sakti_iroh_script_bridge")
@@ -10,58 +25,80 @@ pub fn install_script_bridge(address: u64) needs { ScriptBridge } {
     ScriptBridge.register(address)
 }
 
-@derive(std.Json)
-priv struct ProcessRequest {
-    pub operation: str,
-    pub run_id: str,
-    pub manager: Option<Manager> = .None,
-    pub name: Option<str> = .None,
-    pub cwd: Option<str> = .None,
-    pub directory_id: Option<str> = .None,
-    pub base_path: Option<str> = .None,
-    pub upper_dir: Option<str> = .None,
-    pub work_dir: Option<str> = .None,
-    pub allow_net: Option<bool> = .None,
-    pub script: Option<str> = .None,
-}
-
-@derive(std.Json)
-priv struct ProcessReply {
-    pub snapshot: Option<ProcessSnapshot> = .None,
-    pub error: Option<str> = .None,
-}
-
-priv fn process_request(request: ProcessRequest) -> Option<ProcessSnapshot> needs { ScriptBridge } fails { ScriptError } {
-    let input = std.json.encode(request)
-    let output = Vec.with_capacity<u8>(150000)
-    for _ in 0..150000 { output.push(0) }
-    let length = ScriptBridge.dispatch(std.bytes.of_str(input), mut output).to_u64()
-    if length == 0 || length > output.len() { fail .StoreUnavailable }
-    let text = std.text.from_utf8_slice(output[0..length]) ?? fail ScriptError.StoreUnavailable
-    let reply = std.json.decode<ProcessReply>(text) ?? fail ScriptError.StoreUnavailable
-    if reply.error is .Some(error) {
-        match error {
-            "launch_failed" => fail .LaunchFailed,
-            "cleanup_failed" => fail .CleanupFailed,
-            "busy" => fail .Busy,
-            _ => fail .StoreUnavailable,
-        }
+priv fn process_manager_label(manager: Manager) -> str {
+    match manager {
+        .Npm => "npm",
+        .Pnpm => "pnpm",
+        .Yarn => "yarn",
+        .Bun => "bun",
     }
-    reply.snapshot
+}
+
+priv fn read_i32_le(bytes: [u8], offset: u64) -> i32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32() << 8u32
+    let b2 = bytes[offset + 2u64].to_u32() << 16u32
+    let b3 = bytes[offset + 3u64].to_u32() << 24u32
+    (b0 | b1 | b2 | b3).to_i32()
+}
+
+priv fn decode_snapshot(rc: i32, buf: [u8]) -> Option<ProcessSnapshot> fails { ScriptError } {
+    if rc == 0i32 {
+        return .None
+    }
+    if rc == -2i32 {
+        fail .Busy
+    }
+    if rc == -3i32 {
+        fail .CleanupFailed
+    }
+    if rc < 12i32 {
+        fail .LaunchFailed
+    }
+    let len = rc.to_u64()
+    let state_code = read_i32_le(buf, 0u64)
+    let has_code = read_i32_le(buf, 4u64)
+    let code_val = read_i32_le(buf, 8u64)
+    let state: RunState = match state_code {
+        0i32 => .Running,
+        1i32 => .Finished,
+        2i32 => .Failed,
+        3i32 => .Stopped,
+        _ => .CleanupFailed,
+    }
+    let output_text = std.text.from_utf8_lossy(buf[12u64..len])
+    .Some(ProcessSnapshot {
+        state: state,
+        exit_code: if has_code != 0i32 { .Some(code_val) } else { .None },
+        output: output_text,
+    })
+}
+
+priv fn snap_buf() -> Vec<u8> {
+    Vec.filled(SCRIPT_OUTPUT_LIMIT + 16u64, 0u8)
 }
 
 pub layer ScriptProcess.Native: ScriptProcess needs { ScriptBridge } {
     fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
-        process_request(ProcessRequest {
-            operation: "start", run_id: run_id.clone(), manager: .Some(command.manager),
-            name: .Some(command.script.name.clone()), cwd: .Some(command.tree.root.clone()),
-        })? ?? fail .LaunchFailed
+        let out = snap_buf()
+        let rc = ScriptBridge.start(
+            std.bytes.of_str(run_id),
+            std.bytes.of_str(process_manager_label(command.manager)),
+            std.bytes.of_str(command.script.name.clone()),
+            std.bytes.of_str(command.tree.root.clone()),
+            mut out,
+        )
+        decode_snapshot(rc, out.view_of())? ?? fail .LaunchFailed
     }
     fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
-        process_request(ProcessRequest { operation: "poll", run_id: run_id.clone() })?
+        let out = snap_buf()
+        let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 0i32, mut out)
+        decode_snapshot(rc, out.view_of())?
     }
     fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
-        process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
+        let out = snap_buf()
+        let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 1i32, mut out)
+        decode_snapshot(rc, out.view_of())? ?? fail .CleanupFailed
     }
 }
 
@@ -71,17 +108,27 @@ pub layer ScriptProcess.Scoped: ScriptProcess needs { ScriptBridge, std.sys.Fs }
     fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
         let stat = std.sys.Fs.lstat(command.tree.root) ?? fail .WorktreeNotReady
         if !(stat.kind is .Dir) || command.tree.commit.is_some() { fail .WorktreeNotReady }
-        process_request(ProcessRequest {
-            operation: "start_scoped", run_id: run_id.clone(), manager: .Some(command.manager),
-            name: .Some(command.script.name.clone()), cwd: .Some(command.tree.root.clone()),
-            directory_id: .Some("${stat.dev}:${stat.inode}"),
-        })? ?? fail .LaunchFailed
+        let out = snap_buf()
+        let rc = ScriptBridge.start_scoped(
+            std.bytes.of_str(run_id),
+            std.bytes.of_str(process_manager_label(command.manager)),
+            std.bytes.of_str(command.script.name.clone()),
+            std.bytes.of_str(command.tree.root.clone()),
+            std.bytes.of_str("${stat.dev}:${stat.inode}"),
+            0i32,
+            mut out,
+        )
+        decode_snapshot(rc, out.view_of())? ?? fail .LaunchFailed
     }
     fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
-        process_request(ProcessRequest { operation: "poll", run_id: run_id.clone() })?
+        let out = snap_buf()
+        let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 0i32, mut out)
+        decode_snapshot(rc, out.view_of())?
     }
     fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
-        process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
+        let out = snap_buf()
+        let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 1i32, mut out)
+        decode_snapshot(rc, out.view_of())? ?? fail .CleanupFailed
     }
 }
 
@@ -97,16 +144,18 @@ pub fn start_layered_script(
     work_dir: str,
     allow_net: bool,
 ) -> ProcessSnapshot needs { ScriptBridge } fails { ScriptError } {
-    process_request(ProcessRequest {
-        operation: "start_layered",
-        run_id: run_id.clone(),
-        manager: .Some(manager),
-        name: .Some(name.clone()),
-        base_path: .Some(base_path.clone()),
-        upper_dir: .Some(upper_dir.clone()),
-        work_dir: .Some(work_dir.clone()),
-        allow_net: .Some(allow_net),
-    })? ?? fail .LaunchFailed
+    let out = snap_buf()
+    let rc = ScriptBridge.start_layered(
+        std.bytes.of_str(run_id),
+        std.bytes.of_str(process_manager_label(manager)),
+        std.bytes.of_str(name),
+        std.bytes.of_str(base_path),
+        std.bytes.of_str(upper_dir),
+        std.bytes.of_str(work_dir),
+        if allow_net { 1i32 } else { 0i32 },
+        mut out,
+    )
+    decode_snapshot(rc, out.view_of())? ?? fail .LaunchFailed
 }
 
 /// Push a length-framed POSIX sync script (e.g. from `workspace_layer.build_inline_preview_sync_script`)
@@ -115,11 +164,20 @@ pub fn sync_layered_script(
     run_id: str,
     script: str,
 ) -> ProcessSnapshot needs { ScriptBridge } fails { ScriptError } {
-    process_request(ProcessRequest {
-        operation: "sync_layered",
-        run_id: run_id.clone(),
-        script: .Some(script.clone()),
-    })? ?? fail .LaunchFailed
+    let out = snap_buf()
+    let rc = ScriptBridge.sync_layered(
+        std.bytes.of_str(run_id),
+        std.bytes.of_str(script),
+        mut out,
+    )
+    decode_snapshot(rc, out.view_of())? ?? fail .LaunchFailed
+}
+
+/// Stop a live script process by `run_id` directly through the native supervisor.
+pub fn stop_script_by_id(run_id: str) -> ProcessSnapshot needs { ScriptBridge } fails { ScriptError } {
+    let out = snap_buf()
+    let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 1i32, mut out)
+    decode_snapshot(rc, out.view_of())? ?? fail .CleanupFailed
 }
 
 /// Live layered preview launcher: pre-syncs `<store_root>/preview/<session_id>`
@@ -169,9 +227,13 @@ pub layer ScriptProcess.Layered(
         )?
     }
     fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
-        process_request(ProcessRequest { operation: "poll", run_id: run_id.clone() })?
+        let out = snap_buf()
+        let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 0i32, mut out)
+        decode_snapshot(rc, out.view_of())?
     }
     fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
-        process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
+        let out = snap_buf()
+        let rc = ScriptBridge.poll_or_stop(std.bytes.of_str(run_id), 1i32, mut out)
+        decode_snapshot(rc, out.view_of())? ?? fail .CleanupFailed
     }
 }

@@ -146,7 +146,7 @@ pub fn migrate_dir(
 }
 
 /// Apply all pending Blood Host migrations from `dir` to `db_path` and enable
-/// `WAL` journal mode. Used by the Iroh bootstrapper (`sakti_iroh_prepare_db`)
+/// `WAL` journal mode. Used by Blood Host startup (`main.blood` and `sakti_iroh_prepare_db`)
 /// and tests.
 pub fn prepare_db_at(
     db_path: str,
@@ -185,7 +185,7 @@ priv fn resolve_migrations_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs 
     .None
 }
 
-/// C-ABI startup hook called by `sakti-iroh-spike` to bootstrap `host.sqlite3`
+/// C-ABI startup hook kept for `cdylib` callers to bootstrap `host.sqlite3`
 /// using pure Blood `sql.migrate` (replaces Reylo/sqlx).
 /// Returns 0 on success, -1 if migrations dir is missing, -2 on migration/WAL failure.
 @export("sakti_iroh_prepare_db")
