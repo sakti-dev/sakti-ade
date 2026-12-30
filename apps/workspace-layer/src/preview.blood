@@ -1,0 +1,283 @@
+namespace workspace_layer
+
+// Live preview overlay and delta-sync engine for long-running managed scripts
+// (e.g. `astro dev`, `vite`, `next dev`).
+//
+// Keeps the Worker's `workspace_layer` DAG 100% immutable and race-free while
+// allowing a dev server to mount `[FrozenBase] + preview/u` ONCE and receive
+// atomic path-level deltas (including undo rewinds and opaque dirs) so kernel
+// `inotify` triggers real HMR with zero restarts for normal code edits.
+// Dependency/config changes set `needs_restart = true` so callers cold-restart
+// only when required.
+
+pub const PREVIEW_SUBDIR: str = "preview"
+
+@derive(Eq, Show)
+pub struct PreviewDirs {
+    pub root: str,
+    pub upper_dir: str,
+    pub work_dir: str,
+}
+
+@derive(Eq, Show)
+pub struct PreviewDelta {
+    pub opaque_dirs: Vec<str>,
+    pub touched_paths: Vec<str>,
+    pub needs_restart: bool,
+}
+
+/// Deterministic preview directory paths under `<store_root>/preview/<session_id>`.
+/// Kept separate from `<store_root>/ov/` so dev-server caches (`.astro/`, `.next/`)
+/// never pollute `fs_layers`, orphan recovery, or `ResultDiff`.
+pub fn preview_dirs(store_root: str, session_id: str) -> PreviewDirs {
+    let root = std.path.join(std.path.join(store_root, PREVIEW_SUBDIR), session_id)
+    PreviewDirs {
+        root: root.clone(),
+        upper_dir: std.path.join(root.clone(), "u"),
+        work_dir: std.path.join(root, "w"),
+    }
+}
+
+/// Create fresh empty `u/` and `w/` directories for a session's disposable preview overlay.
+pub fn create_preview_dirs(store_root: str, session_id: str) -> PreviewDirs needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let dirs = preview_dirs(store_root, session_id)
+    if std.sys.Fs.exists(dirs.root.clone()) catch { _ => fail .Io { detail: "exists preview root failed" } } {
+        remove_overlay_dir(dirs.root.clone())?
+    }
+    std.sys.Fs.make_dir_all(dirs.upper_dir.clone()) catch {
+        _ => fail .Io { detail: "make preview upper failed" },
+    }
+    std.sys.Fs.make_dir_all(dirs.work_dir.clone()) catch {
+        _ => fail .Io { detail: "make preview work failed" },
+    }
+    dirs
+}
+
+/// Remove a session's disposable preview directory tree if present (no-op otherwise).
+pub fn remove_preview_dirs(store_root: str, session_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let dirs = preview_dirs(store_root, session_id)
+    if std.sys.Fs.exists(dirs.root.clone()) catch { _ => fail .Io { detail: "exists preview root failed" } } {
+        remove_overlay_dir(dirs.root)?
+    }
+}
+
+/// True when changing `rel_path` typically requires a dev-server cold restart
+/// (dependencies, lockfiles, or framework/bundler configs). Normal source edits
+/// return `false` so watchers hot-reload in place.
+pub fn is_restart_trigger_path(rel_path: str) -> bool {
+    if rel_path == "node_modules" || rel_path.starts_with("node_modules/") {
+        return true
+    }
+    let parts = rel_path.split("/")
+    let base = if parts.is_empty() { rel_path.clone() } else { parts[parts.len() - 1u64].clone() }
+    if base == "package.json"
+        || base == "package-lock.json"
+        || base == "pnpm-lock.yaml"
+        || base == "yarn.lock"
+        || base == "bun.lock"
+        || base == "bun.lockb"
+        || base == "Cargo.toml"
+        || base == "Cargo.lock"
+        || base == "tsconfig.json"
+        || base == "jsconfig.json" {
+        return true
+    }
+    base.starts_with("astro.config.")
+        || base.starts_with("vite.config.")
+        || base.starts_with("next.config.")
+        || base.starts_with("nuxt.config.")
+        || base.starts_with("svelte.config.")
+        || base.starts_with("remix.config.")
+}
+
+priv fn collect_delta_uppers(
+    prev_head: Option<str>,
+    next_head: Option<str>,
+) -> Vec<str> needs { sql.Db } fails { Error } {
+    if prev_head == next_head {
+        return []
+    }
+    let prev_chain: Vec<Layer> = []
+    let prev_set: Set<str> = Set.new()
+    let cursor = prev_head.clone()
+    loop {
+        match cursor {
+            .None => break,
+            .Some(id) => {
+                let layer = get_layer(id.clone())?
+                let _ = prev_set.insert(id)
+                cursor = layer.parent_id.clone()
+                prev_chain.push(layer)
+            },
+        }
+    }
+
+    let next_chain: Vec<Layer> = []
+    let lca: Option<str> = .None
+    cursor = next_head.clone()
+    loop {
+        match cursor {
+            .None => break,
+            .Some(id) => {
+                if prev_set.contains(id.clone()) {
+                    lca = .Some(id)
+                    break
+                }
+                let layer = get_layer(id)?
+                cursor = layer.parent_id.clone()
+                next_chain.push(layer)
+            },
+        }
+    }
+
+    let uppers: Vec<str> = []
+    for layer in prev_chain {
+        if lca == .Some(layer.id.clone()) {
+            break
+        }
+        uppers.push(layer.upper_path.clone())
+    }
+    for layer in next_chain {
+        uppers.push(layer.upper_path.clone())
+    }
+    uppers
+}
+
+/// Compute the minimal set of opaque directories and touched paths needed to
+/// transition a live preview overlay from `prev_head` to `next_head` (handles
+/// forward commits, `workspace_undo` rewinds, redos, and branch switches).
+pub fn compute_preview_delta(
+    prev_head: Option<str>,
+    next_head: Option<str>,
+) -> PreviewDelta needs { sql.Db, std.sys.Fs, XattrBridge } fails { Error } {
+    let uppers = collect_delta_uppers(prev_head, next_head)?
+    if uppers.is_empty() {
+        return PreviewDelta {
+            opaque_dirs: [],
+            touched_paths: [],
+            needs_restart: false,
+        }
+    }
+    let plan = collect_squash_plan(uppers.view_of())?
+    let restart = false
+    for p in plan.opaque_dirs.view_of() {
+        if is_restart_trigger_path(p) {
+            restart = true
+            break
+        }
+    }
+    if !restart {
+        for p in plan.touched_paths.view_of() {
+            if is_restart_trigger_path(p) {
+                restart = true
+                break
+            }
+        }
+    }
+    PreviewDelta {
+        opaque_dirs: plan.opaque_dirs,
+        touched_paths: plan.touched_paths,
+        needs_restart: restart,
+    }
+}
+
+/// Generate an atomic `/src` -> `<target_root>` sync script for either:
+/// - a live preview mount namespace (`target_root = "/workspace"`, fires real
+///   kernel `inotify` `IN_MOVED_TO` / `IN_DELETE` without half-written files), or
+/// - a cold dual-overlay refresh (`target_root = "/dst"`).
+pub fn build_preview_sync_script(delta: PreviewDelta, target_root: str) -> str {
+    let script = "set -eu\n"
+
+    // Phase 1: opaque directories replace target whole so files present only in
+    // `FrozenBase` vanish properly.
+    for p in delta.opaque_dirs {
+        let src = shell_quote("/src/${p}")
+        let dst = shell_quote("${target_root}/${p}")
+        script.push("rm -rf ${dst}\n")
+        script.push("if [ -e ${src} ] || [ -L ${src} ]; then\n")
+        script.push("  mkdir -p \"$(dirname ${dst})\"\n")
+        script.push("  cp -a ${src} ${dst}\n")
+        script.push("fi\n")
+    }
+
+    // Phase 2: regular files use same-dir temp + `mv -f` for atomic watcher events.
+    for p in delta.touched_paths {
+        let src = shell_quote("/src/${p}")
+        let dst = shell_quote("${target_root}/${p}")
+        script.push("if [ ! -e ${src} ] && [ ! -L ${src} ]; then\n")
+        script.push("  rm -rf ${dst}\n")
+        script.push("elif [ -d ${src} ] && [ ! -L ${src} ]; then\n")
+        script.push("  if ([ -e ${dst} ] || [ -L ${dst} ]) && ([ ! -d ${dst} ] || [ -L ${dst} ]); then\n")
+        script.push("    rm -f ${dst}\n")
+        script.push("  fi\n")
+        script.push("  mkdir -p ${dst}\n")
+        script.push("  chmod --reference=${src} ${dst} 2>/dev/null || true\n")
+        script.push("  touch -r ${src} ${dst} 2>/dev/null || true\n")
+        script.push("elif [ -f ${src} ] && [ ! -L ${src} ]; then\n")
+        script.push("  if [ -d ${dst} ] && [ ! -L ${dst} ]; then\n")
+        script.push("    rm -rf ${dst}\n")
+        script.push("  fi\n")
+        script.push("  parent=\"$(dirname ${dst})\"\n")
+        script.push("  mkdir -p \"$$parent\"\n")
+        script.push("  tmp=\"$$parent/.sk-prev-$$$$\"\n")
+        script.push("  cp -a ${src} \"$$tmp\"\n")
+        script.push("  mv -f \"$$tmp\" ${dst}\n")
+        script.push("else\n")
+        script.push("  if [ -d ${dst} ] && [ ! -L ${dst} ]; then\n")
+        script.push("    rm -rf ${dst}\n")
+        script.push("  fi\n")
+        script.push("  mkdir -p \"$(dirname ${dst})\"\n")
+        script.push("  rm -f ${dst}\n")
+        script.push("  cp -a ${src} ${dst}\n")
+        script.push("fi\n")
+    }
+
+    script
+}
+
+/// Apply `prev_head -> next_head` into a stopped preview overlay (`dirs`) via a
+/// single dual-overlay `bwrap` namespace without copying untouched `FrozenBase` files.
+pub fn sync_preview_dual_overlay(
+    config: RunnerConfig,
+    dirs: PreviewDirs,
+    base_path: str,
+    prev_head: Option<str>,
+    next_head: Option<str>,
+) -> PreviewDelta needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, XattrBridge } fails { Error } {
+    let delta = compute_preview_delta(prev_head, next_head.clone())?
+    if delta.opaque_dirs.is_empty() && delta.touched_paths.is_empty() {
+        return delta
+    }
+    let stack = resolve_stack_from(base_path.clone(), next_head)?
+    let script = build_preview_sync_script(PreviewDelta {
+        opaque_dirs: delta.opaque_dirs.clone(),
+        touched_paths: delta.touched_paths.clone(),
+        needs_restart: delta.needs_restart,
+    }, "/dst")
+    let args = bwrap_squash_args(
+        config,
+        stack.view_of(),
+        base_path,
+        dirs.upper_dir,
+        dirs.work_dir,
+        script,
+    )?
+    let cmd = std.sys.command(config.bwrap_bin.clone())
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if config.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ns)
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                std.sys.Exit.Code(c) => c.to_i32(),
+                _ => -1i32,
+            }
+            fail .ProcessFailed { exit_code: code, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => fail .Io { detail: "preview dual-overlay sync failed" },
+    }
+    delta
+}

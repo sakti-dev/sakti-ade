@@ -33,7 +33,6 @@ pub struct LayeredBashRequest {
     pub config: workspace_layer.RunnerConfig = workspace_layer.RunnerConfig {},
 }
 
-@derive(Eq)
 pub struct LayeredBashOutcome {
     pub status: Status,
     pub exit_code: Option<i64>,

@@ -1,0 +1,94 @@
+namespace workspace_layer
+
+test "is_restart_trigger_path separates source edits from deps and configs" {
+    assert !is_restart_trigger_path("src/pages/index.astro")
+    assert !is_restart_trigger_path("src/styles/global.css")
+    assert !is_restart_trigger_path("README.md")
+    assert is_restart_trigger_path("package.json")
+    assert is_restart_trigger_path("apps/web/package.json")
+    assert is_restart_trigger_path("bun.lock")
+    assert is_restart_trigger_path("pnpm-lock.yaml")
+    assert is_restart_trigger_path("node_modules/lodash/index.js")
+    assert is_restart_trigger_path("astro.config.mjs")
+    assert is_restart_trigger_path("vite.config.ts")
+    assert is_restart_trigger_path("Cargo.lock")
+}
+
+test "preview delta sync handles edits, deletes, undo rewinds, opaque dirs, and restart triggers" {
+    provide { std.sys.Host, XattrBridge } {
+        let home = std.sys.Env.var("HOME") ?? fail Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-prev-test-${std.perf.now_ns()}")
+        defer remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let base = std.path.join(scratch.clone(), "base")
+        let store = std.path.join(scratch.clone(), "store")
+        std.sys.Fs.make_dir_all(std.path.join(base.clone(), "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(base.clone(), "node_modules/pkg"))?
+        std.sys.write_text(std.path.join(base.clone(), "src/app.astro"), "<h1>base</h1>\n")?
+        std.sys.write_text(std.path.join(base.clone(), "src/old.txt"), "remove me\n")?
+        std.sys.write_text(std.path.join(base.clone(), "node_modules/pkg/index.js"), "base dep\n")?
+
+        let cfg = RunnerConfig {}
+        let dirs = create_preview_dirs(store.clone(), "s1")?
+
+        provide { sql.sqlite.Memory, BwrapRunner(cfg.clone()) } {
+            migrate_schema()?
+            insert_base(WorkspaceBase {
+                id: "r1-g1",
+                repo_path: base.clone(),
+                base_path: base.clone(),
+                git_commit: "abc",
+                created_at: 1i64,
+            })?
+            let _ = create_session("s1", "r1-g1", 1i64)?
+
+            // Layer 1: normal source edit -> needs_restart == false.
+            let l1 = run_tracked_rw(
+                store.clone(), "s1", "l1", "t1", .Some("c1"), "edit",
+                "echo '<h1>v1</h1>' > src/app.astro && echo added > src/new.txt",
+                2i64,
+            )?
+            assert l1 is .Some(_)
+            let d1 = sync_preview_dual_overlay(cfg.clone(), dirs.clone(), base.clone(), .None, .Some("l1"))?
+            assert !d1.needs_restart
+            assert d1.touched_paths.contains("src/app.astro")
+            assert d1.touched_paths.contains("src/new.txt")
+
+            // Layer 2: delete base file -> disappears from preview.
+            let l2 = run_tracked_rw(
+                store.clone(), "s1", "l2", "t2", .Some("c2"), "bash",
+                "rm -f src/old.txt && echo '<h1>v2</h1>' > src/app.astro",
+                3i64,
+            )?
+            assert l2 is .Some(_)
+            let d2 = sync_preview_dual_overlay(cfg.clone(), dirs.clone(), base.clone(), .Some("l1"), .Some("l2"))?
+            assert !d2.needs_restart
+
+            let check_v2 = OverlayRunner.exec_ro([dirs.upper_dir.clone(), base.clone()], "cat src/app.astro && test ! -e src/old.txt && cat src/new.txt")?
+            assert check_v2.stdout.contains("<h1>v2</h1>")
+            assert check_v2.stdout.contains("added")
+
+            // Undo l2 -> l1 restores deleted src/old.txt and reverts src/app.astro with needs_restart == false!
+            let du = sync_preview_dual_overlay(cfg.clone(), dirs.clone(), base.clone(), .Some("l2"), .Some("l1"))?
+            assert !du.needs_restart
+            let check_v1 = OverlayRunner.exec_ro([dirs.upper_dir.clone(), base.clone()], "cat src/app.astro && cat src/old.txt")?
+            assert check_v1.stdout.contains("<h1>v1</h1>")
+            assert check_v1.stdout.contains("remove me")
+
+            // Layer 3: dependency change -> needs_restart == true.
+            let l3 = run_tracked_rw(
+                store, "s1", "l3", "t3", .Some("c3"), "bash",
+                "echo '{}' > package.json",
+                4i64,
+            )?
+            assert l3 is .Some(_)
+            let d3 = sync_preview_dual_overlay(cfg, dirs.clone(), base, .Some("l1"), .Some("l3"))?
+            assert d3.needs_restart
+            assert d3.touched_paths.contains("package.json")
+        }
+
+        // Cleanup removes preview tree completely.
+        remove_preview_dirs(store, "s1")?
+        assert !(std.sys.Fs.exists(dirs.root)?)
+    }
+}

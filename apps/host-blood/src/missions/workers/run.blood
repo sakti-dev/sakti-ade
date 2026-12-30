@@ -212,13 +212,16 @@ priv fn capture_layered_result(
     }
 }
 
-priv fn retire_layered_attempt(store_root: str, attempt_id: str) needs { std.sys.Fs, std.sys.Clock } {
-    let runtime = host_blood.projects.layer_runtime_for_root(store_root)
+priv fn retire_layered_attempt(store_root: str, attempt_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
     let _: Option<()> = try {
         provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
             workspace_layer.enable_foreign_keys()?
-            retire_worker_workspace(attempt_id)?
+            retire_worker_workspace(attempt_id.clone())?
         }
+    }
+    let _: Option<()> = try {
+        workspace_layer.remove_preview_dirs(store_root, attempt_id)?
     }
 }
 
