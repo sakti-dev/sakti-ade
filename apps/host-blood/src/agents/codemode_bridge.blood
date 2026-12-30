@@ -30,7 +30,7 @@ pub const CODEMODE_NAME: str = "sakti_codemode"
 
 /// Shared tool description across Vibe, Pi, and Codex so frontier and small
 /// open-weight models immediately know the forgiving Psychoscript calling contract.
-pub const CODEMODE_TOOL_DESCRIPTION: str = "Run async JavaScript against this turn's granted tools. Discover tools: await api() or await api(\"workspace\") (or inspect ALL_TOOLS). Call directly: await skill.read({ name: \"specify\" }), await workspace.read_text({ path: \"src/index.ts\", offset: 1, limit: 120 }), or underscore aliases (skill_read(...)). Return a JSON value (or call text(v)). Top-level await, .then(), .catch(), Promise.all, and load/store are supported. Prefer plain quotes (or escaped backticks) for markdown strings containing backticks."
+pub const CODEMODE_TOOL_DESCRIPTION: str = "Run async JavaScript against this turn's granted tools. Discover tools: await api() or await api(\"workspace\") (or inspect ALL_TOOLS). Call directly: await skill.read({ name: \"specify\" }), await workspace.read_text({ path: \"src/index.ts\", offset: 1, limit: 120 }), or underscore aliases (skill_read(...)). Do not shadow namespace globals (use const spec = await skill.read(...), not const skill = ...). Return a JSON value (or call text(v)). Top-level await, .then(), .catch(), Promise.all, and load/store are supported. Prefer plain quotes (or escaped backticks) for markdown strings containing backticks."
 pub const LEGACY_METHOD: str = "_sakti/codemode"
 pub const LIST_METHOD: str = "_sakti/tools/list"
 pub const CALL_METHOD: str = "_sakti/tools/call"

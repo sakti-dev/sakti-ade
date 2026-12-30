@@ -12,6 +12,10 @@ fi
 app=$(cd -- "$(dirname -- "$0")/.." && pwd)
 workspace_source=$1
 output=$2
+case "$output" in
+    /*) ;;
+    *) output="$PWD/$output" ;;
+esac
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 

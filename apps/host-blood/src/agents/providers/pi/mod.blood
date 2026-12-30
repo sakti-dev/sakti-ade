@@ -294,11 +294,24 @@ pub fn pi_prepare_private_launch(
         .Some(value) => value.clone(),
         .None => PI_NATIVE_RUNTIME_TAG.clone(),
     }
-    let pi_base = std.path.join(std.path.join(root, "harnesses"), "pi")
-    let parent = std.path.join(pi_base, "private-sessions")
-    pm_ensure_dir_private(parent.clone())?
     let dir_id = std.Uuid.v4() catch { std.os.Errno { .. } => fail .Unavailable }
-    let dir = std.path.join(parent, std.Uuid.text(dir_id))
+    let dir = if root.trim().is_empty() {
+        let short_id = std.Uuid.text(dir_id)[0u64..16u64].clone()
+        "/tmp/sakti-pi-${short_id}"
+    } else {
+        let abs_root = if std.path.is_abs(root.clone()) {
+            root
+        } else {
+            match try std.path.resolve(root) {
+                .Ok(resolved) => resolved,
+                .Err(_) => fail .Unavailable,
+            }
+        }
+        let pi_base = std.path.join(std.path.join(abs_root, "harnesses"), "pi")
+        let parent = std.path.join(pi_base, "private-sessions")
+        pm_ensure_dir_private(parent.clone())?
+        std.path.join(parent, std.Uuid.text(dir_id))
+    }
     pm_mkdir_private(dir.clone())?
     let home_dir = std.path.join(dir.clone(), "home")
     let agent_dir = std.path.join(dir.clone(), "agent")

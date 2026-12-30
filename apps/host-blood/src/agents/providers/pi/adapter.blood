@@ -23,6 +23,7 @@ priv enum PiAdapterPhase {
 priv struct PiPendingTool {
     pub client_fd: i32,
     pub request_id: str,
+    pub call_id: str = "",
     pub is_list: bool,
     pub args_json: str = "",
     pub raw_frame: str = "",
@@ -34,6 +35,7 @@ pub struct PiAdapterState {
     guard: Option<PiSessionGuard> = .None,
     bridge: Option<PiLifecycleBridge> = .None,
     pending_tool: Option<PiPendingTool> = .None,
+    tool_call_seq: u64 = 0,
     tool_ran: bool = false,
     run_id: str = "",
     session_id: str = "",
@@ -143,6 +145,7 @@ priv fn pa_clear_run(mut st: PiAdapterState, abort_child: bool) -> () needs { st
         .None => (),
     }
     st.pending_tool = .None
+    st.tool_call_seq = 0u64
     st.tool_ran = false
     let old_guard = move st.guard
     st.guard = .None
@@ -292,6 +295,7 @@ pub fn pi_adapter_start(
     st.conn = .Some(move conn)
     st.guard = .Some(guard)
     st.pending_tool = .None
+    st.tool_call_seq = 0u64
     st.tool_ran = false
     st.run_id = run_id.clone()
     st.session_id = session_id
@@ -571,11 +575,14 @@ pub fn pi_adapter_start_codemode(
         .Some(old_bridge) => pi_lifecycle_close_os(mut old_bridge),
         .None => (),
     }
+    let staged_seq = 0u64
     let pending_tool: Option<PiPendingTool> = match staged {
         .Some(.CallCodeMode { client_fd, request_id, args_json, raw_frame }) => {
+            staged_seq = 1u64
             .Some(PiPendingTool {
                 client_fd,
                 request_id,
+                call_id: "${run_id}-cm-1",
                 is_list: false,
                 args_json,
                 raw_frame,
@@ -589,6 +596,7 @@ pub fn pi_adapter_start_codemode(
     st.guard = .Some(guard)
     st.bridge = .Some(move bridge)
     st.pending_tool = pending_tool
+    st.tool_call_seq = staged_seq
     st.tool_ran = false
     st.run_id = run_id.clone()
     st.session_id = session_id
@@ -716,18 +724,19 @@ priv fn pa_take_pending_tool(
     match move old_pending {
         .Some(pending) => {
             let PiPendingTool {
-                client_fd, request_id, is_list, args_json, raw_frame, emitted,
+                client_fd, request_id, call_id, is_list, args_json, raw_frame, emitted,
             } = pending
             if emitted {
                 st.pending_tool = .Some(PiPendingTool {
-                    client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
+                    client_fd, request_id, call_id, is_list, args_json, raw_frame, emitted: true,
                 })
                 return .Some(.Pending)
             }
+            let effective_call_id = if call_id.is_empty() { request_id.clone() } else { call_id.clone() }
             let kind: host_blood.agents.ToolRequestKind = match is_list {
                 true => .ListTools,
                 false => .CallCodeMode {
-                    call_id: request_id.clone(),
+                    call_id: effective_call_id,
                     args_json: args_json.clone(),
                 },
             }
@@ -739,7 +748,7 @@ priv fn pa_take_pending_tool(
                 raw_frame: .Some(raw_frame.clone()),
             }
             st.pending_tool = .Some(PiPendingTool {
-                client_fd, request_id, is_list, args_json, raw_frame, emitted: true,
+                client_fd, request_id, call_id, is_list, args_json, raw_frame, emitted: true,
             })
             .Some(.ToolRequest(request))
         },
@@ -757,6 +766,7 @@ priv fn pa_take_bridge_request(
             st.pending_tool = .Some(PiPendingTool {
                 client_fd,
                 request_id: request_id.clone(),
+                call_id: "",
                 is_list: true,
                 args_json: "",
                 raw_frame: raw_frame.clone(),
@@ -771,9 +781,12 @@ priv fn pa_take_bridge_request(
             }))
         },
         .CallCodeMode { client_fd, request_id, args_json, raw_frame } => {
+            st.tool_call_seq += 1u64
+            let call_id = "${st.run_id}-cm-${st.tool_call_seq}"
             st.pending_tool = .Some(PiPendingTool {
                 client_fd,
                 request_id: request_id.clone(),
+                call_id: call_id.clone(),
                 is_list: false,
                 args_json: args_json.clone(),
                 raw_frame: raw_frame.clone(),
@@ -784,7 +797,7 @@ priv fn pa_take_bridge_request(
                 session_id: .Some(st.session_id.clone()),
                 binding: .None,
                 kind: .CallCodeMode {
-                    call_id: request_id.clone(),
+                    call_id,
                     args_json,
                 },
                 raw_frame: .Some(raw_frame),
