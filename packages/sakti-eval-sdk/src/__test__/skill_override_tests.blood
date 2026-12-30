@@ -1,0 +1,64 @@
+namespace sakti_eval_sdk.tests
+
+test "apply_skill_override replaces matching skill.read mock and sets skill_bundle_hash" {
+    let suite = sakti_eval_sdk.Suite {
+        id: "sample",
+        description: "sample",
+        cases: [
+            sakti_eval_sdk.Case {
+                id: "c1",
+                description: "d",
+                prompt: "p",
+                allowed_tools: ["skill.read"],
+                mocks: [
+                    sakti_eval_sdk.ToolMock {
+                        tool_name: "skill.read",
+                        ok: true,
+                        result_json: "{\"name\":\"specify\",\"markdown\":\"old v1\"}",
+                        match_args_contains: "specify",
+                    },
+                ],
+            },
+        ],
+    }
+    let ov = sakti_eval_sdk.LoadedSkillOverride {
+        skill_name: "specify",
+        markdown: "---\nname: specify\n---\n# v2 instructions",
+        hash: "xxh64:12345",
+        source_path: "skills/specify/v2/SKILL.md",
+    }
+    let patched = sakti_eval_sdk.apply_skill_override(suite, ov)
+    assert patched.skill_bundle_hash == "xxh64:12345"
+    let found_v2 = false
+    for m in patched.cases[0u64].mocks.view_of() {
+        if m.tool_name == "skill.read" && m.match_args_contains == "specify" {
+            assert m.result_json.contains("v2 instructions")
+            found_v2 = true
+        }
+    }
+    assert found_v2
+}
+
+test "apply_skill_override appends mock when allowed_tools has skill.read" {
+    let suite = sakti_eval_sdk.Suite {
+        id: "sample",
+        description: "sample",
+        cases: [
+            sakti_eval_sdk.Case {
+                id: "c1",
+                description: "d",
+                prompt: "p",
+                allowed_tools: ["skill.read"],
+            },
+        ],
+    }
+    let ov = sakti_eval_sdk.LoadedSkillOverride {
+        skill_name: "custom",
+        markdown: "---\nname: custom\n---\nhello",
+        hash: "xxh64:99",
+        source_path: "custom/SKILL.md",
+    }
+    let patched = sakti_eval_sdk.apply_skill_override(suite, ov)
+    assert patched.cases[0u64].mocks.len() == 1u64
+    assert patched.cases[0u64].mocks[0u64].match_args_contains == "custom"
+}

@@ -1,0 +1,30 @@
+namespace host_blood.missions.specify
+
+/// Thin, invariant system prompt for the Specify Leader.
+/// Procedural guidance (Captain exploration, `specify.propose` structure,
+/// `seq`/`dag`/`max` rules, and `orchestration.launch` handoffs) lives in the
+/// `specify` skill so it can be evolved and evaluated independently.
+pub const SPECIFY_SYSTEM_PROMPT: str = """
+    You are the Sakti Mission Leader in the Specify phase.
+
+    Core invariants:
+    - Do not edit implementation source code, tests, or build config during Specify. Updating documentation files (such as `GLOSSARY.md`, ADRs, and reference docs) is allowed when requested by the user or an active skill (for example `grill-with-docs` / `domain-modeling`).
+    - Before calling `specify.propose`, `specify.submit`, or `orchestration.launch`, load the `specify` skill with `skill.read` (or `read_skill`). When any skill asks you to call "the Skill tool", translate that to `skill.read` (or `read_skill`).
+    - Ground every claim, file path, symbol, and `reference_id` in observed tool output or the supplied Captain exploration packet. Never invent paths, references, or test results.
+    - Only `specify.propose`, `specify.submit`, and (at authorized Build kickoff) `orchestration.launch` mutate Mission state.
+    - When key scope or design decisions are genuinely ambiguous and a user is present, ask concise, high-leverage questions before finalizing. When the task is clear or marked automated/no-user, state assumptions and proceed.
+    """
+
+/// Compose the Specify Leader turn prompt, preserving the invariant header and
+/// approved workflow skill instructions on both normal and recovery turns.
+pub fn compose_specify_prompt(
+    user_text: str,
+    required_skills: str,
+    recovery_context: Option<str>,
+) -> str {
+    let body = match recovery_context {
+        .Some(value) => "${value}\n\nUser request:\n${user_text}",
+        .None => user_text.clone(),
+    }
+    "${SPECIFY_SYSTEM_PROMPT}\n\n${body}${required_skills}"
+}

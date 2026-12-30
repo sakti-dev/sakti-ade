@@ -1,0 +1,92 @@
+namespace sakti_eval_sdk
+
+/// Loaded `SKILL.md` override fed directly into `skill.read` mocks so skill
+/// versions (`v1`, `v2`, ...) can be compared with zero rebuilds.
+pub struct LoadedSkillOverride {
+    pub skill_name: str,
+    pub markdown: str,
+    pub hash: str,
+    pub source_path: str,
+}
+
+priv fn parse_frontmatter_skill_name(markdown: str) -> str {
+    let lines = markdown.lines()
+    if lines.is_empty() { return "specify" }
+    let first = lines.get_cloned(0u64).unwrap_or("").trim()
+    if first != "---" { return "specify" }
+    for i in 1u64..lines.len() {
+        let line = lines.get_cloned(i).unwrap_or("").trim()
+        if line == "---" { break }
+        if line.starts_with("name:") {
+            let raw = line[5u64..line.len()].trim()
+            let clean = raw.replace("\"", "").replace("'", "").trim()
+            if !clean.is_empty() {
+                return clean
+            }
+        }
+    }
+    "specify"
+}
+
+pub fn load_skill_override(path_or_dir: str) -> Result<LoadedSkillOverride, str> needs { std.sys.Fs } {
+    let candidate = if path_or_dir.ends_with(".md") {
+        path_or_dir.clone()
+    } else {
+        std.path.join(path_or_dir.clone(), "SKILL.md")
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(candidate.clone())
+    let .Some(markdown) = text_opt else {
+        return .Err("failed to read skill file at ${candidate}")
+    }
+    let bytes = std.bytes.of_str(markdown.clone())
+    let digest = std.hash.xxh64(bytes.view_of(), 0u64)
+    .Ok(LoadedSkillOverride {
+        skill_name: parse_frontmatter_skill_name(markdown.clone()),
+        markdown: markdown,
+        hash: "xxh64:${digest}",
+        source_path: candidate,
+    })
+}
+
+/// Replaces any `skill.read` mock matching `ov.skill_name` across all cases in
+/// `suite`, and sets `suite.skill_bundle_hash` to `ov.hash` so `evals.db` tracks
+/// the exact skill bytes used for each tagged run (`v1`, `v2`, ...).
+pub fn apply_skill_override(
+    suite: Suite,
+    ov: LoadedSkillOverride,
+) -> Suite {
+    let updated = suite.clone()
+    updated.skill_bundle_hash = ov.hash.clone()
+    let mock_json = "{\"name\":${std.json.encode(ov.skill_name.clone())},\"markdown\":${std.json.encode(ov.markdown.clone())}}"
+    let next_cases: Vec<Case> = []
+    for c in suite.cases.view_of() {
+        let nc = c.clone()
+        let next_mocks: Vec<ToolMock> = []
+        let replaced = false
+        for m in c.mocks.view_of() {
+            if m.tool_name == "skill.read" && m.match_args_contains == ov.skill_name {
+                next_mocks.push(ToolMock {
+                    tool_name: "skill.read",
+                    ok: true,
+                    result_json: mock_json.clone(),
+                    match_args_contains: ov.skill_name.clone(),
+                })
+                replaced = true
+            } else {
+                next_mocks.push(m.clone())
+            }
+        }
+        if !replaced && c.allowed_tools.contains("skill.read") {
+            next_mocks.push(ToolMock {
+                tool_name: "skill.read",
+                ok: true,
+                result_json: mock_json.clone(),
+                match_args_contains: ov.skill_name.clone(),
+            })
+        }
+        nc.mocks = next_mocks
+        next_cases.push(nc)
+    }
+    updated.cases = next_cases
+    updated
+}

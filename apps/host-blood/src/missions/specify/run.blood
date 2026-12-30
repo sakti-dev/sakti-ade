@@ -912,10 +912,7 @@ priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, con
         timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
     }
-    let text = match context {
-        .Some(value) => "${value}\n\nUser request:\n${turn.text}",
-        .None => "${turn.text}${required}",
-    }
+    let text = compose_specify_prompt(turn.text.clone(), required, context.clone())
     let request = host_blood.agents.RunRequest {
         request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
         text, history: [], tool_binding: if context.is_some() || tools.is_empty() { .None } else { .Some(binding.clone()) },

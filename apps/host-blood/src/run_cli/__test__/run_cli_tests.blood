@@ -36,6 +36,45 @@ test "validate_dag_request validates dag and max modes and measures parallel wid
     assert !r_unknown.found
 }
 
+test "validate_dag_request checks launch handoffs completeness and reference grounding" {
+    let params = "{\"expected_step_ids\":[\"w1\"],\"allowed_reference_ids\":[\"ref-1\"],\"require_owned_paths\":true,\"require_acceptance_checks\":true,\"require_required_todo\":true}"
+    let good = "{\"handoffs\":[{\"step_id\":\"w1\",\"objective\":\"Implement login handler with rate limit\",\"reference_ids\":[\"ref-1\"],\"todos\":[{\"id\":\"t1\",\"text\":\"Add handler and unit test\",\"required\":true}],\"acceptance_checks\":[\"blood test auth_tests passes\"],\"owned_paths\":[\"src/auth/login.blood\"]}]}"
+    let r_ok = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "valid_launch_handoffs",
+        params_json: params.clone(),
+        final_text: good,
+    })
+    assert r_ok.found
+    assert r_ok.verdict == "pass"
+
+    let bad_ref = "{\"handoffs\":[{\"step_id\":\"w1\",\"objective\":\"Implement login\",\"reference_ids\":[\"ref-hallucinated\"],\"todos\":[{\"id\":\"t1\",\"text\":\"Do it\",\"required\":true}],\"acceptance_checks\":[\"tests pass\"],\"owned_paths\":[\"src/auth/login.blood\"]}]}"
+    let r_ref = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "valid_launch_handoffs",
+        params_json: params.clone(),
+        final_text: bad_ref,
+    })
+    assert r_ref.verdict == "fail"
+    assert r_ref.reason.contains("unknown_reference_id")
+
+    let no_owned = "{\"handoffs\":[{\"step_id\":\"w1\",\"objective\":\"Implement login\",\"reference_ids\":[\"ref-1\"],\"todos\":[{\"id\":\"t1\",\"text\":\"Do it\",\"required\":true}],\"acceptance_checks\":[\"tests pass\"],\"owned_paths\":[]}]}"
+    let r_owned = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "valid_launch_handoffs",
+        params_json: params.clone(),
+        final_text: no_owned,
+    })
+    assert r_owned.verdict == "fail"
+    assert r_owned.reason.contains("missing_owned_paths")
+
+    let missing_step = "{\"handoffs\":[{\"step_id\":\"w2\",\"objective\":\"Wrong step\",\"reference_ids\":[\"ref-1\"],\"todos\":[{\"id\":\"t1\",\"text\":\"Do it\",\"required\":true}],\"acceptance_checks\":[\"tests pass\"],\"owned_paths\":[\"src/a.blood\"]}]}"
+    let r_step = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+        name: "valid_launch_handoffs",
+        params_json: params,
+        final_text: missing_step,
+    })
+    assert r_step.verdict == "fail"
+    assert r_step.reason.contains("unexpected_step_id")
+}
+
 test "resolve_tool_mock prefers match_args_contains over wildcard" {
     let mocks: Vec<host_blood.run_cli.RunToolMock> = [
         host_blood.run_cli.RunToolMock { tool_name: "workspace.edit_text", ok: false, result_json: "{\"err\":\"wild\"}" },

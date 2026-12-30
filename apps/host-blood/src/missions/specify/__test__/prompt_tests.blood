@@ -1,0 +1,22 @@
+namespace host_blood.missions.specify.tests
+
+test "compose_specify_prompt preserves system prompt and required skills on normal and recovery turns" {
+    let normal = host_blood.missions.specify.compose_specify_prompt(
+        "Add rate limiting",
+        "\n\nApproved Project workflow instructions:\n{}",
+        .None,
+    )
+    assert normal.contains(host_blood.missions.specify.SPECIFY_SYSTEM_PROMPT)
+    assert normal.contains("Add rate limiting")
+    assert normal.contains("Approved Project workflow instructions")
+
+    let recovery = host_blood.missions.specify.compose_specify_prompt(
+        "Retry submit",
+        "\n\nApproved Project workflow instructions:\n{}",
+        .Some("Recovery: previous turn timed out"),
+    )
+    assert recovery.contains(host_blood.missions.specify.SPECIFY_SYSTEM_PROMPT)
+    assert recovery.contains("Recovery: previous turn timed out")
+    assert recovery.contains("User request:\nRetry submit")
+    assert recovery.contains("Approved Project workflow instructions")
+}

@@ -68,6 +68,15 @@ priv struct ParallelismParams {
     pub min_width: u64,
 }
 
+@derive(std.Json)
+priv struct LaunchHandoffsParams {
+    pub expected_step_ids: Vec<str> = [],
+    pub allowed_reference_ids: Vec<str> = [],
+    pub require_owned_paths: bool = true,
+    pub require_acceptance_checks: bool = true,
+    pub require_required_todo: bool = true,
+}
+
 pub fn parse_provider(raw: str) -> Option<host_blood.contracts.ProviderKind> {
     host_blood.agents.provider_spec_by_id(raw).map { move s => s.kind }
 }
@@ -131,6 +140,26 @@ priv layer NeverCancelled: host_blood.toolkits.codemode.Cancellation {
     }
 }
 
+@derive(std.Json)
+priv struct SkillReadArgs {
+    pub name: Option<str> = .None,
+    pub skill: Option<str> = .None,
+}
+
+priv fn extract_skill_read_name(args_json: str) -> Option<str> {
+    let args = match try std.json.decode<SkillReadArgs>(args_json) {
+        .Ok(a) => a,
+        .Err(_) => return .None,
+    }
+    if args.name is .Some(n) && !n.trim().is_empty() {
+        return .Some(n.trim())
+    }
+    if args.skill is .Some(s) && !s.trim().is_empty() {
+        return .Some(s.trim())
+    }
+    .None
+}
+
 priv layer TraceCodeModeObserver(
     sink: view std.sync.Shared<std.sync.Mutex<Vec<eval_trace.TraceEvent>>>,
     started_ns: u64,
@@ -182,6 +211,22 @@ priv layer TraceCodeModeObserver(
                 output_preview: result_preview.clone(),
                 duration_ms: duration_ms,
             })
+            if ok && (tool_name == "skill.read" || tool_name == "read_skill") {
+                if extract_skill_read_name(args_json.clone()) is .Some(sname) {
+                    let skill_seq = events.len()
+                    events.push(.SkillEvent {
+                        seq: skill_seq,
+                        ts_ms: ts_ms,
+                        span_id: "root",
+                        parent_span_id: .None,
+                        role: .Root,
+                        action: .Read,
+                        skill_name: sname,
+                        path: "SKILL.md",
+                        content_hash: "",
+                    })
+                }
+            }
         }
     }
 
@@ -264,6 +309,20 @@ priv fn merge_codemode_events(
                     error_line: error_line,
                     console_preview: console_preview,
                     duration_ms: duration_ms,
+                })
+                next_seq += 1u64
+            },
+            .SkillEvent { ts_ms, span_id, parent_span_id, role, action, skill_name, path, content_hash, .. } => {
+                trace.events.push(.SkillEvent {
+                    seq: next_seq,
+                    ts_ms: ts_ms,
+                    span_id: span_id,
+                    parent_span_id: parent_span_id,
+                    role: role,
+                    action: action,
+                    skill_name: skill_name,
+                    path: path,
+                    content_hash: content_hash,
                 })
                 next_seq += 1u64
             },
@@ -437,6 +496,93 @@ priv fn dag_not_found() -> ValidateDagResponse {
     }
 }
 
+priv fn extract_launch_handoffs(
+    final_text: str,
+) -> Option<host_blood.missions.specify.LeaderControlLaunch> {
+    match try std.json.decode<host_blood.missions.specify.LeaderControlLaunch>(final_text.clone()) {
+        .Ok(l) => return .Some(l),
+        .Err(_) => (),
+    }
+    if extract_single_json_fence(final_text) is .Some(body) {
+        match try std.json.decode<host_blood.missions.specify.LeaderControlLaunch>(body) {
+            .Ok(l) => return .Some(l),
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+priv fn validate_launch_handoffs_request(
+    params_json: str,
+    final_text: str,
+) -> ValidateDagResponse {
+    let params = match try std.json.decode<LaunchHandoffsParams>(params_json) {
+        .Ok(p) => p,
+        .Err(_) => return dag_err("valid_launch_handoffs", 0.0, "invalid LaunchHandoffsParams json"),
+    }
+    let .Some(launch) = extract_launch_handoffs(final_text) else {
+        return dag_err("valid_launch_handoffs", 0.0, "missing LeaderControlLaunch json")
+    }
+    if launch.handoffs.is_empty() {
+        return dag_err("valid_launch_handoffs", 0.0, "handoffs_empty")
+    }
+    let seen = Set.new<str>()
+    for h in launch.handoffs.view_of() {
+        if h.step_id.trim().is_empty() {
+            return dag_err("valid_launch_handoffs", 0.0, "empty_step_id")
+        }
+        if !seen.insert(h.step_id.clone()) {
+            return dag_err("valid_launch_handoffs", 0.0, "duplicate_step_id:${h.step_id}")
+        }
+        if !params.expected_step_ids.is_empty() && !params.expected_step_ids.contains(h.step_id.clone()) {
+            return dag_err("valid_launch_handoffs", 0.0, "unexpected_step_id:${h.step_id}")
+        }
+        if h.objective.trim().is_empty() {
+            return dag_err("valid_launch_handoffs", 0.0, "empty_objective:${h.step_id}")
+        }
+        if params.require_required_todo {
+            let has_req = false
+            for todo in h.todos.view_of() {
+                if todo.required && !todo.text.trim().is_empty() {
+                    has_req = true
+                    break
+                }
+            }
+            if !has_req {
+                return dag_err("valid_launch_handoffs", 0.0, "missing_required_todo:${h.step_id}")
+            }
+        }
+        if params.require_acceptance_checks {
+            let has_check = false
+            for chk in h.acceptance_checks.view_of() {
+                if !chk.trim().is_empty() {
+                    has_check = true
+                    break
+                }
+            }
+            if !has_check {
+                return dag_err("valid_launch_handoffs", 0.0, "missing_acceptance_checks:${h.step_id}")
+            }
+        }
+        if params.require_owned_paths && h.owned_paths.is_empty() {
+            return dag_err("valid_launch_handoffs", 0.0, "missing_owned_paths:${h.step_id}")
+        }
+        if !params.allowed_reference_ids.is_empty() {
+            for r in h.reference_ids.view_of() {
+                if !params.allowed_reference_ids.contains(r.clone()) {
+                    return dag_err("valid_launch_handoffs", 0.0, "unknown_reference_id:${r}")
+                }
+            }
+        }
+    }
+    for expected in params.expected_step_ids.view_of() {
+        if !seen.contains(expected.clone()) {
+            return dag_err("valid_launch_handoffs", 0.0, "missing_step_id:${expected}")
+        }
+    }
+    dag_ok("valid_launch_handoffs", 1.0, "handoffs valid (${launch.handoffs.len()} steps)")
+}
+
 pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
     match req.name {
         "valid_orchestration_mode" => {
@@ -577,6 +723,7 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
                 dag_err("dag_parallelism_quality:${params.mode}", score, "max_width=${width} < min_width=${params.min_width}")
             }
         },
+        "valid_launch_handoffs" => validate_launch_handoffs_request(req.params_json, req.final_text),
         _ => dag_not_found(),
     }
 }
@@ -597,10 +744,16 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
     let .Some(provider) = parse_provider(req.provider.clone()) else {
         return .Err("unknown provider: ${req.provider}")
     }
-    let builder = host_blood.agents.runtime.AgentBuilder.new(parse_agent_role(req.role.clone()))
+    let parsed_role = parse_agent_role(req.role.clone())
+    let effective_prompt = if parsed_role == .Specify && !req.tool_free {
+        host_blood.missions.specify.compose_specify_prompt(req.prompt.clone(), "", .None)
+    } else {
+        req.prompt.clone()
+    }
+    let builder = host_blood.agents.runtime.AgentBuilder.new(parsed_role)
         .provider(provider)
         .timeout_total_ms(req.timeout_ms)
-        .prompt(req.prompt.clone())
+        .prompt(effective_prompt)
         .request_id(req.request_id.clone())
         .record_trace(req.record_trace)
     if req.model.clone() is .Some(m) {
