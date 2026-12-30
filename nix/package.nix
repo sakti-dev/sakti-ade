@@ -52,7 +52,7 @@ let
     url = "https://github.com/anomalyco/blood.git";
     rev = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
     leaveDotGit = true;
-    sha256 = "sha256-KNOMWfKguzyN5TCBT3gHhkK7r3Eg3U46SmebPLY/c7o=";
+    sha256 = "sha256-IW4JihF0sn76jbwJNj6AFhGnezMf6l/TTRLkh4XCOU8=";
   };
 
   host = pkgs.rustPlatform.buildRustPackage {
@@ -122,6 +122,7 @@ let
       root = ../.;
       fileset = lib.fileset.unions [
         ../apps/host-blood/psychoscript-helper
+        ../apps/host-blood/src/contracts/codemode.blood
         ../apps/host-blood/src/toolkits/codemode
       ];
     };

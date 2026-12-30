@@ -307,7 +307,7 @@ priv fn execute_script_cell(
     spec.globals.push(ps.Global.HostFn { name: "load" })
     spec.globals.push(ps.Global.HostFn { name: "store" })
     let code: str = script.code.clone()
-    let scope: RunScope = script.scope.clone()
+    let scope: host_blood.contracts.RunScope = script.scope.clone()
     let names: Vec<str> = allowed.clone()
     let out: ps.Outcome = provide { ToolHost(scope, names, budget, store), ps.InternalSecrets } {
         ps.run_pure(spec, ps.Script { name: "codemode.js", code: code })
@@ -338,7 +338,7 @@ priv fn execute_script_cell(
 /// reply becomes the value the script awaited. Cancellation and the deadline are checked on
 /// every call, so a runaway script stops at its next tool rather than at process exit.
 pub layer ToolHost(
-    scope: RunScope, tools: Vec<str>, budget: Deadline,
+    scope: host_blood.contracts.RunScope, tools: Vec<str>, budget: Deadline,
     store: view std.sync.Shared<std.sync.Mutex<StoreState>>,
 ): ps.Host needs { ToolDispatcher, Cancellation, std.sys.Clock } {
     fn call(name: str, args: Vec<ps.Value>, line: Option<u32>) -> ps.Return {

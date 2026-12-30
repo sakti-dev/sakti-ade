@@ -4,8 +4,8 @@ namespace host_blood.toolkits.codemode
 // a JSON result, and a catalog that is the only authority the script has. Every case runs in the
 // pinned pure-Blood VM, so a pass also proves the run needs no OS service of its own.
 
-priv fn ps_scope() -> RunScope {
-    RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+priv fn ps_scope() -> host_blood.contracts.RunScope {
+    host_blood.contracts.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
 }
 
 priv fn ps_script(code: str, tools: Vec<str>) -> Script {
@@ -21,14 +21,14 @@ priv fn one_tool(name: str) -> Vec<str> {
 /// Answers every call with the object the script passed, so a pass proves the arguments crossed
 /// into the Host and the reply crossed back as a value the script could read.
 pub layer EchoTool: ToolDispatcher {
-    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         let _ = call.name
         ToolReply { ok: true, result_json: call.args_json.clone() }
     }
 }
 
 priv layer LocationTool: ToolDispatcher {
-    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         ToolReply { ok: true, result_json: std.json.encode(call.source_line) }
     }
 }
@@ -49,7 +49,7 @@ test "psychoscript: reports the executed call site when one tool is used on two 
 
 /// Refuses every call with the structured error object the protocol uses.
 pub layer RefusingTool: ToolDispatcher {
-    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         let _ = call
         ToolReply {
             ok: false,
@@ -60,7 +60,7 @@ pub layer RefusingTool: ToolDispatcher {
 
 /// Answers with text that is not JSON, which the Host must refuse rather than hand to the script.
 pub layer GarbledTool: ToolDispatcher {
-    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         let _ = call
         ToolReply { ok: true, result_json: "not json" }
     }

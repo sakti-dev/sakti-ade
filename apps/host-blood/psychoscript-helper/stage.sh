@@ -21,6 +21,7 @@ cd "$stage/workspace"
 patch --batch --forward -p1 < "$app/psychoscript-helper/host-call-location.patch"
 
 mkdir -p helper/src/__test__
+cp "$app/src/contracts/codemode.blood" helper/src/contracts_codemode.blood
 for source in contract frame helper catalog; do
     cp "$app/src/toolkits/codemode/$source.blood" helper/src/
 done

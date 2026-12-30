@@ -4,7 +4,7 @@ priv fn read_frame() -> str needs { std.sys.Stdio } fails { RuntimeError } {
     let bytes = std.bytes.Bytes.with_capacity(4096)
     loop {
         let count = std.sys.Stdio.read_in(mut bytes) ?? fail RuntimeError.Unavailable
-        if count == 0 || bytes.len() > MAX_FRAME_BYTES { fail .InvalidFrame }
+        if count == 0 || bytes.len() > host_blood.contracts.MAX_FRAME_BYTES { fail .InvalidFrame }
         if bytes.view_of()[bytes.len() - 1] == 10u8 {
             let line = std.text.from_utf8_slice(bytes.view_of()) ?? fail RuntimeError.InvalidFrame
             return line.trim()
@@ -13,12 +13,12 @@ priv fn read_frame() -> str needs { std.sys.Stdio } fails { RuntimeError } {
 }
 
 priv fn write_frame(frame: str) needs { std.sys.Stdio } fails { RuntimeError } {
-    if frame.len() + 1u64 > MAX_FRAME_BYTES { fail .InvalidFrame }
+    if frame.len() + 1u64 > host_blood.contracts.MAX_FRAME_BYTES { fail .InvalidFrame }
     std.sys.Stdio.write_out(std.bytes.of_str("$frame\n")) ?? fail RuntimeError.Unavailable
 }
 
 priv layer Pipe: ToolDispatcher needs { std.sys.Stdio } {
-    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         let rejected = ToolReply { ok: false, result_json: "{\"code\":\"invalid_tool_exchange\"}" }
         // The pipe carries one outstanding call at a time.
         let call_id = 1u64
@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
     let cell = std.sync.Shared.new_mutex(initial_state)
     defer std.sync.Shared.release_mutex(move cell)
     let script = Script {
-        scope: RunScope { mission_id: "", attempt_id: "" },
+        scope: host_blood.contracts.RunScope { mission_id: "", attempt_id: "" },
         code: code.clone(), tools: tools.clone(), timeout_ms,
     }
     let limits = limits_default()

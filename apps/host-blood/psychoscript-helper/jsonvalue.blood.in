@@ -7,6 +7,18 @@ pub fn json_to_value(text: str) -> ps.Value fails { RuntimeError } {
     from_cursor(std.json.Cursor.new(std.bytes.of_str(text)))?
 }
 
+priv fn c_as_bool(c: std.json.Cursor) -> bool fails { RuntimeError } {
+    c.as_bool() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_as_f64(c: std.json.Cursor) -> f64 fails { RuntimeError } {
+    c.as_f64() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { RuntimeError } {
+    c.next_field() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
 priv fn from_cursor(c: std.json.Cursor) -> ps.Value fails { RuntimeError } {
     match c_kind(c)? {
         .Null => ps.Value.Null,
