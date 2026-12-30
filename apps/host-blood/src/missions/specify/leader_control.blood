@@ -659,6 +659,13 @@ priv fn lc_validate_pre_launch(
         }
         ids.push(slice.id.clone())
     }
+    let pre_deps = Map.new<str, Vec<str>>()
+    for index in 0..slices.len() {
+        pre_deps.insert(slices[index].id.clone(), slices[index].depends_on.clone())
+    }
+    if host_blood.missions.delivery.find_cycle_from_edges(ids.clone(), pre_deps).is_some() {
+        return .Err("cycle_or_unknown_dependency".clone())
+    }
     let remaining: Vec<str> = []
     for index in 0..slices.len() { remaining.push(slices[index].id.clone()) }
     let done: Vec<str> = []

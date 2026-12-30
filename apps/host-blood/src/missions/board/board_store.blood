@@ -862,6 +862,35 @@ priv fn bs_role_of(raw: str) -> AuthorRole {
     }
 }
 
+@derive(sql.Row)
+priv struct BoardHandoffRow {
+    pub payload: Option<str>,
+}
+
+@derive(std.Json)
+priv struct BoardHandoffPaths {
+    pub owned_paths: Vec<str> = [],
+}
+
+priv fn bs_slice_owned_paths_tx(
+    tx: sql.Tx,
+    build_id: str,
+    slice_id: str,
+) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "orchestration_handoffs")? { return [] }
+    let row = tx.query_opt<BoardHandoffRow>(
+        sql"SELECT payload AS payload FROM orchestration_handoffs
+            WHERE build_id=${build_id} AND step_id=${slice_id} LIMIT 1",
+    )?
+    let .Some(found) = row else { return [] }
+    let .Some(payload) = found.payload else { return [] }
+    let parsed: Option<BoardHandoffPaths> = try std.json.decode<BoardHandoffPaths>(payload)
+    match parsed {
+        .Some(h) => h.owned_paths,
+        .None => [],
+    }
+}
+
 /// Drain up to 3 relevant unread board posts for `recipient`, returning a
 /// JSON-fenced notice string (or `.None` when nothing relevant is unread).
 ///
@@ -908,6 +937,13 @@ pub fn take_board_notice(
                 let graph_opt: Option<host_blood.missions.delivery.SliceGraph> =
                     try host_blood.missions.delivery.load_slice_graph_tx(tx, build_id.clone())
                 let .Some(graph) = graph_opt else { return .None }
+                let effective_recipient = match recipient.clone() {
+                    .Worker { slice_id, attempt_id, project_id, paths } if paths.is_empty() => {
+                        let owned = bs_slice_owned_paths_tx(tx, build_id.clone(), slice_id.clone())?
+                        BoardRecipient.Worker { slice_id, attempt_id, project_id, paths: owned }
+                    },
+                    other => other,
+                }
                 let items: Vec<BoardNoticeItem> = []
                 let more_ids: Vec<u64> = []
                 let advance_to = last_seen
@@ -925,7 +961,7 @@ pub fn take_board_notice(
                         mentions,
                         paths: paths.clone(),
                     }
-                    let decision = classify_post(route_post, recipient.clone(), graph.clone())
+                    let decision = classify_post(route_post, effective_recipient.clone(), graph.clone())
                     if decision is .Hidden {
                         if items.len() < BOARD_INLINE_MAX_POSTS && more_ids.is_empty() {
                             advance_to = row.seq
@@ -1004,6 +1040,7 @@ pub fn build_worker_board_digest(
                 let .Some(graph) = graph_opt else { return .None }
                 let direct_up = host_blood.missions.delivery.slice_direct_upstream(graph.clone(), slice_id.clone())
                 let all_up = host_blood.missions.delivery.slice_upstream(graph.clone(), slice_id.clone())
+                let owned_paths = bs_slice_owned_paths_tx(tx, build_id.clone(), slice_id.clone())?
                 let rows = tx.query_as<BoardPostRow>(
                     sql"SELECT seq AS seq, mission_id AS mission_id, build_id AS build_id,
                                author_role AS author_role, slice_id AS slice_id, attempt_id AS attempt_id,
@@ -1027,7 +1064,9 @@ pub fn build_worker_board_digest(
                     if (role is .Worker) && (status == "retired" || status == "superseded") {
                         continue
                     }
+                    let paths = std.json.decode<Vec<str>>(row.paths_json.clone()) ?? []
                     let include = ((role is .Leader) && (kind is .Decision))
+                        || ((kind is .Warning || kind is .ContractNote) && paths_overlap(paths.clone(), owned_paths.clone()))
                         || match row.slice_id.clone() {
                             .Some(src) => direct_up.contains(src.clone())
                                 || (all_up.contains(src) && (kind is .Warning || kind is .ContractNote)),
@@ -1041,7 +1080,6 @@ pub fn build_worker_board_digest(
                     }
                     total_bytes += est
                     if row.seq > included_max_seq { included_max_seq = row.seq }
-                    let paths = std.json.decode<Vec<str>>(row.paths_json.clone()) ?? []
                     picked.push(BoardNoticeItem {
                         seq: row.seq.to_u64(),
                         from: match role {

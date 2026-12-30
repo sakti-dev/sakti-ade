@@ -93,6 +93,8 @@ test "board_wake respects Blood-native fences and skips leader_adjustment_messag
         let conv = store_conversation(path.clone(), SP_MISSION)?
         assert conv.turns.len() == 1u64
         assert conv.turns[0u64].source == .Some("board_wake")
+        let single = store_turn(path.clone(), SP_MISSION, queued.turn_id.clone())?
+        assert single.source == .Some("board_wake")
         // Verify failed board_wake turn resets last_wake_seq so it can re-wake cleanly.
         let _ = provide { Store.Sqlite(path.clone()) } { Store.claim(SP_MISSION, queued.turn_id.clone())? }
         let _ = provide { Store.Sqlite(path.clone()) } {

@@ -1153,7 +1153,20 @@ priv fn read_turn(tx: sql.Tx, mission_id: str, turn_id: str) -> Option<TurnRecor
     if rows.is_empty() {
         return .None
     }
-    .Some(turn_row(rows, 0)?)
+    let record = turn_row(rows, 0)?
+    if lc_table_exists(tx, "specify_operations") {
+        let op_rows = host_blood.db.sql_rows_tx(tx,
+            "SELECT json_extract(payload,'$.source')
+             FROM specify_operations WHERE result_key=? AND kind='turn' LIMIT 1",
+            [sql.text(record.turn_id.clone())],
+        )?
+        if !op_rows.is_empty() {
+            if optional_text_cell(op_rows, 0, 0) is .Some(src) {
+                if !src.is_empty() { record.source = .Some(src) }
+            }
+        }
+    }
+    .Some(record)
 }
 
 priv fn turn_row(rows: sql.Rows, ordinal: u64) -> TurnRecord fails { StoreError } {

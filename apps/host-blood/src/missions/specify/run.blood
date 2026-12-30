@@ -1164,7 +1164,16 @@ priv fn run_leader_job(
         host_blood.LeaderBoardRuntime(config.db.clone(), job.mission_id.clone(), board_build),
         host_blood.agents.Granted
     } {
-        let required: str = ""
+        let required: str = if live && !build_id.is_empty() && context.is_none() && turn.source != .Some("board_wake") {
+            host_blood.missions.board.take_board_notice(
+                config.db.clone(),
+                build_id.clone(),
+                host_blood.missions.board.BoardRecipient.Leader { mission_id: job.mission_id.clone() },
+                host_blood.util.now_ms(),
+            ) ?? ""
+        } else {
+            ""
+        }
         let terminal = run_agent(config.db, job, turn, std.Uuid.text(id), context, required, tools)
         if !(terminal is .Completed) {
             let _ = host_blood.toolkits.codemode.clear_approval_session_grants(

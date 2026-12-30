@@ -623,6 +623,12 @@ priv fn ladj_request_stop(tx: sql.Tx, attempt_id: str, ts_ms: u64) -> () needs {
            AND EXISTS(SELECT 1 FROM blood_multi_slices
                       WHERE attempt_id=${attempt_id.clone()} AND state IN ('running','awaiting_integration'))",
     )?
+    if (try { host_blood.db.sql_table_exists_tx(tx, "board_steers")? } catch { _ => false }) {
+        let _ = tx.exec(
+            sql"UPDATE board_steers SET state='dropped'
+             WHERE attempt_id=${attempt_id.clone()} AND state='queued'",
+        )?
+    }
     ()
 }
 

@@ -476,6 +476,9 @@ pub fn adjust_slices(
                 if has_control is .Some(_) {
                     match saved.attempt_id {
                         .Some(attempt_id) => {
+                            host_blood.missions.board.drop_attempt_board_steers_tx(
+                                tx, request.build_id.clone(), attempt_id.clone(),
+                            )?
                             let control = tx.query_opt<AdjustControlRow>(
                                 sql"SELECT generation AS generation FROM blood_multi_worker_control
                                  WHERE attempt_id=${attempt_id.clone()} AND build_id=${request.build_id.clone()}

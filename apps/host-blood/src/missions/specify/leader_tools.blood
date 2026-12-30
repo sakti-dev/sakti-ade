@@ -1346,6 +1346,11 @@ priv fn lt_manage_prepare(
                 if retired != 1i64 {
                     return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
                 }
+                if target.attempt_id is .Some(ret_attempt) {
+                    host_blood.missions.board.drop_attempt_board_steers_tx(
+                        tx, build_id.clone(), ret_attempt,
+                    )?
+                }
                 // Persist dependent rewires.
                 for slice in rewired.view_of() {
                     let changed = false

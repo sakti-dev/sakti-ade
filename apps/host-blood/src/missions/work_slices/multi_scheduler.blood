@@ -1567,6 +1567,7 @@ pub fn control_worker(
                             sql"UPDATE blood_multi_worker_control SET intent='pause',updated_ms=${ts_ms.to_i64()}
                              WHERE attempt_id=${attempt_id.clone()}",
                         )?
+                        host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), attempt_id.clone())?
                     } else if record.state == "queued" {
                         if control.intent.is_some() {
                             fail Error.StaleAttempt
@@ -1593,6 +1594,7 @@ pub fn control_worker(
                             sql"UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=${ts_ms.to_i64()}
                              WHERE attempt_id=${attempt_id.clone()}",
                         )?
+                        host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), attempt_id.clone())?
                     } else if record.state == "interrupted"
                         && (record.error_code == .Some("user_paused") || record.error_code == .Some("host_interrupted"))
                     {
@@ -1608,6 +1610,7 @@ pub fn control_worker(
                         if updated != 1i64 {
                             fail Error.StaleAttempt
                         }
+                        host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), attempt_id.clone())?
                         let _ = tx.exec(
                             sql"UPDATE blood_multi_attempts SET state='interrupted',ended_ms=COALESCE(ended_ms,${ts_ms.to_i64()})
                              WHERE attempt_id=${attempt_id.clone()} AND state='active'",

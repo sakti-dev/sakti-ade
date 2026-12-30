@@ -214,3 +214,49 @@ test "board cursor advances past Hidden rows without stalling and UTF-8 note mir
         assert cur >= 18i64
     }
 }
+
+test "board routes posts via orchestration_handoffs owned_paths overlap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("board-paths")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "host.sqlite")
+        let _ = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+            let _ = sql.exec_script("""
+                CREATE TABLE orchestration_handoffs (
+                    build_id TEXT NOT NULL,
+                    step_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY(build_id, step_id)
+                );
+            """)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',0,'api','p1','API','[]','[]','running','att-api',NULL,NULL,NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',1,'ui','p2','UI','[]','[]','running','att-ui',NULL,NULL,NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO orchestration_handoffs VALUES('b1','ui','{\"owned_paths\":[\"shared/types\"]}')")?
+                let _ = insert_board_post_tx(
+                    tx,
+                    BoardAuthor {
+                        mission_id: "m1", build_id: "b1", role: .Worker,
+                        slice_id: .Some("api"), attempt_id: .Some("att-api"), generation: 0u64,
+                    },
+                    BoardPostArgs {
+                        request_id: BOARD_TEST_UUID_4,
+                        kind: "discovery",
+                        title: "Shared type quirk",
+                        summary: "Check nullable timestamp",
+                        paths: .Some(["shared/types/auth.ts"]),
+                    },
+                    10u64, false, false,
+                )?
+                true
+            })?
+        }
+        let ui_notice = take_board_notice(
+            path, "b1",
+            .Worker { slice_id: "ui", attempt_id: "att-ui", project_id: "p2", paths: [] },
+            20u64,
+        )
+        assert ui_notice is .Some(text) && text.contains("Shared type quirk")
+    }
+}
