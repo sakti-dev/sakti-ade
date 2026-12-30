@@ -157,6 +157,7 @@ let
       fileset = lib.fileset.unions [
         ../Cargo.toml
         ../Cargo.lock
+        ../apps/host
         ../apps/host-blood/iroh-ffi
         ../contracts
         ../crates

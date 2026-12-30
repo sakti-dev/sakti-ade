@@ -25,8 +25,8 @@ def delivery(package, database, home, *, adopted_project=None, toolkits=False):
     database.parent.mkdir(parents=True, exist_ok=True)
     home.mkdir()
     check_plan_to_delivery(
-        package / "bin" / "sakti-iroh-spike",
-        package / "lib" / "libhost_blood.so",
+        package / "bin" / "sakti-host-blood",
+        None,
         database,
         home,
         packaged=package / "bin" / "sakti-host-blood",
@@ -54,7 +54,9 @@ def run(package, rust_binary, root, previous_rust=None):
             [package / "bin" / "sakti-host-blood", "--data-dir", original],
             capture_output=True, text=True, timeout=10,
         )
-        assert contender.returncode != 0 and "exclusively lock" in contender.stderr, contender
+        assert contender.returncode != 0 and (
+            "already in use" in contender.stderr or "exclusively lock" in contender.stderr
+        ), contender
     adopted = sqlite_snapshot(original / DB_FILE, root / "adopted" / DB_FILE)
     delivery(package, adopted, root / "adopted-home", adopted_project=project["project_id"])
     # Restore the pre-cutover backup into a separate data directory. The Rust
@@ -142,7 +144,7 @@ for line in sys.stdin:
     }
 
     def host(*, crash=False):
-        return iroh_host(package / "bin" / "sakti-iroh-spike", package / "lib" / "libhost_blood.so",
+        return iroh_host(package / "bin" / "sakti-host-blood", None,
                          database, plan_env=plan_env, packaged=package / "bin" / "sakti-host-blood",
                          crash=crash)
 
