@@ -26,7 +26,7 @@ priv fn build_db() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn build_tick(path: str, recover: bool) -> i32 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, workspace_layer.XattrBridge
 } {
     if build_db().is_none() { return 0 }
     provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
@@ -64,6 +64,30 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             ) ?? return -1
             return 1
         }
+        let store_root = host_blood.projects.resolve_workspaces_root(data_dir.clone())
+        if layered {
+            provide {
+                host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
+                host_blood.projects.onboarding.Review.Git, host_blood.missions.workers.WorkerDraftRoot(data_dir),
+                host_blood.projects.onboarding.Worktree.Host,
+                host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), data_dir.clone(), cwd),
+                host_blood.missions.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
+                host_blood.missions.workers.LayeredWorkerTools(store_root.clone(), claim),
+                host_blood.toolkits.codemode.NoCancellation,
+                host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,
+                host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
+                    selection: host_blood.agents.managed_default(),
+                    use_layered_workspace: true,
+                    store_root: .Some(store_root),
+                    toolkit_tools: .Some(host_blood.missions.workers.worker_layered_tools()),
+                    context_db: .Some(path.clone()),
+                }),
+            } {
+                let outcome = host_blood.missions.workers.Worker.run(claim)
+                let _ = host_blood.missions.work_slices.Slices.finish(claim, outcome, host_blood.util.now_ms()) ?? return -1
+                return 1
+            }
+        }
         provide {
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git, host_blood.missions.workers.WorkerDraftRoot(data_dir),
@@ -74,17 +98,9 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,
             host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
                 selection: host_blood.agents.managed_default(),
-                use_layered_workspace: layered,
-                store_root: if layered {
-                    .Some(host_blood.projects.resolve_workspaces_root(data_dir.clone()))
-                } else {
-                    .None
-                },
-                toolkit_tools: if layered {
-                    .Some(host_blood.missions.workers.worker_layered_tools())
-                } else {
-                    .None
-                },
+                use_layered_workspace: false,
+                store_root: .None,
+                toolkit_tools: .None,
                 context_db: .Some(path.clone()),
             }),
         } {

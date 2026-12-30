@@ -19,9 +19,9 @@ pub struct ProvisionedLayeredWorkspace {
     pub store_root: str,
 }
 
-/// Tool list for layered Workers (adds `workspace.undo` beside core workspace tools).
+/// Tool list for layered Workers (adds `bash` and `workspace.undo` beside core workspace tools).
 pub fn worker_layered_tools() -> Vec<str> {
-    ["workspace.read_text", "workspace.search_text", "workspace.write_text", "workspace.undo"]
+    ["workspace.read_text", "workspace.search_text", "workspace.write_text", "bash", "workspace.undo"]
 }
 
 /// Derive a clean base key for a Mission Build (safe for overlay paths).
@@ -120,4 +120,271 @@ pub fn retire_worker_workspace(
     attempt_id: str,
 ) needs { sql.Db } fails { workspace_layer.Error } {
     workspace_layer.retire_session(attempt_id)?
+}
+
+// --- Layered Worker tool dispatcher -----------------------------------------
+
+@derive(std.Json)
+priv struct LayeredBashArgs {
+    pub command: str,
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 120_000u64,
+}
+
+@derive(std.Json)
+priv struct LayeredUndoArgs {
+    pub action: str,
+    pub target: Option<str> = .None,
+    pub cascade: bool = false,
+    pub limit: u64 = 10u64,
+    pub max_diff_bytes: u64 = 65_536u64,
+}
+
+priv fn safe_layered_rel_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\0") {
+        return false
+    }
+    let parts = path.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part == ".git" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_undo_action(tag: str) -> Option<host_blood.toolkits.undo.UndoAction> {
+    match tag {
+        "list" => .Some(.List),
+        "diff" => .Some(.Diff),
+        "undo" => .Some(.Undo),
+        "redo" => .Some(.Redo),
+        _ => .None,
+    }
+}
+
+priv fn undo_status_tag(status: host_blood.toolkits.undo.UndoStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .CascadeRequired => "cascade_required",
+        .NotFound => "not_found",
+        .NothingToUndo => "nothing_to_undo",
+        .NothingToRedo => "nothing_to_redo",
+        .AmbiguousRedo => "ambiguous_redo",
+        .StaleAttempt => "stale_attempt",
+        .Forbidden => "forbidden",
+        .Unavailable => "unavailable",
+    }
+}
+
+priv fn claim_undo_guard_active(
+    claim: host_blood.missions.work_slices.Claim,
+    auth: host_blood.toolkits.undo.UndoAuthorization,
+) -> bool needs { host_blood.missions.work_slices.Slices } {
+    if auth.mission_id != claim.build.mission_id || auth.attempt_id != claim.attempt_id {
+        return false
+    }
+    let view = match try host_blood.missions.work_slices.Slices.view(claim.build.build_id, 0u64, 1u64) {
+        .Ok(view) => view,
+        .Err(_) => return false,
+    }
+    let .Some(view) = view else { return false }
+    if view.slice.state != .Running { return false }
+    view.slice.attempt_id == .Some(claim.attempt_id.clone())
+}
+
+/// Durable `UndoGuard` backed by the Host's `Slices` view.
+pub layer ClaimUndoGuard(claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.undo.UndoGuard needs {
+    host_blood.missions.work_slices.Slices,
+} {
+    fn is_attempt_active(auth: host_blood.toolkits.undo.UndoAuthorization) -> bool {
+        claim_undo_guard_active(claim, auth)
+    }
+
+    fn on_workspace_rewound(_auth: host_blood.toolkits.undo.UndoAuthorization, _new_head: Option<str>) -> () {}
+}
+
+/// Self-contained `ToolDispatcher` for layered Workers: routes
+/// `workspace.{read_text,search_text,write_text}`, `bash`, and
+/// `workspace.undo` / `workspace_undo` through the session's overlayfs DAG
+/// without requiring any host `worker-worktrees/<attempt_id>` directory.
+pub layer LayeredWorkerTools(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.missions.work_slices.Slices,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    workspace_layer.XattrBridge,
+} {
+    fn invoke(
+        scope: host_blood.contracts.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        layered_worker_tool(store_root, claim, scope, call)
+    }
+}
+
+pub fn layered_worker_tool(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.missions.work_slices.Slices,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    workspace_layer.XattrBridge,
+} {
+    if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
+        return refused("stale_attempt")
+    }
+    let auth = match try worker_undo_authorization(claim.clone(), false) {
+        .Ok(auth) => auth,
+        .Err(_) => return refused("stale_attempt"),
+    }
+    if !claim_undo_guard_active(claim.clone(), auth.clone()) {
+        return refused("stale_attempt")
+    }
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+    let now_s = (host_blood.util.now_ms() / 1000u64).to_i64()
+    let layer_id = "l-${call.call_id}-${std.perf.now_ns()}"
+    let cfg = workspace_layer.RunnerConfig {}
+
+    match call.name {
+        "workspace.read_text" => {
+            let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
+            if input.project != claim.build.deliverable.project_id { return refused("unknown_project") }
+            if !safe_layered_rel_path(input.path) { return refused("invalid_path") }
+            let path_q = workspace_layer.shell_quote(input.path.clone())
+            let script = "test -f ${path_q} && test ! -L ${path_q} && cat ${path_q}"
+            let text: Option<str> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_ro_command(auth.session_id, "", script, cfg)?
+                }
+            }
+            let .Some(value) = text else { return refused("not_found") }
+            if value.len() > host_blood.toolkits.workspace.MAX_READ_BYTES { return refused("limit_exceeded") }
+            ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
+        },
+        "workspace.search_text" => {
+            let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
+            if input.project != claim.build.deliverable.project_id { return refused("unknown_project") }
+            if input.query.is_empty() || input.query.len() > host_blood.toolkits.workspace.MAX_QUERY_BYTES || input.query.contains("\0") {
+                return refused("forbidden")
+            }
+            let q = workspace_layer.shell_quote(input.query)
+            let script = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git grep -lF --untracked -- ${q} 2>/dev/null || true"
+            let raw: Option<str> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_ro_command(auth.session_id, "", script, cfg)?
+                }
+            }
+            let .Some(stdout) = raw else { return refused("unavailable") }
+            let paths: Vec<str> = []
+            for line in stdout.lines() {
+                if !line.trim().is_empty() {
+                    paths.push(line.trim())
+                }
+            }
+            ok("{\"paths\":${std.json.encode(paths)}}")
+        },
+        "workspace.write_text" => {
+            let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
+            if input.project != claim.build.deliverable.project_id { return refused("unknown_project") }
+            if !safe_layered_rel_path(input.path) { return refused("invalid_path") }
+            if input.text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES || input.text.contains("\0") {
+                return refused("limit_exceeded")
+            }
+            let path_q = workspace_layer.shell_quote(input.path.clone())
+            let text_q = workspace_layer.shell_quote(input.text.clone())
+            let script = match input.previous {
+                .Some(prev) => {
+                    let prev_q = workspace_layer.shell_quote(prev)
+                    "if [ ! -f ${path_q} ] || [ -L ${path_q} ]; then exit 41; fi\nprintf '%s' ${prev_q} > /tmp/.sk_prev\nif ! cmp -s /tmp/.sk_prev ${path_q}; then rm -f /tmp/.sk_prev; exit 42; fi\nrm -f /tmp/.sk_prev\nmkdir -p \"$(dirname ${path_q})\"\nprintf '%s' ${text_q} > ${path_q}"
+                },
+                .None => "mkdir -p \"$(dirname ${path_q})\"\nprintf '%s' ${text_q} > ${path_q}",
+            }
+            let ran: Option<host_blood.toolkits.workspace.LayeredBashOutcome> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                        store_root: store_root.clone(),
+                        session_id: auth.session_id,
+                        layer_id: layer_id,
+                        turn_id: scope.attempt_id.clone(),
+                        tool_call_id: .Some("${call.call_id}"),
+                        tool_name: "write_text",
+                        command: script,
+                        created_at: now_s,
+                        config: cfg,
+                    })?
+                }
+            }
+            let .Some(outcome) = ran else { return refused("unavailable") }
+            match outcome.exit_code {
+                .Some(0i64) => ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()},\"receipt\":${std.json.encode(outcome.receipt)}}"),
+                .Some(41i64) => refused("not_found"),
+                .Some(42i64) => refused("conflict"),
+                _ => refused("unavailable"),
+            }
+        },
+        "bash" => {
+            let input = std.json.decode<LayeredBashArgs>(call.args_json) ?? return refused("invalid_request")
+            let ran: Option<host_blood.toolkits.workspace.LayeredBashOutcome> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                        store_root: store_root.clone(),
+                        session_id: auth.session_id,
+                        layer_id: layer_id,
+                        turn_id: scope.attempt_id.clone(),
+                        tool_call_id: .Some("${call.call_id}"),
+                        tool_name: "bash",
+                        cwd: input.cwd,
+                        command: input.command,
+                        timeout_ms: input.timeout_ms,
+                        created_at: now_s,
+                        config: cfg,
+                    })?
+                }
+            }
+            let .Some(outcome) = ran else { return refused("unavailable") }
+            let code_json = match outcome.exit_code {
+                .Some(c) => "${c}",
+                .None => "null",
+            }
+            let timed_out_json = if outcome.status is .TimedOut { "true" } else { "false" }
+            ok("{\"exit_code\":${code_json},\"timed_out\":${timed_out_json},\"output\":${std.json.encode(outcome.output)},\"receipt\":${std.json.encode(outcome.receipt)}}")
+        },
+        "workspace.undo" | "workspace_undo" => {
+            let input = std.json.decode<LayeredUndoArgs>(call.args_json) ?? return refused("invalid_request")
+            let .Some(action) = parse_undo_action(input.action) else { return refused("invalid_request") }
+            let res: Option<host_blood.toolkits.undo.UndoResponse> = try {
+                provide {
+                    sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()),
+                    workspace_layer.BwrapRunner(cfg),
+                    ClaimUndoGuard(claim),
+                } {
+                    workspace_layer.enable_foreign_keys()?
+                    host_blood.toolkits.undo.execute_undo(auth, host_blood.toolkits.undo.UndoRequest {
+                        action: action,
+                        target: input.target,
+                        cascade: input.cascade,
+                        limit: input.limit,
+                        max_diff_bytes: input.max_diff_bytes,
+                    })?
+                }
+            }
+            let .Some(reply) = res else { return refused("unavailable") }
+            let head_json = match reply.active_head {
+                .Some(h) => std.json.encode(h),
+                .None => "null",
+            }
+            ok("{\"status\":${std.json.encode(undo_status_tag(reply.status))},\"active_head\":${head_json},\"message\":${std.json.encode(reply.message)},\"body\":${std.json.encode(reply.body)}}")
+        },
+        _ => refused("unknown_tool"),
+    }
 }

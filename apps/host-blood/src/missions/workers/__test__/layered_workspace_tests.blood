@@ -270,3 +270,121 @@ test "Worker.Host with use_layered_workspace refuses missing store_root" {
         }
     }
 }
+
+test "LayeredWorkerTools dispatches read, search, CAS write, bash, and undo strictly scoped to claim" {
+    provide { std.sys.Host, workspace_layer.XattrBridge } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-lwt-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "workspaces")
+        std.sys.Fs.make_dir_all(store.clone())?
+        wk_repo(repo.clone())?
+        let base = wk_head(repo.clone())
+        let attempt = work_attempt()
+        let claim = claim_at(base.clone(), attempt.clone())
+        let checkout = host_blood.projects.onboarding.CheckoutIdentity {
+            root_path: repo,
+            common_dir: "",
+            target_ref: "refs/heads/main",
+            head_oid: base,
+        }
+        let scope = host_blood.contracts.RunScope {
+            mission_id: claim.build.mission_id.clone(),
+            attempt_id: attempt.clone(),
+        }
+        let runtime = host_blood.projects.layer_runtime_for_root(store.clone())
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.migrate_schema()?
+            let _ = provision_worker_workspace(store.clone(), claim.clone(), checkout, 10i64)?
+        }
+
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+
+        provide { SliceFixture(slices), LayeredWorkerTools(store, claim) } {
+            // Wrong project is refused before touching overlay.
+            let bad_proj = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64,
+                name: "workspace.write_text",
+                args_json: "{\"project\":\"other\",\"path\":\"a.txt\",\"text\":\"x\"}",
+            })
+            assert !bad_proj.ok
+            assert bad_proj.result_json.contains("unknown_project")
+
+            // Write creates a real layer with receipt.
+            let w1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64,
+                name: "workspace.write_text",
+                args_json: "{\"project\":\"project\",\"path\":\"notes/hi.txt\",\"text\":\"hello layered\"}",
+            })
+            assert w1.ok
+            assert w1.result_json.contains("undoable via workspace_undo")
+
+            // Read & search see the new file.
+            let r1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 3u64,
+                name: "workspace.read_text",
+                args_json: "{\"project\":\"project\",\"path\":\"notes/hi.txt\"}",
+            })
+            assert r1.ok
+            assert r1.result_json.contains("hello layered")
+
+            let s1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 4u64,
+                name: "workspace.search_text",
+                args_json: "{\"project\":\"project\",\"query\":\"hello layered\"}",
+            })
+            assert s1.ok
+            assert s1.result_json.contains("notes/hi.txt")
+
+            // CAS mismatch refuses cleanly.
+            let cas_bad = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 5u64,
+                name: "workspace.write_text",
+                args_json: "{\"project\":\"project\",\"path\":\"notes/hi.txt\",\"previous\":\"stale\",\"text\":\"nope\"}",
+            })
+            assert !cas_bad.ok
+            assert cas_bad.result_json.contains("conflict")
+
+            // Bash mutates the file inside the overlay and emits a receipt.
+            let b1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 6u64,
+                name: "bash",
+                args_json: "{\"command\":\"echo bad_bash > notes/hi.txt\"}",
+            })
+            assert b1.ok
+            assert b1.result_json.contains("undoable via workspace_undo")
+
+            // Undo reverts the bad bash command cleanly back to `hello layered`.
+            let u1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 7u64,
+                name: "workspace.undo",
+                args_json: "{\"action\":\"undo\"}",
+            })
+            assert u1.ok
+            assert u1.result_json.contains("\"status\":\"ok\"")
+
+            let r2 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 8u64,
+                name: "workspace.read_text",
+                args_json: "{\"project\":\"project\",\"path\":\"notes/hi.txt\"}",
+            })
+            assert r2.ok
+            assert r2.result_json.contains("hello layered")
+
+            // Stale scope is refused.
+            let stale = host_blood.toolkits.codemode.ToolDispatcher.invoke(host_blood.contracts.RunScope {
+                mission_id: scope.mission_id,
+                attempt_id: "00000000-0000-0000-0000-000000000000",
+            }, host_blood.toolkits.codemode.ToolCall {
+                call_id: 9u64,
+                name: "workspace.undo",
+                args_json: "{\"action\":\"list\"}",
+            })
+            assert !stale.ok
+            assert stale.result_json.contains("stale_attempt")
+        }
+    }
+}
