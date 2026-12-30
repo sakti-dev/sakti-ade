@@ -10,9 +10,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
+#include <linux/capability.h>
 #include <linux/mount.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -34,6 +36,36 @@ static int sys_fsmount(int fd, unsigned int flags, unsigned int attr_flags) {
 
 static int sys_move_mount(int from_dfd, const char *from_path, int to_dfd, const char *to_path, unsigned int flags) {
     return (int)syscall(SYS_move_mount, from_dfd, from_path, to_dfd, to_path, flags);
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static void drop_all_caps(void) {
+    struct __user_cap_header_struct hdr;
+    struct __user_cap_data_struct data[2];
+    memset(&hdr, 0, sizeof(hdr));
+    memset(data, 0, sizeof(data));
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    (void)syscall(SYS_capset, &hdr, data);
+}
+
+static void apply_minimal_env(const char *path_env) {
+    (void)clearenv();
+    (void)setenv("HOME", "/tmp", 1);
+    (void)setenv("TMPDIR", "/tmp", 1);
+    (void)setenv("PATH", (path_env && path_env[0] != '\0') ? path_env : "/usr/bin:/bin", 1);
+    (void)setenv("LANG", "C.UTF-8", 1);
+    (void)setenv("TERM", "dumb", 1);
+    (void)setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    (void)setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+    (void)setenv("GIT_TERMINAL_PROMPT", "0", 1);
 }
 
 static int write_text_file(const char *path, const char *text) {
@@ -121,7 +153,6 @@ static void mirror_host_entry(const char *root, const char *name) {
             return;
         }
         (void)mount(name, dst, NULL, MS_BIND | MS_REC, NULL);
-        // Best-effort read-only remount for system dirs (skip /dev).
         if (strcmp(name, "/dev") != 0) {
             (void)mount(NULL, dst, NULL, MS_BIND | MS_REC | MS_REMOUNT | MS_RDONLY, NULL);
         }
@@ -190,20 +221,22 @@ int32_t sk_wl_native_probe(void) {
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
 }
 
-// Execute a command inside a forked user+mount+pid namespace mounting stacked
-// overlayfs via the Linux 6.8+ New Mount API (`fsopen` + `lowerdir+` FDs).
+// Hardened Linux 6.8+ New Mount API executor (`fsopen` + `lowerdir+` FDs).
+// Enforces: own process group, timeout killing entire group, clearenv with
+// minimal safe environment, PR_SET_NO_NEW_PRIVS, and full capability drop.
 //
 // Request format:
 //   [flags: u8] (bit0 = read_write, bit1 = unshare_net)
-//   [mount_path\0][shell_bin\0][command\0][upper_dir\0][work_dir\0]
+//   [timeout_ms: u32_le] (0 = no timeout)
+//   [mount_path\0][shell_bin\0][command\0][upper_dir\0][work_dir\0][path_env\0]
 //   [layer_count: u32_le]
 //   [layer_0\0]...[layer_{n-1}\0]   (newest first)
 //
 // Response format:
-//   [exit_code: i32_le][stdout_len: u32_le][stderr_len: u32_le][stdout][stderr]
-// Returns bytes written (>= 12), or negative errno on internal failure.
+//   [exit_code: i32_le][timed_out: u8][stdout_len: u32_le][stderr_len: u32_le][stdout][stderr]
+// Returns bytes written (>= 13), or negative errno on internal failure.
 int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size_t out_cap) {
-    if (req == NULL || out == NULL || out_cap < 12 || req_len < 6) {
+    if (req == NULL || out == NULL || out_cap < 13 || req_len < 11) {
         return -EINVAL;
     }
 
@@ -211,13 +244,16 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
     uint8_t flags = req[pos++];
     int is_rw = (flags & 1u) != 0;
     int unshare_net = (flags & 2u) != 0;
+    uint32_t timeout_ms = read_u32_le(req + pos);
+    pos += 4;
 
     const char *mount_path = next_cstr(req, req_len, &pos);
     const char *shell_bin = next_cstr(req, req_len, &pos);
     const char *command = next_cstr(req, req_len, &pos);
     const char *upper_dir = next_cstr(req, req_len, &pos);
     const char *work_dir = next_cstr(req, req_len, &pos);
-    if (!mount_path || !shell_bin || !command || !upper_dir || !work_dir) {
+    const char *path_env = next_cstr(req, req_len, &pos);
+    if (!mount_path || !shell_bin || !command || !upper_dir || !work_dir || !path_env) {
         return -EINVAL;
     }
     if (mount_path[0] != '/' || pos + 4 > req_len) {
@@ -263,6 +299,7 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
     }
 
     if (child == 0) {
+        (void)setpgid(0, 0);
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent_pid) {
             _exit(127);
@@ -281,23 +318,18 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
             _exit(125);
         }
 
-        // Mount a private tmpfs on /tmp inside our mount namespace so the
-        // staging root directory never touches the host filesystem.
         if (mount("tmpfs", "/tmp", "tmpfs", 0, "mode=0755") != 0) {
             fprintf(stderr, "workspace-layer private /tmp mount failed: %s\n", strerror(errno));
             _exit(124);
         }
         const char *root = "/tmp/.sk-r";
         if (mkdir(root, 0755) != 0) {
-            fprintf(stderr, "workspace-layer mkdir root failed: %s\n", strerror(errno));
             _exit(124);
         }
         if (mount("tmpfs", root, "tmpfs", 0, "mode=0755") != 0) {
-            fprintf(stderr, "workspace-layer root tmpfs mount failed: %s\n", strerror(errno));
             _exit(124);
         }
 
-        // Configure the stacked overlayfs BEFORE chrooting while host paths are visible.
         int fsfd = sys_fsopen("overlay", 0);
         if (fsfd < 0) {
             fprintf(stderr, "workspace-layer fsopen failed: %s\n", strerror(errno));
@@ -323,11 +355,9 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
         if (is_rw) {
             int ufd = open(upper_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (ufd < 0) {
-                fprintf(stderr, "workspace-layer open upperdir failed: %s\n", strerror(errno));
                 _exit(121);
             }
             if (sys_fsconfig(fsfd, FSCONFIG_SET_FD, "upperdir", NULL, ufd) != 0) {
-                fprintf(stderr, "workspace-layer set upperdir failed: %s\n", strerror(errno));
                 close(ufd);
                 _exit(121);
             }
@@ -335,11 +365,9 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
 
             int wfd = open(work_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (wfd < 0) {
-                fprintf(stderr, "workspace-layer open workdir failed: %s\n", strerror(errno));
                 _exit(121);
             }
             if (sys_fsconfig(fsfd, FSCONFIG_SET_FD, "workdir", NULL, wfd) != 0) {
-                fprintf(stderr, "workspace-layer set workdir failed: %s\n", strerror(errno));
                 close(wfd);
                 _exit(121);
             }
@@ -353,7 +381,6 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
         int mfd = sys_fsmount(fsfd, 0, mnt_attrs);
         close(fsfd);
         if (mfd < 0) {
-            fprintf(stderr, "workspace-layer fsmount failed: %s\n", strerror(errno));
             _exit(120);
         }
 
@@ -375,22 +402,16 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
         (void)mkdir_p(inner_tmp, 01777);
         (void)mkdir_p(inner_proc, 0755);
         if (mkdir_p(target, 0755) != 0) {
-            fprintf(stderr, "workspace-layer mkdir target failed: %s\n", strerror(errno));
             _exit(119);
         }
         (void)mount("tmpfs", inner_tmp, "tmpfs", 0, "mode=1777");
 
         if (sys_move_mount(mfd, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH) != 0) {
-            fprintf(stderr, "workspace-layer move_mount failed: %s\n", strerror(errno));
             close(mfd);
             _exit(119);
         }
         close(mfd);
 
-        // Fork PID 1 inside the new PID namespace so `/proc` mounts cleanly
-        // and any background child processes die when this wrapper exits.
-        // Note: inside the child PID namespace, `getppid()` returns 0 because
-        // the intermediate parent resides in the outer PID namespace.
         pid_t grand = fork();
         if (grand < 0) {
             _exit(118);
@@ -402,7 +423,12 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
                 fprintf(stderr, "workspace-layer chroot/chdir failed: %s\n", strerror(errno));
                 _exit(117);
             }
-            char *argv[] = {(char *)shell_bin, "-lc", (char *)command, NULL};
+            // Harden before exec: no new privileges, zero caps, minimal env.
+            (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            drop_all_caps();
+            apply_minimal_env(path_env);
+
+            char *argv[] = {(char *)shell_bin, "-c", (char *)command, NULL};
             execv(shell_bin, argv);
             fprintf(stderr, "workspace-layer execv %s failed: %s\n", shell_bin, strerror(errno));
             _exit(127);
@@ -418,24 +444,42 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
         _exit(1);
     }
 
-    // Parent: drain stdout and stderr concurrently with poll().
+    // Ensure child owns its process group before sending timeout kills.
+    (void)setpgid(child, child);
     close(out_pipe[1]);
     close(err_pipe[1]);
-    size_t max_payload = out_cap - 12;
+
+    size_t max_payload = out_cap - 13;
     size_t out_len = 0;
     size_t err_len = 0;
-    uint8_t *out_dst = out + 12;
+    uint8_t *out_dst = out + 13;
     uint8_t *err_buf = (uint8_t *)malloc(max_payload > 0 ? max_payload : 1);
     if (err_buf == NULL) {
+        (void)kill(-child, SIGKILL);
         close(out_pipe[0]);
         close(err_pipe[0]);
+        int st = 0;
+        while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
         return -ENOMEM;
     }
 
+    int64_t deadline = (timeout_ms > 0) ? (monotonic_ms() + (int64_t)timeout_ms) : 0;
+    int timed_out = 0;
     int out_open = 1;
     int err_open = 1;
     uint8_t discard[4096];
     while (out_open || err_open) {
+        int poll_ms = -1;
+        if (deadline > 0) {
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                timed_out = 1;
+                (void)kill(-child, SIGKILL);
+                (void)kill(child, SIGKILL);
+                break;
+            }
+            poll_ms = (rem > 50) ? 50 : (int)rem;
+        }
         struct pollfd pfds[2];
         int nfds = 0;
         int out_idx = -1;
@@ -452,12 +496,15 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
             pfds[nfds].events = POLLIN;
             nfds++;
         }
-        int pr = poll(pfds, (nfds_t)nfds, -1);
+        int pr = poll(pfds, (nfds_t)nfds, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
+        }
+        if (pr == 0) {
+            continue;
         }
         if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             size_t avail = (out_len < max_payload) ? (max_payload - out_len) : 0;
@@ -488,8 +535,9 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
 
     int status = 0;
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    int32_t exit_code = WIFEXITED(status) ? WEXITSTATUS(status)
-        : (WIFSIGNALED(status) ? -(WTERMSIG(status)) : -1);
+    int32_t exit_code = timed_out ? 124
+        : (WIFEXITED(status) ? WEXITSTATUS(status)
+        : (WIFSIGNALED(status) ? -(WTERMSIG(status)) : -1));
 
     size_t final_err_len = err_len;
     if (out_len + final_err_len > max_payload) {
@@ -501,9 +549,10 @@ int64_t sk_wl_native_exec(const uint8_t *req, size_t req_len, uint8_t *out, size
     free(err_buf);
 
     write_u32_le(out + 0, (uint32_t)exit_code);
-    write_u32_le(out + 4, (uint32_t)out_len);
-    write_u32_le(out + 8, (uint32_t)final_err_len);
-    return (int64_t)(12 + out_len + final_err_len);
+    out[4] = (uint8_t)(timed_out ? 1u : 0u);
+    write_u32_le(out + 5, (uint32_t)out_len);
+    write_u32_le(out + 9, (uint32_t)final_err_len);
+    return (int64_t)(13 + out_len + final_err_len);
 }
 
 #else

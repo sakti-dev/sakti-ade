@@ -8,12 +8,13 @@ priv fn make_native_scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, 
 }
 
 test "native request encoding and response decoding round-trip cleanly" {
-    let cfg = RunnerConfig { unshare_net: true }
+    let cfg = RunnerConfig { unshare_net: true, timeout_ns: 250_000_000u64 }
     let req = encode_native_request(cfg, true, ["/a:b,c/u", "/base"], "/u", "/w", "echo ok")?
     assert req[0] == 3u8
 
     let reply = std.bytes.Bytes.new()
     reply.push_u32_le(0u32)
+    reply.push_byte(0u8)
     reply.push_u32_le(5u32)
     reply.push_u32_le(0u32)
     reply.push_str("hello")
@@ -25,21 +26,30 @@ test "native request encoding and response decoding round-trip cleanly" {
 
     let err_reply = std.bytes.Bytes.new()
     err_reply.push_u32_le(2u32)
+    err_reply.push_byte(0u8)
     err_reply.push_u32_le(0u32)
     err_reply.push_u32_le(4u32)
     err_reply.push_str("boom")
     let err_raw = std.bytes.Bytes.into_vec(move err_reply)
     let failed = try decode_native_response(err_raw.view_of(), err_raw.len().to_i64(), 1u64)
     assert failed is .Err(Error.ProcessFailed { exit_code: 2i32, stderr: "boom" })
+
+    let to_reply = std.bytes.Bytes.new()
+    to_reply.push_u32_le(124u32)
+    to_reply.push_byte(1u8)
+    to_reply.push_u32_le(0u32)
+    to_reply.push_u32_le(0u32)
+    let to_raw = std.bytes.Bytes.into_vec(move to_reply)
+    let to_failed = try decode_native_response(to_raw.view_of(), to_raw.len().to_i64(), 250u64)
+    assert to_failed is .Err(Error.ProcessFailed { exit_code: 124i32, stderr: "timed out" })
 }
 
-test "native fsopen lowerdir+ supports 40 stacked layers and special path delimiters" {
+test "native fsopen lowerdir+ supports 40 stacked layers, special paths, clean env, and timeout" {
     provide { std.sys.Host, NativeOverlayBridge } {
         assert native_overlay_supported()
         let scratch = make_native_scratch("stack40")?
         defer remove_overlay_dir(scratch.clone()) catch { _ => () }
 
-        // Build 40 stacked layers (newest first) including `:` and `,` in a path.
         let layers: Vec<str> = []
         for i in 0..40 {
             let num = 40 - i
@@ -55,9 +65,15 @@ test "native fsopen lowerdir+ supports 40 stacked layers and special path delimi
         provide { NativeRunner(cfg) } {
             let res = OverlayRunner.exec_ro(
                 layers.view_of(),
-                "echo \"top=$(cat v.txt) bottom=$(cat only_1.txt)\"",
+                "echo \"top=$$(cat v.txt) bottom=$$(cat only_1.txt) home=$$HOME git=$$GIT_CONFIG_NOSYSTEM\"",
             )?
-            assert res.stdout.trim() == "top=from_40 bottom=1"
+            assert res.stdout.trim() == "top=from_40 bottom=1 home=/tmp git=1"
+        }
+
+        let to_cfg = RunnerConfig { max_stack: DEFAULT_NATIVE_MAX_STACK, unshare_net: true, timeout_ns: 200_000_000u64 }
+        provide { NativeRunner(to_cfg) } {
+            let timed = try OverlayRunner.exec_ro(layers.view_of(), "sleep 5")
+            assert timed is .Err(Error.ProcessFailed { exit_code: 124i32, stderr: "timed out" })
         }
     }
 }

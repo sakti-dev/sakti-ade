@@ -2,7 +2,8 @@ namespace workspace_layer
 
 // V2 native Linux 6.8+ overlay runner using unshare + fsopen("overlay") +
 // lowerdir+ file descriptors (supports up to 500 stacked layers and arbitrary
-// paths including `:` and `,`), with automatic fallback to `BwrapRunner`.
+// paths including `:` and `,`), hardened with `clearenv`, `PR_SET_NO_NEW_PRIVS`,
+// capability drop, and process-group timeout enforcement.
 
 pub const DEFAULT_NATIVE_MAX_STACK: u64 = 500u64
 pub const DEFAULT_NATIVE_OUTPUT_CAP: u64 = 1_048_576u64
@@ -24,13 +25,14 @@ priv fn push_cstr(mut buf: std.bytes.Bytes, value: str) {
 
 /// Encode a native overlay execution request into the binary format expected by
 /// `sk_wl_native_exec`. `layers` must be newest-first (`resolve_stack` order).
-pub fn encode_native_request(
+pub fn encode_native_request_with_env(
     config: RunnerConfig,
     is_rw: bool,
     layers: [str],
     upper_dir: str,
     work_dir: str,
     command: str,
+    path_env: str,
 ) -> Vec<u8> fails { Error } {
     if layers.is_empty() {
         fail .InvalidPath { reason: "overlay stack must include at least a base directory" }
@@ -42,13 +44,16 @@ pub fn encode_native_request(
         fail .InvalidPath { reason: "native mount_path must be absolute" }
     }
     let flags: u8 = (if is_rw { 1u8 } else { 0u8 }) | (if config.unshare_net { 2u8 } else { 0u8 })
+    let timeout_ms: u32 = (config.timeout_ns / 1_000_000u64).to_u32()
     let buf = std.bytes.Bytes.with_capacity(256u64)
     buf.push_byte(flags)
+    buf.push_u32_le(timeout_ms)
     push_cstr(mut buf, config.mount_path.clone())
     push_cstr(mut buf, config.shell_bin.clone())
     push_cstr(mut buf, command)
     push_cstr(mut buf, upper_dir)
     push_cstr(mut buf, work_dir)
+    push_cstr(mut buf, path_env)
     buf.push_u32_le(layers.len().to_u32())
     for i in 0..layers.len() {
         if layers[i].is_empty() {
@@ -57,6 +62,17 @@ pub fn encode_native_request(
         push_cstr(mut buf, layers[i].clone())
     }
     std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn encode_native_request(
+    config: RunnerConfig,
+    is_rw: bool,
+    layers: [str],
+    upper_dir: str,
+    work_dir: str,
+    command: str,
+) -> Vec<u8> fails { Error } {
+    encode_native_request_with_env(config, is_rw, layers, upper_dir, work_dir, command, "/usr/bin:/bin")?
 }
 
 priv fn load_u32_le(bytes: [u8], offset: u64) -> u32 {
@@ -69,7 +85,7 @@ priv fn load_u32_le(bytes: [u8], offset: u64) -> u32 {
 
 /// Decode the binary reply produced by `sk_wl_native_exec`.
 pub fn decode_native_response(bytes: [u8], written: i64, elapsed_ms: u64) -> RunResult fails { Error } {
-    if written < 12i64 {
+    if written < 13i64 {
         fail .Io { detail: "native overlay exec failed with code ${written}" }
     }
     let total = written.to_u64()
@@ -77,16 +93,20 @@ pub fn decode_native_response(bytes: [u8], written: i64, elapsed_ms: u64) -> Run
         fail .Io { detail: "native overlay response truncated" }
     }
     let exit_code = load_u32_le(bytes, 0u64).to_i32()
-    let stdout_len = load_u32_le(bytes, 4u64).to_u64()
-    let stderr_len = load_u32_le(bytes, 8u64).to_u64()
-    if 12u64 + stdout_len + stderr_len > total {
+    let timed_out = bytes[4u64] != 0u8
+    let stdout_len = load_u32_le(bytes, 5u64).to_u64()
+    let stderr_len = load_u32_le(bytes, 9u64).to_u64()
+    if 13u64 + stdout_len + stderr_len > total {
         fail .Io { detail: "native overlay response length mismatch" }
     }
-    let stdout = std.text.from_utf8_slice(bytes[12u64..(12u64 + stdout_len)]) catch {
+    let stdout = std.text.from_utf8_slice(bytes[13u64..(13u64 + stdout_len)]) catch {
         _ => fail .Io { detail: "native overlay stdout is not valid utf-8" },
     }
-    let stderr = std.text.from_utf8_slice(bytes[(12u64 + stdout_len)..(12u64 + stdout_len + stderr_len)]) catch {
+    let stderr = std.text.from_utf8_slice(bytes[(13u64 + stdout_len)..(13u64 + stdout_len + stderr_len)]) catch {
         _ => fail .Io { detail: "native overlay stderr is not valid utf-8" },
+    }
+    if timed_out {
+        fail .ProcessFailed { exit_code: 124i32, stderr: "timed out" }
     }
     if exit_code != 0i32 {
         fail .ProcessFailed { exit_code: exit_code, stderr: stderr }
@@ -106,8 +126,9 @@ priv fn native_exec(
     upper_dir: str,
     work_dir: str,
     command: str,
+    path_env: str,
 ) -> RunResult needs { NativeOverlayBridge } fails { Error } {
-    let req = encode_native_request(config, is_rw, layers, upper_dir, work_dir, command)?
+    let req = encode_native_request_with_env(config, is_rw, layers, upper_dir, work_dir, command, path_env)?
     let out: Vec<u8> = Vec.filled(DEFAULT_NATIVE_OUTPUT_CAP, 0u8)
     let started_ns = std.perf.now_ns()
     let out_slice = out.slice_mut(0u64, DEFAULT_NATIVE_OUTPUT_CAP)
@@ -117,15 +138,17 @@ priv fn native_exec(
 }
 
 /// V2 native Linux 6.8+ `OverlayRunner` implementation.
-pub layer NativeRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayBridge, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer NativeRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayBridge, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn exec_ro(layers: [str], command: str) -> RunResult fails { Error } {
-        native_exec(config, false, layers, "", "", command)?
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        native_exec(config, false, layers, "", "", command, path_env)?
     }
 
     fn exec_rw(layers: [str], seq_dir: str, upper_dir: str, work_dir: str, command: str) -> RunResult fails { Error } {
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
         std.sys.Fs.make_dir_all(upper_dir.clone()) catch { _ => fail .Io { detail: "make upper_dir failed" } }
         std.sys.Fs.make_dir_all(work_dir.clone()) catch { _ => fail .Io { detail: "make work_dir failed" } }
-        let res = native_exec(config, true, layers, upper_dir.clone(), work_dir.clone(), command)?
+        let res = native_exec(config, true, layers, upper_dir.clone(), work_dir.clone(), command, path_env)?
         let pruned = prune_empty_upper(seq_dir, upper_dir, work_dir)?
         RunResult {
             stdout: res.stdout,
@@ -138,10 +161,11 @@ pub layer NativeRunner(config: RunnerConfig): OverlayRunner needs { NativeOverla
 
 /// Runtime-selecting `OverlayRunner`: uses `NativeRunner` (up to 500 layers)
 /// when supported by the kernel, otherwise falls back to `BwrapRunner`.
-pub layer AutoRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayBridge, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer AutoRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayBridge, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn exec_ro(layers: [str], command: str) -> RunResult fails { Error } {
         if native_overlay_supported() {
-            native_exec(config, false, layers, "", "", command)?
+            let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            native_exec(config, false, layers, "", "", command, path_env)?
         } else {
             let args = bwrap_ro_args(config, layers, command)?
             let cmd = std.sys.command(config.bwrap_bin.clone())
@@ -174,7 +198,8 @@ pub layer AutoRunner(config: RunnerConfig): OverlayRunner needs { NativeOverlayB
         std.sys.Fs.make_dir_all(upper_dir.clone()) catch { _ => fail .Io { detail: "make upper_dir failed" } }
         std.sys.Fs.make_dir_all(work_dir.clone()) catch { _ => fail .Io { detail: "make work_dir failed" } }
         let res = if native_overlay_supported() {
-            native_exec(config, true, layers, upper_dir.clone(), work_dir.clone(), command)?
+            let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            native_exec(config, true, layers, upper_dir.clone(), work_dir.clone(), command, path_env)?
         } else {
             let args = bwrap_rw_args(config, layers, upper_dir.clone(), work_dir.clone(), command)?
             let cmd = std.sys.command(config.bwrap_bin.clone())
