@@ -18,6 +18,7 @@ pub struct RunRequest {
     pub max_repairs: u64 = 1u64,
     pub max_ticks: u64 = 200u64,
     pub keep_git: bool = false,
+    pub live_reads: bool = false,
     pub remote_exec_url: Option<str> = .None,
     pub remote_exec_token: Option<str> = .None,
     pub timeout_ms: u64 = 60_000u64,
@@ -123,13 +124,143 @@ pub fn resolve_tool_mock(
     }
 }
 
+@derive(std.Json)
+priv struct LiveReadArgs {
+    pub path: Option<str> = .None,
+    pub file: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct LiveSearchArgs {
+    pub query: Option<str> = .None,
+    pub pattern: Option<str> = .None,
+    pub path: Option<str> = .None,
+}
+
+priv fn safe_relative_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("/") {
+        return .None
+    }
+    for part in trimmed.split("/") {
+        if part == ".." {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+priv fn truncate_utf8_bytes(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = text.floor_char_boundary(max_bytes)
+    text[0u64..end].clone()
+}
+
+pub fn live_read_tool_reply(
+    root_dir: str,
+    tool_name: str,
+    args_json: str,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs, std.sys.Process } {
+    match tool_name {
+        "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" | "hashline_edit" => {
+            return .Some(host_blood.toolkits.codemode.ToolReply {
+                ok: false,
+                result_json: "{\"code\":\"write_denied\"}",
+            })
+        },
+        "workspace.read_text" | "read" => {
+            let parsed = match try std.json.decode<LiveReadArgs>(args_json) {
+                .Ok(p) => p,
+                .Err(_) => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }),
+            }
+            let raw_path = parsed.path.unwrap_or(parsed.file.unwrap_or(""))
+            let .Some(rel) = safe_relative_path(raw_path) else {
+                return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_path\"}" })
+            }
+            let full = std.path.join(root_dir, rel.clone())
+            let text_opt: Option<str> = try std.sys.Fs.read_text(full)
+            let .Some(content) = text_opt else {
+                return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"not_found\"}" })
+            }
+            let bounded = truncate_utf8_bytes(content, 65_536u64)
+            return .Some(host_blood.toolkits.codemode.ToolReply {
+                ok: true,
+                result_json: "{\"path\":${std.json.encode(rel)},\"text\":${std.json.encode(bounded)}}",
+            })
+        },
+        "workspace.search_text" | "grep" => {
+            let parsed = match try std.json.decode<LiveSearchArgs>(args_json) {
+                .Ok(p) => p,
+                .Err(_) => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }),
+            }
+            let q = parsed.query.unwrap_or(parsed.pattern.unwrap_or("")).trim()
+            if q.is_empty() {
+                return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
+            }
+            let target = match parsed.path {
+                .Some(p) if !p.trim().is_empty() => {
+                    let .Some(rel) = safe_relative_path(p) else {
+                        return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_path\"}" })
+                    }
+                    std.path.join(root_dir, rel)
+                },
+                _ => root_dir.clone(),
+            }
+            let cmd = std.sys.command("rg")
+            std.sys.arg(mut cmd, "-n")
+            std.sys.arg(mut cmd, "--no-heading")
+            std.sys.arg(mut cmd, "--max-count")
+            std.sys.arg(mut cmd, "5")
+            std.sys.arg(mut cmd, "--max-filesize")
+            std.sys.arg(mut cmd, "256K")
+            std.sys.arg(mut cmd, "-F")
+            std.sys.arg(mut cmd, q)
+            std.sys.arg(mut cmd, target)
+            let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            let out_text = match out_opt {
+                .Some(o) => truncate_utf8_bytes(o.stdout, 16_384u64),
+                .None => "",
+            }
+            return .Some(host_blood.toolkits.codemode.ToolReply {
+                ok: true,
+                result_json: "{\"output\":${std.json.encode(out_text)}}",
+            })
+        },
+        "ls" | "find" => {
+            let cmd = std.sys.command("rg")
+            std.sys.arg(mut cmd, "--files")
+            std.sys.arg(mut cmd, root_dir)
+            let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            let lines: Vec<str> = []
+            if out_opt is .Some(o) {
+                for line in o.stdout.lines() {
+                    if lines.len() >= 200u64 { break }
+                    lines.push(line.clone())
+                }
+            }
+            return .Some(host_blood.toolkits.codemode.ToolReply {
+                ok: true,
+                result_json: "{\"files\":${std.json.encode(lines)}}",
+            })
+        },
+        _ => .None,
+    }
+}
+
 priv layer StaticMockDispatcher(
     mocks: Vec<RunToolMock>,
-): host_blood.toolkits.codemode.ToolDispatcher {
+    root_dir: str,
+    live_reads: bool,
+): host_blood.toolkits.codemode.ToolDispatcher needs { std.sys.Fs, std.sys.Process } {
     fn invoke(
         _scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
+        if live_reads {
+            if live_read_tool_reply(root_dir.clone(), call.name.clone(), call.args_json.clone()) is .Some(reply) {
+                return reply
+            }
+        }
         resolve_tool_mock(mocks.clone(), call.name, call.args_json)
     }
 }
@@ -734,7 +865,7 @@ priv fn next_arg(args: Vec<str>, idx: u64) -> Option<str> {
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage:")
-    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--mode <single|seq|dag|max>] [--max-repairs N] [--max-ticks N] [--keep-git] [--remote-exec-url <url>] [--remote-exec-token <tok>] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
+    std.sys.Stdio.eprintln("  sakti-run --provider <vibe|pi|codex> [--model <id>] [--thinking <level>] [--mode <single|seq|dag|max>] [--max-repairs N] [--max-ticks N] [--keep-git] [--live-reads] [--remote-exec-url <url>] [--remote-exec-token <tok>] [--role <worker|specify|judge|...>] [--timeout-ms N] [--cwd <dir>] [--request-id <id>] [--prompt <text> | --prompt-file <path>] [--request-json <path>] [--trace-out <path>] [--tool-free] [--isolate-cwd]")
     std.sys.Stdio.eprintln("  sakti-run validate-dag   # reads ValidateDagRequest JSON from stdin, writes ValidateDagResponse JSON to stdout")
 }
 
@@ -824,7 +955,7 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         let helper = helper_bin.clone().unwrap_or("")
         provide {
             host_blood.agents.runtime.NoopAgentObserver,
-            StaticMockDispatcher(req.mocks.clone()),
+            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads),
             NeverCancelled,
             TraceCodeModeObserver(cm_sink, cm_start_ns),
             host_blood.toolkits.codemode.ProcessRuntime.Observed(helper),
@@ -925,6 +1056,7 @@ pub fn main() -> u8 {
         let max_repairs: u64 = 1u64
         let max_ticks: u64 = 200u64
         let keep_git = false
+        let live_reads = false
         let remote_exec_url: Option<str> = .None
         let remote_exec_token: Option<str> = .None
         let timeout_ms: u64 = 60_000u64
@@ -960,6 +1092,7 @@ pub fn main() -> u8 {
                     }
                 },
                 "--keep-git" => { keep_git = true },
+                "--live-reads" => { live_reads = true },
                 "--remote-exec-url" => { if next_arg(args.clone(), i) is .Some(v) { remote_exec_url = .Some(v); i += 2u64; continue } },
                 "--remote-exec-token" => { if next_arg(args.clone(), i) is .Some(v) { remote_exec_token = .Some(v); i += 2u64; continue } },
                 "--timeout-ms" => {
@@ -1019,6 +1152,7 @@ pub fn main() -> u8 {
                 max_repairs: max_repairs,
                 max_ticks: max_ticks,
                 keep_git: keep_git,
+                live_reads: live_reads,
                 remote_exec_url: remote_exec_url,
                 remote_exec_token: remote_exec_token,
                 timeout_ms: timeout_ms,

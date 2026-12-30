@@ -75,6 +75,34 @@ test "validate_dag_request checks launch handoffs completeness and reference gro
     assert r_step.reason.contains("unexpected_step_id")
 }
 
+test "live_read_tool_reply reads real files, blocks traversal, and denies writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sakti-live-reads-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        std.sys.write_text(std.path.join(dir.path(), "sample.ts"), "export const answer = 42\n")?
+
+        let ok_read = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.read_text", "{\"path\":\"sample.ts\"}",
+        )
+        assert ok_read is .Some(r) && r.ok && r.result_json.contains("answer = 42")
+
+        let escape = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.read_text", "{\"path\":\"../secret.txt\"}",
+        )
+        assert escape is .Some(r) && !r.ok && r.result_json.contains("invalid_path")
+
+        let denied = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.write_text", "{\"path\":\"sample.ts\",\"text\":\"x\"}",
+        )
+        assert denied is .Some(r) && !r.ok && r.result_json.contains("write_denied")
+
+        let pass_through = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "specify.propose", "{}",
+        )
+        assert pass_through.is_none()
+    }
+}
+
 test "resolve_tool_mock prefers match_args_contains over wildcard" {
     let mocks: Vec<host_blood.run_cli.RunToolMock> = [
         host_blood.run_cli.RunToolMock { tool_name: "workspace.edit_text", ok: false, result_json: "{\"err\":\"wild\"}" },
