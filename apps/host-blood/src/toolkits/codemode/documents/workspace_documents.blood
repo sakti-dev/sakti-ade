@@ -143,6 +143,36 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
         input_schema: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"markdown\",\"text\",\"raw\"]},\"max_chars\":{\"type\":\"integer\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"url\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"final_url\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"content_type\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"},\"title\":{\"type\":\"string\"},\"overflow_id\":{\"type\":\"string\"}},\"required\":[\"url\",\"final_url\",\"status\",\"content_type\",\"format\",\"content\",\"truncated\"],\"additionalProperties\":false}",
     }))
+    out.push(ToolDeclaration {
+        name: "workspace.read_text", r#namespace: .Some("workspace"),
+        summary: "Read a UTF-8 text file by repository-relative path with optional 1-based offset and limit line slicing.",
+        guidelines: ["Use a relative path inside the repository; never pass .. or absolute paths. Pass offset/limit for large files to keep context compact."],
+        examples: ["return await workspace.read_text({ path: 'packages/reactivity/src/dep.ts', offset: 1, limit: 120 });"],
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"total_lines\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"text\"],\"additionalProperties\":false}",
+        inline_eligible: true,
+        omit_project_for_single_project: true,
+    })
+    out.push(ToolDeclaration {
+        name: "workspace.search_text", r#namespace: .Some("workspace"),
+        summary: "Search repository text by regex or literal string within a relative path or repo root. Returns relative file:line:text matches.",
+        guidelines: ["Regex is supported by default; pass literal: true for exact substring matching. Invalid regex falls back to literal matching."],
+        examples: ["return await workspace.search_text({ query: 'class Dep', path: 'packages/reactivity' });"],
+        input_schema: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"literal\":{\"type\":\"boolean\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"output\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"output\"],\"additionalProperties\":false}",
+        inline_eligible: true,
+        omit_project_for_single_project: true,
+    })
+    out.push(ToolDeclaration {
+        name: "workspace.write_text", r#namespace: .Some("workspace"),
+        summary: "Create or update a UTF-8 text file by repository-relative path when the active grant permits writes.",
+        guidelines: ["During Specify, only documentation writes (e.g. GLOSSARY.md, ADRs) are permitted when requested; never edit implementation source, tests, or build config."],
+        examples: ["return await workspace.write_text({ path: 'GLOSSARY.md', text: '# Glossary\\n' });"],
+        input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"previous\":{\"type\":[\"string\",\"null\"]},\"project_id\":{\"type\":\"string\"}},\"required\":[\"path\",\"text\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"additionalProperties\":true}",
+        inline_eligible: false,
+        omit_project_for_single_project: true,
+    })
     out
 }
 

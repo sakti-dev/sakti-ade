@@ -99,11 +99,9 @@ test "discovery: tool_search and tool_call keep Rust argument boundaries" {
     let docs: Vec<ToolDeclaration> = d_docs()
 
     assert parse_tool_search_args("{\"query\":\"ready\"}")? == "ready"
+    assert parse_tool_search_args("{\"query\":\"   \"}")? == ""
+    assert parse_tool_search_args("{}")? == ""
     match try parse_tool_search_args("{\"query\":\"ready\",\"extra\":1}") {
-        .Err(DiscoveryError.InvalidArguments) => (),
-        _ => assert false,
-    }
-    match try parse_tool_search_args("{\"query\":\"   \"}") {
         .Err(DiscoveryError.InvalidArguments) => (),
         _ => assert false,
     }
@@ -117,6 +115,23 @@ test "discovery: tool_search and tool_call keep Rust argument boundaries" {
     assert found.len() == 2u64
     assert found[0u64].name == "onboarding.ready"
     assert found[1u64].name == "onboarding.main_status"
+    let listed: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "")?
+    assert listed.len() == 2u64
+    let star: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "*")?
+    assert star.len() == 2u64
+    let multi_cat: Catalog = catalog_of(["onboarding.ready", "onboarding.main_status", "skill.read"])?
+    let multi: Vec<ToolDeclaration> = search(multi_cat.clone(), docs.view_of(), "skill.read ready")?
+    assert multi.len() == 2u64
+    assert multi[0u64].name == "skill.read"
+    assert multi[1u64].name == "onboarding.ready"
+    let ranked_docs: Vec<ToolDeclaration> = [
+        d_decl("alpha.other", .Some("alpha".clone()), "mentions beta in summary"),
+        d_decl("beta.tool", .Some("beta".clone()), "exact name hit"),
+    ]
+    let ranked_cat: Catalog = catalog_of(["alpha.other", "beta.tool"])?
+    let ranked: Vec<ToolDeclaration> = search(ranked_cat, ranked_docs.view_of(), "beta")?
+    assert ranked.len() == 2u64
+    assert ranked[0u64].name == "beta.tool"
     let none: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "skill")?
     assert none.is_empty()
 

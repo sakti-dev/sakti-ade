@@ -31,7 +31,7 @@ pub struct ToolCallTarget {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ToolSearchArgs {
-    query: str
+    query: Option<str> = .None,
 }
 
 priv fn declaration_is_valid(d: ToolDeclaration) -> bool {
@@ -136,31 +136,15 @@ pub fn discover_selector(
     out
 }
 
-/// Rust `tool_search`: exact `{query}` arguments, a trimmed non-empty query of at
-/// most 128 bytes without NUL, then a case-insensitive name/summary substring
-/// search over this grant, capped at eight tools and kept in grant order.
+/// Parse `tool_search` arguments. Missing, empty, whitespace-only, or `"*"`
+/// queries list the active grant's tools (up to 16). Non-empty queries are
+/// tokenized on ASCII whitespace and ranked (exact > name > namespace > summary).
 pub fn parse_tool_search_args(args_json: str) -> str fails { DiscoveryError } {
     let parsed: ToolSearchArgs = std.json.decode<ToolSearchArgs>(args_json) catch {
         std.json.Bad { .. } => fail .InvalidArguments,
     }
-    if parsed.query.len() > 128 || parsed.query.trim().is_empty() {
-        fail .InvalidArguments
-    }
-    for byte in std.bytes.of_str(parsed.query).view_of() {
-        if byte == 0u8 {
-            fail .InvalidArguments
-        }
-    }
-    parsed.query
-}
-
-/// Match the Rust `tool_search` query over the active grant.
-pub fn search(
-    catalog: Catalog,
-    declarations: [ToolDeclaration],
-    query: str,
-) -> Vec<ToolDeclaration> fails { DiscoveryError } {
-    if query.len() > 128 || query.trim().is_empty() {
+    let query = parsed.query.unwrap_or("")
+    if query.len() > 128 {
         fail .InvalidArguments
     }
     for byte in std.bytes.of_str(query).view_of() {
@@ -168,18 +152,100 @@ pub fn search(
             fail .InvalidArguments
         }
     }
-    let needle: str = std.text.ascii_lower_str(query)
-    let visible: Vec<ToolDeclaration> = discover(catalog, declarations)?
-    let out: Vec<ToolDeclaration> = []
-    for declaration in visible.view_of() {
-        if out.len() >= 8u64 {
-            break
+    query.trim()
+}
+
+priv struct ScoredDeclaration {
+    pub score: u64,
+    pub order: u64,
+    pub decl: ToolDeclaration,
+}
+
+priv fn score_declaration(decl: ToolDeclaration, tokens: Vec<str>) -> u64 {
+    let name: str = std.text.ascii_lower_str(decl.name)
+    let ns: str = match decl.r#namespace.clone() {
+        .Some(v) => std.text.ascii_lower_str(v),
+        .None => "",
+    }
+    let summary: str = std.text.ascii_lower_str(decl.summary)
+    let score: u64 = 0u64
+    for tok in tokens.view_of() {
+        if name == tok {
+            score += 100u64
+        } else if name.contains(tok.clone()) {
+            score += 20u64
         }
-        let name: str = std.text.ascii_lower_str(declaration.name)
-        let summary: str = std.text.ascii_lower_str(declaration.summary)
-        if name.contains(needle) || summary.contains(needle) {
+        if !ns.is_empty() && ns.contains(tok.clone()) {
+            score += 10u64
+        }
+        if summary.contains(tok.clone()) {
+            score += 2u64
+        }
+    }
+    score
+}
+
+/// Match `tool_search` over the active grant. Empty or `"*"` lists up to 16
+/// granted tools in grant order. Non-empty queries match whitespace-separated
+/// tokens case-insensitively and return top 8 ranked by exact > name > namespace > summary.
+pub fn search(
+    catalog: Catalog,
+    declarations: [ToolDeclaration],
+    query: str,
+) -> Vec<ToolDeclaration> fails { DiscoveryError } {
+    if query.len() > 128 {
+        fail .InvalidArguments
+    }
+    for byte in std.bytes.of_str(query).view_of() {
+        if byte == 0u8 {
+            fail .InvalidArguments
+        }
+    }
+    let trimmed = query.trim()
+    let visible: Vec<ToolDeclaration> = discover(catalog, declarations)?
+    if trimmed.is_empty() || trimmed == "*" {
+        let out: Vec<ToolDeclaration> = []
+        for declaration in visible.view_of() {
+            if out.len() >= 16u64 { break }
             out.push(declaration.clone())
         }
+        return out
+    }
+    let lowered = std.text.ascii_lower_str(trimmed)
+    let tokens: Vec<str> = []
+    for part in lowered.split(" ") {
+        for sub in part.split("\t") {
+            let t = sub.trim()
+            if !t.is_empty() {
+                tokens.push(t)
+            }
+        }
+    }
+    let scored: Vec<ScoredDeclaration> = []
+    for i in 0u64..visible.len() {
+        let decl = visible[i].clone()
+        let sc = score_declaration(decl.clone(), tokens.clone())
+        if sc > 0u64 {
+            scored.push(ScoredDeclaration { score: sc, order: i, decl })
+        }
+    }
+    scored.sort_by(|a: ScoredDeclaration, b: ScoredDeclaration| -> std.Ordering {
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let out: Vec<ToolDeclaration> = []
+    for i in 0u64..scored.len() {
+        if out.len() >= 8u64 { break }
+        out.push(scored[i].decl.clone())
     }
     out
 }

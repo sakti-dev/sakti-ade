@@ -9,8 +9,8 @@ pub enum SubagentDocumentRole {
 }
 
 priv const CAPTAIN_SUBAGENT_SUMMARY: str = "Delegate a bounded read-only task to an explore or general subagent."
-priv const CAPTAIN_SUBAGENT_USAGE: str = "Scope explore to the smallest set of relevant Projects. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection."
-priv const CAPTAIN_SUBAGENT_EXAMPLE: str = "text(await subagent.run(Use background: true with the Explore preset and Project scope when you can continue without the result. The receipt contains a worker_id after the Host accepts the launch. Check worker.status or worker.read when the user asks or a completion appears in chat. Use foreground Explore when the result is needed in this turn or the task uses external paths.\n\n{preset:'explore',task:'Trace request handling',projects:['<project_id>']}\n));"
+priv const CAPTAIN_SUBAGENT_USAGE: str = "Scope explore to the smallest set of relevant Projects. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection. Use background: true with Explore and Project scope when you can continue without the result; check worker.status or worker.read when asked or when completion arrives. Use foreground Explore when you need the result in this turn or for external paths."
+priv const CAPTAIN_SUBAGENT_EXAMPLE: str = "return await subagent.run({ preset: 'explore', task: 'Trace request handling', projects: ['<project_id>'], background: true });"
 priv const CAPTAIN_SUBAGENT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"task\"],\"additionalProperties\":false}"
 
 priv const LEADER_SUBAGENT_SUMMARY: str = "Delegate a bounded task to explore or general.\n\nUse provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection.\n\nUse background: true with Explore and Project scope when you can continue without its result. Use the returned worker_id to check worker.status or worker.read when asked or after completion appears in chat. Use foreground Explore when you need the result in this turn or the task uses external paths.\n"
@@ -46,7 +46,7 @@ pub fn subagent_document(role: SubagentDocumentRole) -> ToolDeclaration {
             name: "subagent.run", r#namespace: .Some("subagent"),
             summary: "Delegate read-only repository exploration.",
             guidelines: ["Only explore is granted. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection."],
-            examples: ["return text(await subagent.run({preset:'explore',task:'Identify documented test commands'}))"],
+            examples: ["return await subagent.run({ preset: 'explore', task: 'Identify documented test commands' });"],
             input_schema: r#"{"type":"object","properties":{"preset":{"enum":["explore"]},"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}},"required":["preset","task"]}"#,
         },
         .Legacy => ToolDeclaration {

@@ -20,7 +20,7 @@
      fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
 --- a/psychoscript/src/host.blood
 +++ b/psychoscript/src/host.blood
-@@ -1578,7 +1578,17 @@
+@@ -1578,7 +1578,36 @@
              }
          }
      }
@@ -28,11 +28,30 @@
 +    let line: Option<u32> = .None
 +    let depth = vm.frames.len()
 +    if depth > 0u64 {
-+        let pid = vm.frames[depth - 1u64].proto_id
-+        let offset = vm_current_offset(vm)
-+        let position = vm_proto_line_col(mut vm, pid, offset)
-+        if position.4 && position.3 == 0u32 && position.0 > 0u32 {
-+            line = .Some(position.0)
++        let idx = depth
++        while idx > 0u64 {
++            idx -= 1u64
++            let pid = vm.frames[idx].proto_id
++            let offset: u32 = if idx == depth - 1u64 {
++                vm_current_offset(vm)
++            } else if pid.to_u64() < vm.program.protos.len() {
++                let pos_list = vm.program.protos[pid.to_u64()].pos.view_of()
++                let pc = vm.frames[idx].pc.to_u64()
++                let at = if pc > 0u64 { pc - 1u64 } else { 0u64 }
++                if at < pos_list.len() { pos_list[at] } else { 0u32 }
++            } else {
++                0u32
++            }
++            let position = vm_proto_line_col(mut vm, pid, offset)
++            if position.4 && position.3 == 0u32 && position.0 > 0u32 {
++                if line is .None {
++                    line = .Some(position.0)
++                }
++                if position.0 > 1u32 {
++                    line = .Some(position.0)
++                    break
++                }
++            }
 +        }
 +    }
 +    let ret: ps.Return = ps.Host.call(name, val_args, line)

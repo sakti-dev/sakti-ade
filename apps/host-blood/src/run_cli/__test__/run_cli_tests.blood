@@ -75,16 +75,38 @@ test "validate_dag_request checks launch handoffs completeness and reference gro
     assert r_step.reason.contains("unexpected_step_id")
 }
 
-test "live_read_tool_reply reads real files, blocks traversal, and denies writes" {
+test "live_read_tool_reply reads real files, slices lines, supports regex/hidden search, blocks traversal, and denies writes" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("sakti-live-reads-")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
-        std.sys.write_text(std.path.join(dir.path(), "sample.ts"), "export const answer = 42\n")?
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".github/workflows"))?
+        std.sys.write_text(std.path.join(dir.path(), "sample.ts"), "line1\nexport const answer = 42\nline3\nisRef(res)\n")?
+        std.sys.write_text(std.path.join(dir.path(), ".github/workflows/ci.yml"), "run: pnpm test-unit\n")?
 
         let ok_read = host_blood.run_cli.live_read_tool_reply(
             dir.path(), "workspace.read_text", "{\"path\":\"sample.ts\"}",
         )
-        assert ok_read is .Some(r) && r.ok && r.result_json.contains("answer = 42")
+        assert ok_read is .Some(r) && r.ok && r.result_json.contains("answer = 42") && r.result_json.contains("\"total_lines\":4")
+
+        let sliced = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.read_text", "{\"path\":\"sample.ts\",\"offset\":2,\"limit\":2}",
+        )
+        assert sliced is .Some(r) && r.ok && r.result_json.contains("answer = 42") && r.result_json.contains("line3") && !r.result_json.contains("line1") && r.result_json.contains("\"truncated\":true")
+
+        let regex_search = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.search_text", "{\"query\":\"answer|line3\",\"path\":\"sample.ts\"}",
+        )
+        assert regex_search is .Some(r) && r.ok && r.result_json.contains("sample.ts:2:") && r.result_json.contains("sample.ts:3:") && !r.result_json.contains(dir.path())
+
+        let fallback_search = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.search_text", "{\"query\":\"isRef(res\",\"path\":\"sample.ts\"}",
+        )
+        assert fallback_search is .Some(r) && r.ok && r.result_json.contains("isRef(res)")
+
+        let hidden_search = host_blood.run_cli.live_read_tool_reply(
+            dir.path(), "workspace.search_text", "{\"query\":\"test-unit\",\"path\":\".github\"}",
+        )
+        assert hidden_search is .Some(r) && r.ok && r.result_json.contains(".github/workflows/ci.yml")
 
         let escape = host_blood.run_cli.live_read_tool_reply(
             dir.path(), "workspace.read_text", "{\"path\":\"../secret.txt\"}",

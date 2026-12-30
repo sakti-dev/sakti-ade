@@ -279,6 +279,115 @@ pub layer PsychoscriptWithStore(
     }
 }
 
+priv const RAW_HOST_PREFIX: str = "__sakti_raw_"
+
+priv fn ps_js_ident_ok(value: str) -> bool {
+    if value.is_empty() { return false }
+    let bytes = std.bytes.of_str(value)
+    let first = bytes.view_of()[0u64]
+    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_' || first == '$'
+    if !first_ok { return false }
+    for b in bytes.view_of() {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ps_reserved_global(name: str) -> bool {
+    match name {
+        "api" | "text" | "ALL_TOOLS" | "console" | "store" | "load" | "exit" | "globalThis"
+        | "then" | "constructor" | "prototype" | "__proto__"
+        | "Object" | "Array" | "Promise" | "String" | "Number" | "Boolean" | "Error"
+        | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" | "EvalError"
+        | "Map" | "Set" | "WeakMap" | "WeakSet" | "RegExp" | "JSON" | "Math"
+        | "Reflect" | "Symbol" | "BigInt" | "Date" | "fetch" | "require" | "eval" | "Function"
+        | "tool_search" | "tool_call" => true,
+        _ => false,
+    }
+}
+
+priv fn ps_split_dotted(name: str) -> Option<(str, str)> {
+    let dot = std.text.find(name, ".") catch { NotFound => return .None }
+    if dot == 0u64 || dot + 1u64 >= name.len() { return .None }
+    let ns = name[0u64..dot].clone()
+    let member = name[(dot + 1u64)..name.len()].clone()
+    if member.contains(".") { return .None }
+    if !ps_js_ident_ok(ns.clone()) || !ps_js_ident_ok(member.clone()) { return .None }
+    if ps_reserved_global(ns.clone()) || member == "then" || member == "constructor" || member == "prototype" || member == "__proto__" {
+        return .None
+    }
+    .Some((ns, member))
+}
+
+/// Build the single-line forgiving JS prelude placed on line 1 before `\n${code}\n`.
+/// Wraps every granted host call in a real Promise, exposes both dotted namespaces
+/// (`skill.read`) and underscore aliases (`skill_read`), provides `ALL_TOOLS`, `text()`,
+/// and `api(query?)`, and wraps user code in `(async function __sakti_main() { ... })()`.
+priv fn ps_build_wrapped_script(allowed: Vec<str>, code: str) -> str {
+    let public_tools: Vec<str> = []
+    let has_tool_search = false
+    let ns_order: Vec<str> = []
+    let ns_members: Map<str, Vec<(str, str)>> = Map.new()
+    let bare_names: Vec<(str, str)> = []
+    let alias_decls: Vec<str> = []
+
+    for i in 0..allowed.len() {
+        let name = allowed[i].clone()
+        let binding = binding_of(name.clone())
+        let raw_ref = "${RAW_HOST_PREFIX}${binding}"
+        if name == "tool_search" {
+            has_tool_search = true
+            alias_decls.push("const tool_search = Object.freeze(__sakti_wrap(${raw_ref}));")
+            continue
+        }
+        if name == "tool_call" {
+            alias_decls.push("const tool_call = Object.freeze(__sakti_wrap(${raw_ref}));")
+            continue
+        }
+        public_tools.push(name.clone())
+        if ps_split_dotted(name.clone()) is .Some((ns, member)) {
+            if !ns_members.contains(ns.clone()) {
+                ns_order.push(ns.clone())
+                ns_members.insert(ns.clone(), [])
+            }
+            let members = ns_members.lookup(ns.clone()).unwrap_or([])
+            members.push((member, raw_ref.clone()))
+            ns_members.insert(ns, members)
+            if ps_js_ident_ok(binding.clone()) && !ps_reserved_global(binding.clone()) {
+                alias_decls.push("const ${binding} = Object.freeze(__sakti_wrap(${raw_ref}));")
+            }
+        } else if ps_js_ident_ok(binding.clone()) && !ps_reserved_global(binding.clone()) {
+            bare_names.push((binding, raw_ref))
+        }
+    }
+
+    let prelude = "const __sakti_texts=[];const __sakti_fmt=(v)=>{if(typeof v==='string')return v;if(v&&typeof v==='object'){try{return JSON.stringify(v);}catch{return '[unserializable]';}}return String(v);};const text=(v)=>{__sakti_texts.push(__sakti_fmt(v));return v;};const __sakti_wrap=(fn)=>(a)=>{try{return Promise.resolve(fn(a===undefined?{}:a));}catch(e){return Promise.reject(e);}};const ALL_TOOLS=Object.freeze(${std.json.encode(public_tools)});"
+    for d in alias_decls.view_of() {
+        prelude.push(d.clone())
+    }
+    for i in 0..bare_names.len() {
+        let (bname, raw_ref) = bare_names[i].clone()
+        if ns_members.contains(bname.clone()) { continue }
+        prelude.push("const ${bname}=Object.freeze(__sakti_wrap(${raw_ref}));")
+    }
+    for ns in ns_order.view_of() {
+        let members = ns_members.lookup(ns.clone()).unwrap_or([])
+        let entries: Vec<str> = []
+        for i in 0..members.len() {
+            let (mname, raw_ref) = members[i].clone()
+            entries.push("${mname}:Object.freeze(__sakti_wrap(${raw_ref}))")
+        }
+        prelude.push("const ${ns}=Object.freeze({${std.text.join(entries, ",")}});")
+    }
+    if has_tool_search {
+        prelude.push("const api=Object.freeze((q)=>{const query=typeof q==='string'?q:(q&&typeof q.query==='string'?q.query:'');return tool_search({query:query});});")
+    } else {
+        prelude.push("const api=Object.freeze(()=>Promise.resolve([]));")
+    }
+    "${prelude}const __sakti_out=await(async function __sakti_main(){\n${code}\n})();return __sakti_out!==undefined?__sakti_out:(__sakti_texts.length>0?__sakti_texts.join('\\n'):undefined);"
+}
+
 priv fn execute_script_cell(
     tools: Vec<str>, limits: RuntimeLimits, script: Script,
     store: view std.sync.Shared<std.sync.Mutex<StoreState>>,
@@ -301,12 +410,12 @@ priv fn execute_script_cell(
     spec.limits.max_output_bytes = .Some(65_536u64)
     let budget: Deadline = deadline_in(script.timeout_ms)
     for i in 0..allowed.len() {
-        spec.globals.push(ps.Global.HostFn { name: binding_of(allowed[i].clone()) })
+        spec.globals.push(ps.Global.HostFn { name: "${RAW_HOST_PREFIX}${binding_of(allowed[i].clone())}" })
     }
     // Store globals are synchronous Host functions, never catalog tools.
     spec.globals.push(ps.Global.HostFn { name: "load" })
     spec.globals.push(ps.Global.HostFn { name: "store" })
-    let code: str = script.code.clone()
+    let code: str = ps_build_wrapped_script(allowed.clone(), script.code.clone())
     let scope: host_blood.contracts.RunScope = script.scope.clone()
     let names: Vec<str> = allowed.clone()
     let out: ps.Outcome = provide { ToolHost(scope, names, budget, store), ps.InternalSecrets } {
@@ -324,11 +433,17 @@ priv fn execute_script_cell(
         ps.RunResult.Failed { error } => {
             let quoted_code: str = std.json.encode(error.kind.clone())
             let quoted_message: str = std.json.encode(error.message.clone())
+            let user_line: Option<u64> = if error.located && error.line > 0u32 {
+                let raw_line = error.line.to_u64()
+                .Some(if raw_line > 1u64 { raw_line - 1u64 } else { 1u64 })
+            } else {
+                .None
+            }
             Outcome {
                 ok: false,
                 result_json: "{\"code\":${quoted_code},\"message\":${quoted_message}}",
                 console_output: console_output,
-                error_line: if error.located && error.line > 0u32 { .Some(error.line.to_u64()) } else { .None },
+                error_line: user_line,
             }
         }
     }
@@ -357,20 +472,30 @@ pub layer ToolHost(
             let value: ps.Value = if args.len() > 1u64 { args[1u64].clone() } else { ps.Value.Undefined }
             return store_put(store, key, value)
         }
+        let lookup_name = if name.starts_with(RAW_HOST_PREFIX) {
+            name[RAW_HOST_PREFIX.len()..name.len()].clone()
+        } else {
+            name.clone()
+        }
         let catalog: Catalog = catalog_of(tools) catch {
             CatalogError.UnknownTool { .. } => Catalog.empty(),
             CatalogError.DuplicateBinding { .. } => Catalog.empty(),
         }
-        let tool: str = match tool_of(catalog, name) {
+        let tool: str = match tool_of(catalog, lookup_name) {
             .Some(t) => t,
             .None => return ps.Return.Fail { failure: ps.failure("NotFound", "No binding named '${name}'.") },
+        }
+        let user_line: Option<u32> = match line {
+            .Some(n) if n > 1u32 => .Some(n - 1u32),
+            .Some(_) => .Some(1u32),
+            .None => .None,
         }
         let args_json: str = values_to_json(args)
         let reply: ToolReply = ToolDispatcher.invoke(scope, ToolCall {
             call_id: 0u64,
             name: tool,
             args_json: args_json,
-            source_line: line,
+            source_line: user_line,
         })
         if !reply.ok {
             return ps.Return.Fail {

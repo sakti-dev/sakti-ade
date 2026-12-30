@@ -314,3 +314,48 @@ test "psychoscript store: malformed and oversized snapshots are refused before t
     ])
     assert overValue is .Err(.InvalidFrame)
 }
+
+test "psychoscript prelude: dotted namespaces, aliases, Promises, text, ALL_TOOLS, api, and escaping" {
+    let tools: Vec<str> = ["skill.read", "onboarding.ready", "tool_search", "tool_call"]
+    let script = ps_script("""
+const viaNs = await skill.read({ name: 'specify' }).then(r => r.name);
+const viaAlias = await onboarding_ready({ summary: `a \\`b\\` c` }).then(r => r.summary);
+const listed = await api();
+const searched = await api('skill');
+const objQuery = await api({ query: 'ready' });
+const all = await Promise.all([
+  skill.read({ name: 'a' }),
+  skill_read({ name: 'b' }),
+]);
+text(JSON.stringify({
+  viaNs,
+  viaAlias,
+  listedQuery: listed.query,
+  searchedQuery: searched.query,
+  objQuery: objQuery.query,
+  allNames: all.map(x => x.name),
+  tools: ALL_TOOLS,
+}));
+""", tools)
+    let outcome = provide {
+        Psychoscript(script.tools.clone(), limits_default()), EchoTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        Runtime.execute(script)?
+    }
+    assert outcome.ok
+    assert outcome.result_json == "\"{\\\"viaNs\\\":\\\"specify\\\",\\\"viaAlias\\\":\\\"a `b` c\\\",\\\"listedQuery\\\":\\\"\\\",\\\"searchedQuery\\\":\\\"skill\\\",\\\"objQuery\\\":\\\"ready\\\",\\\"allNames\\\":[\\\"a\\\",\\\"b\\\"],\\\"tools\\\":[\\\"skill.read\\\",\\\"onboarding.ready\\\"]}\""
+}
+
+test "psychoscript prelude: refusing tool rejects Promise so .catch works" {
+    let script = ps_script(
+        "return await onboarding.ready({ x: 1 }).catch(e => String(e).includes('precondition_failed') ? 'caught' : 'other');",
+        one_tool("onboarding.ready"),
+    )
+    let outcome = provide {
+        Psychoscript(script.tools.clone(), limits_default()), RefusingTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        Runtime.execute(script)?
+    }
+    assert outcome.ok
+    assert outcome.result_json == "\"caught\""
+}

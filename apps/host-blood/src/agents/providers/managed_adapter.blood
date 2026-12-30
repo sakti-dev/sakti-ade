@@ -78,6 +78,7 @@ pub layer ManagedProviders(
                 std.sys.Fs.create_dir_mode(guard_dir.clone(), 0o700u32) catch {
                     std.sys.IoError { .. } => return .Err(.Unavailable),
                 }
+                st.guard_dir = guard_dir.clone()
                 st.child_env = mp_prepare_codex_env(guard_dir.clone())
                 if has_tools {
                     let catalog_path = mp_prepare_codex_catalog(executable.clone(), guard_dir.clone())

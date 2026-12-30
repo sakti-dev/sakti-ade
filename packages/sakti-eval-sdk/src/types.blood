@@ -263,6 +263,7 @@ pub struct CaseRollup {
     pub mean_score: f64,
     pub mean_duration_ms: f64,
     pub schema_error_rate: f64,
+    pub codemode_exec_error_rate: f64 = 0.0,
     pub total_cost_usd: f64,
 }
 

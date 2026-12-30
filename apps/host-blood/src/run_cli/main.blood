@@ -128,6 +128,8 @@ pub fn resolve_tool_mock(
 priv struct LiveReadArgs {
     pub path: Option<str> = .None,
     pub file: Option<str> = .None,
+    pub offset: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -135,6 +137,7 @@ priv struct LiveSearchArgs {
     pub query: Option<str> = .None,
     pub pattern: Option<str> = .None,
     pub path: Option<str> = .None,
+    pub literal: Option<bool> = .None,
 }
 
 priv fn safe_relative_path(raw: str) -> Option<str> {
@@ -154,6 +157,39 @@ priv fn truncate_utf8_bytes(text: str, max_bytes: u64) -> str {
     if text.len() <= max_bytes { return text.clone() }
     let end = text.floor_char_boundary(max_bytes)
     text[0u64..end].clone()
+}
+
+priv fn run_live_rg(
+    root_dir: str,
+    target_rel: str,
+    query: str,
+    fixed: bool,
+) -> (i32, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("rg")
+    std.sys.in_dir(mut cmd, root_dir)
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "--no-heading")
+    std.sys.arg(mut cmd, "--hidden")
+    std.sys.arg(mut cmd, "--glob")
+    std.sys.arg(mut cmd, "!.git")
+    std.sys.arg(mut cmd, "--max-count")
+    std.sys.arg(mut cmd, "5")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "256K")
+    if fixed {
+        std.sys.arg(mut cmd, "-F")
+    }
+    std.sys.arg(mut cmd, query)
+    std.sys.arg(mut cmd, target_rel)
+    let out_res = try std.sys.run_bytes(cmd, 65_536u64)
+    let .Ok(out) = out_res else { return (-1i32, "") }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32(),
+        _ => -1i32,
+    }
+    let text = std.text.from_utf8(out.stdout) ?? ""
+    (code, text)
 }
 
 pub fn live_read_tool_reply(
@@ -182,10 +218,36 @@ pub fn live_read_tool_reply(
             let .Some(content) = text_opt else {
                 return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"not_found\"}" })
             }
-            let bounded = truncate_utf8_bytes(content, 65_536u64)
+            let lines = content.lines()
+            let total_lines = lines.len()
+            let start_line: u64 = match parsed.offset {
+                .Some(n) if n > 0u64 => n,
+                _ => 1u64,
+            }
+            let start_idx: u64 = if start_line > total_lines { total_lines } else { start_line - 1u64 }
+            let end_idx: u64 = match parsed.limit {
+                .Some(lim) => {
+                    let eff_lim = if lim == 0u64 { 1u64 } else { lim }
+                    let want = start_idx + eff_lim
+                    if want < total_lines { want } else { total_lines }
+                },
+                .None => total_lines,
+            }
+            let selected: Vec<str> = []
+            for i in start_idx..end_idx {
+                if lines.get_cloned(i) is .Some(l) {
+                    selected.push(l)
+                }
+            }
+            let joined = std.text.join(selected, "\n")
+            let byte_truncated = joined.len() > 65_536u64
+            let bounded = truncate_utf8_bytes(joined, 65_536u64)
+            let line_truncated = end_idx < total_lines || start_idx > 0u64
+            let truncated = byte_truncated || line_truncated
+            let end_line = if end_idx > start_idx { end_idx } else { start_line }
             return .Some(host_blood.toolkits.codemode.ToolReply {
                 ok: true,
-                result_json: "{\"path\":${std.json.encode(rel)},\"text\":${std.json.encode(bounded)}}",
+                result_json: "{\"path\":${std.json.encode(rel)},\"text\":${std.json.encode(bounded)},\"start_line\":${start_line},\"end_line\":${end_line},\"total_lines\":${total_lines},\"truncated\":${if truncated { "true" } else { "false" }}}",
             })
         },
         "workspace.search_text" | "grep" => {
@@ -197,39 +259,35 @@ pub fn live_read_tool_reply(
             if q.is_empty() {
                 return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
             }
-            let target = match parsed.path {
+            let target_rel = match parsed.path {
                 .Some(p) if !p.trim().is_empty() => {
                     let .Some(rel) = safe_relative_path(p) else {
                         return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_path\"}" })
                     }
-                    std.path.join(root_dir, rel)
+                    rel
                 },
-                _ => root_dir.clone(),
+                _ => ".",
             }
-            let cmd = std.sys.command("rg")
-            std.sys.arg(mut cmd, "-n")
-            std.sys.arg(mut cmd, "--no-heading")
-            std.sys.arg(mut cmd, "--max-count")
-            std.sys.arg(mut cmd, "5")
-            std.sys.arg(mut cmd, "--max-filesize")
-            std.sys.arg(mut cmd, "256K")
-            std.sys.arg(mut cmd, "-F")
-            std.sys.arg(mut cmd, q)
-            std.sys.arg(mut cmd, target)
-            let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-            let out_text = match out_opt {
-                .Some(o) => truncate_utf8_bytes(o.stdout, 16_384u64),
-                .None => "",
+            let use_fixed = parsed.literal == .Some(true)
+            let (code, raw_out) = run_live_rg(root_dir.clone(), target_rel.clone(), q.clone(), use_fixed)
+            if !use_fixed && code == 2i32 {
+                let (_fc, fallback_out) = run_live_rg(root_dir, target_rel, q, true)
+                raw_out = fallback_out
             }
+            let truncated = raw_out.len() > 16_384u64
+            let out_text = truncate_utf8_bytes(raw_out, 16_384u64)
             return .Some(host_blood.toolkits.codemode.ToolReply {
                 ok: true,
-                result_json: "{\"output\":${std.json.encode(out_text)}}",
+                result_json: "{\"output\":${std.json.encode(out_text)},\"truncated\":${if truncated { "true" } else { "false" }}}",
             })
         },
         "ls" | "find" => {
             let cmd = std.sys.command("rg")
+            std.sys.in_dir(mut cmd, root_dir)
             std.sys.arg(mut cmd, "--files")
-            std.sys.arg(mut cmd, root_dir)
+            std.sys.arg(mut cmd, "--hidden")
+            std.sys.arg(mut cmd, "--glob")
+            std.sys.arg(mut cmd, "!.git")
             let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
             let lines: Vec<str> = []
             if out_opt is .Some(o) {

@@ -69,6 +69,20 @@ pub fn trace_schema_error_rate(trace: eval_trace.EvalTrace) -> f64 {
     finite_or_zero(errs.to_f64() / summary.total_calls.to_f64())
 }
 
+/// Fraction of `CodeModeExec` events in a trace whose script execution failed.
+pub fn trace_codemode_exec_error_rate(trace: eval_trace.EvalTrace) -> f64 {
+    let total: u64 = 0u64
+    let failed: u64 = 0u64
+    for ev in trace.events.view_of() {
+        if ev is .CodeModeExec { ok, .. } {
+            total += 1u64
+            if !ok { failed += 1u64 }
+        }
+    }
+    if total == 0u64 { return 0.0 }
+    finite_or_zero(failed.to_f64() / total.to_f64())
+}
+
 pub fn compute_rollups(
     trials: Vec<TrialRecord>,
     grades: Vec<StoredGrade>,
@@ -83,6 +97,7 @@ pub fn compute_rollups(
     let score_sum_map: Map<str, f64> = Map.new()
     let dur_sum_map: Map<str, f64> = Map.new()
     let err_sum_map: Map<str, f64> = Map.new()
+    let cm_err_sum_map: Map<str, f64> = Map.new()
     let cost_sum_map: Map<str, f64> = Map.new()
 
     for t in trials.view_of() {
@@ -108,6 +123,7 @@ pub fn compute_rollups(
         score_sum_map.insert(key.clone(), score_sum_map.lookup(key.clone()).unwrap_or(0.0) + trial_mean_score(tg))
         dur_sum_map.insert(key.clone(), dur_sum_map.lookup(key.clone()).unwrap_or(0.0) + t.duration_ms.to_f64())
         err_sum_map.insert(key.clone(), err_sum_map.lookup(key.clone()).unwrap_or(0.0) + trace_schema_error_rate(t.trace.clone()))
+        cm_err_sum_map.insert(key.clone(), cm_err_sum_map.lookup(key.clone()).unwrap_or(0.0) + trace_codemode_exec_error_rate(t.trace.clone()))
         cost_sum_map.insert(key.clone(), cost_sum_map.lookup(key.clone()).unwrap_or(0.0) + finite_or_zero(t.cost_usd))
     }
 
@@ -129,6 +145,7 @@ pub fn compute_rollups(
             mean_score: finite_or_zero(score_sum_map.lookup(key.clone()).unwrap_or(0.0) / denom),
             mean_duration_ms: finite_or_zero(dur_sum_map.lookup(key.clone()).unwrap_or(0.0) / denom),
             schema_error_rate: finite_or_zero(err_sum_map.lookup(key.clone()).unwrap_or(0.0) / denom),
+            codemode_exec_error_rate: finite_or_zero(cm_err_sum_map.lookup(key.clone()).unwrap_or(0.0) / denom),
             total_cost_usd: finite_or_zero(cost_sum_map.lookup(key.clone()).unwrap_or(0.0)),
         })
     }

@@ -68,11 +68,21 @@ pub fn codex_adapter_new() -> CodexAdapterState {
     }
 }
 
+priv fn cdx_sess_cleanup_guard_dir(guard_dir: str) needs { std.os.Libc } {
+    if guard_dir.is_empty() || !guard_dir.starts_with("/tmp/sakti-cdx-") {
+        return
+    }
+    for name in ["auth.json", "models.json", "mcp_relay.mjs", "lifecycle.sock"] {
+        std.os.unlink_quiet(std.path.join(guard_dir.clone(), name))
+    }
+    let _ = try std.os.rmdir_bytes(std.bytes.of_str(guard_dir).view_of())
+}
+
 pub fn codex_adapter_release(move state: std.sync.Mutex<CodexAdapterState>) -> () needs {
     std.sys.Process, std.os.Libc,
 } {
     let inner = std.sync.Mutex.into_inner(move state)
-    let CodexAdapterState { child, listen_fd, client_fd, socket_path, socket_dir_owned, .. } = move inner
+    let CodexAdapterState { child, listen_fd, client_fd, socket_path, socket_dir_owned, guard_dir, .. } = move inner
     match move child {
         .Some(c) => std.sys.IoChild.abort(move c),
         .None => (),
@@ -89,6 +99,7 @@ pub fn codex_adapter_release(move state: std.sync.Mutex<CodexAdapterState>) -> (
     if socket_dir_owned is .Some(dir) {
         let _ = try std.os.rmdir_bytes(std.bytes.of_str(dir).view_of())
     }
+    cdx_sess_cleanup_guard_dir(guard_dir)
 }
 
 // --- Local JSON and process helpers ----------------------------------------
@@ -1863,6 +1874,9 @@ pub fn codex_adapter_close(
     if st.socket_dir_owned is .Some(dir) {
         let _ = try std.os.rmdir_bytes(std.bytes.of_str(dir).view_of())
     }
+    cdx_sess_cleanup_guard_dir(st.guard_dir.clone())
+    st.guard_dir = ""
+    st.relay_path = ""
     st.client_fd = -1
     st.listen_fd = -1
     st.socket_path = ""

@@ -47,6 +47,7 @@ priv struct TraceState {
     pub started_ns: u64,
     pub events: Vec<eval_trace.TraceEvent>,
     pub next_seq: u64,
+    pub total_turns: u64 = 0u64,
     pub total_tool_calls: u64,
     pub has_usage: bool = false,
     pub input_tokens: u64 = 0u64,
@@ -117,6 +118,7 @@ priv fn TraceState.record_usage(
         },
     })
     trace.next_seq += 1u64
+    trace.total_turns += 1u64
 }
 
 priv fn TraceState.invoke(mut trace: TraceState, prompt: str) {
@@ -180,6 +182,7 @@ priv fn TraceState.finalize(
         final_text: final_text.clone(),
         events: trace.events.clone(),
         duration_ms: (now_ns - trace.started_ns) / 1_000_000u64,
+        total_turns: trace.total_turns,
         total_tool_calls: trace.total_tool_calls,
         has_usage: trace.has_usage,
         input_tokens: trace.input_tokens,
