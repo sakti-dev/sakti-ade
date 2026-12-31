@@ -542,7 +542,20 @@ priv fn dts_summary_line(summary: str) -> str {
     }
 }
 
-priv fn dts_signature_line(tool: ToolDeclaration, single_project: bool) -> str {
+priv fn dts_full_comment(summary: str) -> str {
+    let trimmed = summary.trim()
+    if trimmed.is_empty() { return "" }
+    let lines = trimmed.lines()
+    let out: Vec<str> = []
+    for line in lines.view_of() {
+        let lt = line.trim()
+        if !lt.is_empty() { out.push(lt) }
+    }
+    if out.is_empty() { return "" }
+    " // ${std.text.join(out, "\n// ")}"
+}
+
+priv fn dts_signature_line(tool: ToolDeclaration, single_project: bool, full: bool) -> str {
     let omit = single_project && tool.omit_project_for_single_project
     let in_ts = dts_type_of_schema(tool.input_schema.clone(), omit, 0u64)
     let out_trimmed = tool.output_schema.trim()
@@ -551,8 +564,12 @@ priv fn dts_signature_line(tool: ToolDeclaration, single_project: bool) -> str {
     } else {
         dts_type_of_schema(out_trimmed, false, 0u64)
     }
-    let summary = dts_summary_line(tool.summary)
-    let comment = if summary.is_empty() { "" } else { " // ${summary}" }
+    let comment = if full {
+        dts_full_comment(tool.summary)
+    } else {
+        let summary = dts_summary_line(tool.summary)
+        if summary.is_empty() { "" } else { " // ${summary}" }
+    }
     "${tool.name}(input: ${in_ts}): Promise<${out_ts}>;${comment}"
 }
 
@@ -589,7 +606,7 @@ pub fn render_dts(
         lines.push("//   ${example_call}")
     }
     for tool in tools {
-        lines.push(dts_signature_line(tool.clone(), single_project))
+        lines.push(dts_signature_line(tool.clone(), single_project, full))
         if full {
             for g in tool.guidelines.view_of() {
                 let gt = g.trim()
@@ -655,7 +672,7 @@ pub fn discovery_dts(
             "// Use api(\"namespace\") or api(\"tool.name\") for full signatures and examples.",
         ]
         for b in bare.view_of() {
-            lines.push(dts_signature_line(b.clone(), single_project))
+            lines.push(dts_signature_line(b.clone(), single_project, false))
         }
         for ns in ns_order.view_of() {
             let count = ns_counts.lookup(ns.clone()).unwrap_or(0u64)

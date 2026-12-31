@@ -344,4 +344,24 @@ test "discovery: format dts validates arguments, renders rich TS schemas, and by
     assert audit_dts.contains("workspace.undo(input: { action: \"list\" | \"diff\" | \"undo\" | \"redo\"")
     assert audit_dts.contains("candidate_commit: string")
     assert audit_dts.contains("action: \"retry\" | \"ask_user\"")
+
+    // Exact/full rendering keeps full untruncated (even multi-line) summaries, matching pi v1.12.0.
+    let long_doc = ToolDeclaration {
+        name: "long.tool".clone(),
+        r#namespace: .Some("long".clone()),
+        summary: "First sentence explains the primary behavior in detail and intentionally exceeds one hundred and forty bytes so truncation would cut the end off.\nSecond line stays as a comment.".clone(),
+        guidelines: [],
+        examples: [],
+        input_schema: "{\"type\":\"object\"}".clone(),
+        output_schema: "{\"type\":\"object\"}".clone(),
+        inline_eligible: false,
+        omit_project_for_single_project: false,
+        is_mcp: false,
+    }
+    let full_long = render_dts([long_doc.clone()], false, true, false)
+    assert full_long.contains("truncation would cut the end off.\n// Second line stays as a comment.")
+    assert !full_long.contains("...")
+    let compact_long = render_dts([long_doc], false, false, false)
+    assert compact_long.contains("...")
+    assert !compact_long.contains("Second line")
 }
