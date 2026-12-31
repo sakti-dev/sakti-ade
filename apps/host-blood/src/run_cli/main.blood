@@ -19,6 +19,7 @@ pub struct RunRequest {
     pub max_ticks: u64 = 200u64,
     pub keep_git: bool = false,
     pub live_reads: bool = false,
+    pub sandbox_dir: Option<str> = .None,
     pub remote_exec_url: Option<str> = .None,
     pub remote_exec_token: Option<str> = .None,
     pub timeout_ms: u64 = 60_000u64,
@@ -312,15 +313,98 @@ pub fn live_read_tool_reply(
     }
 }
 
+priv layer SandboxAccess(project_id: str, root_dir: str): host_blood.toolkits.workspace.Access {
+    fn mount(_scope: host_blood.contracts.RunScope, requested: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if requested != project_id {
+            fail .UnknownProject
+        }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: root_dir.clone(),
+            can_write: true,
+        }
+    }
+}
+
+/// Dispatches real workspace read/scan and edit tools (`read` with default
+/// hashline anchors, `ls`, `find`, `grep`, `hashline_edit`, `edit`,
+/// `apply_patch`, `write`, and `workspace.{read_text,search_text,edit_text,apply_patch}`)
+/// against an isolated writable directory using the production Host handlers.
+pub fn sandbox_tool_reply(
+    root_dir: str,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
+    provide {
+        SandboxAccess("sandbox", root_dir),
+        host_blood.toolkits.workspace.Files.Host,
+        host_blood.toolkits.workspace.Scan.Host,
+        host_blood.toolkits.workspace.ProjectNames.Omitted,
+    } {
+        match call.name {
+            "read" | "ls" | "find" | "grep" => {
+                let body = host_blood.worker_bound_scan(scope, "sandbox", call, mut snapshots) catch {
+                    error => return .Some(host_blood.toolkits.codemode.ToolReply {
+                        ok: false,
+                        result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))},\"message\":${std.json.encode(host_blood.toolkits.workspace.Error.message(error))}}",
+                    }),
+                }
+                .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body })
+            },
+            "hashline_edit" => .Some(host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
+            "edit" => .Some(host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
+            "apply_patch" => .Some(host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
+            "write" => .Some(host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
+            "workspace.edit_text" | "workspace.apply_patch" => .Some(host_blood.toolkits.workspace.structured_tool(scope, call)),
+            "workspace.read_text" => {
+                let parsed = match try std.json.decode<LiveReadArgs>(call.args_json) {
+                    .Ok(p) => p,
+                    .Err(_) => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }),
+                }
+                let path = parsed.path.unwrap_or(parsed.file.unwrap_or(""))
+                let text = host_blood.toolkits.workspace.Files.read_text(scope, "sandbox", path.clone()) catch {
+                    error => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}" }),
+                }
+                .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: "{\"path\":${std.json.encode(path)},\"text\":${std.json.encode(text)}}" })
+            },
+            "workspace.search_text" => {
+                let parsed = match try std.json.decode<LiveSearchArgs>(call.args_json) {
+                    .Ok(p) => p,
+                    .Err(_) => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }),
+                }
+                let query = parsed.query.unwrap_or(parsed.pattern.unwrap_or(""))
+                let paths = host_blood.toolkits.workspace.Files.search_text(scope, "sandbox", query) catch {
+                    error => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}" }),
+                }
+                .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: "{\"paths\":${std.json.encode(paths)}}" })
+            },
+            _ => .None,
+        }
+    }
+}
+
 priv layer StaticMockDispatcher(
     mocks: Vec<RunToolMock>,
     root_dir: str,
     live_reads: bool,
+    sandbox_dir: Option<str>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs { std.sys.Fs, std.sys.Process } {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
     fn invoke(
-        _scope: host_blood.contracts.RunScope,
+        scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
+        if sandbox_dir.clone() is .Some(sdir) {
+            let reply_opt = snapshots.with { mut store =>
+                sandbox_tool_reply(sdir, scope, call.clone(), mut store)
+            }
+            if reply_opt is .Some(reply) {
+                return reply
+            }
+        }
         if live_reads {
             if live_read_tool_reply(root_dir.clone(), call.name.clone(), call.args_json.clone()) is .Some(reply) {
                 return reply
@@ -1027,9 +1111,21 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
 
     let outcome = if use_codemode {
         let helper = helper_bin.clone().unwrap_or("")
+        let sandbox_abs: Option<str> = match req.sandbox_dir.clone() {
+            .Some(d) if !d.trim().is_empty() => {
+                let trimmed = d.trim()
+                let resolved = if std.path.is_abs(trimmed.clone()) {
+                    trimmed
+                } else {
+                    std.path.normalize(std.path.join(req.cwd.clone(), trimmed))
+                }
+                .Some(resolved)
+            },
+            _ => .None,
+        }
         provide {
             host_blood.agents.runtime.NoopAgentObserver,
-            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads),
+            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads, sandbox_abs),
             NeverCancelled,
             TraceCodeModeObserver(cm_sink, cm_start_ns),
             host_blood.toolkits.codemode.ProcessRuntime.ObservedForRole(
@@ -1139,6 +1235,7 @@ pub fn main() -> u8 {
         let max_ticks: u64 = 200u64
         let keep_git = false
         let live_reads = false
+        let sandbox_dir: Option<str> = .None
         let remote_exec_url: Option<str> = .None
         let remote_exec_token: Option<str> = .None
         let timeout_ms: u64 = 60_000u64
@@ -1175,6 +1272,7 @@ pub fn main() -> u8 {
                 },
                 "--keep-git" => { keep_git = true },
                 "--live-reads" => { live_reads = true },
+                "--sandbox-dir" => { if next_arg(args.clone(), i) is .Some(v) { sandbox_dir = .Some(v); i += 2u64; continue } },
                 "--remote-exec-url" => { if next_arg(args.clone(), i) is .Some(v) { remote_exec_url = .Some(v); i += 2u64; continue } },
                 "--remote-exec-token" => { if next_arg(args.clone(), i) is .Some(v) { remote_exec_token = .Some(v); i += 2u64; continue } },
                 "--timeout-ms" => {
@@ -1235,6 +1333,7 @@ pub fn main() -> u8 {
                 max_ticks: max_ticks,
                 keep_git: keep_git,
                 live_reads: live_reads,
+                sandbox_dir: sandbox_dir,
                 remote_exec_url: remote_exec_url,
                 remote_exec_token: remote_exec_token,
                 timeout_ms: timeout_ms,

@@ -417,3 +417,43 @@ test "psychoscript prelude: refusing tool rejects Promise so .catch works" {
     assert outcome.ok
     assert outcome.result_json == "\"caught\""
 }
+
+priv layer ReadFormatMockTool: ToolDispatcher {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
+        if call.args_json.contains("anchored") {
+            return ToolReply {
+                ok: true,
+                result_json: r#"{"path":"src/a.ts","content":"const a = 1;","anchored_content":"[src/a.ts#1A2B]\n1:const a = 1;","start_line":1,"end_line":1,"total_lines":5,"truncated":true,"tag":"1A2B"}"#,
+            }
+        }
+        if call.args_json.contains("binary") {
+            return ToolReply {
+                ok: true,
+                result_json: r#"{"path":"img.png","binary":true,"bytes":42,"mime_hint":"image/png"}"#,
+            }
+        }
+        ToolReply {
+            ok: true,
+            result_json: r#"{"path":"src/a.ts","content":"plain line","start_line":1,"end_line":1,"total_lines":1,"truncated":false}"#,
+        }
+    }
+}
+
+test "psychoscript prelude: text() unwraps anchored_content, raw read content, truncation, and binary metadata" {
+    let script = ps_script("""
+text(await read({ path: 'anchored' }));
+text(await read({ path: 'plain' }));
+text(await read({ path: 'binary' }));
+""", one_tool("read"))
+    let outcome = provide {
+        Psychoscript(script.tools.clone(), limits_default()), ReadFormatMockTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        Runtime.execute(script)?
+    }
+    assert outcome.ok
+    assert outcome.result_json.contains("[src/a.ts#1A2B]\\n1:const a = 1;")
+    assert outcome.result_json.contains("through line 1 of 5; next offset: 2")
+    assert outcome.result_json.contains("plain line")
+    assert outcome.result_json.contains("Binary file (42 bytes) image/png")
+    assert !outcome.result_json.contains("\"anchored_content\":")
+}
