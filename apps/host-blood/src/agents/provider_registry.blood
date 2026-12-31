@@ -113,6 +113,7 @@ pub fn provider_spec(kind: host_blood.contracts.ProviderKind) -> ProviderSpec {
             thinking_option_id: "reasoning_effort",
             thinking_wire_key: "model_reasoning_effort",
             thinking_accepted_keys: [
+                "model_reasoning_effort",
                 "reasoning_effort",
                 "reasoning-effort",
                 "effort",
