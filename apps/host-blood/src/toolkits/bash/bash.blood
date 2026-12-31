@@ -103,7 +103,7 @@ pub fn BashError.message(e: BashError) -> str {
     match e {
         .StaleAttempt => "This turn is not the active Mission attempt. Request bash again from the current turn.",
         .UnknownProject => "The Mission does not grant this Project. Use the Project the turn was started for.",
-        .InvalidRequest => "Use a nonempty shell command of at most 16 KiB, no control characters other than tab or newline, omit cwd for the worktree root (or pass a relative path like 'src'; never an absolute path), and a timeout from 1000 to 600000 ms.",
+        .InvalidRequest => "Use a nonempty shell command of at most 16 KiB, no control characters other than tab or newline, omit cwd (or pass a relative path like 'src') for the granted worktree (absolute cwd is only for read-only external reference directories), and a timeout from 1000 to 600000 ms.",
         .NotFound => "The requested working directory does not exist inside the granted worktree.",
         .Forbidden => "The grant does not allow this: the worktree is read-only or the authorization does not match it.",
         .LimitExceeded => "The request exceeds the tool's bound.",

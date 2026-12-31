@@ -18,24 +18,58 @@ priv fn worker_scan_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
 /// existing Worktree dispatcher.
 priv layer WorkerExternalReads(path: str, data_root: str): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if !external_workspace_operand(call) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) ?? return worker_scan_error("forbidden")
+        let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope.clone()) ?? return worker_scan_error("forbidden")
         if binding.role != .Worker { return worker_scan_error("forbidden") }
+        if call.name == "bash" {
+            return external_workspace_bash(path, data_root, scope, binding.project_ids[0u64].clone(), call)
+        }
         external_workspace_read(path, data_root, call)
     }
 }
 
 pub fn external_workspace_operand(call: host_blood.toolkits.codemode.ToolCall) -> bool {
+    if call.name == "bash" {
+        let .Some(cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json) else { return false }
+        return std.path.is_abs(cwd)
+    }
     if !worker_scan_tool_names().contains(call.name) { return false }
     let args = std.json.Cursor.new(std.bytes.of_str(call.args_json))
     let .Some(operand) = args.opt_str("path") ?? .None else { return false }
     std.path.is_abs(operand)
+}
+
+/// Read-only external `bash` dispatch after the calling role proves its live
+/// scope. Refuses protected paths and top-level roots (`/`, `/tmp`, `$HOME`).
+pub fn external_workspace_bash(
+    path: str,
+    data_root: str,
+    scope: host_blood.contracts.RunScope,
+    project_id: str,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
+} {
+    let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
+        return worker_scan_error("invalid_request")
+    }
+    let home = std.sys.Env.var("HOME") ?? return worker_scan_error("forbidden")
+    let roots = registered_external_roots(path) ?? return worker_scan_error("store_unavailable")
+    let external = host_blood.toolkits.workspace.external_workspace_scope(home.clone(), data_root, roots)
+        ?? return worker_scan_error("forbidden")
+    let target = host_blood.toolkits.workspace.external_bash_root(external, raw_cwd, home) catch {
+        error => return worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    let .Some(rewritten) = host_blood.toolkits.workspace.readonly_bash_without_cwd(call.args_json) else {
+        return worker_scan_error("invalid_request")
+    }
+    host_blood.toolkits.workspace.run_readonly_bash_tool(scope, project_id, target, rewritten)
 }
 
 /// Read-only external dispatch after the calling role proves its live scope.

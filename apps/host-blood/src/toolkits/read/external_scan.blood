@@ -118,6 +118,56 @@ priv fn external_scan_target(scope: ExternalScanScope, path: str, project: Optio
     Target { root: resolved.clone(), path: resolved, relative: "" }
 }
 
+priv fn external_top_level_refused(path: str, home_dir: str) -> bool {
+    if path == "/" || path == "/tmp" || path == "/home" || path == "/etc"
+        || path == "/var" || path == "/usr" || path == "/opt" || path == "/root"
+    {
+        return true
+    }
+    if !home_dir.is_empty() && path == home_dir {
+        return true
+    }
+    false
+}
+
+/// Validate an absolute `cwd` for read-only external `bash`.
+/// Reuses the same `protected_paths` denylist as `read`/`ls` (no `..`, no NUL,
+/// symlink-resolved and re-checked) and additionally refuses broad top-level
+/// roots (`/`, `/tmp`, `/home`, `$HOME`, `/etc`, etc.) so `bwrap --ro-bind-fd`
+/// only mounts a specific reference directory such as `/tmp/t3code`.
+pub fn external_bash_root(
+    scope: ExternalScanScope,
+    raw_cwd: str,
+    home_dir: str,
+) -> str needs { std.sys.Fs } fails { Error } {
+    if !std.path.is_abs(raw_cwd.clone()) || raw_cwd.contains("\0") { fail .InvalidPath }
+    for part in raw_cwd.split("/") {
+        if part == ".." { fail .Forbidden }
+    }
+    if external_top_level_refused(raw_cwd.clone(), home_dir.clone()) { fail .Forbidden }
+    for protected in scope.protected_paths.view_of() {
+        if raw_cwd == protected || under(protected, raw_cwd.clone()) { fail .Forbidden }
+        let canonical = std.path.resolve(protected) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail .Forbidden,
+        }
+        if raw_cwd == canonical || under(canonical, raw_cwd.clone()) { fail .Forbidden }
+    }
+    let resolved = std.path.resolve(raw_cwd) ?? fail .NotFound
+    if external_top_level_refused(resolved.clone(), home_dir) { fail .Forbidden }
+    for protected in scope.protected_paths.view_of() {
+        if resolved == protected || under(protected, resolved.clone()) { fail .Forbidden }
+        let canonical = std.path.resolve(protected) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail .Forbidden,
+        }
+        if resolved == canonical || under(canonical, resolved.clone()) { fail .Forbidden }
+    }
+    let stat = stat_of(resolved.clone())? ?? fail .NotFound
+    if stat.kind != .Dir { fail .InvalidPath }
+    resolved
+}
+
 /// Handle absolute operands only. The caller retains its project dispatcher
 /// for relative paths and other domain tools.
 pub fn external_scan_call(scope: ExternalScanScope, call: host_blood.toolkits.codemode.ToolCall)

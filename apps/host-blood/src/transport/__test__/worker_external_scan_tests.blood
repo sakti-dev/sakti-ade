@@ -192,3 +192,71 @@ test "Captain and Leader foreground Explore read only their declared external fi
     }
     }
 }
+
+priv fn external_worker_bash(command: str, cwd: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 2u64, name: "bash",
+        args_json: "{\"command\":${std.json.encode(command)},\"cwd\":${std.json.encode(cwd)}}",
+    }
+}
+
+test "Build Worker external bash mounts reference directories read-only and blocks top-level and protected roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("worker-external-bash")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.resolve(temp.path())?
+        let home = std.path.join(root, "home")
+        let credentials = std.path.join(home, ".ssh")
+        let data = std.path.join(root, "host")
+        let repo = std.path.join(root, "repo")
+        let common = std.path.join(root, "git-common")
+        let ref_dir = std.path.join(root, "ref-t3code")
+        for dir in [credentials.clone(), data.clone(), repo.clone(), common.clone(), ref_dir.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(std.path.join(dir, "sample.txt"), "reference needle\n")?
+        }
+        let path = std.path.join(data, "host.sqlite3")
+        let seeded = try {
+            provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+                let _ = sql.exec_script("CREATE TABLE projects(root_path TEXT, common_dir TEXT)")?
+                let _ = sql.exec("INSERT INTO projects VALUES (?,?)", [sql.text(repo.clone()), sql.text(common.clone())])?
+            }
+        }
+        seeded?
+        let host_path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home.clone())
+            std.sys.Env.Test.set("PATH", host_path)
+            defer std.sys.Env.Test.unset("HOME")
+            defer std.sys.Env.Test.unset("PATH")
+            provide { ExternalWorkerFixture, ExternalWorkerFallback, WorkerExternalReads(path, data.clone()) } {
+                let scope = host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+                // Specific reference dir is searchable read-only via bwrap bash.
+                let ok_rg = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    scope, external_worker_bash("rg -n 'reference needle' .", ref_dir.clone()),
+                )
+                assert ok_rg.ok && ok_rg.result_json.contains("reference needle")
+
+                // Writing inside the external reference dir is blocked by RO bind mount.
+                let ro_write = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    scope, external_worker_bash("touch nope.txt", ref_dir.clone()),
+                )
+                assert ro_write.ok && !ro_write.result_json.contains("\"exit_code\":0")
+                assert !(std.sys.Fs.exists(std.path.join(ref_dir, "nope.txt"))?)
+
+                // Protected and broad top-level roots are all refused.
+                for blocked in ["/", "/tmp", home, credentials, data, repo] {
+                    let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                        scope, external_worker_bash("ls", blocked),
+                    )
+                    assert !denied.ok
+                }
+                // Relative cwd falls through to the worktree dispatcher.
+                let rel = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    scope, external_worker_bash("ls", "src"),
+                )
+                assert rel.ok && rel.result_json.contains("worktree")
+            }
+        }
+    }
+}

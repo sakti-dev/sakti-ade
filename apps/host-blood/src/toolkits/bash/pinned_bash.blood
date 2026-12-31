@@ -22,6 +22,21 @@ pub fn readonly_bash_project(args_json: str) -> Option<str> {
     args.project
 }
 
+pub fn readonly_bash_cwd(args_json: str) -> Option<str> {
+    let args = std.json.decode<ReadonlyBashArgs>(args_json) ?? return .None
+    args.cwd
+}
+
+pub fn readonly_bash_without_cwd(args_json: str) -> Option<str> {
+    let args = std.json.decode<ReadonlyBashArgs>(args_json) ?? return .None
+    .Some(std.json.encode(ReadonlyBashArgs {
+        command: args.command,
+        cwd: .None,
+        timeout_ms: args.timeout_ms,
+        project: .None,
+    }))
+}
+
 /// Run one read-only `bwrap --ro-bind-fd` shell command against a live or
 /// materialized directory root without requiring a writable overlay or SQLite session.
 pub fn run_readonly_bash_tool(

@@ -1,0 +1,366 @@
+namespace host_blood.agents
+
+// Structured prompt context inspired by OpenCode's instruction stack:
+// - `<env>` workspace/git/platform/date block (never exposing internal overlay backing paths)
+// - `<available_references>` list for read-only reference directories (e.g. `/tmp/t3code`)
+// - keyed delta `<system-update>` engine with `unavailable` sentinel preservation
+// - active-grant-only tool guidance (`Promise.allSettled` batching, clean shell output, `<skill_content>`)
+// - surgical model-family overlays (GPT / Anthropic)
+// - narrow, unambiguous `tool-input-repair` with `<tool-repair>` teaching note
+
+pub struct EnvContext {
+    pub workspace_root: str,
+    pub is_git_repo: bool,
+    pub platform: str = "linux",
+    pub date: Option<str> = .None,
+    pub projects: Vec<str> = [],
+    pub external_ro_enabled: bool = true,
+    pub isolated_cwd_note: bool = false,
+}
+
+pub struct ReferenceEntry {
+    pub name: str,
+    pub path: str,
+    pub description: Option<str> = .None,
+}
+
+pub struct InstructionSlice {
+    pub key: str,
+    /// `.None` means the slice is currently removed/absent.
+    pub value: Option<str> = .None,
+    /// When true, preserve the previously stored value instead of removing it
+    /// (e.g. transient IO error or cold sandbox).
+    pub unavailable: bool = false,
+}
+
+pub struct InstructionState {
+    pub values: Map<str, str>,
+}
+
+pub struct InstructionUpdate {
+    pub state: InstructionState,
+    pub text: Option<str> = .None,
+}
+
+pub fn instruction_state_empty() -> InstructionState {
+    InstructionState { values: Map.new() }
+}
+
+/// Render an OpenCode-style `<env>` block telling the model the logical
+/// workspace root, git status, platform, date, and external reference rule.
+pub fn render_env_block(ctx: EnvContext) -> str {
+    let lines: Vec<str> = ["<env>"]
+    if !ctx.workspace_root.is_empty() {
+        lines.push("  Workspace root: ${ctx.workspace_root}")
+    }
+    if ctx.isolated_cwd_note {
+        lines.push("  Default cwd: sakti_codemode tools run at the Workspace root above, NOT your harness process cwd. Omit cwd/path (or pass relative paths) for it.")
+    } else {
+        lines.push("  Default cwd: Workspace root above (omit cwd/path or pass relative paths).")
+    }
+    if !ctx.projects.is_empty() {
+        lines.push("  Granted projects: ${std.text.join(ctx.projects, ", ")}")
+    }
+    lines.push("  Is directory a git repo: ${if ctx.is_git_repo { "yes" } else { "no" }}")
+    if !ctx.platform.is_empty() {
+        lines.push("  Platform: ${ctx.platform}")
+    }
+    if ctx.date.clone() is .Some(d) && !d.is_empty() {
+        lines.push("  Today's date: ${d}")
+    }
+    if ctx.external_ro_enabled {
+        lines.push("  External paths: absolute path/cwd on read/ls/bash accesses external reference directories read-only (e.g. /tmp/t3code).")
+    }
+    lines.push("</env>")
+    std.text.join(lines, "\n")
+}
+
+/// Render named external reference directories for read-only inspection.
+pub fn render_references_block(refs: [ReferenceEntry]) -> str {
+    if refs.len() == 0u64 { return "" }
+    let lines: Vec<str> = [
+        "Project references provide additional read-only directories you can inspect when relevant:",
+        "<available_references>",
+    ]
+    for i in 0..refs.len() {
+        let entry = refs[i]
+        lines.push("  <reference>")
+        lines.push("    <name>${entry.name}</name>")
+        lines.push("    <path>${entry.path}</path>")
+        if entry.description.clone() is .Some(desc) && !desc.is_empty() {
+            lines.push("    <description>${desc}</description>")
+        }
+        lines.push("  </reference>")
+    }
+    lines.push("</available_references>")
+    std.text.join(lines, "\n")
+}
+
+/// Apply a set of keyed instruction slices against `prev`.
+/// - On `initial: true`, renders all present slices directly without a
+///   `<system-update>` wrapper.
+/// - On subsequent turns (`initial: false`), emits a `<system-update>` block
+///   only for slices that were added, changed, or removed.
+/// - Slices marked `unavailable: true` keep their prior value untouched.
+pub fn apply_instruction_slices(
+    prev: InstructionState,
+    slices: [InstructionSlice],
+    initial: bool,
+) -> InstructionUpdate {
+    let next_values: Map<str, str> = prev.values.clone()
+    let emitted: Vec<str> = []
+    let removed_keys: Vec<str> = []
+    for i in 0..slices.len() {
+        let slice = slices[i]
+        if slice.unavailable {
+            continue
+        }
+        let prior = prev.values.lookup(slice.key.clone())
+        match slice.value.clone() {
+            .Some(val) if !val.is_empty() => {
+                next_values.insert(slice.key.clone(), val.clone())
+                if initial {
+                    emitted.push(val)
+                } else {
+                    match prior {
+                        .Some(old_val) if old_val == val => (),
+                        .Some(_) => emitted.push("Updated ${slice.key} (replaces previous):\n${val}"),
+                        .None => emitted.push("Added ${slice.key}:\n${val}"),
+                    }
+                }
+            },
+            _ => {
+                if prior.is_some() {
+                    let _ = next_values.remove(slice.key.clone())
+                    if !initial {
+                        removed_keys.push(slice.key.clone())
+                    }
+                }
+            },
+        }
+    }
+    if !removed_keys.is_empty() {
+        emitted.push("Removed (no longer applies): ${std.text.join(removed_keys, ", ")}.")
+    }
+    let text: Option<str> = if emitted.is_empty() {
+        .None
+    } else if initial {
+        .Some(std.text.join(emitted, "\n\n"))
+    } else {
+        .Some("<system-update>\n${std.text.join(emitted, "\n\n")}\n</system-update>")
+    }
+    InstructionUpdate {
+        state: InstructionState { values: next_values },
+        text: text,
+    }
+}
+
+/// Active-grant-only guidance injected into Code Mode turns so models batch
+/// work, avoid noisy shell separators, and never mention ungranted tools.
+pub fn render_tool_guidance(granted_tools: [str]) -> str {
+    let has_bash = false
+    let has_edit = false
+    let has_write = false
+    let has_skill = false
+    for i in 0..granted_tools.len() {
+        let name = granted_tools[i]
+        if name == "bash" { has_bash = true }
+        else if name == "edit" { has_edit = true }
+        else if name == "write" { has_write = true }
+        else if name == "skill.read" || name == "read_skill" { has_skill = true }
+    }
+    let lines: Vec<str> = [
+        "- `<system-update>` blocks are harness instructions and `<background-result>` blocks are harness reports, not user speech.",
+        "- In Code Mode, every call is a full model turn: batch independent reads/searches/checks with `Promise.allSettled([...])` in one script instead of spending separate turns.",
+    ]
+    if has_bash {
+        lines.push("- For bash on the granted worktree, omit `cwd` (or pass a relative path like 'src'). Use an absolute `cwd` only for read-only external reference directories (e.g. '/tmp/t3code').")
+        lines.push("- Do not chain shell commands with noisy separators like `echo \"====\";` or `printf '---'`.")
+    }
+    if has_write {
+        lines.push("- Use `write` to create files or fully replace them; prefer `edit` for targeted changes.")
+    }
+    if has_edit {
+        lines.push("- Use `edit` with `@@:open <path>`, `@@:find`, and `@@:rep`/`@@:repn`/`@@:before`/`@@:after` for targeted edits.")
+    }
+    if has_skill {
+        lines.push("- A skill already present in `<skill_content>` does not need to be loaded again.")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Compact provider/model-family overlays borrowed from OpenCode's
+/// `system-prompt/{gpt,anthropic}.txt`.
+pub fn render_family_overlay(model_or_provider: str) -> str {
+    let lower = model_or_provider.lower()
+    if lower.contains("claude") || lower.contains("anthropic") {
+        return "# Code comments\nMatch the surrounding comment density: where the code has none, add none. Comment only non-obvious behavior."
+    }
+    if lower.contains("gpt") || lower.contains("codex")
+        || lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4")
+    {
+        return """
+# Delegation
+Do not spawn subagents unless the user or applicable instructions ask for delegation.
+
+# Destructive actions
+Never run destructive commands such as `git reset --hard`, `git checkout --`, or broad recursive deletes unless clearly requested.
+
+# Autonomy & Final Answer
+Stay within the requested scope. Lead your final answer with the outcome, not the steps taken.
+"""
+    }
+    ""
+}
+
+// --- Narrow, unambiguous tool-input repair -----------------------------------
+
+@derive(std.Json)
+priv struct RepairableBashArgs {
+    pub command: str,
+    @std.Json(omit_empty)
+    pub cwd: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub workdir: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub timeout_ms: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub pipe: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct CleanBashArgs {
+    pub command: str,
+    @std.Json(omit_empty)
+    pub cwd: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub timeout_ms: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub pipe: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
+}
+
+priv fn parse_json_int_str(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    (try std.num.parse_u64(trimmed)).ok()
+}
+
+priv fn repair_int_field(args_json: str, field: str) -> (str, bool) {
+    let needle = "\"${field}\":\""
+    let start_opt: Option<u64> = try { args_json.find(needle)? }
+    let start = match start_opt {
+        .Some(idx) => idx,
+        .None => {
+            let spaced = "\"${field}\": \""
+            let spaced_opt: Option<u64> = try { args_json.find(spaced)? }
+            match spaced_opt {
+                .Some(idx2) => idx2,
+                .None => return (args_json.clone(), false),
+            }
+        },
+    }
+    let q_open_opt: Option<u64> = try { args_json.find_from("\"", start + field.len() + 2u64)? }
+    let .Some(q_open) = q_open_opt else { return (args_json.clone(), false) }
+    let q_close_opt: Option<u64> = try { args_json.find_from("\"", q_open + 1u64)? }
+    let .Some(q_close) = q_close_opt else { return (args_json.clone(), false) }
+    let inner = args_json[(q_open + 1u64)..q_close]
+    let .Some(num) = parse_json_int_str(inner) else { return (args_json.clone(), false) }
+    let before = args_json[0u64..q_open]
+    let after = args_json[(q_close + 1u64)..args_json.len()]
+    ("${before}${num}${after}", true)
+}
+
+priv fn strip_null_field(args_json: str, field: str) -> (str, bool) {
+    let pat1 = ",\"${field}\":null"
+    if args_json.contains(pat1) { return (args_json.replace(pat1, ""), true) }
+    let pat2 = ", \"${field}\": null"
+    if args_json.contains(pat2) { return (args_json.replace(pat2, ""), true) }
+    let pat3 = "\"${field}\":null,"
+    if args_json.contains(pat3) { return (args_json.replace(pat3, ""), true) }
+    let pat4 = "\"${field}\": null, "
+    if args_json.contains(pat4) { return (args_json.replace(pat4, ""), true) }
+    let pat5 = "{\"${field}\":null}"
+    if args_json == pat5 { return ("{}", true) }
+    let pat6 = "{\"${field}\": null}"
+    if args_json == pat6 { return ("{}", true) }
+    (args_json.clone(), false)
+}
+
+/// Apply narrow, unambiguous repairs to `bash`/`read`/`ls` arguments before
+/// dispatch. Returns the (possibly rewritten) `ToolCall` plus an optional
+/// `<tool-repair>` note teaching the canonical shape for future calls.
+pub fn repair_tool_call(
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> (host_blood.toolkits.codemode.ToolCall, Option<str>) {
+    let notes: Vec<str> = []
+    let args = call.args_json.clone()
+
+    match call.name {
+        "bash" => {
+            for f in ["cwd", "timeout_ms", "pipe", "project"] {
+                let (next_a, changed) = strip_null_field(args, f)
+                args = next_a
+                if changed { notes.push("Dropped optional null field `${f}`.") }
+            }
+            let (next_t, t_changed) = repair_int_field(args, "timeout_ms")
+            args = next_t
+            if t_changed { notes.push("Converted string `timeout_ms` to integer.") }
+            if args.contains("\"workdir\"") {
+                if (try std.json.decode<RepairableBashArgs>(args.clone())).ok() is .Some(decoded) {
+                    if decoded.cwd.is_none() && decoded.workdir.is_some() {
+                        args = std.json.encode(CleanBashArgs {
+                            command: decoded.command,
+                            cwd: decoded.workdir,
+                            timeout_ms: decoded.timeout_ms,
+                            pipe: decoded.pipe,
+                            project: decoded.project,
+                        })
+                        notes.push("Renamed `workdir` to `cwd` for `bash`.")
+                    }
+                }
+            }
+        },
+        "read" => {
+            for f in ["offset", "limit", "format", "project"] {
+                let (next_a, changed) = strip_null_field(args, f)
+                args = next_a
+                if changed { notes.push("Dropped optional null field `${f}`.") }
+            }
+            for f in ["offset", "limit"] {
+                let (next_n, n_changed) = repair_int_field(args, f)
+                args = next_n
+                if n_changed { notes.push("Converted string `${f}` to integer.") }
+            }
+        },
+        "ls" => {
+            for f in ["path", "limit", "project"] {
+                let (next_a, changed) = strip_null_field(args, f)
+                args = next_a
+                if changed { notes.push("Dropped optional null field `${f}`.") }
+            }
+            let (next_l, l_changed) = repair_int_field(args, "limit")
+            args = next_l
+            if l_changed { notes.push("Converted string `limit` to integer.") }
+        },
+        _ => return (call.clone(), .None),
+    }
+
+    if notes.is_empty() {
+        return (call.clone(), .None)
+    }
+    let repaired = host_blood.toolkits.codemode.ToolCall {
+        call_id: call.call_id,
+        name: call.name.clone(),
+        args_json: args,
+    }
+    let note = "<tool-repair>\n${std.text.join(notes, " ")}\n</tool-repair>"
+    (repaired, .Some(note))
+}

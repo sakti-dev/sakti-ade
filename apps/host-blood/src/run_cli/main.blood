@@ -399,17 +399,41 @@ priv layer StaticMockDispatcher(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
-        if sandbox_dir.clone() is .Some(sdir) {
-            if sandbox_tool_reply(sdir, scope, call.clone()) is .Some(reply) {
-                return reply
+        let (repaired_call, repair_note) = host_blood.agents.repair_tool_call(call)
+        let reply = if sandbox_dir.clone() is .Some(sdir) {
+            match sandbox_tool_reply(sdir, scope.clone(), repaired_call.clone()) {
+                .Some(r) => r,
+                .None => if live_reads {
+                    match live_read_tool_reply(root_dir.clone(), repaired_call.name.clone(), repaired_call.args_json.clone()) {
+                        .Some(r2) => r2,
+                        .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+                    }
+                } else {
+                    resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json)
+                },
             }
-        }
-        if live_reads {
-            if live_read_tool_reply(root_dir.clone(), call.name.clone(), call.args_json.clone()) is .Some(reply) {
-                return reply
+        } else if live_reads {
+            match live_read_tool_reply(root_dir.clone(), repaired_call.name.clone(), repaired_call.args_json.clone()) {
+                .Some(r2) => r2,
+                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
             }
+        } else {
+            resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json)
         }
-        resolve_tool_mock(mocks.clone(), call.name, call.args_json)
+        match repair_note {
+            .Some(note) => {
+                let merged = match reply.board_notice {
+                    .Some(existing) if !existing.is_empty() => "${note}\n${existing}",
+                    _ => note,
+                }
+                host_blood.toolkits.codemode.ToolReply {
+                    ok: reply.ok,
+                    result_json: reply.result_json,
+                    board_notice: .Some(merged),
+                }
+            },
+            .None => reply,
+        }
     }
 }
 
@@ -1033,10 +1057,34 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         return .Err("unknown provider: ${req.provider}")
     }
     let parsed_role = parse_agent_role(req.role.clone())
-    let effective_prompt = if parsed_role == .Specify && !req.tool_free {
+    let base_prompt = if parsed_role == .Specify && !req.tool_free {
         host_blood.missions.specify.compose_specify_prompt(req.prompt.clone(), "", .None)
     } else {
         req.prompt.clone()
+    }
+    let effective_prompt = if !req.tool_free && !req.allowed_tools.is_empty() {
+        let env_root = if req.sandbox_dir.is_some() {
+            "sandbox (granted workspace root)"
+        } else {
+            req.cwd.clone()
+        }
+        let is_git = match req.sandbox_dir.clone() {
+            .Some(sd) => std.sys.Fs.exists(std.path.join(sd, ".git")) ?? false,
+            .None => std.sys.Fs.exists(std.path.join(req.cwd.clone(), ".git")) ?? false,
+        }
+        let env_block = host_blood.agents.render_env_block(host_blood.agents.EnvContext {
+            workspace_root: env_root,
+            is_git_repo: is_git,
+            platform: "linux",
+            external_ro_enabled: req.sandbox_dir.is_none(),
+            isolated_cwd_note: req.isolate_cwd,
+        })
+        let model_hint = req.model.clone().unwrap_or(req.provider.clone())
+        let overlay = host_blood.agents.render_family_overlay(model_hint)
+        let overlay_part = if overlay.is_empty() { "" } else { "\n\n${overlay}" }
+        "${env_block}${overlay_part}\n\n${base_prompt}"
+    } else {
+        base_prompt
     }
     let builder = host_blood.agents.runtime.AgentBuilder.new(parsed_role)
         .provider(provider)

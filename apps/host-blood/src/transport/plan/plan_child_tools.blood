@@ -233,14 +233,28 @@ priv fn foreground_external_parent(
 priv layer ForegroundChildExternalReads(
     external: host_blood.toolkits.workspace.ExternalScanScope,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
-    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.os.Libc,
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
         if !external_workspace_operand(call) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
-        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("interrupted") }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { return worker_scan_error("interrupted") }
+        if call.name == "bash" {
+            let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
+                return worker_scan_error("invalid_request")
+            }
+            let home = std.sys.Env.var("HOME") ?? ""
+            let target = host_blood.toolkits.workspace.external_bash_root(external, raw_cwd, home) catch {
+                error => return worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            let .Some(rewritten) = host_blood.toolkits.workspace.readonly_bash_without_cwd(call.args_json) else {
+                return worker_scan_error("invalid_request")
+            }
+            return host_blood.toolkits.workspace.run_readonly_bash_tool(scope, "external", target, rewritten)
+        }
         let body = host_blood.toolkits.workspace.external_scan_call(external, call) catch {
             error => return worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
         }

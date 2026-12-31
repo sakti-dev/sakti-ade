@@ -319,7 +319,18 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
         mission_id: claim.build.mission_id.clone(),
         attempt_id: claim.attempt_id.clone(),
     }
-    let text = if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments.${config.toolkit_context}" } else { "${worker_prompt(claim)}${config.toolkit_context}" }
+    let env_block = host_blood.agents.render_env_block(host_blood.agents.EnvContext {
+        workspace_root: "project:${claim.slice.project_id}",
+        is_git_repo: true,
+        platform: "linux",
+        external_ro_enabled: true,
+        isolated_cwd_note: config.use_layered_workspace,
+    })
+    let model_hint = config.selection.configuration.model.clone().unwrap_or(config.selection.configuration.agent_id.clone())
+    let overlay = host_blood.agents.render_family_overlay(model_hint)
+    let overlay_part = if overlay.is_empty() { "" } else { "\n\n${overlay}" }
+    let base_text = "${env_block}${overlay_part}\n\n${worker_prompt(claim)}"
+    let text = if config.restricted { "${base_text} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments.${config.toolkit_context}" } else { "${base_text}${config.toolkit_context}" }
     let request = host_blood.agents.RunRequest {
         request_id: claim.attempt_id.clone(), effective_selection: config.selection.clone(), text,
         history: [], tool_binding: .Some(scope.attempt_id.clone()),

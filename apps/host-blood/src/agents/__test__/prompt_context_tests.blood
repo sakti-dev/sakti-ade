@@ -1,0 +1,137 @@
+namespace host_blood.agents
+
+test "render_env_block covers standard, isolated, and multi-project turns" {
+    let single = render_env_block(EnvContext {
+        workspace_root: "sandbox (granted workspace root)",
+        is_git_repo: true,
+        platform: "linux",
+        date: .Some("2026-12-31"),
+        external_ro_enabled: true,
+        isolated_cwd_note: true,
+    })
+    assert single.contains("<env>")
+    assert single.contains("Workspace root: sandbox (granted workspace root)")
+    assert single.contains("NOT your harness process cwd")
+    assert single.contains("Is directory a git repo: yes")
+    assert single.contains("Platform: linux")
+    assert single.contains("Today's date: 2026-12-31")
+    assert single.contains("/tmp/t3code")
+    assert single.contains("</env>")
+
+    let multi = render_env_block(EnvContext {
+        workspace_root: "",
+        is_git_repo: false,
+        projects: ["api", "client"],
+        external_ro_enabled: false,
+    })
+    assert multi.contains("Granted projects: api, client")
+    assert multi.contains("Is directory a git repo: no")
+    assert !multi.contains("External paths:")
+}
+
+test "render_references_block renders XML reference entries and omits when empty" {
+    assert render_references_block([]) == ""
+    let xml = render_references_block([
+        ReferenceEntry { name: "t3code", path: "/tmp/t3code", description: .Some("Reference host architecture") },
+        ReferenceEntry { name: "eta", path: "/tmp/eta" },
+    ])
+    assert xml.contains("<available_references>")
+    assert xml.contains("<name>t3code</name>")
+    assert xml.contains("<path>/tmp/t3code</path>")
+    assert xml.contains("<description>Reference host architecture</description>")
+    assert xml.contains("<name>eta</name>")
+    assert xml.contains("</available_references>")
+}
+
+test "apply_instruction_slices emits initial text, minimal deltas, and honors unavailable" {
+    let empty = instruction_state_empty()
+    let init = apply_instruction_slices(empty, [
+        InstructionSlice { key: "core/env", value: .Some("<env>v1</env>") },
+        InstructionSlice { key: "core/refs", value: .Some("<refs>a</refs>") },
+    ], true)
+    let .Some(init_text) = init.text else { assert false; return }
+    assert !init_text.contains("<system-update>")
+    assert init_text.contains("<env>v1</env>")
+    assert init_text.contains("<refs>a</refs>")
+
+    // Unchanged slices emit nothing.
+    let same = apply_instruction_slices(init.state.clone(), [
+        InstructionSlice { key: "core/env", value: .Some("<env>v1</env>") },
+        InstructionSlice { key: "core/refs", value: .Some("<refs>a</refs>") },
+    ], false)
+    assert same.text.is_none()
+
+    // Unavailable slice preserves previous value without emitting removal.
+    let flaky = apply_instruction_slices(init.state.clone(), [
+        InstructionSlice { key: "core/env", value: .Some("<env>v1</env>") },
+        InstructionSlice { key: "core/refs", value: .None, unavailable: true },
+    ], false)
+    assert flaky.text.is_none()
+    assert flaky.state.values.lookup("core/refs") == .Some("<refs>a</refs>")
+
+    // Real add/change/remove emits a compact `<system-update>` delta.
+    let delta = apply_instruction_slices(flaky.state, [
+        InstructionSlice { key: "core/env", value: .Some("<env>v2</env>") },
+        InstructionSlice { key: "core/refs", value: .None },
+        InstructionSlice { key: "core/skills", value: .Some("<skills>s1</skills>") },
+    ], false)
+    let .Some(delta_text) = delta.text else { assert false; return }
+    assert delta_text.contains("<system-update>")
+    assert delta_text.contains("Updated core/env")
+    assert delta_text.contains("Added core/skills")
+    assert delta_text.contains("Removed (no longer applies): core/refs.")
+}
+
+test "render_tool_guidance mentions only granted tools and render_family_overlay targets families" {
+    let read_only = render_tool_guidance(["read", "ls"])
+    assert read_only.contains("Promise.allSettled")
+    assert read_only.contains("<system-update>")
+    assert !read_only.contains("echo \"====\"")
+    assert !read_only.contains("@@:open")
+    assert !read_only.contains("<skill_content>")
+
+    let full = render_tool_guidance(["read", "edit", "write", "bash", "skill.read"])
+    assert full.contains("echo \"====\"")
+    assert full.contains("@@:open")
+    assert full.contains("prefer `edit`")
+    assert full.contains("<skill_content>")
+
+    assert render_family_overlay("gpt-6-luna").contains("# Destructive actions")
+    assert render_family_overlay("codex").contains("# Delegation")
+    assert render_family_overlay("claude-sonnet-4").contains("comment density")
+    assert render_family_overlay("wireloop/glm-5.3-flash") == ""
+}
+
+test "repair_tool_call safely normalizes workdir, null optionals, and integer strings" {
+    // Untouched valid call produces no note.
+    let ok_call = host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64, name: "bash", args_json: r#"{"command":"ls"}"#,
+    }
+    let (same, no_note) = repair_tool_call(ok_call)
+    assert no_note.is_none()
+    assert same.args_json == r#"{"command":"ls"}"#
+
+    // Renames workdir -> cwd, drops null pipe, converts string timeout_ms.
+    let bad_bash = host_blood.toolkits.codemode.ToolCall {
+        call_id: 2u64, name: "bash",
+        args_json: r#"{"command":"rg foo","workdir":"src","pipe":null,"timeout_ms":"5000"}"#,
+    }
+    let (fixed_bash, note_opt) = repair_tool_call(bad_bash)
+    let .Some(note) = note_opt else { assert false; return }
+    assert note.contains("<tool-repair>")
+    assert note.contains("workdir")
+    assert fixed_bash.args_json.contains("\"cwd\":\"src\"")
+    assert !fixed_bash.args_json.contains("\"workdir\"")
+    assert !fixed_bash.args_json.contains("\"pipe\"")
+    assert fixed_bash.args_json.contains("\"timeout_ms\":5000")
+
+    // Drops null offset and coerces string limit on read.
+    let bad_read = host_blood.toolkits.codemode.ToolCall {
+        call_id: 3u64, name: "read",
+        args_json: r#"{"path":"a.ts","offset":null,"limit":"40"}"#,
+    }
+    let (fixed_read, read_note) = repair_tool_call(bad_read)
+    assert read_note.is_some()
+    assert !fixed_read.args_json.contains("offset")
+    assert fixed_read.args_json.contains("\"limit\":40")
+}
