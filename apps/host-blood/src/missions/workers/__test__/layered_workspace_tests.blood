@@ -388,3 +388,146 @@ test "LayeredWorkerTools dispatches read, search, CAS write, bash, and undo stri
         }
     }
 }
+
+test "LayeredWorkerTools routes canonical read, ls, edit, write, bash, and undo over one overlay" {
+    provide { std.sys.Host, workspace_layer.XattrBridge } {
+        let home = std.sys.Env.var("HOME") ?? fail workspace_layer.Error.Io { detail: "missing HOME" }
+        let scratch = std.path.join(home, ".sk-lwt-canon-${std.perf.now_ns()}")
+        defer workspace_layer.remove_overlay_dir(scratch.clone()) catch { _ => () }
+
+        let repo = std.path.join(scratch.clone(), "repo")
+        let store = std.path.join(scratch.clone(), "workspaces")
+        std.sys.Fs.make_dir_all(store.clone())?
+        wk_repo(repo.clone())?
+        let base = wk_head(repo.clone())
+        let attempt = work_attempt()
+        let claim = claim_at(base.clone(), attempt.clone())
+        let checkout = host_blood.projects.onboarding.CheckoutIdentity {
+            root_path: repo,
+            common_dir: "",
+            target_ref: "refs/heads/main",
+            head_oid: base,
+        }
+        let scope = host_blood.contracts.RunScope {
+            mission_id: claim.build.mission_id.clone(),
+            attempt_id: attempt.clone(),
+        }
+        let runtime = host_blood.projects.layer_runtime_for_root(store.clone())
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.migrate_schema()?
+            let _ = provision_worker_workspace(store.clone(), claim.clone(), checkout, 10i64)?
+        }
+
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+
+        provide { SliceFixture(slices), LayeredWorkerTools(store, claim) } {
+            // Canonical write creates a new file (created: true).
+            let cw1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64,
+                name: "write",
+                args_json: "{\"path\":\"src/app.ts\",\"content\":\"line1\\nline2\\nline3\\n\"}",
+            })
+            assert cw1.ok
+            assert cw1.result_json.contains("\"created\":true")
+            assert cw1.result_json.contains("\"bytes_written\":18")
+
+            // Canonical read slices with offset/limit and reports total_lines.
+            let cr1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64,
+                name: "read",
+                args_json: "{\"path\":\"src/app.ts\",\"offset\":2,\"limit\":1}",
+            })
+            assert cr1.ok
+            assert cr1.result_json.contains("\"content\":\"line2\"")
+            assert cr1.result_json.contains("\"total_lines\":3")
+            assert cr1.result_json.contains("\"truncated\":true")
+
+            // Canonical ls sees the overlay directory and file.
+            let cl1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 3u64,
+                name: "ls",
+                args_json: "{\"path\":\"src\"}",
+            })
+            assert cl1.ok
+            assert cl1.result_json.contains("\"name\":\"app.ts\"")
+
+            // Canonical edit (sloppy engine) modifies the file created by write.
+            let ce_input = "@@:open src/app.ts\n@@:find\nline2\n@@:rep\nLINE_TWO\n"
+            let ce1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 4u64,
+                name: "edit",
+                args_json: "{\"input\":${std.json.encode(ce_input)}}",
+            })
+            assert ce1.ok
+            assert ce1.result_json.contains("LINE_TWO")
+
+            // bash immediately sees the edit (zero split-brain: edit -> bash).
+            let b1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 5u64,
+                name: "bash",
+                args_json: "{\"command\":\"cat src/app.ts && echo bash_line >> src/app.ts\"}",
+            })
+            assert b1.ok
+            assert b1.result_json.contains("LINE_TWO")
+
+            // Canonical read & edit immediately see bash's mutation (bash -> read/edit).
+            let cr2 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 6u64,
+                name: "read",
+                args_json: "{\"path\":\"src/app.ts\"}",
+            })
+            assert cr2.ok
+            assert cr2.result_json.contains("bash_line")
+
+            let ce2_input = "@@:open src/app.ts\n@@:find\nbash_line\n@@:rep\nedited_after_bash\n"
+            let ce2 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 7u64,
+                name: "edit",
+                args_json: "{\"input\":${std.json.encode(ce2_input)}}",
+            })
+            assert ce2.ok
+
+            // Undo reverts the last edit cleanly back to bash_line.
+            let u1 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 8u64,
+                name: "workspace.undo",
+                args_json: "{\"action\":\"undo\"}",
+            })
+            assert u1.ok
+            assert u1.result_json.contains("\"status\":\"ok\"")
+
+            let cr3 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 9u64,
+                name: "read",
+                args_json: "{\"path\":\"src/app.ts\"}",
+            })
+            assert cr3.ok
+            assert cr3.result_json.contains("bash_line")
+            assert !cr3.result_json.contains("edited_after_bash")
+
+            // Overwriting with canonical write reports created: false.
+            let cw2 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 10u64,
+                name: "write",
+                args_json: "{\"path\":\"src/app.ts\",\"content\":\"final\\n\"}",
+            })
+            assert cw2.ok
+            assert cw2.result_json.contains("\"created\":false")
+
+            // Canonical ls sees a file created purely by bash.
+            let _ = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 11u64,
+                name: "bash",
+                args_json: "{\"command\":\"echo hi > src/from_bash.txt\"}",
+            })
+            let cl2 = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 12u64,
+                name: "ls",
+                args_json: "{\"path\":\"src\"}",
+            })
+            assert cl2.ok
+            assert cl2.result_json.contains("from_bash.txt")
+        }
+    }
+}

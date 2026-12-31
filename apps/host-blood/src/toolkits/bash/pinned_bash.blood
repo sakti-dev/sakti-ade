@@ -93,9 +93,63 @@ priv fn pinned_bash_cleanup(dir: str) needs { std.sys.Process } {
     let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
 }
 
-/// Snapshot a Host-pinned Git commit into a clean temporary directory (no `.git`,
-/// no uncommitted working-tree files) and run `bash` read-only inside hardened
+priv fn pinned_frozen_base_path(
+    root: str,
+    pin: str,
+) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let data_dir = match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => return .None,
+    }
+    let store_root = host_blood.projects.resolve_workspaces_root(data_dir)
+    if !(std.sys.Fs.exists(store_root.clone()) ?? false) {
+        std.sys.Fs.make_dir_all(store_root.clone()) catch { _ => return .None }
+    }
+    let persistent: Option<()> = try { workspace_layer.require_persistent_fs(store_root.clone())? }
+    if persistent is .None { return .None }
+
+    let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+    let repo_id = "pinned-${pin[0u64..24u64]}"
+    let base_id = "${repo_id}-g1"
+    let now_s = (host_blood.util.now_ms() / 1000u64).to_i64()
+
+    let existing: Option<workspace_layer.WorkspaceBase> = try {
+        provide { sql.sqlite.Open(runtime.db_path.clone(), host_blood.db.db_open_options()) } {
+            workspace_layer.migrate_schema()?
+            workspace_layer.get_base(base_id)?
+        }
+    }
+    if existing is .Some(base) {
+        if base.state == .Ready && base.git_commit == pin {
+            if std.sys.Fs.exists(base.base_path.clone()) ?? false {
+                return .Some(base.base_path.clone())
+            }
+        }
+        return .None
+    }
+
+    let created: Option<workspace_layer.WorkspaceBase> = try {
+        provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+            workspace_layer.migrate_schema()?
+            workspace_layer.create_base(store_root, repo_id, 1u64, root, pin, now_s)?
+        }
+    }
+    match created {
+        .Some(base) => .Some(base.base_path.clone()),
+        .None => .None,
+    }
+}
+
+/// Execute `bash` read-only against a Host-pinned Git commit inside hardened
 /// `bwrap --ro-bind-fd --unshare-all --unshare-user`.
+///
+/// Reuses a cached content-addressed `workspace_layer.FrozenBase` when
+/// `SAKTI_BLOOD_DATA_DIR` points at persistent storage (avoiding repeated
+/// `git archive` extractions across calls and turns). Falls back to a clean
+/// `defer`-removed `git archive` temp snapshot when no persistent store root
+/// is configured (e.g. standalone unit tests on tmpfs).
 pub fn run_pinned_ro_bash_tool(
     scope: host_blood.contracts.RunScope,
     project_id: str,
@@ -112,6 +166,14 @@ pub fn run_pinned_ro_bash_tool(
     }
     let git = checked.0
     let stamp = checked.1
+
+    if pinned_frozen_base_path(tree.root.clone(), pin.clone()) is .Some(base_path) {
+        ps_verify_after(tree, git, stamp) catch {
+            err => return pinned_bash_err(Error.code(err), Error.message(err)),
+        }
+        return run_readonly_bash_tool(scope, project_id, base_path, args_json)
+    }
+
     let snapshot_dir = "/tmp/sakti-pinned-${pin[0u64..12u64]}-${std.perf.now_ns()}"
     std.sys.Fs.make_dir_all(snapshot_dir.clone()) catch {
         _ => return pinned_bash_err("unavailable", "Unable to create pinned snapshot directory."),

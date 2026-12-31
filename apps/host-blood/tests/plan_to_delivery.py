@@ -244,23 +244,10 @@ for line in sys.stdin:
                         "if (!foreignGit) throw Error('foreign Git access');"
                         "const lines = await read({path:'README.md', offset:1, limit:1, format:'raw'});"
                         "if (lines.start_line !== 1 || !lines.content.includes('api baseline')) throw Error('read page');"
-                        "const files = await find({pattern:'*.md'});"
-                        "if (!files.files.includes('README.md')) throw Error('missing file');"
                         "const listing = await ls({});"
                         "if (!listing.entries.some(e => e.name === 'README.md')) throw Error('missing entry');"
                         "const named = await ls({project:" + (root / "project-names.json").read_text() + "[0]});"
                         "if (!named.entries.some(e => e.name === 'README.md')) throw Error('named Project scan');"
-                        "const matches = await grep({pattern:'api baseline', literal:true});"
-                        "if (!matches.matches.some(m => m.path === 'README.md')) throw Error('missing match');"
-                        "const regex = await tool_call({name:'grep', arguments:{path:'README.md',pattern:'(?i:API) baseline'}});"
-                        "if (regex.matches.length !== 1 || !regex.matches[0].text.includes('api baseline')) "
-                        "throw Error('missing inline-flag match');"
-                        "const commented = await grep({path:'README.md',pattern:'(?x)API # comment',ignore_case:true});"
-                        "if (commented.matches.length !== 1) throw Error('missing commented Worker match');"
-                        "let lookaround = false;"
-                        "try { await grep({pattern:'(?!zzz)api',path:'README.md'}); }"
-                        "catch (_) { lookaround = true; }"
-                        "if (!lookaround) throw Error('unsupported lookaround accepted');"
                         "let foreignScan = false;"
                         "try { await ls(" + json.dumps({"project": projects[1]}) + "); }"
                         "catch (_) { foreignScan = true; }"
@@ -275,7 +262,7 @@ for line in sys.stdin:
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 42 and not reply["result"]["isError"], reply
                 if toolkit_file.exists():
-                    def hashline_call(call_id, source, *, refused=False):
+                    def codemode_call(call_id, source, *, refused=False):
                         send({"method": transport["call"], "id": call_id, "params": {
                             "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                             "name": "sakti_codemode", "arguments": {"code": source},
@@ -286,8 +273,11 @@ for line in sys.stdin:
                         return body if refused else json.loads(body)
 
                 if deliverable == "desktop-slice" and toolkit_file.exists():
-                    selected_edit = {"project": project, "path": "CANONICAL.md", "oldText": "two", "newText": "TWO"}
-                    result = hashline_call(65, (
+                    selected_edit = {
+                        "project": project,
+                        "input": "@@:open CANONICAL.md\n@@:find\ntwo\n@@:rep\nTWO\n",
+                    }
+                    result = codemode_call(65, (
                         "const created=await write({path:'CANONICAL.md',content:'one\\ntwo\\n'});"
                         "const changed=await edit(" + json.dumps(selected_edit) + ");"
                         "const updated=await write({path:'CANONICAL.md',content:'current\\n'});"
@@ -295,10 +285,12 @@ for line in sys.stdin:
                     ))
                     created, changed, updated = result["created"], result["changed"], result["updated"]
                     assert created == {"path": "CANONICAL.md", "bytes_written": 8, "created": True}, created
-                    assert changed["first_changed_line"] == 2 and changed["edits_applied"] == 1, changed
-                    assert "-two" in changed["diff"] and "+TWO" in changed["diff"], changed
+                    assert changed["total_edits"] == 1 and len(changed["files"]) == 1, changed
+                    changed_file = changed["files"][0]
+                    assert changed_file["first_changed_line"] == 2 and changed_file["edits_applied"] == 1, changed
+                    assert "-two" in changed_file["diff"] and "+TWO" in changed_file["diff"], changed
                     assert updated == {"path": "CANONICAL.md", "bytes_written": 8, "created": False}, updated
-                    web = hashline_call(81, (
+                    web = codemode_call(81, (
                         "const doc = await tool_search({query:'web_fetch'});"
                         "if (!doc.tools.some(t => t.name === 'web_fetch' && t.inputSchema.required.includes('url')))"
                         "throw Error('missing web_fetch schema');"
@@ -313,82 +305,41 @@ for line in sys.stdin:
                     recovery_path = "RECOVERY.md"
                     initial = "heading\ncontext before\nold target\ncontext after\nfooter\n"
                     later = "inserted\n" + initial
-                    prior = hashline_call(68, (
+                    codemode_call(68, (
                         "await write(" + json.dumps({"path": recovery_path, "content": initial}) + ");"
-                        "const prior=await read({path:'RECOVERY.md'});"
                         "await write(" + json.dumps({"project": project, "path": recovery_path, "content": later}) + ");"
-                        "return prior;"
+                        "return true;"
                     ))
-                    shifted = f"[RECOVERY.md#{prior['tag']}]\nPUT 3.=3:\n+recovered target"
-                    recovered = hashline_call(71, "return await hashline_edit(" + json.dumps({"project": project, "input": shifted}) + ");")
-                    assert recovered["first_changed_line"] == 4 and recovered["warnings"], recovered
-                    identical = f"[RECOVERY.md#{recovered['tag']}]\nPUT 4.=4:\n+recovered target"
-                    refusals = hashline_call(72, (
-                        "const errors=[]; for (let i=0;i<3;i++) {"
-                        "try { await hashline_edit({input:" + json.dumps(identical) + "}); }"
-                        "catch (error) { errors.push(String(error)); } } return errors;"
-                    ))
-                    assert len(refusals) == 3, refusals
-                    assert all("produced no change" in message for message in refusals[:2]), refusals
-                    assert "3 times in a row" in refusals[2], refusals
-                    seed_patch = (
-                        "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+a\n"
-                        "*** Add File: PATCH-DELETE.md\n+retired\n*** End Patch"
-                    )
-                    added = hashline_call(75, "return await apply_patch(" + json.dumps({"project": "desktop", "input": seed_patch}) + ");")
-                    assert added["added"] == ["PATCH-SOURCE.md", "PATCH-DELETE.md"], added
-                    assert added["modified"] == added["deleted"] == [] and not added["truncated"], added
-                    assert "--- /dev/null\n+++ PATCH-SOURCE.md\n" in added["diff"], added
-                    mutate_patch = (
-                        "*** Begin Patch\n*** Update File: PATCH-SOURCE.md\n*** Move to: PATCH-MOVED.md\n"
-                        "@@\n-a\n+b\n+a\n+a\n*** Delete File: PATCH-DELETE.md\n*** End Patch"
-                    )
-                    modified = hashline_call(76, "return await apply_patch(" + json.dumps({"input": mutate_patch}) + ");")
-                    assert modified["added"] == [] and modified["modified"] == ["PATCH-MOVED.md"], modified
-                    assert modified["deleted"] == ["PATCH-DELETE.md"] and not modified["truncated"], modified
-                    assert (
-                        "--- PATCH-SOURCE.md\n+++ PATCH-MOVED.md\n@@ -1 +1,3 @@\n+b\n+a\n a\n"
-                        in modified["diff"]
-                    ), modified
-                    partial = (
-                        "*** Begin Patch\n*** Add File: PATCH-FIRST.md\n+kept\n"
-                        "*** Update File: PATCH-MOVED.md\n@@\n-missing context\n+never written\n*** End Patch"
-                    )
-                    hashline_call(77, "return await apply_patch(" + json.dumps({"input": partial}) + ");", refused=True)
-                    after_patch = hashline_call(78, (
-                        "return {first:await read({path:'PATCH-FIRST.md',format:'raw'}),"
-                        "moved:await read({path:'PATCH-MOVED.md',format:'raw'})};"
-                    ))
-                    resulting_file, moved = after_patch["first"], after_patch["moved"]
-                    assert resulting_file["content"] == "kept", resulting_file
-                    assert moved["content"] == "b\na\na", moved
+                    shifted = "@@:open RECOVERY.md\n@@:find\ncontext before\nold target\ncontext after\n@@:rep\ncontext before\nrecovered target\ncontext after\n"
+                    recovered = codemode_call(71, "return await edit(" + json.dumps({"project": project, "input": shifted}) + ");")
+                    assert recovered["total_edits"] == 1 and recovered["files"][0]["first_changed_line"] == 4, recovered
+                    identical = "@@:open RECOVERY.md\n@@:find\nrecovered target\n@@:rep\nrecovered target\n"
+                    codemode_call(72, "return await edit(" + json.dumps({"input": identical}) + ");", refused=True)
+                    codemode_call(77, (
+                        "return await edit(" + json.dumps({"input": "@@:open RECOVERY.md\n@@:find\nmissing context\n@@:rep\nnever written\n"}) + ");"
+                    ), refused=True)
+                    after_edit = codemode_call(78, "return await read({path:'RECOVERY.md',format:'raw'});")
+                    assert "recovered target" in after_edit["content"], after_edit
                 if deliverable == "api-slice" and toolkit_file.exists():
-                    hashline_call(90, (
+                    codemode_call(90, (
                         "await workspace_write_text({project:" + json.dumps(project) + ","
                         "path:'VERIFY-EVIDENCE.md',text:'disposable evidence line\\n'.repeat(115)});"
                         "return true;"
                     ))
                     # Group related tool calls so helper startup overhead does not consume the Worker turn.
-                    pages = hashline_call(60, (
-                        "return {raw:await read({path:'TOOLKIT.md',format:'raw'}),"
-                        "anchored:await read({path:'TOOLKIT.md',format:'anchored'})};"
-                    ))
-                    raw, anchored = pages["raw"], pages["anchored"]
-                    assert raw["content"] == "after" and "tag" not in raw, raw
-                    tag = anchored["tag"]
-                    assert len(tag) == 4 and all(ch in "0123456789ABCDEF" for ch in tag), anchored
-                    assert anchored["anchored_content"] == f"[TOOLKIT.md#{tag}]\n1:after", anchored
-                    invalid = f"[TOOLKIT.md#ZZZZ]\nPUT 1.=1:\n+invalid"
-                    hashline_call(62, "return await hashline_edit({input:" + json.dumps(invalid) + "});", refused=True)
-                    edit = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+anchored"
-                    edited = hashline_call(63, "return await hashline_edit({input:" + json.dumps(edit) + "});")
-                    assert edited["first_changed_line"] == 1 and edited["edits_applied"] == 1, edited
-                    assert edited["tag"] != tag and "anchored" in edited["updated_excerpt"], edited
-                    outdated = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+stale overwrite"
-                    hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
+                    raw = codemode_call(60, "return await read({path:'TOOLKIT.md',format:'raw'});")
+                    assert raw["content"] == "after", raw
+                    invalid = "@@:open TOOLKIT.md\n@@:find\nnonexistent\n@@:rep\ninvalid\n"
+                    codemode_call(62, "return await edit({input:" + json.dumps(invalid) + "});", refused=True)
+                    edit_payload = "@@:open TOOLKIT.md\n@@:find\nafter\n@@:rep\nupdated\n"
+                    edited = codemode_call(63, "return await edit({input:" + json.dumps(edit_payload) + "});")
+                    assert edited["total_edits"] == 1 and edited["files"][0]["first_changed_line"] == 1, edited
+                    assert edited["files"][0]["edits_applied"] == 1 and "updated" in edited["files"][0]["diff"], edited
+                    outdated = "@@:open TOOLKIT.md\n@@:find\nafter\n@@:rep\nstale overwrite\n"
+                    codemode_call(64, "return await edit({input:" + json.dumps(outdated) + "});", refused=True)
                     foreign = {"project": projects[1], "path": "FOREIGN.md", "content": "refused"}
-                    hashline_call(80, "return await write(" + json.dumps(foreign) + ");", refused=True)
-                    filtered = hashline_call(82, (
+                    codemode_call(80, "return await write(" + json.dumps(foreign) + ");", refused=True)
+                    filtered = codemode_call(82, (
                         "const x = await bash({command:\"printf 'retained'\",pipe:'exit 9'});"
                         "const replay = await bash({id:x.output_id});"
                         "return {x,replay};"
@@ -397,15 +348,15 @@ for line in sys.stdin:
                     assert filtered["x"]["pipe_exit_code"] == 9, filtered
                     assert filtered["replay"]["output_id"] == filtered["x"]["output_id"], filtered
                     assert filtered["replay"]["output"] == "retained", filtered
-                    stored = hashline_call(83, (
+                    stored = codemode_call(83, (
                         "if (load('wave-state') !== undefined) throw Error('unexpected initial value');"
                         "store('wave-state', {version:1, labels:['draft']});"
                         "store('temporary', 1); store('temporary', undefined);"
                         "return {state:load('wave-state'), deleted:load('temporary') === undefined};"
                     ))
                     assert stored == {"state": {"version": 1, "labels": ["draft"]}, "deleted": True}, stored
-                    hashline_call(84, "store('wave-state', {version:2}); throw Error('discard me');", refused=True)
-                    kept = hashline_call(85, "return load('wave-state');")
+                    codemode_call(84, "store('wave-state', {version:2}); throw Error('discard me');", refused=True)
+                    kept = codemode_call(85, "return load('wave-state');")
                     assert kept == {"version": 1, "labels": ["draft"]}, kept
                     (root / "toolkit-bash-id").write_text(filtered["x"]["output_id"])
                     send({"method": transport["call"], "id": 44, "params": {
@@ -490,7 +441,7 @@ for line in sys.stdin:
                         else:
                             text = json.loads(reply["result"]["content"][0]["text"])["text"]
                             assert "toolkit_api_marker" in text and "toolkit_sample.rs" in text, text
-                    sealed = hashline_call(87, (
+                    sealed = codemode_call(87, (
                         "const report={report:'Checked the acceptance draft'};"
                         "const first=await worker_complete(report);"
                         "let refused=false;"
@@ -583,13 +534,8 @@ for line in sys.stdin:
                         "if (!deniedEvidence) throw Error('foreign evidence admitted');"
                         "const list = await ls({project});"
                         "if (!list.entries.some(e => e.name === 'RESULT.md')) throw Error('missing candidate entry');"
-                        "const found = await find({project,pattern:'RESULT.md'});"
-                        "if (!found.files.includes('RESULT.md')) throw Error('missing candidate file');"
-                        "const hit = await grep({project,path:'toolkit_sample.rs',pattern:'toolkit_api_marker'});"
-                        "if (hit.matches.length !== 1) throw Error('missing candidate match');"
-                        "const commented = await grep({project,path:'toolkit_sample.rs',"
-                        "pattern:'(?x)TOOLKIT_API_MARKER # comment',ignore_case:true});"
-                        "if (commented.matches.length !== 1) throw Error('missing commented Verify match');"
+                        "const sample = await read({project,path:'toolkit_sample.rs',format:'raw'});"
+                        "if (!sample.content.includes('toolkit_api_marker')) throw Error('missing candidate content');"
                         "let webDenied = false;"
                         "try { await tool_call({name:'web_fetch',arguments:{url:'https://example.test/report'}}); }"
                         "catch (_) { webDenied = true; }"
@@ -2406,20 +2352,13 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         worktree_file = workspace / "worker-worktrees" / edit["attempt_id"] / "RESULT.md"
         assert worktree_file.read_text() == "guarded\n"
         answer(edit, "allow")
-        hashline = pending("RESULT.md", resumed["attempt_id"], tool="hashline_edit")
-        assert hashline["permission_id"] != edit["permission_id"]
-        assert worktree_file.read_text() == "approved structured edit\n"
-        answer(hashline, "allow")
         canonical_edit = pending("RESULT.md", resumed["attempt_id"], tool="edit")
-        assert worktree_file.read_text() == "approved hashline edit\n"
+        assert canonical_edit["permission_id"] != edit["permission_id"]
+        assert worktree_file.read_text() == "approved structured edit\n"
         answer(canonical_edit, "allow")
         canonical_write = pending("CANONICAL.md", resumed["attempt_id"], tool="write")
         check_absent(canonical_write)
         answer(canonical_write, "allow")
-        canonical_patch = pending(None, resumed["attempt_id"], tool="apply_patch")
-        assert json.loads(canonical_patch["path"]) == ["CANONICAL-PATCH.md"], canonical_patch
-        assert not (worktree_file.parent / "CANONICAL-PATCH.md").exists()
-        answer(canonical_patch, "allow")
         patch = pending(None, resumed["attempt_id"], tool="workspace.apply_patch")
         assert set(json.loads(patch["path"])) == {"MOVE-ME.md", "MOVED.md", "DELETE-ME.md"}
         assert (worktree_file.parent / "MOVE-ME.md").exists()

@@ -45,16 +45,14 @@ def prompt(params):
             "edits": [{"old_text": "guarded", "new_text": "approved structured edit"}],
         }
         assert mutate(transport, "workspace_edit_text", edit) == "written"
-        page = json.loads(call_code(transport, "return await read({path:'RESULT.md',format:'anchored'});"))
-        assert page["anchored_content"] == f"[RESULT.md#{page['tag']}]\n1:approved structured edit", page
-        noop = f"[RESULT.md#{page['tag']}]\nPUT 1.=1:\n+approved structured edit"
-        noop_call = "try { await hashline_edit(" + json.dumps({"input": noop}) + "); } catch (error) { return String(error); }"
-        assert "produced no change" in call_code(transport, noop_call)
-        edit_text = f"[RESULT.md#{page['tag']}]\nPUT 1.=1:\n+approved hashline edit"
-        assert mutate(transport, "hashline_edit", {"input": edit_text}) == "written"
-        assert mutate(transport, "edit", {
-            "project": project, "path": path, "oldText": "approved hashline edit", "newText": "approved canonical edit",
-        }) == "written"
+        page = json.loads(call_code(transport, "return await read({path:'RESULT.md',format:'raw'});"))
+        assert page["content"] == "approved structured edit", page
+        noop_input = "@@:open RESULT.md\n@@:find\napproved structured edit\n@@:rep\napproved structured edit\n"
+        noop_call = "try { await edit(" + json.dumps({"input": noop_input}) + "); } catch (error) { return String(error); }"
+        noop_error = call_code(transport, noop_call)
+        assert "no change" in noop_error.lower() or "unchanged" in noop_error.lower() or "noop" in noop_error.lower() or "identical" in noop_error.lower(), noop_error
+        sloppy_edit = "@@:open RESULT.md\n@@:find\napproved structured edit\n@@:rep\napproved canonical edit\n"
+        assert mutate(transport, "edit", {"project": project, "input": sloppy_edit}) == "written"
         foreign = {"project": "foreign", "path": "FOREIGN.md", "content": "denied"}
         denied = call_code(
             transport, "try { await write(" + json.dumps(foreign) + "); return 'written'; }"
@@ -62,8 +60,6 @@ def prompt(params):
         )
         assert "invalid_request" in denied or "forbidden" in denied or "unknown_project" in denied, denied
         assert mutate(transport, "write", {"project": project, "path": "CANONICAL.md", "content": "approved write\n"}) == "written"
-        canonical_patch = "*** Begin Patch\n*** Add File: CANONICAL-PATCH.md\n+approved canonical patch\n*** End Patch"
-        assert mutate(transport, "apply_patch", {"input": canonical_patch}) == "written"
         patch = (
             "*** Begin Patch\n"
             "*** Update File: MOVE-ME.md\n*** Move to: MOVED.md\n@@\n"
@@ -78,15 +74,13 @@ def prompt(params):
 def check_scan(transport, project, project_name=None):
     code = (
         "const project = " + json.dumps(project) + ";"
-        "const files = await find({project,pattern:'README.md'});"
-        "if (!files.files.includes('README.md')) throw Error('missing README');"
         "const directory = await ls({});"
         "if (!directory.entries.some(e => e.name === 'README.md')) throw Error('missing directory entry');"
-        "const result = await grep({path:'README.md',pattern:'.+'});"
-        "if (!result.matches.length) throw Error('missing grep match');"
-        "for (const name of ['ls','find','grep']) {"
+        "const readme = await read({project,path:'README.md',format:'raw'});"
+        "if (!readme.content.length) throw Error('missing README content');"
+        "for (const name of ['ls','read']) {"
         "  let refused = false;"
-        "  const args = name === 'ls' ? {project:'foreign'} : {project:'foreign', pattern:'README.md'};"
+        "  const args = name === 'ls' ? {project:'foreign'} : {project:'foreign', path:'README.md'};"
         "  try { await tool_call({name,arguments:args}); } catch (_) { refused = true; }"
         "  if (!refused) throw Error('foreign Project admitted');"
         "}"
