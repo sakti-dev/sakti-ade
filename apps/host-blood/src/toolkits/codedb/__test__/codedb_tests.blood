@@ -570,13 +570,44 @@ test "codedb: external root accepts valid dir, rejects smuggling, and sets exter
                 args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"path\":\".env\"}",
             })
             assert !env_denied.ok
+
+            // Directory passed to file-only codedb.outline returns invalid_request, not forbidden.
+            let sub_dir = std.path.join(ext_dir.clone(), "src")
+            std.sys.Fs.make_dir_all(sub_dir)?
+            let outline_dir = external_tool(scope.clone(), external.clone(), home.clone(), ToolCall {
+                call_id: 12u64, name: "codedb.outline",
+                args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"path\":\"src\"}",
+            })
+            assert !outline_dir.ok
+            assert outline_dir.result_json.contains("\"invalid_request\"")
+
+            // Out-of-range max_tokens/max_results clamp instead of failing with invalid_request,
+            // so blocked roots still return forbidden even when a model passes max_tokens: 200.
+            let clamped_ctx = external_tool(scope.clone(), external.clone(), home.clone(), ToolCall {
+                call_id: 9u64, name: "codedb.context",
+                args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"task\":\"locate ref_fn\",\"max_tokens\":200}",
+            })
+            assert clamped_ctx.ok
+            let clamped_callers = external_tool(scope.clone(), external.clone(), home.clone(), ToolCall {
+                call_id: 10u64, name: "codedb.callers",
+                args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"name\":\"ref_fn\",\"max_results\":100}",
+            })
+            assert clamped_callers.ok
+            let blocked_small_budget = external_tool(scope.clone(), external.clone(), home.clone(), ToolCall {
+                call_id: 11u64, name: "codedb.context",
+                args_json: "{\"root\":\"/tmp\",\"task\":\"inspect temp files\",\"max_tokens\":200}",
+            })
+            assert !blocked_small_budget.ok
+            assert blocked_small_budget.result_json.contains("\"forbidden\"")
         }
         let calls = cd_calls(cell)
-        assert calls.len() == 1u64
+        assert calls.len() == 3u64
         assert calls[0u64].external_root
         assert calls[0u64].common_dir == ""
         assert calls[0u64].pinned_commit is .None
         assert calls[0u64].worktree_root == ext_dir
         assert !calls[0u64].args_json.contains("\"root\"")
+        assert calls[1u64].args_json.contains("\"max_tokens\":256")
+        assert calls[2u64].args_json.contains("\"max_results\":50")
     }
 }

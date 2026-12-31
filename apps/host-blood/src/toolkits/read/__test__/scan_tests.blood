@@ -383,3 +383,29 @@ test "scan: normalized scan spellings keep the same target and result paths" {
         assert escape is .Err(.InvalidPath)
     }
 }
+
+test "scan: secret .env files are refused by Scan.read while .env.example stays readable" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-env")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = std.path.join(tmp.path(), "a")
+        let b = std.path.join(tmp.path(), "b")
+        std.sys.Fs.make_dir_all(std.path.join(a.clone(), "sub"))?
+        std.sys.Fs.make_dir_all(b.clone())?
+        sc_write(a.clone(), ".env", "SECRET=1\n")?
+        sc_write(a.clone(), ".env.production", "SECRET=2\n")?
+        sc_write(a.clone(), "sub/.env", "SECRET=3\n")?
+        sc_write(a.clone(), ".env.example", "FOO=bar\n")?
+        let scan_scope = sc_scope(SC_ATTEMPT)
+        provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            for blocked in [".env", ".env.production", "sub/.env"] {
+                let res: Result<ScanRead, Error> = try Scan.read(scan_scope.clone(), SC_PROJECT_A, blocked, .None, .None)
+                assert res is .Err(.Forbidden)
+            }
+            let ok_ex: Result<ScanRead, Error> = try Scan.read(scan_scope.clone(), SC_PROJECT_A, ".env.example", .None, .None)
+            assert ok_ex is .Ok(_)
+        }
+    }
+}

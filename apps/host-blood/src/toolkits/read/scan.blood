@@ -124,6 +124,9 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
         limit: Option<u64>,
     ) -> ScanRead fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
+        if scan_is_secret_env_file(target.relative.clone()) {
+            fail .Forbidden
+        }
         provide { ScanSource.Workspace } { scan_read_at(target, path, offset, limit)? }
     }
 
@@ -272,6 +275,16 @@ priv fn scan_target(mount: Mount, raw: str) -> Target needs { std.sys.Fs } fails
         return Target { root: root.clone(), path: root.clone(), relative: "." }
     }
     resolve_target(mount, relative)?
+}
+
+priv fn scan_is_secret_env_file(relative: str) -> bool {
+    let parts = relative.split("/")
+    if parts.is_empty() { return false }
+    let base = parts[parts.len() - 1u64].lower()
+    if base == ".env.example" || base == ".env.sample" || base == ".env.template" || base == ".env.dist" {
+        return false
+    }
+    base == ".env" || base.starts_with(".env.")
 }
 
 priv fn scan_path_is_root(raw: str) -> bool { raw.is_empty() }

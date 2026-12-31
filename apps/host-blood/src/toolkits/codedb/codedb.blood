@@ -441,10 +441,18 @@ priv fn cd_parse(
             if !cd_text_ok(value, 1u64, 256u64) { fail .InvalidRequest }
         } else if key == "max_tokens" {
             let value = cd_value_u64(field.value)?
-            if !cd_range(value, 256u64, 8192u64) { fail .InvalidRequest }
+            let clamped = if value < 256u64 { 256u64 } else if value > 8192u64 { 8192u64 } else { value }
+            if !first { args_text.push(",") }
+            first = false
+            args_text.push("\"${key}\":${clamped}")
+            continue
         } else if key == "max_results" {
             let value = cd_value_u64(field.value)?
-            if !cd_range(value, 1u64, 50u64) { fail .InvalidRequest }
+            let clamped = if value < 1u64 { 1u64 } else if value > 50u64 { 50u64 } else { value }
+            if !first { args_text.push(",") }
+            first = false
+            args_text.push("\"${key}\":${clamped}")
+            continue
         } else if key == "max_hops" {
             let value = cd_value_u64(field.value)?
             if !cd_range(value, 1u64, 24u64) { fail .InvalidRequest }
@@ -841,13 +849,26 @@ priv fn cd_check_path(root: str, raw: str, directory: bool) -> () needs { std.sy
         if index + 1u64 < count && stat.kind != .Dir { fail .Forbidden }
         if index + 1u64 == count {
             if directory {
-                if stat.kind != .Dir { fail .Forbidden }
+                if stat.kind != .Dir { fail .InvalidRequest }
+            } else if stat.kind == .Dir {
+                fail .InvalidRequest
             } else if stat.kind != .File {
                 fail .Forbidden
             }
         }
     }
     ()
+}
+
+priv fn cd_annotate_no_match(wire: str, result: str) -> str {
+    if wire != "codedb_context" || !result.contains("(no content match") {
+        return result.clone()
+    }
+    if result.ends_with("\"}") {
+        let head = result[0u64..(result.len() - 2u64)]
+        return "${head}\\n\\nNote: built-in exclusions skip .env*, .git*, node_modules/, build/cache dirs, binaries, and symlinks.\"}"
+    }
+    result.clone()
 }
 
 priv fn cd_invoke(
@@ -874,7 +895,7 @@ priv fn cd_invoke(
     }
     let result = CodeDbBackend.query(query)?
     verify_proof(proof)?
-    result
+    cd_annotate_no_match(parsed.wire_name, result)
 }
 
 /// Execute one validated CodeDB request for an explicit granted Project. `args_json` contains
@@ -969,7 +990,7 @@ priv fn cd_external_result(
     if after_resolved != canonical { fail .Stale }
     let after_stat = cd_required_stat(canonical) catch { _ => fail .Stale }
     if cd_stat_key(after_stat) != cd_stat_key(before_stat) { fail .Stale }
-    result
+    cd_annotate_no_match(parsed.wire_name, result)
 }
 
 /// Dispatch one external read-only `codedb.*({ root: "/tmp/eta", ... })` call.
