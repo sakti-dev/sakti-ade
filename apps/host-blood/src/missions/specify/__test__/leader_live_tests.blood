@@ -511,8 +511,9 @@ test "pre-Build Specify scopes workspace scans edits and Bash to its running dra
                 let read = host_blood.toolkits.codemode.ToolCall {
                     call_id: 1u64, name: "read", args_json: "{\"path\":\"README.md\"}",
                 }
-                let anchored = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, read)
-                assert anchored.ok && anchored.result_json.contains("anchored_content")
+                let read_page = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, read)
+                assert read_page.ok && read_page.result_json.contains("specify draft evidence")
+                assert !read_page.result_json.contains("anchored_content")
                 let raw = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
                     call_id: 2u64, name: "read", args_json: "{\"project\":\"Project A\",\"path\":\"README.md\",\"format\":\"raw\"}",
                 })

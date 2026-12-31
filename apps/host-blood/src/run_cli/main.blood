@@ -326,17 +326,19 @@ priv layer SandboxAccess(project_id: str, root_dir: str): host_blood.toolkits.wo
     }
 }
 
-/// Dispatches real workspace read/scan and edit tools (`read`, `ls`, `find`,
-/// `grep`, `sloppy_edit`, `edit`, `apply_patch`, `write`, and
+/// Dispatches real workspace read/scan and edit tools (`read`, `ls`, RO
+/// `bash`, `edit`, `apply_patch`, `write`, and
 /// `workspace.{read_text,search_text,edit_text,apply_patch}`) against an
-/// isolated writable directory using the production Host handlers.
+/// isolated directory using the production Host handlers.
 pub fn sandbox_tool_reply(
     root_dir: str,
     scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
     provide {
-        SandboxAccess("sandbox", root_dir),
+        SandboxAccess("sandbox", root_dir.clone()),
         host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host,
         host_blood.toolkits.workspace.ProjectNames.Omitted,
@@ -351,6 +353,9 @@ pub fn sandbox_tool_reply(
                 }
                 .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body })
             },
+            "bash" => .Some(host_blood.toolkits.workspace.run_readonly_bash_tool(
+                scope, "sandbox", root_dir, call.args_json,
+            )),
             "edit" => .Some(host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, "sandbox", call.args_json)),
             "apply_patch" => .Some(host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, "sandbox", call.args_json)),
             "write" => .Some(host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, "sandbox", call.args_json)),
@@ -387,7 +392,9 @@ priv layer StaticMockDispatcher(
     root_dir: str,
     live_reads: bool,
     sandbox_dir: Option<str>,
-): host_blood.toolkits.codemode.ToolDispatcher needs { std.sys.Fs, std.sys.Process } {
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
     fn invoke(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,

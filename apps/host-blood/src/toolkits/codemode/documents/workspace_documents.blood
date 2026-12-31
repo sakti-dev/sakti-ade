@@ -34,7 +34,7 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     out.push(ws_doc(WsDocSpec {
         name: "ls",
         summary: "List directory entries lexicographically.",
-        guideline: "Use bash (rg/fd/find) to search recursively.",
+        guideline: "Omit path (or pass '.') for the worktree root; never pass an absolute path. Use bash (rg/fd/find) to search recursively.",
         example: "{}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"entries\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"name\",\"kind\"],\"additionalProperties\":false}},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"entries\",\"truncated\"],\"additionalProperties\":false}",
@@ -106,7 +106,7 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     out.push(ws_doc(WsDocSpec {
         name: "bash",
         summary: "Run one bounded shell command inside the granted worktree.",
-        guideline: "Use a relative cwd inside the worktree. Replay a saved output with {id} and an optional pipe filter.",
+        guideline: "Omit cwd to run at the worktree root (or pass a relative subdirectory like 'src'; never pass an absolute path). Replay a saved output with {id} and an optional pipe filter.",
         example: "{command:'git status --short'}",
         input_schema: "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"pipe\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"pipe\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}]}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"output\":{\"type\":\"string\"},\"output_id\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"command_status\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"wall_time_ms\":{\"type\":\"integer\"}},\"required\":[\"output\",\"output_id\",\"command\",\"command_status\",\"truncated\",\"wall_time_ms\"],\"additionalProperties\":false}",

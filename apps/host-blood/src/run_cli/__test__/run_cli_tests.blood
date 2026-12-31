@@ -125,8 +125,8 @@ test "live_read_tool_reply reads real files, slices lines, supports regex/hidden
     }
 }
 
-test "sandbox_tool_reply executes real read, sloppy_edit, edit, and apply_patch" {
-    provide { std.sys.Host } {
+test "sandbox_tool_reply executes real read, edit, apply_patch, and read-only bash" {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("sakti-edit-sandbox-")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
         std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src"))?
@@ -185,6 +185,30 @@ test "sandbox_tool_reply executes real read, sloppy_edit, edit, and apply_patch"
         let .Some(patch_ok) = r_patch else { assert false; return }
         assert patch_ok.ok
         assert (std.sys.Fs.read_text(std.path.join(dir.path(), "src/b.ts"))?) == "export const flag = true;\n"
+
+        // 5. Read-only bwrap bash can search with rg and cannot write files.
+        let r_bash_rg = host_blood.run_cli.sandbox_tool_reply(
+            dir.path(), scope.clone(),
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 5u64, name: "bash",
+                args_json: r#"{"command":"rg -n 'export const flag' src"}"#,
+            },
+        )
+        let .Some(bash_ok) = r_bash_rg else { assert false; return }
+        assert bash_ok.ok
+        assert bash_ok.result_json.contains("src/b.ts:1:export const flag = true;")
+
+        let r_bash_ro = host_blood.run_cli.sandbox_tool_reply(
+            dir.path(), scope,
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 6u64, name: "bash",
+                args_json: r#"{"command":"touch nope.txt"}"#,
+            },
+        )
+        let .Some(bash_ro) = r_bash_ro else { assert false; return }
+        assert bash_ro.ok
+        assert !bash_ro.result_json.contains("\"exit_code\":0")
+        assert !(std.sys.Fs.exists(std.path.join(dir.path(), "nope.txt"))?)
     }
 }
 
