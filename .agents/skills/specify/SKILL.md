@@ -38,6 +38,7 @@ evidence; load skills via `skill.read` / `read_skill`).
 
 Every proposal should include:
 - Concrete markdown referencing only observed paths and symbols.
+- Whenever the task ports, matches parity with, borrows a pattern from, or adapts behavior from an external or original source (e.g. `/tmp/eta` or an upstream checkout), record the exact reference path/repo and the key symbols or behaviors to check so Workers and Verify inspect it directly (e.g. `codedb.*({ root: "<path>", ... })`).
 - Explicit `deliverables` with stable IDs and owning `project_id`s.
 - Testable acceptance criteria and a concrete `verification_check` when known.
 - On revision turns, **preserve previously approved deliverables** unless the

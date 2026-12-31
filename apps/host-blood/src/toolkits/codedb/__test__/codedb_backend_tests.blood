@@ -347,3 +347,83 @@ test "codedb backend: cold, malformed, errored and changed-scope outcomes map to
         }
     }
 }
+
+test "codedb backend: cb_capture_external indexes non-Git 0o775 dir and Git worktree while filtering secrets and cache dirs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-backend-ext")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = cb_t_state(tmp.path())?
+        let ext = std.path.join(tmp.path(), "plain-eta")
+        std.sys.Fs.make_dir_all(std.path.join(ext.clone(), "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(ext.clone(), "node_modules/pkg"))?
+        std.sys.Fs.make_dir_all(std.path.join(ext.clone(), "cachedir"))?
+        let d_fd = std.os.DirFd.open_dir(ext.clone())?
+        defer std.os.DirFd.close_quiet(move d_fd)
+        std.os.fchmod(std.os.DirFd.borrow(d_fd).raw_fd(), 0o775)?
+
+        cb_t_write(std.path.join(ext.clone(), "src/app.ts"), "export function extSymbol() { return 42; }\n")?
+        cb_t_write(std.path.join(ext.clone(), "node_modules/pkg/index.js"), "export const noise = 1;\n")?
+        cb_t_write(std.path.join(ext.clone(), "cachedir/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n")?
+        cb_t_write(std.path.join(ext.clone(), "cachedir/skip.ts"), "export const cachedNoise = 1;\n")?
+        cb_t_write(std.path.join(ext.clone(), ".env"), "SECRET=123\n")?
+        cb_t_write(std.path.join(ext.clone(), "cert.pem"), "-----BEGIN PRIVATE KEY-----\n")?
+        cb_t_write(std.path.join(ext.clone(), "id_rsa"), "PRIVATE\n")?
+        let bin_bytes: Vec<u8> = [0x41u8, 0x00u8, 0x42u8]
+        std.sys.Fs.write(std.path.join(ext.clone(), "bin.dat"), bin_bytes)?
+
+        let program = cb_t_install(tmp.path(), "normal")?
+        let ext_query = CodeDbQuery {
+            project_id: "ext-test",
+            worktree_root: ext.clone(),
+            common_dir: "",
+            head: "",
+            pinned_commit: .None,
+            stamp: "ext-stamp",
+            operation: "codedb_explain",
+            args_json: "{\"name\":\"extSymbol\"}",
+            external_root: true,
+        }
+        provide { CodeDbBackend.Controlled(program.clone(), state.clone()) } {
+            let text = cb_t_ok(try CodeDbBackend.query(ext_query))
+            assert text.contains("[private]/private.txt")
+        }
+        let log = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+        assert log.contains("files=src;")
+        assert !log.contains("node_modules")
+        assert !log.contains("cachedir")
+        assert !log.contains("cachedNoise")
+        assert !log.contains(".env")
+        assert !log.contains("cert.pem")
+        assert !log.contains("id_rsa")
+        assert !log.contains("bin.dat")
+
+        // Distinct cache keys between external_root: true and false on the same path.
+        assert cb_cache_key(ext.clone(), .None, true) != cb_cache_key(ext, .None, false)
+
+        // Git worktree (.git regular file) also indexes cleanly.
+        let main_repo = std.path.join(tmp.path(), "main-repo")
+        cb_t_repo(main_repo.clone())?
+        let wt = std.path.join(tmp.path(), "wt-ref")
+        cb_t_git(main_repo, ["worktree", "add", "--detach", wt.clone(), "HEAD"])?
+        cb_t_write(std.path.join(wt.clone(), ".gitignore"), "ignored.ts\n")?
+        cb_t_write(std.path.join(wt.clone(), "ignored.ts"), "export function IgnoredWt() {}\n")?
+        cb_t_write(std.path.join(wt.clone(), "wt_ok.ts"), "export function WtSymbol() {}\n")?
+        let wt_query = CodeDbQuery {
+            project_id: "ext-wt",
+            worktree_root: wt,
+            common_dir: "",
+            head: "",
+            pinned_commit: .None,
+            stamp: "ext-wt-stamp",
+            operation: "codedb_explain",
+            args_json: "{\"name\":\"WtSymbol\"}",
+            external_root: true,
+        }
+        provide { CodeDbBackend.Controlled(program, state) } {
+            let _ = cb_t_ok(try CodeDbBackend.query(wt_query))
+        }
+        let wt_log = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+        assert wt_log.contains("wt_ok.ts")
+        assert !wt_log.contains("ignored.ts")
+    }
+}

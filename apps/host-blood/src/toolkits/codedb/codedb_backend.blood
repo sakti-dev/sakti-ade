@@ -29,7 +29,7 @@ pub fn scanner_from_env() -> Option<str> needs { std.sys.Env } {
 /// Production binding: resolve the pinned scanner from Host configuration and keep private
 /// index state beneath the Host data root. A missing or mistyped pin is `Unavailable`.
 pub layer CodeDbBackend.Pinned(state_root: str): CodeDbBackend needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc,
 } {
     fn query(query: CodeDbQuery) -> str fails { CodeDbError } {
         let .Some(program) = std.sys.Env.var("SAKTI_CODEDB_BIN") else { fail .Unavailable }
@@ -40,7 +40,7 @@ pub layer CodeDbBackend.Pinned(state_root: str): CodeDbBackend needs {
 /// Controlled binding for fake-scanner framing tests and pinned-scanner fixtures. The caller
 /// still cannot place the scanner inside the worktree or grant it the Host environment.
 pub layer CodeDbBackend.Controlled(program: str, state_root: str): CodeDbBackend needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc,
 } {
     fn query(query: CodeDbQuery) -> str fails { CodeDbError } {
         cb_query(query, program.clone(), state_root.clone(), false)?
@@ -56,7 +56,7 @@ priv fn cb_query(
     program: str,
     state_root: str,
     pinned: bool,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc } fails { CodeDbError } {
     let started = std.sys.Clock.now()
     let deadline = started + CODEDB_QUERY_DEADLINE_NS
     let root = std.path.resolve(query.worktree_root.clone()) catch { _ => fail .Forbidden }
@@ -74,7 +74,7 @@ priv fn cb_query(
     let cache = std.path.join(tools, "codedb")
     cb_ensure_private_dir(cache.clone())?
 
-    let key = cb_cache_key(query.worktree_root.clone(), query.pinned_commit.clone())
+    let key = cb_cache_key(query.worktree_root.clone(), query.pinned_commit.clone(), query.external_root)
     let key_dir = std.path.join(cache.clone(), key.clone())
     let lock_path = std.path.join(cache.clone(), "${key}.lock")
     let lock_fd = std.sys.Fs.open_mode_os(
@@ -145,10 +145,14 @@ priv fn cb_query(
     "{\"text\":${std.json.encode(rewritten)}}"
 }
 
-priv fn cb_cache_key(tree: str, commit: Option<str>) -> str {
-    let material = match commit {
-        .Some(value) => "${tree}|${value}",
-        .None => "${tree}|",
+priv fn cb_cache_key(tree: str, commit: Option<str>, external_root: bool) -> str {
+    let material = if external_root {
+        "ext|${tree}|"
+    } else {
+        match commit {
+            .Some(value) => "${tree}|${value}",
+            .None => "${tree}|",
+        }
     }
     cb_blake3_hex(std.bytes.of_str(material).view_of())
 }
@@ -407,12 +411,224 @@ priv fn cb_capture(
     key: str,
     deadline: u64,
 ) -> CbProjection needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } fails { CodeDbError } {
+    if query.external_root {
+        return cb_capture_external(query, cache, key, deadline)?
+    }
     match query.pinned_commit.clone() {
         .Some(commit) => cb_capture_pinned(query, commit, deadline)?,
         .None => cb_capture_live(query, cache, key, deadline)?,
     }
+}
+
+priv fn cb_ext_skip_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "target" || name == "dist"
+        || name == "build" || name == ".blood" || name == ".venv" || name == "__pycache__"
+        || name == ".sakti" || name == ".next" || name == ".nuxt" || name == ".turbo"
+        || name == ".cache" || name == ".direnv" || name == "coverage" || name == "vendor"
+        || name == ".zig-cache" || name == "zig-out" || name.starts_with(".codedb")
+}
+
+priv fn cb_ext_secret_file(name: str) -> bool {
+    let lower = name.lower()
+    lower.starts_with(".env") || lower.starts_with(".git") || lower.starts_with("id_")
+        || lower == "cachedir.tag" || lower == ".netrc" || lower == ".npmrc"
+        || lower == ".pypirc" || lower == "kubeconfig"
+        || lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".der")
+        || lower.ends_with(".p8") || lower.ends_with(".p12") || lower.ends_with(".pfx")
+        || lower.ends_with(".kdbx") || lower.ends_with(".jks") || lower.ends_with(".tfstate")
+        || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3") || lower.ends_with(".db")
+}
+
+priv struct CbExtCollected {
+    pub path: str,
+    pub meta: str,
+    pub bytes: Vec<u8>,
+}
+
+priv fn cb_walk_ext_dir(
+    dir: view std.os.DirFd,
+    prefix: str,
+    depth: u64,
+    mut total_bytes: u64,
+    mut count: u64,
+    mut out: Vec<CbExtCollected>,
+) needs { std.sys.Fs, std.os.Libc } fails { CodeDbError } {
+    if depth > 64u64 { return () }
+    let entries = std.os.DirFd.list_dir(dir) catch { _ => fail .Unavailable }
+    // Skip entire directory if it contains a CACHEDIR.TAG marker.
+    for e in entries.view_of() {
+        if e.name == "CACHEDIR.TAG" { return () }
+    }
+    for e in entries.view_of() {
+        let name = e.name.clone()
+        if name.is_empty() || name == "." || name == ".." { continue }
+        let rel = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        if !cb_allowed_view_path(rel.clone()) { continue }
+        let info = match try std.os.DirFd.fstatat(dir, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let stat = std.sys.stat_meta(info)
+        stat.nlink = std.sys.stat_nlink(info)
+        if stat.kind == .Symlink { continue }
+        if stat.kind == .Dir {
+            if cb_ext_skip_dir(name.clone()) { continue }
+            let child = match try std.os.DirFd.open_dir_at_nofollow(dir, name) {
+                .Ok(d) => d,
+                .Err(_) => continue,
+            }
+            defer std.os.DirFd.close_quiet(move child)
+            cb_walk_ext_dir(child, rel, depth + 1u64, mut total_bytes, mut count, mut out)?
+            continue
+        }
+        if stat.kind != .File || stat.nlink != 1u64 { continue }
+        if cb_ext_secret_file(name.clone()) { continue }
+        if stat.len > CODEDB_MAX_FILE_BYTES { continue }
+        if count >= CODEDB_MAX_FILES { fail .Unavailable }
+        if total_bytes + stat.len > CODEDB_TOTAL_BYTES { fail .Unavailable }
+        let os_name = std.path.OsPath.from_str(name)
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let fd = match try std.os.DirFd.open_at_bytes(dir, os_name.view_of(), flags, 0u32) {
+            .Ok(f) => f,
+            .Err(_) => continue,
+        }
+        defer std.os.close_quiet(move fd)
+        let f_info = match try std.os.Fd.fstat(fd) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let f_stat = std.sys.stat_meta(f_info)
+        if f_stat.kind != .File || std.sys.stat_nlink(f_info) != 1u64 || f_stat.len > CODEDB_MAX_FILE_BYTES {
+            continue
+        }
+        let bytes = match try std.sys.Fs.read_regular_bounded_fd(fd, CODEDB_MAX_FILE_BYTES) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let data = bytes.view_of()
+        let binary = false
+        for byte in data {
+            if byte == 0u8 {
+                binary = true
+                break
+            }
+        }
+        if binary { continue }
+        count += 1u64
+        total_bytes += f_stat.len
+        out.push(CbExtCollected {
+            path: rel,
+            meta: "${f_stat.dev}:${f_stat.inode}:${f_stat.inode_hi}:${f_stat.len}\n",
+            bytes: bytes.into_vec(),
+        })
+    }
+}
+
+priv fn cb_capture_external(
+    query: CodeDbQuery,
+    cache: str,
+    key: str,
+    deadline: u64,
+) -> CbProjection needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { CodeDbError } {
+    let root = query.worktree_root.clone()
+    let has_git_marker = match try std.sys.Fs.lstat(std.path.join(root.clone(), ".git")) {
+        .Ok(stat) => stat.kind == .Dir || stat.kind == .File,
+        .Err(_) => false,
+    }
+    let has_symlink_gitignore = match try std.sys.Fs.lstat(std.path.join(root.clone(), ".gitignore")) {
+        .Ok(stat) => stat.kind == .Symlink,
+        .Err(_) => false,
+    }
+    if has_git_marker && !has_symlink_gitignore {
+        let work = cb_make_scratch(cache.clone(), "work-${key}")?
+        defer std.sys.Fs.remove_tree(work.clone()) catch { _ => () }
+        let git_dir = std.path.join(work.clone(), "git")
+        let git_ok: Option<Vec<str>> = try {
+            std.sys.Fs.make_dir_all(std.path.join(git_dir.clone(), "objects"))?
+            std.sys.Fs.make_dir_all(std.path.join(git_dir.clone(), "refs"))?
+            std.sys.Fs.make_dir_all(std.path.join(git_dir.clone(), "info"))?
+            std.sys.write_text(std.path.join(git_dir.clone(), "HEAD"), "ref: refs/heads/empty\n")?
+            std.sys.Fs.write_atomic(std.path.join(git_dir.clone(), "info/exclude"), [])?
+            let candidates = cb_git_paths(root.clone(), git_dir.clone(), "", .None, deadline)?
+            cb_apply_codedbignore(query.clone(), root.clone(), git_dir, work.clone(), candidates, deadline)?
+        }
+        if git_ok is .Some(visible) {
+            let hash = std.hash.Blake3.new()
+            let files: Vec<CbFile> = []
+            let total = 0u64
+            let ordinal = 0u64
+            for raw in visible.view_of() {
+                if ordinal > CODEDB_MAX_FILES { fail .Unavailable }
+                ordinal += 1u64
+                let path = raw.clone()
+                if !cb_allowed_view_path(path.clone()) { continue }
+                let base_name = match path.split("/").get_cloned(path.split("/").len() - 1u64) {
+                    .Some(bn) => bn,
+                    .None => continue,
+                }
+                if cb_ext_secret_file(base_name) { continue }
+                if cb_is_cache(root.clone(), path.clone())? { continue }
+                let stat = match cb_stat_beneath(root.clone(), path.clone())? {
+                    .Some(value) => value,
+                    .None => continue,
+                }
+                if stat.kind != .File || stat.nlink != 1u64 || stat.len > CODEDB_MAX_FILE_BYTES {
+                    continue
+                }
+                let total_next = total + stat.len
+                if total_next > CODEDB_TOTAL_BYTES { fail .Unavailable }
+                total = total_next
+                let bytes = cb_read_beneath(root.clone(), path.clone(), stat.clone())?
+                let data = bytes.view_of()
+                let binary = false
+                for byte in data {
+                    if byte == 0u8 {
+                        binary = true
+                        break
+                    }
+                }
+                if binary { continue }
+                let path_bytes = std.bytes.of_str(path.clone())
+                std.hash.Blake3.update(mut hash, path_bytes.view_of())
+                std.hash.Blake3.update(mut hash, [0u8])
+                let meta = "${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.len}\n"
+                let meta_bytes = std.bytes.of_str(meta)
+                std.hash.Blake3.update(mut hash, meta_bytes.view_of())
+                std.hash.Blake3.update(mut hash, data)
+                files.push(CbFile { path: path.clone(), bytes: bytes.into_vec() })
+            }
+            let digest = cb_hex32(std.hash.Blake3.finish(hash))
+            let empty = files.is_empty()
+            return CbProjection { digest: digest, files: files, empty: empty }
+        }
+    }
+
+    // Non-Git fallback (or Git unavailable): hardened DirFd O_NOFOLLOW walk.
+    let root_fd = std.os.DirFd.open_dir_nofollow(root) catch { _ => fail .Forbidden }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let collected: Vec<CbExtCollected> = []
+    let total_bytes = 0u64
+    let count = 0u64
+    cb_walk_ext_dir(root_fd, "", 0u64, mut total_bytes, mut count, mut collected)?
+    collected.sort_by { a, b => a.path.cmp(b.path) }
+    let hash = std.hash.Blake3.new()
+    let files: Vec<CbFile> = []
+    for item in collected.view_of() {
+        let path_bytes = std.bytes.of_str(item.path.clone())
+        std.hash.Blake3.update(mut hash, path_bytes.view_of())
+        std.hash.Blake3.update(mut hash, [0u8])
+        let meta_bytes = std.bytes.of_str(item.meta.clone())
+        std.hash.Blake3.update(mut hash, meta_bytes.view_of())
+        std.hash.Blake3.update(mut hash, item.bytes.view_of())
+        files.push(CbFile { path: item.path.clone(), bytes: item.bytes.clone() })
+    }
+    let digest = cb_hex32(std.hash.Blake3.finish(hash))
+    let empty = files.is_empty()
+    CbProjection { digest: digest, files: files, empty: empty }
 }
 
 priv fn cb_capture_live(

@@ -549,3 +549,57 @@ test "verify codedb: scan serves the pinned candidate without CodeDB and refuses
         }
     }
 }
+
+priv layer ExtTestFence: VerifyEvidenceFence {
+    fn refusal(_refresh: bool) -> Option<str> { .None }
+}
+
+priv layer ExtTestCodeDbBackend: host_blood.toolkits.codemode.CodeDbBackend {
+    fn query(_q: host_blood.toolkits.codemode.CodeDbQuery) -> str fails { host_blood.toolkits.codemode.CodeDbError } {
+        "{\"text\":\"matched ref_fn in external reference\"}"
+    }
+}
+
+test "Verify external codedb.* does not satisfy confirm_evidence gate on its own" {
+    provide { std.sys.Host, std.os.Libc, host_blood.toolkits.codemode.NoCancellation } {
+        let tmp = std.test.TempDir.with_prefix("sakti-verify-ext-codedb")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let data = std.path.join(root.clone(), "host")
+        let ref_dir = std.path.join(root.clone(), "ref-rust")
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(ref_dir.clone())?
+        let db = std.path.join(data.clone(), "host.sqlite3")
+        provide { sql.sqlite.Open(db.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script("CREATE TABLE projects(root_path TEXT, common_dir TEXT)")?
+        }
+        let scope = vc_scope(VC_ATTEMPT.clone())
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [
+            vc_pin(VC_PROJECT_A.clone(), "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222", "3333333333333333333333333333333333333333", "1111111111111111111111111111111111111111"),
+        ]
+        let state = std.sync.Shared.new_mutex(VerifyEvidenceState {
+            used: 0u64, verdict: ReviewVerdictTurn.new(false),
+        })
+        defer std.sync.Shared.release_mutex(move state)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.VcStore(VC_PROJECT_A.clone(), ref_dir.clone()),
+            VerifyCodeDbAccess(scope.clone(), pins.clone()),
+            VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
+            ExtTestCodeDbBackend,
+            ExtTestFence,
+        } {
+            provide { VerifyExternalCodeDbDispatcher(scope.clone(), db, data) } {
+                provide { VerifyReviewEvidenceTools(scope.clone(), pins, [ref_dir.clone()], state) } {
+                    let r = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                        call_id: 1u64, name: "codedb.context",
+                        args_json: "{\"root\":${std.json.encode(ref_dir)},\"task\":\"check original\"}",
+                    })
+                    assert r.ok
+                    // Confirm a successful external call did NOT mark review evidence confirmed.
+                    assert !std.sync.Shared.with_mutex(state) { s => s.verdict.confirmed_evidence }
+                }
+            }
+        }
+    }
+}

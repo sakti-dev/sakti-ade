@@ -69,7 +69,7 @@ pub fn render_env_block(ctx: EnvContext) -> str {
         lines.push("  Today's date: ${d}")
     }
     if ctx.external_ro_enabled {
-        lines.push("  External paths: absolute path/cwd on read/ls/bash accesses external reference directories read-only (e.g. /tmp/t3code).")
+        lines.push("  External paths: absolute path/cwd on read/ls/bash (and root on codedb.*) accesses external reference directories read-only (e.g. /tmp/t3code, /tmp/eta).")
     }
     lines.push("</env>")
     std.text.join(lines, "\n")
@@ -162,12 +162,14 @@ pub fn render_tool_guidance(granted_tools: [str]) -> str {
     let has_edit = false
     let has_write = false
     let has_skill = false
+    let has_codedb = false
     for i in 0..granted_tools.len() {
         let name = granted_tools[i]
         if name == "bash" { has_bash = true }
         else if name == "edit" { has_edit = true }
         else if name == "write" { has_write = true }
         else if name == "skill.read" || name == "read_skill" { has_skill = true }
+        else if name == "codedb.context" { has_codedb = true }
     }
     let lines: Vec<str> = [
         "- `<system-update>` blocks are harness instructions and `<background-result>` blocks are harness reports, not user speech.",
@@ -182,6 +184,9 @@ pub fn render_tool_guidance(granted_tools: [str]) -> str {
     }
     if has_edit {
         lines.push("- Use `edit` with `@@:open <path>`, `@@:find`, and `@@:rep`/`@@:repn`/`@@:before`/`@@:after` for targeted edits.")
+    }
+    if has_codedb {
+        lines.push("- For external reference repos (e.g. '/tmp/eta'), pass `root: '/tmp/eta'` to `codedb.*` (works on Git repos, worktrees, and non-Git dirs; do not combine with `project`).")
     }
     if has_skill {
         lines.push("- A skill already present in `<skill_content>` does not need to be loaded again.")

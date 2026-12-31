@@ -12,6 +12,7 @@ pub const SPECIFY_SYSTEM_PROMPT: str = """
     - Before calling `specify.propose`, `specify.submit`, or `orchestration.launch`, load the `specify` skill with `skill.read` (or `read_skill`). When any skill asks you to call "the Skill tool", translate that to `skill.read` (or `read_skill`).
     - Ground every claim, file path, symbol, and `reference_id` in observed tool output or the supplied Captain exploration packet. Never invent paths, references, or test results.
     - Only `specify.propose`, `specify.submit`, and (at authorized Build kickoff) `orchestration.launch` mutate Mission state.
+    - Whenever a task references an external or original source (porting, parity, borrowing a pattern, or adapting behavior from another repo or path such as `/tmp/eta`), record the exact reference path/repo and key symbols or behaviors in the approved specification so Workers and Verify inspect it directly (via `codedb.*({ root })`, and read-only `bash`/`read`/`ls` where granted).
     - When key scope or design decisions are genuinely ambiguous and a user is present, ask concise, high-leverage questions before finalizing. When the task is clear or marked automated/no-user, state assumptions and proceed.
     """
 

@@ -55,6 +55,7 @@ priv struct CdCall {
     pub stamp: str,
     pub operation: str,
     pub args_json: str,
+    pub external_root: bool = false,
 }
 
 priv struct CdState {
@@ -89,6 +90,7 @@ priv layer CdBackend.Recording(
         let stamp = query.stamp.clone()
         let operation = query.operation.clone()
         let args_json = query.args_json.clone()
+        let external_root = query.external_root
         std.sync.Shared.with_mutex(cell) { mut state =>
             state.calls.push(CdCall {
                 project_id: project_id.clone(),
@@ -99,6 +101,7 @@ priv layer CdBackend.Recording(
                 stamp: stamp.clone(),
                 operation: operation.clone(),
                 args_json: args_json.clone(),
+                external_root: external_root,
             })
         }
         let tamper = std.sync.Shared.with_mutex(cell) { state => state.tamper_root.clone() }
@@ -262,7 +265,7 @@ test "codedb: discovery exposes the closed model tools and wire registry" {
 
     let ns = namespace_declaration()
     assert ns.name == "codedb"
-    assert ns.summary == "Project-local semantic index."
+    assert ns.summary == "Project-local or external read-only semantic index."
     assert ns.guide == .Some(CODEDB_NAMESPACE_GUIDE.clone())
     assert !ns.is_mcp
     let catalog = Catalog { tools: model_tool_names() }
@@ -275,7 +278,7 @@ test "codedb: discovery exposes the closed model tools and wire registry" {
     assert wire_name("codedb_read") == .Some("codedb_read")
     assert wire_name("codedb.read") is .None
     assert wire_name("codedb_index") is .None
-    assert unindexed_response() == "{\"indexed\":false,\"hint\":\"Not indexed yet; use grep, find, and read.\"}"
+    assert unindexed_response() == "{\"indexed\":false,\"hint\":\"Not indexed yet; use bash (rg/find) and read.\"}"
 }
 
 test "codedb: a granted Project query reaches the fake backend with local-only args and proof" {
@@ -503,5 +506,77 @@ test "codedb: a stale Mission attempt is rejected before any proof or backend wo
             assert refused is .Err(.StaleAttempt)
         }
         assert cd_calls(cell).is_empty()
+    }
+}
+
+test "codedb: external root accepts valid dir, rejects smuggling, and sets external_root query flag" {
+    provide { std.sys.Host } {
+        let docs = documents()
+        assert docs[0u64].input_schema.contains("\"root\"")
+
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-ext")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let ext_dir = std.path.join(root.clone(), "ref-eta")
+        let home = std.path.join(root.clone(), "home")
+        let data = std.path.join(root.clone(), "host-data")
+        let ssh = std.path.join(home.clone(), ".ssh")
+        let cfg = std.path.join(home.clone(), ".config")
+        let cfg_gh = std.path.join(cfg.clone(), "gh")
+        for d in [ext_dir.clone(), ssh.clone(), cfg_gh.clone(), data.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.write_text(std.path.join(ext_dir.clone(), "lib.rs"), "pub fn ref_fn() {}\n")?
+        let external = host_blood.toolkits.workspace.external_workspace_scope(home.clone(), data.clone(), []) ?? {
+            assert false
+            return
+        }
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let cell = cd_state("")
+        defer std.sync.Shared.release_mutex(move cell)
+        provide { CdBackend.Recording(cell) } {
+            // Valid external root succeeds and sets external_root: true with empty common_dir.
+            let ok_call = ToolCall {
+                call_id: 1u64, name: "codedb.context",
+                args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"task\":\"locate ref_fn\"}",
+            }
+            assert has_codedb_external_root(ok_call.clone())
+            let ok_reply = external_tool(scope.clone(), external.clone(), home.clone(), ok_call)
+            assert ok_reply.ok
+
+            // Combined { project, root }, duplicate root, non-string root, empty root, internal wire name refused.
+            let smuggled: Vec<ToolCall> = [
+                ToolCall { call_id: 2u64, name: "codedb.context", args_json: "{\"project\":\"${CD_PROJECT_A}\",\"root\":${std.json.encode(ext_dir.clone())},\"task\":\"x\"}" },
+                ToolCall { call_id: 3u64, name: "codedb.context", args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"root\":\"/etc\",\"task\":\"x\"}" },
+                ToolCall { call_id: 4u64, name: "codedb.context", args_json: "{\"root\":123,\"task\":\"x\"}" },
+                ToolCall { call_id: 5u64, name: "codedb.context", args_json: "{\"root\":\"\",\"task\":\"x\"}" },
+                ToolCall { call_id: 6u64, name: "codedb_read", args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"path\":\"lib.rs\"}" },
+            ]
+            for bad in smuggled.view_of() {
+                let r = external_tool(scope.clone(), external.clone(), home.clone(), bad.clone())
+                assert !r.ok
+            }
+            // Broad roots, protected paths, and PARENTS of protected paths are refused.
+            for blocked in ["/", "/tmp", "/run", "/nix", home.clone(), ssh, cfg, data] {
+                let r = external_tool(scope.clone(), external.clone(), home.clone(), ToolCall {
+                    call_id: 7u64, name: "codedb.context",
+                    args_json: "{\"root\":${std.json.encode(blocked)},\"task\":\"x\"}",
+                })
+                assert !r.ok
+            }
+            // Non-Git outline path blocks .env.
+            let env_denied = external_tool(scope.clone(), external.clone(), home.clone(), ToolCall {
+                call_id: 8u64, name: "codedb.outline",
+                args_json: "{\"root\":${std.json.encode(ext_dir.clone())},\"path\":\".env\"}",
+            })
+            assert !env_denied.ok
+        }
+        let calls = cd_calls(cell)
+        assert calls.len() == 1u64
+        assert calls[0u64].external_root
+        assert calls[0u64].common_dir == ""
+        assert calls[0u64].pinned_commit is .None
+        assert calls[0u64].worktree_root == ext_dir
+        assert !calls[0u64].args_json.contains("\"root\"")
     }
 }

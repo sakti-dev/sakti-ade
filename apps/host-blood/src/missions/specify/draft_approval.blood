@@ -184,7 +184,7 @@ priv layer DraftCodeDbAccess(db: str): host_blood.toolkits.codemode.CodeDbAccess
 
 priv layer DraftCodeDbTools(db: str, root: str): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
-    host_blood.toolkits.workspace.Access, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process,
+    host_blood.toolkits.workspace.Access, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
@@ -192,8 +192,17 @@ priv layer DraftCodeDbTools(db: str, root: str): host_blood.toolkits.codemode.To
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
         if !host_blood.missions.verify.verify_code_db_available() { return refused("unknown_tool") }
-        let reply = provide { DraftCodeDbAccess(db), host_blood.toolkits.codemode.CodeDbBackend.Pinned(root) } {
-            host_blood.toolkits.codemode.tool(scope, call)
+        let reply = if host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+            if !draft_is_current(db.clone(), scope.clone()) || host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+                return refused("stale_leader_turn")
+            }
+            provide { host_blood.toolkits.codemode.CodeDbBackend.Pinned(root) } {
+                host_blood.external_codedb_call(scope.clone(), db.clone(), root, call)
+            }
+        } else {
+            provide { DraftCodeDbAccess(db), host_blood.toolkits.codemode.CodeDbBackend.Pinned(root) } {
+                host_blood.toolkits.codemode.tool(scope, call)
+            }
         }
         if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
             return refused("stale_leader_turn")

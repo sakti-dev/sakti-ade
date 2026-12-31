@@ -445,7 +445,7 @@ pub layer LeaderWriteTools(
     host_blood.toolkits.codemode.ApprovalAdmission, host_blood.toolkits.codemode.Cancellation,
     Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
@@ -453,6 +453,26 @@ pub layer LeaderWriteTools(
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
             let data_root = host_blood.toolkits.codemode.artifacts_data_root()
                 ?? (std.path.parent(db.clone()) ?? return refused("store_unavailable"))
+            if host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+                if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+                    return refused("stale_leader_turn")
+                }
+                if !(turn_authority(db.clone(), scope.mission_id.clone(), scope.attempt_id.clone()) is .Ok(.Live { .. })) {
+                    return refused("stale_leader_turn")
+                }
+                let reply = provide {
+                    host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
+                } {
+                    host_blood.external_codedb_call(scope.clone(), db.clone(), data_root.clone(), call)
+                }
+                if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+                    return refused("stale_leader_turn")
+                }
+                if !(turn_authority(db, scope.mission_id, scope.attempt_id) is .Ok(.Live { .. })) {
+                    return refused("stale_leader_turn")
+                }
+                return reply
+            }
             return provide {
                 LiveLeaderCodeDbAccess(db.clone()),
                 host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
@@ -659,7 +679,19 @@ priv layer CompletedLeaderTools(
             ),
             "codedb.context" | "codedb.explain" | "codedb.callpath"
             | "codedb.symbol" | "codedb.callers" | "codedb.outline" => {
-                host_blood.toolkits.codemode.tool(scope, call)
+                if host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+                    let data_root = host_blood.toolkits.codemode.artifacts_data_root()
+                        ?? (std.path.parent(db_path.clone()) ?? return refused("store_unavailable"))
+                    let reply = host_blood.external_codedb_call(scope.clone(), db_path.clone(), data_root, call)
+                    let still_ok = match completed_leader_grant(db_path, mission_id, scope.attempt_id) {
+                        .Ok(g) => g.mission_id == mission_id && g.turn_id == turn_id,
+                        .Err(_) => false,
+                    }
+                    if !still_ok { return refused("stale_leader_turn") }
+                    reply
+                } else {
+                    host_blood.toolkits.codemode.tool(scope, call)
+                }
             },
             "worker.list" | "worker.status" | "worker.read" => leader_observation_reply(db_path, scope, call),
             "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" => refused("write_denied"),

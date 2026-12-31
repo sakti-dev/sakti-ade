@@ -75,6 +75,7 @@ priv layer VerifyReviewEvidenceTools(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let core = verify_core_evidence_tool(call.name.clone())
+        let is_ext_codedb = core && host_blood.toolkits.codemode.has_codedb_external_root(call.clone())
         let skill = call.name == "skill.read" || call.name == "skill.list"
         if !core && !skill && call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
@@ -159,7 +160,9 @@ priv layer VerifyReviewEvidenceTools(
             if output.bytes > CORE_EVIDENCE_TOTAL - current.used { false }
             else {
                 current.used += output.bytes
-                current.verdict.confirm_evidence()
+                if !is_ext_codedb {
+                    current.verdict.confirm_evidence()
+                }
                 true
             }
         }
@@ -174,6 +177,8 @@ priv layer VerifyReviewEvidenceTools(
 priv layer VerifyLiveEvidenceRuntime(
     helper: str,
     review_id: Option<str>,
+    db_path: str,
+    data_root: str,
     scope: host_blood.contracts.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
@@ -191,11 +196,18 @@ priv layer VerifyLiveEvidenceRuntime(
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
             MultiVerifyEvidenceFence(scope.clone(), pins.clone(), roots.clone()),
-            VerifyReviewEvidenceTools(scope.clone(), pins.clone(), roots.clone(), state),
         } {
-            let bound = script.clone()
-            bound.context_operation_id = review_id.clone()
-            run_verify_script(helper.clone(), bound)?
+            provide {
+                VerifyExternalCodeDbDispatcher(scope.clone(), db_path, data_root),
+            } {
+                provide {
+                    VerifyReviewEvidenceTools(scope.clone(), pins.clone(), roots.clone(), state),
+                } {
+                    let bound = script.clone()
+                    bound.context_operation_id = review_id.clone()
+                    run_verify_script(helper.clone(), bound)?
+                }
+            }
         }
     }
 }
@@ -238,6 +250,7 @@ priv layer SingleVerifyEvidenceFence(
 priv layer SingleVerifyEvidenceRuntime(
     helper: str,
     path: str,
+    data_root: str,
     input: Input,
     scope: host_blood.contracts.RunScope,
     pin: host_blood.missions.delivery.ProjectPin,
@@ -256,11 +269,18 @@ priv layer SingleVerifyEvidenceRuntime(
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
             SingleVerifyEvidenceFence(path.clone(), input.clone(), pin.clone()),
-            VerifyReviewEvidenceTools(scope.clone(), pins, roots, state),
         } {
-            let bound = script.clone()
-            bound.context_operation_id = input.review_attempt_id.clone()
-            run_verify_script(helper.clone(), bound)?
+            provide {
+                VerifyExternalCodeDbDispatcher(scope.clone(), path, data_root),
+            } {
+                provide {
+                    VerifyReviewEvidenceTools(scope.clone(), pins, roots, state),
+                } {
+                    let bound = script.clone()
+                    bound.context_operation_id = input.review_attempt_id.clone()
+                    run_verify_script(helper.clone(), bound)?
+                }
+            }
         }
     }
 }

@@ -144,7 +144,7 @@ pub layer Reviewer.Tools(data_root: str, helper: str, db_path: str): Reviewer ne
         provide {
             host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
             host_blood.toolkits.codemode.NoCancellation,
-            SingleVerifyEvidenceRuntime(helper.clone(), db_path.clone(), input.clone(), scope.clone(), pin, state),
+            SingleVerifyEvidenceRuntime(helper.clone(), db_path.clone(), data_root.clone(), input.clone(), scope.clone(), pin, state),
             host_blood.agents.Granted,
         } {
             let verdict = review_turn_tools(input, scope, code_db_available, state)
@@ -184,12 +184,12 @@ priv const REVIEW_TOOL_FREE_NOTE: str = "\n\nNo tools are bound for this turn. D
 
 priv const REVIEW_CODE_DB_TOOLS_NOTE: str = """
 
-Read-only CodeDB tools and Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes and shell commands are unavailable.
+Read-only CodeDB tools and Workspace tools (read, ls, bash) are bound for this turn. They inspect the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Whenever the specification or handoff references another source (porting, parity, borrowing a pattern, or adapting behavior from an original repo or external path such as '/tmp/eta'), inspect that source directly using codedb.*({ root: '<path>', ... }) (works on Git repos, worktrees, and non-Git dirs; do not combine with project) — never rely solely on the candidate diff or Worker summary. Writes are unavailable.
 """
 
 priv const REVIEW_SCAN_TOOLS_NOTE: str = """
 
-Read-only Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes and shell commands are unavailable.
+Read-only Workspace tools (read, ls, bash) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes are unavailable.
 """
 
 priv fn review_tools_note(code_db_available: bool) -> str {

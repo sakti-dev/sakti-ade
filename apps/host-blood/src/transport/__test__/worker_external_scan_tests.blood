@@ -55,7 +55,7 @@ test "Build Worker absolute reads require the live grant and exclude Host data, 
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home.clone())
             defer std.sys.Env.Test.unset("HOME")
-            provide { ExternalWorkerFixture, ExternalWorkerFallback, WorkerExternalReads(path, data) } {
+            provide { ExternalWorkerFixture, ExternalWorkerFallback, host_blood.toolkits.codemode.CodeDbBackend.Unindexed, WorkerExternalReads(path, data) } {
                 let scope = host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
                 let result = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(note))
                 assert result.ok && result.result_json.contains("external fixture")
@@ -178,7 +178,7 @@ test "Captain and Leader foreground Explore read only their declared external fi
                 let child = host_blood.toolkits.subagents.prepare_child(permitted, args, 1u64)?
                 let external = host_blood.toolkits.subagents.external_scan_scope(permitted, child.grant)
                 let scope = host_blood.contracts.RunScope { mission_id: "child", attempt_id: "attempt" }
-                provide { ExternalWorkerFallback, ForegroundChildExternalReads(external) } {
+                provide { ExternalWorkerFallback, host_blood.toolkits.codemode.CodeDbBackend.Unindexed, ForegroundChildExternalReads(external) } {
                     let response = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(granted))
                     assert response.ok && response.result_json.contains("declared evidence")
                     assert !host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, external_worker_read(other)).ok
@@ -229,7 +229,7 @@ test "Build Worker external bash mounts reference directories read-only and bloc
             std.sys.Env.Test.set("PATH", host_path)
             defer std.sys.Env.Test.unset("HOME")
             defer std.sys.Env.Test.unset("PATH")
-            provide { ExternalWorkerFixture, ExternalWorkerFallback, WorkerExternalReads(path, data.clone()) } {
+            provide { ExternalWorkerFixture, ExternalWorkerFallback, host_blood.toolkits.codemode.CodeDbBackend.Unindexed, WorkerExternalReads(path, data.clone()) } {
                 let scope = host_blood.contracts.RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
                 // Specific reference dir is searchable read-only via bwrap bash.
                 let ok_rg = host_blood.toolkits.codemode.ToolDispatcher.invoke(
@@ -245,7 +245,7 @@ test "Build Worker external bash mounts reference directories read-only and bloc
                 assert !(std.sys.Fs.exists(std.path.join(ref_dir, "nope.txt"))?)
 
                 // Protected and broad top-level roots are all refused.
-                for blocked in ["/", "/tmp", home, credentials, data, repo] {
+                for blocked in ["/", "/tmp", home.clone(), credentials, data.clone(), repo.clone()] {
                     let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(
                         scope, external_worker_bash("ls", blocked),
                     )
@@ -256,6 +256,41 @@ test "Build Worker external bash mounts reference directories read-only and bloc
                     scope, external_worker_bash("ls", "src"),
                 )
                 assert rel.ok && rel.result_json.contains("worktree")
+
+                // Empty common_dir row does not break external_workspace_scope.
+                let empty_common_db = std.path.join(data, "empty_common.sqlite3")
+                let ec_seeded = try {
+                    provide { sql.sqlite.Open(empty_common_db.clone(), host_blood.db.db_open_options()) } {
+                        let _ = sql.exec_script("CREATE TABLE projects(root_path TEXT, common_dir TEXT)")?
+                        let _ = sql.exec("INSERT INTO projects VALUES (?,?)", [sql.text(repo.clone()), sql.text("")])?
+                    }
+                }
+                ec_seeded?
+                let ec_scope = host_blood.projects.external_scope_from_db(empty_common_db, data.clone())
+                assert ec_scope.is_some()
+
+                // Parent-of-protected-path and /run, /nix are refused.
+                let cfg = std.path.join(home.clone(), ".config")
+                let cfg_gh = std.path.join(cfg.clone(), "gh")
+                std.sys.Fs.make_dir_all(cfg_gh)?
+                for p_blocked in [cfg, root.clone(), "/run", "/nix"] {
+                    let p_denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                        scope, external_worker_bash("ls", p_blocked),
+                    )
+                    assert !p_denied.ok
+                }
+
+                // External codedb.* routes cleanly through WorkerExternalReads.
+                let cd_ok = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 9u64, name: "codedb.context",
+                    args_json: "{\"root\":${std.json.encode(ref_dir.clone())},\"task\":\"find needle\"}",
+                })
+                assert cd_ok.ok && cd_ok.result_json.contains("indexed")
+                let cd_denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                    call_id: 10u64, name: "codedb.context",
+                    args_json: "{\"root\":${std.json.encode(repo)},\"task\":\"find needle\"}",
+                })
+                assert !cd_denied.ok
             }
         }
     }

@@ -90,11 +90,13 @@ test "render_tool_guidance mentions only granted tools and render_family_overlay
     assert !read_only.contains("@@:open")
     assert !read_only.contains("<skill_content>")
 
-    let full = render_tool_guidance(["read", "edit", "write", "bash", "skill.read"])
+    let full = render_tool_guidance(["read", "edit", "write", "bash", "skill.read", "codedb.context"])
     assert full.contains("echo \"====\"")
     assert full.contains("@@:open")
     assert full.contains("prefer `edit`")
     assert full.contains("<skill_content>")
+    assert full.contains("root: '/tmp/eta'")
+    assert !read_only.contains("root: '/tmp/eta'")
 
     assert render_family_overlay("gpt-6-luna").contains("# Destructive actions")
     assert render_family_overlay("codex").contains("# Delegation")

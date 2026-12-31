@@ -50,6 +50,18 @@ pub layer CaptainRoleTools(
             return captain_project_tool(db_path, project_ids, call)
         }
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
+            if host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+                if scope.attempt_id != scope.mission_id || !(host_blood.captain.run_is_active(scope.attempt_id.clone()) ?? false) {
+                    return worker_scan_error("stale_attempt")
+                }
+                let root = host_blood.toolkits.codemode.artifacts_data_root()
+                    ?? (std.path.parent(db_path.clone()) ?? return worker_scan_error("store_unavailable"))
+                let reply = external_codedb_call(scope.clone(), db_path, root, call)
+                if scope.attempt_id != scope.mission_id || !(host_blood.captain.run_is_active(scope.attempt_id) ?? false) {
+                    return worker_scan_error("stale_attempt")
+                }
+                return reply
+            }
             return host_blood.toolkits.codemode.tool(scope, call)
         }
         if call.name == "bash" {
@@ -234,10 +246,18 @@ priv layer ForegroundChildExternalReads(
     external: host_blood.toolkits.workspace.ExternalScanScope,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
+    host_blood.toolkits.codemode.CodeDbBackend,
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
+        if host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+            if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { return worker_scan_error("interrupted") }
+            let home = std.sys.Env.var("HOME") ?? ""
+            let reply = host_blood.toolkits.codemode.external_tool(scope.clone(), external, home, call)
+            if host_blood.toolkits.codemode.Cancellation.requested(scope) { return worker_scan_error("interrupted") }
+            return reply
+        }
         if !external_workspace_operand(call) {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }

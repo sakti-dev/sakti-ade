@@ -99,6 +99,7 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
 /// scan tools, and an absent or empty helper keeps the tool-free
 /// [[host_blood.missions.delivery.Verifier.Host]] behavior.
 pub layer host_blood.missions.delivery.Verifier.ToolsHost(
+    db_path: str,
     data_root: str,
     helper: str,
 ): host_blood.missions.delivery.Verifier needs {
@@ -189,7 +190,7 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
             provide {
                 VerifyCodeDbAccess(scope.clone(), input.projects.clone()),
                 host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
-                VerifyLiveEvidenceRuntime(helper.clone(), input.review_id.clone(), scope.clone(),
+                VerifyLiveEvidenceRuntime(helper.clone(), input.review_id.clone(), db_path.clone(), data_root.clone(), scope.clone(),
                     input.projects.clone(), live.roots.clone(), state),
                 host_blood.toolkits.codemode.NoCancellation,
                 host_blood.agents.Granted,
@@ -649,12 +650,12 @@ priv const MV_REVIEW_TOOL_FREE_NOTE: str = "\n\nNo tools are bound for this turn
 
 priv const MV_REVIEW_CODE_DB_TOOLS_NOTE: str = """
 
-Read-only CodeDB tools and Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate for the supplied Project ID. Writes and shell commands are unavailable.
+Read-only CodeDB tools and Workspace tools (read, ls, bash) are bound for this turn. They inspect the pinned combined candidate for the supplied Project ID. Whenever the specification or handoff references another source (porting, parity, borrowing a pattern, or adapting behavior from an original repo or external path such as '/tmp/eta'), inspect that source directly using codedb.*({ root: '<path>', ... }) (works on Git repos, worktrees, and non-Git dirs; do not combine with project) — never rely solely on the candidate diff or Worker summary. Writes are unavailable.
 """
 
 priv const MV_REVIEW_SCAN_TOOLS_NOTE: str = """
 
-Read-only Workspace tools (read, ls, find, grep) are bound for this turn. They inspect only the pinned combined candidate for the supplied Project ID. Writes and shell commands are unavailable.
+Read-only Workspace tools (read, ls, bash) are bound for this turn. They inspect only the pinned combined candidate for the supplied Project ID. Writes are unavailable.
 """
 
 priv fn mv_review_tools_note(code_db_available: bool) -> str {

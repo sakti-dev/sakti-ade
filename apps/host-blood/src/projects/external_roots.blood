@@ -1,0 +1,49 @@
+namespace host_blood.projects
+
+@derive(sql.Row)
+priv struct ExternalRegisteredRootRow {
+    pub root_path: str,
+}
+
+/// Load non-empty registered project checkout roots and common Git dirs from
+/// the Host SQLite database for external read-only protection. Empty
+/// `common_dir` rows are excluded so `external_workspace_scope` never fails
+/// closed on projects without a separate common dir.
+pub fn registered_external_roots(db_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails {
+    host_blood.missions.delivery.Error,
+} {
+    if !(std.sys.Fs.exists(db_path.clone()) ?? false) { fail .StoreUnavailable }
+    let fetched = try {
+        provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+            sql.query_as<ExternalRegisteredRootRow>(
+                "SELECT root_path FROM projects WHERE root_path != '' UNION SELECT common_dir FROM projects WHERE common_dir != ''",
+                [],
+            )?
+        }
+    }
+    let rows = match fetched {
+        .Ok(rows) => rows,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    let roots: Vec<str> = []
+    for row in rows.view_of() {
+        if !row.root_path.trim().is_empty() {
+            roots.push(row.root_path.clone())
+        }
+    }
+    roots
+}
+
+/// Build the live external read-only scope (`external_workspace_scope`) plus
+/// the resolved `HOME` directory from a Host SQLite DB and data root.
+pub fn external_scope_from_db(
+    db_path: str,
+    data_root: str,
+) -> Option<(host_blood.toolkits.workspace.ExternalScanScope, str)> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    let home = std.sys.Env.var("HOME") ?? return .None
+    let roots = registered_external_roots(db_path) ?? return .None
+    let scope = host_blood.toolkits.workspace.external_workspace_scope(home.clone(), data_root, roots) ?? return .None
+    .Some((scope, home))
+}

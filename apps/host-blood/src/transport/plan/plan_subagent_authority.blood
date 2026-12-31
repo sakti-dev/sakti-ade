@@ -100,14 +100,20 @@ priv layer PlanCaptainTools(
         }
         let pi_root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? ""
         let reply = provide {
-            host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root, cwd),
+            host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), pi_root.clone(), cwd),
             PlanSubagentAuthority(request_id, request_id, .None),
             PlanChildCancellation(request_id),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
+            host_blood.toolkits.codemode.CodeDbBackend.Pinned(pi_root),
         } {
             let child = host_blood.toolkits.subagents.prepare_child(allowed_parent, call.args_json, host_blood.util.now_ms()) catch {
                 error => return captain_tool_error(host_blood.toolkits.subagents.error_code(error)),
+            }
+            if child.grant.preset == .Explore && host_blood.missions.verify.verify_code_db_available() {
+                for name in host_blood.toolkits.codemode.model_tool_names() {
+                    if !child.grant.tools.contains(name.clone()) { child.grant.tools.push(name.clone()) }
+                }
             }
             let external = host_blood.toolkits.subagents.external_scan_scope(allowed_parent, child.grant)
             provide {

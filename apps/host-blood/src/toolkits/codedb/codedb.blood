@@ -16,9 +16,9 @@ pub const CODEDB_MAX_FILES: u64 = 16_384u64
 pub const CODEDB_MAX_FILE_BYTES: u64 = 2_097_152u64
 pub const CODEDB_TOTAL_BYTES: u64 = 67_108_864u64
 
-pub const CODEDB_LOCAL_INDEX_RULE: str = "Uses the selected Project's local index. If indexed is false or empty, verify with grep, find and read."
-pub const CODEDB_NAMESPACE_DESCRIPTION: str = "Project-local semantic index."
-pub const CODEDB_NAMESPACE_GUIDE: str = "Use codedb.context for one focused question without a known entry point, codedb.explain for a known symbol, and codedb.callpath between two known points. Verify matches in source. Read known files directly and use granted file tools when the index cannot answer."
+pub const CODEDB_LOCAL_INDEX_RULE: str = "Uses the selected Project's local index (or an external read-only directory when root is set). If indexed is false or empty, verify with bash (rg/find) and read."
+pub const CODEDB_NAMESPACE_DESCRIPTION: str = "Project-local or external read-only semantic index."
+pub const CODEDB_NAMESPACE_GUIDE: str = "Use codedb.context for one focused question without a known entry point, codedb.explain for a known symbol, and codedb.callpath between two known points. For external reference directories (Git repos, worktrees, or plain non-Git folders such as '/tmp/eta'), pass root: '/tmp/eta' (do not combine with project). Verify matches in source. Read known files directly and use granted bash (rg/find) and read tools when the index cannot answer."
 
 priv const CD_CONTEXT_SUMMARY: str = "Find relevant definitions, snippets and neighboring symbols for a task. Local only."
 priv const CD_EXPLAIN_SUMMARY: str = "Explain a symbol's definition and call sites by exact name."
@@ -98,7 +98,7 @@ pub struct CodeDbProof {
 
 /// The closed handoff to the external CodeDB backend. The parent binds this service to the
 /// pinned scanner process; tests bind a fake backend. `args_json` is already validated, contains
-/// no Project selector, and has CodeDB's local-only semantic policy forced.
+/// no Project or root selector, and has CodeDB's local-only semantic policy forced.
 pub struct CodeDbQuery {
     pub project_id: str,
     pub worktree_root: str,
@@ -108,6 +108,7 @@ pub struct CodeDbQuery {
     pub stamp: str,
     pub operation: str,
     pub args_json: str,
+    pub external_root: bool = false,
 }
 
 pub service CodeDbBackend {
@@ -115,7 +116,7 @@ pub service CodeDbBackend {
 }
 
 pub fn unindexed_response() -> str {
-    "{\"indexed\":false,\"hint\":\"Not indexed yet; use grep, find, and read.\"}"
+    "{\"indexed\":false,\"hint\":\"Not indexed yet; use bash (rg/find) and read.\"}"
 }
 
 /// The safe fallback when no local index is available. It never invokes a backend, reads a
@@ -231,7 +232,7 @@ pub fn wire_name(name: str) -> Option<str> {
 
 priv fn cd_field_schema(key: str) -> str {
     match key {
-        "path" | "from_path" | "to_path" => "{\"type\":\"string\",\"minLength\":1,\"maxLength\":2048}",
+        "root" | "path" | "from_path" | "to_path" => "{\"type\":\"string\",\"minLength\":1,\"maxLength\":2048}",
         "semantic" => "{\"type\":\"string\",\"enum\":[\"local\"]}",
         "task" => "{\"type\":\"string\",\"minLength\":3,\"maxLength\":1024}",
         "query" => "{\"type\":\"string\",\"minLength\":1,\"maxLength\":512}",
@@ -247,7 +248,7 @@ priv fn cd_field_schema(key: str) -> str {
 }
 
 priv fn cd_schema(required: [str], optional: [str]) -> str {
-    let props = "{\"project\":{\"type\":\"string\"}"
+    let props = "{\"project\":{\"type\":\"string\"},\"root\":${cd_field_schema("root")}"
     for key in required {
         props.push(",\"${key}\":${cd_field_schema(key.clone())}")
     }
@@ -298,6 +299,7 @@ priv fn cd_doc(
 
 priv struct CdParsed {
     pub project: Option<str>,
+    pub root: Option<str>,
     pub wire_name: str,
     pub args_json: str,
     pub paths: Vec<str>,
@@ -386,6 +388,7 @@ priv fn cd_parse(
     let seen: Vec<str> = []
     let paths: Vec<str> = []
     let project: Option<str> = .None
+    let root: Option<str> = .None
     let line_start: Option<u64> = .None
     let line_end: Option<u64> = .None
     let args_text = "{"
@@ -405,6 +408,14 @@ priv fn cd_parse(
             let value = cd_value_str(field.value)?
             if value.is_empty() || value.len() > 1024u64 || value.contains("\0") { fail .InvalidRequest }
             project = .Some(value)
+            seen.push(key)
+            continue
+        }
+        if key == "root" {
+            if !allow_project { fail .InvalidRequest }
+            let value = cd_value_str(field.value)?
+            if value.is_empty() || value.len() > CODEDB_MAX_PATH_BYTES || value.contains("\0") { fail .InvalidRequest }
+            root = .Some(value)
             seen.push(key)
             continue
         }
@@ -486,10 +497,12 @@ priv fn cd_parse(
             .None => (),
         }
     }
-    if require_project && project is .None { fail .InvalidRequest }
+    if project.is_some() && root.is_some() { fail .InvalidRequest }
+    if require_project && project is .None && root is .None { fail .InvalidRequest }
     args_text.push("}")
     CdParsed {
         project: project,
+        root: root,
         wire_name: wire,
         args_json: args_text,
         paths: paths,
@@ -857,6 +870,7 @@ priv fn cd_invoke(
         stamp: proof.stamp.clone(),
         operation: parsed.wire_name.clone(),
         args_json: parsed.args_json.clone(),
+        external_root: false,
     }
     let result = CodeDbBackend.query(query)?
     verify_proof(proof)?
@@ -885,6 +899,99 @@ priv fn cd_tool_result(
         .None => fail .InvalidRequest,
     }
     cd_invoke(scope, project_id, parsed)?
+}
+
+/// True when `call` targets a model-facing `codedb.*` tool AND its JSON
+/// argument object carries any `"root"` key (including malformed, duplicate,
+/// or combined `{ project, root }` payloads so they deterministically route to
+/// `external_tool` and fail with `invalid_request`).
+pub fn has_codedb_external_root(call: ToolCall) -> bool {
+    if !model_tool_names().contains(call.name.clone()) { return false }
+    if call.args_json.len() > CODEDB_MAX_ARGS_BYTES { return false }
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(call.args_json))
+    let kind = cursor.kind() catch { std.json.Bad { .. } => return false }
+    if kind != .Object { return false }
+    let it: std.json.Cursor = cursor
+    loop {
+        let next = it.next_field() catch { std.json.Bad { .. } => return false }
+        let field = match next {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let key = std.text.from_utf8_slice(field.key_raw) catch { std.Malformed { .. } => return false }
+        if key == "root" { return true }
+    }
+}
+
+priv fn cd_map_ws_error(e: host_blood.toolkits.workspace.Error) -> CodeDbError {
+    match e {
+        .Forbidden => .Forbidden,
+        .NotFound => .NotFound,
+        .InvalidPath => .InvalidRequest,
+        .StaleAttempt => .StaleAttempt,
+        .UnknownProject => .UnknownProject,
+        _ => .Unavailable,
+    }
+}
+
+priv fn cd_external_result(
+    external: host_blood.toolkits.workspace.ExternalScanScope,
+    home_dir: str,
+    call: ToolCall,
+) -> str needs { CodeDbBackend, std.sys.Fs } fails { CodeDbError } {
+    if !model_tool_names().contains(call.name.clone()) { fail .InvalidRequest }
+    let parsed = cd_parse(call.name.clone(), call.args_json.clone(), true, true)?
+    if parsed.project.is_some() { fail .InvalidRequest }
+    let .Some(raw_root) = parsed.root.clone() else { fail .InvalidRequest }
+    let canonical = host_blood.toolkits.workspace.external_bash_root(external, raw_root, home_dir) catch {
+        err => fail cd_map_ws_error(err),
+    }
+    let before_stat = cd_required_stat(canonical.clone())?
+    let directory = parsed.wire_name == "codedb_list_dir"
+    for path in parsed.paths.view_of() {
+        cd_check_path(canonical.clone(), path, directory)?
+    }
+    let stamp = cd_digest("external|${canonical}|${cd_stat_key(before_stat)}")
+    let project_id = "ext-${stamp[0u64..16u64]}"
+    let query = CodeDbQuery {
+        project_id: project_id,
+        worktree_root: canonical.clone(),
+        common_dir: "",
+        head: "",
+        pinned_commit: .None,
+        stamp: stamp,
+        operation: parsed.wire_name.clone(),
+        args_json: parsed.args_json.clone(),
+        external_root: true,
+    }
+    let result = CodeDbBackend.query(query)?
+    let after_resolved = std.path.resolve(canonical.clone()) catch { _ => fail .Stale }
+    if after_resolved != canonical { fail .Stale }
+    let after_stat = cd_required_stat(canonical) catch { _ => fail .Stale }
+    if cd_stat_key(after_stat) != cd_stat_key(before_stat) { fail .Stale }
+    result
+}
+
+/// Dispatch one external read-only `codedb.*({ root: "/tmp/eta", ... })` call.
+/// Parses `args_json` once, rejects internal wire names and `{ project, root }`,
+/// validates `root` through `external_bash_root`, reuses `CodeDbBackend`, and
+/// re-checks canonical identity after the query.
+pub fn external_tool(
+    _scope: host_blood.contracts.RunScope,
+    external: host_blood.toolkits.workspace.ExternalScanScope,
+    home_dir: str,
+    call: ToolCall,
+) -> ToolReply needs { CodeDbBackend, std.sys.Fs } {
+    if !model_tool_names().contains(call.name.clone()) {
+        return ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
+    }
+    match try cd_external_result(external, home_dir, call) {
+        .Ok(text) => ToolReply { ok: true, result_json: text },
+        .Err(error) => ToolReply {
+            ok: false,
+            result_json: "{\"code\":${std.json.encode(error_code(error))}}",
+        },
+    }
 }
 
 /// Dispatch one Code Mode `codedb.*` tool call. The Project selector is read from the call
