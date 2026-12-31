@@ -173,6 +173,56 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
         inline_eligible: false,
         omit_project_for_single_project: true,
     })
+    out.push(ToolDeclaration {
+        name: "workspace.edit_text", r#namespace: .Some("workspace"),
+        summary: "Apply exact disjoint old_text -> new_text replacements to a UTF-8 file.",
+        guidelines: ["Each old_text must match exactly once and spans must not overlap. Do not pass old_string/new_string or find/replace."],
+        examples: ["return await workspace.edit_text({ project: 'p1', path: 'src/app.blood', edits: [{ old_text: 'helper_old', new_text: 'helper_new' }] });"],
+        input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},"required":["project","path","edits"],"additionalProperties":false}"#,
+        output_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"edits_applied":{"type":"integer"},"bytes_written":{"type":"integer"}},"required":["path","edits_applied","bytes_written"],"additionalProperties":false}"#,
+        inline_eligible: true,
+        omit_project_for_single_project: false,
+    })
+    out.push(ToolDeclaration {
+        name: "workspace.apply_patch", r#namespace: .Some("workspace"),
+        summary: "Apply a bounded Codex-format multi-file patch inside the granted project.",
+        guidelines: ["Use *** Begin Patch / *** End Patch syntax. Prefer workspace.edit_text for single-file exact replacements."],
+        examples: ["return await workspace.apply_patch({ project: 'p1', patch: '*** Begin Patch\\n*** End Patch' });"],
+        input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"patch":{"type":"string"}},"required":["project","patch"],"additionalProperties":false}"#,
+        output_schema: r#"{"type":"object","properties":{"added":{"type":"array","items":{"type":"string"}},"updated":{"type":"array","items":{"type":"string"}},"deleted":{"type":"array","items":{"type":"string"}}},"required":["added","updated","deleted"],"additionalProperties":false}"#,
+        inline_eligible: false,
+        omit_project_for_single_project: false,
+    })
+    out.push(ToolDeclaration {
+        name: "workspace.undo", r#namespace: .Some("workspace"),
+        summary: "List, diff, undo, or redo recorded workspace checkpoints for the active slice.",
+        guidelines: ["Inspect with action: 'list' or 'diff' before calling 'undo' or 'redo'."],
+        examples: ["return await workspace.undo({ action: 'list' });"],
+        input_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","diff","undo","redo"]},"target":{"type":"string"},"cascade":{"type":"boolean"},"limit":{"type":"integer"},"max_diff_bytes":{"type":"integer"}},"required":["action"],"additionalProperties":false}"#,
+        output_schema: "{}",
+        inline_eligible: false,
+        omit_project_for_single_project: true,
+    })
+    out.push(ToolDeclaration {
+        name: "read_skill", r#namespace: .None,
+        summary: "Read one installed repository or user skill by exact name.",
+        guidelines: ["Use the exact skill name (e.g. 'specify', 'codedb')."],
+        examples: ["return text(await read_skill({ name: 'specify' }));"],
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        output_schema: "{}",
+        inline_eligible: false,
+        omit_project_for_single_project: true,
+    })
+    out.push(ToolDeclaration {
+        name: "manage_script", r#namespace: .None,
+        summary: "Manage configured scripts in the authorized project.",
+        guidelines: ["Use an existing script_id for run, restart, or stop."],
+        examples: ["return await manage_script({ action: 'status' });"],
+        input_schema: r#"{"type":"object","properties":{"action":{"type":"string"},"script_id":{"type":"string"}},"required":["action"],"additionalProperties":false}"#,
+        output_schema: "{}",
+        inline_eligible: false,
+        omit_project_for_single_project: true,
+    })
     out
 }
 

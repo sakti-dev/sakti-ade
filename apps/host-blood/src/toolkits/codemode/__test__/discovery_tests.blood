@@ -327,4 +327,18 @@ test "discovery: format dts validates arguments, renders rich TS schemas, and by
     let cd_dts = discovery_dts(cd_cat, cd_docs.view_of(), cd_ns.view_of(), "codedb", false)?
     assert cd_dts.contains("// Guide: Use codedb.context for one focused question")
     assert cd_dts.contains("codedb.context(") && cd_dts.contains("codedb.outline(")
+
+    // Verify previously undeclared tools now render typed .d.ts signatures.
+    let audit_tools: Vec<str> = [
+        "workspace.edit_text", "workspace.apply_patch", "workspace.undo",
+        "read_skill", "manage_script", "project.list", "project.open",
+        "assessment.submit_merge_candidate", "assessment.submit_worker_recovery_advice",
+    ]
+    let audit_cat = catalog_of(audit_tools)?
+    let audit_dts = render_dts(discover(audit_cat, cd_docs.view_of())?.view_of(), false, false, false)
+    assert audit_dts.contains("edits: { old_text: string; new_text: string }[]")
+    assert audit_dts.contains("workspace.apply_patch(input: { project: string; patch: string })")
+    assert audit_dts.contains("workspace.undo(input: { action: \"list\" | \"diff\" | \"undo\" | \"redo\"")
+    assert audit_dts.contains("candidate_commit: string")
+    assert audit_dts.contains("action: \"retry\" | \"ask_user\"")
 }

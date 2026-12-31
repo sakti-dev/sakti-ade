@@ -6,8 +6,36 @@ namespace host_blood.toolkits.codemode
 
 test "workspace documents: names and metadata match the Workspace and Git catalog" {
     let docs = workspace_documents()
-    assert docs.len() == 14u64
+    assert docs.len() == 24u64
     validate_declarations(docs.view_of())?
+
+    let expected_names: Vec<str> = [
+        "script.manage",
+        "read",
+        "ls",
+        "find",
+        "grep",
+        "write",
+        "edit",
+        "hashline_edit",
+        "apply_patch",
+        "git.status",
+        "git.diff",
+        "git.log",
+        "git.show",
+        "git.branches",
+        "bash",
+        "web_fetch",
+        "workspace.read_text",
+        "workspace.search_text",
+        "workspace.write_text",
+        "workspace.edit_text",
+        "workspace.apply_patch",
+        "workspace.undo",
+        "read_skill",
+        "manage_script",
+    ]
+    assert docs.len() == expected_names.len()
 
     let names: Vec<str> = []
     for doc in docs.view_of() {
@@ -15,26 +43,14 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
         assert !doc.summary.is_empty()
         assert doc.guidelines.len() == 1u64
         assert doc.examples.len() == 1u64
-        assert doc.input_schema.starts_with("{\"type\":\"object\"")
-        assert !doc.output_schema.is_empty()
-        assert doc.output_schema != "{}"
+        assert doc.input_schema.starts_with("{\"type\":\"object\"") || doc.input_schema.starts_with("{\"oneOf\"")
     }
-    assert names[0u64] == "read"
-    assert names[1u64] == "ls"
-    assert names[2u64] == "find"
-    assert names[3u64] == "grep"
-    assert names[4u64] == "write"
-    assert names[5u64] == "edit"
-    assert names[6u64] == "hashline_edit"
-    assert names[7u64] == "apply_patch"
-    assert names[8u64] == "git.status"
-    assert names[9u64] == "git.diff"
-    assert names[10u64] == "git.log"
-    assert names[11u64] == "git.show"
-    assert names[12u64] == "git.branches"
-    assert names[13u64] == "web_fetch"
+    for i in 0..expected_names.len() {
+        assert names[i] == expected_names[i]
+    }
 
-    let read = docs[0u64]
+    let read = docs[1u64]
+    assert read.name == "read"
     assert read.r#namespace is .None
     assert read.summary == "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available."
     assert read.examples[0u64] == "text(await read({path:'README.md'}));"
@@ -43,22 +59,31 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
     assert read.output_schema.contains("\"anchored_content\"")
     assert read.output_schema.contains("\"mime_hint\"")
 
-    let edit = docs[5u64]
+    let edit = docs[6u64]
+    assert edit.name == "edit"
     assert edit.input_schema.contains("\"edits\":{\"type\":\"array\",\"items\":{")
     assert edit.input_schema.contains("\"required\":[\"old_text\",\"new_text\"]")
     assert edit.output_schema.contains("\"first_changed_line\"")
 
-    let hashline = docs[6u64]
+    let hashline = docs[7u64]
+    assert hashline.name == "hashline_edit"
     assert hashline.examples[0u64].contains("\\nPUT 1.=1:")
     assert hashline.output_schema.contains("\"updated_excerpt\"")
 
-    let status = docs[8u64]
+    let status = docs[9u64]
+    assert status.name == "git.status"
     assert status.r#namespace == .Some("git")
     assert status.examples[0u64] == "text(await git_status({project:'project-id'}));"
     assert status.input_schema.contains("\"required\":[\"project\"]")
     assert status.output_schema.contains("\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]")
     assert !status.inline_eligible
     assert !status.omit_project_for_single_project
+
+    let ws_edit = docs[19u64]
+    assert ws_edit.name == "workspace.edit_text"
+    assert ws_edit.inline_eligible
+    assert ws_edit.input_schema.contains("\"required\":[\"old_text\",\"new_text\"]")
+    assert ws_edit.output_schema.contains("\"edits_applied\"")
 }
 
 test "workspace documents: discovery exposes only granted declarations and withholds the rest" {

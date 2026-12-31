@@ -234,6 +234,7 @@ pub fn all_namespace_declarations() -> Vec<NamespaceDeclaration> {
         NamespaceDeclaration { name: "mission", summary: "List, inspect, or propose Missions." },
         NamespaceDeclaration { name: "project", summary: "List, inspect, register, initialize, or clone Projects." },
         NamespaceDeclaration { name: "script", summary: "Manage configured scripts in the authorized project." },
+        NamespaceDeclaration { name: "assessment", summary: "Submit bounded merge or worker-recovery assessment decisions." },
     ]
 }
 
@@ -270,6 +271,26 @@ pub fn declared_documents(role: SubagentDocumentRole) -> Vec<ToolDeclaration> {
     for tool in workspace_documents().view_of() { declared.push(tool.clone()) }
     for tool in leader_documents_for(role).view_of() { declared.push(tool.clone()) }
     for tool in verify_documents().view_of() { declared.push(tool.clone()) }
+    declared.push(ToolDeclaration {
+        name: "project.list", r#namespace: .Some("project"),
+        summary: "List Projects visible to the active Captain turn.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    })
+    declared.push(ToolDeclaration {
+        name: "project.open", r#namespace: .Some("project"),
+        summary: "Open one visible Project by exact ID or name.",
+        input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"#,
+    })
+    declared.push(ToolDeclaration {
+        name: "assessment.submit_merge_candidate", r#namespace: .Some("assessment"),
+        summary: "Submit the selected merge candidate commit OID.",
+        input_schema: r#"{"type":"object","properties":{"candidate_commit":{"type":"string"}},"required":["candidate_commit"],"additionalProperties":false}"#,
+    })
+    declared.push(ToolDeclaration {
+        name: "assessment.submit_worker_recovery_advice", r#namespace: .Some("assessment"),
+        summary: "Submit bounded worker recovery advice (retry or ask_user).",
+        input_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["retry","ask_user"]},"reason":{"type":"string"},"suggested_direction":{"type":"string"}},"required":["action","reason"],"additionalProperties":false}"#,
+    })
     if role is .Captain {
         for tool in captain_extra_documents().view_of() { declared.push(tool.clone()) }
     }
