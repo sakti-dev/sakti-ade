@@ -221,3 +221,38 @@ test "resolve_tool_mock prefers match_args_contains over wildcard" {
     assert !host_blood.run_cli.resolve_tool_mock(mocks.clone(), "workspace.edit_text", "{\"new\":\"other\"}").ok
     assert !host_blood.run_cli.resolve_tool_mock(mocks, "bash", "{}").ok
 }
+
+test "real_codedb_tool_reply runs real pinned codedb against external non-Git dir and refuses protected roots" {
+    provide { std.sys.Host, std.os.Libc } {
+        if std.sys.Env.var("SAKTI_CODEDB_BIN") is .None { return }
+        let dir = std.r#test.TempDir.with_prefix("sakti-cli-codedb-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = std.path.resolve(dir.path())?
+        let state = std.path.join(root.clone(), "state")
+        let ext = std.path.join(root.clone(), "ref-eta")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700u32)?
+        std.sys.Fs.make_dir_all(std.path.join(ext.clone(), "src"))?
+        std.sys.write_text(std.path.join(ext.clone(), "src/calc.rs"), "pub fn eta_magic_multiplier() -> u64 { 42 }\n")?
+        let scope = host_blood.contracts.RunScope { mission_id: "m1", attempt_id: "a1" }
+
+        let ok_reply = host_blood.run_cli.real_codedb_tool_reply(
+            state.clone(), .None, scope.clone(),
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64, name: "codedb.symbol",
+                args_json: "{\"root\":${std.json.encode(ext)},\"name\":\"eta_magic_multiplier\"}",
+            },
+        )
+        let .Some(hit) = ok_reply else { assert false; return }
+        assert hit.ok && hit.result_json.contains("eta_magic_multiplier")
+
+        let blocked = host_blood.run_cli.real_codedb_tool_reply(
+            state.clone(), .None, scope,
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64, name: "codedb.symbol",
+                args_json: "{\"root\":${std.json.encode(state)},\"name\":\"eta_magic_multiplier\"}",
+            },
+        )
+        let .Some(denied) = blocked else { assert false; return }
+        assert !denied.ok && denied.result_json.contains("forbidden")
+    }
+}

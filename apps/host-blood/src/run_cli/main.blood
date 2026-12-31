@@ -387,11 +387,92 @@ pub fn sandbox_tool_reply(
     }
 }
 
+priv fn has_mock_for_tool(mocks: [RunToolMock], name: str) -> bool {
+    for m in mocks {
+        if m.tool_name == name { return true }
+    }
+    false
+}
+
+priv fn codedb_state_root_for_eval() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") is .Some(v) && !v.trim().is_empty() {
+        let dir = v.trim()
+        if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+            std.sys.Fs.make_dir_all(dir.clone()) catch { _ => return .None }
+        }
+        return .Some(std.path.resolve(dir) ?? return .None)
+    }
+    .None
+}
+
+/// Dispatch one real `codedb.*` call for `sakti-run` (external `root` or
+/// `sandbox_dir`) through `CodeDbBackend.Pinned(state_root)`.
+pub fn real_codedb_tool_reply(
+    state_root: str,
+    sandbox_dir: Option<str>,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    if !host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
+        return .None
+    }
+    if host_blood.toolkits.codemode.scanner_from_env().is_none() {
+        return .None
+    }
+    let home = std.sys.Env.var("HOME") ?? return .Some(host_blood.toolkits.codemode.ToolReply {
+        ok: false, result_json: "{\"code\":\"forbidden\"}",
+    })
+    let resolved_state = std.path.resolve(state_root) catch {
+        _ => return .Some(host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":\"unavailable\"}",
+        }),
+    }
+    let external = host_blood.toolkits.workspace.external_workspace_scope(home.clone(), resolved_state.clone(), []) ?? {
+        return .Some(host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":\"forbidden\"}",
+        })
+    }
+    if host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+        return .Some(provide { host_blood.toolkits.codemode.CodeDbBackend.Pinned(resolved_state) } {
+            host_blood.toolkits.codemode.external_tool(scope, external, home, call)
+        })
+    }
+    let .Some(sdir) = sandbox_dir else { return .None }
+    let canonical_sdir = std.path.resolve(sdir) catch {
+        _ => return .Some(host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":\"not_found\"}",
+        }),
+    }
+    // Inject `root: canonical_sdir` only when caller omitted both `project` and `root`.
+    let args_text = call.args_json.trim()
+    let injected = if args_text.starts_with("{") && !args_text.contains("\"project\"") {
+        let rest = args_text[1u64..args_text.len()].trim()
+        if rest == "}" {
+            "{\"root\":${std.json.encode(canonical_sdir)}}"
+        } else {
+            "{\"root\":${std.json.encode(canonical_sdir)},${rest}"
+        }
+    } else {
+        call.args_json.clone()
+    }
+    let wrapped = host_blood.toolkits.codemode.ToolCall {
+        call_id: call.call_id,
+        name: call.name.clone(),
+        args_json: injected,
+    }
+    .Some(provide { host_blood.toolkits.codemode.CodeDbBackend.Pinned(resolved_state) } {
+        host_blood.toolkits.codemode.external_tool(scope, external, home, wrapped)
+    })
+}
+
 priv layer StaticMockDispatcher(
     mocks: Vec<RunToolMock>,
     root_dir: str,
     live_reads: bool,
     sandbox_dir: Option<str>,
+    codedb_state_dir: Option<str>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
@@ -400,7 +481,14 @@ priv layer StaticMockDispatcher(
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let (repaired_call, repair_note) = host_blood.agents.repair_tool_call(call)
-        let reply = if sandbox_dir.clone() is .Some(sdir) {
+        let is_codedb = host_blood.toolkits.codemode.model_tool_names().contains(repaired_call.name.clone())
+        let mock_present = has_mock_for_tool(mocks.view_of(), repaired_call.name.clone())
+        let reply = if is_codedb && !mock_present && codedb_state_dir.clone() is .Some(cd_state) {
+            match real_codedb_tool_reply(cd_state, sandbox_dir.clone(), scope.clone(), repaired_call.clone()) {
+                .Some(r) => r,
+                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+            }
+        } else if sandbox_dir.clone() is .Some(sdir) {
             match sandbox_tool_reply(sdir, scope.clone(), repaired_call.clone()) {
                 .Some(r) => r,
                 .None => if live_reads {
@@ -1076,7 +1164,7 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
             workspace_root: env_root,
             is_git_repo: is_git,
             platform: "linux",
-            external_ro_enabled: req.sandbox_dir.is_none(),
+            external_ro_enabled: req.sandbox_dir.is_none() || host_blood.toolkits.codemode.scanner_from_env().is_some(),
             isolated_cwd_note: req.isolate_cwd,
         })
         let model_hint = req.model.clone().unwrap_or(req.provider.clone())
@@ -1170,9 +1258,35 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
             },
             _ => .None,
         }
+        let codedb_temp_state: Option<str> = .None
+        let codedb_state_dir: Option<str> = match codedb_state_root_for_eval() {
+            .Some(existing) => .Some(existing),
+            .None => if host_blood.toolkits.codemode.scanner_from_env().is_some() {
+                let nonce = (try std.Uuid.v4()).ok()
+                match nonce {
+                    .Some(u) => {
+                        let d = "/tmp/sakti-eval-codedb-${std.text.show(u)}"
+                        if (try std.sys.Fs.create_dir_mode(d.clone(), 0o700u32)).is_ok() {
+                            codedb_temp_state = .Some(d.clone())
+                            .Some(d)
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            },
+        }
+        defer {
+            if codedb_temp_state.clone() is .Some(d) {
+                std.sys.Fs.remove_tree(d) ?? ()
+            }
+        }
         provide {
             host_blood.agents.runtime.NoopAgentObserver,
-            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads, sandbox_abs),
+            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads, sandbox_abs, codedb_state_dir),
             NeverCancelled,
             TraceCodeModeObserver(cm_sink, cm_start_ns),
             host_blood.toolkits.codemode.ProcessRuntime.ObservedForRole(
