@@ -491,13 +491,11 @@ priv fn ce_unified_diff(before: str, after: str) -> str {
 // Workspace adapter
 // ---------------------------------------------------------------------------------------------
 
-/// Apply one strict canonical edit request through [[Files]] and update the
-/// session snapshot store with the LF-normalized result.
+/// Apply one strict canonical edit request through [[Files]].
 pub fn apply_canonical_edit(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     request: CanonicalEditArgs,
-    mut snapshots: HashlineSnapshotStore,
 ) -> CanonicalEditReply needs { Access, ProjectNames, Files, std.sys.Fs } fails { Error } {
     if request.edits.is_empty() {
         fail .InvalidPath
@@ -564,12 +562,6 @@ pub fn apply_canonical_edit(
         disk,
     )?
     let edits_applied = normalized.len()
-    let _ = HashlineSnapshotStore.record(
-        mut snapshots,
-        target.path.clone(),
-        after.clone(),
-        [],
-    )
     CanonicalEditReply {
         path: request.path.clone(),
         diff: diff,
@@ -591,9 +583,8 @@ pub fn canonical_edit(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     request: CanonicalEditArgs,
-    mut snapshots: HashlineSnapshotStore,
 ) -> CanonicalEditReply needs { Access, ProjectNames, Files, std.sys.Fs } fails { Error } {
-    apply_canonical_edit(scope, project_id, request, mut snapshots)?
+    apply_canonical_edit(scope, project_id, request)?
 }
 
 /// Tool adapter for the `edit` tool. Takes the bound Project and scope chosen
@@ -604,10 +595,9 @@ pub fn workspace_canonical_edit(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
     provide { ProjectNames.Omitted } {
-        workspace_canonical_edit_with_project_names(scope, project_id, args_json, mut snapshots)
+        workspace_canonical_edit_with_project_names(scope, project_id, args_json)
     }
 }
 
@@ -616,13 +606,12 @@ pub fn workspace_canonical_edit_with_project_names(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, ProjectNames, Files, std.sys.Fs } {
     let request = match canonical_edit_args(args_json) {
         .Some(value) => value,
         .None => return ce_tool_error("invalid_request", "Provide a path and exact edits."),
     }
-    let result = apply_canonical_edit(scope, project_id, request, mut snapshots) catch {
+    let result = apply_canonical_edit(scope, project_id, request) catch {
         error => return ce_tool_error(Error.code(error), Error.message(error)),
     }
     host_blood.toolkits.codemode.ToolReply {

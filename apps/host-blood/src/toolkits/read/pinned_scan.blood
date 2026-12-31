@@ -83,8 +83,6 @@ pub fn pinned_scan_read(
         end_line: .Some(end_line),
         total_lines: .Some(total),
         truncated: .Some(cut),
-        tag: .None,
-        anchored_content: .None,
     }
 }
 

@@ -22,21 +22,17 @@ pub fn canonical_write_args(input: str) -> Option<CanonicalWriteArgs> {
     .Some(args)
 }
 
-/// Create or replace one worktree file through the Host-bound Project and
-/// record the normalized written text as the session's current hashline
-/// snapshot. The reply keeps the Rust wire fields.
+/// Create or replace one worktree file through the Host-bound Project.
+/// The reply keeps the Rust wire fields.
 pub fn canonical_write(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args: CanonicalWriteArgs,
-    mut snapshots: HashlineSnapshotStore,
 ) -> CanonicalWriteReply needs { Access, ProjectNames, std.sys.Fs } fails { Error } {
     validate_workspace_project(project_id.clone(), args.project.clone())?
     let outcome: CanonicalWriteOutcome = write_canonical(
         scope, project_id, args.path, args.content,
     )?
-    let normalized: str = hashline_normalize_text(args.content)
-    let _ = HashlineSnapshotStore.record(mut snapshots, outcome.path, normalized, [])
     CanonicalWriteReply {
         path: args.path.clone(),
         bytes_written: args.content.len(),
@@ -52,10 +48,9 @@ pub fn workspace_canonical_write(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, std.sys.Fs } {
     provide { ProjectNames.Omitted } {
-        workspace_canonical_write_with_project_names(scope, project_id, args_json, mut snapshots)
+        workspace_canonical_write_with_project_names(scope, project_id, args_json)
     }
 }
 
@@ -64,7 +59,6 @@ pub fn workspace_canonical_write_with_project_names(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, ProjectNames, std.sys.Fs } {
     let .Some(args) = canonical_write_args(args_json) else {
         return canonical_write_refused(
@@ -73,7 +67,7 @@ pub fn workspace_canonical_write_with_project_names(
         )
     }
     let result: CanonicalWriteReply = canonical_write(
-        scope, project_id, args, mut snapshots,
+        scope, project_id, args,
     ) catch {
         error => return canonical_write_refused(Error.code(error), Error.message(error)),
     }

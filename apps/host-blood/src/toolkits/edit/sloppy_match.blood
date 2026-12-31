@@ -1,0 +1,1375 @@
+namespace host_blood.toolkits.workspace
+
+// Exact port of oh-my-pi v19.9.1 `crates/edit/src/modes/sloppy/apply.rs`:
+// pattern normalization, parsing, fuzzy/raw/normalized matching, candidate
+// collection, block closing checks, and closest-match diagnostics.
+
+@derive(Copy, Eq)
+pub struct SloppySpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq)
+pub enum SloppyMatchMode {
+    Raw,
+    Normalized,
+    Fuzzy,
+}
+
+pub struct SloppyHaystack {
+    pub content: str,
+    pub has_norm: bool,
+    pub norm: SloppyNormalizedText,
+    pub quick: bool,
+    pub written: Vec<SloppySpan>,
+}
+
+pub fn sloppy_haystack_new(content: str, quick: bool, written: Vec<SloppySpan>) -> SloppyHaystack {
+    SloppyHaystack {
+        content: content.clone(),
+        has_norm: false,
+        norm: SloppyNormalizedText { text: "", starts: [], ends: [] },
+        quick: quick,
+        written: written.clone(),
+    }
+}
+
+pub fn sloppy_haystack_norm(mut h: SloppyHaystack) -> SloppyNormalizedText {
+    if !h.has_norm {
+        h.norm = sloppy_normalize_text(h.content.clone())
+        h.has_norm = true
+    }
+    SloppyNormalizedText {
+        text: h.norm.text.clone(),
+        starts: h.norm.starts.clone(),
+        ends: h.norm.ends.clone(),
+    }
+}
+
+pub fn sloppy_normalize_text(source: str) -> SloppyNormalizedText {
+    let text: str = ""
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let pos: u64 = 0u64
+    let n = source.len()
+    while pos < n {
+        if !source.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(source, pos)
+        let cp = d.c
+        let end = pos + d.len
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if sloppy_is_ascii_whitespace_byte(b) {
+                pos = end
+                continue
+            }
+            text.push(source[pos..end].clone())
+            starts.push(pos)
+            ends.push(end)
+            pos = end
+            continue
+        }
+        let norm_s = sloppy_normalize_unicode_scalar(cp)
+        text.push(norm_s.clone())
+        for _ in 0..norm_s.len() {
+            starts.push(pos)
+            ends.push(end)
+        }
+        pos = end
+    }
+    SloppyNormalizedText { text: text, starts: starts, ends: ends }
+}
+
+pub fn sloppy_indent_width(line: str) -> u64 {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+pub fn sloppy_indentation(text: str) -> str {
+    text[0..sloppy_indent_width(text)].clone()
+}
+
+pub fn sloppy_line_start(content: str, offset: u64) -> u64 {
+    let clamped: u64 = if offset < content.len() { offset } else { content.len() }
+    if clamped == 0u64 { return 0u64 }
+    let i = clamped
+    while i > 0u64 {
+        if content.byte(i - 1u64) == 10u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+pub fn sloppy_block_gap(pattern: str, line_start: u64, line_end: u64) -> Option<SloppyBlockGap> {
+    let before_lines = sloppy_rust_lines(pattern[0..line_start].clone())
+    let opener: Option<str> = .None
+    let bi = before_lines.len()
+    while bi > 0u64 {
+        let l = before_lines[bi - 1u64].clone()
+        if !sloppy_js_trim(l.clone()).is_empty() {
+            opener = .Some(l)
+            break
+        }
+        bi -= 1u64
+    }
+    let op_line = match opener {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let after_lines = sloppy_rust_lines(pattern[line_end..pattern.len()].clone())
+    let closer: Option<str> = .None
+    for i in 0..after_lines.len() {
+        let l = after_lines[i].clone()
+        if !sloppy_js_trim(l.clone()).is_empty() {
+            closer = .Some(l)
+            break
+        }
+    }
+    let cl_line = match closer {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    .Some(SloppyBlockGap {
+        opener_indent: sloppy_indent_width(op_line),
+        closer_indent: sloppy_indent_width(cl_line),
+    })
+}
+
+pub fn sloppy_visible_identifier(text: str) -> bool {
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        if !text.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(text, pos)
+        if sloppy_is_word_scalar(d.c) { return true }
+        pos += d.len
+    }
+    false
+}
+
+pub fn sloppy_literal_pattern(pattern: str) -> SloppyParsedPattern {
+    let norm = sloppy_normalize_text(pattern.clone()).text
+    SloppyParsedPattern {
+        tokens: [.Literal { text: pattern.clone(), normalized: norm }],
+        edge_gaps: sloppy_edge_gaps_default(),
+        literal_fallback: .None,
+    }
+}
+
+priv fn sloppy_flush_literal(mut tokens: Vec<SloppyPatternToken>, mut literal: str) {
+    if literal.is_empty() { return }
+    let normalized = sloppy_normalize_text(literal.clone()).text
+    if normalized.is_empty() {
+        literal = ""
+    } else {
+        tokens.push(.Literal { text: literal.clone(), normalized: normalized })
+        literal = ""
+    }
+}
+
+priv fn sloppy_token_is_gap(t: SloppyPatternToken) -> bool {
+    match t {
+        .Gap { capture_index: _, line_bounded: _, block: _ } => true,
+        _ => false,
+    }
+}
+
+pub fn sloppy_parse_pattern(pattern: str, operation_number: u64) -> Result<SloppyParsedPattern, SloppyError> {
+    if !pattern.contains(SLOPPY_GAP) {
+        return .Ok(sloppy_literal_pattern(pattern))
+    }
+    let gap_len = SLOPPY_GAP.len()
+    let tokens: Vec<SloppyPatternToken> = []
+    let literal: str = ""
+    let capture_count: u64 = 0u64
+    let index: u64 = 0u64
+    let n = pattern.len()
+    while index < n {
+        if std.text.matches_at(pattern, index, SLOPPY_GAP) {
+            sloppy_flush_literal(mut tokens, mut literal)
+            if !tokens.is_empty() && sloppy_token_is_gap(tokens[tokens.len() - 1u64].clone()) {
+                return .Err(sloppy_err_matched(
+                    "Operation ${operation_number} has adjacent ${SLOPPY_GAP}: as an omission it takes one ellipsis, and as literal text (such as a `${SLOPPY_GAP}${SLOPPY_GAP}`) it is not in the file as typed."
+                ))
+            }
+            let ls = sloppy_line_start(pattern.clone(), index)
+            let le: u64 = match try pattern.find_from("\n", index + gap_len) {
+                .Ok(at) => at,
+                .Err(_) => n,
+            }
+            let before = pattern[ls..index].clone()
+            let after = pattern[index + gap_len..le].clone()
+            let before_empty = sloppy_js_trim(before).is_empty()
+            let after_empty = sloppy_js_trim(after).is_empty()
+            let line_bounded = !before_empty && !after_empty
+            let block: Option<SloppyBlockGap> = if before_empty && after_empty {
+                sloppy_block_gap(pattern.clone(), ls, le)
+            } else {
+                .None
+            }
+            tokens.push(.Gap {
+                capture_index: capture_count,
+                line_bounded: line_bounded,
+                block: block,
+            })
+            capture_count += 1u64
+            index += gap_len
+            continue
+        }
+        if !pattern.is_char_boundary(index) { break }
+        let d = std.text.decode_char(pattern, index)
+        literal.push(pattern[index..index + d.len].clone())
+        index += d.len
+    }
+    sloppy_flush_literal(mut tokens, mut literal)
+
+    let stripped_leading: u64 = 0u64
+    let start_idx: u64 = 0u64
+    while start_idx < tokens.len() && sloppy_token_is_gap(tokens[start_idx].clone()) {
+        start_idx += 1u64
+        stripped_leading += 1u64
+    }
+    let end_idx = tokens.len()
+    let stripped_trailing: u64 = 0u64
+    while end_idx > start_idx && sloppy_token_is_gap(tokens[end_idx - 1u64].clone()) {
+        end_idx -= 1u64
+        stripped_trailing += 1u64
+    }
+    let kept: Vec<SloppyPatternToken> = []
+    for i in start_idx..end_idx {
+        kept.push(tokens[i].clone())
+    }
+    let edge_gaps = SloppyEdgeGaps {
+        leading: stripped_leading > 0u64,
+        trailing: stripped_trailing > 0u64,
+    }
+    if edge_gaps.leading && !kept.is_empty() {
+        match kept[0].clone() {
+            .Literal { text, normalized } => {
+                if text.starts_with("\n") {
+                    let rest = text[1..text.len()].clone()
+                    let next: str = if rest.starts_with("\r") { rest[1..rest.len()].clone() } else { rest }
+                    kept[0] = .Literal { text: next, normalized: normalized }
+                }
+            },
+            _ => (),
+        }
+    }
+    if edge_gaps.trailing && !kept.is_empty() {
+        let last_i = kept.len() - 1u64
+        match kept[last_i].clone() {
+            .Literal { text, normalized } => {
+                if text.ends_with("\n") {
+                    let rest = text[0..text.len() - 1u64].clone()
+                    let next: str = if rest.ends_with("\r") { rest[0..rest.len() - 1u64].clone() } else { rest }
+                    kept[last_i] = .Literal { text: next, normalized: normalized }
+                }
+            },
+            _ => (),
+        }
+    }
+    for i in 0..kept.len() {
+        match kept[i].clone() {
+            .Gap { capture_index, line_bounded, block } => {
+                kept[i] = .Gap {
+                    capture_index: capture_index - stripped_leading,
+                    line_bounded: line_bounded,
+                    block: block,
+                }
+            },
+            _ => (),
+        }
+    }
+    let lit_count: u64 = 0u64
+    let has_ident = false
+    for i in 0..kept.len() {
+        match kept[i].clone() {
+            .Literal { text: _, normalized } => {
+                lit_count += 1u64
+                if sloppy_visible_identifier(normalized) { has_ident = true }
+            },
+            _ => (),
+        }
+    }
+    if lit_count == 0u64 {
+        return .Err(sloppy_err_matched("Operation ${operation_number} needs visible current text."))
+    }
+    if !has_ident {
+        return .Err(sloppy_err_matched(
+            "Operation ${operation_number} pattern is too generic; include a distinctive name or statement."
+        ))
+    }
+    .Ok(SloppyParsedPattern {
+        tokens: kept,
+        edge_gaps: edge_gaps,
+        literal_fallback: .Some(sloppy_normalize_text(pattern).text),
+    })
+}
+
+pub fn sloppy_exact_occurrences(content: str, pattern: str) -> Vec<SloppyOccurrence> {
+    let result: Vec<SloppyOccurrence> = []
+    if pattern.is_empty() || pattern.len() > content.len() {
+        return result
+    }
+    let limit = content.len() - pattern.len()
+    let from: u64 = 0u64
+    while from <= limit {
+        match try content.find_from(pattern.clone(), from) {
+            .Ok(start) => {
+                result.push(SloppyOccurrence {
+                    start: start,
+                    end: start + pattern.len(),
+                    distance: 0u64,
+                    punctuation_edits: 0u64,
+                })
+                if start < content.len() && content.is_char_boundary(start) {
+                    let d = std.text.decode_char(content, start)
+                    from = start + d.len
+                } else {
+                    from = start + 1u64
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    result
+}
+
+pub fn sloppy_word_signature(text: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        if !text.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(text, pos)
+        if sloppy_is_word_scalar(d.c) {
+            out.push(text[pos..pos + d.len].clone())
+        }
+        pos += d.len
+    }
+    out
+}
+
+pub fn sloppy_operator_signature(text: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        if !text.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(text, pos)
+        if !sloppy_is_word_scalar(d.c) {
+            out.push(text[pos..pos + d.len].clone())
+        }
+        pos += d.len
+    }
+    out
+}
+
+pub fn sloppy_differs_by_one_punctuation_insertion(left: str, right: str) -> bool {
+    let lc = sloppy_chars_vec(left)
+    let rc = sloppy_chars_vec(right)
+    let ll = lc.len()
+    let rl = rc.len()
+    let diff: u64 = if ll > rl { ll - rl } else { rl - ll }
+    if diff != 1u64 { return false }
+    let shorter = if ll < rl { lc.clone() } else { rc.clone() }
+    let longer = if ll < rl { rc } else { lc }
+    let si: u64 = 0u64
+    let inserted: Option<u32> = .None
+    for i in 0..longer.len() {
+        let ch = longer[i]
+        if si < shorter.len() && shorter[si] == ch {
+            si += 1u64
+            continue
+        }
+        if inserted.is_some() { return false }
+        inserted = .Some(ch)
+    }
+    match inserted {
+        .Some(c) => {
+            c != 123u32 && c != 125u32 && c != 40u32 && c != 41u32 && c != 91u32 && c != 93u32
+        },
+        .None => false,
+    }
+}
+
+pub fn sloppy_source_start(norm: SloppyNormalizedText, offset: u64, fallback: u64) -> u64 {
+    if offset < norm.starts.len() { norm.starts[offset] } else { fallback }
+}
+
+pub fn sloppy_source_end(norm: SloppyNormalizedText, offset: u64, fallback: u64) -> u64 {
+    if offset == 0u64 { return 0u64 }
+    let idx = offset - 1u64
+    if idx < norm.ends.len() { norm.ends[idx] } else { fallback }
+}
+
+priv fn sloppy_count_lf(s: str) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 10u8 { c += 1u64 }
+    }
+    c
+}
+
+priv fn sloppy_insertion_sort_u64(mut xs: Vec<u64>) {
+    // Deduplicated sorted list helper for small start sets.
+    let _ = xs
+}
+
+priv fn sloppy_sort_dedup_u64(mut xs: Vec<u64>) -> Vec<u64> {
+    if xs.is_empty() { return [] }
+    xs.sort()
+    let out: Vec<u64> = [xs[0]]
+    for i in 1..xs.len() {
+        if xs[i] != out[out.len() - 1u64] {
+            out.push(xs[i])
+        }
+    }
+    out
+}
+
+pub fn sloppy_fuzzy_occurrences(
+    norm: SloppyNormalizedText,
+    source: str,
+    pattern: str,
+    max_breaks: u64,
+    allow_punctuation: bool,
+) -> Vec<SloppyOccurrence> {
+    let content = norm.text.clone()
+    if content.is_empty() || content.len() > 50000u64 {
+        return []
+    }
+    if pattern.len() < 6u64 {
+        return sloppy_exact_occurrences(content, pattern)
+    }
+    let raw_limit = (pattern.len().to_f64() * 0.12).floor().to_u64()
+    let lim_lo: u64 = if raw_limit > 1u64 { raw_limit } else { 1u64 }
+    let limit: u64 = if lim_lo < 3u64 { lim_lo } else { 3u64 }
+    let pat_minus = if pattern.len() > limit { pattern.len() - limit } else { 0u64 }
+    let seed_lo: u64 = if pat_minus > 3u64 { pat_minus } else { 3u64 }
+    let seed_length: u64 = if seed_lo < 5u64 { seed_lo } else { 5u64 }
+    let offsets: Vec<u64> = [
+        0u64,
+        (pattern.len() - seed_length) / 2u64,
+        pattern.len() - seed_length,
+    ]
+    let structural = sloppy_operator_signature(pattern.clone())
+    let words = sloppy_word_signature(pattern.clone())
+    let seen_starts: Set<u64> = Set.new()
+    let start_list: Vec<u64> = []
+    for oi in 0..offsets.len() {
+        let offset = offsets[oi]
+        if !pattern.is_char_boundary(offset) || !pattern.is_char_boundary(offset + seed_length) {
+            continue
+        }
+        let seed = pattern[offset..offset + seed_length].clone()
+        if seed.len() > content.len() { continue }
+        let search_limit = content.len() - seed.len()
+        let from: u64 = 0u64
+        while from <= search_limit {
+            match try content.find_from(seed.clone(), from) {
+                .Ok(found) => {
+                    let lim_i = limit.to_i64()
+                    let delta = -lim_i
+                    while delta <= lim_i {
+                        let start_i = found.to_i64() - offset.to_i64() + delta
+                        if start_i >= 0i64 {
+                            let st = start_i.to_u64()
+                            if st < content.len() && content.is_char_boundary(st) {
+                                if seen_starts.insert(st) {
+                                    start_list.push(st)
+                                }
+                            }
+                        }
+                        delta += 1i64
+                    }
+                    if found < content.len() && content.is_char_boundary(found) {
+                        let d = std.text.decode_char(content, found)
+                        from = found + d.len
+                    } else {
+                        from = found + 1u64
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    if start_list.is_empty() && content.len() <= 10000u64 {
+        let pos: u64 = 0u64
+        while pos < content.len() {
+            if !content.is_char_boundary(pos) { break }
+            start_list.push(pos)
+            let d = std.text.decode_char(content, pos)
+            pos += d.len
+        }
+    }
+    start_list.sort()
+    let pattern_chars = sloppy_chars_vec(pattern.clone())
+    let raw: Vec<SloppyOccurrence> = []
+    let min_len: u64 = if pat_minus > 1u64 { pat_minus } else { 1u64 }
+    let max_len = pattern.len() + limit
+    for si in 0..start_list.len() {
+        let start = start_list[si]
+        let best: Option<SloppyOccurrence> = .None
+        for length in min_len..=max_len {
+            let max_d: u64 = match best {
+                .Some(cur) => {
+                    if cur.distance == 0u64 { break }
+                    let better = cur.distance - 1u64
+                    if limit < better { limit } else { better }
+                },
+                .None => limit,
+            }
+            let end = start + length
+            if end > content.len() || !content.is_char_boundary(end) {
+                continue
+            }
+            let s_start = sloppy_source_start(norm.clone(), start, source.len())
+            let s_end = sloppy_source_end(norm.clone(), end, source.len())
+            if sloppy_count_lf(source[s_start..s_end].clone()) > max_breaks {
+                continue
+            }
+            let candidate = content[start..end].clone()
+            if sloppy_word_signature(candidate.clone()) != words {
+                continue
+            }
+            let sig = sloppy_operator_signature(candidate.clone())
+            let punct_edits: u64 = if sig != structural { 1u64 } else { 0u64 }
+            if punct_edits != 0u64 {
+                if !allow_punctuation || !sloppy_differs_by_one_punctuation_insertion(structural.clone(), sig) {
+                    continue
+                }
+            }
+            let cand_chars = sloppy_chars_vec(candidate)
+            match sloppy_levenshtein_within(pattern_chars.view_of(), cand_chars.view_of(), max_d) {
+                .Some(dist) => {
+                    best = .Some(SloppyOccurrence {
+                        start: start,
+                        end: end,
+                        distance: dist,
+                        punctuation_edits: punct_edits,
+                    })
+                },
+                .None => (),
+            }
+        }
+        if best is .Some(b) {
+            raw.push(b)
+        }
+    }
+    raw.sort_by() { a, b =>
+        if a.distance < b.distance { return .Less }
+        if a.distance > b.distance { return .Greater }
+        if a.start < b.start { return .Less }
+        if a.start > b.start { return .Greater }
+        .Equal
+    }
+    let distinct: Vec<SloppyOccurrence> = []
+    for i in 0..raw.len() {
+        let cand = raw[i]
+        let overlaps = false
+        for j in 0..distinct.len() {
+            let kept = distinct[j]
+            if cand.start < kept.end && cand.end > kept.start {
+                overlaps = true
+                break
+            }
+        }
+        if !overlaps {
+            distinct.push(cand)
+        }
+    }
+    distinct.sort_by() { a, b =>
+        if a.start < b.start { return .Less }
+        if a.start > b.start { return .Greater }
+        .Equal
+    }
+    distinct
+}
+
+pub fn sloppy_starts_in_comment_opener(content: str, offset: u64) -> bool {
+    let tail = content[offset..content.len()].clone()
+    if !tail.starts_with("*") && !tail.starts_with("/") {
+        return false
+    }
+    let ls = sloppy_line_start(content.clone(), offset)
+    let before = sloppy_trim_ascii_start(content[ls..offset].clone())
+    if before.is_empty() {
+        return tail.starts_with("/*")
+    }
+    if !tail.starts_with("*") { return false }
+    if !before.starts_with("/") { return false }
+    for i in 1..before.len() {
+        if before.byte(i) != 42u8 { return false }
+    }
+    true
+}
+
+priv fn sloppy_preceding_literal(tokens: [SloppyPatternToken], boundary: u64) -> Option<u64> {
+    let i = boundary
+    while i > 0u64 {
+        let idx = i - 1u64
+        match tokens[idx].clone() {
+            .Literal { text: _, normalized: _ } => return .Some(idx),
+            _ => (),
+        }
+        i = idx
+    }
+    .None
+}
+
+priv fn sloppy_following_literal(tokens: [SloppyPatternToken], boundary: u64) -> Option<u64> {
+    for i in boundary..tokens.len() {
+        match tokens[i].clone() {
+            .Literal { text: _, normalized: _ } => return .Some(i),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv struct SloppySearchState {
+    pub content: str,
+    pub norm: SloppyNormalizedText,
+    pub pattern: SloppyParsedPattern,
+    pub mode: SloppyMatchMode,
+    pub literal_indices: Vec<u64>,
+    pub occurrences: Map<u64, Vec<SloppyOccurrence>>,
+    pub allow_punctuation: bool,
+    pub strict_blocks: bool,
+    pub chosen: Map<u64, SloppyOccurrence>,
+    pub candidates: Vec<SloppyCandidate>,
+    pub combinations: u64,
+    pub overflow: bool,
+}
+
+priv fn sloppy_search_src_start(s: SloppySearchState, offset: u64) -> u64 {
+    if s.mode == .Raw { offset } else { sloppy_source_start(s.norm.clone(), offset, s.content.len()) }
+}
+
+priv fn sloppy_search_src_end(s: SloppySearchState, offset: u64) -> u64 {
+    if s.mode == .Raw { offset } else { sloppy_source_end(s.norm.clone(), offset, s.content.len()) }
+}
+
+priv fn sloppy_search_visible_span(s: SloppySearchState, occ: SloppyOccurrence) -> (u64, u64) {
+    if s.mode == .Raw {
+        let text = s.content[occ.start..occ.end].clone()
+        let lead_trim = sloppy_js_trim_start(text.clone())
+        let start = occ.end - lead_trim.len()
+        let tail_trim = sloppy_js_trim_end(text)
+        return (start, occ.start + tail_trim.len())
+    }
+    (sloppy_search_src_start(s.clone(), occ.start), sloppy_search_src_end(s, occ.end))
+}
+
+priv fn sloppy_cmp_u64(a: u64, b: u64) -> i64 {
+    if a < b { return -1i64 }
+    if a > b { return 1i64 }
+    0i64
+}
+
+priv fn sloppy_search_closes_block(
+    s: SloppySearchState,
+    token_index: u64,
+    block: SloppyBlockGap,
+    opener: SloppyOccurrence,
+    closer: SloppyOccurrence,
+) -> bool {
+    let content = s.content.clone()
+    let (closer_start, closer_end) = sloppy_search_visible_span(s.clone(), closer)
+    let closer_line = sloppy_line_start(content.clone(), closer_start)
+    for bi in closer_line..closer_start {
+        let b = content.byte(bi)
+        if b != 32u8 && b != 9u8 { return false }
+    }
+    let text: str = match s.pattern.tokens[token_index].clone() {
+        .Literal { text: t, normalized: _ } => t,
+        _ => return true,
+    }
+    let ends_find = token_index + 1u64 == s.pattern.tokens.len() && !s.pattern.edge_gaps.trailing
+    if ends_find && !sloppy_js_trim(text).contains("\n") {
+        let line_end: u64 = match try content.find_from("\n", closer_end) {
+            .Ok(at) => at,
+            .Err(_) => content.len(),
+        }
+        if !sloppy_js_trim(content[closer_end..line_end].clone()).is_empty() {
+            return false
+        }
+    }
+    let (_, opener_end) = sloppy_search_visible_span(s, opener)
+    let op_ls = sloppy_line_start(content.clone(), opener_end)
+    let opener_indent = sloppy_indent_width(content[op_ls..content.len()].clone())
+    let closer_indent = closer_start - closer_line
+    let authored = sloppy_cmp_u64(block.closer_indent, block.opener_indent)
+    authored == sloppy_cmp_u64(closer_indent, opener_indent)
+        || (block.closer_indent > 0u64 && block.closer_indent == closer_indent)
+}
+
+priv fn sloppy_candidate_eq_key(a: SloppyCandidate, b: SloppyCandidate) -> bool {
+    if a.start != b.start || a.end != b.end || a.captures.len() != b.captures.len() {
+        return false
+    }
+    for i in 0..a.captures.len() {
+        if a.captures[i].clone() != b.captures[i].clone() { return false }
+    }
+    true
+}
+
+priv fn sloppy_search_visit(mut s: SloppySearchState, position: u64) {
+    if s.overflow { return }
+    if s.candidates.len() >= SLOPPY_MAX_CANDIDATES || s.combinations >= SLOPPY_MAX_COMBINATIONS {
+        s.overflow = true
+        return
+    }
+    if position == s.literal_indices.len() {
+        if s.allow_punctuation {
+            let p_sum: u64 = 0u64
+            for i in 0..s.literal_indices.len() {
+                if s.chosen.lookup(s.literal_indices[i]) is .Some(o) {
+                    p_sum += o.punctuation_edits
+                }
+            }
+            if p_sum > 1u64 { return }
+        }
+        s.combinations += 1u64
+        let first_idx = s.literal_indices[0]
+        let last_idx = s.literal_indices[s.literal_indices.len() - 1u64]
+        let first = s.chosen.lookup(first_idx).unwrap_or(SloppyOccurrence { start: 0u64, end: 0u64, distance: 0u64, punctuation_edits: 0u64 })
+        let last = s.chosen.lookup(last_idx).unwrap_or(first)
+        let start = sloppy_search_src_start(s.clone(), first.start)
+        let end = sloppy_search_src_end(s.clone(), last.end)
+        let capture_count: u64 = 0u64
+        for i in 0..s.pattern.tokens.len() {
+            if sloppy_token_is_gap(s.pattern.tokens[i].clone()) {
+                capture_count += 1u64
+            }
+        }
+        let captures: Vec<str> = Vec.filled(capture_count, "")
+        for ti in 0..s.pattern.tokens.len() {
+            match s.pattern.tokens[ti].clone() {
+                .Gap { capture_index, line_bounded: _, block: _ } => {
+                    let b_idx = match sloppy_preceding_literal(s.pattern.tokens.view_of(), ti) {
+                        .Some(x) => x,
+                        .None => return,
+                    }
+                    let a_idx = match sloppy_following_literal(s.pattern.tokens.view_of(), ti + 1u64) {
+                        .Some(x) => x,
+                        .None => return,
+                    }
+                    let b_occ = match s.chosen.lookup(b_idx) {
+                        .Some(o) => o,
+                        .None => return,
+                    }
+                    let a_occ = match s.chosen.lookup(a_idx) {
+                        .Some(o) => o,
+                        .None => return,
+                    }
+                    let cap_start = sloppy_search_src_end(s.clone(), b_occ.end)
+                    let cap_end = sloppy_search_src_start(s.clone(), a_occ.start)
+                    captures[capture_index] = s.content[cap_start..cap_end].clone()
+                },
+                _ => (),
+            }
+        }
+        let tuple: Vec<u64> = []
+        let is_fuzzy = false
+        for i in 0..s.literal_indices.len() {
+            if s.chosen.lookup(s.literal_indices[i]) is .Some(o) {
+                tuple.push(o.start)
+                if o.distance > 0u64 { is_fuzzy = true }
+            }
+        }
+        let cand = SloppyCandidate {
+            start: start,
+            end: end,
+            captures: captures,
+            tuple: tuple,
+            literal_gaps: false,
+            fuzzy: is_fuzzy,
+        }
+        let dup = false
+        for i in 0..s.candidates.len() {
+            if sloppy_candidate_eq_key(s.candidates[i].clone(), cand.clone()) {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            s.candidates.push(cand)
+        }
+        return
+    }
+    let token_index = s.literal_indices[position]
+    let prev_index: Option<u64> = if position > 0u64 { .Some(s.literal_indices[position - 1u64]) } else { .None }
+    let prev_occ: Option<SloppyOccurrence> = match prev_index {
+        .Some(pi) => s.chosen.lookup(pi),
+        .None => .None,
+    }
+    let has_gap = false
+    let has_line_bounded = false
+    let block_opt: Option<SloppyBlockGap> = .None
+    if prev_index is .Some(pi) {
+        for ti in (pi + 1u64)..token_index {
+            match s.pattern.tokens[ti].clone() {
+                .Gap { capture_index: _, line_bounded, block } => {
+                    has_gap = true
+                    if line_bounded { has_line_bounded = true }
+                    if block_opt.is_none() && block.is_some() {
+                        block_opt = block
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let occs = s.occurrences.lookup(token_index).unwrap_or([])
+    for oi in 0..occs.len() {
+        let occ = occs[oi]
+        if prev_occ is .Some(prev) {
+            if has_gap {
+                if occ.start < prev.end { continue }
+            } else {
+                if occ.start != prev.end { continue }
+            }
+            if has_line_bounded {
+                let gs = sloppy_search_src_end(s.clone(), prev.end)
+                let ge = sloppy_search_src_start(s.clone(), occ.start)
+                if s.content[gs..ge].contains("\n") { continue }
+            }
+            if s.strict_blocks {
+                if block_opt is .Some(blk) {
+                    if !sloppy_search_closes_block(s.clone(), token_index, blk, prev, occ) {
+                        continue
+                    }
+                }
+            }
+        }
+        s.chosen.insert(token_index, occ)
+        sloppy_search_visit(mut s, position + 1u64)
+        let _ = s.chosen.remove(token_index)
+    }
+}
+
+priv fn sloppy_tuple_cmp(a: [u64], b: [u64]) -> Ordering {
+    let min_l: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_l {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+pub fn sloppy_collect_candidates(
+    content: str,
+    norm: SloppyNormalizedText,
+    pattern: SloppyParsedPattern,
+    mode: SloppyMatchMode,
+    allow_punctuation: bool,
+    strict_blocks: bool,
+) -> SloppyCandidateResult {
+    let literal_indices: Vec<u64> = []
+    for i in 0..pattern.tokens.len() {
+        match pattern.tokens[i].clone() {
+            .Literal { text: _, normalized: _ } => literal_indices.push(i),
+            _ => (),
+        }
+    }
+    let occurrences: Map<u64, Vec<SloppyOccurrence>> = Map.new()
+    for li in 0..literal_indices.len() {
+        let idx = literal_indices[li]
+        let (text, needle): (str, str) = match pattern.tokens[idx].clone() {
+            .Literal { text: t, normalized: nd } => (t, nd),
+            _ => ("", ""),
+        }
+        let values: Vec<SloppyOccurrence> = match mode {
+            .Raw => sloppy_exact_occurrences(content.clone(), text.clone()),
+            .Normalized => sloppy_exact_occurrences(norm.text.clone(), needle),
+            .Fuzzy => sloppy_fuzzy_occurrences(
+                norm.clone(),
+                content.clone(),
+                needle,
+                sloppy_count_lf(text.clone()),
+                allow_punctuation,
+            ),
+        }
+        if mode != .Raw {
+            let trimmed_start = sloppy_trim_ascii_start(text)
+            let is_comment_cont = trimmed_start.starts_with("* ") || trimmed_start.starts_with("*\t")
+            if is_comment_cont {
+                let filtered: Vec<SloppyOccurrence> = []
+                for vi in 0..values.len() {
+                    let occ = values[vi]
+                    let s_off = sloppy_source_start(norm.clone(), occ.start, content.len())
+                    if !sloppy_starts_in_comment_opener(content.clone(), s_off) {
+                        filtered.push(occ)
+                    }
+                }
+                values = filtered
+            }
+        }
+        if values.is_empty() {
+            return SloppyCandidateResult { candidates: [], overflow: false }
+        }
+        occurrences.insert(idx, values)
+    }
+    let state = SloppySearchState {
+        content: content.clone(),
+        norm: norm.clone(),
+        pattern: pattern.clone(),
+        mode: mode,
+        literal_indices: literal_indices,
+        occurrences: occurrences,
+        allow_punctuation: allow_punctuation,
+        strict_blocks: strict_blocks,
+        chosen: Map.new(),
+        candidates: [],
+        combinations: 0u64,
+        overflow: false,
+    }
+    sloppy_search_visit(mut state, 0u64)
+    state.candidates.sort_by() { left, right =>
+        if left.start < right.start { return .Less }
+        if left.start > right.start { return .Greater }
+        if left.end < right.end { return .Less }
+        if left.end > right.end { return .Greater }
+        sloppy_tuple_cmp(left.tuple.view_of(), right.tuple.view_of())
+    }
+    let retained: Vec<SloppyCandidate> = []
+    let nearest_set = false
+    let nearest_start: u64 = 0u64
+    let nearest_end: u64 = 0u64
+    for i in 0..state.candidates.len() {
+        let c = state.candidates[i].clone()
+        if nearest_set && c.start == nearest_start {
+            if c.end == nearest_end {
+                retained.push(c)
+            }
+        } else {
+            nearest_set = true
+            nearest_start = c.start
+            nearest_end = c.end
+            retained.push(c)
+        }
+    }
+    SloppyCandidateResult { candidates: retained, overflow: state.overflow }
+}
+
+pub fn sloppy_line_number_at(content: str, offset: u64) -> u64 {
+    let limit: u64 = if offset < content.len() { offset } else { content.len() }
+    let count: u64 = 0u64
+    for i in 0..limit {
+        if content.byte(i) == 10u8 { count += 1u64 }
+    }
+    count + 1u64
+}
+
+pub fn sloppy_numbered_preview(content: str, offset: u64) -> str {
+    let lines = content.split("\n")
+    let clamped: u64 = if offset < content.len() { offset } else { content.len() }
+    let anchor = sloppy_line_number_at(content, clamped) - 1u64
+    let start: u64 = if anchor > 4u64 { anchor - 4u64 } else { 0u64 }
+    if lines.len() >= start && (lines.len() - start) < 10u64 {
+        start = if lines.len() > 10u64 { lines.len() - 10u64 } else { 0u64 }
+    }
+    let end: u64 = if start + 10u64 < lines.len() { start + 10u64 } else { lines.len() }
+    let out: str = ""
+    for i in start..end {
+        if i > start { out.push("\n") }
+        out.push("${i + 1u64}: ${lines[i].clone()}")
+    }
+    out
+}
+
+pub fn sloppy_display_fragment(text: str) -> str {
+    if text.contains("\n") && text.split("\n").len() <= 8u64 {
+        return "\n${sloppy_defuse_row_start_headers(text)}"
+    }
+    let words = std.text.split_whitespace(text)
+    let compact: str = std.text.join(words, " ")
+    let char_len = std.text.char_count(compact.clone())
+    let shown: str = if char_len > 80u64 {
+        let prefix: str = ""
+        let taken: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < compact.len() && taken < 77u64 {
+            if !compact.is_char_boundary(pos) { break }
+            let d = std.text.decode_char(compact, pos)
+            prefix.push(compact[pos..pos + d.len].clone())
+            pos += d.len
+            taken += 1u64
+        }
+        prefix.push(SLOPPY_GAP)
+        prefix
+    } else {
+        compact
+    }
+    std.json.encode(shown)
+}
+
+priv struct SloppyRankedLine {
+    pub line: str,
+    pub offset: u64,
+    pub norm: SloppyNormalizedText,
+    pub score: f64,
+}
+
+pub fn sloppy_closest_fragment(content: str, pattern: str) -> (str, u64, f64) {
+    let pattern_chars = sloppy_chars_vec(pattern.clone())
+    let pd = sloppy_pattern_distance_new(pattern_chars.view_of())
+    let ranked: Vec<SloppyRankedLine> = []
+    let lines = content.split("\n")
+    let offset: u64 = 0u64
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let norm = sloppy_normalize_text(line.clone())
+        if !norm.text.is_empty() {
+            let cand_chars = sloppy_chars_vec(norm.text.clone())
+            let denom: u64 = if pattern_chars.len() > cand_chars.len() { pattern_chars.len() } else { cand_chars.len() }
+            if denom == 0u64 { denom = 1u64 }
+            let score = sloppy_pattern_distance_eval(pd.clone(), cand_chars.view_of()).to_f64() / denom.to_f64()
+            ranked.push(SloppyRankedLine {
+                line: line.clone(),
+                offset: offset,
+                norm: norm.clone(),
+                score: score,
+            })
+            ranked.sort_by() { a, b =>
+                if a.score < b.score { return .Less }
+                if a.score > b.score { return .Greater }
+                .Equal
+            }
+            if ranked.len() > 3u64 {
+                let top: Vec<SloppyRankedLine> = []
+                for ti in 0..3u64 {
+                    top.push(ranked[ti].clone())
+                }
+                ranked = top
+            }
+        }
+        offset += line.len() + 1u64
+    }
+    if ranked.is_empty() {
+        return (pattern.clone(), 0u64, 1.0)
+    }
+    let best_text = ranked[0].line.clone()
+    let best_off = ranked[0].offset
+    let best_score = ranked[0].score
+    if pattern.len() <= 160u64 {
+        for ri in 0..ranked.len() {
+            let item = ranked[ri].clone()
+            let norm_len = item.norm.text.len()
+            let width: u64 = if pattern.len() < norm_len { pattern.len() } else { norm_len }
+            let starts: Vec<u64> = []
+            let pos: u64 = 0u64
+            while pos < norm_len {
+                if !item.norm.text.is_char_boundary(pos) { break }
+                starts.push(pos)
+                let d = std.text.decode_char(item.norm.text, pos)
+                pos += d.len
+            }
+            let tail = if norm_len > width { norm_len - width } else { 0u64 }
+            if item.norm.text.is_char_boundary(tail) && !starts.contains(tail) {
+                starts.push(tail)
+            }
+            for si in 0..starts.len() {
+                let start = starts[si]
+                let end = start + width
+                if end > norm_len || !item.norm.text.is_char_boundary(end) {
+                    continue
+                }
+                let sub = item.norm.text[start..end].clone()
+                let sub_chars = sloppy_chars_vec(sub)
+                let denom: u64 = if pattern_chars.len() > sub_chars.len() { pattern_chars.len() } else { sub_chars.len() }
+                if denom == 0u64 { denom = 1u64 }
+                let score = sloppy_pattern_distance_eval(pd.clone(), sub_chars.view_of()).to_f64() / denom.to_f64()
+                if score >= best_score { continue }
+                let raw_start = sloppy_source_start(item.norm.clone(), start, 0u64)
+                let raw_end = sloppy_source_end(item.norm.clone(), end, item.line.len())
+                best_text = item.line[raw_start..raw_end].clone()
+                best_off = item.offset + raw_start
+                best_score = score
+            }
+        }
+    }
+    (best_text, best_off, best_score)
+}
+
+priv struct SloppyLineEntry {
+    pub offset: u64,
+    pub line: str,
+    pub norm: SloppyNormalizedText,
+    pub chars: Vec<u32>,
+}
+
+pub fn sloppy_closest_lines(content: str, pattern: str) -> (str, u64, f64) {
+    let pat_lines = pattern.split("\n")
+    let wanted: Vec<Vec<u32>> = []
+    let distances: Vec<SloppyPatternDistance> = []
+    for i in 0..pat_lines.len() {
+        let chs = sloppy_chars_vec(sloppy_normalize_text(pat_lines[i].clone()).text)
+        distances.push(sloppy_pattern_distance_new(chs.view_of()))
+        wanted.push(chs)
+    }
+    let lines: Vec<SloppyLineEntry> = []
+    let raw_lines = content.split("\n")
+    let offset: u64 = 0u64
+    for i in 0..raw_lines.len() {
+        let line = raw_lines[i].clone()
+        let norm = sloppy_normalize_text(line.clone())
+        let chs = sloppy_chars_vec(norm.text.clone())
+        lines.push(SloppyLineEntry { offset: offset, line: line.clone(), norm: norm, chars: chs })
+        offset += line.len() + 1u64
+    }
+    let wlen = wanted.len()
+    let has_best = false
+    let best_start: u64 = 0u64
+    let best_end: u64 = 0u64
+    let best_total: f64 = 0.0
+    let tied = false
+    if wlen > 0u64 && lines.len() >= wlen {
+        let last = wlen - 1u64
+        for rs in 0..=(lines.len() - wlen) {
+            let total: f64 = 0.0
+            let start = lines[rs].offset
+            let end = lines[rs + last].offset + lines[rs + last].line.len()
+            let failed = false
+            for idx in 0..wlen {
+                let entry = lines[rs + idx].clone()
+                let w_len = wanted[idx].len()
+                let c_len = entry.chars.len()
+                let longest: u64 = if w_len > c_len { w_len } else { c_len }
+                if longest == 0u64 { longest = 1u64 }
+                let line_score = sloppy_pattern_distance_eval(distances[idx].clone(), entry.chars.view_of()).to_f64() / longest.to_f64()
+                if c_len > w_len && idx == 0u64 {
+                    let extra = c_len - w_len
+                    let part_slice = entry.chars.slice(extra, c_len)
+                    let p_long: u64 = if w_len > part_slice.len() { w_len } else { part_slice.len() }
+                    if p_long == 0u64 { p_long = 1u64 }
+                    let part = sloppy_pattern_distance_eval(distances[idx].clone(), part_slice.view_of()).to_f64() / p_long.to_f64()
+                    if part < line_score {
+                        line_score = part
+                        let skipped: u64 = 0u64
+                        for si in 0..extra {
+                            skipped += sloppy_scalar_utf8_len(entry.chars[si])
+                        }
+                        start = entry.offset + sloppy_source_start(entry.norm.clone(), skipped, 0u64)
+                    }
+                } else if c_len > w_len && idx == last {
+                    let kept_slice = entry.chars.slice(0u64, w_len)
+                    let p_long: u64 = if w_len > kept_slice.len() { w_len } else { kept_slice.len() }
+                    if p_long == 0u64 { p_long = 1u64 }
+                    let part = sloppy_pattern_distance_eval(distances[idx].clone(), kept_slice.view_of()).to_f64() / p_long.to_f64()
+                    if part < line_score {
+                        line_score = part
+                        let kept_bytes: u64 = 0u64
+                        for si in 0..w_len {
+                            kept_bytes += sloppy_scalar_utf8_len(entry.chars[si])
+                        }
+                        end = entry.offset + sloppy_source_end(entry.norm.clone(), kept_bytes, entry.line.len())
+                    }
+                }
+                if line_score >= 0.35 {
+                    failed = true
+                    break
+                }
+                total += line_score
+            }
+            if failed { continue }
+            if has_best {
+                if total > best_total {
+                    continue
+                }
+                if total == best_total {
+                    tied = true
+                    continue
+                }
+            }
+            has_best = true
+            best_start = start
+            best_end = end
+            best_total = total
+            tied = false
+        }
+    }
+    if has_best && !tied {
+        return (content[best_start..best_end].clone(), best_start, best_total / wlen.to_f64())
+    }
+    let first: str = ""
+    for i in 0..wanted.len() {
+        if !wanted[i].is_empty() {
+            first = sloppy_chars_to_str(wanted[i].view_of())
+            break
+        }
+    }
+    let (_, off, _) = sloppy_closest_fragment(content, first)
+    ("", off, 1.0)
+}
+
+priv fn sloppy_trim_newlines_cr(text: str) -> str {
+    let start: u64 = 0u64
+    let n = text.len()
+    while start < n && (text.byte(start) == 10u8 || text.byte(start) == 13u8) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && (text.byte(end - 1u64) == 10u8 || text.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    text[start..end].clone()
+}
+
+priv fn sloppy_trim_lf(text: str) -> str {
+    let start: u64 = 0u64
+    let n = text.len()
+    while start < n && text.byte(start) == 10u8 {
+        start += 1u64
+    }
+    let end = n
+    while end > start && text.byte(end - 1u64) == 10u8 {
+        end -= 1u64
+    }
+    text[start..end].clone()
+}
+
+priv fn sloppy_replacen_once(hay: str, needle: str, rep: str) -> str {
+    if needle.is_empty() { return hay.clone() }
+    match try hay.find(needle.clone()) {
+        .Ok(at) => {
+            let out = hay[0..at].clone()
+            out.push(rep)
+            out.push(hay[at + needle.len()..hay.len()].clone())
+            out
+        },
+        .Err(_) => hay.clone(),
+    }
+}
+
+pub fn sloppy_no_match_error(
+    mut haystack: SloppyHaystack,
+    pattern: SloppyParsedPattern,
+    operation: SloppyOperation,
+    operation_number: u64,
+    path: str,
+) -> SloppyError {
+    let content = haystack.content.clone()
+    let norm = sloppy_haystack_norm(mut haystack)
+    let lit_texts: Vec<str> = []
+    let lit_norms: Vec<str> = []
+    for i in 0..pattern.tokens.len() {
+        match pattern.tokens[i].clone() {
+            .Literal { text, normalized } => {
+                lit_texts.push(text)
+                lit_norms.push(normalized)
+            },
+            _ => (),
+        }
+    }
+    if lit_texts.is_empty() {
+        lit_texts.push(operation.pattern_text.clone())
+        lit_norms.push(operation.pattern_text.clone())
+    }
+    let found: Vec<Vec<SloppyOccurrence>> = []
+    let missing_idx: Option<u64> = .None
+    for i in 0..lit_norms.len() {
+        let occs = sloppy_exact_occurrences(norm.text.clone(), lit_norms[i].clone())
+        if missing_idx.is_none() && occs.is_empty() {
+            missing_idx = .Some(i)
+        }
+        found.push(occs)
+    }
+    let fail_idx: u64 = 0u64
+    let failed_msg: str = ""
+    if missing_idx is .Some(mi) {
+        fail_idx = mi
+        failed_msg = "has 0 occurrences"
+    } else {
+        let floor: u64 = 0u64
+        let stuck_idx: Option<u64> = .None
+        for i in 0..found.len() {
+            let occs = found[i].clone()
+            let next_occ: Option<SloppyOccurrence> = .None
+            for j in 0..occs.len() {
+                if occs[j].start >= floor {
+                    next_occ = .Some(occs[j])
+                    break
+                }
+            }
+            match next_occ {
+                .Some(no) => floor = no.end,
+                .None => {
+                    stuck_idx = .Some(i)
+                    break
+                },
+            }
+        }
+        let last = lit_texts.len() - 1u64
+        let has_block = false
+        for i in 0..pattern.tokens.len() {
+            match pattern.tokens[i].clone() {
+                .Gap { capture_index: _, line_bounded: _, block } => {
+                    if block.is_some() { has_block = true }
+                },
+                _ => (),
+            }
+        }
+        if stuck_idx is .Some(si) {
+            fail_idx = si
+            let prev_shown = sloppy_display_fragment(sloppy_trim_newlines_cr(lit_texts[si - 1u64].clone()))
+            failed_msg = "never follows ${prev_shown}"
+        } else if lit_texts.len() == 1u64 {
+            fail_idx = 0u64
+            failed_msg = "could not align"
+        } else if has_block {
+            fail_idx = last
+            let count = found[last].len()
+            let repeats: str = if count == 1u64 {
+                ""
+            } else {
+                ", and its ${count} occurrences leave the range's end open"
+            }
+            let first_shown = sloppy_display_fragment(sloppy_trim_newlines_cr(lit_texts[0].clone()))
+            failed_msg = "could not align: after ${first_shown}, it is never the whole line closing the block that line opens${repeats}"
+        } else {
+            fail_idx = last
+            failed_msg = "could not align: every fragment occurs in order, but not as one span the old side describes (a \u{2026} inside a line never crosses lines)"
+        }
+    }
+    let literal = lit_texts[fail_idx].clone()
+    let target_occs = if found[fail_idx].is_empty() { found[fail_idx].clone() } else { found[0].clone() }
+    let shown_lit = sloppy_display_fragment(sloppy_trim_newlines_cr(literal.clone()))
+    let reason = "Failed fragment: ${shown_lit} ${failed_msg}."
+    let first: str = if operation.all {
+        "Operation ${operation_number} (@@:repn) found 0 matches in ${path}. ${reason}"
+    } else {
+        "Operation ${operation_number} did not match ${path}. ${reason}"
+    }
+    if haystack.quick {
+        return sloppy_err_matched(first)
+    }
+    let core = sloppy_trim_lf(literal)
+    let (closest_text, closest_off, closest_score) = if core.contains("\n") {
+        sloppy_closest_lines(content.clone(), core.clone())
+    } else {
+        sloppy_closest_fragment(content.clone(), sloppy_normalize_text(core.clone()).text)
+    }
+    let offset: u64 = if !target_occs.is_empty() {
+        sloppy_source_start(norm, target_occs[0].start, 0u64)
+    } else {
+        closest_off
+    }
+    let correction: str = if target_occs.is_empty() && closest_score < 0.35 && !closest_text.is_empty() {
+        let corrected = sloppy_replacen_once(operation.pattern_text.clone(), core, closest_text)
+        "Copy-ready corrected operation:\n${sloppy_operation_payload(operation, path, operation.all, .Some(corrected))}"
+    } else {
+        "No copy-ready correction — the closest current text is only a fuzzy match. Re-read the region above and rebuild the old side from the exact current text."
+    }
+    let preview = sloppy_numbered_preview(content, offset)
+    sloppy_err_matched("${first}\nCurrent file content near the closest match (no re-read needed):\n${preview}\n${correction}")
+}

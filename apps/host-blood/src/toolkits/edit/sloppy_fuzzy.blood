@@ -1,0 +1,381 @@
+namespace host_blood.toolkits.workspace
+
+// Exact port of the sloppy-used primitives from oh-my-pi v19.9.1:
+// - `crates/edit/src/text.rs` (`is_js_whitespace`, `js_trim`, `normalize_unicode`)
+// - `crates/edit/src/fuzzy.rs` (`levenshtein_within`, `PatternDistance`)
+// - `crates/edit/src/store.rs` (`payload_hash` via `std.hash.xxh64`)
+
+pub fn sloppy_payload_hash(text: str) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    std.hash.xxh64(bytes.view_of(), 0u64)
+}
+
+pub fn sloppy_is_ascii_byte(b: u8) -> bool {
+    b < 128u8
+}
+
+pub fn sloppy_is_ascii_whitespace_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+pub fn sloppy_is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn sloppy_is_ascii_alnum_byte(b: u8) -> bool {
+    sloppy_is_ascii_alpha_byte(b) || (b >= 48u8 && b <= 57u8)
+}
+
+pub fn sloppy_is_js_whitespace_scalar(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x0Du32
+        || cp == 0x20u32 || cp == 0xA0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 || cp == 0xFEFFu32
+}
+
+pub fn sloppy_is_word_scalar(cp: u32) -> bool {
+    if cp == 95u32 || cp == 36u32 { return true }
+    if cp < 128u32 {
+        return sloppy_is_ascii_alnum_byte(cp.to_u8())
+    }
+    let ch = std.text.scalar_char(0u64, 0u64, cp, true)
+    std.text.is_alphanumeric(ch)
+}
+
+pub fn sloppy_is_alpha_scalar(cp: u32) -> bool {
+    if cp < 128u32 {
+        return sloppy_is_ascii_alpha_byte(cp.to_u8())
+    }
+    let ch = std.text.scalar_char(0u64, 0u64, cp, true)
+    std.text.is_alphabetic(ch)
+}
+
+pub fn sloppy_scalar_utf8_len(cp: u32) -> u64 {
+    if cp < 0x80u32 { return 1u64 }
+    if cp < 0x800u32 { return 2u64 }
+    if cp < 0x10000u32 { return 3u64 }
+    4u64
+}
+
+pub fn sloppy_is_all_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 { return false }
+    }
+    true
+}
+
+pub fn sloppy_js_trim(text: str) -> str {
+    let start: u64 = 0u64
+    let n = text.len()
+    while start < n {
+        if !text.is_char_boundary(start) { break }
+        let d = std.text.decode_char(text, start)
+        if sloppy_is_js_whitespace_scalar(d.c) {
+            start += d.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = n
+    while end > start {
+        if !text.is_char_boundary(end) { break }
+        let prev = std.text.char_start_before(text, end)
+        let d = std.text.decode_char(text, prev)
+        if sloppy_is_js_whitespace_scalar(d.c) {
+            end = prev
+        } else {
+            break
+        }
+    }
+    text[start..end].clone()
+}
+
+pub fn sloppy_js_trim_start(text: str) -> str {
+    let start: u64 = 0u64
+    let n = text.len()
+    while start < n {
+        if !text.is_char_boundary(start) { break }
+        let d = std.text.decode_char(text, start)
+        if sloppy_is_js_whitespace_scalar(d.c) {
+            start += d.len
+        } else {
+            break
+        }
+    }
+    text[start..n].clone()
+}
+
+pub fn sloppy_js_trim_end(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0u64 {
+        if !text.is_char_boundary(end) { break }
+        let prev = std.text.char_start_before(text, end)
+        let d = std.text.decode_char(text, prev)
+        if sloppy_is_js_whitespace_scalar(d.c) {
+            end = prev
+        } else {
+            break
+        }
+    }
+    text[0..end].clone()
+}
+
+pub fn sloppy_replace_unicode_scalar(cp: u32) -> Option<str> {
+    if (cp >= 0x2010u32 && cp <= 0x2015u32) || cp == 0x2212u32 { return .Some("-") }
+    if cp >= 0x2018u32 && cp <= 0x201Bu32 { return .Some("'") }
+    if cp >= 0x201Cu32 && cp <= 0x201Fu32 { return .Some("\"") }
+    if cp == 0x00A0u32 || (cp >= 0x2002u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+        return .Some(" ")
+    }
+    if cp == 0x2260u32 { return .Some("!=") }
+    if cp == 0x00BDu32 { return .Some("1/2") }
+    if (cp >= 0x200Bu32 && cp <= 0x200Du32) || cp == 0x2016u32 || cp == 0x2017u32 || cp == 0xFEFFu32 {
+        return .Some("")
+    }
+    .None
+}
+
+pub fn sloppy_normalize_unicode_scalar(cp: u32) -> str {
+    match sloppy_replace_unicode_scalar(cp) {
+        .Some(rep) => rep,
+        .None => std.text.from_scalar(cp),
+    }
+}
+
+pub fn sloppy_normalize_unicode(text: str) -> str {
+    let trimmed = sloppy_js_trim(text)
+    if sloppy_is_all_ascii(trimmed) {
+        return trimmed
+    }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n = trimmed.len()
+    while pos < n {
+        if !trimmed.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(trimmed, pos)
+        let cp = d.c
+        match sloppy_replace_unicode_scalar(cp) {
+            .Some(rep) => out.push(rep),
+            .None => out.push(trimmed[pos..pos + d.len].clone()),
+        }
+        pos += d.len
+    }
+    out
+}
+
+pub fn sloppy_chars_vec(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        if !text.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(text, pos)
+        let cp: u32 = d.c
+        out.push(cp)
+        pos += d.len
+    }
+    out
+}
+
+pub fn sloppy_chars_to_str(chars: [u32]) -> str {
+    let out: str = ""
+    for i in 0..chars.len() {
+        std.text.push_scalar(mut out, chars[i])
+    }
+    out
+}
+
+pub fn sloppy_utf16_len(text: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        if !text.is_char_boundary(pos) { break }
+        let d = std.text.decode_char(text, pos)
+        if d.c >= 0x10000u32 { count += 2u64 } else { count += 1u64 }
+        pos += d.len
+    }
+    count
+}
+
+/// Banded Levenshtein distance over Unicode scalar values; returns `.None` above `max_dist`.
+pub fn sloppy_levenshtein_within(a: [u32], b: [u32], max_dist: u64) -> Option<u64> {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_len == b_len {
+        let same = true
+        for i in 0..a_len {
+            if a[i] != b[i] {
+                same = false
+                break
+            }
+        }
+        if same { return .Some(0u64) }
+    }
+    let shared_pre: u64 = 0u64
+    let pre_limit: u64 = if a_len < b_len { a_len } else { b_len }
+    while shared_pre < pre_limit && a[shared_pre] == b[shared_pre] {
+        shared_pre += 1u64
+    }
+    let a_end = a_len
+    let b_end = b_len
+    while a_end > shared_pre && b_end > shared_pre && a[a_end - 1u64] == b[b_end - 1u64] {
+        a_end -= 1u64
+        b_end -= 1u64
+    }
+    let a_rem = a_end - shared_pre
+    let b_rem = b_end - shared_pre
+    let use_a_longer = a_rem >= b_rem
+    let rows: u64 = if use_a_longer { a_rem } else { b_rem }
+    let cols: u64 = if use_a_longer { b_rem } else { a_rem }
+    if rows - cols > max_dist { return .None }
+    if cols == 0u64 { return .Some(rows) }
+    let eff_max: u64 = if max_dist < rows { max_dist } else { rows }
+    let over = eff_max + 1u64
+    let previous: Vec<u64> = []
+    let current: Vec<u64> = []
+    for c in 0..=cols {
+        previous.push(if c < over { c } else { over })
+        current.push(over)
+    }
+    for row in 1..=rows {
+        let low: u64 = if row > eff_max {
+            let sub = row - eff_max
+            if sub > 1u64 { sub } else { 1u64 }
+        } else {
+            1u64
+        }
+        let high_raw = row + eff_max
+        let high: u64 = if high_raw < cols { high_raw } else { cols }
+        current[0] = if row < over { row } else { over }
+        if low > 1u64 {
+            current[low - 1u64] = over
+        }
+        let row_min = current[0]
+        let ch: u32 = if use_a_longer { a[shared_pre + row - 1u64] } else { b[shared_pre + row - 1u64] }
+        if low <= high {
+            for col in low..=high {
+                let b_ch: u32 = if use_a_longer { b[shared_pre + col - 1u64] } else { a[shared_pre + col - 1u64] }
+                let sub_cost: u64 = if ch != b_ch { 1u64 } else { 0u64 }
+                let substitute = previous[col - 1u64] + sub_cost
+                let v1 = previous[col] + 1u64
+                let v2 = current[col - 1u64] + 1u64
+                let val: u64 = substitute
+                if v1 < val { val = v1 }
+                if v2 < val { val = v2 }
+                if over < val { val = over }
+                current[col] = val
+                if val < row_min { row_min = val }
+            }
+        }
+        if high < cols {
+            current[high + 1u64] = over
+        }
+        if row_min > eff_max {
+            return .None
+        }
+        let tmp = previous
+        previous = current
+        current = tmp
+    }
+    let dist = previous[cols]
+    if dist <= eff_max { .Some(dist) } else { .None }
+}
+
+/// Myers' bit-parallel Levenshtein distance with Hyyro's 64-row blocks.
+pub struct SloppyPatternDistance {
+    pub len: u64,
+    pub words: u64,
+    pub ascii: Vec<u64>,
+    pub other: Map<u32, Vec<u64>>,
+    pub last_bit: u64,
+}
+
+@overflow(wrap)
+priv fn myers_add_wrap(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn sloppy_pattern_distance_new(pattern: [u32]) -> SloppyPatternDistance {
+    let len = pattern.len()
+    let raw_words: u64 = if len == 0u64 { 0u64 } else { (len + 63u64) / 64u64 }
+    let words: u64 = if raw_words > 0u64 { raw_words } else { 1u64 }
+    let ascii: Vec<u64> = Vec.filled(128u64 * words, 0u64)
+    let other: Map<u32, Vec<u64>> = Map.new()
+    for row in 0..len {
+        let ch = pattern[row]
+        let word = row / 64u64
+        let bit = 1u64 << (row % 64u64)
+        if ch < 128u32 {
+            let idx = ch.to_u64() * words + word
+            ascii[idx] = ascii[idx] | bit
+        } else {
+            let entry = other.lookup(ch).unwrap_or(Vec.filled(words, 0u64))
+            entry[word] = entry[word] | bit
+            other.insert(ch, entry)
+        }
+    }
+    let last_idx: u64 = if len > 0u64 { (len - 1u64) % 64u64 } else { 0u64 }
+    SloppyPatternDistance {
+        len: len,
+        words: words,
+        ascii: ascii,
+        other: other,
+        last_bit: 1u64 << last_idx,
+    }
+}
+
+pub fn sloppy_pattern_distance_eval(pd: SloppyPatternDistance, text: [u32]) -> u64 {
+    if pd.len == 0u64 {
+        return text.len()
+    }
+    let words = pd.words
+    let all_ones: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let positive: Vec<u64> = Vec.filled(words, all_ones)
+    let negative: Vec<u64> = Vec.filled(words, 0u64)
+    let score = pd.len
+    let high_bit: u64 = 1u64 << 63u64
+    for i in 0..text.len() {
+        let ch = text[i]
+        let carry_pos = true
+        let carry_neg = false
+        let other_masks: Option<Vec<u64>> = if ch < 128u32 { .None } else { pd.other.lookup(ch) }
+        for word in 0..words {
+            let vp = positive[word]
+            let vn = negative[word]
+            let eq_w: u64 = if ch < 128u32 {
+                pd.ascii[ch.to_u64() * words + word]
+            } else {
+                match other_masks.clone() {
+                    .Some(m_vec) => m_vec[word],
+                    .None => 0u64,
+                }
+            }
+            let xv = eq_w | vn
+            if carry_neg {
+                eq_w = eq_w | 1u64
+            }
+            let xh = (myers_add_wrap(eq_w & vp, vp) ^ vp) | eq_w
+            let ph = vn | (~(xh | vp))
+            let mh = vp & xh
+            let high: u64 = if word + 1u64 == words { pd.last_bit } else { high_bit }
+            let out_pos = (ph & high) != 0u64
+            let out_neg = (mh & high) != 0u64
+            let cp_bit: u64 = if carry_pos { 1u64 } else { 0u64 }
+            let cn_bit: u64 = if carry_neg { 1u64 } else { 0u64 }
+            ph = (ph << 1u64) | cp_bit
+            mh = (mh << 1u64) | cn_bit
+            positive[word] = mh | (~(xv | ph))
+            negative[word] = ph & xv
+            carry_pos = out_pos
+            carry_neg = out_neg
+        }
+        if carry_pos {
+            score += 1u64
+        } else if carry_neg {
+            score -= 1u64
+        }
+    }
+    score
+}

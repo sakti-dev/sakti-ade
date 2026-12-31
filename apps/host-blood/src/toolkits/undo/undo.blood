@@ -268,7 +268,7 @@ priv fn handle_undo(
     all_detached.push(hit.layer.id.clone())
 
     let msg = "Undid ${format_layer_summary(hit.layer)}. `/workspace` is now at ${head_label(new_head.clone())}. Detached layer(s) remain saved for redo: ${join_ids(all_detached.view_of())}."
-    let body = "IMPORTANT:\n- Conversation history was NOT changed. Re-read any affected file before relying on earlier tool output.\n- Only `/workspace` filesystem changes were reverted. External side effects (`git push`, HTTP requests, API calls, or writes outside `/workspace`) are NOT undone.\n- Hashline snapshots were invalidated; re-read files before calling `hashline_edit`.\n- To restore what was undone, call workspace_undo(action='redo')."
+    let body = "IMPORTANT:\n- Conversation history was NOT changed. Re-read any affected file before relying on earlier tool output.\n- Only `/workspace` filesystem changes were reverted. External side effects (`git push`, HTTP requests, API calls, or writes outside `/workspace`) are NOT undone.\n- To restore what was undone, call workspace_undo(action='redo')."
     UndoResponse {
         status: .Ok,
         active_head: new_head,
@@ -380,7 +380,7 @@ priv fn handle_redo(
         detached_layers: [],
         invalidated_hashline: true,
         message: "Redid ${format_layer_summary(next)}. `/workspace` is now at ${next.id}.",
-        body: "IMPORTANT:\n- Conversation history was NOT changed. Re-read any affected file before relying on earlier tool output.\n- Hashline snapshots were invalidated; re-read files before calling `hashline_edit`.",
+        body: "IMPORTANT:\n- Conversation history was NOT changed. Re-read any affected file before relying on earlier tool output.",
     }
 }
 

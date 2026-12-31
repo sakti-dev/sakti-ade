@@ -94,9 +94,6 @@ priv layer OnboardingChildReads(
     host_blood.projects.onboarding.Store, host_blood.toolkits.workspace.Access, host_blood.toolkits.workspace.Scan,
     host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.os.Libc,
 } {
-    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
-        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
-
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if host_blood.toolkits.codemode.Cancellation.requested(scope) { return onboarding_tool_refused("interrupted") }
         let absolute = host_blood.toolkits.workspace.external_scan_call(external, call) catch {
@@ -104,7 +101,7 @@ priv layer OnboardingChildReads(
         }
         if absolute is .Some(reply) { return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: reply } }
         if !project_selected { return onboarding_tool_refused("unknown_project") }
-        snapshots.with { mut stored => host_blood.projects.onboarding.onboarding_workspace_tool(parent, call, mut stored) }
+        host_blood.projects.onboarding.onboarding_workspace_tool(parent, call)
     }
 }
 

@@ -1,0 +1,219 @@
+namespace host_blood.toolkits.workspace
+
+// Exact port of oh-my-pi v19.9.1 `crates/edit/src/modes/sloppy/types.rs`
+// plus the session no-op guard slice of `crates/edit/src/store.rs`.
+
+pub const SLOPPY_GAP: str = "\u{2026}"
+pub const SLOPPY_DEFUSED_HEADER: str = "@@\u{200b}"
+pub const SLOPPY_MAX_CANDIDATES: u64 = 200u64
+pub const SLOPPY_MAX_COMBINATIONS: u64 = 20000u64
+pub const SLOPPY_NOOP_HARD_LIMIT: u32 = 3u32
+
+pub const SLOPPY_OPERATIONS_HELP: str = "Use @@:find and literal old text, then @@:rep, @@:repn, @@:before or @@:after and literal new text."
+
+pub const SLOPPY_PARSE_FAILURE_NOTICE: str = "No operations were applied — the payload did not parse; re-send the full corrected payload."
+
+pub const SLOPPY_PARTIAL_NOTICE: str = "Rejected the operations below; the payload's other operations were applied. Re-send only the rejected operations — the applied ones are already in place."
+
+pub struct SloppySection {
+    pub path: str,
+    pub body: str,
+}
+
+pub struct SloppyInlineRegion {
+    pub start: u64,
+    pub end: u64,
+    pub payload: str,
+}
+
+@derive(Copy, Eq)
+pub enum SloppyPlacement {
+    Before,
+    After,
+}
+
+pub fn sloppy_placement_header(p: SloppyPlacement) -> str {
+    match p {
+        .Before => "@@:before",
+        .After => "@@:after",
+    }
+}
+
+@derive(Eq)
+pub enum SloppyRewrite {
+    Explicit { text: str },
+    Insert { text: str, at: SloppyPlacement },
+}
+
+@derive(Eq)
+pub struct SloppyOperation {
+    pub pattern_text: str,
+    pub rewrite: SloppyRewrite,
+    pub all: bool,
+    pub delete: bool,
+}
+
+@derive(Copy, Eq)
+pub struct SloppyBlockGap {
+    pub opener_indent: u64,
+    pub closer_indent: u64,
+}
+
+@derive(Copy, Eq)
+pub struct SloppyEdgeGaps {
+    pub leading: bool,
+    pub trailing: bool,
+}
+
+pub fn sloppy_edge_gaps_default() -> SloppyEdgeGaps {
+    SloppyEdgeGaps { leading: false, trailing: false }
+}
+
+@derive(Eq)
+pub enum SloppyPatternToken {
+    Literal { text: str, normalized: str },
+    Gap { capture_index: u64, line_bounded: bool, block: Option<SloppyBlockGap> },
+}
+
+pub struct SloppyParsedPattern {
+    pub tokens: Vec<SloppyPatternToken>,
+    pub edge_gaps: SloppyEdgeGaps,
+    pub literal_fallback: Option<str>,
+}
+
+pub struct SloppyNormalizedText {
+    pub text: str,
+    pub starts: Vec<u64>,
+    pub ends: Vec<u64>,
+}
+
+@derive(Copy, Eq)
+pub struct SloppyOccurrence {
+    pub start: u64,
+    pub end: u64,
+    pub distance: u64,
+    pub punctuation_edits: u64,
+}
+
+@derive(Eq)
+pub struct SloppyCandidate {
+    pub start: u64,
+    pub end: u64,
+    pub captures: Vec<str>,
+    pub tuple: Vec<u64>,
+    pub literal_gaps: bool,
+    pub fuzzy: bool,
+}
+
+pub fn sloppy_candidate_literal(start: u64, end: u64) -> SloppyCandidate {
+    SloppyCandidate {
+        start: start,
+        end: end,
+        captures: [],
+        tuple: [],
+        literal_gaps: false,
+        fuzzy: false,
+    }
+}
+
+pub struct SloppyCandidateResult {
+    pub candidates: Vec<SloppyCandidate>,
+    pub overflow: bool,
+}
+
+pub struct SloppyPlannedEdit {
+    pub start: u64,
+    pub end: u64,
+    pub replacement: str,
+    pub operation_number: u64,
+}
+
+@derive(Copy, Eq)
+pub enum SloppyApplyPass {
+    Stage,
+    Preview,
+    Streaming,
+}
+
+pub fn sloppy_pass_streaming(p: SloppyApplyPass) -> bool {
+    match p {
+        .Streaming => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SloppyErrorKind {
+    Parse,
+    Matched,
+    NoChange,
+}
+
+pub fn sloppy_error_kind_code(k: SloppyErrorKind) -> str {
+    match k {
+        .Parse => "parse",
+        .Matched => "matched",
+        .NoChange => "no_change",
+    }
+}
+
+pub struct SloppyError {
+    pub kind: SloppyErrorKind,
+    pub message: str,
+}
+
+pub fn sloppy_err_parse(message: str) -> SloppyError {
+    SloppyError { kind: .Parse, message: message.clone() }
+}
+
+pub fn sloppy_err_matched(message: str) -> SloppyError {
+    SloppyError { kind: .Matched, message: message.clone() }
+}
+
+pub fn sloppy_err_no_change(message: str) -> SloppyError {
+    SloppyError { kind: .NoChange, message: message.clone() }
+}
+
+pub enum SloppyApplied {
+    Changed { text: str, rejected: Option<SloppyError>, edits_applied: u64 },
+    Unchanged { error: SloppyError },
+}
+
+@derive(Copy, Eq)
+pub struct SloppyNoopEntry {
+    pub payload_hash: u64,
+    pub count: u32,
+}
+
+pub struct SloppyNoopStore {
+    pub noop: Map<str, SloppyNoopEntry>,
+}
+
+pub fn sloppy_noop_store_new() -> SloppyNoopStore {
+    SloppyNoopStore { noop: Map.new() }
+}
+
+pub fn sloppy_noop_peek(store: SloppyNoopStore, path: str, payload: u64) -> (u32, bool) {
+    let count: u32 = match store.noop.lookup(path) {
+        .Some(entry) => {
+            if entry.payload_hash == payload { entry.count + 1u32 } else { 1u32 }
+        },
+        .None => 1u32,
+    }
+    (count, count >= SLOPPY_NOOP_HARD_LIMIT)
+}
+
+pub fn sloppy_noop_record(mut store: SloppyNoopStore, path: str, payload: u64) -> (u32, bool) {
+    let count: u32 = match store.noop.lookup(path.clone()) {
+        .Some(entry) => {
+            if entry.payload_hash == payload { entry.count + 1u32 } else { 1u32 }
+        },
+        .None => 1u32,
+    }
+    store.noop.insert(path.clone(), SloppyNoopEntry { payload_hash: payload, count: count })
+    (count, count >= SLOPPY_NOOP_HARD_LIMIT)
+}
+
+pub fn sloppy_noop_reset(mut store: SloppyNoopStore, path: str) {
+    let _ = store.noop.remove(path)
+}

@@ -31,20 +31,17 @@ priv fn cp_call_with(
     root: str,
     can_write: bool,
     patch: str,
-    mut store: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
     provide { Access.CpFixed(root.clone(), can_write) } {
         workspace_canonical_patch(
             cp_scope(), CP_PROJECT,
             std.json.encode(CanonicalPatchArgs { input: patch.clone() }),
-            mut store,
         )
     }
 }
 
 priv fn cp_call(root: str, patch: str) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
-    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
-    cp_call_with(root, true, patch, mut store)
+    cp_call_with(root, true, patch)
 }
 
 priv fn cp_decode(reply: host_blood.toolkits.codemode.ToolReply) -> CanonicalPatchReply fails { std.json.Bad } {
@@ -201,10 +198,9 @@ test "canonical patch: partial execution survives a runtime failure; parse refus
         assert third.result_json.contains("\"code\":\"invalid_path\"")
         assert cp_read(std.path.join(root, "never.txt")) == "missing"
 
-        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
         let unknown_args = provide { Access.CpFixed(root.clone(), true) } {
             workspace_canonical_patch(
-                cp_scope(), CP_PROJECT, "{\"input\":\"x\",\"extra\":true}", mut store,
+                cp_scope(), CP_PROJECT, "{\"input\":\"x\",\"extra\":true}",
             )
         }
         assert !unknown_args.ok
@@ -238,8 +234,7 @@ test "canonical patch: refused path, read-only grant and symlink entry refuse be
         assert cp_read(std.path.join(ext.path(), "victim.txt")) == "safe\n"
 
         let readonly_patch = "*** Begin Patch\n*** Add File: ro.txt\n+nope\n*** End Patch"
-        let ro_store: HashlineSnapshotStore = HashlineSnapshotStore.new()
-        let ro_reply = cp_call_with(root.clone(), false, readonly_patch, mut ro_store)
+        let ro_reply = cp_call_with(root.clone(), false, readonly_patch)
         assert !ro_reply.ok
         assert ro_reply.result_json.contains("\"code\":\"forbidden\"")
         assert cp_read(std.path.join(root, "ro.txt")) == "missing"
@@ -382,25 +377,12 @@ test "canonical patch: stale snapshots are invalidated only after complete succe
         std.sys.write_text(std.path.join(root, "src.txt"), "a\nb\n")?
         std.sys.write_text(std.path.join(root, "dest.txt"), "old\n")?
         std.sys.write_text(std.path.join(root, "failure.txt"), "x\n")?
-        let canonical_root = std.path.resolve(root.clone())?
-        let src_path = std.path.join(canonical_root.clone(), "src.txt")
-        let dest_path = std.path.join(canonical_root.clone(), "dest.txt")
-        let failure_path = std.path.join(canonical_root.clone(), "failure.txt")
-        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
-        let _ = HashlineSnapshotStore.record(mut store, src_path.clone(), "a\nb\n", [])
-        let _ = HashlineSnapshotStore.record(mut store, dest_path.clone(), "old\n", [])
-        let _ = HashlineSnapshotStore.record(mut store, failure_path.clone(), "x\n", [])
-
         let patch = "*** Begin Patch\n*** Update File: src.txt\n*** Move to: dest.txt\n@@\n-a\n+A\n*** End Patch"
-        let reply = cp_call_with(root.clone(), true, patch, mut store)
+        let reply = cp_call_with(root.clone(), true, patch)
         assert reply.ok
-        assert HashlineSnapshotStore.head_tag(store, src_path) is .None
-        assert HashlineSnapshotStore.head_tag(store, dest_path.clone()) is .None
-        assert HashlineSnapshotStore.head_tag(store, failure_path.clone()) is .Some(_)
 
         let partial = "*** Begin Patch\n*** Add File: first.txt\n+first\n*** Update File: missing.txt\n@@\n-old\n+new\n*** End Patch"
-        let failed = cp_call_with(root.clone(), true, partial, mut store)
+        let failed = cp_call_with(root.clone(), true, partial)
         assert !failed.ok
-        assert HashlineSnapshotStore.head_tag(store, failure_path) is .Some(_)
     }
 }

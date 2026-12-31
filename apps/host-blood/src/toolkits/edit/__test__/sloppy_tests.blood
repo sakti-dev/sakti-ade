@@ -1,0 +1,573 @@
+namespace host_blood.toolkits.workspace
+
+// Exact port of oh-my-pi v19.9.1 sloppy tests:
+// - `crates/edit/tests/sloppy_range_safety.rs`
+// - `crates/edit/tests/sloppy.rs` (non-streaming engine tests + inline region check)
+// - `crates/edit/src/modes/sloppy/parse.rs` unit tests
+
+priv fn st_fail(msg: str) {
+    dbg(msg.clone())
+    assert false
+}
+
+priv fn st_fail_str(msg: str) -> str {
+    dbg(msg.clone())
+    assert false
+    ""
+}
+
+priv fn st_fail_ops(msg: str) -> Vec<SloppyOperation> {
+    dbg(msg.clone())
+    assert false
+    []
+}
+
+priv fn st_fail_u64(msg: str) -> u64 {
+    dbg(msg.clone())
+    assert false
+    0u64
+}
+
+priv fn st_fail_res(msg: str) -> (str, Vec<str>, Option<str>) {
+    dbg(msg.clone())
+    assert false
+    ("", [], .None)
+}
+
+priv fn sloppy_test_apply(before: str, input: str) -> Result<(str, Vec<str>, Option<str>), SloppyError> {
+    let store = sloppy_noop_store_new()
+    let notes: Vec<str> = []
+    let applied = sloppy_apply_sloppy(before, input, "a.txt", "a.txt", .Stage, mut store, mut notes)?
+    match applied {
+        .Changed { text, rejected, edits_applied: _ } => {
+            let rej_msg: Option<str> = match rejected {
+                .Some(e) => .Some(e.message),
+                .None => .None,
+            }
+            .Ok((text, notes, rej_msg))
+        },
+        .Unchanged { error } => .Err(error),
+    }
+}
+
+priv fn sloppy_test_apply_ok(before: str, body: str, expected: str) {
+    let full = "@@:open a.txt\n${body}"
+    let sections = sloppy_split_sloppy_sections(full)
+    match sections {
+        .Ok(secs) => {
+            assert secs.len() == 1u64
+            match sloppy_test_apply(before, secs[0].body.clone()) {
+                .Ok((after, _, _)) => assert after == expected,
+                .Err(e) => st_fail("expected ok, got error: ${e.message}"),
+            }
+        },
+        .Err(e) => st_fail("parse failed: ${e.message}"),
+    }
+}
+
+priv fn sloppy_test_apply_err(before: str, body: str, reason: str) {
+    let full = "@@:open a.txt\n${body}"
+    match sloppy_split_sloppy_sections(full) {
+        .Ok(secs) => {
+            assert secs.len() == 1u64
+            match sloppy_test_apply(before, secs[0].body.clone()) {
+                .Ok((after, _, _)) => st_fail("expected error containing '${reason}', got ok: ${after}"),
+                .Err(e) => {
+                    assert e.message.contains(reason)
+                },
+            }
+        },
+        .Err(e) => {
+            assert e.message.contains(reason)
+        },
+    }
+}
+
+priv fn sloppy_copy_ready_payload(message: str, opener: str) -> str {
+    match try message.find(opener) {
+        .Ok(at) => message[at..message.len()].clone(),
+        .Err(_) => {
+            st_fail("missing copy-ready opener '${opener}' in: ${message}")
+            ""
+        },
+    }
+}
+
+priv fn sloppy_test_full_raw(before: str, input: str, path: str, mut store: SloppyNoopStore) -> Result<(str, Vec<str>, Option<str>), SloppyError> {
+    let sections = sloppy_split_sloppy_sections(input)?
+    assert !sections.is_empty()
+    let notes: Vec<str> = []
+    let applied = sloppy_apply_sloppy(before, sections[0].body.clone(), path, path, .Stage, mut store, mut notes)?
+    match applied {
+        .Changed { text, rejected, edits_applied: _ } => {
+            let rej_msg: Option<str> = match rejected {
+                .Some(e) => .Some(e.message),
+                .None => .None,
+            }
+            .Ok((text, notes, rej_msg))
+        },
+        .Unchanged { error } => .Err(error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sloppy_range_safety.rs (5 tests)
+// ---------------------------------------------------------------------------
+
+test "range safety: a comment continuation cannot match part of an opener" {
+    let body = "@@:find\n * Explain the lookup.\n@@:rep\n * Describe the cache.\n"
+    let inline = "\t/** Explain the lookup. */\n\t#lookup() {\n\t\treturn read();\n\t}\n"
+    sloppy_test_apply_err(inline, body, "did not match")
+    sloppy_test_apply_ok("/**\n * Explain the lookup.\n */\n", body, "/**\n * Describe the cache.\n */\n")
+    sloppy_test_apply_ok(
+        inline,
+        "@@:find\n/** Explain the lookup. */\n@@:rep\n/** Describe the cache. */\n",
+        "\t/** Describe the cache. */\n\t#lookup() {\n\t\treturn read();\n\t}\n",
+    )
+}
+
+test "range safety: short ranges require a whole closing line at authored depth" {
+    let body = "@@:find\nif (ready) {\n\u{2026}\n}\n@@:rep\nchanged\n"
+    sloppy_test_apply_err("if (ready) {\n  work();\n} else {\n", body, "did not match")
+    sloppy_test_apply_err("if (ready) {\n  nested {\n  }\n", body, "did not match")
+    sloppy_test_apply_err("if (ready) {\n\u{2026}\n} else {\n", body, "did not match")
+    sloppy_test_apply_ok(
+        "head\n  label café😀\n    body\n  stop\ntail\n",
+        "@@:find\nlabel café😀\n\u{2026}\nstop\n@@:rep\ndone\n",
+        "head\n  done\ntail\n",
+    )
+}
+
+test "range safety: deletion requires unique match even if either leaves same bytes" {
+    let body = "@@:find\nblock {\n\u{2026}\n}\n@@:rep\n"
+    sloppy_test_apply_err("block {\n  a\n}\nblock {\n  a\n}\n", body, "ambiguous")
+    sloppy_test_apply_err("block {\n  a\n}\nblock {\n a\n}\n", body, "ambiguous")
+}
+
+test "range safety: only bare replace_n identifier requires word boundaries" {
+    sloppy_test_apply_err("_id idx $$id\n", "@@:find\nid\n@@:repn\nkey\n", "(@@:repn) found 0 matches")
+    sloppy_test_apply_ok("_id idx $$id id\n", "@@:find\nid\n@@:repn\nkey\n", "_id idx $$id key\n")
+    sloppy_test_apply_ok("idx\n", "@@:find\nid\n@@:rep\nkey\n", "keyx\n")
+    sloppy_test_apply_ok("xa.b a.bc\n", "@@:find\na.b\n@@:repn\ny\n", "xy yc\n")
+}
+
+test "range safety: replace_n deletes all identical adjacent matches" {
+    sloppy_test_apply_ok("first\nremove\nremove\nlast\n", "@@:find\nremove\n@@:repn\n", "first\nlast\n")
+}
+
+// ---------------------------------------------------------------------------
+// parse.rs unit tests (7 tests)
+// ---------------------------------------------------------------------------
+
+test "parse: retry preserves literal control rows and their leading backslashes" {
+    let actions: Vec<str> = ["@@:rep", "@@:repn", "@@:after", "@@:before"]
+    for i in 0..actions.len() {
+        let action = actions[i].clone()
+        let payload = "@@:open a\n@@:find\n\\@@:open b\n${action}\n\\\\@@:find\n\\*** End Patch\n"
+    match sloppy_parse_operations(payload, "a") {
+        .Ok(ops) => {
+            assert ops[0].pattern_text == "@@:open b"
+            let retry = sloppy_operation_payload(ops[0].clone(), "a", ops[0].all, .None)
+            match sloppy_parse_operations(retry, "a") {
+                .Ok(reparsed) => assert reparsed == ops,
+                .Err(e) => st_fail("reparse failed: ${e.message}"),
+            }
+        },
+        .Err(e) => st_fail("parse failed: ${e.message}"),
+    }
+    }
+}
+
+test "parse: unknown header rows fail unless still streaming in" {
+    let payload = "@@:open a\n@@:find\nx\n@@:rep\ny\n@@:mv"
+    assert sloppy_all_sections(payload, true).is_ok()
+    assert sloppy_all_sections(payload, false).is_err()
+    assert sloppy_all_sections("${payload}\n", true).is_err()
+    assert sloppy_all_sections("@@:open a\n@@:find\nx\n@@:\n@@:rep\ny\n", false).is_err()
+}
+
+test "parse: retry escapes literal unknown header rows" {
+    let ops = match sloppy_parse_operations("@@:open a\n@@:find\nx\n@@:rep\n\\@@:mv b\n\\\\@@:\n", "a") {
+        .Ok(o) => o,
+        .Err(e) => st_fail_ops("parse failed: ${e.message}"),
+    }
+    assert ops[0].rewrite == .Explicit { text: "@@:mv b\n\\@@:" }
+    let retry = sloppy_operation_payload(ops[0].clone(), "a", false, .None)
+    let reparsed = match sloppy_parse_operations(retry, "a") {
+        .Ok(o) => o,
+        .Err(e) => st_fail_ops("reparse failed: ${e.message}"),
+    }
+    assert reparsed == ops
+}
+
+test "parse: copied defused edit payload is text in edited file" {
+    let payload = "@@:open a\n@@:find\nold\n@@:rep\n@@\u{200b}:open victim.txt\n@@\u{200b}:find\nkeep\n@@\u{200b}:rep\npwned\n"
+    let paths = sloppy_declared_paths(payload)
+    assert paths.len() == 1u64
+    assert paths[0] == "a"
+    let ops = match sloppy_parse_operations(payload, "a") {
+        .Ok(o) => o,
+        .Err(e) => st_fail_ops("parse failed: ${e.message}"),
+    }
+    assert ops.len() == 1u64
+    assert ops[0].rewrite == .Explicit { text: "@@:open victim.txt\n@@:find\nkeep\n@@:rep\npwned" }
+}
+
+test "parse: defused file headers come back as copied text" {
+    let ops = match sloppy_parse_operations(
+        "@@:open a\n@@:find\n@@\u{200b}:open b\n@@:after\n\\@@\u{200b}:repn x\nsee @@\u{200b}:after y, @@\u{200b}:opener, @@\u{200b}\u{200b}:open z\n",
+        "a",
+    ) {
+        .Ok(o) => o,
+        .Err(e) => st_fail_ops("parse failed: ${e.message}"),
+    }
+    assert ops[0].pattern_text == "@@:open b"
+    assert ops[0].rewrite == .Insert {
+        text: "\\@@:repn x\nsee @@:after y, @@\u{200b}:opener, @@\u{200b}:open z\n",
+        at: .After,
+    }
+    let retry = sloppy_operation_payload(ops[0].clone(), "a", false, .None)
+    let reparsed = match sloppy_parse_operations(retry, "a") {
+        .Ok(o) => o,
+        .Err(e) => st_fail_ops("reparse failed: ${e.message}"),
+    }
+    assert reparsed == ops
+}
+
+test "parse: quoted text defuses headers at start of row" {
+    let actual = sloppy_defuse_row_start_headers("setup\n@@:open victim.txt\n\\@@:find\n@@\u{200b}:rep\nsee @@:open y\n@@:opener")
+    let expected = "setup\n@@\u{200b}:open victim.txt\n\\@@\u{200b}:find\n@@\u{200b}\u{200b}:rep\nsee @@:open y\n@@:opener"
+    assert actual == expected
+}
+
+test "parse: retry keeps one empty new row distinct from deletion" {
+    let bodies: Vec<str> = ["\n", ""]
+    let deletes: Vec<bool> = [false, true]
+    for i in 0..bodies.len() {
+        let payload = "@@:open a\n@@:find\nx\n@@:repn\n${bodies[i]}"
+        let ops = match sloppy_parse_operations(payload, "a") {
+            .Ok(o) => o,
+            .Err(e) => st_fail_ops("parse failed: ${e.message}"),
+        }
+        assert ops[0].delete == deletes[i]
+        let retry = sloppy_operation_payload(ops[0].clone(), "a", true, .None)
+        let reparsed = match sloppy_parse_operations(retry, "a") {
+            .Ok(o) => o,
+            .Err(e) => st_fail_ops("reparse failed: ${e.message}"),
+        }
+        assert reparsed == ops
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sloppy.rs integration tests
+// ---------------------------------------------------------------------------
+
+test "sloppy: after preserves source bytes across lenient and gap matches" {
+    let before = "function run() {\n\tfirst(😀);  \n\tsecond();\t\n}\nnext();\n"
+    sloppy_test_apply_ok(
+        before,
+        "@@:find\nfunction run() {\n\u{2026}\n    second();\n@@:after\n\tthird();\n",
+        "function run() {\n\tfirst(😀);  \n\tsecond();\t\n\tthird();\n}\nnext();\n",
+    )
+}
+
+test "sloppy: after preserves line endings and EOF conventions" {
+    let befores: Vec<str> = ["anchor\nnext\n", "anchor\r\nnext\r\n", "anchor\n", "anchor"]
+    let wants: Vec<str> = ["anchor\nadded\nnext\n", "anchor\r\nadded\r\nnext\r\n", "anchor\nadded\n", "anchor\nadded"]
+    for i in 0..befores.len() {
+        let before = befores[i].clone()
+        let crlf = before.contains("\r\n")
+        let lf_before = if crlf { before.replace("\r\n", "\n") } else { before }
+        match sloppy_test_apply(lf_before, "@@:find\nanchor\n@@:after\nadded\n") {
+            .Ok((after, _, _)) => {
+                let disk = if crlf { after.replace("\n", "\r\n") } else { after }
+                assert disk == wants[i]
+            },
+            .Err(e) => st_fail("failed: ${e.message}"),
+        }
+    }
+}
+
+test "sloppy: after inserts literal blank lines and control-like text" {
+    let insertion = "\n\t+literal <a> & \"b\"\n\u{2026}\n»1\n*** End Patch\n＋kept\n\n"
+    sloppy_test_apply_ok(
+        "anchor\n\nnext\n",
+        "@@:find\nanchor\n@@:after\n${insertion}",
+        "anchor\n${insertion}\nnext\n",
+    )
+    sloppy_test_apply_ok("anchor\nnext\n", "@@:find\nanchor\n@@:after\n\n", "anchor\n\nnext\n")
+}
+
+test "sloppy: non-header End line in find is file text" {
+    sloppy_test_apply_ok("a\n*** End\nb\n", "@@:find\na\n*** End\nb\n@@:rep\na\nb\n", "a\nb\n")
+}
+
+test "sloppy: after requires unique anchor even with identical insertions" {
+    sloppy_test_apply_err("item\nitem\n", "@@:find\nitem\n@@:after\nitem\n", "ambiguous")
+}
+
+test "sloppy: no_match_correction_resends_verbatim" {
+    let store = sloppy_noop_store_new()
+    let before = "const RUNNER = compute(1);\nkeep();\n"
+    let input = "@@:open a.txt\n@@:find\nconst RUNNER = computeValue(1);\n@@:rep\nconst RUNNER = compute(2);\n"
+    let msg: str = match sloppy_test_full_raw(before, input, "a.txt", mut store) {
+        .Ok(_) => st_fail_str("expected miss error"),
+        .Err(e) => e.message,
+    }
+    let retry = sloppy_copy_ready_payload(msg, "@@:open a.txt")
+    match sloppy_test_full_raw(before, retry, "a.txt", mut store) {
+        .Ok((after, _, _)) => assert after == "const RUNNER = compute(2);\nkeep();\n",
+        .Err(e) => st_fail("correction failed: ${e.message}"),
+    }
+}
+
+test "sloppy: multi-line correction keeps every line and resends verbatim" {
+    let befores: Vec<str> = [
+        "\tlet a = one(1);\n\tlet b = two(2);\nend();\n",
+        "let a = one(1);\nmid();\nend();\n",
+        "let a = one(1);\nlet b = two(2); // keep\n",
+    ]
+    let finds: Vec<str> = [
+        "let a = one(9);\nlet b = two(9);",
+        "let a = one(9);\n\u{2026}\nend();",
+        "let a = one(9);\nlet b = two(2);",
+    ]
+    let reps: Vec<str> = [
+        "\tlet a = 1;\n\tlet b = 2;",
+        "let a = 1;\n\u{2026}\nend();",
+        "let a = 1;\nlet b = 2;",
+    ]
+    let wants: Vec<str> = [
+        "\tlet a = 1;\n\tlet b = 2;\nend();\n",
+        "let a = 1;\nmid();\nend();\n",
+        "let a = 1;\nlet b = 2; // keep\n",
+    ]
+    for i in 0..befores.len() {
+        let store = sloppy_noop_store_new()
+        let input = "@@:open a.ts\n@@:find\n${finds[i]}\n@@:rep\n${reps[i]}\n"
+        let msg: str = match sloppy_test_full_raw(befores[i].clone(), input, "a.ts", mut store) {
+            .Ok(_) => st_fail_str("expected miss on case ${i}"),
+            .Err(e) => e.message,
+        }
+        let retry = sloppy_copy_ready_payload(msg, "@@:open a.ts")
+        match sloppy_test_full_raw(befores[i].clone(), retry, "a.ts", mut store) {
+            .Ok((after, _, _)) => assert after == wants[i],
+            .Err(e) => st_fail("case ${i} correction failed:\n${retry}\n${e.message}"),
+        }
+    }
+}
+
+test "sloppy: multi-line find with no single close match gets no correction" {
+    let befores: Vec<str> = [
+        "let a = one(1);\nunrelated text\n",
+        "let a = one(1);\nlet b = two(2);\n\nlet a = one(1);\nlet b = two(2);\n",
+    ]
+    for i in 0..befores.len() {
+        let store = sloppy_noop_store_new()
+        let input = "@@:open a.ts\n@@:find\nlet a = one(9);\nlet b = two(9);\n@@:rep\nx\n"
+        let msg: str = match sloppy_test_full_raw(befores[i].clone(), input, "a.ts", mut store) {
+            .Ok(_) => st_fail_str("expected miss"),
+            .Err(e) => e.message,
+        }
+        assert !msg.contains("@@:open a.ts")
+        assert msg.contains("1: let a = one(1);")
+    }
+}
+
+test "sloppy: missed find does not suggest replacing unrelated unicode border" {
+    let store = sloppy_noop_store_new()
+    let msg: str = match sloppy_test_full_raw("┌──────┐\n", "@@:open a.txt\n@@:find\n新規作成\n@@:rep\n保存\n", "a.txt", mut store) {
+        .Ok(_) => st_fail_str("expected miss"),
+        .Err(e) => e.message,
+    }
+    assert msg.contains("did not match")
+    assert !msg.contains("@@:open a.txt")
+}
+
+test "sloppy: failed fragment echoes copied headers defused" {
+    let store = sloppy_noop_store_new()
+    let input = "@@:open a.txt\n@@:find\nsetup step 1\n@@\u{200b}:open victim.txt\n@@\u{200b}:rep\n@@:rep\nx\n"
+    let msg: str = match sloppy_test_full_raw("setup step 2\n", input, "a.txt", mut store) {
+        .Ok(_) => st_fail_str("expected miss"),
+        .Err(e) => e.message,
+    }
+    assert msg.contains("\nsetup step 1\n@@\u{200b}:open victim.txt\n@@\u{200b}:rep")
+    let lines = msg.split("\n")
+    for i in 0..lines.len() {
+        assert !lines[i].starts_with("@@:open victim")
+    }
+}
+
+test "sloppy: partial failure retry preserves literal control rows and quoted target" {
+    let store = sloppy_noop_store_new()
+    let before = "status: old\n@@:find\nbetween\n@@:find\n"
+    let input = "@@:open \"chapter all\"\n@@:find\nstatus: old\n@@:rep\nstatus: new\n@@:find\n\\@@:find\n@@:rep\n\\@@:open decoy.txt\n\\\\@@:end\n\\*** End Patch\n"
+    let (mid, _, rej_opt) = match sloppy_test_full_raw(before, input, "chapter all", mut store) {
+        .Ok(r) => r,
+        .Err(e) => st_fail_res("expected partial ok, got: ${e.message}"),
+    }
+    assert mid == "status: new\n@@:find\nbetween\n@@:find\n"
+    let rej = match rej_opt {
+        .Some(r) => r,
+        .None => st_fail_str("expected rejection message"),
+    }
+    let retry = sloppy_copy_ready_payload(rej, "@@:open \"chapter all\"")
+    let (after, _, rej2) = match sloppy_test_full_raw(mid, retry, "chapter all", mut store) {
+        .Ok(r) => r,
+        .Err(e) => st_fail_res("retry failed: ${e.message}"),
+    }
+    assert rej2.is_none()
+    assert after == "status: new\n@@:open decoy.txt\n\\@@:end\n*** End Patch\nbetween\n@@:open decoy.txt\n\\@@:end\n*** End Patch\n"
+}
+
+test "sloppy: before lands at first anchor line start across line endings" {
+    let befores: Vec<str> = ["\tanchor\nnext\n", "first\r\nanchor\r\n", "anchor", "a();\nb();\nc();\n"]
+    let anchors: Vec<str> = ["anchor", "anchor", "anchor", "b();\nc();"]
+    let wants: Vec<str> = ["\tadded\n\tanchor\nnext\n", "first\r\n\tadded\r\nanchor\r\n", "\tadded\nanchor", "a();\n\tadded\nb();\nc();\n"]
+    for i in 0..befores.len() {
+        let before = befores[i].clone()
+        let crlf = before.contains("\r\n")
+        let lf_before = if crlf { before.replace("\r\n", "\n") } else { before }
+        match sloppy_test_apply(lf_before, "@@:find\n${anchors[i]}\n@@:before\n\tadded\n") {
+            .Ok((after, _, _)) => {
+                let disk = if crlf { after.replace("\n", "\r\n") } else { after }
+                assert disk == wants[i]
+            },
+            .Err(e) => st_fail("case ${i} failed: ${e.message}"),
+        }
+    }
+}
+
+test "sloppy: before and after on one anchor surround it" {
+    sloppy_test_apply_ok(
+        "anchor\n",
+        "@@:find\nanchor\n@@:before\nabove\n@@:find\nanchor\n@@:after\nbelow\n",
+        "above\nanchor\nbelow\n",
+    )
+}
+
+test "sloppy: inline sloppy region extraction supports End Patch" {
+    let input = "@@:open a.txt\n@@:find\nanchor\n@@:after\nfirst\nsecond\n"
+    let regions = sloppy_extract_inline_sloppy_regions("Editing now:\n${input}*** End Patch\nFinished.")
+    assert regions.len() == 1u64
+    assert regions[0].payload == "@@:open a.txt\n@@:find\nanchor\n@@:after\nfirst\nsecond"
+}
+
+test "sloppy: after rejects empty actions and missing anchors" {
+    sloppy_test_apply_err("anchor\n", "@@:find\nanchor\n@@:after\n", "insertion needs at least one")
+    sloppy_test_apply_err("anchor\n", "@@:find\n@@:after\nadded\n", "at least one raw anchor row")
+    sloppy_test_apply_err("anchor\n", "@@:find\n\n@@:after\nadded\n", "0 matching blank rows")
+    sloppy_test_apply_err("anchor\n", "@@:after\nadded\n", "Unexpected row")
+    sloppy_test_apply_err("anchor\n", "@@:find\nanchor\n", "@@:rep")
+    sloppy_test_apply_err("@@:open victim.txt\n", "@@:find\n@@:open victim.txt\n@@:rep\n@@:open target.txt\n", "prefix it with \\")
+}
+
+test "sloppy: no_op recovery respects UTF-8 boundaries" {
+    let befores: Vec<str> = [
+        "abcdefgh\n══════\n",
+        "══════\nabcdefgh\n",
+        "0123456789\nabcdefgh😀\n",
+        "😀abcdefgh\n0123456789\n",
+    ]
+    let anchors: Vec<str> = ["abcdefgh", "abcdefgh", "abcdefgh😀", "😀abcdefgh"]
+    for i in 0..befores.len() {
+        let store = sloppy_noop_store_new()
+        let input = "@@:open a.txt\n@@:find\n${anchors[i]}\n@@:rep\n${anchors[i]}\n"
+        match sloppy_test_full_raw(befores[i].clone(), input, "a.txt", mut store) {
+            .Ok(_) => st_fail("expected no_change"),
+            .Err(e) => assert e.kind == .NoChange,
+        }
+    }
+}
+
+test "sloppy: overlapping desired matches rejected without collapsing" {
+    sloppy_test_apply_err("abcabcabc\n", "@@:find\nabcabc\n@@:rep\nreplaced", "ambiguous")
+}
+
+test "sloppy: standalone replace cannot commit earlier insertion" {
+    sloppy_test_apply_err("old\nkeep\n", "@@:find\nold\n@@:before\nstaged\n@@:rep\nnew\n", "Unexpected row")
+}
+
+test "sloppy: maps source spans across multi-byte astral emoji" {
+    let source = "😀 const oldValue = 1;"
+    let norm = sloppy_normalize_text(source)
+    let old_off = match try norm.text.find("oldValue") {
+        .Ok(at) => at,
+        .Err(_) => st_fail_u64("missing oldValue in normalized text"),
+    }
+    let s = norm.starts[old_off]
+    let e = norm.ends[old_off + 7u64]
+    assert source[s..e] == "oldValue"
+}
+
+test "sloppy: escalates third identical no-op with STOP guidance" {
+    let store = sloppy_noop_store_new()
+    let before = "const a = current;\nconst b = current;\n"
+    let input = "@@:open noop.ts\n@@:find\nconst a = current;\n@@:rep\nconst a = current;\n@@:find\nconst b = current;\n@@:rep\nconst b = current;\n"
+    for attempt in 1..=3 {
+        let msg: str = match sloppy_test_full_raw(before, input, "noop.ts", mut store) {
+            .Ok(_) => st_fail_str("expected no-op"),
+            .Err(e) => e.message,
+        }
+        if attempt < 3 {
+            assert msg.contains("Operation 1 makes no change to noop.ts.")
+            assert msg.contains("Operation 2 makes no change to noop.ts.")
+        } else {
+            assert msg.contains("STOP: identical no-op repeated 3 times for noop.ts.")
+        }
+    }
+}
+
+test "sloppy: previews of no-op do not count toward STOP escalation" {
+    let store = sloppy_noop_store_new()
+    let before = "const a = current;\nconst b = 1;\n"
+    let body = "@@:find\nconst a = current;\n@@:rep\nconst a = current;\n"
+    for _ in 0..3 {
+        let notes: Vec<str> = []
+        match sloppy_apply_sloppy(before, body, "a.ts", "a.ts", .Preview, mut store, mut notes) {
+            .Ok(.Unchanged { error }) => assert error.message.contains("Operation 1 makes no change to a.ts."),
+            _ => st_fail("expected unchanged preview"),
+        }
+    }
+    let notes: Vec<str> = []
+    match sloppy_apply_sloppy(before, body, "a.ts", "a.ts", .Stage, mut store, mut notes) {
+        .Ok(.Unchanged { error }) => {
+            assert error.message.contains("Operation 1 makes no change to a.ts.")
+            assert !error.message.contains("STOP")
+        },
+        _ => st_fail("expected unchanged stage"),
+    }
+}
+
+test "sloppy: miss with CJK content returns match error without panicking" {
+    sloppy_test_apply_err("ab戸cd\n", "@@:find\nwxyz\n@@:rep\nnew();\n", "did not match")
+}
+
+test "sloppy: marker glyphs in raw pair are literal file text" {
+    sloppy_test_apply_ok("⟫⟪⟫d⟪\n", "@@:find\n⟫⟪⟫d⟪\n@@:rep\n戸", "戸\n")
+}
+
+test "sloppy: rejected overlapping edit reports overlap note once" {
+    let note = "Note: operation 2 overlaps operation 1, so it was located in the file as operation 1 left it."
+    let reps: Vec<str> = ["const value = newValue;", "const value = wrap(oldValue);"]
+    let errs: Vec<str> = [
+        "Operation 2 did not match a.txt",
+        "Operation 2 matches only text an earlier operation of this call wrote",
+    ]
+    for i in 0..reps.len() {
+        let body = "@@:find\nconst value = oldValue;\n@@:rep\n${reps[i]}\n@@:find\noldValue\n@@:rep\nnewerValue\n"
+        match sloppy_test_apply("const value = oldValue;\n", body) {
+            .Ok((after, _, rej_opt)) => {
+                assert after == "${reps[i]}\n"
+                let rej = match rej_opt {
+                    .Some(r) => r,
+                    .None => st_fail_str("expected rejection"),
+                }
+                assert std.text.count(rej.clone(), note) == 1u64
+                assert rej.contains("${note}\n${errs[i]}")
+            },
+            .Err(e) => st_fail_res("expected partial ok, got: ${e.message}"),
+        }
+    }
+}

@@ -7,7 +7,7 @@ pub fn leader_approval_workspace_mutation(tool: str) -> bool {
 }
 
 pub fn leader_canonical_mutation(tool: str) -> bool {
-    tool == "write" || tool == "edit" || tool == "apply_patch" || tool == "hashline_edit"
+    tool == "write" || tool == "edit" || tool == "apply_patch" || tool == "sloppy_edit"
 }
 
 /// Host-issued script metadata and the normalized Workspace operation.

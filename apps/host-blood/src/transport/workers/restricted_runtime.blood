@@ -7,21 +7,6 @@ priv fn restricted_provider_config() -> Option<host_blood.permissions.Restricted
     .Some(std.json.decode<host_blood.permissions.RestrictedProvider>(raw) ?? return .None)
 }
 
-priv layer RestrictedHashlineAdmission(
-    run: host_blood.contracts.PermissionRun,
-    action: host_blood.permissions.PermissionAction,
-): host_blood.toolkits.workspace.HashlineWriteAdmission needs {
-    host_blood.permissions.PermissionGate,
-    host_blood.toolkits.workspace.Access,
-} {
-    fn refuse(scope: host_blood.contracts.RunScope, path: str)
-        -> Option<host_blood.toolkits.codemode.ToolReply> {
-        if path != action.path { return .Some(worker_scan_error("mismatched_action")) }
-        let policy = host_blood.permissions.worker_tool_policy(run.mode, "hashline_edit")
-        host_blood.permissions.admit_validated(run, scope, action, policy, true)
-    }
-}
-
 priv layer RestrictedWorkspaceTools(run: host_blood.contracts.PermissionRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files,
     host_blood.toolkits.workspace.Scan,
@@ -30,9 +15,6 @@ priv layer RestrictedWorkspaceTools(run: host_blood.contracts.PermissionRun): ho
     host_blood.permissions.PermissionGate,
     std.sys.Fs,
 } {
-    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
-        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
-
     fn invoke(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
@@ -40,38 +22,16 @@ priv layer RestrictedWorkspaceTools(run: host_blood.contracts.PermissionRun): ho
         let project_id = run.project_id.clone()
         match call.name {
             "read" | "ls" | "find" | "grep" => {
-                let result = snapshots.with { mut store =>
-                    try worker_bound_scan(scope, project_id, call, mut store)
-                }
+                let result = try worker_bound_scan(scope, project_id, call)
                 match result {
                     .Ok(out) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: out },
                     .Err(error) => worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
                 }
             },
-            "hashline_edit" => {
-                let validated = match host_blood.permissions.validate_guarded_call(run, scope, call) {
-                    .Ok(value) => value,
-                    .Err(code) => return worker_scan_error(code),
-                }
-                let live = host_blood.permissions.PermissionGate.live(run) ?? return worker_scan_error("permission_unavailable")
-                if !live { return worker_scan_error("stale_attempt") }
-                provide { RestrictedHashlineAdmission(run, validated.action) } {
-                    snapshots.with { mut store =>
-                        host_blood.toolkits.workspace.workspace_hashline_edit_with_admission_and_project_names(
-                            scope, project_id, validated.call.args_json, mut store,
-                        )
-                    }
-                }
-            },
-            "edit" => snapshots.with { mut store =>
-                host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project_id, call.args_json, mut store)
-            },
-            "write" => snapshots.with { mut store =>
-                host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project_id, call.args_json, mut store)
-            },
-            "apply_patch" => snapshots.with { mut store =>
-                host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project_id, call.args_json, mut store)
-            },
+            "sloppy_edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project_id, call.args_json),
+            "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project_id, call.args_json),
+            "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project_id, call.args_json),
+            "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project_id, call.args_json),
             "workspace.edit_text" | "workspace.apply_patch" => {
                 host_blood.toolkits.workspace.structured_tool(scope, call)
             },
@@ -181,10 +141,6 @@ priv layer RestrictedPermissionTools(db_path: str, run: host_blood.contracts.Per
         if worker_mutation_project_error(run, scope, call) is .Some(code) {
             return worker_scan_error(code)
         }
-        // Hashline prepares the edit before opening or consuming permission.
-        if call.name == "hashline_edit" {
-            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
-        }
         provide { host_blood.permissions.RestrictedWorkerTools(db_path, run) } {
             host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
@@ -215,7 +171,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     tools.push("workspace.edit_text")
     tools.push("workspace.apply_patch")
     for name in worker_scan_tool_names() { tools.push(name.clone()) }
-    tools.push("hashline_edit")
+    tools.push("sloppy_edit")
     tools.push("apply_patch")
     tools.push("edit")
     tools.push("write")

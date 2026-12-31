@@ -79,12 +79,11 @@ test "canonical edit: preserves BOM and CRLF, applies aliases and reports first 
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         ce_write(std.path.join(root, "a"), "\u{FEFF}one\r\ntwo\r\nthree\r\n")?
-        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
         let parsed = canonical_edit_args("{\"path\":\"a\",\"edits\":\"[{\\\"oldText\\\":\\\"two\\\",\\\"newText\\\":\\\"2\\\"},{\\\"old_text\\\":\\\"three\\\",\\\"new_text\\\":\\\"3\\\"}]\"}") ?? return
         let result = provide {
             Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed,
         } {
-            try canonical_edit(ce_scope(), CE_PROJECT, parsed, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, parsed)
         }
         match result {
             .Ok(reply) => {
@@ -96,31 +95,20 @@ test "canonical edit: preserves BOM and CRLF, applies aliases and reports first 
             .Err(_) => assert false,
         }
         assert ce_read(std.path.join(root, "a")) == "\u{FEFF}one\r\n2\r\n3\r\n"
-        let canonical_path = std.path.join(std.path.resolve(root.clone())?, "a")
-        let head = HashlineSnapshotStore.head(store, canonical_path.clone())
-        match head {
-            .Some(snapshot) => {
-                assert snapshot.text == "one\n2\n3\n"
-                assert snapshot.tag == hashline_content_tag("one\n2\n3\n")
-                assert snapshot.seen_lines.is_empty()
-            },
-            .None => assert false,
-        }
     }
 }
 
-test "canonical edit: shorthand replaces through the tool adapter and records snapshot" {
+test "canonical edit: shorthand replaces through the tool adapter" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("sakti-ce-short")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         ce_write(std.path.join(root, "a"), "one\ntwo\nthree\n")?
-        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
         let args = "{\"path\":\"a\",\"oldText\":\"two\",\"newText\":\"2\"}"
         let reply = provide {
             Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed,
         } {
-            workspace_canonical_edit(ce_scope(), CE_PROJECT, args, mut store)
+            workspace_canonical_edit(ce_scope(), CE_PROJECT, args)
         }
         assert reply.ok
         let decoded: CanonicalEditReply = std.json.decode<CanonicalEditReply>(reply.result_json.clone())?
@@ -128,8 +116,6 @@ test "canonical edit: shorthand replaces through the tool adapter and records sn
         assert decoded.first_changed_line == 2u64
         assert decoded.edits_applied == 1u64
         assert ce_read(std.path.join(root, "a")) == "one\n2\nthree\n"
-        let canonical_path = std.path.join(std.path.resolve(root)?, "a")
-        assert HashlineSnapshotStore.head_tag(store, canonical_path) == .Some(hashline_content_tag("one\n2\nthree\n"))
     }
 }
 
@@ -139,31 +125,30 @@ test "canonical edit: rejects missing duplicate overlap and leaves file untouche
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         ce_write(std.path.join(root, "a"), "one\ntwo\nthree\n")?
-        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
         let missing = canonical_edit_args("{\"path\":\"a\",\"edits\":[{\"old_text\":\"absent\",\"new_text\":\"x\"}]}") ?? return
         let r1 = provide { Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, missing, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, missing)
         }
         assert r1 is .Err(.Conflict)
         let duplicate = canonical_edit_args("{\"path\":\"a\",\"edits\":[{\"old_text\":\"t\",\"new_text\":\"T\"}]}") ?? return
         let r2 = provide { Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, duplicate, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, duplicate)
         }
         assert r2 is .Err(.Conflict)
         let overlap = canonical_edit_args("{\"path\":\"a\",\"edits\":[{\"old_text\":\"one\\ntwo\",\"new_text\":\"A\"},{\"old_text\":\"two\\nthree\",\"new_text\":\"B\"}]}") ?? return
         let r3 = provide { Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, overlap, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, overlap)
         }
         assert r3 is .Err(.Conflict)
         assert ce_read(std.path.join(root, "a")) == "one\ntwo\nthree\n"
         let read_only = canonical_edit_args("{\"path\":\"a\",\"oldText\":\"one\",\"newText\":\"1\"}") ?? return
         let r4 = provide { Access.CeFixed(root.clone(), false), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, read_only, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, read_only)
         }
         assert r4 is .Err(.Forbidden)
         let escape = canonical_edit_args("{\"path\":\"../outside\",\"oldText\":\"one\",\"newText\":\"1\"}") ?? return
         let r5 = provide { Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, escape, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, escape)
         }
         assert r5 is .Err(.InvalidPath)
         assert ce_read(std.path.join(root, "a")) == "one\ntwo\nthree\n"
@@ -176,10 +161,9 @@ test "canonical edit: exact unified diff matches similar context and missing new
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         ce_write(std.path.join(root, "b"), "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n")?
-        let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
         let args = canonical_edit_args("{\"path\":\"b\",\"edits\":[{\"old_text\":\"b\",\"new_text\":\"B\"},{\"old_text\":\"i\",\"new_text\":\"I\"}]}") ?? return
         let result = provide { Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, args, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, args)
         }
         match result {
             .Ok(reply) => {
@@ -190,7 +174,7 @@ test "canonical edit: exact unified diff matches similar context and missing new
         ce_write(std.path.join(root, "c"), "a\nb")?
         let no_newline = canonical_edit_args("{\"path\":\"c\",\"oldText\":\"b\",\"newText\":\"c\"}") ?? return
         let result2 = provide { Access.CeFixed(root.clone(), true), Files.Host, ProjectNames.CeFixed } {
-            try canonical_edit(ce_scope(), CE_PROJECT, no_newline, mut store)
+            try canonical_edit(ce_scope(), CE_PROJECT, no_newline)
         }
         match result2 {
             .Ok(reply) => {

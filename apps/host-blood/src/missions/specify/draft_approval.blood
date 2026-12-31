@@ -52,7 +52,6 @@ priv fn draft_workspace_pin(scope: host_blood.contracts.RunScope, project: str) 
 priv fn draft_mutation(
     db: str, projects: Vec<str>, owner: DraftToolOwner,
     scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
-    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     Specify, host_blood.toolkits.workspace.Files, host_blood.toolkits.workspace.Access,
     host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.ApprovalAdmission,
@@ -94,10 +93,10 @@ priv fn draft_mutation(
     if admitted is .Err(code) { return refused(code) }
     let args = validated.call.args_json.clone()
     match call.name {
-        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args, mut snapshots),
-        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args, mut snapshots),
-        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args, mut snapshots),
-        "hashline_edit" => host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, project, args, mut snapshots),
+        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args),
+        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args),
+        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args),
+        "sloppy_edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project, args),
         "workspace.edit_text" | "workspace.apply_patch" => host_blood.toolkits.workspace.structured_tool(scope, validated.call),
         _ => provide { SpecifyTools } { host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call) },
     }

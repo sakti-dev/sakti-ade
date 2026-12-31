@@ -125,7 +125,7 @@ test "live_read_tool_reply reads real files, slices lines, supports regex/hidden
     }
 }
 
-test "sandbox_tool_reply executes real anchored read, hashline_edit, edit, and apply_patch" {
+test "sandbox_tool_reply executes real read, sloppy_edit, edit, and apply_patch" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("sakti-edit-sandbox-")?
         defer { std.r#test.TempDir.close(move dir) ?? () }
@@ -134,72 +134,52 @@ test "sandbox_tool_reply executes real anchored read, hashline_edit, edit, and a
         std.sys.write_text(std.path.join(dir.path(), "src/b.ts"), "export const flag = false;\n")?
 
         let scope = host_blood.contracts.RunScope { mission_id: "m1", attempt_id: "a1" }
-        let store = host_blood.toolkits.workspace.HashlineSnapshotStore.new()
 
-        // 1. Default read returns anchored_content + tag.
+        // 1. Plain read returns content and line counts.
         let r_read = host_blood.run_cli.sandbox_tool_reply(
             dir.path(), scope.clone(),
             host_blood.toolkits.codemode.ToolCall {
                 call_id: 1u64, name: "read", args_json: r#"{"path":"src/a.ts"}"#,
             },
-            mut store,
         )
         let .Some(read_ok) = r_read else { assert false; return }
         assert read_ok.ok
-        assert read_ok.result_json.contains("\"anchored_content\":")
-        assert read_ok.result_json.contains("\"tag\":")
-        let read_val = std.json.Cursor.new(std.bytes.of_str(read_ok.result_json).view_of())
-        let tag = read_val.field("tag")?.as_str()?
+        assert read_ok.result_json.contains("\"content\":")
+        assert !read_ok.result_json.contains("\"anchored_content\":")
 
-        // 2. hashline_edit mutates line 2 using the real tag.
-        let hl_input = "[src/a.ts#${tag}]\nPUT 2.=2:\n+\treturn 'hello';\n"
-        let r_hl = host_blood.run_cli.sandbox_tool_reply(
+        // 2. sloppy_edit mutates src/a.ts cleanly.
+        let sl_input = "@@:open src/a.ts\n@@:find\n\treturn 'hi';\n@@:rep\n\treturn 'hello';\n"
+        let r_sl = host_blood.run_cli.sandbox_tool_reply(
             dir.path(), scope.clone(),
             host_blood.toolkits.codemode.ToolCall {
-                call_id: 2u64, name: "hashline_edit",
-                args_json: "{\"input\":${std.json.encode(hl_input)}}",
+                call_id: 2u64, name: "sloppy_edit",
+                args_json: "{\"input\":${std.json.encode(sl_input)}}",
             },
-            mut store,
         )
-        let .Some(hl_ok) = r_hl else { assert false; return }
-        assert hl_ok.ok
+        let .Some(sl_ok) = r_sl else { assert false; return }
+        assert sl_ok.ok
         assert (std.sys.Fs.read_text(std.path.join(dir.path(), "src/a.ts"))?) == "export function greet(): string {\n\treturn 'hello';\n}\n"
 
-        // 3. Stale tag is rejected by the real hashline parser.
-        let stale_input = "[src/a.ts#${tag}]\nPUT 2.=2:\n+\treturn 'stale';\n"
-        let r_stale = host_blood.run_cli.sandbox_tool_reply(
-            dir.path(), scope.clone(),
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 3u64, name: "hashline_edit",
-                args_json: "{\"input\":${std.json.encode(stale_input)}}",
-            },
-            mut store,
-        )
-        let .Some(stale_err) = r_stale else { assert false; return }
-        assert !stale_err.ok && stale_err.result_json.contains("stale_tag")
-
-        // 4. Canonical edit preserves tab indentation on src/a.ts.
+        // 3. Canonical edit preserves tab indentation on src/a.ts.
         let r_edit = host_blood.run_cli.sandbox_tool_reply(
             dir.path(), scope.clone(),
             host_blood.toolkits.codemode.ToolCall {
-                call_id: 4u64, name: "edit",
+                call_id: 3u64, name: "edit",
                 args_json: r#"{"path":"src/a.ts","edits":[{"old_text":"\treturn 'hello';","new_text":"\treturn 'world';"}]}"#,
             },
-            mut store,
         )
         let .Some(edit_ok) = r_edit else { assert false; return }
         assert edit_ok.ok
         assert (std.sys.Fs.read_text(std.path.join(dir.path(), "src/a.ts"))?) == "export function greet(): string {\n\treturn 'world';\n}\n"
 
-        // 5. Canonical apply_patch updates src/b.ts.
+        // 4. Canonical apply_patch updates src/b.ts.
         let patch_input = "*** Begin Patch\n*** Update File: src/b.ts\n@@\n-export const flag = false;\n+export const flag = true;\n*** End Patch\n"
         let r_patch = host_blood.run_cli.sandbox_tool_reply(
             dir.path(), scope,
             host_blood.toolkits.codemode.ToolCall {
-                call_id: 5u64, name: "apply_patch",
+                call_id: 4u64, name: "apply_patch",
                 args_json: "{\"input\":${std.json.encode(patch_input)}}",
             },
-            mut store,
         )
         let .Some(patch_ok) = r_patch else { assert false; return }
         assert patch_ok.ok

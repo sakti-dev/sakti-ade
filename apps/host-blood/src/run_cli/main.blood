@@ -199,7 +199,7 @@ pub fn live_read_tool_reply(
     args_json: str,
 ) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs, std.sys.Process } {
     match tool_name {
-        "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" | "hashline_edit" => {
+        "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" | "sloppy_edit" => {
             return .Some(host_blood.toolkits.codemode.ToolReply {
                 ok: false,
                 result_json: "{\"code\":\"write_denied\"}",
@@ -326,15 +326,14 @@ priv layer SandboxAccess(project_id: str, root_dir: str): host_blood.toolkits.wo
     }
 }
 
-/// Dispatches real workspace read/scan and edit tools (`read` with default
-/// hashline anchors, `ls`, `find`, `grep`, `hashline_edit`, `edit`,
-/// `apply_patch`, `write`, and `workspace.{read_text,search_text,edit_text,apply_patch}`)
-/// against an isolated writable directory using the production Host handlers.
+/// Dispatches real workspace read/scan and edit tools (`read`, `ls`, `find`,
+/// `grep`, `sloppy_edit`, `edit`, `apply_patch`, `write`, and
+/// `workspace.{read_text,search_text,edit_text,apply_patch}`) against an
+/// isolated writable directory using the production Host handlers.
 pub fn sandbox_tool_reply(
     root_dir: str,
     scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
-    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
 ) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
     provide {
         SandboxAccess("sandbox", root_dir),
@@ -344,7 +343,7 @@ pub fn sandbox_tool_reply(
     } {
         match call.name {
             "read" | "ls" | "find" | "grep" => {
-                let body = host_blood.worker_bound_scan(scope, "sandbox", call, mut snapshots) catch {
+                let body = host_blood.worker_bound_scan(scope, "sandbox", call) catch {
                     error => return .Some(host_blood.toolkits.codemode.ToolReply {
                         ok: false,
                         result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))},\"message\":${std.json.encode(host_blood.toolkits.workspace.Error.message(error))}}",
@@ -352,10 +351,10 @@ pub fn sandbox_tool_reply(
                 }
                 .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body })
             },
-            "hashline_edit" => .Some(host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
-            "edit" => .Some(host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
-            "apply_patch" => .Some(host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
-            "write" => .Some(host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, "sandbox", call.args_json, mut snapshots)),
+            "sloppy_edit" => .Some(host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, "sandbox", call.args_json)),
+            "edit" => .Some(host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, "sandbox", call.args_json)),
+            "apply_patch" => .Some(host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, "sandbox", call.args_json)),
+            "write" => .Some(host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, "sandbox", call.args_json)),
             "workspace.edit_text" | "workspace.apply_patch" => .Some(host_blood.toolkits.workspace.structured_tool(scope, call)),
             "workspace.read_text" => {
                 let parsed = match try std.json.decode<LiveReadArgs>(call.args_json) {
@@ -390,18 +389,12 @@ priv layer StaticMockDispatcher(
     live_reads: bool,
     sandbox_dir: Option<str>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs { std.sys.Fs, std.sys.Process } {
-    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
-        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
-
     fn invoke(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if sandbox_dir.clone() is .Some(sdir) {
-            let reply_opt = snapshots.with { mut store =>
-                sandbox_tool_reply(sdir, scope, call.clone(), mut store)
-            }
-            if reply_opt is .Some(reply) {
+            if sandbox_tool_reply(sdir, scope, call.clone()) is .Some(reply) {
                 return reply
             }
         }

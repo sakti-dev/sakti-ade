@@ -35,19 +35,12 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
     host_blood.toolkits.codemode.CodeDbBackend,
     host_blood.agents.Catalog,
 } {
-    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
-        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
-
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if onboarding_workspace_read_tools().contains(call.name.clone()) {
-            return snapshots.with { mut store =>
-                onboarding_workspace_tool(scope, call, mut store)
-            }
+            return onboarding_workspace_tool(scope, call)
         }
         if onboarding_workspace_mutation_tools().contains(call.name.clone()) {
-            return snapshots.with { mut store =>
-                onboarding_workspace_mutation_tool(scope, call, mut store)
-            }
+            return onboarding_workspace_mutation_tool(scope, call)
         }
         if host_blood.toolkits.workspace.canonical_git_tool(call.name.clone()).is_some() {
             return provide { host_blood.toolkits.workspace.GitEvidenceTools } {

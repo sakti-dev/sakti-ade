@@ -25,11 +25,11 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     })
     out.push(ws_doc(WsDocSpec {
         name: "read",
-        summary: "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available.",
-        guideline: "Offsets are 1-based; each page is at most 64 KiB. When hashline_edit is offered, use those anchors for the first edit. For literal whitespace in a fallback patch or replacement, reread just the affected lines with format: \"raw\", offset and limit. Never paste line numbers or the snapshot header into replacement text.",
+        summary: "Read a page of text or identify binary data.",
+        guideline: "Offsets are 1-based; each page is at most 64 KiB. Slice large files with offset and limit.",
         example: "{path:'README.md'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"format\":{\"type\":\"string\",\"enum\":[\"anchored\",\"raw\"]},\"project\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
-        output_schema: "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"binary\":{\"type\":\"boolean\"},\"bytes\":{\"type\":\"integer\"},\"mime_hint\":{\"type\":\"string\"}},\"required\":[\"path\",\"binary\",\"bytes\",\"mime_hint\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"total_lines\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"},\"tag\":{\"type\":\"string\"},\"anchored_content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\",\"start_line\",\"end_line\",\"total_lines\",\"truncated\"],\"additionalProperties\":false}]}",
+        output_schema: "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"binary\":{\"type\":\"boolean\"},\"bytes\":{\"type\":\"integer\"},\"mime_hint\":{\"type\":\"string\"}},\"required\":[\"path\",\"binary\",\"bytes\",\"mime_hint\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"total_lines\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\",\"start_line\",\"end_line\",\"total_lines\",\"truncated\"],\"additionalProperties\":false}]}",
     }))
     out.push(ws_doc(WsDocSpec {
         name: "ls",
@@ -58,7 +58,7 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     out.push(ws_doc(WsDocSpec {
         name: "write",
         summary: "Create or replace a worktree file.",
-        guideline: "Use hashline_edit, apply_patch, or edit to preserve unrelated content.",
+        guideline: "Use sloppy_edit, apply_patch, or edit to preserve unrelated content.",
         example: "{path:'notes.txt',content:'done'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"bytes_written\":{\"type\":\"integer\"},\"created\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"bytes_written\",\"created\"],\"additionalProperties\":false}",
@@ -66,23 +66,23 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     out.push(ws_doc(WsDocSpec {
         name: "edit",
         summary: "Apply disjoint exact replacements atomically.",
-        guideline: "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Each old_text must occur exactly once in the original. For whitespace-sensitive fallback edits, reread the affected lines with format: \"raw\"; keep anchor headers and line numbers out of patch context and replacement text.",
+        guideline: "Each old_text must occur exactly once in the original. Keep indentation exact.",
         example: "{path:'README.md',edits:[{old_text:'Draft',new_text:'Ready'}]}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"],\"additionalProperties\":false}}},\"required\":[\"path\",\"edits\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"diff\":{\"type\":\"string\"},\"first_changed_line\":{\"type\":\"integer\"},\"edits_applied\":{\"type\":\"integer\"}},\"required\":[\"path\",\"diff\",\"first_changed_line\",\"edits_applied\"],\"additionalProperties\":false}",
     }))
     out.push(ws_doc(WsDocSpec {
-        name: "hashline_edit",
-        summary: "Apply line-anchored edits using [path#TAG] from read.",
-        guideline: "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Single file per call: [path#TAG] header + PUT N.=M: / PUT <N: / PUT >N: / CUT N.=M + '+' payload rows. For whitespace-sensitive fallback edits, reread the affected lines with format: \"raw\"; keep anchor headers and line numbers out of patch context and replacement text.",
-        example: "{input:'[README.md#1A2B]\\nPUT 1.=1:\\n+# Ready'}",
+        name: "sloppy_edit",
+        summary: "Multi-file edits without hashes. Each header alone on its own line: @@:open <path>, then @@:find, then @@:rep | @@:repn | @@:before | @@:after.",
+        guideline: "Always start each file with @@:open path (never @@:path; no blank line before @@:find; repeat @@:open for multiple files). Put @@:find, @@:rep, @@:repn, @@:before, and @@:after ALONE on their own line (never put code on the same line as @@:find/@@:rep). Every operation starts with @@:find followed by literal old lines, then ONE action header: @@:rep (replace one match; empty deletes), @@:repn (replace all; whole words for bare identifiers — replaces @@:rep, NOT @@:find), @@:before, or @@:after. Use a literal … line to elide/reuse omitted blocks. Prefix literal header rows with \\ (add one more if already prefixed).",
+        example: "{input:'@@:open README.md\\n@@:find\\nDraft\\n@@:rep\\nReady\\n@@:find\\noldName\\n@@:repn\\nnewName\\n@@:find\\nfunction oldBlock() {\\n…\\n}\\n@@:rep\\n@@:find\\nexport function init() {\\n@@:after\\n// hook'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"input\"],\"additionalProperties\":false}",
-        output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"first_changed_line\":{\"type\":\"integer\"},\"edits_applied\":{\"type\":\"integer\"},\"diff\":{\"type\":\"string\"},\"updated_excerpt\":{\"type\":\"string\"},\"warnings\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\",\"tag\",\"first_changed_line\",\"edits_applied\",\"diff\",\"updated_excerpt\",\"warnings\"],\"additionalProperties\":false}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits_applied\":{\"type\":\"integer\"},\"first_changed_line\":{\"type\":\"integer\"},\"diff\":{\"type\":\"string\"},\"notes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"rejection\":{\"type\":\"string\"}},\"required\":[\"path\",\"edits_applied\",\"first_changed_line\",\"diff\"],\"additionalProperties\":false}},\"total_edits\":{\"type\":\"integer\"},\"notes\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"files\",\"total_edits\"],\"additionalProperties\":false}",
     }))
     out.push(ws_doc(WsDocSpec {
         name: "apply_patch",
         summary: "Apply a multi-file Codex-format patch (*** Begin Patch ... *** End Patch).",
-        guideline: "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Supports Add File, Delete File, Update File, and Move to. For whitespace-sensitive fallback edits, reread the affected lines with format: \"raw\"; keep anchor headers and line numbers out of patch context and replacement text.",
+        guideline: "Supports Add File, Delete File, Update File, and Move to.",
         example: "{input:'*** Begin Patch\\n*** Update File: README.md\\n@@\\n-Draft\\n+Ready\\n*** End Patch'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"}},\"required\":[\"input\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"added\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"modified\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"deleted\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"diff\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"added\",\"modified\",\"deleted\",\"diff\",\"truncated\"],\"additionalProperties\":false}",

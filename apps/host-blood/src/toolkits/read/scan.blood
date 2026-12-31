@@ -140,44 +140,6 @@ pub struct ScanRead {
     pub total_lines: Option<u64> = .None,
     @std.Json(omit_empty)
     pub truncated: Option<bool> = .None,
-    @std.Json(omit_empty)
-    pub tag: Option<str> = .None,
-    @std.Json(omit_empty)
-    pub anchored_content: Option<str> = .None,
-}
-
-pub fn anchored_workspace_read(
-    scope: host_blood.contracts.RunScope,
-    project_id: str,
-    path: str,
-    offset: Option<u64>,
-    limit: Option<u64>,
-    mut snapshots: HashlineSnapshotStore,
-) -> ScanRead needs { Access, std.sys.Fs } fails { Error } {
-    let mount = Access.mount(scope, project_id)?
-    if !mount.can_write { fail .Forbidden }
-    let target = scan_target(mount, path)?
-    let data = scan_file_bytes(target.path.clone())?
-    let view = data.view_of()
-    let .Some(text) = scan_text_of_data(view) else {
-        return scan_binary_reply(path, view.len())
-    }
-    let start = offset ?? 1u64
-    if start == 0u64 { fail .InvalidPath }
-    let page = hashline_read_page(
-        path.clone(), text, start, limit ?? SCAN_READ_DEFAULT_LIMIT,
-        SCAN_READ_PAGE_BYTES, mut snapshots, target.path,
-    )
-    ScanRead {
-        path: path.clone(),
-        content: .Some(page.content),
-        start_line: .Some(page.start_line),
-        end_line: .Some(page.end_line),
-        total_lines: .Some(page.total_lines),
-        truncated: .Some(page.truncated),
-        tag: .Some(page.tag),
-        anchored_content: .Some(page.anchored_content),
-    }
 }
 
 /// Bounded read, directory listing, file search and content search over one

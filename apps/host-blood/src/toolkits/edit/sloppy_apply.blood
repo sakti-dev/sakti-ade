@@ -1,0 +1,1250 @@
+namespace host_blood.toolkits.workspace
+
+// Exact port of oh-my-pi v19.9.1 `crates/edit/src/modes/sloppy/apply.rs`:
+// candidate resolution, rewrite rendering, overlap reconciliation,
+// partial-failure multi-pass application, and no-op escalation.
+
+priv fn sloppy_same_rewrite_for_all(operation: SloppyOperation, candidates: [SloppyCandidate]) -> bool {
+    match operation.rewrite {
+        .Insert { text: _, at: _ } => false,
+        .Explicit { text } => {
+            if candidates.is_empty() { return true }
+            let gaps = std.text.count(text, SLOPPY_GAP)
+            let cap_len = candidates[0].captures.len()
+            let limit: u64 = if gaps < cap_len { gaps } else { cap_len }
+            for idx in 0..limit {
+                let first_cap = candidates[0].captures[idx].clone()
+                for ci in 1..candidates.len() {
+                    if candidates[ci].captures[idx].clone() != first_cap {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn sloppy_is_bare_identifier(s: str) -> bool {
+    let trimmed = sloppy_js_trim(s)
+    if trimmed.is_empty() { return false }
+    let d0 = std.text.decode_char(trimmed, 0u64)
+    let c0 = d0.c
+    if c0 != 95u32 && c0 != 36u32 && !sloppy_is_alpha_scalar(c0) {
+        return false
+    }
+    let pos = d0.len
+    while pos < trimmed.len() {
+        if !trimmed.is_char_boundary(pos) { return false }
+        let d = std.text.decode_char(trimmed, pos)
+        if !sloppy_is_word_scalar(d.c) { return false }
+        pos += d.len
+    }
+    true
+}
+
+pub fn sloppy_retain_whole_words(content: str, find: str, mut candidates: Vec<SloppyCandidate>) {
+    if !sloppy_is_bare_identifier(find) {
+        return
+    }
+    let kept: Vec<SloppyCandidate> = []
+    for i in 0..candidates.len() {
+        let cand = candidates[i].clone()
+        let matched = content[cand.start..cand.end].clone()
+        let start = cand.end - sloppy_js_trim_start(matched.clone()).len()
+        let end = cand.start + sloppy_js_trim_end(matched).len()
+        let left_word = false
+        if start > 0u64 && content.is_char_boundary(start) {
+            let prev = std.text.char_start_before(content, start)
+            let d = std.text.decode_char(content, prev)
+            left_word = sloppy_is_word_scalar(d.c)
+        }
+        let right_word = false
+        if end < content.len() && content.is_char_boundary(end) {
+            let d = std.text.decode_char(content, end)
+            right_word = sloppy_is_word_scalar(d.c)
+        }
+        if !left_word && !right_word {
+            kept.push(cand)
+        }
+    }
+    candidates = kept
+}
+
+pub fn sloppy_covers_whole_lines(content: str, start: u64, end: u64) -> bool {
+    let after: str = if end > start && content[0..end].ends_with("\n") {
+        ""
+    } else {
+        let line_end: u64 = match try content.find_from("\n", end) {
+            .Ok(at) => at,
+            .Err(_) => content.len(),
+        }
+        content[end..line_end].clone()
+    }
+    let ls = sloppy_line_start(content.clone(), start)
+    sloppy_js_trim(content[ls..start].clone()).is_empty() && sloppy_js_trim(after).is_empty()
+}
+
+priv fn sloppy_preferred_candidate(content: str, find: str, candidates: [SloppyCandidate]) -> Option<SloppyCandidate> {
+    let whole: Vec<SloppyCandidate> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i].clone()
+        if sloppy_covers_whole_lines(content.clone(), c.start, c.end) {
+            whole.push(c)
+        }
+    }
+    if whole.len() == 1u64 {
+        return .Some(whole[0].clone())
+    }
+    let pool: Vec<SloppyCandidate> = if whole.is_empty() {
+        let all: Vec<SloppyCandidate> = []
+        for i in 0..candidates.len() { all.push(candidates[i].clone()) }
+        all
+    } else {
+        whole
+    }
+    let typed = sloppy_indentation(find)
+    let matched_opt: Option<SloppyCandidate> = .None
+    let matched_count: u64 = 0u64
+    for i in 0..pool.len() {
+        let c = pool[i].clone()
+        let ls = sloppy_line_start(content.clone(), c.start)
+        if sloppy_indentation(content[ls..content.len()].clone()) == typed {
+            matched_opt = .Some(c)
+            matched_count += 1u64
+        }
+    }
+    if matched_count == 1u64 { matched_opt } else { .None }
+}
+
+priv fn sloppy_resolve_candidates(
+    mut haystack: SloppyHaystack,
+    pattern: SloppyParsedPattern,
+    operation: SloppyOperation,
+    operation_number: u64,
+    path: str,
+    mut candidates: Vec<SloppyCandidate>,
+) -> Result<Vec<SloppyCandidate>, SloppyError> {
+    let content = haystack.content.clone()
+    let located = candidates.len()
+    let unwritten: Vec<SloppyCandidate> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i].clone()
+        let hits_written = false
+        for wi in 0..haystack.written.len() {
+            let w = haystack.written[wi]
+            if c.start < w.end && c.end > w.start {
+                hits_written = true
+                break
+            }
+        }
+        if !hits_written {
+            unwritten.push(c)
+        }
+    }
+    candidates = unwritten
+    if located > 0u64 && candidates.is_empty() {
+        return .Err(sloppy_err_matched(
+            "Operation ${operation_number} matches only text an earlier operation of this call wrote, and every operation matches the original file. Combine the overlapping operations into one, or send this one in a separate call."
+        ))
+    }
+    if operation.all {
+        sloppy_retain_whole_words(content.clone(), operation.pattern_text.clone(), mut candidates)
+        if !candidates.is_empty() {
+            return .Ok(candidates.clone())
+        }
+    }
+    if candidates.len() == 1u64 {
+        return .Ok(candidates.clone())
+    }
+    if candidates.len() > 1u64 && !sloppy_js_trim(operation.pattern_text.clone()).is_empty() {
+        if sloppy_preferred_candidate(content.clone(), operation.pattern_text.clone(), candidates.view_of()) is .Some(chosen) {
+            return .Ok([chosen])
+        }
+    }
+    if candidates.is_empty() {
+        return .Err(sloppy_no_match_error(mut haystack, pattern, operation, operation_number, path))
+    }
+    let retries: str = ""
+    let show_count: u64 = if candidates.len() < 2u64 { candidates.len() } else { 2u64 }
+    for i in 0..show_count {
+        if i > 0u64 { retries.push("\n\n") }
+        let c = candidates[i].clone()
+        let ls = sloppy_line_start(content.clone(), c.start)
+        let le: u64 = match try content.find_from("\n", c.end) {
+            .Ok(at) => at,
+            .Err(_) => content.len(),
+        }
+        let part: str = if sloppy_covers_whole_lines(content.clone(), c.start, c.end) {
+            ""
+        } else {
+            let line_txt = content[ls..le].clone()
+            let no_cr: str = if line_txt.ends_with("\r") { line_txt[0..line_txt.len() - 1u64].clone() } else { line_txt }
+            " (part of the line ${sloppy_display_fragment(no_cr)})"
+        }
+        retries.push("Near line ${sloppy_line_number_at(content.clone(), c.start)}${part}:\n${sloppy_numbered_preview(content.clone(), c.start)}")
+    }
+    let all_retry: str = if sloppy_same_rewrite_for_all(operation.clone(), candidates.view_of()) {
+        "\n\nAll candidates receive the same rewrite; retry every match:\n${sloppy_operation_payload(operation, path, true, .None)}"
+    } else {
+        ""
+    }
+    .Err(sloppy_err_matched(
+        "Operation ${operation_number} is ambiguous: ${candidates.len()} ordered tuples match.\n\nAdd context that only the intended match has. Current matches:\n\n${retries}${all_retry}"
+    ))
+}
+
+priv fn sloppy_locate(
+    mut haystack: SloppyHaystack,
+    pattern: SloppyParsedPattern,
+    operation: SloppyOperation,
+    operation_number: u64,
+    path: str,
+) -> Result<Vec<SloppyCandidate>, SloppyError> {
+    let content = haystack.content.clone()
+    let old = operation.pattern_text.clone()
+    if sloppy_js_trim(old.clone()).is_empty() {
+        let starts: Vec<u64> = [0u64]
+        for i in 0..content.len() {
+            if content.byte(i) == 10u8 { starts.push(i + 1u64) }
+        }
+        let candidates: Vec<SloppyCandidate> = []
+        for i in 0..starts.len() {
+            let s = starts[i]
+            if s < content.len() && content[s..content.len()].starts_with(old.clone()) {
+                let end = s + old.len()
+                if end == content.len() || content.byte(end) == 10u8 {
+                    candidates.push(sloppy_candidate_literal(s, end))
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return .Err(sloppy_err_matched("Operation ${operation_number} found 0 matching blank rows in ${path}."))
+        }
+        return sloppy_resolve_candidates(mut haystack, pattern, operation, operation_number, path, mut candidates)
+    }
+    if operation.all && !old.contains(SLOPPY_GAP) {
+        let occs = sloppy_exact_occurrences(content.clone(), old.clone())
+        if !occs.is_empty() {
+            let candidates: Vec<SloppyCandidate> = []
+            for i in 0..occs.len() {
+                candidates.push(sloppy_candidate_literal(occs[i].start, occs[i].end))
+            }
+            return sloppy_resolve_candidates(mut haystack, pattern, operation, operation_number, path, mut candidates)
+        }
+    }
+    let norm = sloppy_haystack_norm(mut haystack)
+    let too_broad = "Operation ${operation_number} pattern is too broad; add another distinctive ${SLOPPY_GAP} fragment."
+    let has_block = false
+    for i in 0..pattern.tokens.len() {
+        match pattern.tokens[i].clone() {
+            .Gap { capture_index: _, line_bounded: _, block } => {
+                if block.is_some() { has_block = true }
+            },
+            _ => (),
+        }
+    }
+    let short_block = false
+    if has_block && pattern.tokens.len() == 3u64 && !pattern.edge_gaps.leading && !pattern.edge_gaps.trailing {
+        match (pattern.tokens[0].clone(), pattern.tokens[1].clone(), pattern.tokens[2].clone()) {
+            (.Literal { text: first, normalized: _ }, .Gap { capture_index: _, line_bounded: _, block: _ }, .Literal { text: last, normalized: _ }) => {
+                if !sloppy_js_trim(first).contains("\n") && !sloppy_js_trim(last).contains("\n") {
+                    short_block = true
+                }
+            },
+            _ => (),
+        }
+    }
+    let unique_closer = false
+    if short_block {
+        match pattern.tokens[2].clone() {
+            .Literal { text: _, normalized: closer } => {
+                if closer.len() >= 8u64 && sloppy_visible_identifier(closer.clone()) {
+                    if sloppy_exact_occurrences(norm.text.clone(), closer).len() == 1u64 {
+                        unique_closer = true
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let result = SloppyCandidateResult { candidates: [], overflow: false }
+    let passes: Vec<bool> = [true, false]
+    for pi in 0..passes.len() {
+        let strict_blocks = passes[pi]
+        if strict_blocks && !has_block { continue }
+        let raw = sloppy_collect_candidates(content.clone(), norm.clone(), pattern.clone(), .Raw, false, strict_blocks)
+        if raw.overflow {
+            return .Err(sloppy_err_matched(too_broad))
+        }
+        if raw.candidates.is_empty() && !short_block {
+            if pattern.literal_fallback is .Some(fallback) {
+                let exact = sloppy_exact_occurrences(norm.text.clone(), fallback)
+                if !exact.is_empty() && (operation.all || exact.len() == 1u64) {
+                    let candidates: Vec<SloppyCandidate> = []
+                    for i in 0..exact.len() {
+                        let o = exact[i]
+                        candidates.push(SloppyCandidate {
+                            start: sloppy_source_start(norm.clone(), o.start, 0u64),
+                            end: sloppy_source_end(norm.clone(), o.end, content.len()),
+                            captures: [],
+                            tuple: [o.start],
+                            literal_gaps: true,
+                            fuzzy: false,
+                        })
+                    }
+                    return sloppy_resolve_candidates(mut haystack, pattern, operation, operation_number, path, mut candidates)
+                }
+            }
+        }
+        result = if raw.candidates.is_empty() {
+            sloppy_collect_candidates(content.clone(), norm.clone(), pattern.clone(), .Normalized, false, strict_blocks)
+        } else {
+            raw
+        }
+        if result.candidates.is_empty() && !result.overflow {
+            result = sloppy_collect_candidates(content.clone(), norm.clone(), pattern.clone(), .Fuzzy, false, strict_blocks)
+            if result.candidates.is_empty() && !result.overflow && !operation.all {
+                let punct = sloppy_collect_candidates(content.clone(), norm.clone(), pattern.clone(), .Fuzzy, true, strict_blocks)
+                if !punct.overflow && punct.candidates.len() == 1u64 {
+                    result = punct
+                }
+            }
+        }
+        if result.overflow {
+            return .Err(sloppy_err_matched(too_broad))
+        }
+        if (short_block && !unique_closer) || !result.candidates.is_empty() {
+            break
+        }
+    }
+    sloppy_resolve_candidates(mut haystack, pattern, operation, operation_number, path, mut result.candidates)
+}
+
+priv fn sloppy_strip_edge_gaps(rewrite: str, edges: SloppyEdgeGaps, inner: u64) -> str {
+    let text = rewrite.clone()
+    let gap_len = SLOPPY_GAP.len()
+    if edges.leading {
+        let trimmed_start = sloppy_js_trim_start(text.clone())
+        let at = text.len() - trimmed_start.len()
+        if text[at..text.len()].starts_with(SLOPPY_GAP) {
+            let after = at + gap_len
+            let line_end: u64 = match try text.find_from("\n", after) {
+                .Ok(off) => off,
+                .Err(_) => text.len(),
+            }
+            let stripped: str = if sloppy_js_trim(text[after..line_end].clone()).is_empty() {
+                let ls = sloppy_line_start(text.clone(), at)
+                let cut_end: u64 = if line_end + 1u64 < text.len() { line_end + 1u64 } else { text.len() }
+                let out = text[0..ls].clone()
+                out.push(text[cut_end..text.len()].clone())
+                out
+            } else {
+                let out = text[0..at].clone()
+                out.push(text[after..text.len()].clone())
+                out
+            }
+            if !sloppy_js_trim(stripped.clone()).is_empty() {
+                text = stripped
+            }
+        }
+    }
+    if edges.trailing && std.text.count(text.clone(), SLOPPY_GAP) > inner {
+        let end = sloppy_js_trim_end(text.clone()).len()
+        if text[0..end].ends_with(SLOPPY_GAP) {
+            let at = end - gap_len
+            let ls = sloppy_line_start(text.clone(), at)
+            let cut: u64 = if sloppy_js_trim(text[ls..at].clone()).is_empty() {
+                if ls > 0u64 && text.byte(ls - 1u64) == 10u8 {
+                    let prev = ls - 1u64
+                    if prev > 0u64 && text.byte(prev - 1u64) == 13u8 { prev - 1u64 } else { prev }
+                } else {
+                    ls
+                }
+            } else {
+                at
+            }
+            let stripped = text[0..cut].clone()
+            if !sloppy_js_trim(stripped.clone()).is_empty() {
+                text = stripped
+            }
+        }
+    }
+    text
+}
+
+priv fn sloppy_render_rewrite(
+    rewrite: str,
+    captures: [str],
+    edges: SloppyEdgeGaps,
+    operation_number: u64,
+) -> Result<str, SloppyError> {
+    let text = sloppy_strip_edge_gaps(rewrite, edges, captures.len())
+    let gap_len = SLOPPY_GAP.len()
+    let rendered: str = ""
+    let marker: u64 = 0u64
+    let index: u64 = 0u64
+    let n = text.len()
+    while index < n {
+        if std.text.matches_at(text, index, SLOPPY_GAP) {
+            let ls = sloppy_line_start(text.clone(), index)
+            let le: u64 = match try text.find_from("\n", index + gap_len) {
+                .Ok(at) => at,
+                .Err(_) => n,
+            }
+            let line = text[ls..le].clone()
+            if marker >= captures.len() {
+                if sloppy_js_trim(line) == SLOPPY_GAP {
+                    return .Err(sloppy_err_matched(
+                        "Operation ${operation_number}: the new side has a whole-line ${SLOPPY_GAP} with no old-side gap to re-emit. Spell out the elided lines or include a matching gap on the old side."
+                    ))
+                }
+                rendered.push(SLOPPY_GAP)
+            } else {
+                let cap = captures[marker].clone()
+                let open_ended = sloppy_js_trim(line) == SLOPPY_GAP
+                    || sloppy_js_trim(text[index + gap_len..le].clone()).is_empty()
+                if cap.contains("\n") && !open_ended {
+                    rendered.push(SLOPPY_GAP)
+                } else {
+                    rendered.push(cap)
+                    marker += 1u64
+                }
+            }
+            index += gap_len
+            continue
+        }
+        if !text.is_char_boundary(index) { break }
+        let d = std.text.decode_char(text, index)
+        rendered.push(text[index..index + d.len].clone())
+        index += d.len
+    }
+    .Ok(rendered)
+}
+
+priv fn sloppy_full_line_deletion(content: str, start: u64, end: u64) -> (u64, u64) {
+    let ls = sloppy_line_start(content.clone(), start)
+    let nl_opt: Option<u64> = match try content.find_from("\n", end) {
+        .Ok(at) => .Some(at),
+        .Err(_) => .None,
+    }
+    let le: u64 = nl_opt.unwrap_or(content.len())
+    for i in ls..start {
+        let b = content.byte(i)
+        if b != 32u8 && b != 9u8 { return (start, end) }
+    }
+    for i in end..le {
+        let b = content.byte(i)
+        if b != 32u8 && b != 9u8 { return (start, end) }
+    }
+    let del_end: u64 = match nl_opt {
+        .Some(at) => at + 1u64,
+        .None => le,
+    }
+    (ls, del_end)
+}
+
+priv struct SloppyNoopTally {
+    pub store: SloppyNoopStore,
+    pub canonical: str,
+    pub payload: u64,
+    pub pass: SloppyApplyPass,
+    pub recorded: bool,
+    pub count: u32,
+    pub escalated: bool,
+}
+
+priv fn sloppy_noop_tally_record(mut tally: SloppyNoopTally) -> (u32, bool) {
+    if !tally.recorded {
+        let (c, e) = if tally.pass == .Stage {
+            sloppy_noop_record(mut tally.store, tally.canonical.clone(), tally.payload)
+        } else {
+            sloppy_noop_peek(tally.store.clone(), tally.canonical.clone(), tally.payload)
+        }
+        tally.count = c
+        tally.escalated = e
+        tally.recorded = true
+    }
+    (tally.count, tally.escalated)
+}
+
+priv fn sloppy_no_op_error(
+    path: str,
+    mut tally: SloppyNoopTally,
+    operation: Option<u64>,
+    preview_content: Option<str>,
+    preview_offset: u64,
+    match_count: Option<u64>,
+    hint: Option<str>,
+) -> SloppyError {
+    let (count, escalated) = sloppy_noop_tally_record(mut tally)
+    let base: str = if escalated {
+        "STOP: identical no-op repeated ${count} times for ${path}. Re-read current code and send a changed payload, or move on."
+    } else if operation is .Some(op_num) {
+        if match_count is .Some(mc) {
+            "Operation ${op_num} (@@:repn) matched ${mc} occurrences but all make no change to ${path}."
+        } else {
+            "Operation ${op_num} makes no change to ${path}."
+        }
+    } else {
+        "Edits to ${path} made no change."
+    }
+    let grounding: str = if !sloppy_pass_streaming(tally.pass) && preview_content is .Some(pc) {
+        "\nYour rewrite normalized to text identical to these lines. Indentation-only changes are applied verbatim; adjust the authored @@:rep if another whitespace change was intended.\nCurrent file content near the closest match (no re-read needed):\n${sloppy_numbered_preview(pc, preview_offset)}"
+    } else {
+        ""
+    }
+    let h_str: str = match hint {
+        .Some(h) => "\n${h}",
+        .None => "",
+    }
+    sloppy_err_no_change("${base}${grounding}${h_str}")
+}
+
+priv fn sloppy_reconcile_container(content: str, outer: SloppyPlannedEdit, inner: SloppyPlannedEdit) -> Option<SloppyPlannedEdit> {
+    if outer.replacement.is_empty() && !inner.replacement.is_empty() && inner.start >= outer.start && inner.end <= outer.end {
+        let rep: str = if outer.end > 0u64 && content.byte(outer.end - 1u64) == 10u8 && !inner.replacement.ends_with("\n") {
+            "${inner.replacement}\n"
+        } else {
+            inner.replacement.clone()
+        }
+        return .Some(SloppyPlannedEdit {
+            start: outer.start,
+            end: outer.end,
+            replacement: rep,
+            operation_number: inner.operation_number,
+        })
+    }
+    .None
+}
+
+priv fn sloppy_reconcile_overlap(
+    content: str,
+    left: SloppyPlannedEdit,
+    right: SloppyPlannedEdit,
+    absorb: bool,
+) -> Option<SloppyPlannedEdit> {
+    let start: u64 = if left.start < right.start { left.start } else { right.start }
+    let end: u64 = if left.end > right.end { left.end } else { right.end }
+    if absorb {
+        if sloppy_reconcile_container(content.clone(), left.clone(), right.clone()) is .Some(res) {
+            return .Some(res)
+        }
+        if sloppy_reconcile_container(content.clone(), right.clone(), left.clone()) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    let lp = "${content[start..left.start]}${left.replacement}${content[left.end..end]}"
+    let rp = "${content[start..right.start]}${right.replacement}${content[right.end..end]}"
+    if lp == rp {
+        return .Some(SloppyPlannedEdit {
+            start: start,
+            end: end,
+            replacement: lp,
+            operation_number: left.operation_number,
+        })
+    }
+    .None
+}
+
+priv fn sloppy_insertion_offset(content: str, candidate: SloppyCandidate, at: SloppyPlacement) -> u64 {
+    match at {
+        .Before => sloppy_line_start(content, candidate.start),
+        .After => {
+            let end = candidate.end
+            if end > 0u64 && content.byte(end - 1u64) == 10u8 {
+                end - 1u64
+            } else {
+                match try content.find_from("\n", end) {
+                    .Ok(pos) => pos,
+                    .Err(_) => content.len(),
+                }
+            }
+        },
+    }
+}
+
+priv struct SloppyNote {
+    pub op_num: u64,
+    pub message: str,
+}
+
+priv struct SloppyOpFailure {
+    pub op_num: u64,
+    pub error: SloppyError,
+}
+
+priv struct SloppyPlan {
+    pub edits: Vec<SloppyPlannedEdit>,
+    pub notes: Vec<SloppyNote>,
+    pub last_match: u64,
+    pub rejected: Vec<SloppyOpFailure>,
+    pub applied: Vec<SloppyNote>,
+}
+
+priv fn sloppy_plan_new() -> SloppyPlan {
+    SloppyPlan { edits: [], notes: [], last_match: 0u64, rejected: [], applied: [] }
+}
+
+priv fn sloppy_already_applied(mut haystack: SloppyHaystack, operation: SloppyOperation, number: u64, path: str) -> Option<str> {
+    let text: str = match operation.rewrite {
+        .Explicit { text: t } => t,
+        _ => return .None,
+    }
+    if operation.all || operation.delete || operation.pattern_text.contains(SLOPPY_GAP) || text.contains(SLOPPY_GAP) {
+        return .None
+    }
+    let norm = sloppy_haystack_norm(mut haystack)
+    let replacement = sloppy_normalize_text(text).text
+    let find = sloppy_normalize_text(operation.pattern_text).text
+    if replacement.len() < 12u64
+        || !sloppy_visible_identifier(replacement.clone())
+        || find.contains(replacement.clone())
+        || !sloppy_exact_occurrences(norm.text.clone(), find).is_empty()
+    {
+        return .None
+    }
+    let hits = sloppy_exact_occurrences(norm.text.clone(), replacement)
+    if hits.len() != 1u64 { return .None }
+    let line = sloppy_line_number_at(haystack.content, sloppy_source_start(norm, hits[0].start, 0u64))
+    .Some("Operation ${number} is already applied: its old text is not in ${path}, and its new text is, at line ${line}. Nothing changed for it.")
+}
+
+priv fn sloppy_diff_shaped(text: str, marker: u8) -> Option<bool> {
+    let marked = false
+    let rows = text.split("\n")
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if row.is_empty() { continue }
+        let b = row.byte(0u64)
+        if b == 32u8 {
+            continue
+        } else if b == marker {
+            marked = true
+        } else {
+            return .None
+        }
+    }
+    .Some(marked)
+}
+
+priv fn sloppy_strip_diff_col0(text: str) -> str {
+    let rows = text.split("\n")
+    let out: str = ""
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push("\n") }
+        let row = rows[i].clone()
+        if row.len() > 1u64 {
+            out.push(row[1..row.len()].clone())
+        }
+    }
+    out
+}
+
+priv fn sloppy_diff_unprefixed(operation: SloppyOperation) -> Option<SloppyOperation> {
+    let text: str = match operation.rewrite {
+        .Explicit { text: t } => t,
+        _ => return .None,
+    }
+    let find_marked = match sloppy_diff_shaped(operation.pattern_text.clone(), 45u8) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let rewrite_marked = if operation.delete {
+        false
+    } else {
+        match sloppy_diff_shaped(text.clone(), 43u8) {
+            .Some(m) => m,
+            .None => return .None,
+        }
+    }
+    if !find_marked && !rewrite_marked { return .None }
+    let pattern_text = sloppy_strip_diff_col0(operation.pattern_text)
+    if sloppy_js_trim(pattern_text.clone()).is_empty() { return .None }
+    .Some(SloppyOperation {
+        pattern_text: pattern_text,
+        rewrite: .Explicit { text: if operation.delete { "" } else { sloppy_strip_diff_col0(text) } },
+        all: operation.all,
+        delete: operation.delete,
+    })
+}
+
+priv fn sloppy_is_gap_only_line(line: str) -> bool {
+    let trimmed = sloppy_js_trim(line)
+    if trimmed.is_empty() || !trimmed.contains(SLOPPY_GAP) { return false }
+    let gap_len = SLOPPY_GAP.len()
+    let pos: u64 = 0u64
+    while std.text.matches_at(trimmed, pos, SLOPPY_GAP) {
+        pos += gap_len
+    }
+    pos == trimmed.len()
+}
+
+priv fn sloppy_verbatim_ellipses(
+    mut haystack: SloppyHaystack,
+    operation: SloppyOperation,
+    operation_number: u64,
+    path: str,
+) -> Option<Result<(SloppyParsedPattern, Vec<SloppyCandidate>), SloppyError>> {
+    let old = operation.pattern_text.clone()
+    if !old.contains(SLOPPY_GAP) { return .None }
+    let lines = sloppy_rust_lines(old.clone())
+    for i in 0..lines.len() {
+        if sloppy_is_gap_only_line(lines[i].clone()) { return .None }
+    }
+    let occs = sloppy_exact_occurrences(haystack.content.clone(), old.clone())
+    if occs.is_empty() { return .None }
+    let pattern = sloppy_literal_pattern(old)
+    let candidates: Vec<SloppyCandidate> = []
+    for i in 0..occs.len() {
+        let o = occs[i]
+        candidates.push(SloppyCandidate {
+            start: o.start,
+            end: o.end,
+            captures: [],
+            tuple: [o.start],
+            literal_gaps: true,
+            fuzzy: false,
+        })
+    }
+    match sloppy_resolve_candidates(mut haystack, pattern.clone(), operation, operation_number, path, mut candidates) {
+        .Ok(cands) => .Some(.Ok((pattern, cands))),
+        .Err(err) => .Some(.Err(err)),
+    }
+}
+
+priv fn sloppy_locate_operation(
+    mut haystack: SloppyHaystack,
+    operation: SloppyOperation,
+    number: u64,
+    path: str,
+) -> Result<(SloppyParsedPattern, Vec<SloppyCandidate>), SloppyError> {
+    match sloppy_verbatim_ellipses(mut haystack, operation.clone(), number, path.clone()) {
+        .Some(res) => res,
+        .None => {
+            let pattern = sloppy_parse_pattern(operation.pattern_text.clone(), number)?
+            let cands = sloppy_locate(mut haystack, pattern.clone(), operation, number, path)?
+            .Ok((pattern, cands))
+        },
+    }
+}
+
+priv fn sloppy_plan_operation(
+    haystack: SloppyHaystack,
+    index: u64,
+    operation: SloppyOperation,
+    pattern: SloppyParsedPattern,
+    mut candidates: Vec<SloppyCandidate>,
+    path: str,
+    mut tally: SloppyNoopTally,
+    mut plan: SloppyPlan,
+) -> Result<(), SloppyError> {
+    let content = haystack.content.clone()
+    let number = index + 1u64
+    if operation.all {
+        candidates.sort_by() { a, b =>
+            if a.start > b.start { return .Less }
+            if a.start < b.start { return .Greater }
+            .Equal
+        }
+    }
+    match operation.rewrite {
+        .Insert { text, at } => {
+            let body: str = if text.ends_with("\n") { text[0..text.len() - 1u64].clone() } else { text }
+            for i in 0..candidates.len() {
+                let c = candidates[i].clone()
+                let offset = sloppy_insertion_offset(content.clone(), c.clone(), at)
+                let rep: str = match at {
+                    .Before => "${body}\n",
+                    .After => "\n${body}",
+                }
+                plan.edits.push(SloppyPlannedEdit {
+                    start: offset,
+                    end: offset,
+                    replacement: rep,
+                    operation_number: number,
+                })
+                plan.last_match = c.start
+            }
+        },
+        .Explicit { text } => {
+            let changes: u64 = 0u64
+            let deleted_lines: u64 = 0u64
+            let trimmed_lines: Vec<str> = []
+            let partial_lines: Vec<str> = []
+            let restates = !operation.delete && text == operation.pattern_text
+            for i in 0..candidates.len() {
+                let c = candidates[i].clone()
+                let replacement: str = if !c.literal_gaps && text.contains(SLOPPY_GAP) {
+                    sloppy_render_rewrite(text.clone(), c.captures.view_of(), pattern.edge_gaps, number)?
+                } else {
+                    text.clone()
+                }
+                let (start, end): (u64, u64) = if operation.delete {
+                    sloppy_full_line_deletion(content.clone(), c.start, c.end)
+                } else {
+                    let s = c.start
+                    if (replacement.starts_with(" ") || replacement.starts_with("\t")) && !pattern.edge_gaps.leading {
+                        let line = sloppy_line_start(content.clone(), s)
+                        let all_blank = true
+                        for bi in line..s {
+                            let b = content.byte(bi)
+                            if b != 32u8 && b != 9u8 {
+                                all_blank = false
+                                break
+                            }
+                        }
+                        if all_blank {
+                            let pat_indented = operation.pattern_text.starts_with(" ") || operation.pattern_text.starts_with("\t")
+                            let src_slice = content[s..c.end].clone()
+                            let src_indented = src_slice.starts_with(" ") || src_slice.starts_with("\t")
+                            if !pat_indented || !src_indented {
+                                s = line
+                            }
+                        }
+                    }
+                    (s, c.end)
+                }
+                plan.last_match = c.start
+                if restates || content[start..end].clone() == replacement {
+                    continue
+                }
+                plan.edits.push(SloppyPlannedEdit {
+                    start: start,
+                    end: end,
+                    replacement: replacement,
+                    operation_number: number,
+                })
+                changes += 1u64
+                if !operation.delete && !operation.all && tally.pass == .Stage {
+                    if !sloppy_covers_whole_lines(content.clone(), c.start, c.end) {
+                        partial_lines.push("${sloppy_line_number_at(content.clone(), c.start)}")
+                    }
+                }
+                if operation.delete && tally.pass == .Stage {
+                    let whole = (start == 0u64 || content.byte(start - 1u64) == 10u8)
+                        && (end == content.len() || content.byte(end - 1u64) == 10u8)
+                    if whole {
+                        deleted_lines += content[c.start..c.end].clone().split("\n").len()
+                    } else {
+                        trimmed_lines.push("${sloppy_line_number_at(content.clone(), start)}")
+                    }
+                }
+            }
+            if deleted_lines > 0u64 {
+                plan.notes.push(SloppyNote {
+                    op_num: number,
+                    message: "Note: operation ${number} deleted ${deleted_lines} line(s).",
+                })
+            }
+            if !trimmed_lines.is_empty() {
+                plan.notes.push(SloppyNote {
+                    op_num: number,
+                    message: "Note: operation ${number} matched only part of line ${std.text.join(trimmed_lines, ", ")}, so it deleted that text and kept the rest of the line.",
+                })
+            }
+            if changes == 0u64 {
+                let first_start: u64 = if !candidates.is_empty() { candidates[0].start } else { 0u64 }
+                let mc: Option<u64> = if operation.all { .Some(candidates.len()) } else { .None }
+                return .Err(sloppy_no_op_error(path, mut tally, .Some(number), .Some(content), first_start, mc, .None))
+            }
+            if !partial_lines.is_empty() {
+                plan.notes.push(SloppyNote {
+                    op_num: number,
+                    message: "Note: operation ${number} replaced only part of line ${std.text.join(partial_lines, ", ")}; the rest of that line is unchanged.",
+                })
+            }
+        },
+    }
+    if tally.pass == .Stage {
+        for i in 0..candidates.len() {
+            let c = candidates[i].clone()
+            if c.fuzzy {
+                plan.notes.push(SloppyNote {
+                    op_num: number,
+                    message: "Note: operation ${number} matched line ${sloppy_line_number_at(content.clone(), c.start)} only approximately; the file read ${sloppy_display_fragment(content[c.start..c.end].clone())}, not the Find's text.",
+                })
+                break
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn sloppy_plan_operations(
+    content: str,
+    operations: [SloppyOperation],
+    indices: [u64],
+    path: str,
+    mut tally: SloppyNoopTally,
+    written: Vec<SloppySpan>,
+) -> SloppyPlan {
+    let haystack = sloppy_haystack_new(content, sloppy_pass_streaming(tally.pass), written)
+    let plan = sloppy_plan_new()
+    for ii in 0..indices.len() {
+        let index = indices[ii]
+        let number = index + 1u64
+        let operation = operations[index].clone()
+        let located = sloppy_locate_operation(mut haystack, operation.clone(), number, path.clone())
+        let is_exact = match located.clone() {
+            .Ok((_, cands)) => {
+                let all_non_fuzzy = true
+                for ci in 0..cands.len() {
+                    if cands[ci].fuzzy { all_non_fuzzy = false; break }
+                }
+                all_non_fuzzy
+            },
+            .Err(_) => false,
+        }
+        if !is_exact {
+            if sloppy_diff_unprefixed(operation.clone()) is .Some(unprefixed) {
+                if sloppy_locate_operation(mut haystack, unprefixed.clone(), number, path.clone()) is .Ok(found) {
+                    operation = unprefixed
+                    located = .Ok(found)
+                }
+            }
+        }
+        let (pattern, candidates) = match located {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                match sloppy_already_applied(mut haystack, operation, number, path.clone()) {
+                    .Some(msg) => plan.applied.push(SloppyNote { op_num: number, message: msg }),
+                    .None => plan.rejected.push(SloppyOpFailure { op_num: number, error: err }),
+                }
+                continue
+            },
+        }
+        let prev_edits = plan.edits.len()
+        let prev_last = plan.last_match
+        match sloppy_plan_operation(haystack.clone(), index, operation, pattern, mut candidates, path.clone(), mut tally, mut plan) {
+            .Ok(_) => (),
+            .Err(err) => {
+                let truncated: Vec<SloppyPlannedEdit> = []
+                for ei in 0..prev_edits {
+                    truncated.push(plan.edits[ei].clone())
+                }
+                plan.edits = truncated
+                plan.last_match = prev_last
+                plan.rejected.push(SloppyOpFailure { op_num: number, error: err })
+            },
+        }
+    }
+    plan
+}
+
+priv fn sloppy_merge_edits(
+    content: str,
+    edits: [SloppyPlannedEdit],
+    deferred: Map<u64, u64>,
+) -> Result<Vec<SloppyPlannedEdit>, (u64, u64)> {
+    let planned: Map<u64, u64> = Map.new()
+    for i in 0..edits.len() {
+        let num = edits[i].operation_number
+        let prev = planned.lookup(num).unwrap_or(0u64)
+        planned.insert(num, prev + 1u64)
+    }
+    let merged: Vec<SloppyPlannedEdit> = []
+    for i in 0..edits.len() {
+        let current = edits[i].clone()
+        if deferred.contains(current.operation_number) { continue }
+        if merged.is_empty() {
+            merged.push(current)
+            continue
+        }
+        let last_i = merged.len() - 1u64
+        let previous = merged[last_i].clone()
+        let overlaps = current.start < previous.end
+            || (current.start == previous.start && current.end == current.start && previous.end == previous.start)
+        if !overlaps {
+            merged.push(current)
+            continue
+        }
+        let absorb = planned.lookup(previous.operation_number).unwrap_or(0u64) == 1u64
+            && planned.lookup(current.operation_number).unwrap_or(0u64) == 1u64
+        match sloppy_reconcile_overlap(content.clone(), previous.clone(), current.clone(), absorb) {
+            .Some(reconciled) => merged[last_i] = reconciled,
+            .None => {
+                if previous.operation_number != current.operation_number {
+                    let a = previous.operation_number
+                    let b = current.operation_number
+                    let lo: u64 = if a < b { a } else { b }
+                    let hi: u64 = if a > b { a } else { b }
+                    return .Err((lo, hi))
+                }
+            },
+        }
+    }
+    .Ok(merged)
+}
+
+pub fn sloppy_remessage(error: SloppyError, message: str) -> SloppyError {
+    SloppyError { kind: error.kind, message: message.clone() }
+}
+
+pub fn sloppy_join_failures(failures: [SloppyError]) -> Option<SloppyError> {
+    if failures.is_empty() { return .None }
+    let first = failures[0].clone()
+    let messages: Vec<str> = [first.message.clone()]
+    for i in 1..failures.len() {
+        let m = failures[i].message.clone()
+        if !messages.contains(m.clone()) {
+            messages.push(m)
+        }
+    }
+    .Some(sloppy_remessage(first, std.text.join(messages, "\n\n")))
+}
+
+priv fn sloppy_sat_add_signed(base: u64, delta: i64) -> u64 {
+    let sum = base.to_i64() + delta
+    if sum < 0i64 { 0u64 } else { sum.to_u64() }
+}
+
+priv fn sloppy_edit_growth(e: SloppyPlannedEdit) -> i64 {
+    e.replacement.len().to_i64() - (e.end.to_i64() - e.start.to_i64())
+}
+
+priv fn sloppy_overlap_note(later: u64, earlier: u64) -> str {
+    "Note: operation ${later} overlaps operation ${earlier}, so it was located in the file as operation ${earlier} left it."
+}
+
+priv fn sloppy_with_overlap_note(number: u64, error: SloppyError, earlier: Option<u64>) -> SloppyError {
+    match earlier {
+        .Some(ea) => sloppy_remessage(error.clone(), "${sloppy_overlap_note(number, ea)}\n${error.message}"),
+        .None => error,
+    }
+}
+
+priv struct SloppyRejectedEntry {
+    pub error: SloppyError,
+    pub earlier: Option<u64>,
+}
+
+pub fn sloppy_apply_operations(
+    content: str,
+    input: str,
+    path: str,
+    canonical: str,
+    pass: SloppyApplyPass,
+    mut store: SloppyNoopStore,
+    mut notes_out: Vec<str>,
+) -> Result<SloppyApplied, SloppyError> {
+    let operations = sloppy_parse_section(input.clone(), path.clone(), sloppy_pass_streaming(pass))?
+    let tally = SloppyNoopTally {
+        store: store.clone(),
+        canonical: canonical.clone(),
+        payload: sloppy_payload_hash(input),
+        pass: pass,
+        recorded: false,
+        count: 0u32,
+        escalated: false,
+    }
+    let text = content.clone()
+    let notes: Vec<SloppyNote> = []
+    let rejected: Map<u64, SloppyRejectedEntry> = Map.new()
+    let already: Map<u64, str> = Map.new()
+    let has_last_match = false
+    let last_match: u64 = 0u64
+    let pending: Vec<u64> = []
+    for i in 0..operations.len() { pending.push(i) }
+    let overlapped: Map<u64, u64> = Map.new()
+    let written: Vec<SloppySpan> = []
+    let applied_ops: u64 = 0u64
+
+    while !pending.is_empty() {
+        let plan = sloppy_plan_operations(
+            text.clone(),
+            operations.view_of(),
+            pending.view_of(),
+            path.clone(),
+            mut tally,
+            written.clone(),
+        )
+        for i in 0..plan.rejected.len() {
+            let f = plan.rejected[i].clone()
+            rejected.insert(f.op_num, SloppyRejectedEntry {
+                error: f.error,
+                earlier: overlapped.lookup(f.op_num),
+            })
+        }
+        for i in 0..plan.applied.len() {
+            let a = plan.applied[i].clone()
+            already.insert(a.op_num, a.message)
+        }
+        if !has_last_match {
+            has_last_match = true
+            last_match = plan.last_match
+        }
+        plan.edits.sort_by() { a, b =>
+            if a.start < b.start { return .Less }
+            if a.start > b.start { return .Greater }
+            if a.end < b.end { return .Less }
+            if a.end > b.end { return .Greater }
+            .Equal
+        }
+        let deferred: Map<u64, u64> = Map.new()
+        let merged: Vec<SloppyPlannedEdit> = []
+        loop {
+            match sloppy_merge_edits(text.clone(), plan.edits.view_of(), deferred.clone()) {
+                .Ok(m) => {
+                    merged = m
+                    break
+                },
+                .Err((earlier, later)) => {
+                    deferred.insert(later, earlier)
+                },
+            }
+        }
+        let moved: Vec<SloppySpan> = []
+        for wi in 0..written.len() {
+            let w = written[wi]
+            let ds: i64 = 0i64
+            let de: i64 = 0i64
+            for mi in 0..merged.len() {
+                let me = merged[mi].clone()
+                if me.end <= w.start { ds += sloppy_edit_growth(me.clone()) }
+                if me.end <= w.end { de += sloppy_edit_growth(me) }
+            }
+            moved.push(SloppySpan {
+                start: sloppy_sat_add_signed(w.start, ds),
+                end: sloppy_sat_add_signed(w.end, de),
+            })
+        }
+        let delta: i64 = 0i64
+        for mi in 0..merged.len() {
+            let me = merged[mi].clone()
+            let st = sloppy_sat_add_signed(me.start, delta)
+            moved.push(SloppySpan { start: st, end: st + me.replacement.len() })
+            delta += sloppy_edit_growth(me)
+        }
+        written = moved
+        let mi = merged.len()
+        applied_ops += mi
+        while mi > 0u64 {
+            let me = merged[mi - 1u64].clone()
+            let next = text[0..me.start].clone()
+            next.push(me.replacement)
+            next.push(text[me.end..text.len()].clone())
+            text = next
+            mi -= 1u64
+        }
+        for ni in 0..plan.notes.len() {
+            let n = plan.notes[ni].clone()
+            if !deferred.contains(n.op_num) && !rejected.contains(n.op_num) {
+                notes.push(n)
+            }
+        }
+        let ov_keys = overlapped.keys_view()
+        for oi in 0..ov_keys.len() {
+            let later = ov_keys[oi]
+            if !deferred.contains(later) && !rejected.contains(later) {
+                if overlapped.lookup(later) is .Some(earlier) {
+                    notes.push(SloppyNote { op_num: later, message: sloppy_overlap_note(later, earlier) })
+                }
+            }
+        }
+        let next_pending: Vec<u64> = []
+        let def_keys = deferred.keys_view()
+        for di in 0..def_keys.len() {
+            next_pending.push(def_keys[di] - 1u64)
+        }
+        next_pending.sort()
+        pending = next_pending
+        overlapped = deferred
+    }
+
+    // Sync store mutations back to caller.
+    store = tally.store.clone()
+
+    if text == content {
+        let al_keys = already.keys_view()
+        for ai in 0..al_keys.len() {
+            let num = al_keys[ai]
+            if already.lookup(num) is .Some(msg) {
+                rejected.insert(num, SloppyRejectedEntry {
+                    error: sloppy_err_no_change(msg),
+                    earlier: .None,
+                })
+            }
+        }
+        let rej_nums: Vec<u64> = []
+        let rk = rejected.keys_view()
+        for ri in 0..rk.len() { rej_nums.push(rk[ri]) }
+        rej_nums.sort()
+        let fails: Vec<SloppyError> = []
+        for ri in 0..rej_nums.len() {
+            let num = rej_nums[ri]
+            if rejected.lookup(num) is .Some(entry) {
+                fails.push(sloppy_with_overlap_note(num, entry.error, entry.earlier))
+            }
+        }
+        let err: SloppyError = match sloppy_join_failures(fails.view_of()) {
+            .Some(joined) => joined,
+            .None => sloppy_no_op_error(path, mut tally, .None, .Some(content.clone()), last_match, .None, .None),
+        }
+        store = tally.store.clone()
+        return .Ok(.Unchanged { error: err })
+    }
+    if pass != .Stage {
+        return .Ok(.Changed { text: text, rejected: .None, edits_applied: applied_ops })
+    }
+    // Re-locate each failure in the final text so its report quotes the file as written.
+    let rej_nums: Vec<u64> = []
+    let rk = rejected.keys_view()
+    for ri in 0..rk.len() { rej_nums.push(rk[ri]) }
+    rej_nums.sort()
+    let final_fails: Vec<SloppyError> = []
+    for ri in 0..rej_nums.len() {
+        let num = rej_nums[ri]
+        if rejected.lookup(num) is .Some(entry) {
+            let recheck = sloppy_plan_operations(text.clone(), operations.view_of(), [num - 1u64], path.clone(), mut tally, [])
+            let updated_err: SloppyError = if !recheck.rejected.is_empty() {
+                recheck.rejected[recheck.rejected.len() - 1u64].error.clone()
+            } else {
+                entry.error
+            }
+            final_fails.push(sloppy_with_overlap_note(num, updated_err, entry.earlier))
+        }
+    }
+    sloppy_noop_reset(mut store, canonical)
+    for ni in 0..notes.len() {
+        notes_out.push(notes[ni].message.clone())
+    }
+    let al_keys = already.keys_view()
+    for ai in 0..al_keys.len() {
+        if already.lookup(al_keys[ai]) is .Some(msg) {
+            let lowered = sloppy_replacen_once(msg, "Operation", "operation")
+            notes_out.push("Note: ${lowered}")
+        }
+    }
+    .Ok(.Changed { text: text, rejected: sloppy_join_failures(final_fails.view_of()), edits_applied: applied_ops })
+}
+
+pub fn sloppy_apply_sloppy(
+    content: str,
+    input: str,
+    path: str,
+    canonical: str,
+    pass: SloppyApplyPass,
+    mut store: SloppyNoopStore,
+    mut notes_out: Vec<str>,
+) -> Result<SloppyApplied, SloppyError> {
+    match sloppy_apply_operations(content, input, path, canonical, pass, mut store, mut notes_out) {
+        .Ok(applied) => .Ok(applied),
+        .Err(err) => .Err(sloppy_remessage(err.clone(), "${SLOPPY_PARSE_FAILURE_NOTICE}\n${err.message}")),
+    }
+}
+
+pub fn sloppy_apply_section(
+    content: str,
+    input: str,
+    path: str,
+    canonical: str,
+    pass: SloppyApplyPass,
+    mut store: SloppyNoopStore,
+    mut notes_out: Vec<str>,
+) -> SloppyApplied {
+    match sloppy_apply_operations(content, input, path, canonical, pass, mut store, mut notes_out) {
+        .Ok(applied) => applied,
+        .Err(err) => .Unchanged { error: err },
+    }
+}

@@ -69,6 +69,14 @@ priv struct CpReplacement {
 // Parser
 // ---------------------------------------------------------------------------------------------
 
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        line[0..(line.len() - 1u64)].clone()
+    } else {
+        line
+    }
+}
+
 priv fn cp_patch_lines(patch: str) -> Vec<str> {
     let trimmed = patch.trim()
     let lines: Vec<str> = []
@@ -1965,10 +1973,9 @@ priv fn cp_apply_patch(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     patch: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> CanonicalPatchReply needs { Access, std.sys.Fs } fails { Error } {
     let hunks = cp_parse_request(patch)?
-    let targets = cp_preflight(scope.clone(), project_id.clone(), hunks.clone())?
+    let _targets = cp_preflight(scope.clone(), project_id.clone(), hunks.clone())?
     let added: Vec<str> = []
     let modified: Vec<str> = []
     let deleted: Vec<str> = []
@@ -2037,10 +2044,6 @@ priv fn cp_apply_patch(
         }
     }
 
-    for target in targets.view_of() {
-        HashlineSnapshotStore.invalidate(mut snapshots, target.clone())
-    }
-
     let full_diff: str = std.text.join(diffs, "")
     let truncated = full_diff.len() > SCAN_READ_PAGE_BYTES
     let diff: str = if truncated {
@@ -2066,10 +2069,9 @@ pub fn workspace_canonical_patch(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, std.sys.Fs } {
     provide { ProjectNames.Omitted } {
-        workspace_canonical_patch_with_project_names(scope, project_id, args_json, mut snapshots)
+        workspace_canonical_patch_with_project_names(scope, project_id, args_json)
     }
 }
 
@@ -2078,14 +2080,13 @@ pub fn workspace_canonical_patch_with_project_names(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     args_json: str,
-    mut snapshots: HashlineSnapshotStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, ProjectNames, std.sys.Fs } {
     let args = std.json.decode<CanonicalPatchArgs>(args_json)
         ?? return cp_tool_error("invalid_request", "Provide a patch input.")
     validate_workspace_project(project_id.clone(), args.project.clone()) catch {
         error => return cp_tool_error(Error.code(error), Error.message(error)),
     }
-    let result = cp_apply_patch(scope, project_id, args.input, mut snapshots) catch {
+    let result = cp_apply_patch(scope, project_id, args.input) catch {
         error => return cp_tool_error(Error.code(error), Error.message(error)),
     }
     host_blood.toolkits.codemode.ToolReply {

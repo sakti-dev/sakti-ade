@@ -22,7 +22,7 @@ test "workspace write follows the Rust write approval rule" {
 }
 
 test "structured edits follow the same mutation approval rule as write" {
-    for tool in ["workspace.edit_text", "workspace.apply_patch", "hashline_edit", "edit", "write", "apply_patch"] {
+    for tool in ["workspace.edit_text", "workspace.apply_patch", "sloppy_edit", "edit", "write", "apply_patch"] {
         assert worker_tool_policy(.AskForApproval, tool) == .ApprovalRequired
         assert worker_tool_policy(.AcceptEdits, tool) == .Allowed
         assert worker_tool_policy(.FullAccess, tool) == .Allowed

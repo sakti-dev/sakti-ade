@@ -1,0 +1,814 @@
+namespace host_blood.toolkits.workspace
+
+// Exact port of oh-my-pi v19.9.1 `crates/edit/src/modes/sloppy/parse.rs`.
+
+@derive(Copy, Eq)
+priv enum SloppyHeaderKind {
+    File,
+    Find,
+    Replace,
+    ReplaceAll,
+    Before,
+    After,
+}
+
+priv struct SloppyHeader {
+    pub kind: SloppyHeaderKind,
+    pub path: str,
+}
+
+priv fn sloppy_trim_ascii_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && sloppy_is_ascii_whitespace_byte(s.byte(start)) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && sloppy_is_ascii_whitespace_byte(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn sloppy_trim_ascii_start(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && sloppy_is_ascii_whitespace_byte(s.byte(start)) {
+        start += 1u64
+    }
+    s[start..n].clone()
+}
+
+priv fn sloppy_trim_leading_backslashes(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && s.byte(start) == 92u8 {
+        start += 1u64
+    }
+    s[start..n].clone()
+}
+
+priv fn sloppy_trim_leading_zwsp(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while std.text.matches_at(s, start, "\u{200b}") {
+        start += 3u64
+    }
+    s[start..n].clone()
+}
+
+priv fn sloppy_header(line: str) -> Option<SloppyHeader> {
+    if !line.starts_with("@@:") {
+        return .None
+    }
+    let verb = line[3..line.len()].clone()
+    match verb {
+        "find" => .Some(SloppyHeader { kind: .Find, path: "" }),
+        "rep" => .Some(SloppyHeader { kind: .Replace, path: "" }),
+        "repn" => .Some(SloppyHeader { kind: .ReplaceAll, path: "" }),
+        "before" => .Some(SloppyHeader { kind: .Before, path: "" }),
+        "after" => .Some(SloppyHeader { kind: .After, path: "" }),
+        "open" => .Some(SloppyHeader { kind: .File, path: "" }),
+        _ => {
+            if verb.starts_with("open ") {
+                .Some(SloppyHeader { kind: .File, path: sloppy_js_trim(verb[5..verb.len()].clone()) })
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn sloppy_end_patch(line: str) -> bool {
+    if !line.starts_with("***") { return false }
+    let rest = line[3..line.len()].clone()
+    if rest.is_empty() { return false }
+    let first = rest.byte(0u64)
+    if first != 32u8 && first != 9u8 { return false }
+    let words = std.text.split_whitespace(rest)
+    if words.len() != 2u64 { return false }
+    std.text.eq_ignore_ascii_case(words[0].clone(), "end")
+        && std.text.eq_ignore_ascii_case(words[1].clone(), "patch")
+}
+
+priv fn sloppy_stray_directive(line: str) -> bool {
+    if sloppy_header(line).is_some() { return false }
+    if !line.starts_with("@@:") { return false }
+    let rest = line[3..line.len()].clone()
+    if sloppy_js_trim(rest.clone()).is_empty() { return true }
+    if rest.is_empty() { return false }
+    sloppy_is_ascii_alpha_byte(rest.byte(0u64))
+}
+
+priv fn sloppy_control_row(line: str) -> bool {
+    sloppy_header(line).is_some() || sloppy_stray_directive(line) || sloppy_end_patch(line)
+}
+
+priv fn sloppy_opens_header(after: str) -> bool {
+    let trimmed = sloppy_trim_leading_zwsp(after)
+    if !trimmed.starts_with(":") { return false }
+    let tail = trimmed[1..trimmed.len()].clone()
+    let end: u64 = 0u64
+    let n = tail.len()
+    while end < n {
+        let b = tail.byte(end)
+        if sloppy_is_ascii_alnum_byte(b) || b == 95u8 {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    let word = tail[0..end].clone()
+    word == "open" || word == "find" || word == "rep" || word == "repn" || word == "before" || word == "after"
+}
+
+priv fn sloppy_shift_defused_headers(row: str, restore: bool) -> str {
+    if !row.contains(SLOPPY_DEFUSED_HEADER) {
+        return row.clone()
+    }
+    let out: str = ""
+    let rest = row.clone()
+    let dlen = SLOPPY_DEFUSED_HEADER.len()
+    loop {
+        match try rest.find(SLOPPY_DEFUSED_HEADER) {
+            .Ok(at) => {
+                let after = rest[at + dlen..rest.len()].clone()
+                out.push(rest[0..at + 2u64].clone())
+                let defused = sloppy_opens_header(after.clone())
+                if !defused || !restore {
+                    out.push("\u{200b}")
+                }
+                if defused && !restore {
+                    out.push("\u{200b}")
+                }
+                rest = after
+            },
+            .Err(_) => break,
+        }
+    }
+    out.push(rest)
+    out
+}
+
+/// Defuses headers at the start of a row (after any leading backslashes).
+pub fn sloppy_defuse_row_start_headers(text: str) -> str {
+    let out: str = ""
+    let parts = text.split("\n")
+    for idx in 0..parts.len() {
+        if idx != 0u64 {
+            out.push("\n")
+        }
+        let row = parts[idx].clone()
+        let body = sloppy_trim_leading_backslashes(row.clone())
+        if body.starts_with("@@") {
+            let after = body[2..body.len()].clone()
+            if sloppy_opens_header(after.clone()) {
+                let prefix_len = row.len() - body.len()
+                out.push(row[0..prefix_len].clone())
+                out.push(SLOPPY_DEFUSED_HEADER)
+                out.push(after)
+                continue
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn sloppy_decoded_row(row: str) -> str {
+    let target = row.clone()
+    if row.starts_with("\\") {
+        let rest = row.clone()[1..row.len()].clone()
+        if sloppy_control_row(sloppy_trim_leading_backslashes(rest.clone())) {
+            target = rest
+        }
+    }
+    sloppy_shift_defused_headers(target, true)
+}
+
+priv fn sloppy_emit_rows(mut out: str, text: str) {
+    let parts = text.split("\n")
+    for i in 0..parts.len() {
+        let row = parts[i].clone()
+        if sloppy_control_row(sloppy_trim_leading_backslashes(row.clone())) {
+            out.push("\\")
+        }
+        out.push(sloppy_shift_defused_headers(row, false))
+        out.push("\n")
+    }
+}
+
+priv fn sloppy_all_suffix(path: str) -> bool {
+    let words = std.text.split_whitespace(path)
+    if words.is_empty() { return false }
+    std.text.eq_ignore_ascii_case(words[words.len() - 1u64].clone(), "all")
+}
+
+priv fn sloppy_file_path(path: str) -> Result<str, SloppyError> {
+    if path.starts_with("\"") {
+        match try std.json.decode<str>(path) {
+            .Ok(decoded) => {
+                if decoded.is_empty() {
+                    return .Err(sloppy_err_parse("Expected a nonempty JSON-quoted file path."))
+                }
+                return .Ok(decoded)
+            },
+            .Err(_) => {
+                return .Err(sloppy_err_parse("Expected a nonempty JSON-quoted file path."))
+            },
+        }
+    }
+    if path.is_empty() {
+        return .Err(sloppy_err_parse("Missing file target: use @@:open relative/path.ts."))
+    }
+    if sloppy_all_suffix(path.clone()) {
+        return .Err(sloppy_err_parse(
+            "The file header does not take an all flag. Use @@:repn for all matches, or JSON-quote a literal path ending in all."
+        ))
+    }
+    .Ok(path.clone())
+}
+
+priv struct SloppyCursor {
+    pub src: str,
+    pub pos: u64,
+}
+
+priv fn sloppy_cursor_new(src: str) -> SloppyCursor {
+    SloppyCursor { src: src.clone(), pos: 0u64 }
+}
+
+priv fn sloppy_cursor_empty(c: SloppyCursor) -> bool {
+    c.pos >= c.src.len()
+}
+
+priv fn sloppy_cursor_pop(mut c: SloppyCursor) -> Option<str> {
+    let n = c.src.len()
+    if c.pos >= n { return .None }
+    match try c.src.find_from("\n", c.pos) {
+        .Ok(nl) => {
+            let line_end: u64 = if nl > c.pos && c.src.byte(nl - 1u64) == 13u8 { nl - 1u64 } else { nl }
+            let line = c.src[c.pos..line_end].clone()
+            c.pos = nl + 1u64
+            .Some(line)
+        },
+        .Err(_) => {
+            let line = c.src[c.pos..n].clone()
+            c.pos = n
+            .Some(line)
+        },
+    }
+}
+
+priv fn sloppy_cursor_peek(c: SloppyCursor) -> Option<str> {
+    let copy = c.clone()
+    sloppy_cursor_pop(mut copy)
+}
+
+/// Split lines matching Rust `str::lines()` (strips trailing `\r\n` or `\n`,
+/// drops final empty segment after trailing newline).
+pub fn sloppy_rust_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        match try s.find_from("\n", pos) {
+            .Ok(nl) => {
+                let end: u64 = if nl > pos && s.byte(nl - 1u64) == 13u8 { nl - 1u64 } else { nl }
+                out.push(s[pos..end].clone())
+                pos = nl + 1u64
+            },
+            .Err(_) => {
+                let end: u64 = if n > pos && s.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+                out.push(s[pos..end].clone())
+                pos = n
+            },
+        }
+    }
+    out
+}
+
+/// Split lines matching Rust `str::split_inclusive('\n')`.
+priv fn sloppy_split_inclusive_lf(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        match try s.find_from("\n", pos) {
+            .Ok(nl) => {
+                out.push(s[pos..nl + 1u64].clone())
+                pos = nl + 1u64
+            },
+            .Err(_) => {
+                out.push(s[pos..n].clone())
+                pos = n
+            },
+        }
+    }
+    out
+}
+
+priv fn sloppy_raw_text(rows: str) -> str {
+    let out: str = ""
+    let lines = sloppy_rust_lines(rows)
+    for i in 0..lines.len() {
+        if i != 0u64 {
+            out.push("\n")
+        }
+        out.push(sloppy_decoded_row(lines[i].clone()))
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum SloppyPass {
+    Final,
+    Streaming,
+    Inline,
+}
+
+priv fn sloppy_take_non_header(mut c: SloppyCursor) -> str {
+    let start = c.pos
+    loop {
+        let next = c.clone()
+        match sloppy_cursor_pop(mut next) {
+            .Some(line) => {
+                if sloppy_header(line).is_some() { break }
+                c.pos = next.pos
+            },
+            .None => break,
+        }
+    }
+    c.src[start..c.pos].clone()
+}
+
+priv fn sloppy_take_action_rows(mut c: SloppyCursor, pass: SloppyPass) -> str {
+    let start = c.pos
+    loop {
+        let next = c.clone()
+        match sloppy_cursor_pop(mut next) {
+            .Some(line) => {
+                if sloppy_header(line.clone()).is_some() { break }
+                if pass == .Inline && sloppy_end_patch(line) { break }
+                c.pos = next.pos
+            },
+            .None => break,
+        }
+    }
+    c.src[start..c.pos].clone()
+}
+
+priv fn sloppy_take_blank_lines(mut c: SloppyCursor) {
+    loop {
+        let next = c.clone()
+        match sloppy_cursor_pop(mut next) {
+            .Some(line) => {
+                if !sloppy_js_trim(line).is_empty() { break }
+                c.pos = next.pos
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn sloppy_unspaced(find: str, added: str) -> str {
+    let added_lines = sloppy_rust_lines(added.clone())
+    let rows = added_lines.len()
+    let trailing_added: u64 = 0u64
+    let idx = rows
+    while idx > 0u64 {
+        if sloppy_js_trim(added_lines[idx - 1u64].clone()).is_empty() {
+            trailing_added += 1u64
+            idx -= 1u64
+        } else {
+            break
+        }
+    }
+    let find_parts = find.split("\n")
+    let trailing_find: u64 = 0u64
+    let fidx = find_parts.len()
+    while fidx > 0u64 {
+        if sloppy_js_trim(find_parts[fidx - 1u64].clone()).is_empty() {
+            trailing_find += 1u64
+            fidx -= 1u64
+        } else {
+            break
+        }
+    }
+    let diff: u64 = if trailing_added > trailing_find { trailing_added - trailing_find } else { 0u64 }
+    let max_spacing: u64 = if rows > 1u64 { rows - 1u64 } else { 0u64 }
+    let spacing: u64 = if diff < max_spacing { diff } else { max_spacing }
+    if spacing == 0u64 {
+        return added.clone()
+    }
+    let inc = sloppy_split_inclusive_lf(added.clone())
+    let keep_count = rows - spacing
+    let end: u64 = 0u64
+    for i in 0..keep_count {
+        if i < inc.len() {
+            end += inc[i].len()
+        }
+    }
+    let kept = added[0..end].clone()
+    if sloppy_raw_text(kept.clone()) == find { added.clone() } else { kept }
+}
+
+priv fn sloppy_stray_row(body: str, open_tail: bool) -> Option<str> {
+    let rows = sloppy_rust_lines(body)
+    let n = rows.len()
+    for i in 0..n {
+        let row = rows[i].clone()
+        let is_last = i + 1u64 == n
+        if sloppy_stray_directive(row.clone()) && !(open_tail && is_last) {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+priv fn sloppy_stray_message(row: str) -> str {
+    let quoted = std.json.encode(row)
+    "Unknown header row ${quoted}. Headers are @@:open, @@:find, @@:rep, @@:repn, @@:before and @@:after; to keep the row as file text, prefix it with \\."
+}
+
+priv fn sloppy_parse_ops_cursor(
+    mut rows: SloppyCursor,
+    path: str,
+    pass: SloppyPass,
+    mut out_ops: Vec<SloppyOperation>,
+) -> Result<str, SloppyError> {
+    let start = rows.pos
+    let complete = rows.pos
+    let number: u64 = 0u64
+    loop {
+        let line = match sloppy_cursor_peek(rows.clone()) {
+            .Some(l) => l,
+            .None => break,
+        }
+        let kind_opt = sloppy_header(line.clone())
+        if kind_opt is .Some(h) && h.kind == .File {
+            break
+        }
+        if kind_opt.is_none() && pass == .Inline {
+            break
+        }
+        let _ = sloppy_cursor_pop(mut rows)
+        number += 1u64
+        let is_find = match kind_opt {
+            .Some(h) => h.kind == .Find,
+            .None => false,
+        }
+        if !is_find {
+            let quoted = std.json.encode(line)
+            return .Err(sloppy_err_parse("${path}, operation ${number}: Unexpected row ${quoted}. ${SLOPPY_OPERATIONS_HELP}"))
+        }
+        let anchor = sloppy_take_non_header(mut rows)
+        let anchor_open_tail = pass == .Streaming && sloppy_cursor_empty(rows.clone()) && !anchor.ends_with("\n")
+        if sloppy_stray_row(anchor.clone(), anchor_open_tail) is .Some(bad) {
+            return .Err(sloppy_err_parse("${path}, operation ${number}: ${sloppy_stray_message(bad)}"))
+        }
+        let action_opt: Option<SloppyHeader> = match sloppy_cursor_peek(rows.clone()) {
+            .Some(al) => sloppy_header(al),
+            .None => .None,
+        }
+        let action = match action_opt {
+            .Some(ah) => {
+                match ah.kind {
+                    .Replace | .ReplaceAll | .Before | .After => ah,
+                    .File | .Find => {
+                        if sloppy_cursor_empty(rows.clone()) && pass == .Streaming {
+                            break
+                        }
+                        return .Err(sloppy_err_parse("${path}, operation ${number}: ${SLOPPY_OPERATIONS_HELP} If a header row like @@:open or @@:find is literal file text, prefix it with \\."))
+                    },
+                }
+            },
+            .None => {
+                if sloppy_cursor_empty(rows.clone()) && pass == .Streaming {
+                    break
+                }
+                return .Err(sloppy_err_parse("${path}, operation ${number}: ${SLOPPY_OPERATIONS_HELP}"))
+            },
+        }
+        if anchor.is_empty() {
+            return .Err(sloppy_err_parse("${path}, operation ${number}: @@:find needs at least one raw anchor row."))
+        }
+        let _ = sloppy_cursor_pop(mut rows)
+        let added = sloppy_take_action_rows(mut rows, pass)
+        if added.is_empty() && sloppy_cursor_empty(rows.clone()) && pass == .Streaming {
+            break
+        }
+        let added_open_tail = pass == .Streaming && sloppy_cursor_empty(rows.clone()) && !added.ends_with("\n")
+        if sloppy_stray_row(added.clone(), added_open_tail) is .Some(bad) {
+            return .Err(sloppy_err_parse("${path}, operation ${number}: ${sloppy_stray_message(bad)}"))
+        }
+        match action.kind {
+            .Replace => {
+                let pattern_text = sloppy_raw_text(anchor)
+                let kept = sloppy_unspaced(pattern_text.clone(), added)
+                out_ops.push(SloppyOperation {
+                    pattern_text: pattern_text,
+                    rewrite: .Explicit { text: sloppy_raw_text(kept.clone()) },
+                    all: false,
+                    delete: kept.is_empty(),
+                })
+            },
+            .ReplaceAll => {
+                let pattern_text = sloppy_raw_text(anchor)
+                let kept = sloppy_unspaced(pattern_text.clone(), added)
+                out_ops.push(SloppyOperation {
+                    pattern_text: pattern_text,
+                    rewrite: .Explicit { text: sloppy_raw_text(kept.clone()) },
+                    all: true,
+                    delete: kept.is_empty(),
+                })
+            },
+            .Before => {
+                if added.is_empty() {
+                    return .Err(sloppy_err_parse("${path}, operation ${number}: An insertion needs at least one raw row of new text."))
+                }
+                let text: str = ""
+                let lines = sloppy_rust_lines(added)
+                for i in 0..lines.len() {
+                    text.push(sloppy_decoded_row(lines[i].clone()))
+                    text.push("\n")
+                }
+                out_ops.push(SloppyOperation {
+                    pattern_text: sloppy_raw_text(anchor),
+                    rewrite: .Insert { text: text, at: .Before },
+                    all: false,
+                    delete: false,
+                })
+            },
+            .After => {
+                if added.is_empty() {
+                    return .Err(sloppy_err_parse("${path}, operation ${number}: An insertion needs at least one raw row of new text."))
+                }
+                let text: str = ""
+                let lines = sloppy_rust_lines(added)
+                for i in 0..lines.len() {
+                    text.push(sloppy_decoded_row(lines[i].clone()))
+                    text.push("\n")
+                }
+                out_ops.push(SloppyOperation {
+                    pattern_text: sloppy_raw_text(anchor),
+                    rewrite: .Insert { text: text, at: .After },
+                    all: false,
+                    delete: false,
+                })
+            },
+            _ => (),
+        }
+        complete = rows.pos
+    }
+    .Ok(rows.src[start..complete].clone())
+}
+
+priv fn sloppy_preamble(input: str) -> SloppyCursor {
+    let c = sloppy_cursor_new(input)
+    sloppy_take_blank_lines(mut c)
+    c
+}
+
+priv fn sloppy_scan_sections(
+    mut rows: SloppyCursor,
+    pass: SloppyPass,
+    mut results: Vec<SloppySection>,
+    mut slots: Map<str, u64>,
+) -> Result<(), SloppyError> {
+    loop {
+        let line = match sloppy_cursor_peek(rows.clone()) {
+            .Some(l) => l,
+            .None => break,
+        }
+        let h = match sloppy_header(line) {
+            .Some(hh) => hh,
+            .None => break,
+        }
+        if h.kind != .File { break }
+        let path = sloppy_file_path(h.path)?
+        let _ = sloppy_cursor_pop(mut rows)
+        let dummy: Vec<SloppyOperation> = []
+        let body = sloppy_parse_ops_cursor(mut rows, path.clone(), pass, mut dummy)?
+        if body.is_empty() && (pass != .Streaming || !sloppy_cursor_empty(rows.clone())) {
+            return .Err(sloppy_err_parse("${path} has no complete operation. ${SLOPPY_OPERATIONS_HELP}"))
+        }
+        let slot: u64 = match slots.lookup(path.clone()) {
+            .Some(idx) => idx,
+            .None => {
+                let idx = results.len()
+                results.push(SloppySection { path: path.clone(), body: "" })
+                slots.insert(path, idx)
+                idx
+            },
+        }
+        let existing = results[slot].body.clone()
+        existing.push(body)
+        results[slot].body = existing
+    }
+    .Ok(())
+}
+
+pub fn sloppy_split_sloppy_sections(input: str) -> Result<Vec<SloppySection>, SloppyError> {
+    sloppy_split_sloppy_sections_for_preview(input, false)
+}
+
+pub fn sloppy_split_sloppy_sections_for_preview(input: str, streaming: bool) -> Result<Vec<SloppySection>, SloppyError> {
+    let sections = sloppy_all_sections(input, streaming)?
+    let out: Vec<SloppySection> = []
+    for i in 0..sections.len() {
+        if !sections[i].body.is_empty() {
+            out.push(SloppySection { path: sections[i].path.clone(), body: sections[i].body.clone() })
+        }
+    }
+    .Ok(out)
+}
+
+pub fn sloppy_all_sections(input: str, streaming: bool) -> Result<Vec<SloppySection>, SloppyError> {
+    let results: Vec<SloppySection> = []
+    let slots: Map<str, u64> = Map.new()
+    let pass: SloppyPass = if streaming { .Streaming } else { .Final }
+    let rows = sloppy_preamble(input)
+    sloppy_scan_sections(mut rows, pass, mut results, mut slots)?
+    .Ok(results)
+}
+
+pub fn sloppy_declared_paths(input: str) -> Vec<str> {
+    let rows = sloppy_preamble(input)
+    let paths: Vec<str> = []
+    let starts_with_file = match sloppy_cursor_peek(rows.clone()) {
+        .Some(l) => match sloppy_header(l) {
+            .Some(h) => h.kind == .File,
+            .None => false,
+        },
+        .None => false,
+    }
+    if starts_with_file {
+        let lines = sloppy_rust_lines(rows.src[rows.pos..rows.src.len()].clone())
+        for i in 0..lines.len() {
+            if sloppy_header(lines[i].clone()) is .Some(h) && h.kind == .File {
+                if sloppy_file_path(h.path) is .Ok(path) {
+                    if !paths.contains(path.clone()) {
+                        paths.push(path)
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+priv fn sloppy_is_foreign_patch(line: str) -> bool {
+    let words = std.text.split_whitespace(line)
+    if words.len() < 3u64 { return false }
+    if words[0].clone() != "***" { return false }
+    let a = words[1].clone()
+    let b = words[2].clone()
+    if std.text.eq_ignore_ascii_case(a.clone(), "begin") && std.text.eq_ignore_ascii_case(b.clone(), "patch") {
+        return true
+    }
+    let is_op = std.text.eq_ignore_ascii_case(a.clone(), "edit")
+        || std.text.eq_ignore_ascii_case(a.clone(), "update")
+        || std.text.eq_ignore_ascii_case(a.clone(), "add")
+        || std.text.eq_ignore_ascii_case(a, "delete")
+    is_op && std.text.eq_ignore_ascii_case(b, "file:")
+}
+
+priv fn sloppy_is_fence(line: str) -> bool {
+    let trimmed = sloppy_js_trim_start(line)
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+pub fn sloppy_extract_inline_sloppy_regions(text: str) -> Vec<SloppyInlineRegion> {
+    let result: Vec<SloppyInlineRegion> = []
+    if !text.contains("@@:open") {
+        return result
+    }
+    let lines = sloppy_rust_lines(text.clone())
+    for i in 0..lines.len() {
+        if !sloppy_js_trim(lines[i].clone()).is_empty() {
+            if sloppy_is_foreign_patch(lines[i].clone()) {
+                return result
+            }
+            break
+        }
+    }
+    let rows = sloppy_cursor_new(text.clone())
+    let position: u64 = 0u64
+    let fenced = false
+    loop {
+        let start_pos = rows.pos
+        let line = match sloppy_cursor_peek(rows.clone()) {
+            .Some(l) => l,
+            .None => break,
+        }
+        if sloppy_is_fence(line.clone()) {
+            fenced = !fenced
+        } else if !fenced && sloppy_header(line) is .Some(h) && h.kind == .File {
+            let end_cursor = rows.clone()
+            let tmp_res: Vec<SloppySection> = []
+            let tmp_slots: Map<str, u64> = Map.new()
+            let parsed_ok = match sloppy_scan_sections(mut end_cursor, .Inline, mut tmp_res, mut tmp_slots) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            let ends_with_patch = match sloppy_cursor_peek(end_cursor.clone()) {
+                .Some(l) => sloppy_end_patch(l),
+                .None => false,
+            }
+            let prefix_blank = sloppy_js_trim(text[0..start_pos].clone()).is_empty()
+            if parsed_ok && (ends_with_patch || (prefix_blank && sloppy_cursor_empty(end_cursor.clone()))) {
+                let consumed = text[start_pos..end_cursor.pos].clone()
+                let cons_lines = sloppy_rust_lines(consumed.clone())
+                let last_blank = !cons_lines.is_empty() && cons_lines[cons_lines.len() - 1u64].clone().is_empty()
+                let payload: str = if last_blank {
+                    consumed.clone()
+                } else if consumed.ends_with("\r\n") {
+                    consumed[0..consumed.len() - 2u64].clone()
+                } else if consumed.ends_with("\n") {
+                    consumed[0..consumed.len() - 1u64].clone()
+                } else {
+                    consumed.clone()
+                }
+                let end_position = position + sloppy_utf16_len(consumed)
+                result.push(SloppyInlineRegion {
+                    start: position,
+                    end: end_position,
+                    payload: payload,
+                })
+                position = end_position
+                rows = end_cursor
+                continue
+            }
+        }
+        let _ = sloppy_cursor_pop(mut rows)
+        position += sloppy_utf16_len(text[start_pos..rows.pos].clone())
+    }
+    result
+}
+
+pub fn sloppy_parse_operations(input: str, path: str) -> Result<Vec<SloppyOperation>, SloppyError> {
+    sloppy_parse_input(input, path, .Final)
+}
+
+pub fn sloppy_parse_section(input: str, path: str, streaming: bool) -> Result<Vec<SloppyOperation>, SloppyError> {
+    sloppy_parse_input(input, path, if streaming { .Streaming } else { .Final })
+}
+
+priv fn sloppy_parse_input(input: str, path: str, pass: SloppyPass) -> Result<Vec<SloppyOperation>, SloppyError> {
+    let rows = sloppy_preamble(input)
+    if sloppy_cursor_peek(rows.clone()) is .Some(l) && sloppy_header(l) is .Some(h) && h.kind == .File {
+        let _ = sloppy_file_path(h.path)?
+        let _ = sloppy_cursor_pop(mut rows)
+    }
+    let result: Vec<SloppyOperation> = []
+    let _ = sloppy_parse_ops_cursor(mut rows, path, pass, mut result)?
+    if !sloppy_cursor_empty(rows) {
+        return .Err(sloppy_err_parse("Expected operations for a single file."))
+    }
+    if result.is_empty() && pass != .Streaming {
+        return .Err(sloppy_err_parse(SLOPPY_OPERATIONS_HELP))
+    }
+    .Ok(result)
+}
+
+priv fn sloppy_header_path(path: str) -> str {
+    if sloppy_js_trim(path.clone()) != path
+        || path.starts_with("\"")
+        || path.contains("\n")
+        || path.contains("\r")
+        || sloppy_all_suffix(path.clone())
+    {
+        std.json.encode(path)
+    } else {
+        path
+    }
+}
+
+pub fn sloppy_operation_payload(
+    operation: SloppyOperation,
+    path: str,
+    all: bool,
+    pattern_text: Option<str>,
+) -> str {
+    let pattern = pattern_text.clone().unwrap_or(operation.pattern_text.clone())
+    let payload: str = "@@:open ${sloppy_header_path(path)}\n@@:find\n"
+    sloppy_emit_rows(mut payload, pattern)
+    match operation.rewrite {
+        .Explicit { text } => {
+            payload.push(if all { "@@:repn\n" } else { "@@:rep\n" })
+            if !operation.delete {
+                sloppy_emit_rows(mut payload, text)
+            }
+        },
+        .Insert { text, at } => {
+            payload.push(sloppy_placement_header(at))
+            payload.push("\n")
+            let body: str = if text.ends_with("\n") { text[0..text.len() - 1u64].clone() } else { text }
+            sloppy_emit_rows(mut payload, body)
+        },
+    }
+    payload
+}

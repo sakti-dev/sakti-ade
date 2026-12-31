@@ -167,17 +167,13 @@ test "restricted scan: bound Project serves anchored read, ls, find and grep" {
         }, run.clone(), root.clone())
         assert anchored_reply.ok
         let anchored = rs_read(anchored_reply)
-        assert anchored.content.is_some()
-        assert anchored.tag.is_some()
-        assert anchored.anchored_content.is_some()
+        assert anchored.content is .Some("alpha\nbeta\nneedle")
 
         let raw_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
             call_id: 2u64, name: "read", args_json: "{\"path\":\"src/a.txt\",\"format\":\"raw\"}",
         }, run.clone(), root.clone())
         assert raw_reply.ok
         let raw = rs_read(raw_reply)
-        assert raw.tag.is_none()
-        assert raw.anchored_content.is_none()
         assert raw.content is .Some("alpha\nbeta\nneedle")
 
         let ls_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {

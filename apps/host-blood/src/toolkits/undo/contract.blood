@@ -9,7 +9,7 @@ pub const WORKSPACE_UNDO_TOOL_NAME: str = "workspace_undo"
 pub const DEFAULT_MAX_DIFF_BYTES: u64 = 65_536u64
 
 pub const WORKSPACE_UNDO_TOOL_DESCRIPTION: str = """
-Inspect, diff, undo, or redo filesystem changes captured in this session's isolated `/workspace` (covers every mutating tool including `bash`, `python -c`, `sed -i`, `rm`, package installs, `edit_file`, `write_file`, and `hashline_edit`).
+Inspect, diff, undo, or redo filesystem changes captured in this session's isolated `/workspace` (covers every mutating tool including `bash`, `python -c`, `sed -i`, `rm`, package installs, `edit`, `write`, `apply_patch`, and `sloppy_edit`).
 Actions:
 - `list`: show recent active layers (newest first), logical history across auto-squashes, and redo branches ahead of `[HEAD]`.
 - `diff`: show an incremental, size-bounded diff for `target` (defaults to `[HEAD]`), comparing `parent(target)..target`.

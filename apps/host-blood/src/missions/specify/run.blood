@@ -229,9 +229,6 @@ priv layer SpecifySkillTools(db: str, projects: Vec<str>, owner: DraftToolOwner)
     host_blood.toolkits.codemode.Cancellation, host_blood.toolkits.codemode.ToolDispatcher,
     std.sys.Random, std.sys.Process, std.sys.Env,
 } {
-    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
-        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
-
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
             return refused("stale_leader_turn")
@@ -247,16 +244,14 @@ priv layer SpecifySkillTools(db: str, projects: Vec<str>, owner: DraftToolOwner)
                 let project = leader_scan_project(projects, request.project()) catch {
                     error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
-                snapshots.with { mut store =>
-                    let body = host_blood.worker_bound_scan(scope, project, call, mut store) catch {
-                        error => return refused(host_blood.toolkits.workspace.Error.code(error)),
-                    }
-                    ok(body)
+                let body = host_blood.worker_bound_scan(scope, project, call) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
+                ok(body)
             },
             "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch"
-            | "write" | "edit" | "apply_patch" | "hashline_edit" => {
-                snapshots.with { mut store => draft_mutation(db, projects, owner, scope, call, mut store) }
+            | "write" | "edit" | "apply_patch" | "sloppy_edit" => {
+                draft_mutation(db, projects, owner, scope, call)
             },
             "workspace.read_text" => {
                 let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
@@ -434,9 +429,6 @@ pub layer LeaderWriteTools(
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } {
-    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
-        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
-
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
@@ -476,12 +468,10 @@ pub layer LeaderWriteTools(
                 ApprovedLeaderWorkspace(db.clone(), mount), host_blood.toolkits.workspace.Scan.Host,
                 host_blood.toolkits.workspace.ProjectNames.Host,
             } {
-                snapshots.with { mut store =>
-                    let body = host_blood.worker_bound_scan(scope, project, call, mut store) catch {
-                        error => return refused(host_blood.toolkits.workspace.Error.code(error)),
-                    }
-                    ok(body)
+                let body = host_blood.worker_bound_scan(scope, project, call) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
+                ok(body)
             }
         }
         if !leader_approval_workspace_mutation(call.name.clone()) {
@@ -517,13 +507,11 @@ pub layer LeaderWriteTools(
         } {
             if canonical {
                 let args = validated.call.args_json.clone()
-                return snapshots.with { mut store =>
-                    match validated.call.name {
-                        "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args, mut store),
-                        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args, mut store),
-                        "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args, mut store),
-                        _ => host_blood.toolkits.workspace.workspace_hashline_edit_with_project_names(scope, project, args, mut store),
-                    }
+                return match validated.call.name {
+                    "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args),
+                    "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args),
+                    "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args),
+                    _ => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project, args),
                 }
             }
             if validated.call.name == "workspace.write_text" {
@@ -657,7 +645,7 @@ priv layer CompletedLeaderTools(
                 host_blood.toolkits.codemode.tool(scope, call)
             },
             "worker.list" | "worker.status" | "worker.read" => leader_observation_reply(db_path, scope, call),
-            "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "hashline_edit" | "apply_patch" => refused("write_denied"),
+            "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "sloppy_edit" | "apply_patch" => refused("write_denied"),
             "orchestration.status" | "worker.message" | "work_slice.manage" | "subagent.run" | "bash" => refused("leader_authority_denied"),
             _ => refused("unknown_tool"),
         }
@@ -1052,7 +1040,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
             }
             let required = host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
             let tools: Vec<str> = ["read", "ls", "find", "grep", "workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill", "skill.read", "skill.list",
-                 "workspace.edit_text", "workspace.apply_patch", "write", "edit", "apply_patch", "hashline_edit", "bash", "subagent.run", "provider.list", "worker.list", "worker.status", "worker.read"]
+                 "workspace.edit_text", "workspace.apply_patch", "write", "edit", "apply_patch", "sloppy_edit", "bash", "subagent.run", "provider.list", "worker.list", "worker.status", "worker.read"]
             if turn.revision > 0u64 { tools.push("specify.submit") }
             if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
                 tools.push("web_fetch")
@@ -1119,7 +1107,7 @@ priv fn run_leader_job(
         .None => [],
     }
     if active {
-        for name in ["subagent.run", "read", "ls", "find", "grep", "write", "edit", "apply_patch", "hashline_edit", "bash",
+        for name in ["subagent.run", "read", "ls", "find", "grep", "write", "edit", "apply_patch", "sloppy_edit", "bash",
                      "workspace.read_text", "workspace.search_text",
                      "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
                      "skill.read", "skill.list", "read_skill", "provider.list", "script.manage"] {

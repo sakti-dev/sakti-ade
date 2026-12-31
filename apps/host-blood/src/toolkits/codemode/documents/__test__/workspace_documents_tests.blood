@@ -17,7 +17,7 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
         "grep",
         "write",
         "edit",
-        "hashline_edit",
+        "sloppy_edit",
         "apply_patch",
         "git.status",
         "git.diff",
@@ -52,11 +52,10 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
     let read = docs[1u64]
     assert read.name == "read"
     assert read.r#namespace is .None
-    assert read.summary == "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available."
+    assert read.summary == "Read a page of text or identify binary data."
     assert read.examples[0u64] == "text(await read({path:'README.md'}));"
     assert read.input_schema.contains("\"format\":{\"type\":\"string\",\"enum\":[\"anchored\",\"raw\"]}")
     assert read.input_schema.contains("\"required\":[\"path\"]")
-    assert read.output_schema.contains("\"anchored_content\"")
     assert read.output_schema.contains("\"mime_hint\"")
 
     let edit = docs[6u64]
@@ -65,10 +64,10 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
     assert edit.input_schema.contains("\"required\":[\"old_text\",\"new_text\"]")
     assert edit.output_schema.contains("\"first_changed_line\"")
 
-    let hashline = docs[7u64]
-    assert hashline.name == "hashline_edit"
-    assert hashline.examples[0u64].contains("\\nPUT 1.=1:")
-    assert hashline.output_schema.contains("\"updated_excerpt\"")
+    let sloppy = docs[7u64]
+    assert sloppy.name == "sloppy_edit"
+    assert sloppy.inline_eligible
+    assert sloppy.examples[0u64].contains("@@:open README.md")
 
     let status = docs[9u64]
     assert status.name == "git.status"
@@ -92,7 +91,7 @@ test "workspace documents: discovery exposes only granted declarations and withh
     let visible = discover(cat, docs.view_of())?
     assert visible.len() == 3u64
     assert visible[0u64].name == "read"
-    assert visible[0u64].summary == "Read a page of text or identify binary data. For mutable files, text() shows the snapshot header [path#TAG] and numbered lines when available."
+    assert visible[0u64].summary == "Read a page of text or identify binary data."
     assert visible[1u64].name == "grep"
     assert visible[2u64].name == "git.status"
     assert visible[2u64].summary == "Summarize staged, unstaged and untracked paths."

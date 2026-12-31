@@ -148,7 +148,6 @@ test "workspace_undo enforces stale-attempt, read-only, cascade, isolation, and 
             assert unwound.detached_layers == ["l2", "l1"]
             assert unwound.body.contains("Re-read any affected file")
             assert unwound.body.contains("NOT undone")
-            assert unwound.body.contains("Hashline snapshots were invalidated")
 
             // Single-child redo steps forward and invalidates hashline.
             let redone = execute_undo(auth1.clone(), UndoRequest { action: .Redo })?

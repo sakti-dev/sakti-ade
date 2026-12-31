@@ -32,12 +32,10 @@ priv fn cw_write(
     path: str,
     content: str,
 ) -> Result<CanonicalWriteReply, Error> needs { std.sys.Fs } {
-    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
     provide { Access.CwFixed(root, can_write), ProjectNames.CwFixed } {
         try canonical_write(
             cw_scope(), CW_PROJECT,
             CanonicalWriteArgs { path: path.clone(), content: content.clone() },
-            mut store,
         )
     }
 }
@@ -47,12 +45,10 @@ priv fn cw_reply_json(
     path: str,
     content: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs } {
-    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
     provide { Access.CwFixed(root, true), ProjectNames.CwFixed } {
         workspace_canonical_write(
             cw_scope(), CW_PROJECT,
             std.json.encode(CanonicalWriteArgs { path: path.clone(), content: content.clone() }),
-            mut store,
         )
     }
 }
@@ -166,46 +162,28 @@ test "canonical write: refused paths, read-only grants and non-files leave targe
     }
 }
 
-test "canonical write: success records normalized text as the current hashline snapshot" {
+test "canonical write: succeeds on writable mount and refuses read-only mount" {
     provide { std.sys.Host } {
-    let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cw-snapshot")?
+    let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cw-rw")?
     defer std.test.TempDir.close_quiet(move dir)
     let root: str = dir.path()
-    let store: HashlineSnapshotStore = HashlineSnapshotStore.new()
     let result: Result<CanonicalWriteReply, Error> = provide {
         Access.CwFixed(root.clone(), true), ProjectNames.CwFixed,
     } {
         try canonical_write(
             cw_scope(), CW_PROJECT,
             CanonicalWriteArgs { path: "note.txt", content: "\u{FEFF}one\r\ntwo\r\n" },
-            mut store,
         )
     }
     assert result is .Ok(_)
-    let canonical_path: str = std.path.join(std.path.resolve(root.clone())?, "note.txt")
-    let head: Option<HashlineSnapshot> = HashlineSnapshotStore.head(store, canonical_path.clone())
-    match head {
-        .Some(snapshot) => {
-            assert snapshot.text == "one\ntwo\n"
-            assert snapshot.tag == hashline_content_tag("one\ntwo\n")
-            assert snapshot.seen_lines.is_empty()
-        }
-        .None => assert false,
-    }
-    assert HashlineSnapshotStore.lookup_tag(store, canonical_path, hashline_content_tag("one\ntwo\n")) is .Current(_)
-
-    // A refused write does not record a snapshot.
     let refused: Result<CanonicalWriteReply, Error> = provide {
         Access.CwFixed(root.clone(), false), ProjectNames.CwFixed,
     } {
         try canonical_write(
             cw_scope(), CW_PROJECT,
             CanonicalWriteArgs { path: "refused.txt", content: "no\n" },
-            mut store,
         )
     }
     assert refused is .Err(.Forbidden)
-    let refused_path: str = std.path.join(std.path.resolve(root)?, "refused.txt")
-    assert HashlineSnapshotStore.head(store, refused_path).is_none()
     }
 }

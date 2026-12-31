@@ -34,16 +34,6 @@ priv layer ProjectNames.PsNeededOnly: ProjectNames {
     }
 }
 
-priv layer HashlineWriteAdmission.PsObserved: HashlineWriteAdmission {
-    fn refuse(_scope: host_blood.contracts.RunScope, _path: str)
-        -> Option<host_blood.toolkits.codemode.ToolReply> {
-        .Some(host_blood.toolkits.codemode.ToolReply {
-            ok: false,
-            result_json: "{\"code\":\"admission_called\"}",
-        })
-    }
-}
-
 priv layer host_blood.projects.Store.PsRegistered: host_blood.projects.Store {
     fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
         host_blood.projects.Snapshot {
@@ -133,7 +123,6 @@ test "project selector: canonical write accepts bound id and name and refuses be
         let dir = std.test.TempDir.with_prefix("sakti-ps-write")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
-        let store = HashlineSnapshotStore.new()
         let legacy = std.json.encode(CanonicalWriteArgs { path: "legacy.txt", content: "x" })
         assert legacy == "{\"path\":\"legacy.txt\",\"content\":\"x\"}"
         let via_id = std.json.encode(CanonicalWriteArgs {
@@ -147,15 +136,15 @@ test "project selector: canonical write accepts bound id and name and refuses be
         })
         provide { Access.PsFixed(root.clone()), ProjectNames.PsFixed } {
             let id_reply = workspace_canonical_write_with_project_names(
-                ps_scope(), PS_PROJECT, via_id, mut store,
+                ps_scope(), PS_PROJECT, via_id,
             )
             assert id_reply.ok
             let name_reply = workspace_canonical_write_with_project_names(
-                ps_scope(), PS_PROJECT, via_name, mut store,
+                ps_scope(), PS_PROJECT, via_name,
             )
             assert name_reply.ok
             let refused = workspace_canonical_write_with_project_names(
-                ps_scope(), PS_PROJECT, foreign, mut store,
+                ps_scope(), PS_PROJECT, foreign,
             )
             assert !refused.ok
             assert refused.result_json.contains("unknown_project")
@@ -172,7 +161,6 @@ test "project selector: canonical edit accepts project and refuses before writin
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         std.sys.write_text(std.path.join(root, "a.txt"), "one\ntwo\n")?
-        let store = HashlineSnapshotStore.new()
         let legacy = canonical_edit_args("{\"path\":\"a.txt\",\"oldText\":\"one\",\"newText\":\"1\"}")
         assert legacy is .Some(_)
         match legacy {
@@ -183,11 +171,11 @@ test "project selector: canonical edit accepts project and refuses before writin
         let foreign = "{\"path\":\"a.txt\",\"project\":\"Other\",\"oldText\":\"1\",\"newText\":\"changed\"}"
         provide { Access.PsFixed(root.clone()), Files.Host, ProjectNames.PsFixed } {
             let reply = workspace_canonical_edit_with_project_names(
-                ps_scope(), PS_PROJECT, by_name, mut store,
+                ps_scope(), PS_PROJECT, by_name,
             )
             assert reply.ok
             let refused = workspace_canonical_edit_with_project_names(
-                ps_scope(), PS_PROJECT, foreign, mut store,
+                ps_scope(), PS_PROJECT, foreign,
             )
             assert !refused.ok
             assert refused.result_json.contains("unknown_project")
@@ -201,7 +189,6 @@ test "project selector: canonical patch accepts project and refuses before effec
         let dir = std.test.TempDir.with_prefix("sakti-ps-patch")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
-        let store = HashlineSnapshotStore.new()
         let legacy = std.json.encode(CanonicalPatchArgs { input: "x" })
         assert legacy == "{\"input\":\"x\"}"
         let patch = "*** Begin Patch\n*** Add File: named.txt\n+ok\n*** End Patch"
@@ -213,63 +200,15 @@ test "project selector: canonical patch accepts project and refuses before effec
         })
         provide { Access.PsFixed(root.clone()), ProjectNames.PsFixed } {
             let reply = workspace_canonical_patch_with_project_names(
-                ps_scope(), PS_PROJECT, accepted, mut store,
+                ps_scope(), PS_PROJECT, accepted,
             )
             assert reply.ok
             let refused = workspace_canonical_patch_with_project_names(
-                ps_scope(), PS_PROJECT, refused_args, mut store,
+                ps_scope(), PS_PROJECT, refused_args,
             )
             assert !refused.ok
             assert refused.result_json.contains("unknown_project")
         }
         assert ps_read(std.path.join(root, "named.txt")) == "ok\n"
-    }
-}
-
-test "project selector: hashline request accepts project and refuses before admission" {
-    provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("sakti-ps-hashline")?
-        defer std.test.TempDir.close_quiet(move dir)
-        let root = dir.path()
-        let store = HashlineSnapshotStore.new()
-        let seed = std.json.encode(CanonicalWriteArgs {
-            path: "hash.txt", content: "alpha\nbeta\n",
-        })
-        provide { Access.PsFixed(root.clone()), ProjectNames.PsFixed } {
-            let written = workspace_canonical_write_with_project_names(
-                ps_scope(), PS_PROJECT, seed, mut store,
-            )
-            assert written.ok
-        }
-        let canonical_path = std.path.join(std.path.resolve(root.clone())?, "hash.txt")
-        let tag = HashlineSnapshotStore.head_tag(store, canonical_path) ?? return
-        let patch = "[hash.txt#${tag}]\nPUT 2.=2:\n+BETA"
-        let legacy = std.json.encode(HashlineToolInput { input: patch.clone() })
-        assert legacy == "{\"input\":${std.json.encode(patch.clone())}}"
-        let accepted = std.json.encode(HashlineToolInput {
-            input: patch.clone(), project: .Some("Bound Project".clone()),
-        })
-        let refused_args = std.json.encode(HashlineToolInput {
-            input: patch.clone(), project: .Some("Other".clone()),
-        })
-        provide { Access.PsFixed(root.clone()), Files.Host, ProjectNames.PsFixed } {
-            let reply = workspace_hashline_edit_with_project_names(
-                ps_scope(), PS_PROJECT, accepted, mut store,
-            )
-            assert reply.ok
-        }
-        assert ps_read(std.path.join(root, "hash.txt")) == "alpha\nBETA\n"
-        provide {
-            Access.PsFixed(root.clone()), Files.Host, ProjectNames.PsFixed,
-            HashlineWriteAdmission.PsObserved,
-        } {
-            let refused = workspace_hashline_edit_with_admission_and_project_names(
-                ps_scope(), PS_PROJECT, refused_args, mut store,
-            )
-            assert !refused.ok
-            assert refused.result_json.contains("unknown_project")
-            assert !refused.result_json.contains("admission_called")
-        }
-        assert ps_read(std.path.join(root, "hash.txt")) == "alpha\nBETA\n"
     }
 }

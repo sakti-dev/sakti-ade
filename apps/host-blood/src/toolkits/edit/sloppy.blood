@@ -1,0 +1,219 @@
+namespace host_blood.toolkits.workspace
+
+// Tool adapter for `sloppy_edit`, mirroring oh-my-pi v19.9.1
+// `crates/edit/src/modes/sloppy/mod.rs`.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SloppyEditArgs {
+    pub input: str,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SloppyFileOutcome {
+    pub path: str,
+    pub edits_applied: u64,
+    pub first_changed_line: u32,
+    pub diff: str,
+    @std.Json(omit_empty)
+    pub notes: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub rejection: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SloppyEditReply {
+    pub files: Vec<SloppyFileOutcome>,
+    pub total_edits: u64,
+    @std.Json(omit_empty)
+    pub notes: Option<Vec<str>> = .None,
+}
+
+priv fn sloppy_tool_err(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+    }
+}
+
+priv fn sloppy_strip_cr(s: str) -> str {
+    if s.contains("\r\n") { s.replace("\r\n", "\n") } else { s }
+}
+
+/// Tool adapter for `sloppy_edit` using an ephemeral no-op store.
+pub fn workspace_sloppy_edit(
+    scope: host_blood.contracts.RunScope,
+    project_id: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, std.sys.Fs } {
+    provide { ProjectNames.Omitted } {
+        workspace_sloppy_edit_with_project_names(scope, project_id, args_json)
+    }
+}
+
+pub fn workspace_sloppy_edit_with_project_names(
+    scope: host_blood.contracts.RunScope,
+    project_id: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, ProjectNames, std.sys.Fs } {
+    let store = sloppy_noop_store_new()
+    workspace_sloppy_edit_with_store(scope, project_id, args_json, mut store)
+}
+
+/// Session-aware tool adapter for `sloppy_edit` backed by a caller-owned `SloppyNoopStore`.
+pub fn workspace_sloppy_edit_with_store(
+    scope: host_blood.contracts.RunScope,
+    project_id: str,
+    args_json: str,
+    mut store: SloppyNoopStore,
+) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, ProjectNames, std.sys.Fs } {
+    let args = std.json.decode<SloppyEditArgs>(args_json)
+        ?? return sloppy_tool_err("invalid_request", "Provide { input: '@@:open path\\n@@:find\\n...\\n@@:rep\\n...' }.")
+    validate_workspace_project(project_id.clone(), args.project.clone()) catch {
+        error => return sloppy_tool_err(Error.code(error), Error.message(error)),
+    }
+    let sections = match sloppy_split_sloppy_sections(args.input.clone()) {
+        .Ok(s) => s,
+        .Err(err) => return sloppy_tool_err(sloppy_error_kind_code(err.kind), err.message),
+    }
+    if sections.is_empty() {
+        return sloppy_tool_err("parse", "Missing file target: start the payload with @@:open relative/path.ts.")
+    }
+    let mount = Access.mount(scope.clone(), project_id.clone()) catch {
+        error => return sloppy_tool_err(Error.code(error), Error.message(error)),
+    }
+    if !mount.can_write {
+        return sloppy_tool_err("forbidden", Error.message(.Forbidden))
+    }
+
+    let multi_file = sections.len() > 1u64
+    let outcomes: Vec<SloppyFileOutcome> = []
+    let all_notes: Vec<str> = []
+    let unchanged_errors: Vec<SloppyError> = []
+    let pending_paths: Vec<str> = []
+    let pending_orig: Vec<str> = []
+    let pending_disk: Vec<str> = []
+    let total_edits: u64 = 0u64
+
+    for si in 0..sections.len() {
+        let sec = sections[si].clone()
+        let original = Files.read_text(scope.clone(), project_id.clone(), sec.path.clone()) catch {
+            error => {
+                let msg = if multi_file { "${sec.path}: ${Error.message(error)}" } else { Error.message(error) }
+                return sloppy_tool_err(Error.code(error), msg)
+            },
+        }
+        let bom = original.starts_with("\u{FEFF}")
+        let crlf = match try original.find("\n") {
+            .Ok(idx) => idx > 0u64 && original.byte(idx - 1u64) == 13u8,
+            .Err(_) => false,
+        }
+        let stripped: str = if bom { original[3..original.len()].clone() } else { original.clone() }
+        let before = sloppy_strip_cr(stripped)
+        let notes: Vec<str> = []
+        let canonical = "${project_id}:${sec.path}"
+        let applied: SloppyApplied = if multi_file {
+            sloppy_apply_section(before.clone(), sec.body, sec.path.clone(), canonical, .Stage, mut store, mut notes)
+        } else {
+            match sloppy_apply_sloppy(before.clone(), sec.body, sec.path.clone(), canonical, .Stage, mut store, mut notes) {
+                .Ok(a) => a,
+                .Err(err) => return sloppy_tool_err(sloppy_error_kind_code(err.kind), err.message),
+            }
+        }
+        match applied {
+            .Changed { text, rejected, edits_applied } => {
+                let first = canonical_edit_first_line(before.clone(), text.clone())
+                let full_diff = ce_unified_diff(before, text.clone())
+                let diff: str = if full_diff.len() > SCAN_READ_PAGE_BYTES {
+                    let cut = full_diff.floor_char_boundary(SCAN_READ_PAGE_BYTES)
+                    "${full_diff[0..cut]}\n[diff truncated]"
+                } else {
+                    full_diff
+                }
+                let disk: str = ""
+                if bom { disk.push("\u{FEFF}") }
+                if crlf { disk.push(text.replace("\n", "\r\n")) } else { disk.push(text) }
+                let file_notes: Vec<str> = notes.clone()
+                let rej_opt: Option<str> = match rejected {
+                    .Some(err) => {
+                        let p_note: str = if multi_file {
+                            "[${sec.path}]\n${SLOPPY_PARTIAL_NOTICE}\n${err.message}"
+                        } else {
+                            "${SLOPPY_PARTIAL_NOTICE}\n${err.message}"
+                        }
+                        file_notes.push(p_note)
+                        .Some(err.message)
+                    },
+                    .None => .None,
+                }
+                for ni in 0..file_notes.len() {
+                    all_notes.push(file_notes[ni].clone())
+                }
+                pending_paths.push(sec.path.clone())
+                pending_orig.push(original)
+                pending_disk.push(disk)
+                outcomes.push(SloppyFileOutcome {
+                    path: sec.path,
+                    edits_applied: edits_applied,
+                    first_changed_line: first.to_u32(),
+                    diff: diff,
+                    notes: if file_notes.is_empty() { .None } else { .Some(file_notes) },
+                    rejection: rej_opt,
+                })
+                total_edits += edits_applied
+            },
+            .Unchanged { error } => {
+                let note_msg: str = if multi_file {
+                    "[${sec.path}]\n${SLOPPY_PARTIAL_NOTICE}\n${error.message}"
+                } else {
+                    "${SLOPPY_PARTIAL_NOTICE}\n${error.message}"
+                }
+                all_notes.push(note_msg.clone())
+                let file_err: SloppyError = if multi_file {
+                    sloppy_remessage(error.clone(), "[${sec.path}]: ${error.message}")
+                } else {
+                    error.clone()
+                }
+                unchanged_errors.push(file_err)
+                outcomes.push(SloppyFileOutcome {
+                    path: sec.path,
+                    edits_applied: 0u64,
+                    first_changed_line: 0u32,
+                    diff: "",
+                    notes: .Some([note_msg]),
+                    rejection: .Some(error.message),
+                })
+            },
+        }
+    }
+
+    if pending_paths.is_empty() {
+        match sloppy_join_failures(unchanged_errors.view_of()) {
+            .Some(err) => return sloppy_tool_err(sloppy_error_kind_code(err.kind), err.message),
+            .None => return sloppy_tool_err("no_change", "No changes applied."),
+        }
+    }
+
+    for i in 0..pending_paths.len() {
+        Files.write_text(
+            scope.clone(),
+            project_id.clone(),
+            pending_paths[i].clone(),
+            .Some(pending_orig[i].clone()),
+            pending_disk[i].clone(),
+        ) catch {
+            error => return sloppy_tool_err(Error.code(error), Error.message(error)),
+        }
+    }
+
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true,
+        result_json: std.json.encode(SloppyEditReply {
+            files: outcomes,
+            total_edits: total_edits,
+            notes: if all_notes.is_empty() { .None } else { .Some(all_notes) },
+        }),
+    }
+}

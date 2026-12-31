@@ -206,7 +206,7 @@ pub fn validate_guarded_call(
         return .Err("stale_attempt")
     }
     match call.name {
-        "apply_patch" | "edit" | "write" | "hashline_edit" => validate_canonical_mutation(run.project_id.clone(), call),
+        "apply_patch" | "edit" | "write" | "sloppy_edit" => validate_canonical_mutation(run.project_id.clone(), call),
         "script.manage" => {
             let .Some(input) = host_blood.toolkits.scripts.parse_project_script_args(run.project_id, call.args_json) else {
                 return .Err("invalid_request")
@@ -358,16 +358,12 @@ pub fn validate_canonical_mutation(
             if allowed is .Err(code) { return .Err(code) }
             .Ok(validated_workspace_call(call, input.path.clone(), std.json.encode(input), true))
         },
-        "hashline_edit" => {
-            let input = std.json.decode<host_blood.toolkits.workspace.HashlineToolInput>(call.args_json)
+        "sloppy_edit" => {
+            let input = std.json.decode<host_blood.toolkits.workspace.SloppyEditArgs>(call.args_json)
                 ?? return .Err("invalid_request")
             let allowed = validate_mutation_project(project, input.project.clone())
             if allowed is .Err(code) { return .Err(code) }
-            let header = host_blood.toolkits.workspace.peek_hashline_header(input.input.clone()) catch {
-                _ => return .Err("invalid_request"),
-            }
-            let path = host_blood.toolkits.workspace.relative_path(header.path) ?? return .Err("invalid_request")
-            .Ok(validated_workspace_call(call, path, std.json.encode(input), true))
+            .Ok(validated_workspace_call(call, "".clone(), std.json.encode(input), true))
         },
         _ => .Err("policy_unsupported"),
     }

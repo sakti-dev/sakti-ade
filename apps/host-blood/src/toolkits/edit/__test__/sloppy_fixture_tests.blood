@@ -1,0 +1,1071 @@
+namespace host_blood.toolkits.workspace
+
+// Generated directly from oh-my-pi v19.9.1 crates/edit/tests/fixtures/sloppy/apply.json
+// (103 fixture cases — zero hand-edits).
+
+priv struct FixtureFile {
+    pub path: str,
+    pub text: str,
+}
+
+priv layer Access.SloppyFix(root: str, can_write: bool): Access {
+    fn mount(_scope: host_blood.contracts.RunScope, project_id: str) -> Mount fails { Error } {
+        if project_id != "p" {
+            fail .UnknownProject
+        }
+        Mount { project_id: "p", worktree_root: root.clone(), can_write: can_write }
+    }
+}
+
+@derive(std.Json)
+priv struct SfErrReply {
+    pub message: str,
+}
+
+priv fn sf_fail(msg: str) {
+    dbg(msg.clone())
+    assert false
+}
+
+priv fn run_apply_fixture_case(
+    name: str,
+    files: [FixtureFile],
+    input: str,
+    expect_files: [FixtureFile],
+    expect_error: Option<str>,
+    expect_contains: [str],
+    expect_writes: Option<u64>,
+) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("sloppy_fix_")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let full = std.path.join(root.clone(), f.path)
+        std.sys.write_text(full, f.text)?
+    }
+    let scope = host_blood.contracts.RunScope { mission_id: "m", attempt_id: "a" }
+    let store = sloppy_noop_store_new()
+    let args = "{\"input\":${std.json.encode(input)}}"
+    let reply = provide {
+        Access.SloppyFix(root.clone(), true), Files.Host, ProjectNames.Omitted,
+    } {
+        workspace_sloppy_edit_with_store(scope, "p", args, mut store)
+    }
+    let full_text: str = reply.result_json.clone()
+    let writes: u64 = 0u64
+    let err_msg: str = ""
+    if reply.ok {
+        match try std.json.decode<SloppyEditReply>(reply.result_json.clone()) {
+            .Ok(parsed) => {
+                for fi in 0..parsed.files.len() {
+                    if parsed.files[fi].edits_applied > 0u64 { writes += 1u64 }
+                }
+                if parsed.notes is .Some(ns) {
+                    for ni in 0..ns.len() {
+                        full_text.push("\n")
+                        full_text.push(ns[ni].clone())
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    } else {
+        match try std.json.decode<SfErrReply>(reply.result_json.clone()) {
+            .Ok(e) => { err_msg = e.message },
+            .Err(_) => { err_msg = reply.result_json.clone() },
+        }
+    }
+    if expect_error is .Some(needle) {
+        if reply.ok {
+            sf_fail("[${name}] expected error containing ${needle}, got ok: ${full_text}")
+            return
+        }
+        if !err_msg.contains(needle.clone()) {
+            sf_fail("[${name}] error did not contain ${needle}; got: ${err_msg}")
+            return
+        }
+    } else if !reply.ok {
+        sf_fail("[${name}] expected ok, got error: ${err_msg}")
+        return
+    }
+    for ci in 0..expect_contains.len() {
+        let needle = expect_contains[ci].clone()
+        if !full_text.contains(needle.clone()) {
+            sf_fail("[${name}] output did not contain ${needle}; got: ${full_text}")
+            return
+        }
+    }
+    if expect_writes is .Some(want_w) {
+        if writes != want_w {
+            sf_fail("[${name}] expected ${want_w} write(s), got ${writes}")
+            return
+        }
+    }
+    for ei in 0..expect_files.len() {
+        let ef = expect_files[ei].clone()
+        let full = std.path.join(root.clone(), ef.path.clone())
+        let actual = std.sys.Fs.read_text(full)?
+        if actual != ef.text {
+            sf_fail("[${name}] file ${ef.path} mismatch:\nexpected: ${std.json.encode(ef.text)}\nactual:   ${std.json.encode(actual)}")
+            return
+        }
+    }
+}
+
+test "oh-my-pi apply.json fixtures 1..20" {
+    provide { std.sys.Host } {
+        run_apply_fixture_case(
+            "an interior End Patch is a replacement row, not the end of the input",
+            [FixtureFile { path: "a.txt", text: "@@:open decoy.txt\n\\@@:find\n" }, FixtureFile { path: "café all", text: "red\nred\n" }, FixtureFile { path: "decoy.txt", text: "untouched\n" }],
+            "@@:open a.txt\n@@:find\n\\@@:open decoy.txt\n\\\\@@:find\n@@:rep\n*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n\\@@:Find\n\\\\@@:opener\n*** End Patch\n@@:open \"caf\\u00e9 all\"\n@@:find\nred\n@@:repn\nblue\n",
+            [FixtureFile { path: "a.txt", text: "*** Edit File: decoy.txt\n*** Find\n @@:open decoy.txt\n@@:Find\n\\@@:opener\n*** End Patch\n" }, FixtureFile { path: "café all", text: "blue\nblue\n" }, FixtureFile { path: "decoy.txt", text: "untouched\n" }],
+            .None,
+            [],
+            .Some(2u64),
+        )?
+        run_apply_fixture_case(
+            "replaces a unique match",
+            [FixtureFile { path: "a.ts", text: "const timeout = 1000;\nstart();\n" }],
+            "@@:open a.ts\n@@:find\nconst timeout = 1000;\n@@:rep\nconst timeout = 5000;\n",
+            [FixtureFile { path: "a.ts", text: "const timeout = 5000;\nstart();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an empty replacement deletes the match",
+            [FixtureFile { path: "a.ts", text: "keep();\ndebugLog(request);\nfinish();\n" }],
+            "@@:open a.ts\n@@:find\ndebugLog(request);\n@@:rep\n",
+            [FixtureFile { path: "a.ts", text: "keep();\nfinish();\n" }],
+            .None,
+            ["deleted 1 line(s)"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "@@:repn rewrites each matched fragment",
+            [FixtureFile { path: "a.ts", text: "logger.debug(a);\nlogger.debug(b);\n" }],
+            "@@:open a.ts\n@@:find\nlogger.debug(\n@@:repn\nlogger.trace(\n",
+            [FixtureFile { path: "a.ts", text: "logger.trace(a);\nlogger.trace(b);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "multiple replacements in one file apply together",
+            [FixtureFile { path: "a.ts", text: "const a = 1;\nconst b = 2;\n" }],
+            "@@:open a.ts\n@@:find\nconst a = 1;\n@@:rep\nconst a = 10;\n@@:find\nconst b = 2;\n@@:rep\nconst b = 20;\n",
+            [FixtureFile { path: "a.ts", text: "const a = 10;\nconst b = 20;\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "raw content is not entity-decoded",
+            [FixtureFile { path: "a.ts", text: "if (a < b && c) { run(); }\n" }],
+            "@@:open a.ts\n@@:find\nif (a < b && c) { run(); }\n@@:rep\nif (a < b && c) { stop(); }\n",
+            [FixtureFile { path: "a.ts", text: "if (a < b && c) { stop(); }\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "reports unmatched literals without guessing",
+            [FixtureFile { path: "a.ts", text: "const value = oldValue;\nreport(value);\n" }],
+            "@@:open a.ts\n@@:find\nmissingCall();\n@@:rep\nnewCall();\n",
+            [],
+            .Some("Operation 1 did not match a.ts"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "applies sections to multiple files in one call",
+            [FixtureFile { path: "a.ts", text: "const a = 1;\n" }, FixtureFile { path: "b.ts", text: "const b = 2;\n" }],
+            "@@:open a.ts\n@@:find\nconst a = 1;\n@@:rep\nconst a = 10;\n@@:open b.ts\n@@:find\nconst b = 2;\n@@:rep\nconst b = 20;\n",
+            [FixtureFile { path: "a.ts", text: "const a = 10;\n" }, FixtureFile { path: "b.ts", text: "const b = 20;\n" }],
+            .None,
+            [],
+            .Some(2u64),
+        )?
+        run_apply_fixture_case(
+            "writes a section beside a sibling whose operations are all rejected",
+            [FixtureFile { path: "a.ts", text: "const a = 1;\n" }, FixtureFile { path: "b.ts", text: "const b = 2;\n" }],
+            "@@:open a.ts\n@@:find\nconst a = 1;\n@@:rep\nconst a = 10;\n@@:open b.ts\n@@:find\nmissing\n@@:rep\nnew\n",
+            [FixtureFile { path: "a.ts", text: "const a = 10;\n" }, FixtureFile { path: "b.ts", text: "const b = 2;\n" }],
+            .None,
+            ["[b.ts]\nRejected the operations below", "Operation 1 did not match b.ts"],
+            .Some(1u64),
+        )?
+        run_apply_fixture_case(
+            "applies the other operations and reports a rejected one against the written file",
+            [FixtureFile { path: "a.ts", text: "first();\nsecond();\n" }],
+            "@@:open a.ts\n@@:find\nfirst();\n@@:rep\nchanged();\n@@:find\nmissing();\n@@:rep\nx();\n",
+            [FixtureFile { path: "a.ts", text: "changed();\nsecond();\n" }],
+            .None,
+            ["Rejected the operations below", "Operation 2 did not match a.ts", "1: changed();"],
+            .Some(1u64),
+        )?
+        run_apply_fixture_case(
+            "rewrites a token with sparse context and preserves a captured gap",
+            [FixtureFile { path: "a.ts", text: "const timeout = readConfig().timeout ?? 1000;\nrun(timeout);\n" }],
+            "@@:open a.ts\n@@:find\ntimeout = …1000;\nrun(timeout)\n@@:rep\ntimeout = …5000;\nrun(timeout)\n",
+            [FixtureFile { path: "a.ts", text: "const timeout = readConfig().timeout ?? 5000;\nrun(timeout);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "re-emits a same-line captured argument",
+            [FixtureFile { path: "a.ts", text: "const value = oldCall(options);\nreport(value);\n" }],
+            "@@:open a.ts\n@@:find\noldCall(…)\n@@:rep\nnewCall(…) ?? fallback\n",
+            [FixtureFile { path: "a.ts", text: "const value = newCall(options) ?? fallback;\nreport(value);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "inserts an addition after shared context",
+            [FixtureFile { path: "a.ts", text: "anyhow = { workspace = true }\nitertools = { workspace = true }\ntokio = { workspace = true }\n" }],
+            "@@:open a.ts\n@@:find\nitertools = { workspace = true }\n@@:rep\nitertools = { workspace = true }\njiff = { workspace = true }\n",
+            [FixtureFile { path: "a.ts", text: "anyhow = { workspace = true }\nitertools = { workspace = true }\njiff = { workspace = true }\ntokio = { workspace = true }\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "keeps a run of additions in authored order",
+            [FixtureFile { path: "a.ts", text: "first();\nlast();\n" }],
+            "@@:open a.ts\n@@:find\nfirst();\nlast();\n@@:rep\nfirst();\nsecond();\nthird();\nlast();\n",
+            [FixtureFile { path: "a.ts", text: "first();\nsecond();\nthird();\nlast();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "deletes successive rows between shared lines",
+            [FixtureFile { path: "a.ts", text: "first();\nold();\nolder();\nlast();\n" }],
+            "@@:open a.ts\n@@:find\nfirst();\nold();\nolder();\nlast();\n@@:rep\nfirst();\nlast();\n",
+            [FixtureFile { path: "a.ts", text: "first();\nlast();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "changes the middle of a range with common context",
+            [FixtureFile { path: "a.ts", text: "start();\nold();\nend();\n" }],
+            "@@:open a.ts\n@@:find\nstart();\nold();\nend();\n@@:rep\nstart();\nfresh();\nend();\n",
+            [FixtureFile { path: "a.ts", text: "start();\nfresh();\nend();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "deletes an indented row beside tab-indented context",
+            [FixtureFile { path: "a.ts", text: "fn main() {\n\tsetup();\n\trun();\n}\n" }],
+            "@@:open a.ts\n@@:find\n\tsetup();\n\trun();\n@@:rep\n\tsetup();\n",
+            [FixtureFile { path: "a.ts", text: "fn main() {\n\tsetup();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "replaces a sparse range without re-emitting its gap",
+            [FixtureFile { path: "a.ts", text: "function choose() {\n  if (legacy) {\n    return oldValue;\n  }\n}\n" }],
+            "@@:open a.ts\n@@:find\n  if (legacy) {\n…\n  }\n@@:rep\n  return newValue;\n",
+            [FixtureFile { path: "a.ts", text: "function choose() {\n  return newValue;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "keeps a substring replacement inline",
+            [FixtureFile { path: "a.ts", text: "const value = compute(input);\nreport(value);\n" }],
+            "@@:open a.ts\n@@:find\ncompute(input)\n@@:rep\nawait compute(input)\n",
+            [FixtureFile { path: "a.ts", text: "const value = await compute(input);\nreport(value);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "deletes a whole matched line",
+            [FixtureFile { path: "a.ts", text: "function runTask() {\n  prepare();\n  debugLog(request);\n  return result;\n}\n" }],
+            "@@:open a.ts\n@@:find\ndebugLog(request);\n@@:rep\n",
+            [FixtureFile { path: "a.ts", text: "function runTask() {\n  prepare();\n  return result;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+    }
+}
+
+test "oh-my-pi apply.json fixtures 21..40" {
+    provide { std.sys.Host } {
+        run_apply_fixture_case(
+            "@@:repn rewrites a bare identifier everywhere",
+            [FixtureFile { path: "a.ts", text: "const first = avlue;\nconst second = avlue;\nconst third = avlue;\n" }],
+            "@@:open a.ts\n@@:find\navlue\n@@:repn\nvalue\n",
+            [FixtureFile { path: "a.ts", text: "const first = value;\nconst second = value;\nconst third = value;\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "@@:repn fails with zero matches",
+            [FixtureFile { path: "a.ts", text: "const value = presentValue;\n" }],
+            "@@:open a.ts\n@@:find\nmissingValue\n@@:repn\nnextValue\n",
+            [],
+            .Some("(@@:repn) found 0 matches"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "replaces a fragment of a line",
+            [FixtureFile { path: "a.ts", text: "const value = oldValue;\n" }],
+            "@@:open a.ts\n@@:find\noldValue\n@@:rep\nnextValue\n",
+            [FixtureFile { path: "a.ts", text: "const value = nextValue;\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "accepts sparse whole-region replacement without selection markers",
+            [FixtureFile { path: "a.ts", text: "function read() {\n  prepare();\n  return oldValue;\n}\n" }],
+            "@@:open a.ts\n@@:find\nfunction read() {…\n  return oldValue;\n}\n@@:rep\nfunction read() {\n  return newValue;\n}\n",
+            [FixtureFile { path: "a.ts", text: "function read() {\n  return newValue;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "applies a de-indented multiline rewrite verbatim",
+            [FixtureFile { path: "a.ts", text: "function outer() {\n  if (ready) {\n    oldCall();\n    keep();\n  }\n}\n" }],
+            "@@:open a.ts\n@@:find\n  if (ready) {\n    oldCall();\n    keep();\n  }\n@@:rep\nif (ready) {\n  newCall();\n  keep();\n}\n",
+            [FixtureFile { path: "a.ts", text: "function outer() {\nif (ready) {\n  newCall();\n  keep();\n}\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "applies an authored indentation-only replacement verbatim",
+            [FixtureFile { path: "a.ts", text: "function run() {\n    const getContrastVsWhite = () => value;\n}\n" }],
+            "@@:open a.ts\n@@:find\n    const getContrastVsWhite = () => value;\n@@:rep\n\tconst getContrastVsWhite = () => value;\n",
+            [FixtureFile { path: "a.ts", text: "function run() {\n\tconst getContrastVsWhite = () => value;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "never fuzzy-matches different operator sequences",
+            [FixtureFile { path: "a.ts", text: "const shouldRun = left || right;\n" }],
+            "@@:open a.ts\n@@:find\nleft && right\n@@:rep\nleft ?? right\n",
+            [],
+            .Some("did not match a.ts"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "applies an op overlapping an earlier op to the earlier op's result",
+            [FixtureFile { path: "a.ts", text: "const { header, entries } = data;\nconst main = { entries };\nrender(main);\nlog(main);\n" }],
+            "@@:open a.ts\n@@:find\nconst { header, entries } = data;\nconst main = { entries };\n@@:rep\nlet { header, entries } = data;\nlet context = { entries };\n@@:open a.ts\n@@:find\nmain\n@@:repn\ncontext\n",
+            [FixtureFile { path: "a.ts", text: "let { header, entries } = data;\nlet context = { entries };\nrender(context);\nlog(context);\n" }],
+            .None,
+            ["operation 2 overlaps operation 1"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "entity-escaped content is not decoded and fails to match",
+            [FixtureFile { path: "a.ts", text: "if (a < b) { run(); }\n" }],
+            "@@:open a.ts\n@@:find\nif (a &lt; b) { run(); }\n@@:rep\nif (a > b) { run(); }\n",
+            [],
+            .Some("did not match"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "rewrites a function while re-emitting its elided body",
+            [FixtureFile { path: "a.ts", text: "function legacy(a) {\n  stage(a);\n  commit(a);\n}\n" }],
+            "@@:open a.ts\n@@:find\nfunction legacy(a) {\n…\n}\n@@:rep\nfunction modern(a) {\n…\n}\n",
+            [FixtureFile { path: "a.ts", text: "function modern(a) {\n  stage(a);\n  commit(a);\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "fails closed on a whole-line rewrite gap when the pattern captured none",
+            [FixtureFile { path: "a.ts", text: "use std::time::Duration;\n\nfn combined() {}\n" }],
+            "@@:open a.ts\n@@:find\nuse std::time::Duration;\n@@:rep\nuse std::{sync::Arc, time::Duration};\n…\nfn combined() {}\n",
+            [],
+            .Some("whole-line …"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "inserts beside a captured gap",
+            [FixtureFile { path: "a.ts", text: "use std::{\n\tfs,\n\titer,\n};\n\nfn main() {\n\trun();\n}\n" }],
+            "@@:open a.ts\n@@:find\n\tfs,\n…\nfn main() {\n@@:rep\n\tfs,\n\tio,\n…\nfn main() {\n",
+            [FixtureFile { path: "a.ts", text: "use std::{\n\tfs,\n\tio,\n\titer,\n};\n\nfn main() {\n\trun();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "inserts literal selection-looking marker text",
+            [FixtureFile { path: "a.ts", text: "run();\ndone();\n" }],
+            "@@:open a.ts\n@@:find\nrun();\n@@:rep\nrun();\nconst sel = '⟪a│b⟫';\n",
+            [FixtureFile { path: "a.ts", text: "run();\nconst sel = '⟪a│b⟫';\ndone();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "preserves authored tabs on added rows",
+            [FixtureFile { path: "a.ts", text: "export interface RetryPolicy {\n\tlimit: number;\n\tjitter: boolean;\n}\n" }],
+            "@@:open a.ts\n@@:find\n\tlimit: number;\n\tjitter: boolean;\n@@:rep\n\tlimit: number;\n\t/** Delay between attempts in ms */\n\tdelayMs: number;\n\tjitter: boolean;\n",
+            [FixtureFile { path: "a.ts", text: "export interface RetryPolicy {\n\tlimit: number;\n\t/** Delay between attempts in ms */\n\tdelayMs: number;\n\tjitter: boolean;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "keeps a blank context row after an insertion",
+            [FixtureFile { path: "a.ts", text: "function run() {\n  start();\n\n  end();\n}\n" }],
+            "@@:open a.ts\n@@:find\n  start();\n\n  end();\n@@:rep\n  start();\n  inserted();\n\n  end();\n",
+            [FixtureFile { path: "a.ts", text: "function run() {\n  start();\n  inserted();\n\n  end();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "inserts an authored tab after context",
+            [FixtureFile { path: "a.ts", text: "function dispatch(request: Request) {\n\treturn send(request);\n}\n" }],
+            "@@:open a.ts\n@@:find\nfunction dispatch(request: Request) {\n\treturn send(request);\n@@:rep\nfunction dispatch(request: Request) {\n\tvalidate(request);\n\treturn send(request);\n",
+            [FixtureFile { path: "a.ts", text: "function dispatch(request: Request) {\n\tvalidate(request);\n\treturn send(request);\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "preserves blank rows outside a deleted range",
+            [FixtureFile { path: "a.ts", text: "before();\n\nconst removed = true;\n\nafter();\n" }],
+            "@@:open a.ts\n@@:find\nconst removed = true;\n@@:rep\n",
+            [FixtureFile { path: "a.ts", text: "before();\n\n\nafter();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a changed overlapping match fails without reverting earlier work",
+            [FixtureFile { path: "a.ts", text: "const value = oldValue;\n" }],
+            "@@:open a.ts\n@@:find\nconst value = oldValue;\n@@:rep\nconst value = newValue;\n@@:find\noldValue\n@@:rep\nnewerValue\n",
+            [FixtureFile { path: "a.ts", text: "const value = newValue;\n" }],
+            .None,
+            ["Note: operation 2 overlaps operation 1, so it was located in the file as operation 1 left it.\nOperation 2 did not match a.ts"],
+            .Some(1u64),
+        )?
+        run_apply_fixture_case(
+            "applies multiple disjoint replacements despite earlier byte offsets changing",
+            [FixtureFile { path: "a.ts", text: "start();\nconst removed = true;\nmiddle();\nconst target = oldValue;\nend();\n" }],
+            "@@:open a.ts\n@@:find\nconst removed = true;\n@@:rep\n@@:find\nmiddle();\n@@:rep\nmiddleChanged();\n@@:find\nconst target = oldValue;\n@@:rep\nconst target = newValue;\n",
+            [FixtureFile { path: "a.ts", text: "start();\nmiddleChanged();\nconst target = newValue;\nend();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a unique close punctuation match applies the authored rewrite",
+            [FixtureFile { path: "a.ts", text: "for (let i = 0; i < 100; i--) {\n  run();\n}\n" }],
+            "@@:open a.ts\n@@:find\nfor (let i = 0; i < 100; i--;) {\n@@:rep\nfor (let i = 0; i < 10; i--) {\n",
+            [FixtureFile { path: "a.ts", text: "for (let i = 0; i < 10; i--) {\n  run();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+    }
+}
+
+test "oh-my-pi apply.json fixtures 41..60" {
+    provide { std.sys.Host } {
+        run_apply_fixture_case(
+            "never fuzzy-matches a misspelled identifier",
+            [FixtureFile { path: "a.ts", text: "const result = calculateValue(input);\nreport(result);\n" }],
+            "@@:open a.ts\n@@:find\ncalculateVale(input)\n@@:rep\ncalculateFast(input)\n",
+            [FixtureFile { path: "a.ts", text: "const result = calculateValue(input);\nreport(result);\n" }],
+            .Some("did not match a.ts"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "matches normalized Unicode punctuation",
+            [FixtureFile { path: "a.ts", text: "throw new Error(\"not-ready\");\nhandleFailure(error);\n" }],
+            "@@:open a.ts\n@@:find\nthrow new Error(“not—ready”);\n@@:rep\nthrow new Error(\"ready\");\n",
+            [FixtureFile { path: "a.ts", text: "throw new Error(\"ready\");\nhandleFailure(error);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "treats rewrite ellipses beyond the capture count as literal",
+            [FixtureFile { path: "a.ts", text: "const value = oldCall(options);\nreport(value);\n" }],
+            "@@:open a.ts\n@@:find\noldCall(…);\n@@:rep\nnewCall(…) ?? […fallback]\n",
+            [FixtureFile { path: "a.ts", text: "const value = newCall(options) ?? […fallback]\nreport(value);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "replaces and inserts lines below a common context row",
+            [FixtureFile { path: "a.ts", text: "function greet(name) {\n  console.log(\"hi \" + name);\n  return name;\n}\n" }],
+            "@@:open a.ts\n@@:find\nfunction greet(name) {\n  console.log(\"hi \" + name);\n@@:rep\nfunction greet(name) {\n  console.log(\"hello \" + name);\n  audit(name);\n",
+            [FixtureFile { path: "a.ts", text: "function greet(name) {\n  console.log(\"hello \" + name);\n  audit(name);\n  return name;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "applies disjoint insertion and replacement operations",
+            [FixtureFile { path: "a.ts", text: "alpha();\nbeta();\ngamma();\n" }],
+            "@@:open a.ts\n@@:find\nalpha();\n@@:rep\nalpha();\ninserted();\n@@:find\ngamma();\n@@:rep\ndelta();\n",
+            [FixtureFile { path: "a.ts", text: "alpha();\ninserted();\nbeta();\ndelta();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "rejects an ambiguous replacement",
+            [FixtureFile { path: "a.ts", text: "function first() {\n  return value;\n}\nfunction second() {\n  return value;\n}\n" }],
+            "@@:open a.ts\n@@:find\nreturn value;\n@@:rep\nreturn next;\n",
+            [],
+            .Some("ambiguous"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "ignores the transport newline at EOF",
+            [FixtureFile { path: "a.ts", text: "const value = oldValue;\n" }],
+            "@@:open a.ts\n@@:find\nconst value = oldValue;\n@@:rep\nconst value = newValue;\n",
+            [FixtureFile { path: "a.ts", text: "const value = newValue;\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "keeps a mid-line ellipsis in REWRITE literal when the capture is multi-line",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  a();\n  b();\n}\n" }],
+            "@@:open a.ts\n@@:find\nfunction f() {\n…\n}\n@@:rep\nfunction f() {\n  return `$${x}[… ]$${y}`;\n}\n",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  return `$${x}[… ]$${y}`;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "replaces a line containing a literal backslash",
+            [FixtureFile { path: "a.ts", text: "  screen = [y -> Blank],  \\* viewport\nnext();\n" }],
+            "@@:open a.ts\n@@:find\n  screen = [y -> Blank],  \\* viewport\n@@:rep\n  screen = [y -> IF y = 1 THEN SRow ELSE Blank],  \\* row 1 is shell\n",
+            [FixtureFile { path: "a.ts", text: "  screen = [y -> IF y = 1 THEN SRow ELSE Blank],  \\* row 1 is shell\nnext();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "grounds no-change errors at the matched region instead of file head",
+            [FixtureFile { path: "a.ts", text: "first();\nsecond();\nconst value = current;\nlast();\n" }],
+            "@@:open a.ts\n@@:find\nconst value = current;\n@@:rep\nconst value = current;\n",
+            [],
+            .Some("Current file content near the closest match"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "preserves two blank context lines",
+            [FixtureFile { path: "a.ts", text: "over\ntime.\n\n\n### Builtins\n#### Bash\n" }],
+            "@@:open a.ts\n@@:find\ntime.\n\n\n### Builtins\n@@:rep\ntime.\n#### Intent injection\n\n\n### Builtins\n",
+            [FixtureFile { path: "a.ts", text: "over\ntime.\n#### Intent injection\n\n\n### Builtins\n#### Bash\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a raw insertion preserves the next indented line",
+            [FixtureFile { path: "a.ts", text: "fn main() {\n\tsetup();\n\trun();\n}\n" }],
+            "@@:open a.ts\n@@:find\nsetup();\n@@:after\nprobe();\n",
+            [FixtureFile { path: "a.ts", text: "fn main() {\n\tsetup();\nprobe();\n\trun();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "requires a unique ordered tuple for sparse context",
+            [FixtureFile { path: "a.ts", text: "function first() {\n  return value;\n  audit();\n}\nfunction second() {\n  return value;\n  audit();\n}\n" }],
+            "@@:open a.ts\n@@:find\nfunction …\nreturn value;…\naudit();\n@@:rep\nfunction …\nreturn nextValue;…\naudit();\n",
+            [],
+            .Some("ambiguous"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "does not use punctuation tolerance when more than one candidate aligns",
+            [FixtureFile { path: "a.ts", text: "for (let i = 0; i < 100; i--) runFirst();\nfor (let i = 0; i < 100; i--) runSecond();\n" }],
+            "@@:open a.ts\n@@:find\nfor (let i = 0; i < 100; i--;)\n@@:rep\nfor (let i = 0; i < 10; i--)\n",
+            [],
+            .Some("did not match"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "applies a non-overlapping batch and accepts an EOF transport newline",
+            [FixtureFile { path: "a.ts", text: "const status = oldStatus;\nreport(status);\ndebugLog(status);\nfinish(status);\n" }],
+            "@@:open a.ts\n@@:find\nconst status = oldStatus;\n@@:rep\nconst status = newStatus;\n@@:find\ndebugLog(status);\n@@:rep\n",
+            [FixtureFile { path: "a.ts", text: "const status = newStatus;\nreport(status);\nfinish(status);\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "preserves a long gap outside a short rewrite",
+            [FixtureFile { path: "a.ts", text: "class ReportBuilder {\n  step0();\n  step1();\n  step2();\n  step3();\n  step4();\n  step5();\n  step6();\n  step7();\n  step8();\n  step9();\n  step10();\n  step11();\n  step12();\n  step13();\n  step14();\n  step15();\n  step16();\n  step17();\n  step18();\n  step19();\n  step20();\n  step21();\n  step22();\n  step23();\n  step24();\n  step25();\n  step26();\n  step27();\n  step28();\n  step29();\n  render(legacyFormatter);\n  finalize(report);\n}\n" }],
+            "@@:open a.ts\n@@:find\nclass ReportBuilder {\n…\n  render(legacyFormatter);\n  finalize(\n@@:rep\nclass ReportBuilder {\n…\n  render(streamingFormatter);\n  finalize(\n",
+            [FixtureFile { path: "a.ts", text: "class ReportBuilder {\n  step0();\n  step1();\n  step2();\n  step3();\n  step4();\n  step5();\n  step6();\n  step7();\n  step8();\n  step9();\n  step10();\n  step11();\n  step12();\n  step13();\n  step14();\n  step15();\n  step16();\n  step17();\n  step18();\n  step19();\n  step20();\n  step21();\n  step22();\n  step23();\n  step24();\n  step25();\n  step26();\n  step27();\n  step28();\n  step29();\n  render(streamingFormatter);\n  finalize(report);\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "maps multiple rewrite gaps and drops an omitted capture",
+            [FixtureFile { path: "a.ts", text: "function load() {\n  const a = first();\n  const b = legacy(id);\n}\n" }],
+            "@@:open a.ts\n@@:find\n  const a = …\n  const b = legacy(…);\n@@:rep\n  const a = …\n  const b = modern(id);\n",
+            [FixtureFile { path: "a.ts", text: "function load() {\n  const a = first();\n  const b = modern(id);\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "re-emits multiple captured gaps in old and new sides",
+            [FixtureFile { path: "a.ts", text: "function loadUser(id: string) {\n  const cached = cache.get(id);\n  if (cached) return cached;\n  const user = legacyStore.read(id);\n  return user;\n}\n" }],
+            "@@:open a.ts\n@@:find\n  const cached = …\n  const user = legacyStore.read(…);\n  return user;\n@@:rep\n  const cached = …\n  const user = await database.users.read(…);\n  return user;\n",
+            [FixtureFile { path: "a.ts", text: "function loadUser(id: string) {\n  const cached = cache.get(id);\n  if (cached) return cached;\n  const user = await database.users.read(id);\n  return user;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "re-emits an open trailing line-end gap as nothing",
+            [FixtureFile { path: "a.ts", text: "  const x = 1;\n  return `<button class=\"file-row$${sel}\" data-id=\"$${file.id}\">$${name}</button>`;\n  done();\n" }],
+            "@@:open a.ts\n@@:find\n  return `<button class=\"file-row…\n@@:rep\n  return `<button class=\"row…\n",
+            [FixtureFile { path: "a.ts", text: "  const x = 1;\n  return `<button class=\"row$${sel}\" data-id=\"$${file.id}\">$${name}</button>`;\n  done();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an open trailing gap on both sides does not change content",
+            [FixtureFile { path: "a.ts", text: "  const x = 1;\n  return `<button class=\"file-row$${sel}\" data-id=\"$${file.id}\">$${name}</button>`;\n  done();\n" }],
+            "@@:open a.ts\n@@:find\n  return `<button class=\"file-row…\n@@:rep\n  return `<button class=\"file-row…\n",
+            [],
+            .Some("Operation 1 makes no change to a.ts."),
+            [],
+            .Some(0u64),
+        )?
+    }
+}
+
+test "oh-my-pi apply.json fixtures 61..80" {
+    provide { std.sys.Host } {
+        run_apply_fixture_case(
+            "re-emits open whole-line edge gaps as nothing around an inner capture",
+            [FixtureFile { path: "a.ts", text: "before();\nfunction legacy(a) {\n  stage(a);\n}\nafter();\n" }],
+            "@@:open a.ts\n@@:find\n…\nfunction legacy(a) {\n…\n}\n…\n@@:rep\n…\nfunction modern(a) {\n…\n}\n…\n",
+            [FixtureFile { path: "a.ts", text: "before();\nfunction modern(a) {\n  stage(a);\n}\nafter();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "leaves the newline joining a whole-line edge gap to its anchor in the file",
+            [FixtureFile { path: "a.ts", text: "before();\nconst value = old;\nafter();\n" }],
+            "@@:open a.ts\n@@:find\nconst value = old;\n…\n@@:rep\nconst value = new;\n",
+            [FixtureFile { path: "a.ts", text: "before();\nconst value = new;\nafter();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "keeps CRLF intact when whole-line edge gaps are re-emitted",
+            [FixtureFile { path: "a.ts", text: "a\r\nconst value = old;\r\nb\r\n" }],
+            "@@:open a.ts\n@@:find\n…\r\nconst value = old;\r\n…\n@@:rep\n…\r\nconst value = new;\r\n…\n",
+            [FixtureFile { path: "a.ts", text: "a\r\nconst value = new;\r\nb\r\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "rejects a replacement made only of edge ellipses",
+            [FixtureFile { path: "a.ts", text: "before();\nconst value = old;\nafter();\n" }],
+            "@@:open a.ts\n@@:find\n…\nconst value = old;\n…\n@@:rep\n…\n…\n",
+            [],
+            .Some("whole-line …"),
+            [],
+            .Some(0u64),
+        )?
+        run_apply_fixture_case(
+            "empty replacements delete before another anchor and at EOF",
+            [FixtureFile { path: "a.ts", text: "first();\nsecond();\nthird();\n" }],
+            "@@:open a.ts\n@@:find\nfirst();\n@@:rep\n@@:find\nsecond();\n@@:rep\nchanged();\n@@:find\nthird();\n@@:rep",
+            [FixtureFile { path: "a.ts", text: "changed();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an empty replacement deletes before the next file section",
+            [FixtureFile { path: "a.ts", text: "remove();\n" }, FixtureFile { path: "b.ts", text: "old();\n" }],
+            "@@:open a.ts\n@@:find\nremove();\n@@:rep\n@@:open b.ts\n@@:find\nold();\n@@:rep\nnew();",
+            [FixtureFile { path: "a.ts", text: "" }, FixtureFile { path: "b.ts", text: "new();\n" }],
+            .None,
+            [],
+            .Some(2u64),
+        )?
+        run_apply_fixture_case(
+            "old XML-looking lines remain literal edit content",
+            [FixtureFile { path: "a.ts", text: "before();\n<Replace>\n</Find>\nafter();\n" }],
+            "@@:open a.ts\n@@:find\n<Replace>\n</Find>\n@@:rep\nliteral();",
+            [FixtureFile { path: "a.ts", text: "before();\nliteral();\nafter();\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an anchor starting with a number and || is code, not a line number",
+            [FixtureFile { path: "a.ts", text: "if (code !== 0 ?? !stdout.trim()) {\n  run();\n}\n" }],
+            "@@:open a.ts\n@@:find\n0 ?? !stdout\n@@:rep\n0 || !stdout\n",
+            [FixtureFile { path: "a.ts", text: "if (code !== 0 || !stdout.trim()) {\n  run();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a block range ends at the block's own closing line, not at } else {",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  if (x) {\n    a();\n  } else {\n    b();\n  }\n  done();\n}\n" }],
+            "@@:open a.ts\n@@:find\n  if (x) {\n…\n  }\n@@:rep\n",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  done();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a block range skips a nested closing line",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  if (x) {\n    if (y) {\n      a();\n    }\n    b();\n  }\n  done();\n}\n" }],
+            "@@:open a.ts\n@@:find\n  if (x) {\n…\n  }\n@@:rep\n  c();\n",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  c();\n  done();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a block range typed without indentation closes at the opening line's depth",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  if (x) {\n    if (y) {\n      a();\n    }\n    b();\n  }\n  done();\n}\n" }],
+            "@@:open a.ts\n@@:find\nif (x) {\n…\n}\n@@:rep\n  c();\n",
+            [FixtureFile { path: "a.ts", text: "function f() {\n  c();\n  done();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "@@:repn changes the scope of one operation only",
+            [FixtureFile { path: "a.ts", text: "a = old;\nb = old;\nc = keep;\nd = keep;\n" }],
+            "@@:open a.ts\n@@:find\nold\n@@:repn\nnew\n@@:find\nc = keep\n@@:rep\nc = kept\n",
+            [FixtureFile { path: "a.ts", text: "a = new;\nb = new;\nc = kept;\nd = keep;\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "@@:repn on a bare identifier renames whole words only",
+            [FixtureFile { path: "a.ts", text: "const id = width;\nconst idx = id + 1;\n" }],
+            "@@:open a.ts\n@@:find\nid\n@@:repn\nkey\n",
+            [FixtureFile { path: "a.ts", text: "const key = width;\nconst idx = key + 1;\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an identifier rename with no whole-word match does not change longer names",
+            [FixtureFile { path: "a.ts", text: "let nuinstallStep = 1;\nrun(nuinstallStep);\n" }],
+            "@@:open a.ts\n@@:find\nnuinstall\n@@:repn\nuninstall\n",
+            [FixtureFile { path: "a.ts", text: "let nuinstallStep = 1;\nrun(nuinstallStep);\n" }],
+            .Some("(@@:repn) found 0 matches"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an indented new side states the replacement line indentation",
+            [FixtureFile { path: "a.ts", text: "function f() {\n    a();\n    b();\n}\n" }],
+            "@@:open a.ts\n@@:find\na();\nb();\n@@:rep\n    x();\n    y();\n",
+            [FixtureFile { path: "a.ts", text: "function f() {\n    x();\n    y();\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "reports a no-op replacement beside a changing operation",
+            [FixtureFile { path: "a.ts", text: "function get(name) {\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n  return parent;\n}\n" }],
+            "@@:open a.ts\n@@:find\n  return parent;\n@@:rep\n  return parent?.get(name);\n@@:find\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n@@:rep\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n",
+            [FixtureFile { path: "a.ts", text: "function get(name) {\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n  return parent?.get(name);\n}\n" }],
+            .None,
+            ["Operation 2 makes no change"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a stale second deletion is reported without reverting the first",
+            [FixtureFile { path: "r.py", text: "import numpy as np\nfrom numba import njit\n\n\ndef keep():\n    return 1\n" }],
+            "@@:open r.py\n@@:find\nfrom numba import njit\n@@:rep\n@@:find\ndef gone():\n    return 0\n@@:rep\n",
+            [FixtureFile { path: "r.py", text: "import numpy as np\n\n\ndef keep():\n    return 1\n" }],
+            .None,
+            ["Operation 2 did not match r.py"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "two deletions apply when the second ends at an elided range",
+            [FixtureFile { path: "q.py", text: "import numpy as np\nfrom numba import njit\n\n\n@njit(cache=True)\ndef _set_ring(edges, start, column, value):\n    edges[start, column] = value\n    fe[l], fe[r] = e, es\n\n\ndef keep():\n    return 1\n" }],
+            "@@:open q.py\n@@:find\nfrom numba import njit\n@@:rep\n@@:find\n@njit(cache=True)\ndef _set_ring(edges, start, column, value):\n…\n    fe[l], fe[r] = e, es\n\n@@:rep",
+            [FixtureFile { path: "q.py", text: "import numpy as np\n\n\n\ndef keep():\n    return 1\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "removes an explicitly deleted trailing blank row",
+            [FixtureFile { path: "a.py", text: "run(x)\n\n\n\n# next\n" }],
+            "@@:open a.py\n@@:find\nrun(x)\n\n\n\n@@:rep\nrun(x)\n\n\n",
+            [FixtureFile { path: "a.py", text: "run(x)\n\n\n# next\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "adds an explicitly added trailing blank row",
+            [FixtureFile { path: "a.rs", text: "fn a() {}\nfn b() {}\n" }],
+            "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a() {}\n\n",
+            [FixtureFile { path: "a.rs", text: "fn a() {}\n\nfn b() {}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+    }
+}
+
+test "oh-my-pi apply.json fixtures 81..100" {
+    provide { std.sys.Host } {
+        run_apply_fixture_case(
+            "blank rows ending a replacement past its Find's are spacing",
+            [FixtureFile { path: "a.rs", text: "fn a() {}\nfn b() {}\nfn c() {}\n" }, FixtureFile { path: "b.toml", text: "[old]\nkey = 1\n" }],
+            "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a2() {}\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n\n\n@@:open b.toml\n@@:find\n[old]\n@@:rep\n[new]\n\n",
+            [FixtureFile { path: "a.rs", text: "fn a2() {}\nfn b() {}\nfn c2() {}\n" }, FixtureFile { path: "b.toml", text: "[new]\nkey = 1\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "blank rows ending a replacement stay when they are all it changes or holds",
+            [FixtureFile { path: "a.rs", text: "fn a() {}\nfn b() {}\nold();\nfn c() {}\n" }],
+            "@@:open a.rs\n@@:find\nfn a() {}\n@@:rep\nfn a() {}\n\n@@:find\nold();\n@@:rep\n\n\n@@:find\nfn c() {}\n@@:rep\nfn c2() {}\n",
+            [FixtureFile { path: "a.rs", text: "fn a() {}\n\nfn b() {}\n\nfn c2() {}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a range's last line may be the tail of a file line it occurs in once",
+            [FixtureFile { path: "r.md", text: "### 2e. old\n\ntext\n\n### 2f. heading here\n\nsome text that ends for words other than \"more\".\n\n### 2g. next\n" }],
+            "@@:open r.md\n@@:find\n### 2f. heading here\n…\nfor words other than \"more\".\n@@:rep\n### 2f. new heading\n\nnew text.\n",
+            [FixtureFile { path: "r.md", text: "### 2e. old\n\ntext\n\n### 2f. new heading\n\nnew text.\n\n### 2g. next\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a range's last line may be the head of a file line it occurs in once",
+            [FixtureFile { path: "s.zig", text: "fn rayBox(a: f32) bool {\n    return a > 0;\n}\n\nexport fn surface_profile_depth(a: f32) f32 {\n    return a;\n}\n" }],
+            "@@:open s.zig\n@@:find\nfn rayBox(a: f32) bool {\n…\nexport fn surface_profile_depth(\n@@:rep\nfn rayBox2() bool {\n    return true;\n}\n\nexport fn surface_profile_depth(\n",
+            [FixtureFile { path: "s.zig", text: "fn rayBox2() bool {\n    return true;\n}\n\nexport fn surface_profile_depth(a: f32) f32 {\n    return a;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a range whose last line repeats inside lines names that line as the failed fragment",
+            [FixtureFile { path: "t.md", text: "{% if a %}\n<x>one {{e}}</x>\n{% elif b %}\n<x>two {{e}}{% if c %}</x>{% endif %}\n{% endif %}</x>\n" }],
+            "@@:open t.md\n@@:find\n{% elif b %}\n…\n</x>\n@@:rep\n{% elif b %}\n<x>three</x>\n",
+            [],
+            .Some("Failed fragment: \"</x>\" could not align: after \"{% elif b %}\", it is never the whole line closing the block that line opens, and its 3 occurrences leave the range's end open."),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a range whose last line is missing names that line as the failed fragment",
+            [FixtureFile { path: "a.rs", text: "fn a() {\n\tx();\n}\n" }],
+            "@@:open a.rs\n@@:find\nfn a() {\n…\nmissing_line();\n@@:rep\nfn a() {}\n",
+            [],
+            .Some("Failed fragment: \"missing_line();\" has 0 occurrences."),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an edit the file already shows fails as already applied",
+            [FixtureFile { path: "k.go", text: "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n" }],
+            "@@:open k.go\n@@:find\nimport \"fmt\"\n@@:rep\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n",
+            [FixtureFile { path: "k.go", text: "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n" }],
+            .Some("Operation 1 is already applied"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an already applied edit beside a changing one is a note",
+            [FixtureFile { path: "k.go", text: "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n" }],
+            "@@:open k.go\n@@:find\nimport \"fmt\"\n@@:rep\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n@@:find\nvar _ = sort.Ints\n@@:rep\nvar _ = sort.Strings\n",
+            [FixtureFile { path: "k.go", text: "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Strings\n" }],
+            .None,
+            ["Note: operation 1 is already applied"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a fuzzy match never takes characters from the line before it",
+            [FixtureFile { path: "a.ts", text: "import a\nfunction foo() {\n  return 1;\n}\n" }],
+            "@@:open a.ts\n@@:find\n-function foo() {\n@@:rep\nfunction bar() {\n",
+            [FixtureFile { path: "a.ts", text: "import a\nfunction bar() {\n  return 1;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a deletion inside a line says it kept the rest of the line",
+            [FixtureFile { path: "a.ts", text: "const a = foo(bar);\nother();\n" }],
+            "@@:open a.ts\n@@:find\nfoo(bar);\n@@:rep\n",
+            [FixtureFile { path: "a.ts", text: "const a = \nother();\n" }],
+            .None,
+            ["operation 1 matched only part of line 1, so it deleted that text and kept the rest of the line"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a CJK double ellipsis the file holds is literal text",
+            [FixtureFile { path: "a.md", text: "他说……好吧，我们走\n" }],
+            "@@:open a.md\n@@:find\n他说……好吧，我们走\n@@:rep\n他说……行\n",
+            [FixtureFile { path: "a.md", text: "他说……行\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a trailing prose ellipsis the file holds is replaced with its line",
+            [FixtureFile { path: "a.md", text: "say hello…\nnext\n" }],
+            "@@:open a.md\n@@:find\nsay hello…\n@@:rep\nsay hello...\n",
+            [FixtureFile { path: "a.md", text: "say hello...\nnext\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an ambiguous Find names the longer line it covers only part of",
+            [FixtureFile { path: "a.py", text: "a = x = 1\nb = x = 10\n" }],
+            "@@:open a.py\n@@:find\nx = 1\n@@:rep\nx = 2\n",
+            [],
+            .Some("Near line 2 (part of the line \"b = x = 10\"):"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a rewrite restating its Find never rewrites a fuzzy match",
+            [FixtureFile { path: "a.md", text: "The cat sat on the mat, quietly.\nnext\n" }],
+            "@@:open a.md\n@@:find\nThe cat sat on the mat quietly.\n@@:rep\nThe cat sat on the mat quietly.\n",
+            [],
+            .Some("makes no change"),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "prefers the one match spanning whole lines over longer lines sharing its text",
+            [FixtureFile { path: "a.py", text: "x = 1\nx = 10\n" }],
+            "@@:open a.py\n@@:find\nx = 1\n@@:rep\nx = 2\n",
+            [FixtureFile { path: "a.py", text: "x = 2\nx = 10\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "prefers the one match at the Find's typed indentation",
+            [FixtureFile { path: "a.py", text: "def f():\n        run()\n            run()\n" }],
+            "@@:open a.py\n@@:find\n        run()\n@@:rep\n        stop()\n",
+            [FixtureFile { path: "a.py", text: "def f():\n        stop()\n            run()\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "notes a replacement inside a longer line",
+            [FixtureFile { path: "a.ts", text: "call({ timeout: 1000 });\n" }],
+            "@@:open a.ts\n@@:find\ntimeout: 1000\n@@:rep\ntimeout: 5000\n",
+            [FixtureFile { path: "a.ts", text: "call({ timeout: 5000 });\n" }],
+            .None,
+            ["operation 1 replaced only part of line 1"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "a punctuation-only fuzzy match applies with a note",
+            [FixtureFile { path: "a.ts", text: "const total = sum(a, b);\nnext();\n" }],
+            "@@:open a.ts\n@@:find\nconst total = sum(a b);\n@@:rep\nconst total = sum(a, c);\n",
+            [FixtureFile { path: "a.ts", text: "const total = sum(a, c);\nnext();\n" }],
+            .None,
+            ["operation 1 matched line 1 only approximately"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "strips diff row prefixes when the prefixed Find is not in the file",
+            [FixtureFile { path: "a.ts", text: "import a\nfunction foo() {\n  return 1;\n}\n" }],
+            "@@:open a.ts\n@@:find\n-function foo() {\n-  return 1;\n@@:rep\n+function bar() {\n+  return 2;\n",
+            [FixtureFile { path: "a.ts", text: "import a\nfunction bar() {\n  return 2;\n}\n" }],
+            .None,
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "keeps Markdown list rows that look like diff rows",
+            [FixtureFile { path: "a.md", text: "# Title\n- item one\n- item two\n" }],
+            "@@:open a.md\n@@:find\n- item one\n- item two\n@@:rep\n- item 1\n+ item 2\n",
+            [FixtureFile { path: "a.md", text: "# Title\n- item 1\n+ item 2\n" }],
+            .None,
+            [],
+            .None,
+        )?
+    }
+}
+
+test "oh-my-pi apply.json fixtures 101..103" {
+    provide { std.sys.Host } {
+        run_apply_fixture_case(
+            "a withheld overlapping op never matches text the earlier op wrote",
+            [FixtureFile { path: "a.ts", text: "foo();\nbar();\n" }],
+            "@@:open a.ts\n@@:find\nfoo();\n@@:rep\nx.foo(1);\n@@:find\nfoo\n@@:repn\nx.foo\n",
+            [FixtureFile { path: "a.ts", text: "x.foo(1);\nbar();\n" }],
+            .None,
+            ["matches only text an earlier operation of this call wrote"],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an unknown header row in a body is a parse error",
+            [FixtureFile { path: "a.ts", text: "a();\nb();\n" }],
+            "@@:open a.ts\n@@:find\nb();\n@@:rep\nB();\n@@:mv c.ts\n",
+            [],
+            .Some("Unknown header row \"@@:mv c.ts\""),
+            [],
+            .None,
+        )?
+        run_apply_fixture_case(
+            "an escaped unknown header row is file text",
+            [FixtureFile { path: "a.ts", text: "a();\nb();\n" }],
+            "@@:open a.ts\n@@:find\nb();\n@@:rep\nB();\n\\@@:\n",
+            [FixtureFile { path: "a.ts", text: "a();\nB();\n@@:\n" }],
+            .None,
+            [],
+            .None,
+        )?
+    }
+}
