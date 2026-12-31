@@ -319,4 +319,12 @@ test "discovery: format dts validates arguments, renders rich TS schemas, and by
         }
     }
     assert found_propose
+
+    // Verify exact namespace query emits NamespaceDeclaration.guide (e.g. codedb).
+    let cd_cat = catalog_of(model_tool_names())?
+    let cd_docs = declared_documents(.Legacy)
+    let cd_ns = all_namespace_declarations()
+    let cd_dts = discovery_dts(cd_cat, cd_docs.view_of(), cd_ns.view_of(), "codedb", false)?
+    assert cd_dts.contains("// Guide: Use codedb.context for one focused question")
+    assert cd_dts.contains("codedb.context(") && cd_dts.contains("codedb.outline(")
 }

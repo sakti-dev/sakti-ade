@@ -252,7 +252,12 @@ test "codedb: discovery exposes the closed model tools and wire registry" {
     assert docs[0u64].input_schema.contains("\"required\":[\"task\"]")
     assert docs[0u64].input_schema.contains("\"additionalProperties\":false")
     assert docs[0u64].output_schema == "{\"type\":\"object\",\"additionalProperties\":true}"
-    assert !docs[0u64].inline_eligible
+    assert docs[0u64].inline_eligible
+    assert docs[1u64].inline_eligible
+    assert docs[2u64].inline_eligible
+    assert !docs[3u64].inline_eligible
+    assert !docs[4u64].inline_eligible
+    assert !docs[5u64].inline_eligible
     assert docs[0u64].omit_project_for_single_project
 
     let ns = namespace_declaration()

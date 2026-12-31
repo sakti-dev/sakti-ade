@@ -426,7 +426,10 @@ pub fn codemode_turn_guide(
             hot.push(t.clone())
         }
     }
-    let single_ex = if all_names.contains("skill.read") {
+    let has_codedb_context = all_names.contains("codedb.context")
+    let single_ex = if has_codedb_context {
+        "return text(await codedb.context({ task: \"Locate where routes are registered\", max_tokens: 2000 }));"
+    } else if all_names.contains("skill.read") {
         "return text(await skill.read({ name: \"specify\" }));"
     } else if all_names.contains("workspace.read_text") {
         "return text(await workspace.read_text({ path: \"README.md\", offset: 1, limit: 80 }));"
@@ -444,6 +447,9 @@ pub fn codemode_turn_guide(
         "One result: ${single_ex}",
         "Multiple results: ${multi_ex}",
     ]
+    if has_codedb_context {
+        parts.push("CodeDB routing: ${host_blood.toolkits.codemode.CODEDB_NAMESPACE_GUIDE}")
+    }
     if !hot.is_empty() {
         let dts = host_blood.toolkits.codemode.render_dts(hot.view_of(), false, false, false)
         let header = "Inline declarations (call directly; await api(\"namespace\") for full docs & examples):"

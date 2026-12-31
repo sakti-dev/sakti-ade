@@ -287,7 +287,7 @@ priv fn cd_doc(
         output_schema: "{\"type\":\"object\",\"additionalProperties\":true}",
         mcp_annotations: .None,
         is_mcp: false,
-        inline_eligible: false,
+        inline_eligible: name == "codedb.context" || name == "codedb.explain" || name == "codedb.callpath",
         omit_project_for_single_project: true,
     }
 }

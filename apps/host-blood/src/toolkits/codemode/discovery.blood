@@ -670,6 +670,7 @@ pub fn discovery_dts(
     }
     // Exact tool name or exact namespace selector bypasses search()'s 8-result cap.
     let exact_matches: Vec<ToolDeclaration> = []
+    let matched_ns_guide: Option<str> = .None
     for t in visible.view_of() {
         if t.name == trimmed {
             exact_matches.push(t.clone())
@@ -681,6 +682,15 @@ pub fn discovery_dts(
                 exact_matches.push(t.clone())
             }
         }
+        if !exact_matches.is_empty() {
+            for nd in namespaces {
+                if nd.name == trimmed {
+                    if nd.guide.clone() is .Some(g) && !g.trim().is_empty() {
+                        matched_ns_guide = .Some(g.trim())
+                    }
+                }
+            }
+        }
     }
     let selected: Vec<ToolDeclaration> = if !exact_matches.is_empty() {
         exact_matches
@@ -690,13 +700,20 @@ pub fn discovery_dts(
     if selected.is_empty() {
         return "// No granted tools match ${std.json.encode(trimmed)}. Use api() to list available namespaces and tools."
     }
-    let full_text = render_dts(selected.view_of(), single_project, true, true)
+    let guide_prefix = match matched_ns_guide {
+        .Some(g) => "// Guide: ${g}\n",
+        .None => "",
+    }
+    let full_text = "${guide_prefix}${render_dts(selected.view_of(), single_project, true, true)}"
     if full_text.len() <= DTS_NS_BUDGET { return full_text }
-    let compact = render_dts(selected.view_of(), single_project, false, true)
+    let compact = "${guide_prefix}${render_dts(selected.view_of(), single_project, false, true)}"
     if compact.len() <= DTS_NS_BUDGET { return compact }
     let idx: Vec<str> = [
         "// Declarations only (string, not callable). Call api(\"tool.name\") for full signature and examples.",
     ]
+    if matched_ns_guide is .Some(g) {
+        idx.push("// Guide: ${g}")
+    }
     for t in selected.view_of() {
         let s = dts_summary_line(t.summary)
         let row = if s.is_empty() { t.name.clone() } else { "${t.name}: ${s}" }
