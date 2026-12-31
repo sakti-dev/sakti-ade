@@ -6,12 +6,12 @@ namespace host_blood.toolkits.codemode
 
 priv const VD_SKILL_READ_SUMMARY: str = "Read an enabled Host skill's SKILL.md or a supporting relative file."
 priv const VD_SKILL_READ_USAGE: str = "Use its exact name; omit path to read SKILL.md."
-priv const VD_SKILL_READ_EXAMPLE: str = "text(await skill.read({name:'code-review'}));"
+priv const VD_SKILL_READ_EXAMPLE: str = "return await skill.read({ name: 'code-review' });"
 priv const VD_SKILL_READ_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
 
 priv const VD_SKILL_LIST_SUMMARY: str = "List enabled Host skills with their descriptions."
 priv const VD_SKILL_LIST_USAGE: str = "Optional offset paginates when more than 24 skills are enabled."
-priv const VD_SKILL_LIST_EXAMPLE: str = "text(await skill.list({}));"
+priv const VD_SKILL_LIST_EXAMPLE: str = "return await skill.list({});"
 priv const VD_SKILL_LIST_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}"
 
 test "verify skill documents: granted discovery exposes the exact Rust declarations" {

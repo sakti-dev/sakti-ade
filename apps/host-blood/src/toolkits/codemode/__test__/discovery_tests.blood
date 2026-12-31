@@ -313,7 +313,10 @@ test "discovery: format dts validates arguments, renders rich TS schemas, and by
     for d in leader.view_of() {
         if d.name == "specify.propose" {
             let prop_dts = render_dts([d.clone()], false, false, false)
-            assert prop_dts.contains("projects?: string[]")
+            assert prop_dts.contains("projects: string[]")
+            assert prop_dts.contains("markdown: string")
+            assert prop_dts.contains("deliverables:")
+            assert !prop_dts.contains("references?:")
             assert d.summary.contains("do not scan the repo for shell scripts")
             found_propose = true
         }

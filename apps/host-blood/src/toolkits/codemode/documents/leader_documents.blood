@@ -11,10 +11,10 @@ pub enum SubagentDocumentRole {
 priv const CAPTAIN_SUBAGENT_SUMMARY: str = "Delegate a bounded read-only task to an explore or general subagent."
 priv const CAPTAIN_SUBAGENT_USAGE: str = "Scope explore to the smallest set of relevant Projects. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection. Use background: true with Explore and Project scope when you can continue without the result; check worker.status or worker.read when asked or when completion arrives. Use foreground Explore when you need the result in this turn or for external paths."
 priv const CAPTAIN_SUBAGENT_EXAMPLE: str = "return await subagent.run({ preset: 'explore', task: 'Trace request handling', projects: ['<project_id>'], background: true });"
-priv const CAPTAIN_SUBAGENT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"task\"],\"additionalProperties\":false}"
+priv const CAPTAIN_SUBAGENT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"explore\",\"general\"]},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"task\"],\"additionalProperties\":false}"
 
 priv const LEADER_SUBAGENT_SUMMARY: str = "Delegate a bounded task to explore or general.\n\nUse provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection.\n\nUse background: true with Explore and Project scope when you can continue without its result. Use the returned worker_id to check worker.status or worker.read when asked or after completion appears in chat. Use foreground Explore when you need the result in this turn or the task uses external paths.\n"
-priv const LEADER_SUBAGENT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"enum\":[\"explore\",\"general\"]},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\"},\"paths\":{\"type\":\"array\"},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[]}"
+priv const LEADER_SUBAGENT_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"explore\",\"general\"]},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"task\"],\"additionalProperties\":false}"
 
 pub fn subagent_document(role: SubagentDocumentRole) -> ToolDeclaration {
     match role {
@@ -47,7 +47,7 @@ pub fn subagent_document(role: SubagentDocumentRole) -> ToolDeclaration {
             summary: "Delegate read-only repository exploration.",
             guidelines: ["Only explore is granted. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection."],
             examples: ["return await subagent.run({ preset: 'explore', task: 'Identify documented test commands' });"],
-            input_schema: r#"{"type":"object","properties":{"preset":{"enum":["explore"]},"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}},"required":["preset","task"]}"#,
+            input_schema: r#"{"type":"object","properties":{"preset":{"type":"string","enum":["explore"]},"task":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}},"required":["preset","task"],"additionalProperties":false}"#,
         },
         .Legacy => ToolDeclaration {
             name: "subagent.run", r#namespace: .Some("subagent"),
@@ -73,7 +73,7 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
             """,
             guidelines: [],
             examples: [],
-            input_schema: "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"enum\":[\"mission_worktree\"]}}},\"references\":{\"type\":\"array\"}},\"required\":[]}",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"type\":\"string\",\"enum\":[\"pinned_base\",\"mission_worktree\"]}}}},\"required\":[\"markdown\",\"projects\",\"deliverables\"],\"additionalProperties\":false}",
             output_schema: "{}",
             mcp_annotations: .None,
             is_mcp: false,
@@ -95,12 +95,12 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
         ToolDeclaration {
             name: "worker.message", r#namespace: .Some("worker"),
             summary: "Queue an instruction for the current attempt of this active slice.",
-            input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[]}",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"slice_id\",\"text\"],\"additionalProperties\":false}",
         },
         ToolDeclaration {
             name: "work_slice.manage", r#namespace: .Some("work_slice"),
             summary: "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice.",
-            input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\"},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[]}",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"title\",\"project_id\"],\"additionalProperties\":false}},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[\"slice_id\",\"action\"],\"additionalProperties\":false}",
         },
         ToolDeclaration {
             name: "orchestration.launch", r#namespace: .Some("orchestration"),
@@ -110,7 +110,7 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
         ToolDeclaration {
             name: "orchestration.freeze", r#namespace: .Some("orchestration"),
             summary: "Check and commit the files for an approved Contract Freeze step. Use the approved step ID and exact changed paths.",
-            input_schema: r#"{"type":"object","properties":{"step_id":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}}}"#,
+            input_schema: r#"{"type":"object","properties":{"step_id":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}},"required":["step_id","paths"],"additionalProperties":false}"#,
         },
         ToolDeclaration {
             name: "build.retry_preparation", r#namespace: .Some("build"),
@@ -120,12 +120,12 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
         ToolDeclaration {
             name: "work_slice.propose_adjustment", r#namespace: .Some("work_slice"),
             summary: "Submit a correction tied to this exact accepted human message.",
-            input_schema: r#"{"type":"object","properties":{"affected_slice_ids":{"type":"array"},"explanation":{"type":"string"},"outcome":{"type":"object","properties":{"kind":{"enum":["supplemental","approval_required"]},"slices":{"type":"array"}}}}}"#,
+            input_schema: r#"{"type":"object","properties":{"affected_slice_ids":{"type":"array","items":{"type":"string"}},"explanation":{"type":"string"},"outcome":{"oneOf":[{"type":"object","properties":{"kind":{"const":"supplemental"},"slices":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"project_id":{"type":"string"},"title":{"type":"string"},"objective":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"worker":{"type":["object","null"]}},"required":["id","project_id","title","objective","depends_on"],"additionalProperties":false}}},"required":["kind","slices"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"approval_required"}},"required":["kind"],"additionalProperties":false}]}},"required":["affected_slice_ids","explanation","outcome"],"additionalProperties":false}"#,
         },
         ToolDeclaration {
             name: "work_slice.propose_rework", r#namespace: .Some("work_slice"),
             summary: "Stage additional repair slices for this frozen Verify finding.",
-            input_schema: r#"{"type":"object","properties":{"slices":{"type":"array"}}}"#,
+            input_schema: r#"{"type":"object","properties":{"slices":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"project_id":{"type":"string"},"title":{"type":"string"},"objective":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"worker":{"type":["object","null"]}},"required":["id","project_id","title","objective","depends_on"],"additionalProperties":false}}},"required":["slices"],"additionalProperties":false}"#,
         },
         ToolDeclaration {
             name: "work_slice.report_scope_hold", r#namespace: .Some("work_slice"),
@@ -135,7 +135,7 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
         ToolDeclaration {
             name: "verify.request_evidence", r#namespace: .Some("verify"),
             summary: "Record missing verification evidence and hold the current candidate without scheduling code changes.",
-            input_schema: r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#,
+            input_schema: r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}"#,
         },
         ToolDeclaration {
             name: "provider.list", r#namespace: .Some("provider"),
@@ -155,7 +155,7 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
         ToolDeclaration {
             name: "onboarding.ready", r#namespace: .Some("onboarding"),
             summary: "Stage the reviewed Onboarding draft for confirmation.",
-            input_schema: "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"},\"captain_handoff\":{\"type\":\"string\"},\"workflow_skills\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"minItems\":4,\"maxItems\":4},\"allow_no_changes\":{\"type\":\"boolean\"},\"validate_only\":{\"type\":\"boolean\"}},\"required\":[\"summary\",\"captain_handoff\"],\"additionalProperties\":false}",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"},\"captain_handoff\":{\"type\":\"string\"},\"workflow_skills\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"minItems\":4,\"maxItems\":4},\"allow_no_changes\":{\"type\":\"boolean\"},\"validate_only\":{\"type\":\"boolean\"}},\"required\":[\"summary\",\"captain_handoff\",\"workflow_skills\"],\"additionalProperties\":false}",
         },
         ToolDeclaration {
             name: "mission.list", r#namespace: .Some("mission"),
@@ -289,7 +289,7 @@ pub fn declared_documents(role: SubagentDocumentRole) -> Vec<ToolDeclaration> {
     declared.push(ToolDeclaration {
         name: "assessment.submit_worker_recovery_advice", r#namespace: .Some("assessment"),
         summary: "Submit bounded worker recovery advice (retry or ask_user).",
-        input_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["retry","ask_user"]},"reason":{"type":"string"},"suggested_direction":{"type":"string"}},"required":["action","reason"],"additionalProperties":false}"#,
+        input_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["retry","ask_user"]},"reason":{"type":"string"},"suggested_direction":{"type":["string","null"]}},"required":["action","reason","suggested_direction"],"additionalProperties":false}"#,
     })
     if role is .Captain {
         for tool in captain_extra_documents().view_of() { declared.push(tool.clone()) }

@@ -8,13 +8,13 @@ Stage one specification revision: markdown, projects, verification_check, and th
 
 Save deliverables as a complete list of {id, title, project_id, requires, reference_ids}. Use stable short IDs. requires lists IDs of results this deliverable needs. reference_ids identifies the relevant saved or simultaneously staged documents. If the scope or references change, carry forward the deliverables that still apply and update their prerequisites and references. Omit deliverables to retain the current list.
 
-For a single-Project Max Parallel request, pick a focused shell script that proves the Contract Freeze deliverable. Use {"script":"scripts/check.sh"} when the script already exists at the pinned Build base and covers the contract. Otherwise, write a script in the Mission's Specify worktree and use {"script":"scripts/check.sh","source":"mission_worktree"}. The Host captures the exact file for review and runs the approved bytes against the candidate in its isolated runner. No default-branch commit is needed. Use the existing Project checks as a guide. The check takes no arguments, runs offline, and has 60 seconds to finish.
+For a single-Project Max Parallel request, pick a focused shell script that proves the Contract Freeze deliverable. Use {"script":"scripts/check.sh"} when the script already exists at the pinned Build base and covers the contract. Otherwise, write a script in the Mission's Specify worktree and use {"script":"scripts/check.sh","source":"mission_worktree"}. The Host captures the exact file for review and runs the approved bytes against the candidate in its isolated runner. No default-branch commit is needed. Use the existing Project checks as a guide. The check takes no arguments, runs offline, and has 60 seconds to finish. `verification_check` is optional — omit it and state the exact package test command (e.g. `pnpm test ...`) in markdown prose when no standalone `.sh` script is already known; do not scan the repo for shell scripts.
 
 Supply the complete Markdown and retained Project sections and explain what the check proves. Use a literal repository-relative path up to 256 characters. Each component starts with an ASCII letter, digit, hyphen, or underscore and can contain dots after that. If the staged file changes before Build approval, send the check explicitly again to capture a new revision. Wait for the Host's saved revision before calling specify.submit.
 
 """
 
-priv const SPECIFY_PROPOSE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\"},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"enum\":[\"mission_worktree\"]}}},\"references\":{\"type\":\"array\"}},\"required\":[]}"
+priv const SPECIFY_PROPOSE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"type\":\"string\",\"enum\":[\"pinned_base\",\"mission_worktree\"]}}}},\"required\":[\"markdown\",\"projects\",\"deliverables\"],\"additionalProperties\":false}"
 
 test "specify proposal: granted discovery exposes the exact Rust metadata" {
     let docs = leader_documents()
@@ -27,7 +27,7 @@ test "specify proposal: granted discovery exposes the exact Rust metadata" {
     assert proposal.name == "specify.propose"
     assert proposal.r#namespace == .Some("specify")
     assert proposal.summary == SPECIFY_PROPOSE_PROMPT
-    assert proposal.summary.len() == 2010u64
+    assert proposal.summary.contains("verification_check")
     assert proposal.guidelines.is_empty()
     assert proposal.examples.is_empty()
     assert proposal.input_schema == SPECIFY_PROPOSE_SCHEMA

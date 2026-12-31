@@ -24,13 +24,13 @@ test "leader documents: active Leader discovers the coordination declarations" {
     assert message.name == "worker.message"
     assert message.r#namespace == .Some("worker")
     assert message.summary == "Queue an instruction for the current attempt of this active slice."
-    assert message.input_schema == "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[]}"
+    assert message.input_schema == "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"slice_id\",\"text\"],\"additionalProperties\":false}"
 
     let manage = visible[2u64]
     assert manage.name == "work_slice.manage"
     assert manage.r#namespace == .Some("work_slice")
     assert manage.summary == "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice."
-    assert manage.input_schema == "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\"},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[]}"
+    assert manage.input_schema == "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"title\",\"project_id\"],\"additionalProperties\":false}},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[\"slice_id\",\"action\"],\"additionalProperties\":false}"
 
     let report: str = discovery_json(cat.clone(), docs.view_of(), [])?
     assert report.contains("\"name\":\"orchestration.status\",\"binding\":\"orchestration_status\"")
