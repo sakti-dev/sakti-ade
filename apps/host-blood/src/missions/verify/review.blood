@@ -192,7 +192,7 @@ priv const REVIEW_SCAN_TOOLS_NOTE: str = """
 Read-only Workspace tools (read, ls, bash) are bound for this turn. They inspect only the pinned combined candidate. Supply a Project ID when more than one Project is in scope. Writes are unavailable.
 """
 
-priv fn review_tools_note(code_db_available: bool) -> str {
+pub fn review_tools_note(code_db_available: bool) -> str {
     if code_db_available { REVIEW_CODE_DB_TOOLS_NOTE } else { REVIEW_SCAN_TOOLS_NOTE }
 }
 

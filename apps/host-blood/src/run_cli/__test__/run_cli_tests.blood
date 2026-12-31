@@ -256,3 +256,39 @@ test "real_codedb_tool_reply runs real pinned codedb against external non-Git di
         assert !denied.ok && denied.result_json.contains("forbidden")
     }
 }
+
+test "render_available_skills_block and real_skill_tool_reply serve codedb skill and block traversal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sakti-cli-skills-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let sdir = std.path.join(dir.path(), "skills")
+        let codedb_dir = std.path.join(sdir.clone(), "codedb")
+        std.sys.Fs.make_dir_all(codedb_dir.clone())?
+        std.sys.write_text(
+            std.path.join(codedb_dir, "SKILL.md"),
+            "---\nname: codedb\ndescription: Explore indexed repositories efficiently with 6 CodeDB tools.\n---\n\n# CodeDB\nUse root for external dirs.\n",
+        )?
+        let block = host_blood.run_cli.render_available_skills_block(sdir.clone())
+        assert block.contains("<available_skills>")
+        assert block.contains("`codedb`")
+        assert block.contains("Explore indexed repositories efficiently")
+
+        let .Some(listed) = host_blood.run_cli.real_skill_tool_reply(
+            sdir.clone(),
+            host_blood.toolkits.codemode.ToolCall { call_id: 1u64, name: "skill.list", args_json: "{}" },
+        ) else { assert false; return }
+        assert listed.ok && listed.result_json.contains("codedb")
+
+        let .Some(read_ok) = host_blood.run_cli.real_skill_tool_reply(
+            sdir.clone(),
+            host_blood.toolkits.codemode.ToolCall { call_id: 2u64, name: "skill.read", args_json: "{\"name\":\"codedb\"}" },
+        ) else { assert false; return }
+        assert read_ok.ok && read_ok.result_json.contains("Use root for external dirs.")
+
+        let .Some(traversal) = host_blood.run_cli.real_skill_tool_reply(
+            sdir,
+            host_blood.toolkits.codemode.ToolCall { call_id: 3u64, name: "skill.read", args_json: "{\"name\":\"../codedb\"}" },
+        ) else { assert false; return }
+        assert !traversal.ok
+    }
+}

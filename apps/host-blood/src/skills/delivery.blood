@@ -254,7 +254,8 @@ priv fn delivery_canonical_tool(
                     name: item.name.clone(), description: item.description.clone(),
                 })
             }
-            let encoded = std.json.encode(read_skill_page(entries, offset))
+            let merged = merge_builtin_skill_entries(entries, .Worker)
+            let encoded = std.json.encode(read_skill_page(merged, offset))
             if encoded.len() > READ_SKILL_REPLY_BYTES {
                 return delivery_refused("skill_unavailable")
             }
@@ -282,7 +283,12 @@ priv fn delivery_canonical_tool(
             for item in items.view_of() {
                 if item.name == name { found = .Some(item.clone()) }
             }
-            let .Some(item) = found else { return delivery_refused("skill_unavailable") }
+            let .Some(item) = found else {
+                if builtin_skill_read(name.clone(), path.clone(), .Worker) is .Some((bid, content)) {
+                    return delivery_canonical_document(name, path, content, bid, 1u64)
+                }
+                return delivery_refused("skill_unavailable")
+            }
             if path == READ_SKILL_DEFAULT_PATH {
                 let version = Delivery.read(scope, item.skill_id.clone()) catch {
                     error => return delivery_refused(delivery_skill_error_code(error)),

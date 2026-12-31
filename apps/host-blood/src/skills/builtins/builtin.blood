@@ -1,0 +1,105 @@
+namespace host_blood.skills
+
+/// Built-in skills shipped inside the Blood Host binary. Markdown source files
+/// live under `apps/host-blood/src/skills/builtins/` and are synced into
+/// `builtin_generated.blood` by `sync_builtins.py` (no FFI `needs` propagation,
+/// standalone binary). User/Project skills with the same `name` take precedence.
+pub struct BuiltinSkill {
+    pub name: str,
+    pub description: str,
+    pub skill_id: str,
+    pub roles: Vec<host_blood.contracts.ToolkitRole>,
+    pub markdown: str,
+}
+
+pub const BUILTIN_SPECIFY_MODES_PATH: str = "references/orchestration-modes.md"
+
+pub fn builtin_skills() -> Vec<BuiltinSkill> {
+    [
+        BuiltinSkill {
+            name: BUILTIN_CODEDB_NAME.clone(),
+            description: BUILTIN_CODEDB_DESCRIPTION.clone(),
+            skill_id: BUILTIN_CODEDB_ID.clone(),
+            roles: [.Plan, .Specify, .Worker, .Verify],
+            markdown: BUILTIN_CODEDB_MARKDOWN.clone(),
+        },
+        BuiltinSkill {
+            name: BUILTIN_SPECIFY_NAME.clone(),
+            description: BUILTIN_SPECIFY_DESCRIPTION.clone(),
+            skill_id: BUILTIN_SPECIFY_ID.clone(),
+            roles: [.Specify],
+            markdown: BUILTIN_SPECIFY_MARKDOWN.clone(),
+        },
+    ]
+}
+
+pub fn builtin_skill_entries(role: host_blood.contracts.ToolkitRole) -> Vec<SkillListEntry> {
+    let out: Vec<SkillListEntry> = []
+    for skill in builtin_skills().view_of() {
+        if skill.roles.contains(role) {
+            out.push(SkillListEntry {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Merge built-in skill entries for `role` without overriding any user/Project
+/// skill of the same `name`.
+pub fn merge_builtin_skill_entries(
+    existing: Vec<SkillListEntry>,
+    role: host_blood.contracts.ToolkitRole,
+) -> Vec<SkillListEntry> {
+    let out: Vec<SkillListEntry> = existing.clone()
+    let seen: Vec<str> = []
+    for entry in existing.view_of() {
+        seen.push(entry.name.clone())
+    }
+    for b in builtin_skill_entries(role).view_of() {
+        if !seen.contains(b.name.clone()) {
+            seen.push(b.name.clone())
+            out.push(b.clone())
+        }
+    }
+    out.sort_by { left, right =>
+        if left.name < right.name { .Less }
+        else if left.name > right.name { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+/// Read one built-in skill file for `role`, returning `(skill_id, content)`.
+pub fn builtin_skill_read(
+    name: str,
+    path: str,
+    role: host_blood.contracts.ToolkitRole,
+) -> Option<(str, str)> {
+    for skill in builtin_skills().view_of() {
+        if skill.name != name || !skill.roles.contains(role) {
+            continue
+        }
+        if path == READ_SKILL_DEFAULT_PATH {
+            return .Some((skill.skill_id.clone(), skill.markdown.clone()))
+        }
+        if skill.name == BUILTIN_SPECIFY_NAME && path == BUILTIN_SPECIFY_MODES_PATH {
+            return .Some((skill.skill_id.clone(), BUILTIN_SPECIFY_MODES_MARKDOWN.clone()))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Render an `<available_skills>` summary block for built-in skills matching `role`.
+pub fn render_builtin_skills_block(role: host_blood.contracts.ToolkitRole) -> str {
+    let entries = builtin_skill_entries(role)
+    if entries.is_empty() { return "" }
+    let lines: Vec<str> = []
+    for entry in entries.view_of() {
+        lines.push("- `${entry.name}`: ${entry.description}")
+    }
+    lines.sort()
+    "Available skills (load a relevant skill with `skill.read({ name })` before acting when its description matches the task):\n<available_skills>\n${std.text.join(lines, "\n")}\n</available_skills>"
+}

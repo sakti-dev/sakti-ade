@@ -581,6 +581,8 @@ test "Verify external codedb.* does not satisfy confirm_evidence gate on its own
             used: 0u64, verdict: ReviewVerdictTurn.new(false),
         })
         defer std.sync.Shared.release_mutex(move state)
+        let ext_file = std.path.join(ref_dir.clone(), "orig.rs")
+        std.sys.write_text(ext_file.clone(), "pub const REF_CAP: u64 = 30000;\n")?
         provide {
             host_blood.projects.GitCheckoutResolver,
             host_blood.projects.Store.VcStore(VC_PROJECT_A.clone(), ref_dir.clone()),
@@ -593,10 +595,28 @@ test "Verify external codedb.* does not satisfy confirm_evidence gate on its own
                 provide { VerifyReviewEvidenceTools(scope.clone(), pins, [ref_dir.clone()], state) } {
                     let r = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
                         call_id: 1u64, name: "codedb.context",
-                        args_json: "{\"root\":${std.json.encode(ref_dir)},\"task\":\"check original\"}",
+                        args_json: "{\"root\":${std.json.encode(ref_dir.clone())},\"task\":\"check original\"}",
                     })
                     assert r.ok
-                    // Confirm a successful external call did NOT mark review evidence confirmed.
+                    let ext_read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                        call_id: 2u64, name: "read",
+                        args_json: "{\"path\":${std.json.encode(ext_file)}}",
+                    })
+                    assert ext_read.ok
+                    assert ext_read.result_json.contains("30000")
+                    let ext_ls = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                        call_id: 3u64, name: "ls",
+                        args_json: "{\"path\":${std.json.encode(ref_dir.clone())}}",
+                    })
+                    assert ext_ls.ok
+                    assert ext_ls.result_json.contains("orig.rs")
+                    let ext_bash = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                        call_id: 4u64, name: "bash",
+                        args_json: "{\"cwd\":${std.json.encode(ref_dir)},\"command\":\"cat orig.rs\"}",
+                    })
+                    assert ext_bash.ok
+                    assert ext_bash.result_json.contains("30000")
+                    // Confirm successful external calls did NOT mark review evidence confirmed.
                     assert !std.sync.Shared.with_mutex(state) { s => s.verdict.confirmed_evidence }
                 }
             }

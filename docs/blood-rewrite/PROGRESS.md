@@ -8,6 +8,20 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **Tools, layered workspace, prompt context, and external CodeDB (`8c860bed`..`ee5975c8`):**
+  - `8c860bed` — renamed `sloppy_edit` to canonical `edit`, removed `find`/`grep` tools, wired read-only `bwrap` `bash` and overlay tools.
+  - `de879990` — unified pinned `bash` on `workspace_layer.FrozenBase` (`pinned_frozen_base_path`), removed `SAKTI_BLOOD_LAYERED_WORKSPACE` gate and dead non-layered fallbacks, cleaned stale e2e test references (`plan_to_delivery.py`, `restricted_worker_acp.py`).
+  - `7ffed904` — wired real read-only `bwrap` `bash` into `sandbox_tool_reply` in `run_cli/main.blood`, clarified relative `cwd`/path docs, fixed stale `leader_live_tests.blood` assertion.
+  - `6ce9652d` — added `agents/prompt_context.blood` (`<env>`, `<available_references>`, keyed `<system-update>` deltas, active-grant tool guidance, GPT/Claude family overlays, narrow `repair_tool_call`), wired external RO `bash` via `external_bash_root`.
+  - `cc826df2` — added optional `root?: string` across all 6 `codedb.*` tools with `external_workspace_scope` containment, non-Git `DirFd` `O_NOFOLLOW` recursive walk filtering secret/build/cache files (`cb_capture_external`), wired across all 6 roles (Build Workers, Captain/Explore, Specify Draft, Live Build/Completed Leader, Verify), updated Verify prompt notes and Leader→Verify handoff guidance (`missions/specify/prompt.blood`, `.agents/skills/specify/SKILL.md`).
+  - `7095d86d` — wired real pinned `codedb` dispatch (`real_codedb_tool_reply`) into `sakti-run`.
+  - `ee5975c8` — clamped `max_tokens` (`256..=8192`) and `max_results` (`1..=50`) in `codedb.blood`, returned `invalid_request` instead of `forbidden` when a directory is passed to file-only CodeDB tools, appended a 1-line built-in exclusions note on empty `codedb.context` results, blocked `.env`/`.env.*` (keeping `.env.example`/`.sample`/`.template`/`.dist`) in `Scan.read`, and added fallback-`rg`/CodeDB-snippet guidance in `prompt_context.blood`.
+  - **Verification:**
+    - `blood check --all-errors` → `ok: check`
+    - `codedb_tests` + `scan_tests` + `prompt_context_tests` → `21/21` passed; `run_cli_tests` (real `codedb` binary) → `6/6` passed; `layered_workspace_tests` → `5/5` passed; `codedb_access_tests` → `7/7` passed
+    - Live `sakti-evals` `toolkit_codedb` (`36c546b`, real `codedb` + cached Vue 3 repo + 2 minimal fixtures): `codex` `gpt-6-luna` `low` **6/6** (`139,804 in / 1,282 out / 76,892 cached`, 46.8s, 0 schema/parse errs); `pi` `wireloop/glm-5.3-flash` **6/6** (`22,431 in / 5,960 out / 26,496 cached`, 59.8s, 0 schema/parse/codemode errs).
+  - **Note:** `sakti_eval_sdk` (`max_tool_calls` double-counting `sakti_codemode` wrappers) is pinned upstream in `sakti-ade@c9f71b4c`.
+
 - **SQL migration Wave 5.** Migrated 121 remaining test files to
   `sql` and `sql.sqlite`, retired the two legacy connection helpers, and
   removed the direct `bsqlite` dependency. The lockfile retains the same

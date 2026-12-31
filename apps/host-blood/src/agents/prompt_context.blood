@@ -189,6 +189,9 @@ pub fn render_tool_guidance(granted_tools: [str]) -> str {
     if has_codedb {
         lines.push("- For external reference repos (e.g. '/tmp/eta'), pass `root: '/tmp/eta'` to `codedb.*` (works on Git repos, worktrees, and non-Git dirs; do not combine with `project`).")
         lines.push("- Trust `codedb.explain` / `codedb.callers` snippets directly instead of re-reading the same lines twice.")
+        if has_skill {
+            lines.push("- Built-in skill `codedb`: ${host_blood.skills.BUILTIN_CODEDB_DESCRIPTION}")
+        }
     }
     if has_skill {
         lines.push("- A skill already present in `<skill_content>` does not need to be loaded again.")

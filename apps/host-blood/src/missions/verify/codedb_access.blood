@@ -82,10 +82,11 @@ pub layer VerifyToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher n
     }
 }
 
-/// Thin sibling layer adding external read-only `codedb.*({ root: "/tmp/eta", ... })`
-/// routing for Verify without altering `VerifyPinnedToolkitDispatcher`'s signature.
-/// Callers wrap `VerifyPinnedToolkitDispatcher` inside `VerifyReviewEvidenceTools`
-/// which skips `confirm_evidence()` for external-root calls.
+/// Thin sibling layer adding external read-only `codedb.*({ root })`, `read`/`ls`
+/// (absolute `path`), and RO `bash` (absolute `cwd`) routing for Verify without
+/// altering `VerifyPinnedToolkitDispatcher`'s signature. Callers wrap
+/// `VerifyPinnedToolkitDispatcher` inside `VerifyReviewEvidenceTools`, which
+/// skips `confirm_evidence()` for external calls.
 pub layer VerifyExternalCodeDbDispatcher(
     expected_scope: host_blood.contracts.RunScope,
     db_path: str,
@@ -93,13 +94,15 @@ pub layer VerifyExternalCodeDbDispatcher(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.CodeDbBackend,
-    std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
-        if !host_blood.toolkits.codemode.has_codedb_external_root(call.clone()) {
+        let is_ext_codedb = host_blood.toolkits.codemode.has_codedb_external_root(call.clone())
+        let is_ext_ws = host_blood.external_workspace_operand(call.clone())
+        if !is_ext_codedb && !is_ext_ws {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
         if scope.mission_id != expected_scope.mission_id || scope.attempt_id != expected_scope.attempt_id {
@@ -107,7 +110,13 @@ pub layer VerifyExternalCodeDbDispatcher(
                 ok: false, result_json: "{\"code\":\"stale_attempt\"}",
             }
         }
-        host_blood.external_codedb_call(scope, db_path, data_root, call)
+        if is_ext_codedb {
+            return host_blood.external_codedb_call(scope, db_path, data_root, call)
+        }
+        if call.name == "bash" {
+            return host_blood.external_workspace_bash(db_path, data_root, scope, "verify", call)
+        }
+        host_blood.external_workspace_read(db_path, data_root, call)
     }
 }
 

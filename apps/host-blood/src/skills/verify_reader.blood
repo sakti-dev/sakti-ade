@@ -127,15 +127,16 @@ pub fn verify_skill_tool(
 priv fn vr_list(root: str, roots: Vec<str>, offset: u64) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
 } {
-    // Rust answers an unavailable or empty catalog with an empty page.
-    let .Some(catalog) = vr_catalog(root, roots) else {
-        return vr_result(std.json.encode(SkillListReply { skills: [], next_offset: .None }))
-    }
+    // Rust answers an unavailable or empty catalog with an empty page; merge
+    // built-in Verify skills so `codedb` is always discoverable.
     let entries: Vec<SkillListEntry> = []
-    for entry in catalog.view_of() {
-        entries.push(SkillListEntry { name: entry.name.clone(), description: entry.description.clone() })
+    if vr_catalog(root, roots) is .Some(catalog) {
+        for entry in catalog.view_of() {
+            entries.push(SkillListEntry { name: entry.name.clone(), description: entry.description.clone() })
+        }
     }
-    let reply = std.json.encode(verify_skill_list_page(entries, offset))
+    let merged = merge_builtin_skill_entries(entries, .Verify)
+    let reply = std.json.encode(verify_skill_list_page(merged, offset))
     if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_catalog_unavailable") }
     vr_result(reply)
 }
@@ -145,12 +146,24 @@ priv fn vr_read(
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
 } {
-    let catalog = vr_catalog(root.clone(), roots.clone()) ?? return vr_refused("skill_unavailable")
+    let catalog_opt = vr_catalog(root.clone(), roots.clone())
     let found: Option<VerifySkillEntry> = .None
-    for entry in catalog.view_of() {
-        if entry.name == name { found = .Some(entry.clone()) }
+    if catalog_opt.clone() is .Some(catalog) {
+        for entry in catalog.view_of() {
+            if entry.name == name { found = .Some(entry.clone()) }
+        }
     }
-    let .Some(entry) = found else { return vr_domain_error("skill_unavailable") }
+    let .Some(entry) = found else {
+        if builtin_skill_read(name.clone(), path.clone(), .Verify) is .Some((_, content)) {
+            let reply = std.json.encode(VerifySkillRead {
+                name: name.clone(), path: path.clone(), content: content,
+            })
+            if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_unavailable") }
+            return vr_result(reply)
+        }
+        if catalog_opt is .None { return vr_refused("skill_unavailable") }
+        return vr_domain_error("skill_unavailable")
+    }
     // Enablement is rechecked before and after the file read, as in Rust.
     if vr_enabled(root.clone(), entry.clone()) != .Some(true) {
         return vr_domain_error("skill_unavailable")

@@ -326,6 +326,207 @@ priv layer SandboxAccess(project_id: str, root_dir: str): host_blood.toolkits.wo
     }
 }
 
+/// Dispatches an external read-only `read`/`ls` (absolute `path`) or RO
+/// `bash` (absolute `cwd`) call for `sakti-run`, matching Worker and Verify.
+priv fn sandbox_external_tool_reply(
+    data_root: str,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    if !host_blood.external_workspace_operand(call.clone()) {
+        return .None
+    }
+    let home = std.sys.Env.var("HOME") ?? return .Some(host_blood.toolkits.codemode.ToolReply {
+        ok: false, result_json: "{\"code\":\"forbidden\"}",
+    })
+    let resolved_data = std.path.resolve(data_root) ?? data_root
+    let external = host_blood.toolkits.workspace.external_workspace_scope(home.clone(), resolved_data, []) ?? {
+        return .Some(host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":\"forbidden\"}",
+        })
+    }
+    if call.name == "bash" {
+        let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
+            return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
+        }
+        let target = host_blood.toolkits.workspace.external_bash_root(external, raw_cwd, home) catch {
+            error => return .Some(host_blood.toolkits.codemode.ToolReply {
+                ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+            }),
+        }
+        let .Some(rewritten) = host_blood.toolkits.workspace.readonly_bash_without_cwd(call.args_json) else {
+            return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
+        }
+        return .Some(host_blood.toolkits.workspace.run_readonly_bash_tool(scope, "sandbox", target, rewritten))
+    }
+    let result = host_blood.toolkits.workspace.external_scan_call(external, call) catch {
+        error => return .Some(host_blood.toolkits.codemode.ToolReply {
+            ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+        }),
+    }
+    let .Some(body) = result else {
+        return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_path\"}" })
+    }
+    .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body })
+}
+
+priv fn skills_dir_for_eval(root_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SAKTI_SKILLS_DIR") is .Some(v) && !v.trim().is_empty() {
+        let d = v.trim()
+        if std.sys.Fs.exists(d.clone()) ?? false {
+            return .Some(d)
+        }
+    }
+    let local = std.path.join(root_dir, ".agents/skills")
+    if std.sys.Fs.exists(local.clone()) ?? false {
+        return .Some(local)
+    }
+    .None
+}
+
+priv fn valid_skill_name_token(name: str) -> bool {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") || name.contains("\0") {
+        return false
+    }
+    true
+}
+
+priv fn parse_skill_frontmatter(markdown: str) -> (Option<str>, Option<str>) {
+    let lines = markdown.lines()
+    if lines.is_empty() || lines[0u64].trim() != "---" {
+        return (.None, .None)
+    }
+    let name: Option<str> = .None
+    let desc: Option<str> = .None
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line == "---" { break }
+        if line.starts_with("name:") {
+            name = .Some(line[5u64..line.len()].trim())
+        } else if line.starts_with("description:") {
+            desc = .Some(line[12u64..line.len()].trim())
+        }
+        i += 1u64
+    }
+    (name, desc)
+}
+
+priv fn toolkit_role_for_agent(role: host_blood.agents.runtime.AgentRole) -> host_blood.contracts.ToolkitRole {
+    match role {
+        .Specify => .Specify,
+        .Verify => .Verify,
+        _ => .Worker,
+    }
+}
+
+pub fn render_available_skills_block_for_role(
+    skills_dir: Option<str>,
+    role: host_blood.contracts.ToolkitRole,
+) -> str needs { std.sys.Fs } {
+    let entries: Vec<host_blood.skills.SkillListEntry> = []
+    if skills_dir is .Some(sdir) {
+        if (try std.sys.Fs.list(sdir.clone())) is .Ok(dir_entries) {
+            for entry in dir_entries.view_of() {
+                if !valid_skill_name_token(entry.name.clone()) { continue }
+                let skill_md = std.path.join(std.path.join(sdir.clone(), entry.name.clone()), "SKILL.md")
+                let md_opt: Option<str> = try std.sys.Fs.read_text(skill_md)
+                let .Some(md) = md_opt else { continue }
+                let (fm_name, fm_desc) = parse_skill_frontmatter(md)
+                let sname = fm_name.unwrap_or(entry.name.clone())
+                let sdesc = fm_desc.unwrap_or("")
+                entries.push(host_blood.skills.SkillListEntry { name: sname, description: sdesc })
+            }
+        }
+    }
+    let merged = host_blood.skills.merge_builtin_skill_entries(entries, role)
+    if merged.is_empty() { return "" }
+    let lines: Vec<str> = []
+    for entry in merged.view_of() {
+        if !entry.description.is_empty() {
+            lines.push("- `${entry.name}`: ${entry.description}")
+        } else {
+            lines.push("- `${entry.name}`")
+        }
+    }
+    "Available skills (load a relevant skill with `skill.read({ name })` before acting when its description matches the task):\n<available_skills>\n${std.text.join(lines, "\n")}\n</available_skills>"
+}
+
+pub fn render_available_skills_block(skills_dir: str) -> str needs { std.sys.Fs } {
+    render_available_skills_block_for_role(.Some(skills_dir.clone()), .Worker)
+}
+
+pub fn real_skill_tool_reply_for_role(
+    skills_dir: Option<str>,
+    role: host_blood.contracts.ToolkitRole,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
+    match call.name {
+        "skill.list" => {
+            let entries: Vec<host_blood.skills.SkillListEntry> = []
+            if skills_dir is .Some(sdir) {
+                if (try std.sys.Fs.list(sdir.clone())) is .Ok(dir_entries) {
+                    for entry in dir_entries.view_of() {
+                        if !valid_skill_name_token(entry.name.clone()) { continue }
+                        let skill_md = std.path.join(std.path.join(sdir.clone(), entry.name.clone()), "SKILL.md")
+                        let md_opt: Option<str> = try std.sys.Fs.read_text(skill_md)
+                        let .Some(md) = md_opt else { continue }
+                        let (fm_name, fm_desc) = parse_skill_frontmatter(md)
+                        entries.push(host_blood.skills.SkillListEntry {
+                            name: fm_name.unwrap_or(entry.name.clone()),
+                            description: fm_desc.unwrap_or(""),
+                        })
+                    }
+                }
+            }
+            let merged = host_blood.skills.merge_builtin_skill_entries(entries, role)
+            let parts: Vec<str> = []
+            for entry in merged.view_of() {
+                parts.push("{\"name\":${std.json.encode(entry.name.clone())},\"description\":${std.json.encode(entry.description.clone())}}")
+            }
+            .Some(host_blood.toolkits.codemode.ToolReply {
+                ok: true,
+                result_json: "{\"skills\":[${std.text.join(parts, ",")}]}",
+            })
+        },
+        "skill.read" | "read_skill" => {
+            let .Some(raw_name) = extract_skill_read_name(call.args_json.clone()) else {
+                return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
+            }
+            if !valid_skill_name_token(raw_name.clone()) {
+                return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
+            }
+            if skills_dir is .Some(sdir) {
+                let skill_md = std.path.join(std.path.join(sdir, raw_name.clone()), "SKILL.md")
+                let md_opt: Option<str> = try std.sys.Fs.read_text(skill_md)
+                if md_opt is .Some(md) {
+                    return .Some(host_blood.toolkits.codemode.ToolReply {
+                        ok: true,
+                        result_json: "{\"name\":${std.json.encode(raw_name)},\"markdown\":${std.json.encode(md)}}",
+                    })
+                }
+            }
+            if host_blood.skills.builtin_skill_read(raw_name.clone(), "SKILL.md", role) is .Some((_, md)) {
+                return .Some(host_blood.toolkits.codemode.ToolReply {
+                    ok: true,
+                    result_json: "{\"name\":${std.json.encode(raw_name)},\"markdown\":${std.json.encode(md)}}",
+                })
+            }
+            .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"not_found\"}" })
+        },
+        _ => .None,
+    }
+}
+
+pub fn real_skill_tool_reply(
+    skills_dir: str,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
+    real_skill_tool_reply_for_role(.Some(skills_dir.clone()), .Worker, call)
+}
+
 /// Dispatches real workspace read/scan and edit tools (`read`, `ls`, RO
 /// `bash`, `edit`, `apply_patch`, `write`, and
 /// `workspace.{read_text,search_text,edit_text,apply_patch}`) against an
@@ -473,6 +674,7 @@ priv layer StaticMockDispatcher(
     live_reads: bool,
     sandbox_dir: Option<str>,
     codedb_state_dir: Option<str>,
+    role: host_blood.contracts.ToolkitRole,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
@@ -482,9 +684,22 @@ priv layer StaticMockDispatcher(
     ) -> host_blood.toolkits.codemode.ToolReply {
         let (repaired_call, repair_note) = host_blood.agents.repair_tool_call(call)
         let is_codedb = host_blood.toolkits.codemode.model_tool_names().contains(repaired_call.name.clone())
+        let is_skill = repaired_call.name == "skill.read" || repaired_call.name == "skill.list" || repaired_call.name == "read_skill"
         let mock_present = has_mock_for_tool(mocks.view_of(), repaired_call.name.clone())
+        let data_for_ext = codedb_state_dir.clone().unwrap_or(root_dir.clone())
         let reply = if is_codedb && !mock_present && codedb_state_dir.clone() is .Some(cd_state) {
             match real_codedb_tool_reply(cd_state, sandbox_dir.clone(), scope.clone(), repaired_call.clone()) {
+                .Some(r) => r,
+                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+            }
+        } else if is_skill && !mock_present {
+            let sdir_skills = skills_dir_for_eval(root_dir.clone())
+            match real_skill_tool_reply_for_role(sdir_skills, role, repaired_call.clone()) {
+                .Some(r) => r,
+                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+            }
+        } else if host_blood.external_workspace_operand(repaired_call.clone()) {
+            match sandbox_external_tool_reply(data_for_ext, scope.clone(), repaired_call.clone()) {
                 .Some(r) => r,
                 .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
             }
@@ -1147,6 +1362,9 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
     let parsed_role = parse_agent_role(req.role.clone())
     let base_prompt = if parsed_role == .Specify && !req.tool_free {
         host_blood.missions.specify.compose_specify_prompt(req.prompt.clone(), "", .None)
+    } else if parsed_role == .Verify && !req.tool_free {
+        let note = host_blood.missions.verify.review_tools_note(req.allowed_tools.contains("codedb.context"))
+        "${req.prompt}${note}"
     } else {
         req.prompt.clone()
     }
@@ -1170,7 +1388,14 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         let model_hint = req.model.clone().unwrap_or(req.provider.clone())
         let overlay = host_blood.agents.render_family_overlay(model_hint)
         let overlay_part = if overlay.is_empty() { "" } else { "\n\n${overlay}" }
-        "${env_block}${overlay_part}\n\n${base_prompt}"
+        let skills_part = if req.allowed_tools.contains("skill.read") || req.allowed_tools.contains("skill.list") {
+            let sd = skills_dir_for_eval(req.cwd.clone())
+            let block = render_available_skills_block_for_role(sd, toolkit_role_for_agent(parsed_role))
+            if block.is_empty() { "" } else { "\n\n${block}" }
+        } else {
+            ""
+        }
+        "${env_block}${overlay_part}${skills_part}\n\n${base_prompt}"
     } else {
         base_prompt
     }
@@ -1286,7 +1511,7 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         }
         provide {
             host_blood.agents.runtime.NoopAgentObserver,
-            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads, sandbox_abs, codedb_state_dir),
+            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads, sandbox_abs, codedb_state_dir, toolkit_role_for_agent(parsed_role)),
             NeverCancelled,
             TraceCodeModeObserver(cm_sink, cm_start_ns),
             host_blood.toolkits.codemode.ProcessRuntime.ObservedForRole(

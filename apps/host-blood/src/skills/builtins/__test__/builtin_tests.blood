@@ -1,0 +1,45 @@
+namespace host_blood.skills
+
+test "built-in skills expose codedb to all roles and specify (+ references) to Specify only" {
+    for role in [
+        host_blood.contracts.ToolkitRole.Plan,
+        host_blood.contracts.ToolkitRole.Specify,
+        host_blood.contracts.ToolkitRole.Worker,
+        host_blood.contracts.ToolkitRole.Verify,
+    ] {
+        let entries = builtin_skill_entries(role)
+        let has_codedb = false
+        let has_specify = false
+        for entry in entries.view_of() {
+            if entry.name == "codedb" { has_codedb = true }
+            if entry.name == "specify" { has_specify = true }
+        }
+        assert has_codedb
+        assert has_specify == (role == .Specify)
+        assert builtin_skill_read("codedb", "SKILL.md", role).is_some()
+    }
+    let .Some((sid, spec_md)) = builtin_skill_read("specify", "SKILL.md", .Specify) else {
+        assert false
+        return
+    }
+    assert sid == "builtin:specify" && spec_md.contains("specify.propose")
+    let .Some((_, modes_md)) = builtin_skill_read("specify", "references/orchestration-modes.md", .Specify) else {
+        assert false
+        return
+    }
+    assert modes_md.contains("contract_freeze")
+    assert builtin_skill_read("specify", "SKILL.md", .Worker).is_none()
+    assert builtin_skill_read("codedb", "../secret", .Verify).is_none()
+
+    // User-installed skill with the same name wins over the built-in entry.
+    let overridden = merge_builtin_skill_entries([
+        SkillListEntry { name: "codedb", description: "custom user override" },
+    ], .Verify)
+    assert overridden.len() == 1u64
+    assert overridden[0u64].description == "custom user override"
+
+    let block = render_builtin_skills_block(.Specify)
+    assert block.contains("<available_skills>")
+    assert block.contains("`codedb`")
+    assert block.contains("`specify`")
+}

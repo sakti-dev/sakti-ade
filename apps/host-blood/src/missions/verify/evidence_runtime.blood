@@ -76,6 +76,8 @@ priv layer VerifyReviewEvidenceTools(
     ) -> host_blood.toolkits.codemode.ToolReply {
         let core = verify_core_evidence_tool(call.name.clone())
         let is_ext_codedb = core && host_blood.toolkits.codemode.has_codedb_external_root(call.clone())
+        let is_ext_ws = core && host_blood.external_workspace_operand(call.clone())
+        let is_ext_call = is_ext_codedb || is_ext_ws
         let skill = call.name == "skill.read" || call.name == "skill.list"
         if !core && !skill && call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
@@ -111,12 +113,19 @@ priv layer VerifyReviewEvidenceTools(
             let args = call.args_json.clone()
             let raw = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), call)
             if !raw.ok { return raw }
-            filter_core_evidence(name, args, raw.result_json, 0u64) catch {
-                CoreEvidenceError.NoEvidence => return evidence_refused("No pinned evidence was requested or returned"),
-                CoreEvidenceError.PathDenied => return evidence_refused("Path denied by review policy"),
-                CoreEvidenceError.UnsafeEvidence => return evidence_refused("Unsafe review evidence"),
-                CoreEvidenceError.MissingIndex => return evidence_refused("Missing indexed evidence"),
-                CoreEvidenceError.BudgetExhausted => return evidence_refused("Review index evidence budget exhausted"),
+            if is_ext_ws {
+                if !pe_safe_text(raw.result_json) {
+                    return evidence_refused("Unsafe review evidence")
+                }
+                PinnedEvidenceOutput { json: raw.result_json, bytes: 0u64 }
+            } else {
+                filter_core_evidence(name, args, raw.result_json, 0u64) catch {
+                    CoreEvidenceError.NoEvidence => return evidence_refused("No pinned evidence was requested or returned"),
+                    CoreEvidenceError.PathDenied => return evidence_refused("Path denied by review policy"),
+                    CoreEvidenceError.UnsafeEvidence => return evidence_refused("Unsafe review evidence"),
+                    CoreEvidenceError.MissingIndex => return evidence_refused("Missing indexed evidence"),
+                    CoreEvidenceError.BudgetExhausted => return evidence_refused("Review index evidence budget exhausted"),
+                }
             }
         } else {
             let input = std.json.decode<VerifyEvidenceArgs>(call.args_json) ?? return evidence_refused("invalid_request")
@@ -160,7 +169,7 @@ priv layer VerifyReviewEvidenceTools(
             if output.bytes > CORE_EVIDENCE_TOTAL - current.used { false }
             else {
                 current.used += output.bytes
-                if !is_ext_codedb {
+                if !is_ext_call {
                     current.verdict.confirm_evidence()
                 }
                 true

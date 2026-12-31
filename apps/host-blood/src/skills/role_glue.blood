@@ -140,7 +140,8 @@ pub fn role_skill_tool(
                 name: item.name.clone(), description: item.description.clone(),
             })
         }
-        return role_ok(std.json.encode(read_skill_page(entries, offset)))
+        let merged = merge_builtin_skill_entries(entries, role)
+        return role_ok(std.json.encode(read_skill_page(merged, offset)))
     }
     if input.offset is .Some(_) { return role_refused("invalid_request") }
     let .Some(raw_name) = input.name else { return role_refused("invalid_request") }
@@ -178,7 +179,12 @@ pub fn role_skill_tool(
     for item in items.view_of() {
         if item.name == name { found = .Some(item.clone()) }
     }
-    let .Some(item) = found else { return role_refused("skill_unavailable") }
+    let .Some(item) = found else {
+        if builtin_skill_read(name.clone(), file_path.clone(), role) is .Some((bid, content)) {
+            return role_document(name, file_path, content, bid, 1u64)
+        }
+        return role_refused("skill_unavailable")
+    }
     let path_ok = valid_relative_path(file_path.clone())
     if !path_ok { return role_refused("skill_file_unavailable") }
     let document = SkillInstall.read_pinned(ReadPinnedSkill {
