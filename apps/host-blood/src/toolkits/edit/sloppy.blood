@@ -32,9 +32,14 @@ pub struct SloppyEditReply {
 }
 
 priv fn sloppy_tool_err(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    let full_message = if code == "parse" && !message.contains("api(\"sloppy_edit\")") {
+        "${message} Call api(\"sloppy_edit\") for syntax and escaping rules."
+    } else {
+        message.clone()
+    }
     host_blood.toolkits.codemode.ToolReply {
         ok: false,
-        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(full_message)}}",
     }
 }
 

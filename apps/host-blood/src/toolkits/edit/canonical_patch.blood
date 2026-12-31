@@ -52,6 +52,38 @@ priv struct CpParser {
     pub mode: str,
     pub hunks: Vec<CpHunk>,
     pub environment_id: Option<str>,
+    pub ended_at_line: u64,
+}
+
+priv struct CpError {
+    pub code: str,
+    pub message: str,
+}
+
+priv fn cp_err(code: str, message: str) -> CpError {
+    CpError { code: code.clone(), message: message.clone() }
+}
+
+priv fn cp_err_parse(message: str) -> CpError {
+    CpError { code: "parse".clone(), message: message.clone() }
+}
+
+priv fn cp_err_ws(error: Error) -> CpError {
+    CpError { code: Error.code(error), message: Error.message(error) }
+}
+
+priv fn cp_err_clone(err: CpError) -> CpError {
+    CpError { code: err.code.clone(), message: err.message.clone() }
+}
+
+priv fn cp_preview_line(line: str) -> str {
+    let limit = 160u64
+    if line.len() <= limit {
+        line.clone()
+    } else {
+        let cut = line.floor_char_boundary(limit - 3u64)
+        "${line[0u64..cut].clone()}..."
+    }
 }
 
 priv struct CpSourceLine {
@@ -126,45 +158,56 @@ priv fn cp_push_context_line(mut chunk: CpChunk, line: str) -> () {
     chunk.new_lines.push(line.clone())
 }
 
-priv fn cp_ensure_update_not_empty(parser: CpParser) -> () fails { Error } {
+priv fn cp_ensure_update_not_empty(parser: CpParser, line_no: u64) -> Result<(), CpError> {
     if parser.hunks.is_empty() {
-        return ()
+        return .Ok(())
     }
     let last = parser.hunks.len() - 1u64
     if parser.hunks[last].kind != "update" {
-        return ()
+        return .Ok(())
     }
+    let path = parser.hunks[last].path.clone()
     if parser.mode == "update" && parser.hunks[last].chunks.is_empty() {
-        fail .InvalidPath
+        return .Err(cp_err_parse(
+            "Line ${line_no}: '*** Update File: ${path}' has no hunk lines before the next header or '*** End Patch'.",
+        ))
     }
     if !parser.hunks[last].chunks.is_empty() {
         let ci = parser.hunks[last].chunks.len() - 1u64
         let chunk = parser.hunks[last].chunks[ci]
         if chunk.old_lines.is_empty() && chunk.new_lines.is_empty() {
-            fail .InvalidPath
+            return .Err(cp_err_parse(
+                "Line ${line_no}: empty '@@' chunk in '*** Update File: ${path}'. Add ' ', '-', or '+' lines.",
+            ))
         }
     }
-    ()
+    .Ok(())
 }
 
-priv fn cp_handle_headers(mut parser: CpParser, marker_line: str) -> bool fails { Error } {
+priv fn cp_handle_headers(mut parser: CpParser, marker_line: str, line_no: u64) -> Result<bool, CpError> {
     if parser.mode == "started" && marker_line.starts_with("*** Environment ID:") {
         let prefix = "*** Environment ID:"
         let value = marker_line[prefix.len()..].trim().clone()
-        if parser.environment_id.is_some() || value.is_empty() {
-            fail .InvalidPath
+        if parser.environment_id.is_some() {
+            return .Err(cp_err_parse("Line ${line_no}: duplicate '*** Environment ID:' header."))
+        }
+        if value.is_empty() {
+            return .Err(cp_err_parse("Line ${line_no}: '*** Environment ID:' header requires a value."))
         }
         parser.environment_id = .Some(value)
-        return true
+        return .Ok(true)
     }
     if marker_line == "*** End Patch" {
-        cp_ensure_update_not_empty(parser.clone())?
+        let checked = cp_ensure_update_not_empty(parser.clone(), line_no)
+        if checked is .Err(e) { return .Err(cp_err_clone(e)) }
         parser.mode = "ended".clone()
-        return true
+        parser.ended_at_line = line_no
+        return .Ok(true)
     }
     let add_prefix = "*** Add File: "
     if marker_line.starts_with(add_prefix) {
-        cp_ensure_update_not_empty(parser.clone())?
+        let checked = cp_ensure_update_not_empty(parser.clone(), line_no)
+        if checked is .Err(e) { return .Err(cp_err_clone(e)) }
         let path = marker_line[add_prefix.len()..].clone()
         parser.hunks.push(CpHunk {
             kind: "add".clone(),
@@ -174,11 +217,12 @@ priv fn cp_handle_headers(mut parser: CpParser, marker_line: str) -> bool fails 
             chunks: [],
         })
         parser.mode = "add".clone()
-        return true
+        return .Ok(true)
     }
     let delete_prefix = "*** Delete File: "
     if marker_line.starts_with(delete_prefix) {
-        cp_ensure_update_not_empty(parser.clone())?
+        let checked = cp_ensure_update_not_empty(parser.clone(), line_no)
+        if checked is .Err(e) { return .Err(cp_err_clone(e)) }
         let path = marker_line[delete_prefix.len()..].clone()
         parser.hunks.push(CpHunk {
             kind: "delete".clone(),
@@ -188,11 +232,12 @@ priv fn cp_handle_headers(mut parser: CpParser, marker_line: str) -> bool fails 
             chunks: [],
         })
         parser.mode = "delete".clone()
-        return true
+        return .Ok(true)
     }
     let update_prefix = "*** Update File: "
     if marker_line.starts_with(update_prefix) {
-        cp_ensure_update_not_empty(parser.clone())?
+        let checked = cp_ensure_update_not_empty(parser.clone(), line_no)
+        if checked is .Err(e) { return .Err(cp_err_clone(e)) }
         let path = marker_line[update_prefix.len()..].clone()
         parser.hunks.push(CpHunk {
             kind: "update".clone(),
@@ -202,21 +247,29 @@ priv fn cp_handle_headers(mut parser: CpParser, marker_line: str) -> bool fails 
             chunks: [],
         })
         parser.mode = "update".clone()
-        return true
+        return .Ok(true)
     }
-    false
+    .Ok(false)
 }
 
-priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str) -> () fails { Error } {
+priv fn cp_process_update_line(
+    mut parser: CpParser,
+    line: str,
+    update_line: str,
+    line_no: u64,
+) -> Result<(), CpError> {
     let last = parser.hunks.len() - 1u64
+    let path = parser.hunks[last].path.clone()
     let chunks_len = parser.hunks[last].chunks.len()
 
     if chunks_len > 0u64 && parser.hunks[last].chunks[chunks_len - 1u64].is_end_of_file {
         if update_line.is_empty() {
-            return ()
+            return .Ok(())
         }
         if update_line != "@@" && !update_line.starts_with("@@ ") {
-            fail .InvalidPath
+            return .Err(cp_err_parse(
+                "Line ${line_no} (update '${path}'): unexpected line after '*** End of File': '${cp_preview_line(line)}'. Start a new '@@' chunk or file header.",
+            ))
         }
     }
 
@@ -225,19 +278,21 @@ priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str
         && parser.hunks[last].move_to.is_none()
         && update_line.starts_with(move_prefix) {
         parser.hunks[last].move_to = .Some(update_line[move_prefix.len()..].clone())
-        return ()
+        return .Ok(())
     }
 
     if (update_line == "@@" || update_line.starts_with("@@ "))
         && chunks_len > 0u64
         && parser.hunks[last].chunks[chunks_len - 1u64].old_lines.is_empty()
         && parser.hunks[last].chunks[chunks_len - 1u64].new_lines.is_empty() {
-        fail .InvalidPath
+        return .Err(cp_err_parse(
+            "Line ${line_no} (update '${path}'): previous '@@' chunk has no ' ', '-', or '+' lines before '${cp_preview_line(update_line)}'.",
+        ))
     }
 
     if update_line == "@@" {
         parser.hunks[last].chunks.push(cp_default_chunk())
-        return ()
+        return .Ok(())
     }
 
     if update_line.starts_with("@@ ") {
@@ -246,19 +301,21 @@ priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str
         let chunk = cp_default_chunk()
         chunk.change_context = .Some(context)
         parser.hunks[last].chunks.push(chunk)
-        return ()
+        return .Ok(())
     }
 
     if update_line == "*** End of File" {
         if chunks_len > 0u64
             && parser.hunks[last].chunks[chunks_len - 1u64].old_lines.is_empty()
             && parser.hunks[last].chunks[chunks_len - 1u64].new_lines.is_empty() {
-            fail .InvalidPath
+            return .Err(cp_err_parse(
+                "Line ${line_no} (update '${path}'): '*** End of File' cannot appear in an empty '@@' chunk.",
+            ))
         }
         if chunks_len > 0u64 {
             parser.hunks[last].chunks[chunks_len - 1u64].is_end_of_file = true
         }
-        return ()
+        return .Ok(())
     }
 
     if line.is_empty() {
@@ -267,7 +324,7 @@ priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str
         }
         let ci = parser.hunks[last].chunks.len() - 1u64
         cp_push_context_line(mut parser.hunks[last].chunks[ci], "".clone())
-        return ()
+        return .Ok(())
     }
 
     if line.starts_with(" ") {
@@ -276,7 +333,7 @@ priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str
         }
         let ci = parser.hunks[last].chunks.len() - 1u64
         cp_push_context_line(mut parser.hunks[last].chunks[ci], line[1u64..].clone())
-        return ()
+        return .Ok(())
     }
 
     if line.starts_with("+") {
@@ -285,7 +342,7 @@ priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str
         }
         let ci = parser.hunks[last].chunks.len() - 1u64
         parser.hunks[last].chunks[ci].new_lines.push(line[1u64..].clone())
-        return ()
+        return .Ok(())
     }
 
     if line.starts_with("-") {
@@ -294,76 +351,112 @@ priv fn cp_process_update_line(mut parser: CpParser, line: str, update_line: str
         }
         let ci = parser.hunks[last].chunks.len() - 1u64
         parser.hunks[last].chunks[ci].old_lines.push(line[1u64..].clone())
-        return ()
+        return .Ok(())
     }
 
-    if chunks_len > 0u64
-        && (!parser.hunks[last].chunks[chunks_len - 1u64].old_lines.is_empty()
-            || !parser.hunks[last].chunks[chunks_len - 1u64].new_lines.is_empty()) {
-        fail .InvalidPath
-    }
-    fail .InvalidPath
+    .Err(cp_err_parse(
+        "Line ${line_no} (update '${path}'): invalid update line '${cp_preview_line(line)}'. Every line inside an update hunk must start with ' ' (context), '-' (remove), '+' (add), '@@', or '*** Move to:'.",
+    ))
 }
 
-priv fn cp_process_line(mut parser: CpParser, line: str) -> () fails { Error } {
+priv fn cp_process_line(mut parser: CpParser, line: str, line_no: u64) -> Result<(), CpError> {
     let trimmed = line.trim()
     if parser.mode == "not_started" {
         if trimmed == "*** Begin Patch" {
             parser.mode = "started".clone()
-            return ()
+            return .Ok(())
         }
-        fail .InvalidPath
+        return .Err(cp_err_parse(
+            "Line ${line_no} (mode 'not_started'): expected '*** Begin Patch', saw '${cp_preview_line(line)}'.",
+        ))
     }
     if parser.mode == "started" {
-        if cp_handle_headers(mut parser, trimmed.clone())? {
-            return ()
+        let handled = cp_handle_headers(mut parser, trimmed.clone(), line_no)
+        match handled {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(e) => return .Err(cp_err_clone(e)),
         }
-        fail .InvalidPath
+        return .Err(cp_err_parse(
+            "Line ${line_no} (mode 'started'): expected '*** Add File:', '*** Delete File:', '*** Update File:', or '*** End Patch', saw '${cp_preview_line(line)}'.",
+        ))
     }
     if parser.mode == "add" {
-        if cp_handle_headers(mut parser, trimmed.clone())? {
-            return ()
+        let handled = cp_handle_headers(mut parser, trimmed.clone(), line_no)
+        match handled {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(e) => return .Err(cp_err_clone(e)),
         }
         if line.starts_with("+") {
             let last = parser.hunks.len() - 1u64
             parser.hunks[last].contents.push(line[1u64..].clone())
             parser.hunks[last].contents.push("\n".clone())
-            return ()
+            return .Ok(())
         }
-        fail .InvalidPath
+        let last = parser.hunks.len() - 1u64
+        let path = parser.hunks[last].path.clone()
+        return .Err(cp_err_parse(
+            "Line ${line_no} (add '${path}'): expected '+' content line or file header, saw '${cp_preview_line(line)}'.",
+        ))
     }
     if parser.mode == "delete" {
-        if cp_handle_headers(mut parser, trimmed.clone())? {
-            return ()
+        let handled = cp_handle_headers(mut parser, trimmed.clone(), line_no)
+        match handled {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(e) => return .Err(cp_err_clone(e)),
         }
-        fail .InvalidPath
+        let last = parser.hunks.len() - 1u64
+        let path = parser.hunks[last].path.clone()
+        return .Err(cp_err_parse(
+            "Line ${line_no} (delete '${path}'): expected next file header or '*** End Patch', saw '${cp_preview_line(line)}'.",
+        ))
     }
     if parser.mode == "update" {
         let update_line = line.trim_end().clone()
-        if cp_handle_headers(mut parser, update_line.clone())? {
-            return ()
+        let handled = cp_handle_headers(mut parser, update_line.clone(), line_no)
+        match handled {
+            .Ok(true) => return .Ok(()),
+            .Ok(false) => (),
+            .Err(e) => return .Err(cp_err_clone(e)),
         }
-        cp_process_update_line(mut parser, line, update_line)?
-        return ()
+        return cp_process_update_line(mut parser, line, update_line, line_no)
     }
     if parser.mode == "ended" {
         if trimmed.is_empty() {
-            return ()
+            return .Ok(())
         }
-        fail .InvalidPath
+        if trimmed == "*** Begin Patch" {
+            return .Err(cp_err_parse(
+                "Line ${line_no} (mode 'ended'): send ONE '*** Begin Patch' ... '*** End Patch' envelope per call with multiple '*** Update File:' sections inside it (previous patch closed at line ${parser.ended_at_line}).",
+            ))
+        }
+        return .Err(cp_err_parse(
+            "Line ${line_no} (mode 'ended'): unexpected line after '*** End Patch' closed the patch at line ${parser.ended_at_line}: '${cp_preview_line(line)}'. If '*** End Patch' is literal file content inside an update hunk, prefix it with ' ' (context), '-' (remove), or '+' (add).",
+        ))
     }
-    fail .InvalidPath
+    .Err(cp_err_parse(
+        "Line ${line_no} (mode '${parser.mode}'): unexpected line '${cp_preview_line(line)}'.",
+    ))
 }
 
-priv fn cp_parse_patch_raw(patch: str) -> Vec<CpHunk> fails { Error } {
-    if patch.is_empty() || patch.len() > MAX_WRITE_BYTES || patch.contains("\0") {
-        fail .InvalidPath
+priv fn cp_parse_patch_raw(patch: str) -> Result<Vec<CpHunk>, CpError> {
+    if patch.is_empty() {
+        return .Err(cp_err_parse("Patch input is empty. Wrap hunks in '*** Begin Patch' ... '*** End Patch'."))
+    }
+    if patch.len() > MAX_WRITE_BYTES {
+        return .Err(cp_err_parse("Patch input exceeds ${MAX_WRITE_BYTES} bytes."))
+    }
+    if patch.contains("\0") {
+        return .Err(cp_err_parse("Patch input contains a NUL byte."))
     }
     let lines = cp_patch_lines(patch)
     if lines.is_empty() {
-        fail .InvalidPath
+        return .Err(cp_err_parse("Patch input is empty. Wrap hunks in '*** Begin Patch' ... '*** End Patch'."))
     }
     let active: Vec<str> = []
+    let line_offset: u64 = 0u64
     if cp_boundaries_strict(lines.clone()) {
         for line in lines.view_of() {
             active.push(line.clone())
@@ -375,7 +468,9 @@ priv fn cp_parse_patch_raw(patch: str) -> Vec<CpHunk> fails { Error } {
             || first == "<<'EOF'"
             || first == "<<\"EOF\""
         if !(lines.len() >= 4u64 && heredoc && last.ends_with("EOF")) {
-            fail .InvalidPath
+            return .Err(cp_err_parse(
+                "Patch must start with '*** Begin Patch' and end with '*** End Patch' (saw '${cp_preview_line(first)}' on line 1 and '${cp_preview_line(last)}' on line ${lines.len()}).",
+            ))
         }
         let inner: Vec<str> = []
         let index: u64 = 1u64
@@ -384,34 +479,62 @@ priv fn cp_parse_patch_raw(patch: str) -> Vec<CpHunk> fails { Error } {
             index += 1u64
         }
         if !cp_boundaries_strict(inner.clone()) {
-            fail .InvalidPath
+            let inner_first = inner[0u64].clone()
+            let inner_last = inner[inner.len() - 1u64].clone()
+            return .Err(cp_err_parse(
+                "Heredoc patch body must start with '*** Begin Patch' and end with '*** End Patch' (saw '${cp_preview_line(inner_first)}' on line 2 and '${cp_preview_line(inner_last)}' on line ${lines.len() - 1u64}).",
+            ))
         }
+        line_offset = 1u64
         for line in inner.view_of() {
             active.push(line.clone())
         }
     }
 
-    let parser = CpParser { mode: "not_started".clone(), hunks: [], environment_id: .None }
-    for line in active.view_of() {
-        cp_process_line(mut parser, line.clone())?
+    let parser = CpParser {
+        mode: "not_started".clone(),
+        hunks: [],
+        environment_id: .None,
+        ended_at_line: 0u64,
+    }
+    let idx: u64 = 0u64
+    while idx < active.len() {
+        let line_no = idx + 1u64 + line_offset
+        let step = cp_process_line(mut parser, active[idx].clone(), line_no)
+        if step is .Err(e) { return .Err(cp_err_clone(e)) }
+        idx += 1u64
     }
     if parser.mode != "ended" {
-        fail .InvalidPath
+        return .Err(cp_err_parse(
+            "Patch ended in mode '${parser.mode}' without a closing '*** End Patch' line.",
+        ))
     }
-    parser.hunks
+    .Ok(parser.hunks)
 }
 
-priv fn cp_normalize_hunks(parsed: Vec<CpHunk>) -> Vec<CpHunk> fails { Error } {
+priv fn cp_normalize_hunks(parsed: Vec<CpHunk>) -> Result<Vec<CpHunk>, CpError> {
     let hunks: Vec<CpHunk> = []
     for hunk in parsed.view_of() {
         if hunk.kind != "add" && hunk.kind != "delete" && hunk.kind != "update" {
-            fail .InvalidPath
+            return .Err(cp_err_parse("Unknown patch hunk kind '${hunk.kind}'."))
         }
-        let path: str = relative_path(hunk.path.clone()) ?? fail .InvalidPath
+        let path: str = match relative_path(hunk.path.clone()) {
+            .Some(p) => p,
+            .None => return .Err(cp_err(
+                "invalid_path",
+                "Invalid path '${cp_preview_line(hunk.path)}': use a relative path of plain names inside the granted worktree, with no .., absolute path, or .git component.",
+            )),
+        }
         let move_to: Option<str> = .None
         match hunk.move_to {
             .Some(raw) => {
-                let destination: str = relative_path(raw.clone()) ?? fail .InvalidPath
+                let destination: str = match relative_path(raw.clone()) {
+                    .Some(p) => p,
+                    .None => return .Err(cp_err(
+                        "invalid_path",
+                        "Invalid '*** Move to:' path '${cp_preview_line(raw)}': use a relative path of plain names inside the granted worktree, with no .., absolute path, or .git component.",
+                    )),
+                }
                 move_to = .Some(destination)
             },
             .None => (),
@@ -425,14 +548,26 @@ priv fn cp_normalize_hunks(parsed: Vec<CpHunk>) -> Vec<CpHunk> fails { Error } {
         })
     }
     if hunks.is_empty() {
-        fail .InvalidPath
+        return .Err(cp_err_parse(
+            "Patch contains no file hunks. Add at least one '*** Add File:', '*** Delete File:', or '*** Update File:' section.",
+        ))
     }
-    hunks
+    .Ok(hunks)
+}
+
+priv fn cp_parse_request_detailed(patch: str) -> Result<Vec<CpHunk>, CpError> {
+    let parsed = match cp_parse_patch_raw(patch) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    cp_normalize_hunks(parsed)
 }
 
 priv fn cp_parse_request(patch: str) -> Vec<CpHunk> fails { Error } {
-    let parsed = cp_parse_patch_raw(patch)?
-    cp_normalize_hunks(parsed)?
+    match cp_parse_request_detailed(patch) {
+        .Ok(hunks) => hunks,
+        .Err(_) => fail .InvalidPath,
+    }
 }
 
 /// Validate the request and enumerate every path for Host-side admission.
@@ -634,12 +769,117 @@ priv fn cp_source_parse(contents: str) -> (Vec<CpSourceLine>, str) {
     (lines, preferred)
 }
 
+priv fn cp_format_lines_preview(lines: Vec<str>, anchor: u64) -> str {
+    if lines.is_empty() {
+        return "(file is empty)"
+    }
+    let clamped: u64 = if anchor < lines.len() { anchor } else { lines.len() - 1u64 }
+    let start: u64 = if clamped > 3u64 { clamped - 3u64 } else { 0u64 }
+    if lines.len() > 10u64 && lines.len() - start < 10u64 {
+        start = lines.len() - 10u64
+    }
+    let end: u64 = if start + 10u64 < lines.len() { start + 10u64 } else { lines.len() }
+    let out: str = ""
+    let i = start
+    while i < end {
+        if i > start { out.push("\n") }
+        out.push("${i + 1u64}: ${cp_preview_line(lines[i].clone())}")
+        i += 1u64
+    }
+    out
+}
+
+priv fn cp_line_similarity(a: str, b: str) -> u64 {
+    let ta = a.trim()
+    let tb = b.trim()
+    if ta.is_empty() && tb.is_empty() { return 100u64 }
+    if ta.is_empty() || tb.is_empty() { return 0u64 }
+    if cp_norm_equal(ta.clone(), tb.clone()) { return 100u64 }
+    if ta.contains(tb.clone()) || tb.contains(ta.clone()) { return 70u64 }
+    let prefix: u64 = 0u64
+    let limit = std.num.min(ta.len(), tb.len())
+    while prefix < limit && ta.byte(prefix) == tb.byte(prefix) {
+        prefix += 1u64
+    }
+    let denom = std.num.max(ta.len(), tb.len())
+    (prefix * 60u64) / denom
+}
+
+priv fn cp_best_match_anchor(original_lines: Vec<str>, pattern: Vec<str>, start: u64) -> u64 {
+    if original_lines.is_empty() || pattern.is_empty() {
+        return 0u64
+    }
+    let search_start: u64 = if start < original_lines.len() { start } else { 0u64 }
+    let best_idx: u64 = search_start
+    let best_score: u64 = 0u64
+    let sample: u64 = std.num.min(pattern.len(), 6u64)
+    let i = search_start
+    while i < original_lines.len() {
+        let score: u64 = 0u64
+        let p: u64 = 0u64
+        while p < sample && (i + p) < original_lines.len() {
+            score += cp_line_similarity(original_lines[i + p].clone(), pattern[p].clone())
+            p += 1u64
+        }
+        if score > best_score {
+            best_score = score
+            best_idx = i
+        }
+        i += 1u64
+    }
+    best_idx
+}
+
+priv fn cp_format_expected_snippet(pattern: Vec<str>) -> str {
+    let limit = std.num.min(pattern.len(), 6u64)
+    let out = ""
+    let i: u64 = 0u64
+    while i < limit {
+        if i > 0u64 { out.push("\n") }
+        out.push("  ${cp_preview_line(pattern[i].clone())}")
+        i += 1u64
+    }
+    if pattern.len() > limit {
+        out.push("\n  ... (${pattern.len() - limit} more line(s))")
+    }
+    out
+}
+
+priv fn cp_conflict_message(
+    file_path: str,
+    chunk_idx: u64,
+    original_lines: Vec<str>,
+    pattern: Vec<str>,
+    line_index: u64,
+    eof: bool,
+    is_context_header: bool,
+) -> str {
+    let earlier_note = ""
+    if line_index > 0u64 {
+        let earlier = cp_seek_sequence(original_lines.clone(), pattern.clone(), 0u64, false)
+        if earlier is .Some(ei) && ei < line_index {
+            earlier_note = " Note: this text appears earlier at line ${ei + 1u64}, before the previous hunk ended at line ${line_index}; order chunks top-to-bottom."
+        }
+    }
+    let anchor = cp_best_match_anchor(original_lines.clone(), pattern.clone(), line_index)
+    let preview = cp_format_lines_preview(original_lines, anchor)
+    if is_context_header {
+        let header = if pattern.is_empty() { "" } else { cp_preview_line(pattern[0u64].clone()) }
+        return "${file_path}, hunk ${chunk_idx + 1u64}: context header '@@ ${header}' not found at or after line ${line_index + 1u64}.${earlier_note}\nClosest lines in ${file_path}:\n${preview}"
+    }
+    let scope_note = if eof { " near EOF (after line ${line_index})" } else { " at or after line ${line_index + 1u64}" }
+    let expected = cp_format_expected_snippet(pattern)
+    "${file_path}, hunk ${chunk_idx + 1u64}: expected lines did not match${scope_note}.${earlier_note}\nExpected:\n${expected}\nClosest lines in ${file_path}:\n${preview}"
+}
+
 priv fn cp_compute_replacements(
+    file_path: str,
     original_lines: Vec<str>,
     chunks: Vec<CpChunk>,
-) -> Vec<CpReplacement> fails { Error } {
+) -> Result<Vec<CpReplacement>, CpError> {
     let replacements: Vec<CpReplacement> = []
     let line_index: u64 = 0u64
+    let chunk_idx: u64 = 0u64
     for chunk in chunks.view_of() {
         match chunk.change_context {
             .Some(context_line) => {
@@ -648,7 +888,18 @@ priv fn cp_compute_replacements(
                 )
                 match found {
                     .Some(index) => line_index = index + 1u64,
-                    .None => fail .Conflict,
+                    .None => return .Err(cp_err(
+                        "conflict",
+                        cp_conflict_message(
+                            file_path.clone(),
+                            chunk_idx,
+                            original_lines.clone(),
+                            [context_line.clone()],
+                            line_index,
+                            false,
+                            true,
+                        ),
+                    )),
                 }
             },
             .None => (),
@@ -660,6 +911,7 @@ priv fn cp_compute_replacements(
                 old_len: 0u64,
                 new_lines: chunk.new_lines.clone(),
             })
+            chunk_idx += 1u64
             continue
         }
 
@@ -719,8 +971,20 @@ priv fn cp_compute_replacements(
                 }
                 line_index = start_idx + pattern.len()
             },
-            .None => fail .Conflict,
+            .None => return .Err(cp_err(
+                "conflict",
+                cp_conflict_message(
+                    file_path.clone(),
+                    chunk_idx,
+                    original_lines.clone(),
+                    pattern.clone(),
+                    line_index,
+                    chunk.is_end_of_file,
+                    false,
+                ),
+            )),
         }
+        chunk_idx += 1u64
     }
 
     let sorted: Vec<CpReplacement> = []
@@ -743,14 +1007,18 @@ priv fn cp_compute_replacements(
             j -= 1u64
         }
     }
-    sorted
+    .Ok(sorted)
 }
 
 /// Reproduce Rust `derive_new_contents_from_text`: replace matched line
 /// ranges, use the source's first line ending for inserted lines, keep
 /// untouched endings, and give every resulting line an ending (updates add a
 /// trailing newline even when the original lacked one).
-priv fn cp_derive_new_contents(original: str, chunks: Vec<CpChunk>) -> str fails { Error } {
+priv fn cp_derive_new_contents(
+    file_path: str,
+    original: str,
+    chunks: Vec<CpChunk>,
+) -> Result<str, CpError> {
     let parsed = cp_source_parse(original)
     let source_lines = parsed.0
     let preferred = parsed.1
@@ -758,7 +1026,10 @@ priv fn cp_derive_new_contents(original: str, chunks: Vec<CpChunk>) -> str fails
     for line in source_lines.view_of() {
         original_lines.push(line.text.clone())
     }
-    let replacements = cp_compute_replacements(original_lines.clone(), chunks)?
+    let replacements = match cp_compute_replacements(file_path, original_lines.clone(), chunks) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
     let new_lines: Vec<CpSourceLine> = []
     let src_pos: u64 = 0u64
     for replacement in replacements.view_of() {
@@ -794,7 +1065,7 @@ priv fn cp_derive_new_contents(original: str, chunks: Vec<CpChunk>) -> str fails
         out.push(line.text.clone())
         out.push(line.ending.clone())
     }
-    out
+    .Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1963,9 +2234,33 @@ priv fn cp_preflight(
 }
 
 priv fn cp_tool_error(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    let full_message = if code == "parse" && !message.contains("api(\"apply_patch\")") {
+        "${message} Call api(\"apply_patch\") for syntax and escaping rules."
+    } else {
+        message.clone()
+    }
     host_blood.toolkits.codemode.ToolReply {
         ok: false,
-        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(full_message)}}",
+    }
+}
+
+priv fn cp_with_partial_note(
+    err: CpError,
+    added: Vec<str>,
+    modified: Vec<str>,
+    deleted: Vec<str>,
+) -> CpError {
+    let parts: Vec<str> = []
+    if !added.is_empty() { parts.push("added: ${std.text.join(added, ", ")}") }
+    if !modified.is_empty() { parts.push("modified: ${std.text.join(modified, ", ")}") }
+    if !deleted.is_empty() { parts.push("deleted: ${std.text.join(deleted, ", ")}") }
+    if parts.is_empty() {
+        return CpError { code: err.code.clone(), message: err.message.clone() }
+    }
+    CpError {
+        code: err.code.clone(),
+        message: "${err.message}\nAlready applied before failure: ${std.text.join(parts, "; ")}. Do not re-apply those hunks.",
     }
 }
 
@@ -1973,9 +2268,14 @@ priv fn cp_apply_patch(
     scope: host_blood.contracts.RunScope,
     project_id: str,
     patch: str,
-) -> CanonicalPatchReply needs { Access, std.sys.Fs } fails { Error } {
-    let hunks = cp_parse_request(patch)?
-    let _targets = cp_preflight(scope.clone(), project_id.clone(), hunks.clone())?
+) -> Result<CanonicalPatchReply, CpError> needs { Access, std.sys.Fs } {
+    let hunks = match cp_parse_request_detailed(patch) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let _targets = cp_preflight(scope.clone(), project_id.clone(), hunks.clone()) catch {
+        error => return .Err(cp_err_ws(error)),
+    }
     let added: Vec<str> = []
     let modified: Vec<str> = []
     let deleted: Vec<str> = []
@@ -1986,7 +2286,11 @@ priv fn cp_apply_patch(
             let contents = hunk.contents.clone()
             let _ = write_canonical(
                 scope.clone(), project_id.clone(), hunk.path.clone(), contents.clone(),
-            )?
+            ) catch {
+                error => return .Err(cp_with_partial_note(
+                    cp_err_ws(error), added.clone(), modified.clone(), deleted.clone(),
+                )),
+            }
             let diff = cp_unified_diff(
                 "".clone(), contents, "/dev/null".clone(), hunk.path.clone(),
             )
@@ -1998,7 +2302,11 @@ priv fn cp_apply_patch(
             let before: Option<str> = cp_read_entry_optional(
                 scope.clone(), project_id.clone(), hunk.path.clone(),
             )
-            cp_delete_entry(scope.clone(), project_id.clone(), hunk.path.clone())?
+            cp_delete_entry(scope.clone(), project_id.clone(), hunk.path.clone()) catch {
+                error => return .Err(cp_with_partial_note(
+                    cp_err_ws(error), added.clone(), modified.clone(), deleted.clone(),
+                )),
+            }
             match before {
                 .Some(text) => {
                     let diff = cp_unified_diff(
@@ -2013,23 +2321,44 @@ priv fn cp_apply_patch(
             deleted.push(hunk.path.clone())
         } else if hunk.kind == "update" {
             let original: str = match hunk.move_to {
-                .Some(_) => cp_read_entry(scope.clone(), project_id.clone(), hunk.path.clone())?,
-                .None => cp_read_target(scope.clone(), project_id.clone(), hunk.path.clone())?,
+                .Some(_) => cp_read_entry(scope.clone(), project_id.clone(), hunk.path.clone()) catch {
+                    error => return .Err(cp_with_partial_note(
+                        cp_err_ws(error), added.clone(), modified.clone(), deleted.clone(),
+                    )),
+                },
+                .None => cp_read_target(scope.clone(), project_id.clone(), hunk.path.clone()) catch {
+                    error => return .Err(cp_with_partial_note(
+                        cp_err_ws(error), added.clone(), modified.clone(), deleted.clone(),
+                    )),
+                },
             }
-            let next = cp_derive_new_contents(original.clone(), hunk.chunks.clone())?
+            let next = match cp_derive_new_contents(hunk.path.clone(), original.clone(), hunk.chunks.clone()) {
+                .Ok(text) => text,
+                .Err(e) => return .Err(cp_with_partial_note(
+                    e, added.clone(), modified.clone(), deleted.clone(),
+                )),
+            }
             let target: str = match hunk.move_to {
                 .Some(destination) => destination.clone(),
                 .None => hunk.path.clone(),
             }
             let _ = write_canonical(
                 scope.clone(), project_id.clone(), target.clone(), next.clone(),
-            )?
+            ) catch {
+                error => return .Err(cp_with_partial_note(
+                    cp_err_ws(error), added.clone(), modified.clone(), deleted.clone(),
+                )),
+            }
             match hunk.move_to {
                 .Some(destination) => {
                     if destination != hunk.path {
                         cp_delete_entry(
                             scope.clone(), project_id.clone(), hunk.path.clone(),
-                        )?
+                        ) catch {
+                            error => return .Err(cp_with_partial_note(
+                                cp_err_ws(error), added.clone(), modified.clone(), deleted.clone(),
+                            )),
+                        }
                     }
                 },
                 .None => (),
@@ -2040,7 +2369,12 @@ priv fn cp_apply_patch(
             }
             modified.push(target)
         } else {
-            fail .InvalidPath
+            return .Err(cp_with_partial_note(
+                cp_err_parse("Unknown patch hunk kind '${hunk.kind}'."),
+                added.clone(),
+                modified.clone(),
+                deleted.clone(),
+            ))
         }
     }
 
@@ -2052,13 +2386,13 @@ priv fn cp_apply_patch(
     } else {
         full_diff
     }
-    CanonicalPatchReply {
+    .Ok(CanonicalPatchReply {
         added: added,
         modified: modified,
         deleted: deleted,
         diff: diff,
         truncated: truncated,
-    }
+    })
 }
 
 /// Tool adapter for the canonical `apply_patch` request. Takes the bound
@@ -2086,8 +2420,9 @@ pub fn workspace_canonical_patch_with_project_names(
     validate_workspace_project(project_id.clone(), args.project.clone()) catch {
         error => return cp_tool_error(Error.code(error), Error.message(error)),
     }
-    let result = cp_apply_patch(scope, project_id, args.input) catch {
-        error => return cp_tool_error(Error.code(error), Error.message(error)),
+    let result = match cp_apply_patch(scope, project_id, args.input) {
+        .Ok(reply) => reply,
+        .Err(err) => return cp_tool_error(err.code, err.message),
     }
     host_blood.toolkits.codemode.ToolReply {
         ok: true,

@@ -182,6 +182,7 @@ test "canonical patch: partial execution survives a runtime failure; parse refus
         let first = cp_call(root.clone(), missing_patch)
         assert !first.ok
         assert first.result_json.contains("\"code\":\"not_found\"")
+        assert first.result_json.contains("Already applied before failure: added: first.txt.")
         assert cp_read(std.path.join(root, "first.txt")) == "first\n"
 
         std.sys.write_text(std.path.join(root, "expected.txt"), "actual\n")?
@@ -189,13 +190,19 @@ test "canonical patch: partial execution survives a runtime failure; parse refus
         let second = cp_call(root.clone(), conflict_patch)
         assert !second.ok
         assert second.result_json.contains("\"code\":\"conflict\"")
+        assert second.result_json.contains("expected.txt, hunk 1:")
+        assert second.result_json.contains("Closest lines in expected.txt:")
+        assert second.result_json.contains("1: actual")
+        assert second.result_json.contains("Already applied before failure: added: second.txt.")
         assert cp_read(std.path.join(root, "second.txt")) == "second\n"
         assert cp_read(std.path.join(root, "expected.txt")) == "actual\n"
 
         let malformed_patch = "*** Begin Patch\n*** Add File: never.txt\n+never\n*** Bogus\n*** End Patch"
         let third = cp_call(root.clone(), malformed_patch)
         assert !third.ok
-        assert third.result_json.contains("\"code\":\"invalid_path\"")
+        assert third.result_json.contains("\"code\":\"parse\"")
+        assert third.result_json.contains("Line 4 (add 'never.txt'):")
+        assert third.result_json.contains("*** Bogus")
         assert cp_read(std.path.join(root, "never.txt")) == "missing"
 
         let unknown_args = provide { Access.CpFixed(root.clone(), true) } {
@@ -384,5 +391,43 @@ test "canonical patch: stale snapshots are invalidated only after complete succe
         let partial = "*** Begin Patch\n*** Add File: first.txt\n+first\n*** Update File: missing.txt\n@@\n-old\n+new\n*** End Patch"
         let failed = cp_call_with(root.clone(), true, partial)
         assert !failed.ok
+    }
+}
+
+test "canonical patch: envelope, context, and out-of-order diagnostics are actionable" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-cp-diag")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        std.sys.write_text(std.path.join(root, "a.txt"), "first line\nsecond line\nthird line\n")?
+
+        let concat = "*** Begin Patch\n*** Update File: a.txt\n@@\n-first line\n+FIRST\n*** End Patch\n*** Begin Patch\n*** Update File: a.txt\n@@\n-third line\n+THIRD\n*** End Patch"
+        let concat_reply = cp_call(root.clone(), concat)
+        assert !concat_reply.ok
+        assert concat_reply.result_json.contains("\"code\":\"parse\"")
+        assert concat_reply.result_json.contains("send ONE '*** Begin Patch' ... '*** End Patch' envelope")
+        assert concat_reply.result_json.contains("line 6")
+
+        let interior_end = "*** Begin Patch\n*** Update File: a.txt\n@@\n-first line\n+*** End Patch\n*** End Patch\n-second line\n+SECOND\n*** End Patch"
+        let interior_reply = cp_call(root.clone(), interior_end)
+        assert !interior_reply.ok
+        assert interior_reply.result_json.contains("\"code\":\"parse\"")
+        assert interior_reply.result_json.contains("closed the patch at line 6")
+        assert interior_reply.result_json.contains("prefix it with ' ' (context), '-' (remove), or '+' (add)")
+
+        let bad_ctx = "*** Begin Patch\n*** Update File: a.txt\n@@ missing header\n-first line\n+FIRST\n*** End Patch"
+        let bad_ctx_reply = cp_call(root.clone(), bad_ctx)
+        assert !bad_ctx_reply.ok
+        assert bad_ctx_reply.result_json.contains("\"code\":\"conflict\"")
+        assert bad_ctx_reply.result_json.contains("a.txt, hunk 1: context header '@@ missing header'")
+        assert bad_ctx_reply.result_json.contains("Closest lines in a.txt:")
+
+        let out_of_order = "*** Begin Patch\n*** Update File: a.txt\n@@\n-third line\n+THIRD\n@@\n-first line\n+FIRST\n*** End Patch"
+        let ooo_reply = cp_call(root.clone(), out_of_order)
+        assert !ooo_reply.ok
+        assert ooo_reply.result_json.contains("\"code\":\"conflict\"")
+        assert ooo_reply.result_json.contains("a.txt, hunk 2:")
+        assert ooo_reply.result_json.contains("appears earlier at line 1")
+        assert ooo_reply.result_json.contains("order chunks top-to-bottom")
     }
 }
