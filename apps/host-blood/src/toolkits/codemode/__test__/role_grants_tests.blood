@@ -83,16 +83,16 @@ test "grants: role matrix keeps exact ordinary tool names and drops unsupported 
     )
     assert verify.scope.mission_id == "mission-a"
     assert verify.timeout_ms == 3000u64
-    assert verify.tools.len() == 10u64
+    assert verify.tools.len() == 9u64
     assert verify.tools.contains("read")
-    assert verify.tools.contains("grep")
+    assert verify.tools.contains("ls")
+    assert verify.tools.contains("bash")
     assert verify.tools[0u64] == "codedb.context"
     assert verify.tools[1u64] == "codedb.explain"
     assert verify.tools[2u64] == "codedb.callpath"
     assert verify.tools[3u64] == "codedb.symbol"
     assert verify.tools[4u64] == "codedb.callers"
     assert verify.tools[5u64] == "codedb.outline"
-    assert !verify.tools.contains("bash")
     assert !verify.tools.contains("workspace.write_text")
     assert !verify.tools.contains("read_skill")
     assert !verify.tools.contains("manage_script")
@@ -105,13 +105,13 @@ test "grants: Verify keeps the candidate scan when CodeDB is absent" {
         3000u64,
         false,
     )
-    assert scan_only.tools.len() == 4u64
+    assert scan_only.tools.len() == 3u64
     for name in verify_scan_tool_names() {
         assert scan_only.tools.contains(name.clone())
     }
     assert !scan_only.tools.contains("codedb.context")
     assert !scan_only.tools.contains("codedb.symbol")
-    assert !scan_only.tools.contains("bash")
+    assert scan_only.tools.contains("bash")
     assert !scan_only.tools.contains("workspace.write_text")
     assert !scan_only.tools.contains("read_skill")
     assert !scan_only.tools.contains("manage_script")

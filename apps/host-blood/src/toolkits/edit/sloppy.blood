@@ -32,8 +32,8 @@ pub struct SloppyEditReply {
 }
 
 priv fn sloppy_tool_err(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
-    let full_message = if code == "parse" && !message.contains("api(\"sloppy_edit\")") {
-        "${message} Call api(\"sloppy_edit\") for syntax and escaping rules."
+    let full_message = if (code == "parse" || code == "invalid_request") && !message.contains("api(\"edit\")") {
+        "${message} Call api(\"edit\") for syntax and escaping rules."
     } else {
         message.clone()
     }
@@ -75,7 +75,7 @@ pub fn workspace_sloppy_edit_with_store(
     mut store: SloppyNoopStore,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Access, Files, ProjectNames, std.sys.Fs } {
     let args = std.json.decode<SloppyEditArgs>(args_json)
-        ?? return sloppy_tool_err("invalid_request", "Provide { input: '@@:open path\\n@@:find\\n...\\n@@:rep\\n...' }.")
+        ?? return sloppy_tool_err("invalid_request", "Provide { input: '@@:open path\\n@@:find\\n...\\n@@:rep\\n...' } (old_text/new_text is no longer supported).")
     validate_workspace_project(project_id.clone(), args.project.clone()) catch {
         error => return sloppy_tool_err(Error.code(error), Error.message(error)),
     }

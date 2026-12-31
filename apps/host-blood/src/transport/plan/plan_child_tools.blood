@@ -52,7 +52,16 @@ pub layer CaptainRoleTools(
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
             return host_blood.toolkits.codemode.tool(scope, call)
         }
-        if call.name == "read" || call.name == "ls" || call.name == "find" || call.name == "grep" {
+        if call.name == "bash" {
+            let selector = host_blood.toolkits.workspace.readonly_bash_project(call.args_json.clone())
+            let tree = child_view(pins.view_of(), selector) catch {
+                error => return host_blood.toolkits.codemode.ToolReply {
+                    ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+                },
+            }
+            return host_blood.toolkits.workspace.run_pinned_ro_bash_tool(scope, tree.root.clone(), tree, call.args_json)
+        }
+        if call.name == "read" || call.name == "ls" {
             if external_workspace_operand(call) {
                 if scope.attempt_id != scope.mission_id || !(host_blood.captain.run_is_active(scope.attempt_id) ?? false) {
                     return worker_scan_error("stale_attempt")

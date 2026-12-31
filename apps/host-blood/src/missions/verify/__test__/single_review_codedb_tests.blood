@@ -475,7 +475,7 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
     assert body.contains("30000")
     assert !body.contains("workspace.write_text")
     assert !body.contains("manage_script")
-    assert !body.contains("bash")
+    assert body.contains("bash")
     // The provider cannot widen the grant with its own script arguments.
     assert body.contains("return 1")
 }
@@ -509,13 +509,12 @@ test "single verify codedb: tool turn advertises scan-only grant without CodeDB"
     let body = replies[0u64]
     assert body.contains("read")
     assert body.contains("ls")
-    assert body.contains("find")
-    assert body.contains("grep")
+    assert body.contains("bash")
     assert !body.contains("codedb.context")
     assert !body.contains("codedb.symbol")
     assert !body.contains("workspace.write_text")
     assert !body.contains("manage_script")
-    assert !body.contains("bash")
+    assert body.contains("bash")
 }
 
 test "single verify codedb: tool turn preserves reply limits and closes on every terminal path" {

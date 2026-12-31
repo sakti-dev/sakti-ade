@@ -289,7 +289,7 @@ priv fn parent_copy(parent: Parent) -> Parent {
 }
 
 priv fn preset_explore_tools() -> Vec<str> {
-    ["read", "ls", "find", "grep", "web_fetch"]
+    ["read", "ls", "bash", "web_fetch"]
 }
 
 priv fn digest_text(material: str) -> str {

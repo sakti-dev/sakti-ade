@@ -4,7 +4,7 @@ namespace host_blood.permissions
 // The dispatcher must classify its own tool names before using this rule.
 priv fn mutation(tool: str) -> bool {
     match tool {
-        "edit" | "sloppy_edit" | "apply_patch" | "write" | "bash" | "script.manage" => true,
+        "edit" | "apply_patch" | "write" | "bash" | "script.manage" => true,
         _ => false,
     }
 }
@@ -25,8 +25,8 @@ pub fn needs_approval(mode: host_blood.contracts.PermissionMode, tool: str) -> b
 /// require consent in Ask For Approval and Accept Edits.
 pub fn worker_tool_policy(mode: host_blood.contracts.PermissionMode, tool: str) -> WorkerToolPolicy {
     match tool {
-        "read" | "ls" | "find" | "grep" | "workspace.read_text" | "workspace.search_text" => .Allowed,
-        "edit" | "write" | "sloppy_edit" | "apply_patch" =>
+        "read" | "ls" | "workspace.read_text" | "workspace.search_text" => .Allowed,
+        "edit" | "write" | "apply_patch" =>
             if needs_approval(mode, tool) { .ApprovalRequired } else { .Allowed },
         "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" =>
             if needs_approval(mode, "write") { .ApprovalRequired } else { .Allowed },

@@ -147,12 +147,12 @@ test "sandbox_tool_reply executes real read, sloppy_edit, edit, and apply_patch"
         assert read_ok.result_json.contains("\"content\":")
         assert !read_ok.result_json.contains("\"anchored_content\":")
 
-        // 2. sloppy_edit mutates src/a.ts cleanly.
+        // 2. edit (sloppy engine) mutates src/a.ts cleanly.
         let sl_input = "@@:open src/a.ts\n@@:find\n\treturn 'hi';\n@@:rep\n\treturn 'hello';\n"
         let r_sl = host_blood.run_cli.sandbox_tool_reply(
             dir.path(), scope.clone(),
             host_blood.toolkits.codemode.ToolCall {
-                call_id: 2u64, name: "sloppy_edit",
+                call_id: 2u64, name: "edit",
                 args_json: "{\"input\":${std.json.encode(sl_input)}}",
             },
         )
@@ -160,12 +160,13 @@ test "sandbox_tool_reply executes real read, sloppy_edit, edit, and apply_patch"
         assert sl_ok.ok
         assert (std.sys.Fs.read_text(std.path.join(dir.path(), "src/a.ts"))?) == "export function greet(): string {\n\treturn 'hello';\n}\n"
 
-        // 3. Canonical edit preserves tab indentation on src/a.ts.
+        // 3. edit applies another sloppy replacement preserving tab indentation on src/a.ts.
+        let sl_input2 = "@@:open src/a.ts\n@@:find\n\treturn 'hello';\n@@:rep\n\treturn 'world';\n"
         let r_edit = host_blood.run_cli.sandbox_tool_reply(
             dir.path(), scope.clone(),
             host_blood.toolkits.codemode.ToolCall {
                 call_id: 3u64, name: "edit",
-                args_json: r#"{"path":"src/a.ts","edits":[{"old_text":"\treturn 'hello';","new_text":"\treturn 'world';"}]}"#,
+                args_json: "{\"input\":${std.json.encode(sl_input2)}}",
             },
         )
         let .Some(edit_ok) = r_edit else { assert false; return }

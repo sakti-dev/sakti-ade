@@ -94,9 +94,8 @@ priv fn draft_mutation(
     let args = validated.call.args_json.clone()
     match call.name {
         "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args),
-        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args),
+        "edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project, args),
         "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args),
-        "sloppy_edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project, args),
         "workspace.edit_text" | "workspace.apply_patch" => host_blood.toolkits.workspace.structured_tool(scope, validated.call),
         _ => provide { SpecifyTools } { host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call) },
     }

@@ -76,7 +76,7 @@ function rpc(method, params) {
 
 export default function install(pi) {
     let ready = false;
-    const inspection = !codeOnly && review === undefined && !submissionOnly ? ["read", "grep", "find", "ls"] : [];
+    const inspection = !codeOnly && review === undefined && !submissionOnly ? ["read", "ls"] : [];
     const allowed = new Set();
     const denied = {block:true, reason:"Only this turn's Sakti tools are available"};
     const codeModeDenied = {block:true, reason:"This tool is unavailable. Call sakti_codemode to use the tools available for this turn."};

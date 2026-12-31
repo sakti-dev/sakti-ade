@@ -155,26 +155,20 @@ test "project selector: canonical write accepts bound id and name and refuses be
     }
 }
 
-test "project selector: canonical edit accepts project and refuses before writing" {
+test "project selector: edit (sloppy engine) accepts project and refuses before writing" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.with_prefix("sakti-ps-edit")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
         std.sys.write_text(std.path.join(root, "a.txt"), "one\ntwo\n")?
-        let legacy = canonical_edit_args("{\"path\":\"a.txt\",\"oldText\":\"one\",\"newText\":\"1\"}")
-        assert legacy is .Some(_)
-        match legacy {
-            .Some(args) => assert std.json.encode(args) == "{\"path\":\"a.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"1\"}]}",
-            .None => assert false,
-        }
-        let by_name = "{\"path\":\"a.txt\",\"project\":\"Bound Project\",\"oldText\":\"one\",\"newText\":\"1\"}"
-        let foreign = "{\"path\":\"a.txt\",\"project\":\"Other\",\"oldText\":\"1\",\"newText\":\"changed\"}"
+        let by_name = "{\"project\":\"Bound Project\",\"input\":\"@@:open a.txt\\n@@:find\\none\\n@@:rep\\n1\\n\"}"
+        let foreign = "{\"project\":\"Other\",\"input\":\"@@:open a.txt\\n@@:find\\n1\\n@@:rep\\nchanged\\n\"}"
         provide { Access.PsFixed(root.clone()), Files.Host, ProjectNames.PsFixed } {
-            let reply = workspace_canonical_edit_with_project_names(
+            let reply = workspace_sloppy_edit_with_project_names(
                 ps_scope(), PS_PROJECT, by_name,
             )
             assert reply.ok
-            let refused = workspace_canonical_edit_with_project_names(
+            let refused = workspace_sloppy_edit_with_project_names(
                 ps_scope(), PS_PROJECT, foreign,
             )
             assert !refused.ok

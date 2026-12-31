@@ -391,7 +391,7 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
     assert body.contains("30000")
     assert !body.contains("workspace.write_text")
     assert !body.contains("manage_script")
-    assert !body.contains("bash")
+    assert body.contains("bash")
     // The provider cannot widen the grant with its own script arguments.
     assert body.contains("return 1")
 }
@@ -466,13 +466,11 @@ test "verify codedb: multi reviewer advertises scan-only grant without CodeDB" {
     assert body.contains(VC_BUILD)
     assert body.contains("read")
     assert body.contains("ls")
-    assert body.contains("find")
-    assert body.contains("grep")
+    assert body.contains("bash")
     assert !body.contains("codedb.context")
     assert !body.contains("codedb.symbol")
     assert !body.contains("workspace.write_text")
     assert !body.contains("manage_script")
-    assert !body.contains("bash")
 }
 
 test "verify codedb: scan serves the pinned candidate without CodeDB and refuses foreign Projects" {
@@ -527,20 +525,20 @@ test "verify codedb: scan serves the pinned candidate without CodeDB and refuses
             })
             assert ls.ok
             assert ls.result_json.contains("sample.rs")
-            let find = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            let ro_bash = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
                 call_id: 3u64,
-                name: "find",
-                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"pattern\":\"sample.rs\"}",
+                name: "bash",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"command\":\"grep -rn verify_pinned_marker .\"}",
             })
-            assert find.ok
-            assert find.result_json.contains("sample.rs")
-            let grep = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+            assert ro_bash.ok
+            assert ro_bash.result_json.contains("verify_pinned_marker")
+            let ro_write = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
                 call_id: 4u64,
-                name: "grep",
-                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"pattern\":\"verify_pinned_marker\"}",
+                name: "bash",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"command\":\"touch should_fail\"}",
             })
-            assert grep.ok
-            assert grep.result_json.contains("verify_pinned_marker")
+            assert ro_write.ok
+            assert !ro_write.result_json.contains("\"exit_code\":0")
             let foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
                 call_id: 5u64,
                 name: "read",

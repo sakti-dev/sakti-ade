@@ -123,11 +123,29 @@ priv layer CompletedLeaderFiles: host_blood.toolkits.workspace.Files needs {
         if query.is_empty() || query.contains("\0") { fail .Forbidden }
         if query.len() > host_blood.toolkits.workspace.MAX_QUERY_BYTES { fail .LimitExceeded }
         let tree = completed_leader_tree(scope, project_id)?
-        let found = host_blood.toolkits.workspace.pinned_scan_grep(tree, "", query, .None, true, false, .None, .None)?
-        if found.truncated { fail .LimitExceeded }
+        let .Some(pin) = tree.commit.clone() else { fail .Forbidden }
+        if !host_blood.util.is_full_oid(pin.clone()) { fail .InvalidPath }
+        let cmd = std.sys.command("git")
+        std.sys.in_dir(mut cmd, tree.root)
+        std.sys.arg(mut cmd, "grep")
+        std.sys.arg(mut cmd, "-lF")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, query)
+        std.sys.arg(mut cmd, pin.clone())
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
         let paths: Vec<str> = []
-        for hit in found.matches {
-            if !paths.contains(hit.path.clone()) { paths.push(hit.path.clone()) }
+        let prefix = "${pin}:"
+        if out_opt is .Some(out) {
+            for line in out.stdout.lines() {
+                let trimmed = line.trim()
+                if trimmed.is_empty() { continue }
+                let rel = if trimmed.starts_with(prefix.clone()) {
+                    trimmed[prefix.len()..trimmed.len()].clone()
+                } else {
+                    trimmed
+                }
+                if !paths.contains(rel.clone()) { paths.push(rel) }
+            }
         }
         paths
     }
@@ -237,7 +255,7 @@ priv layer SpecifySkillTools(db: str, projects: Vec<str>, owner: DraftToolOwner)
             "provider.list" => host_blood.agents.provider_list_tool(db, call.args_json),
             "specify.submit" => draft_submit_orchestration(db, scope, call.args_json),
             "worker.list" | "worker.status" | "worker.read" => leader_observation_reply(db, scope, call),
-            "read" | "ls" | "find" | "grep" => {
+            "read" | "ls" => {
                 let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call) catch {
                     error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
@@ -250,7 +268,7 @@ priv layer SpecifySkillTools(db: str, projects: Vec<str>, owner: DraftToolOwner)
                 ok(body)
             },
             "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch"
-            | "write" | "edit" | "apply_patch" | "sloppy_edit" => {
+            | "write" | "edit" | "apply_patch" => {
                 draft_mutation(db, projects, owner, scope, call)
             },
             "workspace.read_text" => {
@@ -442,7 +460,7 @@ pub layer LeaderWriteTools(
                 host_blood.toolkits.codemode.tool(scope, call)
             }
         }
-        let scan_tools: Vec<str> = ["read", "ls", "find", "grep"]
+        let scan_tools: Vec<str> = ["read", "ls", "bash"]
         if scan_tools.contains(call.name.clone()) {
             let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call) catch {
                 error => return refused(host_blood.toolkits.workspace.Error.code(error)),
@@ -509,9 +527,8 @@ pub layer LeaderWriteTools(
                 let args = validated.call.args_json.clone()
                 return match validated.call.name {
                     "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project, args),
-                    "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project, args),
-                    "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args),
-                    _ => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project, args),
+                    "edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project, args),
+                    _ => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project, args),
                 }
             }
             if validated.call.name == "workspace.write_text" {
@@ -564,7 +581,7 @@ priv layer CompletedLeaderTools(
     turn_id: str,
     projects: Vec<str>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env,
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc,
     host_blood.toolkits.workspace.MissionWorkspace, host_blood.toolkits.workspace.ProjectNames,
     host_blood.toolkits.workspace.Files,
     host_blood.skills.Registry,
@@ -589,7 +606,7 @@ priv layer CompletedLeaderTools(
             return refused("stale_leader_turn")
         }
         match call.name {
-            "read" | "ls" | "find" | "grep" => {
+            "read" | "ls" => {
                 let request = host_blood.toolkits.workspace.PinnedScanRequest.parse(call) catch {
                     error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
@@ -645,8 +662,18 @@ priv layer CompletedLeaderTools(
                 host_blood.toolkits.codemode.tool(scope, call)
             },
             "worker.list" | "worker.status" | "worker.read" => leader_observation_reply(db_path, scope, call),
-            "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "sloppy_edit" | "apply_patch" => refused("write_denied"),
-            "orchestration.status" | "worker.message" | "work_slice.manage" | "subagent.run" | "bash" => refused("leader_authority_denied"),
+            "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" => refused("write_denied"),
+            "bash" => {
+                let selector = host_blood.toolkits.workspace.readonly_bash_project(call.args_json.clone())
+                let project = leader_scan_project(projects, selector) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                let tree = completed_leader_tree(scope, project.clone()) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                host_blood.toolkits.workspace.run_pinned_ro_bash_tool(scope, project, tree, call.args_json)
+            },
+            "orchestration.status" | "worker.message" | "work_slice.manage" | "subagent.run" => refused("leader_authority_denied"),
             _ => refused("unknown_tool"),
         }
     }
@@ -1039,8 +1066,8 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
                 let _ = projects.push(grant.project_id.clone())
             }
             let required = host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
-            let tools: Vec<str> = ["read", "ls", "find", "grep", "workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill", "skill.read", "skill.list",
-                 "workspace.edit_text", "workspace.apply_patch", "write", "edit", "apply_patch", "sloppy_edit", "bash", "subagent.run", "provider.list", "worker.list", "worker.status", "worker.read"]
+            let tools: Vec<str> = ["read", "ls", "workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill", "skill.read", "skill.list",
+                 "workspace.edit_text", "workspace.apply_patch", "write", "edit", "bash", "subagent.run", "provider.list", "worker.list", "worker.status", "worker.read"]
             if turn.revision > 0u64 { tools.push("specify.submit") }
             if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
                 tools.push("web_fetch")
@@ -1107,7 +1134,7 @@ priv fn run_leader_job(
         .None => [],
     }
     if active {
-        for name in ["subagent.run", "read", "ls", "find", "grep", "write", "edit", "apply_patch", "sloppy_edit", "bash",
+        for name in ["subagent.run", "read", "ls", "write", "edit", "bash",
                      "workspace.read_text", "workspace.search_text",
                      "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
                      "skill.read", "skill.list", "read_skill", "provider.list", "script.manage"] {

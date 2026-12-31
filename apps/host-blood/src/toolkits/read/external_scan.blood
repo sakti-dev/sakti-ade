@@ -143,19 +143,6 @@ priv fn external_scan_invoke(scope: ExternalScanScope, call: host_blood.toolkits
             let target = external_scan_target(scope, args.path, args.project)?
             .Some(std.json.encode(scan_ls_at(target, args.limit, .Some(scope.clone()))?))
         },
-        "find" => {
-            let args = std.json.decode<ScanFindRequest>(call.args_json) ?? return .None
-            if !std.path.is_abs(args.path) { return .None }
-            let target = external_scan_target(scope, args.path, args.project)?
-            .Some(std.json.encode(scan_find_at(target, args.pattern, args.limit, .Some(scope.clone()))?))
-        },
-        "grep" => {
-            let args = std.json.decode<ScanGrepRequest>(call.args_json) ?? return .None
-            if !std.path.is_abs(args.path) { return .None }
-            let target = external_scan_target(scope, args.path, args.project)?
-            .Some(std.json.encode(scan_grep_at(target, args.path, args.pattern, args.glob, args.literal,
-                args.ignore_case, args.context, args.limit, .Some(scope.clone()))?))
-        },
         _ => .None,
     }
 }

@@ -141,17 +141,7 @@ priv fn rs_ls(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolk
         ?? host_blood.toolkits.workspace.ScanLs { entries: [], truncated: true }
 }
 
-priv fn rs_find(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolkits.workspace.ScanFind {
-    std.json.decode<host_blood.toolkits.workspace.ScanFind>(reply.result_json)
-        ?? host_blood.toolkits.workspace.ScanFind { files: [], truncated: true }
-}
-
-priv fn rs_grep(reply: host_blood.toolkits.codemode.ToolReply) -> host_blood.toolkits.workspace.ScanGrep {
-    std.json.decode<host_blood.toolkits.workspace.ScanGrep>(reply.result_json)
-        ?? host_blood.toolkits.workspace.ScanGrep { matches: [], total_shown: 0u64, truncated: true }
-}
-
-test "restricted scan: bound Project serves anchored read, ls, find and grep" {
+test "restricted scan: bound Project serves anchored read and ls" {
     provide { std.sys.Host, std.os.Libc } {
         let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-rs-scan")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -184,25 +174,6 @@ test "restricted scan: bound Project serves anchored read, ls, find and grep" {
         assert ls.entries.len() == 1u64
         assert ls.entries[0u64].name == "src"
         assert ls.entries[0u64].kind == "dir"
-
-        let find_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
-            call_id: 4u64, name: "find",
-            args_json: "{\"project\":\"${RS_PROJECT}\",\"path\":\".\",\"pattern\":\"**/*.txt\"}",
-        }, run.clone(), root.clone())
-        assert find_reply.ok
-        let find = rs_find(find_reply)
-        assert find.files == ["src/a.txt"]
-
-        let grep_reply = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
-            call_id: 5u64, name: "grep",
-            args_json: "{\"path\":\".\",\"pattern\":\"needle\"}",
-        }, run.clone(), root.clone())
-        assert grep_reply.ok
-        let grep = rs_grep(grep_reply)
-        assert grep.total_shown == 1u64
-        assert grep.matches[0u64].path == "src/a.txt"
-        assert grep.matches[0u64].line == 3u64
-        assert grep.matches[0u64].text == "needle"
     }
 }
 
@@ -237,14 +208,6 @@ test "restricted scan: exact name and omitted arguments stay inside the granted 
                 call_id: 31u64, name: "ls",
                 args_json: "{\"project\":\"Bound Project\"}",
             },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 32u64, name: "find",
-                args_json: "{\"project\":\"Bound Project\",\"pattern\":\"**/*.txt\"}",
-            },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 33u64, name: "grep",
-                args_json: "{\"project\":\"Bound Project\",\"pattern\":\"needle\"}",
-            },
         ]
         for call in by_name {
             let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
@@ -260,14 +223,6 @@ test "restricted scan: exact name and omitted arguments stay inside the granted 
                 call_id: 35u64, name: "ls",
                 args_json: "{\"project\":\"${RS_PROJECT}\"}",
             },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 36u64, name: "find",
-                args_json: "{\"project\":\"${RS_PROJECT}\",\"pattern\":\"**/*.txt\"}",
-            },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 37u64, name: "grep",
-                args_json: "{\"project\":\"${RS_PROJECT}\",\"pattern\":\"needle\"}",
-            },
         ]
         for call in by_id {
             let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
@@ -281,19 +236,6 @@ test "restricted scan: exact name and omitted arguments stay inside the granted 
         let ls = rs_ls(ls_default)
         assert ls.entries.len() == 1u64
         assert ls.entries[0u64].name == "src"
-
-        let find_default = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
-            call_id: 39u64, name: "find",
-            args_json: "{\"pattern\":\"**/*.txt\"}",
-        }, run.clone(), root.clone())
-        assert find_default.ok
-        assert rs_find(find_default).files == ["src/a.txt"]
-
-        let grep_default = rs_invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
-            call_id: 40u64, name: "grep", args_json: "{\"pattern\":\"needle\"}",
-        }, run.clone(), root.clone())
-        assert grep_default.ok
-        assert rs_grep(grep_default).total_shown == 1u64
     }
 }
 
@@ -317,14 +259,6 @@ test "restricted scan: foreign and malformed requests are refused before Scan" {
                 call_id: 11u64, name: "ls",
                 args_json: "{\"project\":\"${RS_OTHER}\",\"path\":\".\"}",
             },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 12u64, name: "find",
-                args_json: "{\"project\":\"Other Project\",\"pattern\":\"*.txt\"}",
-            },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 13u64, name: "grep",
-                args_json: "{\"project\":\"bound project\",\"pattern\":\"needle\"}",
-            },
         ]
         for call in foreign {
             let reply = rs_invoke(scope.clone(), call, run.clone(), root.clone())
@@ -340,14 +274,6 @@ test "restricted scan: foreign and malformed requests are refused before Scan" {
             host_blood.toolkits.codemode.ToolCall {
                 call_id: 21u64, name: "ls",
                 args_json: "{\"path\":\".\",\"limit\":1,\"extra\":true}",
-            },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 22u64, name: "find",
-                args_json: "{\"path\":\".\"}",
-            },
-            host_blood.toolkits.codemode.ToolCall {
-                call_id: 23u64, name: "grep",
-                args_json: "{\"path\":\".\",\"pattern\":1}",
             },
         ]
         for call in malformed {

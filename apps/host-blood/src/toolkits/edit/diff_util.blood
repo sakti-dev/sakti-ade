@@ -1,0 +1,243 @@
+namespace host_blood.toolkits.workspace
+
+/// First changed line in LF-normalized text, or zero for an exact no-op.
+pub fn canonical_edit_first_line(before: str, after: str) -> u64 {
+    if before == after { return 0u64 }
+    let line = 1u64
+    let end = std.num.min(before.len(), after.len())
+    for index in 0..end {
+        if before.byte(index) != after.byte(index) { break }
+        if before.byte(index) == 10u8 { line += 1u64 }
+    }
+    line
+}
+
+priv struct CeLineOp {
+    pub kind: str,
+    pub old_start: u64,
+    pub old_len: u64,
+    pub new_start: u64,
+    pub new_len: u64,
+}
+
+priv fn ce_tokenize_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..i + 1u64].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].clone())
+    }
+    out
+}
+
+priv fn ce_diff_ops(old: Vec<str>, new: Vec<str>) -> Vec<CeLineOp> {
+    let n: u64 = old.len()
+    let m: u64 = new.len()
+    let raw: Vec<CeLineOp> = []
+    if n == 0u64 && m == 0u64 {
+        return raw
+    }
+    if (n + 1u64) * (m + 1u64) <= 4_000_000u64 {
+        let cols: u64 = m + 1u64
+        let dp: Vec<u64> = Vec.filled((n + 1u64) * cols, 0u64)
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            let j = m
+            while j > 0u64 {
+                j -= 1u64
+                if old[i] == new[j] {
+                    dp[i * cols + j] = dp[(i + 1u64) * cols + j + 1u64] + 1u64
+                } else {
+                    let down = dp[(i + 1u64) * cols + j]
+                    let right = dp[i * cols + j + 1u64]
+                    dp[i * cols + j] = std.num.max(down, right)
+                }
+            }
+        }
+        let oi: u64 = 0u64
+        let ni: u64 = 0u64
+        while oi < n && ni < m {
+            if old[oi] == new[ni] {
+                raw.push(CeLineOp {
+                    kind: "equal".clone(), old_start: oi, old_len: 1u64,
+                    new_start: ni, new_len: 1u64,
+                })
+                oi += 1u64
+                ni += 1u64
+            } else if dp[(oi + 1u64) * cols + ni] >= dp[oi * cols + ni + 1u64] {
+                raw.push(CeLineOp {
+                    kind: "change".clone(), old_start: oi, old_len: 1u64,
+                    new_start: ni, new_len: 0u64,
+                })
+                oi += 1u64
+            } else {
+                raw.push(CeLineOp {
+                    kind: "change".clone(), old_start: oi, old_len: 0u64,
+                    new_start: ni, new_len: 1u64,
+                })
+                ni += 1u64
+            }
+        }
+        while oi < n {
+            raw.push(CeLineOp {
+                kind: "change".clone(), old_start: oi, old_len: 1u64,
+                new_start: ni, new_len: 0u64,
+            })
+            oi += 1u64
+        }
+        while ni < m {
+            raw.push(CeLineOp {
+                kind: "change".clone(), old_start: oi, old_len: 0u64,
+                new_start: ni, new_len: 1u64,
+            })
+            ni += 1u64
+        }
+    } else {
+        let limit = std.num.min(n, m)
+        let prefix = 0u64
+        while prefix < limit && old[prefix] == new[prefix] {
+            prefix += 1u64
+        }
+        let suffix = 0u64
+        while suffix < limit - prefix
+            && old[n - 1u64 - suffix] == new[m - 1u64 - suffix] {
+            suffix += 1u64
+        }
+        if prefix > 0u64 {
+            raw.push(CeLineOp {
+                kind: "equal".clone(), old_start: 0u64, old_len: prefix,
+                new_start: 0u64, new_len: prefix,
+            })
+        }
+        let old_mid = n - prefix - suffix
+        let new_mid = m - prefix - suffix
+        if old_mid > 0u64 || new_mid > 0u64 {
+            raw.push(CeLineOp {
+                kind: "change".clone(), old_start: prefix, old_len: old_mid,
+                new_start: prefix, new_len: new_mid,
+            })
+        }
+        if suffix > 0u64 {
+            raw.push(CeLineOp {
+                kind: "equal".clone(), old_start: n - suffix, old_len: suffix,
+                new_start: m - suffix, new_len: suffix,
+            })
+        }
+    }
+    let merged: Vec<CeLineOp> = []
+    for op in raw.view_of() {
+        if merged.is_empty() {
+            merged.push(op.clone())
+            continue
+        }
+        let last = merged.len() - 1u64
+        if merged[last].kind == op.kind {
+            merged[last].old_len += op.old_len
+            merged[last].new_len += op.new_len
+        } else {
+            merged.push(op.clone())
+        }
+    }
+    merged
+}
+
+priv fn ce_group_ops(ops: Vec<CeLineOp>, radius: u64) -> Vec<Vec<CeLineOp>> {
+    let groups: Vec<Vec<CeLineOp>> = []
+    if ops.is_empty() { return groups }
+    let work: Vec<CeLineOp> = []
+    for op in ops.view_of() {
+        work.push(op.clone())
+    }
+    if work[0u64].kind == "equal" && work[0u64].old_len > radius {
+        let offset = work[0u64].old_len - radius
+        work[0u64].old_start += offset
+        work[0u64].new_start += offset
+        work[0u64].old_len -= offset
+        work[0u64].new_len -= offset
+    }
+    let last_index = work.len() - 1u64
+    if work[last_index].kind == "equal" && work[last_index].old_len > radius {
+        work[last_index].old_len = radius
+        work[last_index].new_len = radius
+    }
+    let pending: Vec<CeLineOp> = []
+    for op in work.view_of() {
+        if op.kind == "equal" && op.old_len > radius * 2u64 {
+            pending.push(CeLineOp {
+                kind: "equal".clone(), old_start: op.old_start, old_len: radius,
+                new_start: op.new_start, new_len: radius,
+            })
+            groups.push(pending.clone())
+            pending.clear()
+            let offset = op.old_len - radius
+            pending.push(CeLineOp {
+                kind: "equal".clone(), old_start: op.old_start + offset, old_len: radius,
+                new_start: op.new_start + offset, new_len: radius,
+            })
+            continue
+        }
+        pending.push(op.clone())
+    }
+    if pending.len() == 1u64 && pending[0u64].kind == "equal" {
+        // No change group.
+    } else if !pending.is_empty() {
+        groups.push(pending)
+    }
+    groups
+}
+
+priv fn ce_append_change(mut out: str, tag: str, token: str) {
+    out.push(tag)
+    out.push(token.clone())
+    if !token.ends_with("\n") {
+        out.push("\n\\ No newline at end of file\n")
+    }
+}
+
+priv fn ce_unified_diff(before: str, after: str) -> str {
+    if before == after { return "" }
+    let old_lines = ce_tokenize_lines(before)
+    let new_lines = ce_tokenize_lines(after)
+    let ops = ce_diff_ops(old_lines.clone(), new_lines.clone())
+    let groups = ce_group_ops(ops, 2u64)
+    if groups.is_empty() { return "" }
+    let out: str = "--- before\n+++ after\n"
+    for group in groups.view_of() {
+        let first = group[0u64]
+        let last = group[group.len() - 1u64]
+        let old_start = first.old_start
+        let old_end = last.old_start + last.old_len
+        let new_start = first.new_start
+        let new_end = last.new_start + last.new_len
+        out.push("@@ -${cp_hunk_range(old_start, old_end)} +${cp_hunk_range(new_start, new_end)} @@\n")
+        for op in group.view_of() {
+            if op.kind == "equal" {
+                let k = 0u64
+                while k < op.old_len {
+                    ce_append_change(mut out, " ".clone(), old_lines[op.old_start + k].clone())
+                    k += 1u64
+                }
+            } else {
+                let k = 0u64
+                while k < op.old_len {
+                    ce_append_change(mut out, "-".clone(), old_lines[op.old_start + k].clone())
+                    k += 1u64
+                }
+                let k2 = 0u64
+                while k2 < op.new_len {
+                    ce_append_change(mut out, "+".clone(), new_lines[op.new_start + k2].clone())
+                    k2 += 1u64
+                }
+            }
+        }
+    }
+    out
+}

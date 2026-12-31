@@ -50,7 +50,7 @@ priv fn role_has_skills(role: host_blood.contracts.ToolkitRole) -> bool {
 
 /// The candidate scan is usable even when the optional CodeDB backend is absent.
 pub fn verify_scan_tool_names() -> Vec<str> {
-    ["read", "ls", "find", "grep"]
+    ["read", "ls", "bash"]
 }
 
 /// Read-only Verify tools for one capability set: candidate scan always, plus

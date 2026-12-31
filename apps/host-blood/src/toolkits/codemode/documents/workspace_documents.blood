@@ -34,45 +34,21 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     out.push(ws_doc(WsDocSpec {
         name: "ls",
         summary: "List directory entries lexicographically.",
-        guideline: "Use find to search recursively.",
+        guideline: "Use bash (rg/fd/find) to search recursively.",
         example: "{}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"entries\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"name\",\"kind\"],\"additionalProperties\":false}},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"entries\",\"truncated\"],\"additionalProperties\":false}",
     }))
     out.push(ws_doc(WsDocSpec {
-        name: "find",
-        summary: "Find relative paths matching a glob.",
-        guideline: "Use a filename glob or a path glob relative to the search root.",
-        example: "{pattern:'**/*.rs'}",
-        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}",
-        output_schema: "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"files\",\"truncated\"],\"additionalProperties\":false}",
-    }))
-    out.push(ws_doc(WsDocSpec {
-        name: "grep",
-        summary: "Search text with regex or literal matching.",
-        guideline: "Request context for nearby lines; binary data is skipped.",
-        example: "{pattern:'TODO',literal:true}",
-        input_schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"literal\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}",
-        output_schema: "{\"type\":\"object\",\"properties\":{\"matches\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"before\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"after\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\",\"line\",\"text\"],\"additionalProperties\":false}},\"total_shown\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"matches\",\"total_shown\",\"truncated\"],\"additionalProperties\":false}",
-    }))
-    out.push(ws_doc(WsDocSpec {
         name: "write",
         summary: "Create or replace a worktree file.",
-        guideline: "Use sloppy_edit, apply_patch, or edit to preserve unrelated content.",
+        guideline: "Use edit to preserve unrelated content.",
         example: "{path:'notes.txt',content:'done'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}",
         output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"bytes_written\":{\"type\":\"integer\"},\"created\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"bytes_written\",\"created\"],\"additionalProperties\":false}",
     }))
     out.push(ws_doc(WsDocSpec {
         name: "edit",
-        summary: "Apply disjoint exact replacements atomically.",
-        guideline: "Each old_text must occur exactly once in the original. Keep indentation exact.",
-        example: "{path:'README.md',edits:[{old_text:'Draft',new_text:'Ready'}]}",
-        input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"old_text\",\"new_text\"],\"additionalProperties\":false}}},\"required\":[\"path\",\"edits\"],\"additionalProperties\":false}",
-        output_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"diff\":{\"type\":\"string\"},\"first_changed_line\":{\"type\":\"integer\"},\"edits_applied\":{\"type\":\"integer\"}},\"required\":[\"path\",\"diff\",\"first_changed_line\",\"edits_applied\"],\"additionalProperties\":false}",
-    }))
-    out.push(ws_doc(WsDocSpec {
-        name: "sloppy_edit",
         summary: "Multi-file edits without hashes. Each header alone on its own line: @@:open <path>, then @@:find, then @@:rep | @@:repn | @@:before | @@:after.",
         guideline: "Always start each file with @@:open path (never @@:path; no blank line before @@:find; repeat @@:open for multiple files). Put @@:find, @@:rep, @@:repn, @@:before, and @@:after ALONE on their own line (never put code on the same line as @@:find/@@:rep). Every operation starts with @@:find followed by literal old lines, then ONE action header: @@:rep (replace one match; empty deletes), @@:repn (replace all; whole words for bare identifiers — replaces @@:rep, NOT @@:find), @@:before, or @@:after. Use a literal … line to elide/reuse omitted blocks. Prefix literal header rows with \\ (add one more if already prefixed). In sakti_codemode: if the text has NO backticks, prefer String.raw`...` with REAL newlines (NOT \\n!) so backslashes (\\s, \\n, C:\\\\..., \\@@:open) stay verbatim without doubling; inside JS backticks, avoid bare $${...} interpolation (escape as \\$${ or use a single-quoted string for lines containing $${...}). If the text contains backticks (` or ```), do NOT use String.raw (and never write \\` inside String.raw — it keeps the backslash!); instead build lines with ['line1', 'line2'].join('\\n') using single-quoted strings (so \" stays plain and each literal \\ is written as \\\\).",
         example: "{input:'@@:open README.md\\n@@:find\\nDraft\\n@@:rep\\nReady\\n@@:find\\noldName\\n@@:repn\\nnewName\\n@@:find\\nfunction oldBlock() {\\n…\\n}\\n@@:rep\\n@@:find\\nexport function init() {\\n@@:after\\n// hook'}",

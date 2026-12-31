@@ -320,7 +320,7 @@ priv layer MultiLayeredWorkerTools(
             }
         }
         match call.name {
-            "workspace.read_text" | "workspace.search_text" | "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => {
+            "read" | "ls" | "edit" | "write" | "workspace.read_text" | "workspace.search_text" | "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => {
                 host_blood.missions.workers.layered_worker_tool_with_scripts(store_root, scripts_db, claim, scope, call)
             },
             _ => provide { WorkerToolkitDispatcher } {
@@ -411,8 +411,6 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                     if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
                     tools.push("workspace.edit_text")
                     tools.push("workspace.apply_patch")
-                    tools.push("sloppy_edit")
-                    tools.push("apply_patch")
                     tools.push("edit")
                     tools.push("write")
                     tools.push("script.manage")
@@ -479,8 +477,6 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                     if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
                     tools.push("workspace.edit_text")
                     tools.push("workspace.apply_patch")
-                    tools.push("sloppy_edit")
-                    tools.push("apply_patch")
                     tools.push("edit")
                     tools.push("write")
                     tools.push("script.manage")

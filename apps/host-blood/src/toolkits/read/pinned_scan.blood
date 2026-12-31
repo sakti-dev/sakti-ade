@@ -124,183 +124,6 @@ pub fn pinned_scan_ls(
     ScanLs { entries: entries, truncated: truncated }
 }
 
-/// Bounded `find` over one committed directory.
-pub fn pinned_scan_find(
-    tree: ViewRoot,
-    path: str,
-    pattern: str,
-    limit: Option<u64>,
-) -> ScanFind needs {
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
-} fails { Error } {
-    let pin = ps_pinned_commit(tree)?
-    let rel = ps_request_path(path)?
-    let (git, stamp) = ps_begin(tree, pin.clone())?
-    if !rel.is_empty() {
-        let .Some(entry) = ps_lookup_entry(git, tree.root.clone(), pin.clone(), rel.clone()) else {
-            fail .NotFound
-        }
-        if entry.kind != "dir" { fail .Forbidden }
-    }
-    let compiled = scan_glob_patterns(pattern.clone())?
-    let rows = ps_list_tree(git, tree.root.clone(), pin, rel, true)?
-    ps_verify_after(tree, git, stamp)?
-    let cap: u64 = match limit {
-        .Some(value) => value,
-        .None => SCAN_FIND_DEFAULT_LIMIT,
-    }
-    let files: Vec<str> = []
-    let truncated = false
-    for row in rows.view_of() {
-        if row.kind != "file" { continue }
-        if !scan_glob_matches(compiled.view_of(), pattern.clone(), row.name.clone()) { continue }
-        if files.len() >= cap {
-            truncated = true
-            break
-        }
-        files.push(row.name.clone())
-    }
-    ScanFind { files: files, truncated: truncated }
-}
-
-/// Bounded `grep` over one committed file or directory.
-pub fn pinned_scan_grep(
-    tree: ViewRoot,
-    path: str,
-    pattern: str,
-    glob: Option<str>,
-    literal: bool,
-    ignore_case: bool,
-    context: Option<u64>,
-    limit: Option<u64>,
-) -> ScanGrep needs {
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
-} fails { Error } {
-    let pin = ps_pinned_commit(tree)?
-    let rel = ps_request_path(path)?
-    let (git, stamp) = ps_begin(tree, pin.clone())?
-    let single = false
-    let target_entry: Option<PsEntry> = .None
-    if !rel.is_empty() {
-        let .Some(entry) = ps_lookup_entry(git, tree.root.clone(), pin.clone(), rel.clone()) else {
-            fail .NotFound
-        }
-        if entry.kind == "file" {
-            single = true
-            target_entry = .Some(entry)
-        } else if entry.kind != "dir" {
-            fail .Forbidden
-        }
-    }
-    let matcher = scan_grep_matcher(pattern.clone(), literal, ignore_case)?
-    let glob_patterns: Vec<str> = match glob {
-        .Some(value) => scan_glob_patterns(value.clone())?,
-        .None => [],
-    }
-    let has_glob = glob is .Some(_)
-    let glob_source: str = match glob {
-        .Some(value) => value.clone(),
-        .None => "",
-    }
-    let rows: Vec<PsEntry> = if single {
-        let .Some(entry) = target_entry else { fail .Unavailable }
-        [PsEntry {
-            name: scan_basename(rel.clone()),
-            kind: "file",
-            size: entry.size,
-            oid: entry.oid,
-        }]
-    } else {
-        ps_list_tree(git, tree.root.clone(), pin, rel, true)?
-    }
-    let cap: u64 = match limit {
-        .Some(value) => value,
-        .None => SCAN_GREP_DEFAULT_LIMIT,
-    }
-    let raw_context: u64 = context ?? 0u64
-    let ctx = grep_context_limit(raw_context)
-    let hits: Vec<ScanHit> = []
-    let truncated = false
-    let used = 0u64
-    let inspected = 0u64
-    let stop = false
-    for row in rows.view_of() {
-        if stop { break }
-        if has_glob && !scan_glob_matches(glob_patterns.view_of(), glob_source.clone(), row.name.clone()) {
-            continue
-        }
-        if row.size is .Some(size) {
-            if size > SCAN_MAX_BLOB_BYTES {
-                if single { fail .LimitExceeded }
-                truncated = true
-                continue
-            }
-        }
-        let data = ps_read_blob_oid(git, tree.root.clone(), row.oid.clone(), row.size)?
-        inspected += data.len()
-        if inspected > SCAN_GREP_INSPECTED_BYTES {
-            truncated = true
-            break
-        }
-        let .Some(text) = scan_text_of_data(data.view_of()) else { continue }
-        let lines = scan_split_lines(text)
-        let index = 0u64
-        while index < lines.len() {
-            if stop { break }
-            let line = lines[index]
-            if regex.is_match(matcher, line.clone()) {
-                if hits.len() >= cap || used >= SCAN_MATCH_BYTES {
-                    truncated = true
-                    stop = true
-                    break
-                }
-                let snippet = scan_snippet(line.clone())
-                let before: Option<Vec<str>> = if ctx == 0u64 {
-                    .None
-                } else {
-                    let values: Vec<str> = []
-                    let first = if index > ctx { index - ctx } else { 0u64 }
-                    let j = first
-                    while j < index {
-                        values.push(scan_snippet(lines[j].clone()))
-                        j += 1u64
-                    }
-                    .Some(values)
-                }
-                let after: Option<Vec<str>> = if ctx == 0u64 {
-                    .None
-                } else {
-                    let values: Vec<str> = []
-                    let end = if index + 1u64 + ctx > lines.len() {
-                        lines.len()
-                    } else {
-                        index + 1u64 + ctx
-                    }
-                    let j = index + 1u64
-                    while j < end {
-                        values.push(scan_snippet(lines[j].clone()))
-                        j += 1u64
-                    }
-                    .Some(values)
-                }
-                let hit = ScanHit {
-                    path: row.name.clone(),
-                    line: index + 1u64,
-                    text: snippet,
-                    before: before,
-                    after: after,
-                }
-                used += scan_grep_hit_bytes(hit)
-                hits.push(hit)
-            }
-            index += 1u64
-        }
-    }
-    ps_verify_after(tree, git, stamp)?
-    let total_shown = hits.len()
-    ScanGrep { matches: hits, total_shown: total_shown, truncated: truncated }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Isolated committed-tree Git adapter
 // ---------------------------------------------------------------------------------------------
@@ -721,8 +544,6 @@ priv fn ps_read_blob_oid(
 pub enum PinnedScanRequest {
     Read(ScanReadRequest),
     List(ScanListRequest),
-    Find(ScanFindRequest),
-    Grep(ScanGrepRequest),
 }
 
 pub fn PinnedScanRequest.parse(call: host_blood.toolkits.codemode.ToolCall) -> PinnedScanRequest fails { Error } {
@@ -733,8 +554,6 @@ pub fn PinnedScanRequest.parse(call: host_blood.toolkits.codemode.ToolCall) -> P
             .Read(args)
         },
         "ls" => .List(std.json.decode<ScanListRequest>(call.args_json) ?? fail .InvalidPath),
-        "find" => .Find(std.json.decode<ScanFindRequest>(call.args_json) ?? fail .InvalidPath),
-        "grep" => .Grep(std.json.decode<ScanGrepRequest>(call.args_json) ?? fail .InvalidPath),
         _ => fail .Forbidden,
     }
 }
@@ -743,8 +562,6 @@ pub fn PinnedScanRequest.project(request: PinnedScanRequest) -> Option<str> {
     match request {
         .Read(args) => args.project.clone(),
         .List(args) => args.project.clone(),
-        .Find(args) => args.project.clone(),
-        .Grep(args) => args.project.clone(),
     }
 }
 
@@ -754,9 +571,5 @@ pub fn PinnedScanRequest.execute(request: PinnedScanRequest, tree: ViewRoot) -> 
     match request {
         .Read(args) => std.json.encode(pinned_scan_read(tree, args.path, args.offset, args.limit)?),
         .List(args) => std.json.encode(pinned_scan_ls(tree, args.path, args.limit)?),
-        .Find(args) => std.json.encode(pinned_scan_find(tree, args.path, args.pattern, args.limit)?),
-        .Grep(args) => std.json.encode(pinned_scan_grep(
-            tree, args.path, args.pattern, args.glob, args.literal, args.ignore_case, args.context, args.limit,
-        )?),
     }
 }

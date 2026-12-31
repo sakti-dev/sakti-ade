@@ -2,7 +2,7 @@ namespace host_blood.missions.verify
 
 /// Whether a Code Mode tool result belongs to the Verify core-evidence lane.
 pub fn verify_core_evidence_tool(name: str) -> bool {
-    name == "read" || name == "ls" || name == "find" || name == "grep" || name.starts_with("codedb.")
+    name == "read" || name == "ls" || name == "bash" || name.starts_with("codedb.")
 }
 
 /// Why `filter_core_evidence` refused a core-tool reply. Each variant is one

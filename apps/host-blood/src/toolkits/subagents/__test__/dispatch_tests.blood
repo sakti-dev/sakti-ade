@@ -421,10 +421,8 @@ test "dispatch: Explore with selected Project pins and empty external paths" {
         assert prepared.grant.mounts.len() == 1u64
         assert prepared.grant.mounts[0u64].project_id == "alpha"
         assert prepared.grant.mounts[0u64].pinned_commit == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        assert prepared.grant.tools == ["read", "ls", "find", "grep", "web_fetch"]
+        assert prepared.grant.tools == ["read", "ls", "bash", "web_fetch"]
         assert !prepared.grant.tools.contains("write")
-        assert !prepared.grant.tools.contains("bash")
-        assert !prepared.grant.shell_allowed
         assert prepared.grant.allowed_external_roots.is_empty()
         assert prepared.assignment.mounts_json.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         assert !prepared.assignment.mounts_json.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -543,8 +541,7 @@ test "dispatch: Explore fake ACP turn answers Code Mode with pinned read-only gr
         assert state.grants.len() == 1u64
         assert state.grants[0u64].mission_id == "child-1"
         assert state.grants[0u64].attempt_id == "attempt-1"
-        assert state.grants[0u64].tools == ["read", "ls", "find", "grep", "web_fetch"]
-        assert !state.grants[0u64].shell_allowed
+        assert state.grants[0u64].tools == ["read", "ls", "bash", "web_fetch"]
     }
 }
 

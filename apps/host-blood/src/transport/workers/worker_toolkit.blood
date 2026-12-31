@@ -13,7 +13,7 @@ priv fn worker_mutation_project_error(
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> Option<str> needs { host_blood.toolkits.workspace.ProjectNames } {
     match call.name {
-        "edit" | "write" | "sloppy_edit" | "apply_patch" => (),
+        "edit" | "write" | "apply_patch" => (),
         _ => return .None,
     }
     if run.mission_id != scope.mission_id || run.attempt_id != scope.attempt_id { return .Some("stale_attempt") }
@@ -219,16 +219,15 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
             "manage_script" => host_blood.toolkits.scripts.manage_script(scope, call.args_json),
             "script.manage" => host_blood.toolkits.scripts.manage_script_canonical(scope, call.args_json),
             "read_skill" | "skill.read" | "skill.list" => host_blood.skills.read_skill_tool(scope, call.args_json),
-            "sloppy_edit" | "edit" | "write" | "apply_patch" => {
+            "edit" | "write" | "apply_patch" => {
                 let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
                     _ => return worker_scan_error("forbidden"),
                 }
                 let .Some(project_id) = binding.project_ids.get_cloned(0) else { return worker_scan_error("forbidden") }
                 match call.name {
-                    "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, project_id, call.args_json),
+                    "edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project_id, call.args_json),
                     "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, project_id, call.args_json),
-                    "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project_id, call.args_json),
-                    _ => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, project_id, call.args_json),
+                    _ => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, project_id, call.args_json),
                 }
             },
             "workspace.edit_text" | "workspace.apply_patch" => {

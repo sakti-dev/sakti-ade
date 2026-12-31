@@ -6,7 +6,7 @@ priv struct RegisteredRootRow {
 }
 
 priv fn worker_scan_tool_names() -> Vec<str> {
-    ["read", "ls", "find", "grep"]
+    ["read", "ls"]
 }
 
 priv fn worker_scan_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
@@ -117,19 +117,6 @@ pub fn worker_bound_scan(
             let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
             let bound = worker_scan_project(project, args.project)?
             std.json.encode(host_blood.toolkits.workspace.Scan.ls(scope, bound, args.path, args.limit)?)
-        },
-        "find" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
-            let bound = worker_scan_project(project, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.Scan.find(scope, bound, args.path, args.pattern, args.limit)?)
-        },
-        "grep" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
-            let bound = worker_scan_project(project, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.Scan.grep(
-                scope, bound, args.path, args.pattern,
-                args.glob, args.literal, args.ignore_case, args.context, args.limit,
-            )?)
         },
         _ => fail .InvalidPath,
     }

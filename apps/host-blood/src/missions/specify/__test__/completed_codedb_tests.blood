@@ -304,12 +304,18 @@ test "completed Leader CodeDB dispatches the saved Project snapshot and refuses 
             assert read.ok
             assert read.result_json.contains("completed_saved_marker")
             assert !read.result_json.contains("completed_live_marker")
-            let grep = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
-                call_id: 11u64, name: "grep",
-                args_json: "{\"pattern\":\"completed_saved_marker\"}",
+            let ro_bash = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 11u64, name: "bash",
+                args_json: "{\"command\":\"grep -rn completed_saved_marker .\"}",
             })
-            assert grep.ok
-            assert grep.result_json.contains("sample.rs")
+            assert ro_bash.ok
+            assert ro_bash.result_json.contains("sample.rs")
+            let ro_no_live = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 11u64, name: "bash",
+                args_json: "{\"command\":\"grep -rn completed_live_marker . || true\"}",
+            })
+            assert ro_no_live.ok
+            assert ro_no_live.result_json.contains("\"output\":\"\"")
             let foreign_read = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
                 call_id: 12u64, name: "read",
                 args_json: "{\"project\":\"${CLC_FOREIGN}\",\"path\":\"sample.rs\"}",

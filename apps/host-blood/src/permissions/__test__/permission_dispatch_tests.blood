@@ -786,24 +786,16 @@ test "scan reads are allowed without consent and malformed or foreign requests s
                     call_id: 12u64, name: "ls",
                     args_json: "{\"path\":\".\"}",
                 },
-                host_blood.toolkits.codemode.ToolCall {
-                    call_id: 13u64, name: "find",
-                    args_json: "{\"project\":\"project\",\"path\":\".\",\"pattern\":\"*.txt\"}",
-                },
-                host_blood.toolkits.codemode.ToolCall {
-                    call_id: 14u64, name: "grep",
-                    args_json: "{\"path\":\".\",\"pattern\":\"needle\",\"glob\":\"*.txt\",\"literal\":false,\"ignore_case\":true,\"context\":2,\"limit\":10}",
-                },
             ]
             for call in allowed {
                 let reply = invoke_guarded(run, HostPermission.New { permission_id: "perm-unused" }, scope, call)
                 assert reply.ok
             }
-            assert reads(sink) == 5u64
+            assert reads(sink) == 3u64
             assert writes(sink) == 0u64
             assert opened(gate) == 0u64
             assert consumed(gate) == 0u64
-            assert checks(access) >= 5u64
+            assert checks(access) >= 3u64
 
             let refused = [
                 host_blood.toolkits.codemode.ToolCall {
@@ -815,24 +807,8 @@ test "scan reads are allowed without consent and malformed or foreign requests s
                     args_json: "{\"project\":\"other\",\"path\":\".\"}",
                 },
                 host_blood.toolkits.codemode.ToolCall {
-                    call_id: 22u64, name: "find",
-                    args_json: "{\"project\":\"other\",\"path\":\".\",\"pattern\":\"*.txt\"}",
-                },
-                host_blood.toolkits.codemode.ToolCall {
-                    call_id: 23u64, name: "grep",
-                    args_json: "{\"project\":\"other\",\"path\":\".\",\"pattern\":\"needle\"}",
-                },
-                host_blood.toolkits.codemode.ToolCall {
                     call_id: 24u64, name: "ls",
                     args_json: "{\"path\":\".\",\"limit\":1,\"permission_id\":\"forged\"}",
-                },
-                host_blood.toolkits.codemode.ToolCall {
-                    call_id: 25u64, name: "find",
-                    args_json: "{\"path\":\".\"}",
-                },
-                host_blood.toolkits.codemode.ToolCall {
-                    call_id: 26u64, name: "grep",
-                    args_json: "{\"path\":\"../a.txt\",\"pattern\":\"needle\"}",
                 },
                 host_blood.toolkits.codemode.ToolCall {
                     call_id: 27u64, name: "ls",

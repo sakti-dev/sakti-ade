@@ -88,20 +88,29 @@ pub layer VerifyPinnedToolkitDispatcher(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
-            "read" | "ls" | "find" | "grep" => {
+            "read" | "ls" => {
                 let result = verify_scan(expected_scope, scope, pins.view_of(), call) catch {
                     error => return host_blood.toolkits.codemode.ToolReply {
                         ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
                     },
                 }
                 host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+            },
+            "bash" => {
+                let selector = host_blood.toolkits.workspace.readonly_bash_project(call.args_json.clone())
+                let tree = verify_scan_view(expected_scope, scope, pins.view_of(), selector) catch {
+                    error => return host_blood.toolkits.codemode.ToolReply {
+                        ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+                    },
+                }
+                host_blood.toolkits.workspace.run_pinned_ro_bash_tool(scope, tree.root.clone(), tree, call.args_json)
             },
             _ => provide { VerifyToolkitDispatcher } {
                 host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
@@ -130,18 +139,6 @@ priv fn verify_scan(
             let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
             let tree = verify_scan_view(expected, scope, pins, args.project)?
             std.json.encode(host_blood.toolkits.workspace.pinned_scan_ls(tree, args.path, args.limit)?)
-        },
-        "find" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
-            let tree = verify_scan_view(expected, scope, pins, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.pinned_scan_find(tree, args.path, args.pattern, args.limit)?)
-        },
-        "grep" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
-            let tree = verify_scan_view(expected, scope, pins, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.pinned_scan_grep(
-                tree, args.path, args.pattern, args.glob, args.literal, args.ignore_case, args.context, args.limit,
-            )?)
         },
         _ => fail .InvalidPath,
     }

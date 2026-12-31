@@ -10,7 +10,7 @@ priv const LEADER_TURN_BUILD_SCHEMA: str =
 /// callable read and observation surfaces stay available, without any
 /// Build mutation or takeover authority.
 pub fn completed_leader_tool_names() -> Vec<str> {
-    ["read", "ls", "find", "grep", "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
+    ["read", "ls", "bash", "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
      "worker.list", "worker.status", "worker.read", "board.read"]
 }
 

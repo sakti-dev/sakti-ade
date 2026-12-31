@@ -18,9 +18,9 @@ pub struct ProvisionedLayeredWorkspace {
     pub store_root: str,
 }
 
-/// Tool list for layered Workers (adds `bash` and `workspace.undo` beside core workspace tools).
+/// Tool list for layered Workers (canonical tools + `workspace.undo`).
 pub fn worker_layered_tools() -> Vec<str> {
-    ["workspace.read_text", "workspace.search_text", "workspace.write_text", "bash", "workspace.undo"]
+    ["read", "ls", "edit", "write", "bash", "workspace.undo"]
 }
 
 /// Derive a clean base key for a Mission Build (safe for overlay paths).
@@ -285,7 +285,7 @@ pub fn layered_worker_tool_with_scripts(
     workspace_layer.XattrBridge,
 } {
     let mutating = match call.name {
-        "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => true,
+        "edit" | "write" | "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => true,
         _ => false,
     }
     let prev_head: Option<str> = if mutating {
@@ -310,10 +310,191 @@ pub fn layered_worker_tool_with_scripts(
     reply
 }
 
+priv layer LayeredAccess(project_id: str): host_blood.toolkits.workspace.Access {
+    fn mount(_scope: host_blood.contracts.RunScope, requested: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if requested != project_id { fail .UnknownProject }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: "/".clone(),
+            can_write: true,
+        }
+    }
+}
+
+priv layer LayeredFiles(
+    store_root: str,
+    db_path: str,
+    project_id: str,
+    session_id: str,
+    turn_id: str,
+    call_id: u64,
+    now_s: i64,
+    cfg: workspace_layer.RunnerConfig,
+): host_blood.toolkits.workspace.Files needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, workspace_layer.XattrBridge,
+} {
+    fn read_text(_scope: host_blood.contracts.RunScope, requested: str, path: str) -> str fails { host_blood.toolkits.workspace.Error } {
+        if requested != project_id { fail .UnknownProject }
+        if !safe_layered_rel_path(path.clone()) { fail .InvalidPath }
+        let path_q = workspace_layer.shell_quote(path)
+        let script = "test -f ${path_q} && test ! -L ${path_q} && cat ${path_q}"
+        let text: Option<str> = try {
+            provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+                host_blood.toolkits.workspace.run_layered_ro_command(session_id.clone(), "", script, cfg.clone())?
+            }
+        }
+        let .Some(value) = text else { fail .NotFound }
+        if value.len() > host_blood.toolkits.workspace.MAX_READ_BYTES { fail .LimitExceeded }
+        value
+    }
+
+    fn search_text(_scope: host_blood.contracts.RunScope, requested: str, query: str) -> Vec<str> fails { host_blood.toolkits.workspace.Error } {
+        if requested != project_id { fail .UnknownProject }
+        if query.is_empty() || query.len() > host_blood.toolkits.workspace.MAX_QUERY_BYTES || query.contains("\0") {
+            fail .Forbidden
+        }
+        let q = workspace_layer.shell_quote(query)
+        let script = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git grep -lF --untracked -- ${q} 2>/dev/null || true"
+        let raw: Option<str> = try {
+            provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+                host_blood.toolkits.workspace.run_layered_ro_command(session_id.clone(), "", script, cfg.clone())?
+            }
+        }
+        let .Some(stdout) = raw else { fail .Unavailable }
+        let paths: Vec<str> = []
+        for line in stdout.lines() {
+            if !line.trim().is_empty() { paths.push(line.trim()) }
+        }
+        paths
+    }
+
+    fn write_text(_scope: host_blood.contracts.RunScope, requested: str, path: str, previous: Option<str>, text: str) fails { host_blood.toolkits.workspace.Error } {
+        if requested != project_id { fail .UnknownProject }
+        if !safe_layered_rel_path(path.clone()) { fail .InvalidPath }
+        if text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES || text.contains("\0") {
+            fail .LimitExceeded
+        }
+        let path_q = workspace_layer.shell_quote(path)
+        let text_q = workspace_layer.shell_quote(text)
+        let script = match previous {
+            .Some(prev) => {
+                let prev_q = workspace_layer.shell_quote(prev)
+                "if [ ! -f ${path_q} ] || [ -L ${path_q} ]; then exit 41; fi\nprintf '%s' ${prev_q} > /tmp/.sk_prev\nif ! cmp -s /tmp/.sk_prev ${path_q}; then rm -f /tmp/.sk_prev; exit 42; fi\nrm -f /tmp/.sk_prev\nmkdir -p \"$(dirname ${path_q})\"\nprintf '%s' ${text_q} > ${path_q}"
+            },
+            .None => "mkdir -p \"$(dirname ${path_q})\"\nprintf '%s' ${text_q} > ${path_q}",
+        }
+        let layer_id = "l-${call_id}-${std.perf.now_ns()}"
+        let ran: Option<host_blood.toolkits.workspace.LayeredBashOutcome> = try {
+            provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+                host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                    store_root: store_root.clone(),
+                    session_id: session_id.clone(),
+                    layer_id: layer_id,
+                    turn_id: turn_id.clone(),
+                    tool_call_id: .Some("${call_id}"),
+                    tool_name: "write_text",
+                    command: script,
+                    created_at: now_s,
+                    config: cfg.clone(),
+                })?
+            }
+        }
+        let .Some(outcome) = ran else { fail .Unavailable }
+        match outcome.exit_code {
+            .Some(0i64) => (),
+            .Some(41i64) => fail .NotFound,
+            .Some(42i64) => fail .Conflict,
+            _ => fail .Unavailable,
+        }
+    }
+
+    fn delete_text(_scope: host_blood.contracts.RunScope, requested: str, path: str, previous: str) fails { host_blood.toolkits.workspace.Error } {
+        if requested != project_id { fail .UnknownProject }
+        if !safe_layered_rel_path(path.clone()) { fail .InvalidPath }
+        let path_q = workspace_layer.shell_quote(path)
+        let prev_q = workspace_layer.shell_quote(previous)
+        let script = "if [ ! -f ${path_q} ] || [ -L ${path_q} ]; then exit 41; fi\nprintf '%s' ${prev_q} > /tmp/.sk_prev\nif ! cmp -s /tmp/.sk_prev ${path_q}; then rm -f /tmp/.sk_prev; exit 42; fi\nrm -f /tmp/.sk_prev ${path_q}"
+        let layer_id = "l-${call_id}-${std.perf.now_ns()}"
+        let ran: Option<host_blood.toolkits.workspace.LayeredBashOutcome> = try {
+            provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
+                host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                    store_root: store_root.clone(),
+                    session_id: session_id.clone(),
+                    layer_id: layer_id,
+                    turn_id: turn_id.clone(),
+                    tool_call_id: .Some("${call_id}"),
+                    tool_name: "delete_text",
+                    command: script,
+                    created_at: now_s,
+                    config: cfg.clone(),
+                })?
+            }
+        }
+        let .Some(outcome) = ran else { fail .Unavailable }
+        match outcome.exit_code {
+            .Some(0i64) => (),
+            .Some(41i64) => fail .NotFound,
+            .Some(42i64) => fail .Conflict,
+            _ => fail .Unavailable,
+        }
+    }
+}
+
+priv fn layered_slice_read(path: str, content: str, offset: Option<u64>, limit: Option<u64>) -> host_blood.toolkits.workspace.ScanRead {
+    let lines = content.split("\n")
+    let total: u64 = if content.is_empty() {
+        0u64
+    } else if content.ends_with("\n") {
+        lines.len() - 1u64
+    } else {
+        lines.len()
+    }
+    let start_line: u64 = offset.unwrap_or(1u64)
+    if start_line == 0u64 { start_line = 1u64 }
+    let max_lines: u64 = limit.unwrap_or(2000u64)
+    let start_idx: u64 = if start_line > 0u64 { start_line - 1u64 } else { 0u64 }
+    let page = ""
+    let end_line: u64 = if start_idx >= total { start_line - 1u64 } else { start_idx }
+    let emitted: u64 = 0u64
+    let truncated = false
+    let i = start_idx
+    while i < total {
+        if emitted >= max_lines {
+            truncated = true
+            break
+        }
+        let line = lines[i].clone()
+        let added = if emitted == 0u64 { line.len() } else { line.len() + 1u64 }
+        if emitted > 0u64 && page.len() + added > host_blood.toolkits.workspace.SCAN_READ_PAGE_BYTES {
+            truncated = true
+            break
+        }
+        if emitted > 0u64 { page.push("\n") }
+        page.push(line)
+        emitted += 1u64
+        end_line = i + 1u64
+        i += 1u64
+    }
+    host_blood.toolkits.workspace.ScanRead {
+        path: path.clone(),
+        content: .Some(page),
+        start_line: .Some(start_line),
+        end_line: .Some(end_line),
+        total_lines: .Some(total),
+        truncated: .Some(truncated),
+    }
+}
+
+priv fn layered_project_allowed(project_id: str, selector: Option<str>) -> bool {
+    match selector {
+        .None => true,
+        .Some(v) => v == project_id,
+    }
+}
+
 /// Self-contained `ToolDispatcher` for layered Workers: routes
-/// `workspace.{read_text,search_text,write_text}`, `bash`, and
-/// `workspace.undo` / `workspace_undo` through the session's overlayfs DAG
-/// without requiring any host `worker-worktrees/<attempt_id>` directory.
+/// `read`, `ls`, `edit`, `write`, `workspace.{read_text,search_text,write_text}`,
+/// `bash`, and `workspace.undo` / `workspace_undo` through the session's overlayfs DAG.
 pub layer LayeredWorkerTools(
     store_root: str,
     claim: host_blood.missions.work_slices.Claim,
@@ -362,6 +543,115 @@ pub fn layered_worker_tool(
     let cfg = workspace_layer.RunnerConfig {}
 
     match call.name {
+        "read" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json) ?? return refused("invalid_request")
+            if !layered_project_allowed(claim.build.deliverable.project_id.clone(), args.project) {
+                return refused("unknown_project")
+            }
+            if args.offset == .Some(0u64)
+                || (args.format.is_some() && args.format != .Some("raw") && args.format != .Some("anchored")) {
+                return refused("invalid_request")
+            }
+            if !safe_layered_rel_path(args.path.clone()) { return refused("invalid_path") }
+            let path_q = workspace_layer.shell_quote(args.path.clone())
+            let script = "test -f ${path_q} && test ! -L ${path_q} && cat ${path_q}"
+            let text: Option<str> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_ro_command(auth.session_id, "", script, cfg)?
+                }
+            }
+            let .Some(value) = text else { return refused("not_found") }
+            if value.len() > host_blood.toolkits.workspace.MAX_READ_BYTES { return refused("limit_exceeded") }
+            ok(std.json.encode(layered_slice_read(args.path, value, args.offset, args.limit)))
+        },
+        "ls" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? return refused("invalid_request")
+            if !layered_project_allowed(claim.build.deliverable.project_id.clone(), args.project) {
+                return refused("unknown_project")
+            }
+            let rel = if args.path.is_empty() || args.path == "." { ".".clone() } else {
+                if !safe_layered_rel_path(args.path.clone()) { return refused("invalid_path") }
+                args.path.clone()
+            }
+            let path_q = workspace_layer.shell_quote(rel)
+            let script = "test -d ${path_q} && test ! -L ${path_q} && find ${path_q} -mindepth 1 -maxdepth 1 -printf '%f\\t%y\\t%s\\n' | LC_ALL=C sort"
+            let raw: Option<str> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_ro_command(auth.session_id, "", script, cfg)?
+                }
+            }
+            let .Some(stdout) = raw else { return refused("not_found") }
+            let cap: u64 = args.limit.unwrap_or(200u64)
+            let entries: Vec<host_blood.toolkits.workspace.ScanEntry> = []
+            let truncated = false
+            for line in stdout.lines() {
+                if line.is_empty() { continue }
+                if entries.len() >= cap {
+                    truncated = true
+                    break
+                }
+                let cols = line.split("\t")
+                if cols.len() < 2u64 { continue }
+                let kind = match cols[1u64] {
+                    "d" => "dir",
+                    "l" => "symlink",
+                    _ => "file",
+                }
+                let sz: Option<u64> = if cols.len() >= 3u64 && kind == "file" {
+                    (try std.num.parse_u64(cols[2u64])).ok()
+                } else {
+                    .None
+                }
+                entries.push(host_blood.toolkits.workspace.ScanEntry {
+                    name: cols[0u64].clone(), kind: kind.clone(), size: sz,
+                })
+            }
+            ok(std.json.encode(host_blood.toolkits.workspace.ScanLs { entries, truncated }))
+        },
+        "edit" => {
+            let pid = claim.build.deliverable.project_id.clone()
+            provide {
+                LayeredAccess(pid.clone()),
+                LayeredFiles(store_root.clone(), runtime.db_path, pid.clone(), auth.session_id, scope.attempt_id.clone(), call.call_id, now_s, cfg),
+                host_blood.toolkits.workspace.ProjectNames.Omitted,
+            } {
+                host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, pid, call.args_json)
+            }
+        },
+        "write" => {
+            let input = host_blood.toolkits.workspace.canonical_write_args(call.args_json) ?? return refused("invalid_request")
+            if !layered_project_allowed(claim.build.deliverable.project_id.clone(), input.project) {
+                return refused("unknown_project")
+            }
+            if !safe_layered_rel_path(input.path.clone()) { return refused("invalid_path") }
+            if input.content.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES || input.content.contains("\0") {
+                return refused("limit_exceeded")
+            }
+            let path_q = workspace_layer.shell_quote(input.path.clone())
+            let text_q = workspace_layer.shell_quote(input.content.clone())
+            let script = "created=0; if [ ! -e ${path_q} ]; then created=1; fi; mkdir -p \"$(dirname ${path_q})\" && printf '%s' ${text_q} > ${path_q} && printf '%s' \"$$created\""
+            let ran: Option<host_blood.toolkits.workspace.LayeredBashOutcome> = try {
+                provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                    host_blood.toolkits.workspace.run_layered_bash(host_blood.toolkits.workspace.LayeredBashRequest {
+                        store_root: store_root.clone(),
+                        session_id: auth.session_id,
+                        layer_id: layer_id,
+                        turn_id: scope.attempt_id.clone(),
+                        tool_call_id: .Some("${call.call_id}"),
+                        tool_name: "write",
+                        command: script,
+                        created_at: now_s,
+                        config: cfg,
+                    })?
+                }
+            }
+            let .Some(outcome) = ran else { return refused("unavailable") }
+            if outcome.exit_code != .Some(0i64) { return refused("unavailable") }
+            let created = outcome.output.trim() == "1"
+            ok(std.json.encode(host_blood.toolkits.workspace.CanonicalWriteReply {
+                path: input.path, bytes_written: input.content.len(), created,
+            }))
+        },
         "workspace.read_text" => {
             let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
             if input.project != claim.build.deliverable.project_id { return refused("unknown_project") }

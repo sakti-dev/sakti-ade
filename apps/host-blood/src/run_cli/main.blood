@@ -199,7 +199,7 @@ pub fn live_read_tool_reply(
     args_json: str,
 ) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs, std.sys.Process } {
     match tool_name {
-        "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" | "sloppy_edit" => {
+        "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "write" | "edit" | "apply_patch" => {
             return .Some(host_blood.toolkits.codemode.ToolReply {
                 ok: false,
                 result_json: "{\"code\":\"write_denied\"}",
@@ -251,7 +251,7 @@ pub fn live_read_tool_reply(
                 result_json: "{\"path\":${std.json.encode(rel)},\"text\":${std.json.encode(bounded)},\"start_line\":${start_line},\"end_line\":${end_line},\"total_lines\":${total_lines},\"truncated\":${if truncated { "true" } else { "false" }}}",
             })
         },
-        "workspace.search_text" | "grep" => {
+        "workspace.search_text" => {
             let parsed = match try std.json.decode<LiveSearchArgs>(args_json) {
                 .Ok(p) => p,
                 .Err(_) => return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }),
@@ -289,7 +289,7 @@ pub fn live_read_tool_reply(
                 result_json: "{\"output\":${std.json.encode(out_text)},\"truncated\":${if truncated { "true" } else { "false" }}${extra}}",
             })
         },
-        "ls" | "find" => {
+        "ls" => {
             let cmd = std.sys.command("rg")
             std.sys.in_dir(mut cmd, root_dir)
             std.sys.arg(mut cmd, "--files")
@@ -342,7 +342,7 @@ pub fn sandbox_tool_reply(
         host_blood.toolkits.workspace.ProjectNames.Omitted,
     } {
         match call.name {
-            "read" | "ls" | "find" | "grep" => {
+            "read" | "ls" => {
                 let body = host_blood.worker_bound_scan(scope, "sandbox", call) catch {
                     error => return .Some(host_blood.toolkits.codemode.ToolReply {
                         ok: false,
@@ -351,8 +351,7 @@ pub fn sandbox_tool_reply(
                 }
                 .Some(host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body })
             },
-            "sloppy_edit" => .Some(host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, "sandbox", call.args_json)),
-            "edit" => .Some(host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(scope, "sandbox", call.args_json)),
+            "edit" => .Some(host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, "sandbox", call.args_json)),
             "apply_patch" => .Some(host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, "sandbox", call.args_json)),
             "write" => .Some(host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(scope, "sandbox", call.args_json)),
             "workspace.edit_text" | "workspace.apply_patch" => .Some(host_blood.toolkits.workspace.structured_tool(scope, call)),

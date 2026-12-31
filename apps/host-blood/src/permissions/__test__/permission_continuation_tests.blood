@@ -534,21 +534,13 @@ test "continuation: scan reads need no permission row in both restricted modes" 
                         call_id: 11u64, name: "ls",
                         args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\".\"}",
                     },
-                    host_blood.toolkits.codemode.ToolCall {
-                        call_id: 12u64, name: "find",
-                        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\".\",\"pattern\":\"*.txt\"}",
-                    },
-                    host_blood.toolkits.codemode.ToolCall {
-                        call_id: 13u64, name: "grep",
-                        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":\".\",\"pattern\":\"needle\"}",
-                    },
                 ]
                 for call in calls {
                     let reply = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
                     assert reply.ok
                     assert cp_writes(effects) == 0u64
                 }
-                assert cp_calls(effects) == 4u64
+                assert cp_calls(effects) == 2u64
                 assert host_blood.permissions.list_permissions(db_path, CP_MISSION, CP_ATTEMPT)?.len() == 0
             }
         }

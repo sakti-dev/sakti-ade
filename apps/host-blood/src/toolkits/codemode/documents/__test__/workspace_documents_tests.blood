@@ -6,18 +6,15 @@ namespace host_blood.toolkits.codemode
 
 test "workspace documents: names and metadata match the Workspace and Git catalog" {
     let docs = workspace_documents()
-    assert docs.len() == 24u64
+    assert docs.len() == 21u64
     validate_declarations(docs.view_of())?
 
     let expected_names: Vec<str> = [
         "script.manage",
         "read",
         "ls",
-        "find",
-        "grep",
         "write",
         "edit",
-        "sloppy_edit",
         "apply_patch",
         "git.status",
         "git.diff",
@@ -58,18 +55,12 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
     assert read.input_schema.contains("\"required\":[\"path\"]")
     assert read.output_schema.contains("\"mime_hint\"")
 
-    let edit = docs[6u64]
+    let edit = docs[4u64]
     assert edit.name == "edit"
-    assert edit.input_schema.contains("\"edits\":{\"type\":\"array\",\"items\":{")
-    assert edit.input_schema.contains("\"required\":[\"old_text\",\"new_text\"]")
-    assert edit.output_schema.contains("\"first_changed_line\"")
+    assert edit.inline_eligible
+    assert edit.examples[0u64].contains("@@:open README.md")
 
-    let sloppy = docs[7u64]
-    assert sloppy.name == "sloppy_edit"
-    assert sloppy.inline_eligible
-    assert sloppy.examples[0u64].contains("@@:open README.md")
-
-    let status = docs[9u64]
+    let status = docs[6u64]
     assert status.name == "git.status"
     assert status.r#namespace == .Some("git")
     assert status.examples[0u64] == "text(await git_status({project:'project-id'}));"
@@ -78,7 +69,7 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
     assert !status.inline_eligible
     assert !status.omit_project_for_single_project
 
-    let ws_edit = docs[19u64]
+    let ws_edit = docs[16u64]
     assert ws_edit.name == "workspace.edit_text"
     assert ws_edit.inline_eligible
     assert ws_edit.input_schema.contains("\"required\":[\"old_text\",\"new_text\"]")
@@ -87,12 +78,12 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
 
 test "workspace documents: discovery exposes only granted declarations and withholds the rest" {
     let docs = workspace_documents()
-    let cat: Catalog = catalog_of(["read", "grep", "git.status"])?
+    let cat: Catalog = catalog_of(["read", "ls", "git.status"])?
     let visible = discover(cat, docs.view_of())?
     assert visible.len() == 3u64
     assert visible[0u64].name == "read"
     assert visible[0u64].summary == "Read a page of text or identify binary data."
-    assert visible[1u64].name == "grep"
+    assert visible[1u64].name == "ls"
     assert visible[2u64].name == "git.status"
     assert visible[2u64].summary == "Summarize staged, unstaged and untracked paths."
 

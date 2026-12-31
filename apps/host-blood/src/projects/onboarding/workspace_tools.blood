@@ -2,12 +2,12 @@ namespace host_blood.projects.onboarding
 
 /// The Onboarding read tools share the active draft's single-Project grant.
 pub fn onboarding_workspace_read_tools() -> Vec<str> {
-    ["read", "ls", "find", "grep"]
+    ["read", "ls"]
 }
 
 /// The canonical workspace mutations Rust grants to an Onboarding turn.
 pub fn onboarding_workspace_mutation_tools() -> Vec<str> {
-    ["write", "edit", "sloppy_edit", "apply_patch"]
+    ["write", "edit"]
 }
 
 /// All canonical workspace tools for the active Onboarding draft.
@@ -257,13 +257,10 @@ pub fn onboarding_workspace_mutation_tool(
         "write" => host_blood.toolkits.workspace.workspace_canonical_write_with_project_names(
             scope, project, call.args_json,
         ),
-        "edit" => host_blood.toolkits.workspace.workspace_canonical_edit_with_project_names(
+        "edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(
             scope, project, call.args_json,
         ),
         "apply_patch" => host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(
-            scope, project, call.args_json,
-        ),
-        "sloppy_edit" => host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(
             scope, project, call.args_json,
         ),
         _ => host_blood.toolkits.codemode.ToolReply {
@@ -337,21 +334,6 @@ priv fn onboarding_workspace_call(
             let bound = onboarding_scan_project(project, args.project)?
             std.json.encode(host_blood.toolkits.workspace.Scan.ls(
                 scope, bound, args.path, args.limit,
-            )?)
-        },
-        "find" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
-            let bound = onboarding_scan_project(project, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.Scan.find(
-                scope, bound, args.path, args.pattern, args.limit,
-            )?)
-        },
-        "grep" => {
-            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
-            let bound = onboarding_scan_project(project, args.project)?
-            std.json.encode(host_blood.toolkits.workspace.Scan.grep(
-                scope, bound, args.path, args.pattern,
-                args.glob, args.literal, args.ignore_case, args.context, args.limit,
             )?)
         },
         _ => fail .InvalidPath,

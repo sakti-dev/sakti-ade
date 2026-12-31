@@ -68,7 +68,7 @@ pub enum NativeToolsError {
 
 priv fn nt_is_overlap(name: str) -> bool {
     match name {
-        "bash" | "shell" | "read" | "ls" | "find" | "grep" | "edit" | "write"
+        "bash" | "shell" | "read" | "ls" | "edit" | "write"
         | "move" | "rm" | "apply_patch" | "update_plan" | "ask_question"
         | "request_user_input" | "task" | "codemode" | "sakti_codemode"
         | "read_file" | "write_file" | "search_replace" | "todo"

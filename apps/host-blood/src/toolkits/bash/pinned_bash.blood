@@ -1,0 +1,139 @@
+namespace host_blood.toolkits.workspace
+
+priv layer ReadonlyBashAccess(mount: Mount): Access {
+    fn mount(_scope: host_blood.contracts.RunScope, _project_id: str) -> Mount fails { Error } {
+        mount.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct ReadonlyBashArgs {
+    pub command: str,
+    @std.Json(omit_empty)
+    pub cwd: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub timeout_ms: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
+}
+
+pub fn readonly_bash_project(args_json: str) -> Option<str> {
+    let args = std.json.decode<ReadonlyBashArgs>(args_json) ?? return .None
+    args.project
+}
+
+/// Run one read-only `bwrap --ro-bind-fd` shell command against a live or
+/// materialized directory root without requiring a writable overlay or SQLite session.
+pub fn run_readonly_bash_tool(
+    scope: host_blood.contracts.RunScope,
+    project_id: str,
+    worktree_root: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    let args = std.json.decode<ReadonlyBashArgs>(args_json)
+        ?? return host_blood.toolkits.codemode.ToolReply {
+            ok: false,
+            result_json: "{\"code\":\"invalid_request\",\"message\":\"Provide { command, cwd?, timeout_ms? }.\"}",
+        }
+    let mount = Mount {
+        project_id: project_id.clone(),
+        worktree_root: worktree_root.clone(),
+        can_write: false,
+    }
+    let auth = authorize(scope, project_id, mount.clone(), Request {
+        command: args.command,
+        cwd: args.cwd,
+        timeout_ms: args.timeout_ms,
+    }, true) catch {
+        err => return host_blood.toolkits.codemode.ToolReply {
+            ok: false,
+            result_json: "{\"code\":${std.json.encode(BashError.code(err))},\"message\":${std.json.encode(BashError.message(err))}}",
+        },
+    }
+    let receipt_res: Result<Receipt, BashError> = try {
+        provide {
+            ReadonlyBashAccess(mount),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            Bash.launch(auth)?
+        }
+    }
+    let receipt = match receipt_res {
+        .Ok(r) => r,
+        .Err(err) => return host_blood.toolkits.codemode.ToolReply {
+            ok: false,
+            result_json: "{\"code\":${std.json.encode(BashError.code(err))},\"message\":${std.json.encode(BashError.message(err))}}",
+        },
+    }
+    let exit_code_json = match receipt.exit_code {
+        .Some(c) => "${c}",
+        .None => "null",
+    }
+    host_blood.toolkits.codemode.ToolReply {
+        ok: true,
+        result_json: "{\"output\":${std.json.encode(receipt.output)},\"output_id\":\"\",\"command\":${std.json.encode(receipt.command)},\"command_status\":${std.json.encode(Status.key(receipt.status))},\"exit_code\":${exit_code_json},\"truncated\":${if receipt.truncated { "true" } else { "false" }},\"wall_time_ms\":${receipt.wall_time_ms}}",
+    }
+}
+
+priv fn pinned_bash_err(code: str, message: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}",
+    }
+}
+
+priv fn pinned_bash_cleanup(dir: str) needs { std.sys.Process } {
+    if !dir.starts_with("/tmp/sakti-pinned-") { return }
+    let cmd = std.sys.command("rm")
+    std.sys.arg(mut cmd, "-rf")
+    std.sys.arg(mut cmd, dir)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+/// Snapshot a Host-pinned Git commit into a clean temporary directory (no `.git`,
+/// no uncommitted working-tree files) and run `bash` read-only inside hardened
+/// `bwrap --ro-bind-fd --unshare-all --unshare-user`.
+pub fn run_pinned_ro_bash_tool(
+    scope: host_blood.contracts.RunScope,
+    project_id: str,
+    tree: ViewRoot,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    let pin = ps_pinned_commit(tree.clone()) catch {
+        err => return pinned_bash_err(Error.code(err), Error.message(err)),
+    }
+    let checked = ps_begin(tree.clone(), pin.clone()) catch {
+        err => return pinned_bash_err(Error.code(err), Error.message(err)),
+    }
+    let git = checked.0
+    let stamp = checked.1
+    let snapshot_dir = "/tmp/sakti-pinned-${pin[0u64..12u64]}-${std.perf.now_ns()}"
+    std.sys.Fs.make_dir_all(snapshot_dir.clone()) catch {
+        _ => return pinned_bash_err("unavailable", "Unable to create pinned snapshot directory."),
+    }
+    defer pinned_bash_cleanup(snapshot_dir.clone())
+
+    let archive_script = "set -eu; GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \"$$1\" -C \"$$2\" archive --format=tar \"$$3\" | tar -x -C \"$$4\""
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, archive_script)
+    std.sys.arg(mut cmd, "sakti-pinned-archive")
+    std.sys.arg(mut cmd, git.program.clone())
+    std.sys.arg(mut cmd, tree.root.clone())
+    std.sys.arg(mut cmd, pin)
+    std.sys.arg(mut cmd, snapshot_dir.clone())
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    let extracted: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if extracted is .None {
+        return pinned_bash_err("unavailable", "Unable to materialize pinned commit snapshot.")
+    }
+    ps_verify_after(tree, git, stamp) catch {
+        err => return pinned_bash_err(Error.code(err), Error.message(err)),
+    }
+    run_readonly_bash_tool(scope, project_id, snapshot_dir, args_json)
+}

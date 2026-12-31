@@ -58,30 +58,6 @@ pub struct ScanLs {
 }
 
 @derive(std.Json)
-pub struct ScanFind {
-    pub files: Vec<str>,
-    pub truncated: bool,
-}
-
-@derive(std.Json)
-pub struct ScanHit {
-    pub path: str,
-    pub line: u64,
-    pub text: str,
-    @std.Json(omit_empty)
-    pub before: Option<Vec<str>> = .None,
-    @std.Json(omit_empty)
-    pub after: Option<Vec<str>> = .None,
-}
-
-@derive(std.Json)
-pub struct ScanGrep {
-    pub matches: Vec<ScanHit>,
-    pub total_shown: u64,
-    pub truncated: bool,
-}
-
-@derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct ScanReadRequest {
     pub project: Option<str> = .None,
@@ -96,28 +72,6 @@ pub struct ScanReadRequest {
 pub struct ScanListRequest {
     pub project: Option<str> = .None,
     pub path: str = ".",
-    pub limit: Option<u64> = .None,
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-pub struct ScanFindRequest {
-    pub project: Option<str> = .None,
-    pub path: str = ".",
-    pub pattern: str,
-    pub limit: Option<u64> = .None,
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-pub struct ScanGrepRequest {
-    pub project: Option<str> = .None,
-    pub path: str = ".",
-    pub pattern: str,
-    pub glob: Option<str> = .None,
-    pub literal: bool = false,
-    pub ignore_case: bool = false,
-    pub context: Option<u64> = .None,
     pub limit: Option<u64> = .None,
 }
 
@@ -158,24 +112,6 @@ pub service Scan {
         path: str,
         limit: Option<u64>,
     ) -> ScanLs fails { Error }
-    fn find(
-        scope: host_blood.contracts.RunScope,
-        project_id: str,
-        path: str,
-        pattern: str,
-        limit: Option<u64>,
-    ) -> ScanFind fails { Error }
-    fn grep(
-        scope: host_blood.contracts.RunScope,
-        project_id: str,
-        path: str,
-        pattern: str,
-        glob: Option<str>,
-        literal: bool,
-        ignore_case: bool,
-        context: Option<u64>,
-        limit: Option<u64>,
-    ) -> ScanGrep fails { Error }
 }
 
 pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
@@ -199,32 +135,6 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
     ) -> ScanLs fails { Error } {
         let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
         provide { ScanSource.Workspace } { scan_ls_at(target, limit, .None)? }
-    }
-
-    fn find(
-        scope: host_blood.contracts.RunScope,
-        project_id: str,
-        path: str,
-        pattern: str,
-        limit: Option<u64>,
-    ) -> ScanFind fails { Error } {
-        let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        provide { ScanSource.Workspace } { scan_find_at(target, pattern, limit, .None)? }
-    }
-
-    fn grep(
-        scope: host_blood.contracts.RunScope,
-        project_id: str,
-        path: str,
-        pattern: str,
-        glob: Option<str>,
-        literal: bool,
-        ignore_case: bool,
-        context: Option<u64>,
-        limit: Option<u64>,
-    ) -> ScanGrep fails { Error } {
-        let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
-        provide { ScanSource.Workspace } { scan_grep_at(target, path, pattern, glob, literal, ignore_case, context, limit, .None)? }
     }
 }
 
@@ -325,183 +235,6 @@ priv fn scan_ls_at(target: Target, limit: Option<u64>, external: Option<External
     ScanLs { entries: entries, truncated: truncated }
 }
 
-priv fn scan_find_at(target: Target, pattern: str, limit: Option<u64>, external: Option<ExternalScanScope>) -> ScanFind needs { ScanSource, std.sys.Fs } fails { Error } {
-    let stat: std.sys.Stat = match ScanSource.stat(target.path.clone())? {
-        .Some(stat) => stat,
-        .None => fail .NotFound,
-    }
-    if stat.kind != .Dir {
-        fail .Forbidden
-    }
-    let compiled = scan_glob_patterns(pattern.clone())?
-    let rows = scan_rows(target.root.clone(), target.path.clone(), true, external)?
-    let cap: u64 = match limit {
-        .Some(value) => value,
-        .None => SCAN_FIND_DEFAULT_LIMIT,
-    }
-    let files: Vec<str> = []
-    let truncated = false
-    for row in rows.view_of() {
-        if row.kind != "file" {
-            continue
-        }
-        if !scan_glob_matches(compiled.view_of(), pattern.clone(), row.name.clone()) {
-            continue
-        }
-        if files.len() >= cap {
-            truncated = true
-            break
-        }
-        files.push(row.name.clone())
-    }
-    ScanFind { files: files, truncated: truncated }
-}
-
-priv fn scan_grep_at(target: Target, path: str, pattern: str, glob: Option<str>, literal: bool, ignore_case: bool, context: Option<u64>, limit: Option<u64>, external: Option<ExternalScanScope>) -> ScanGrep needs { ScanSource, std.sys.Fs } fails { Error } {
-    let stat: std.sys.Stat = match ScanSource.stat(target.path.clone())? {
-        .Some(stat) => stat,
-        .None => fail .NotFound,
-    }
-    let single = stat.kind == .File
-    if stat.kind != .File && stat.kind != .Dir {
-        fail .Forbidden
-    }
-    if single && stat.nlink > 1u64 {
-        fail .Forbidden
-    }
-    if single && stat.len > SCAN_MAX_BLOB_BYTES {
-        fail .LimitExceeded
-    }
-    let matcher = scan_grep_matcher(pattern.clone(), literal, ignore_case)?
-    let glob_patterns: Vec<str> = match glob {
-        .Some(value) => scan_glob_patterns(value.clone())?,
-        .None => [],
-    }
-    let has_glob = glob is .Some(_)
-    let glob_source: str = match glob {
-        .Some(value) => value.clone(),
-        .None => "",
-    }
-    let rows: Vec<ScanRow> = if single {
-        let normalized: str = match scan_relative_path(path) {
-            .Some(value) => value,
-            .None => path.clone(),
-        }
-        [ScanRow {
-            name: scan_basename(normalized),
-            kind: "file",
-            size: .None,
-        }]
-    } else {
-        scan_rows(target.root.clone(), target.path.clone(), true, external)?
-    }
-    let cap: u64 = match limit {
-        .Some(value) => value,
-        .None => SCAN_GREP_DEFAULT_LIMIT,
-    }
-    let raw_context: u64 = match context {
-        .Some(value) => value,
-        .None => 0u64,
-    }
-    let ctx = grep_context_limit(raw_context)
-    let hits: Vec<ScanHit> = []
-    let truncated = false
-    let used = 0u64
-    let inspected = 0u64
-    for row in rows.view_of() {
-        if has_glob && !scan_glob_matches(glob_patterns.view_of(), glob_source.clone(), row.name.clone()) {
-            continue
-        }
-        if row.size is .Some(size) {
-            if size > SCAN_MAX_BLOB_BYTES {
-                truncated = true
-                continue
-            }
-        }
-        let file_path: str = if single {
-            target.path.clone()
-        } else {
-            std.path.join(target.path.clone(), row.name.clone())
-        }
-        if !scan_external_allowed(external, file_path) { continue }
-        let data = ScanSource.bytes(file_path, SCAN_MAX_BLOB_BYTES)?
-        inspected += data.len()
-        if inspected > SCAN_GREP_INSPECTED_BYTES {
-            truncated = true
-            break
-        }
-        let body: Option<str> = scan_text_of_data(data.view_of())
-        let text = match body {
-            .Some(value) => value,
-            .None => continue,
-        }
-        let lines = scan_split_lines(text)
-        let index = 0u64
-        let stop = false
-        while index < lines.len() {
-            if stop {
-                break
-            }
-            let line = lines[index]
-            if regex.is_match(matcher, line.clone()) {
-                if hits.len() >= cap || used >= SCAN_MATCH_BYTES {
-                    truncated = true
-                    stop = true
-                    break
-                }
-                let snippet = scan_snippet(line.clone())
-                let before: Option<Vec<str>> = if ctx == 0u64 {
-                    .None
-                } else {
-                    let values: Vec<str> = []
-                    let first = if index > ctx { index - ctx } else { 0u64 }
-                    let j = first
-                    while j < index {
-                        values.push(scan_snippet(lines[j].clone()))
-                        j += 1u64
-                    }
-                    .Some(values)
-                }
-                let after: Option<Vec<str>> = if ctx == 0u64 {
-                    .None
-                } else {
-                    let values: Vec<str> = []
-                    let end = if index + 1u64 + ctx > lines.len() {
-                        lines.len()
-                    } else {
-                        index + 1u64 + ctx
-                    }
-                    let j = index + 1u64
-                    while j < end {
-                        values.push(scan_snippet(lines[j].clone()))
-                        j += 1u64
-                    }
-                    .Some(values)
-                }
-                let hit = ScanHit {
-                    path: row.name.clone(),
-                    line: index + 1u64,
-                    text: snippet,
-                    before: before,
-                    after: after,
-                }
-                used += scan_grep_hit_bytes(hit)
-                hits.push(hit)
-            }
-            index += 1u64
-        }
-        if stop {
-            break
-        }
-    }
-    let total_shown = hits.len()
-    ScanGrep { matches: hits, total_shown: total_shown, truncated: truncated }
-}
-
-/// Normalize an ordinary relative scan spelling the way Rust `paths::relative`
-/// does: repeated separators and `.` components fold away, while parent
-/// traversal, `.git`, absolute paths and NUL bytes stay refused. An empty
-/// answer names the granted worktree root.
 pub fn scan_relative_path(raw: str) -> Option<str> {
     if std.path.is_abs(raw) || raw.contains("\0") {
         return .None
@@ -659,19 +392,6 @@ priv fn scan_basename(path: str) -> str {
         i -= 1u64
     }
     path.clone()
-}
-
-priv fn scan_snippet(line: str) -> str {
-    if line.len() <= SCAN_SNIPPET_BYTES {
-        return line.clone()
-    }
-    let end = line.floor_char_boundary(SCAN_SNIPPET_BYTES)
-    line[0..end].clone()
-}
-
-/// Rust adds the exact serialized JSON row length to the grep match budget.
-priv fn scan_grep_hit_bytes(hit: ScanHit) -> u64 {
-    std.json.encode(hit.clone()).len()
 }
 
 priv fn scan_text_order(left: str, right: str) -> Ordering {
@@ -1107,47 +827,4 @@ priv fn scan_find_close(pattern: str, from: u64) -> Option<u64> {
         i += 1u64
     }
     .None
-}
-
-/// Compile the same grep expression for live worktrees and pinned Git trees.
-priv fn scan_grep_matcher(pattern: str, literal: bool, ignore_case: bool) -> regex.Matcher fails { Error } {
-    let raw_pattern = if literal { scan_regex_escape(pattern) } else { pattern }
-    if grep_rust_dialect_refused(raw_pattern) {
-        fail .InvalidPath
-    }
-    // A prefix flag keeps a trailing `(?x)` comment from swallowing a wrapper `)`.
-    let effective: str = if ignore_case {
-        let scoped = "(?i)"
-        scoped.push(raw_pattern)
-        scoped
-    } else {
-        raw_pattern
-    }
-    regex.Matcher.compile(effective, regex.CompileOptions { budget: .Runtime }) catch {
-        _ => fail .InvalidPath,
-    }
-}
-
-/// Escape every literal metacharacter the Rust reference escapes with `regex::escape`.
-priv fn scan_regex_escape(pattern: str) -> str {
-    let out = ""
-    let i = 0u64
-    let segment = 0u64
-    while i < pattern.len() {
-        let b = pattern.byte(i)
-        let meta = b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$' || b == '#' || b == '&' || b == '-' || b == '~'
-        if b < 128u8 && meta {
-            if i > segment {
-                out.push(pattern[segment..i].clone())
-            }
-            out.push("\\")
-            out.push(pattern[i..i + 1u64].clone())
-            segment = i + 1u64
-        }
-        i += 1u64
-    }
-    if segment < pattern.len() {
-        out.push(pattern[segment..pattern.len()].clone())
-    }
-    out
 }

@@ -523,7 +523,7 @@ test "pre-Build Specify scopes workspace scans edits and Bash to its running dra
                 })
                 assert listing.ok && listing.result_json.contains("README.md")
                 let foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
-                    call_id: 4u64, name: "find", args_json: "{\"project\":\"foreign\",\"pattern\":\"*\"}",
+                    call_id: 4u64, name: "ls", args_json: "{\"project\":\"foreign\",\"path\":\".\"}",
                 })
                 assert !foreign.ok && foreign.result_json.contains("unknown_project")
                 let providers = host_blood.toolkits.codemode.ToolCall {
